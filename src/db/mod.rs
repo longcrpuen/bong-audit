@@ -1,0 +1,796 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::models::{PlayHistoryEntry, PlaylistSummary, Track, Transcoding};
+
+const DEFAULT_CROSSFADE_MS: u32 = 3500;
+const DEFAULT_VOLUME: f32 = 1.0;
+const KEY_CROSSFADE_MS: &str = "crossfade_ms";
+const KEY_VOLUME: &str = "volume";
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS client_id_cache (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    client_id TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS liked_tracks (
+    track_id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    artwork_url TEXT,
+    permalink_url TEXT NOT NULL,
+    transcodings_json TEXT NOT NULL,
+    liked_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS playlists (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS playlist_tracks (
+    playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+    track_id INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    artwork_url TEXT,
+    permalink_url TEXT NOT NULL,
+    transcodings_json TEXT NOT NULL,
+    PRIMARY KEY (playlist_id, track_id)
+);
+
+CREATE TABLE IF NOT EXISTS play_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    track_id INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    permalink_url TEXT NOT NULL,
+    played_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"#;
+
+#[derive(Debug, thiserror::Error)]
+pub enum DbError {
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Database mutex poisoned")]
+    LockPoisoned,
+    #[error("Invalid setting value for '{key}': {value}")]
+    InvalidSetting { key: String, value: String },
+}
+
+#[derive(Clone)]
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+}
+
+struct TrackRow {
+    track_id: i64,
+    title: String,
+    artist: String,
+    duration_ms: i64,
+    artwork_url: Option<String>,
+    permalink_url: String,
+    transcodings_json: String,
+}
+
+impl TrackRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            track_id: row.get(0)?,
+            title: row.get(1)?,
+            artist: row.get(2)?,
+            duration_ms: row.get(3)?,
+            artwork_url: row.get(4)?,
+            permalink_url: row.get(5)?,
+            transcodings_json: row.get(6)?,
+        })
+    }
+
+    fn into_track(self) -> Result<Track, DbError> {
+        let transcodings: Vec<Transcoding> = serde_json::from_str(&self.transcodings_json)?;
+        Ok(Track {
+            id: self.track_id as u64,
+            title: self.title,
+            artist: self.artist,
+            duration_ms: self.duration_ms as u64,
+            artwork_url: self.artwork_url,
+            permalink_url: self.permalink_url,
+            transcodings,
+        })
+    }
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+impl Db {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -1024; PRAGMA mmap_size = 0;",
+        )?;
+
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> Result<Self, DbError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA cache_size = -1024; PRAGMA mmap_size = 0;",
+        )?;
+
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>, DbError> {
+        self.conn.lock().map_err(|_| DbError::LockPoisoned)
+    }
+
+    fn init_schema(&self) -> Result<(), DbError> {
+        let conn = self.lock()?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        Ok(())
+    }
+
+    pub fn get_cached_client_id(&self, ttl_secs: i64) -> Result<Option<String>, DbError> {
+        if ttl_secs <= 0 {
+            return Ok(None);
+        }
+
+        let conn = self.lock()?;
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT client_id, fetched_at FROM client_id_cache WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        match row {
+            Some((client_id, fetched_at)) => {
+                let age = now_unix_secs().saturating_sub(fetched_at);
+                if age < ttl_secs {
+                    Ok(Some(client_id))
+                } else {
+                    Ok(None)
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_cached_client_id(&self, client_id: &str) -> Result<(), DbError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO client_id_cache (id, client_id, fetched_at)
+             VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET
+                 client_id = excluded.client_id,
+                 fetched_at = excluded.fetched_at",
+            params![client_id, now_unix_secs()],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_cached_client_id(&self) -> Result<(), DbError> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM client_id_cache WHERE id = 1", [])?;
+        Ok(())
+    }
+
+    pub fn toggle_like(&self, track: &Track) -> Result<bool, DbError> {
+        let transcodings_json = serde_json::to_string(&track.transcodings)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        let exists = tx
+            .query_row(
+                "SELECT 1 FROM liked_tracks WHERE track_id = ?1",
+                params![track.id as i64],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+
+        let liked = if exists {
+            tx.execute(
+                "DELETE FROM liked_tracks WHERE track_id = ?1",
+                params![track.id as i64],
+            )?;
+            false
+        } else {
+            tx.execute(
+                "INSERT INTO liked_tracks (
+                     track_id, title, artist, duration_ms, artwork_url,
+                     permalink_url, transcodings_json, liked_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    track.id as i64,
+                    track.title,
+                    track.artist,
+                    track.duration_ms as i64,
+                    track.artwork_url,
+                    track.permalink_url,
+                    transcodings_json,
+                    now_unix_secs(),
+                ],
+            )?;
+            true
+        };
+
+        tx.commit()?;
+        Ok(liked)
+    }
+
+    pub fn is_liked(&self, track_id: u64) -> Result<bool, DbError> {
+        let conn = self.lock()?;
+        let exists = conn
+            .query_row(
+                "SELECT 1 FROM liked_tracks WHERE track_id = ?1",
+                params![track_id as i64],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        Ok(exists)
+    }
+
+    pub fn list_liked_tracks(&self) -> Result<Vec<Track>, DbError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT track_id, title, artist, duration_ms, artwork_url,
+                    permalink_url, transcodings_json
+             FROM liked_tracks
+             ORDER BY liked_at DESC, rowid DESC",
+        )?;
+
+        let rows = stmt
+            .query_map([], TrackRow::from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        rows.into_iter().map(TrackRow::into_track).collect()
+    }
+
+    pub fn create_playlist(&self, name: &str) -> Result<i64, DbError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO playlists (name, created_at) VALUES (?1, ?2)",
+            params![name, now_unix_secs()],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn delete_playlist(&self, playlist_id: i64) -> Result<(), DbError> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])?;
+        Ok(())
+    }
+
+    pub fn list_playlists(&self) -> Result<Vec<PlaylistSummary>, DbError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.name, COUNT(pt.track_id)
+             FROM playlists p
+             LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+             GROUP BY p.id, p.name
+             ORDER BY p.created_at ASC, p.id ASC",
+        )?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let count: i64 = row.get(2)?;
+                Ok(PlaylistSummary {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    track_count: usize::try_from(count).unwrap_or(0),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(rows)
+    }
+
+    pub fn add_track_to_playlist(&self, playlist_id: i64, track: &Track) -> Result<(), DbError> {
+        let transcodings_json = serde_json::to_string(&track.transcodings)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        let next_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id],
+            |row| row.get(0),
+        )?;
+
+        tx.execute(
+            "INSERT INTO playlist_tracks (
+                 playlist_id, track_id, position, title, artist, duration_ms,
+                 artwork_url, permalink_url, transcodings_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(playlist_id, track_id) DO UPDATE SET
+                 title = excluded.title,
+                 artist = excluded.artist,
+                 duration_ms = excluded.duration_ms,
+                 artwork_url = excluded.artwork_url,
+                 permalink_url = excluded.permalink_url,
+                 transcodings_json = excluded.transcodings_json",
+            params![
+                playlist_id,
+                track.id as i64,
+                next_pos,
+                track.title,
+                track.artist,
+                track.duration_ms as i64,
+                track.artwork_url,
+                track.permalink_url,
+                transcodings_json,
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_track_from_playlist(
+        &self,
+        playlist_id: i64,
+        track_id: u64,
+    ) -> Result<(), DbError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND track_id = ?2",
+            params![playlist_id, track_id as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_playlist_tracks(&self, playlist_id: i64) -> Result<Vec<Track>, DbError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT track_id, title, artist, duration_ms, artwork_url,
+                    permalink_url, transcodings_json
+             FROM playlist_tracks
+             WHERE playlist_id = ?1
+             ORDER BY position ASC, rowid ASC",
+        )?;
+
+        let rows = stmt
+            .query_map(params![playlist_id], TrackRow::from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        rows.into_iter().map(TrackRow::into_track).collect()
+    }
+
+    pub fn record_play(&self, track: &Track) -> Result<(), DbError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO play_history (
+                 track_id, title, artist, duration_ms, permalink_url, played_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                track.id as i64,
+                track.title,
+                track.artist,
+                track.duration_ms as i64,
+                track.permalink_url,
+                now_unix_secs(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_play_history(&self, limit: usize) -> Result<Vec<PlayHistoryEntry>, DbError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, track_id, title, artist, duration_ms, permalink_url, played_at
+             FROM play_history
+             ORDER BY played_at DESC, id DESC
+             LIMIT ?1",
+        )?;
+
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt
+            .query_map(params![limit_i64], |row| {
+                let track_id: i64 = row.get(1)?;
+                let duration_ms: i64 = row.get(4)?;
+                Ok(PlayHistoryEntry {
+                    id: row.get(0)?,
+                    track_id: track_id as u64,
+                    title: row.get(2)?,
+                    artist: row.get(3)?,
+                    duration_ms: duration_ms as u64,
+                    permalink_url: row.get(5)?,
+                    played_at: row.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(rows)
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, DbError> {
+        let conn = self.lock()?;
+        let value = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), DbError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_crossfade_ms(&self) -> Result<u32, DbError> {
+        match self.get_setting(KEY_CROSSFADE_MS)? {
+            Some(value) => value
+                .parse::<u32>()
+                .map_err(|_| DbError::InvalidSetting {
+                    key: KEY_CROSSFADE_MS.to_string(),
+                    value,
+                }),
+            None => Ok(DEFAULT_CROSSFADE_MS),
+        }
+    }
+
+    pub fn set_crossfade_ms(&self, ms: u32) -> Result<(), DbError> {
+        self.set_setting(KEY_CROSSFADE_MS, &ms.to_string())
+    }
+
+    pub fn get_volume(&self) -> Result<f32, DbError> {
+        match self.get_setting(KEY_VOLUME)? {
+            Some(value) => value
+                .parse::<f32>()
+                .map(|v| {
+                    if v.is_finite() {
+                        v.clamp(0.0, 1.0)
+                    } else {
+                        DEFAULT_VOLUME
+                    }
+                })
+                .map_err(|_| DbError::InvalidSetting {
+                    key: KEY_VOLUME.to_string(),
+                    value,
+                }),
+            None => Ok(DEFAULT_VOLUME),
+        }
+    }
+
+    pub fn set_volume(&self, volume: f32) -> Result<(), DbError> {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_VOLUME
+        };
+        self.set_setting(KEY_VOLUME, &clamped.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::StreamProtocol;
+
+    fn sample_track(id: u64, title: &str) -> Track {
+        Track {
+            id,
+            title: title.to_string(),
+            artist: format!("Artist {id}"),
+            duration_ms: 180_000 + id,
+            artwork_url: Some(format!("https://i1.sndcdn.com/artworks-{id}-large.jpg")),
+            permalink_url: format!("https://soundcloud.com/artist-{id}/track-{id}"),
+            transcodings: vec![
+                Transcoding {
+                    url: format!("https://api-v2.soundcloud.com/media/opus/{id}"),
+                    protocol: StreamProtocol::Hls,
+                    mime_type: "audio/ogg; codecs=\"opus\"".to_string(),
+                    quality: "hq".to_string(),
+                    snipped: false,
+                },
+                Transcoding {
+                    url: format!("https://api-v2.soundcloud.com/media/mp3/{id}"),
+                    protocol: StreamProtocol::Progressive,
+                    mime_type: "audio/mpeg".to_string(),
+                    quality: "sq".to_string(),
+                    snipped: false,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn open_file_db_creates_parent_dirs_and_enables_wal() {
+        let base = std::env::temp_dir().join(format!(
+            "bong_db_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let db_path = base.join("nested").join("bong.sqlite");
+
+        let db = Db::open(&db_path).expect("file db should open");
+        let conn = db.lock().expect("lock should succeed");
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .expect("journal_mode pragma");
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+            .expect("foreign_keys pragma");
+        let cache_size: i64 = conn
+            .query_row("PRAGMA cache_size;", [], |r| r.get(0))
+            .expect("cache_size pragma");
+        let mmap_size: i64 = conn
+            .query_row("PRAGMA mmap_size;", [], |r| r.get(0))
+            .expect("mmap_size pragma");
+
+        assert_eq!(journal_mode.to_lowercase(), "wal");
+        assert_eq!(foreign_keys, 1);
+        assert_eq!(cache_size, -1024);
+        assert_eq!(mmap_size, 0);
+
+        drop(conn);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn client_id_cache_ttl_and_clear() {
+        let db = Db::open_in_memory().expect("in-memory db");
+
+        assert_eq!(db.get_cached_client_id(86_400).unwrap(), None);
+
+        db.set_cached_client_id("abc123").unwrap();
+        assert_eq!(
+            db.get_cached_client_id(86_400).unwrap(),
+            Some("abc123".to_string())
+        );
+        assert_eq!(db.get_cached_client_id(0).unwrap(), None);
+
+        // Overwrite existing row (id = 1 constraint)
+        db.set_cached_client_id("xyz789").unwrap();
+        assert_eq!(
+            db.get_cached_client_id(86_400).unwrap(),
+            Some("xyz789".to_string())
+        );
+
+        // Simulate expired timestamp
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE client_id_cache SET fetched_at = ?1 WHERE id = 1",
+                params![now_unix_secs() - 90_000],
+            )
+            .unwrap();
+        }
+        assert_eq!(db.get_cached_client_id(86_400).unwrap(), None);
+
+        // Refresh and clear
+        db.set_cached_client_id("fresh_id").unwrap();
+        assert_eq!(
+            db.get_cached_client_id(86_400).unwrap(),
+            Some("fresh_id".to_string())
+        );
+        db.clear_cached_client_id().unwrap();
+        assert_eq!(db.get_cached_client_id(86_400).unwrap(), None);
+    }
+
+    #[test]
+    fn liked_tracks_toggle_and_ordering() {
+        let db = Db::open_in_memory().unwrap();
+        let t1 = sample_track(101, "First");
+        let t2 = sample_track(102, "Second");
+
+        assert!(!db.is_liked(t1.id).unwrap());
+        assert!(db.toggle_like(&t1).unwrap());
+        assert!(db.is_liked(t1.id).unwrap());
+
+        assert!(db.toggle_like(&t2).unwrap());
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE liked_tracks SET liked_at = 100 WHERE track_id = ?1",
+                params![t1.id as i64],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE liked_tracks SET liked_at = 200 WHERE track_id = ?1",
+                params![t2.id as i64],
+            )
+            .unwrap();
+        }
+
+        let listed = db.list_liked_tracks().unwrap();
+        assert_eq!(listed, vec![t2.clone(), t1.clone()]);
+
+        // Toggle off t2
+        assert!(!db.toggle_like(&t2).unwrap());
+        assert!(!db.is_liked(t2.id).unwrap());
+        assert_eq!(db.list_liked_tracks().unwrap(), vec![t1]);
+    }
+
+    #[test]
+    fn playlist_crud_and_cascade_delete() {
+        let db = Db::open_in_memory().unwrap();
+        let t1 = sample_track(1, "Alpha");
+        let t2 = sample_track(2, "Beta");
+
+        let p1 = db.create_playlist("Chill").unwrap();
+        let p2 = db.create_playlist("Focus").unwrap();
+
+        // Duplicate playlist name violates UNIQUE
+        assert!(db.create_playlist("Chill").is_err());
+
+        // Adding to non-existent playlist violates FOREIGN KEY
+        assert!(db.add_track_to_playlist(9999, &t1).is_err());
+
+        db.add_track_to_playlist(p1, &t1).unwrap();
+        db.add_track_to_playlist(p1, &t2).unwrap();
+
+        // Re-adding updates metadata without duplicating or changing order
+        let mut t1_updated = t1.clone();
+        t1_updated.title = "Alpha Remastered".to_string();
+        db.add_track_to_playlist(p1, &t1_updated).unwrap();
+
+        let tracks = db.get_playlist_tracks(p1).unwrap();
+        assert_eq!(tracks, vec![t1_updated.clone(), t2.clone()]);
+
+        let summaries = db.list_playlists().unwrap();
+        assert_eq!(
+            summaries,
+            vec![
+                PlaylistSummary {
+                    id: p1,
+                    name: "Chill".to_string(),
+                    track_count: 2,
+                },
+                PlaylistSummary {
+                    id: p2,
+                    name: "Focus".to_string(),
+                    track_count: 0,
+                },
+            ]
+        );
+
+        db.remove_track_from_playlist(p1, t1.id).unwrap();
+        assert_eq!(db.get_playlist_tracks(p1).unwrap(), vec![t2]);
+
+        // Cascade delete removes rows in playlist_tracks
+        db.delete_playlist(p1).unwrap();
+        assert!(db.get_playlist_tracks(p1).unwrap().is_empty());
+        let remaining_rows: i64 = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id = ?1",
+                params![p1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_rows, 0);
+        assert_eq!(db.list_playlists().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn play_history_ordering_and_limit() {
+        let db = Db::open_in_memory().unwrap();
+        let t1 = sample_track(10, "One");
+        let t2 = sample_track(20, "Two");
+
+        db.record_play(&t1).unwrap();
+        db.record_play(&t2).unwrap();
+        db.record_play(&t1).unwrap();
+
+        // Force distinct played_at for two entries and keep same played_at tiebreak on id
+        {
+            let conn = db.lock().unwrap();
+            conn.execute("UPDATE play_history SET played_at = 100 WHERE id = 1", [])
+                .unwrap();
+            conn.execute("UPDATE play_history SET played_at = 200 WHERE id = 2", [])
+                .unwrap();
+            conn.execute("UPDATE play_history SET played_at = 200 WHERE id = 3", [])
+                .unwrap();
+        }
+
+        let top_two = db.list_play_history(2).unwrap();
+        assert_eq!(top_two.len(), 2);
+        assert_eq!(top_two[0].id, 3);
+        assert_eq!(top_two[0].track_id, t1.id);
+        assert_eq!(top_two[1].id, 2);
+        assert_eq!(top_two[1].track_id, t2.id);
+
+        let all = db.list_play_history(10).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[2].id, 1);
+
+        assert!(db.list_play_history(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn settings_crossfade_and_volume() {
+        let db = Db::open_in_memory().unwrap();
+
+        assert_eq!(db.get_setting("theme").unwrap(), None);
+        assert_eq!(db.get_crossfade_ms().unwrap(), 3500);
+        assert!((db.get_volume().unwrap() - 1.0).abs() < f32::EPSILON);
+
+        db.set_setting("theme", "bong_warm").unwrap();
+        assert_eq!(db.get_setting("theme").unwrap(), Some("bong_warm".to_string()));
+        db.set_setting("theme", "m3e_tonal").unwrap();
+        assert_eq!(db.get_setting("theme").unwrap(), Some("m3e_tonal".to_string()));
+
+        db.set_crossfade_ms(4000).unwrap();
+        assert_eq!(db.get_crossfade_ms().unwrap(), 4000);
+
+        db.set_volume(0.65).unwrap();
+        assert!((db.get_volume().unwrap() - 0.65).abs() < f32::EPSILON);
+
+        // Clamping bounds
+        db.set_volume(1.5).unwrap();
+        assert!((db.get_volume().unwrap() - 1.0).abs() < f32::EPSILON);
+        db.set_volume(-0.2).unwrap();
+        assert!((db.get_volume().unwrap() - 0.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn settings_legacy_transition_style_is_ignored() {
+        let db = Db::open_in_memory().unwrap();
+        db.set_setting("transition_style", "equal_power_bass_swap")
+            .unwrap();
+        db.set_setting("transition_style", "invalid_legacy_value")
+            .unwrap();
+
+        assert_eq!(db.get_crossfade_ms().unwrap(), 3500);
+        assert!((db.get_volume().unwrap() - 1.0).abs() < f32::EPSILON);
+
+        db.set_crossfade_ms(4500).unwrap();
+        db.set_volume(0.75).unwrap();
+        assert_eq!(db.get_crossfade_ms().unwrap(), 4500);
+        assert!((db.get_volume().unwrap() - 0.75).abs() < f32::EPSILON);
+    }
+}
