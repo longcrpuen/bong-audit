@@ -10,6 +10,11 @@ use egui::{
 use crate::ui::arrive;
 use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb};
 use crate::ui::icons;
+use crate::ui::skeleton::{
+    render_horizontal_shelf, render_shelf_header, render_shelf_steppers,
+    render_skeleton_square_card_shelf, render_skeleton_track_grid, render_skeleton_track_rows,
+    shelf_is_overflowing,
+};
 use crate::ui::theme::{BongTheme, display_font_id};
 use crate::ui::track_row::{
     ViewsActions, apply_track_row_outcome, empty_box, render_compact_track_tile,
@@ -58,6 +63,7 @@ pub fn render_home_view(
     state: &AudioState,
     liked_ids: &HashSet<u64>,
     history: &[PlayHistoryEntry],
+    recent_loading: bool,
     home_recommendations: &[Track],
     home_recs_loading: bool,
     artwork: &mut ArtworkCache,
@@ -76,14 +82,6 @@ pub fn render_home_view(
             );
             ui.add_space(12.0);
 
-            // Section 1: Nghe gần đây (horizontal square-cover shelf, deduped up to 14)
-            ui.label(
-                RichText::new("Nghe gần đây")
-                    .font(display_font_id(18.0))
-                    .color(theme.on_surface),
-            );
-            ui.add_space(8.0);
-
             let mut seen_ids = HashSet::new();
             let deduped_recent: Vec<&PlayHistoryEntry> = history
                 .iter()
@@ -91,9 +89,21 @@ pub fn render_home_view(
                 .take(14)
                 .collect();
 
-            if deduped_recent.is_empty() {
+            // Section 1: Nghe gần đây (horizontal square-cover shelf, hidden scrollbar + < > steppers)
+            render_shelf_header(
+                ui,
+                theme,
+                "Nghe gần đây",
+                "home_recent_shelf",
+                !deduped_recent.is_empty(),
+            );
+            ui.add_space(8.0);
+
+            if recent_loading && deduped_recent.is_empty() {
+                render_skeleton_square_card_shelf(ui, theme, 156.0, 204.0, 148.0, 6);
+            } else if deduped_recent.is_empty() {
                 Frame::new()
-                    .fill(theme.surface_container_low)
+                    .fill(theme.panel_fill(theme.surface_container_low))
                     .corner_radius(CornerRadius::same(16))
                     .stroke(Stroke::NONE)
                     .inner_margin(Margin::same(18))
@@ -123,32 +133,29 @@ pub fn render_home_view(
                         });
                     });
             } else {
-                egui::ScrollArea::horizontal()
-                    .id_salt("home_recent_shelf")
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        let recent_since = arrive::group(ui, "home_recent_shelf_items");
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 12.0;
-                            for (idx, entry) in deduped_recent.iter().enumerate() {
-                                arrive::item(ui, recent_since, idx, 14.0, |ui| {
-                                    render_recent_square_card(
-                                        ui,
-                                        theme,
-                                        artwork,
-                                        entry,
-                                        active_id == Some(entry.track_id),
-                                        &mut actions,
-                                    );
-                                });
-                            }
-                        });
+                render_horizontal_shelf(ui, "home_recent_shelf", |ui| {
+                    let recent_since = arrive::group(ui, "home_recent_shelf_items");
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        for (idx, entry) in deduped_recent.iter().enumerate() {
+                            arrive::item(ui, recent_since, idx, 14.0, |ui| {
+                                render_recent_square_card(
+                                    ui,
+                                    theme,
+                                    artwork,
+                                    entry,
+                                    active_id == Some(entry.track_id),
+                                    &mut actions,
+                                );
+                            });
+                        }
                     });
+                });
             }
 
             ui.add_space(20.0);
 
-            // Section 2: Gợi ý theo vibe (borderless responsive grid)
+            // Section 2: Gợi ý theo vibe (borderless responsive grid + structured skeleton)
             ui.label(
                 RichText::new("Gợi ý theo vibe")
                     .font(display_font_id(18.0))
@@ -157,15 +164,7 @@ pub fn render_home_view(
             ui.add_space(8.0);
 
             if home_recs_loading && home_recommendations.is_empty() {
-                ui.horizontal(|ui| {
-                    let (dot_rect, _) = ui.allocate_exact_size(vec2(12.0, 16.0), Sense::hover());
-                    ui.painter().circle_filled(dot_rect.center(), 4.0, theme.primary);
-                    ui.label(
-                        RichText::new("Đang lấy gợi ý theo vibe...")
-                            .size(13.0)
-                            .color(theme.on_surface_variant),
-                    );
-                });
+                render_skeleton_track_grid(ui, theme, 3);
             } else if home_recommendations.is_empty() {
                 empty_box(
                     ui,
@@ -333,35 +332,45 @@ pub fn render_explore_view(
     let tracks = explore_state.current_tracks();
     let is_loading = explore_state.loading_vibe == Some(selected_vibe.id);
 
-    ui.label(
-        RichText::new("Khám phá")
-            .font(display_font_id(24.0))
-            .color(theme.on_surface),
-    );
+    let chips_shelf_id = "explore_vibe_chips_shelf";
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Khám phá")
+                .font(display_font_id(24.0))
+                .color(theme.on_surface),
+        );
+        if shelf_is_overflowing(ui.ctx(), chips_shelf_id) {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                render_shelf_steppers(ui, theme, chips_shelf_id);
+            });
+        }
+    });
     ui.add_space(8.0);
 
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        for vibe in EXPLORE_VIBES {
-            let selected = vibe.id == selected_vibe.id;
-            let fill = if selected {
-                theme.primary_container
-            } else {
-                theme.surface_container_high
-            };
-            let fg = if selected {
-                theme.on_primary_container
-            } else {
-                theme.on_surface_variant
-            };
-            let btn = egui::Button::new(RichText::new(vibe.label).size(13.0).color(fg))
-                .fill(fill)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(16));
-            if ui.add(btn).clicked() && !selected {
-                actions.select_explore_vibe = Some(vibe.id);
+    render_horizontal_shelf(ui, chips_shelf_id, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for vibe in EXPLORE_VIBES {
+                let selected = vibe.id == selected_vibe.id;
+                let fill = if selected {
+                    theme.primary_container
+                } else {
+                    theme.panel_fill(theme.surface_container_high)
+                };
+                let fg = if selected {
+                    theme.on_primary_container
+                } else {
+                    theme.on_surface_variant
+                };
+                let btn = egui::Button::new(RichText::new(vibe.label).size(13.0).color(fg))
+                    .fill(fill)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(16));
+                if ui.add(btn).clicked() && !selected {
+                    actions.select_explore_vibe = Some(vibe.id);
+                }
             }
-        }
+        });
     });
 
     render_error_banner(
@@ -406,15 +415,7 @@ pub fn render_explore_view(
     ui.add_space(6.0);
 
     if is_loading && tracks.is_empty() {
-        ui.horizontal(|ui| {
-            let (dot_rect, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
-            ui.painter().circle_filled(dot_rect.center(), 4.5, theme.primary);
-            ui.label(
-                RichText::new("Đang tải nhạc theo vibe...")
-                    .size(13.0)
-                    .color(theme.on_surface_variant),
-            );
-        });
+        render_skeleton_track_rows(ui, theme, 8);
     } else {
         let scroll_id = format!("bong_explore_{}", selected_vibe.id);
         render_track_list(
@@ -539,8 +540,20 @@ mod tests {
                     &state,
                     &liked,
                     &history,
+                    false,
                     &recs,
                     false,
+                    &mut artwork,
+                );
+                let _ = render_home_view(
+                    ui,
+                    &theme,
+                    &state,
+                    &liked,
+                    &[],
+                    true,
+                    &[],
+                    true,
                     &mut artwork,
                 );
                 let _ = render_explore_view(ui, &theme, &state, &explore, &liked, &mut artwork);

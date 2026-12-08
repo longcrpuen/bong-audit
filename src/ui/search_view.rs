@@ -11,6 +11,10 @@ use crate::ui::arrive;
 use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb};
 use crate::ui::format_duration_ms;
 use crate::ui::icons;
+use crate::ui::skeleton::{
+    render_horizontal_shelf, render_shelf_header, render_skeleton_track_rows,
+    render_skeleton_unified_search,
+};
 use crate::ui::theme::{BongTheme, display_font_id};
 use crate::ui::track_row::{
     ViewsActions, empty_box, format_compact_count, paint_artwork_play_overlay,
@@ -87,6 +91,7 @@ pub fn render_search_view(
     theme: &BongTheme,
     state: &AudioState,
     search_state: &SearchState,
+    is_searching: bool,
     liked_ids: &HashSet<u64>,
     artwork: &mut ArtworkCache,
     status_msg: &str,
@@ -112,6 +117,10 @@ pub fn render_search_view(
 
     let results = &search_state.results;
     let active_id = state.active_track.as_ref().map(|t| t.id);
+    let is_all_empty = results.top_track.is_none()
+        && results.tracks.is_empty()
+        && results.artists.is_empty()
+        && results.playlists.is_empty();
 
     egui::ScrollArea::vertical()
         .id_salt("bong_unified_search_scroll")
@@ -123,15 +132,17 @@ pub fn render_search_view(
                         .font(display_font_id(24.0))
                         .color(theme.on_surface),
                 );
-                ui.add_space(6.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(status_msg)
-                            .size(13.0)
-                            .color(theme.on_surface_variant),
-                    )
-                    .truncate(),
-                );
+                if !(is_searching && is_all_empty) {
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(status_msg)
+                                .size(13.0)
+                                .color(theme.on_surface_variant),
+                        )
+                        .truncate(),
+                    );
+                }
                 if !results.tracks.is_empty() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icons::pill_icon_button(
@@ -155,16 +166,16 @@ pub fn render_search_view(
             render_error_banner(ui, theme, error_msg, has_dismissable_error, &mut actions);
             ui.add_space(10.0);
 
-            let is_all_empty = results.top_track.is_none()
-                && results.tracks.is_empty()
-                && results.artists.is_empty()
-                && results.playlists.is_empty();
             if is_all_empty {
-                empty_box(
-                    ui,
-                    theme,
-                    "Nhập từ khóa hoặc dán link SoundCloud để tìm bài hát, nghệ sĩ và playlist.",
-                );
+                if is_searching {
+                    render_skeleton_unified_search(ui, theme);
+                } else {
+                    empty_box(
+                        ui,
+                        theme,
+                        "Nhập từ khóa hoặc dán link SoundCloud để tìm bài hát, nghệ sĩ và playlist.",
+                    );
+                }
                 return;
             }
 
@@ -252,24 +263,22 @@ pub fn render_search_view(
                 ui.add_space(18.0);
             }
 
-            // Section 2: Nghệ sĩ horizontal shelf
+            // Section 2: Nghệ sĩ horizontal shelf (hidden scrollbar + < > steppers)
             if !results.artists.is_empty() {
-                ui.label(
-                    RichText::new("Nghệ sĩ")
-                        .font(display_font_id(18.0))
-                        .color(theme.on_surface),
-                );
+                render_shelf_header(ui, theme, "Nghệ sĩ", "search_artists_shelf", true);
                 ui.add_space(8.0);
                 render_artists_shelf(ui, theme, &results.artists, artwork, &mut actions);
                 ui.add_space(18.0);
             }
 
-            // Section 3: Album & Playlist horizontal shelf
+            // Section 3: Album & Playlist horizontal shelf (hidden scrollbar + < > steppers)
             if !results.playlists.is_empty() {
-                ui.label(
-                    RichText::new("Album & Playlist")
-                        .font(display_font_id(18.0))
-                        .color(theme.on_surface),
+                render_shelf_header(
+                    ui,
+                    theme,
+                    "Album & Playlist",
+                    "search_playlists_shelf",
+                    true,
                 );
                 ui.add_space(8.0);
                 render_playlists_shelf(ui, theme, &results.playlists, artwork, &mut actions);
@@ -331,9 +340,9 @@ fn render_top_result_section(
     let bg = if is_active {
         theme.primary_container.gamma_multiply(0.55)
     } else if pointer_in {
-        theme.surface_container_high
+        theme.panel_fill(theme.surface_container_high)
     } else {
-        theme.surface_container
+        theme.panel_fill(theme.surface_container)
     };
     ui.painter()
         .rect_filled(card_rect, CornerRadius::same(18), bg);
@@ -503,11 +512,8 @@ fn render_artists_shelf(
     artwork: &mut ArtworkCache,
     actions: &mut ViewsActions,
 ) {
-    egui::ScrollArea::horizontal()
-        .id_salt("search_artists_shelf")
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            let since = arrive::group(ui, "search_artists_shelf_items");
+    render_horizontal_shelf(ui, "search_artists_shelf", |ui| {
+        let since = arrive::group(ui, "search_artists_shelf_items");
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 for (idx, artist) in artists.iter().enumerate() {
@@ -592,11 +598,8 @@ fn render_playlists_shelf(
     artwork: &mut ArtworkCache,
     actions: &mut ViewsActions,
 ) {
-    egui::ScrollArea::horizontal()
-        .id_salt("search_playlists_shelf")
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            let since = arrive::group(ui, "search_playlists_shelf_items");
+    render_horizontal_shelf(ui, "search_playlists_shelf", |ui| {
+        let since = arrive::group(ui, "search_playlists_shelf_items");
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 for (idx, pl) in playlists.iter().enumerate() {
@@ -733,7 +736,7 @@ fn render_search_detail(
         } => {
             arrive::item(ui, hdr_since, 0, 16.0, |ui| {
                 Frame::new()
-                    .fill(theme.surface_container)
+                    .fill(theme.panel_fill(theme.surface_container))
                     .corner_radius(CornerRadius::same(18))
                     .stroke(Stroke::NONE)
                     .inner_margin(Margin::same(16))
@@ -808,7 +811,7 @@ fn render_search_detail(
         } => {
             arrive::item(ui, hdr_since, 0, 16.0, |ui| {
                 Frame::new()
-                    .fill(theme.surface_container)
+                    .fill(theme.panel_fill(theme.surface_container))
                     .corner_radius(CornerRadius::same(18))
                     .stroke(Stroke::NONE)
                     .inner_margin(Margin::same(16))
@@ -890,15 +893,7 @@ fn render_search_detail(
 
     ui.add_space(8.0);
     if is_loading {
-        ui.horizontal(|ui| {
-            let (dot_rect, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
-            ui.painter().circle_filled(dot_rect.center(), 4.5, theme.primary);
-            ui.label(
-                RichText::new("Đang tải danh sách bài hát...")
-                    .size(13.0)
-                    .color(theme.on_surface_variant),
-            );
-        });
+        render_skeleton_track_rows(ui, theme, 7);
     } else {
         render_track_list(
             ui,
@@ -1034,7 +1029,20 @@ mod tests {
                     ui,
                     &theme,
                     &state,
+                    &SearchState::default(),
+                    true,
+                    &liked,
+                    &mut artwork,
+                    "",
+                    None,
+                    false,
+                );
+                let _ = render_search_view(
+                    ui,
+                    &theme,
+                    &state,
                     &search,
+                    false,
                     &liked,
                     &mut artwork,
                     "7 kết quả",
@@ -1047,6 +1055,7 @@ mod tests {
                     &theme,
                     &state,
                     &search,
+                    true,
                     &liked,
                     &mut artwork,
                     "",

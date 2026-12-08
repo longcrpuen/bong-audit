@@ -7,11 +7,14 @@ use egui::{
 use winit::window::ResizeDirection;
 
 use crate::ui::icons;
-use crate::ui::search_bar::{SearchBarAction, SearchBarState, render_search_bar};
+use crate::ui::search_bar::{
+    SEARCH_PILL_MAX_WIDTH, SEARCH_PILL_MIN_WIDTH, SearchBarAction, SearchBarState,
+    render_search_bar,
+};
 use crate::ui::theme::{BongTheme, display_font_id};
 use crate::ui::{MascotSlots, NavDestination, WindowActions};
 
-const TOP_BAR_HEIGHT: f32 = 40.0;
+pub const TOP_BAR_HEIGHT: f32 = 58.0;
 const NOTCH_H: f32 = 32.0;
 const NOTCH_BTN_W: f32 = 30.0;
 const NOTCH_BTN_H: f32 = 24.0;
@@ -230,7 +233,7 @@ pub fn render_top_bar(
                 .fill(theme.panel_fill(theme.surface))
                 .stroke(Stroke::NONE)
                 .inner_margin(Margin {
-                    left: 12,
+                    left: 14,
                     right: 0,
                     top: 0,
                     bottom: 0,
@@ -253,28 +256,27 @@ pub fn render_top_bar(
                 pos2(notch_left, screen.top()),
                 pos2(screen.right(), snap_scalar(screen.top() + NOTCH_H)),
             );
+            let content_right = (notch_body.left() - NOTCH_FLARE - 16.0).max(panel_rect.left());
             let content_rect = Rect::from_min_max(
                 panel_rect.min,
-                pos2(
-                    (notch_body.left() - NOTCH_FLARE - 8.0).max(panel_rect.left()),
-                    panel_rect.bottom(),
-                ),
+                pos2(content_right, panel_rect.bottom()),
             );
-            let search_w = (panel_rect.width() * 0.40).clamp(220.0, 440.0);
 
             ui.scope_builder(
                 UiBuilder::new()
                     .max_rect(content_rect)
                     .layout(Layout::left_to_right(Align::Center)),
                 |ui| {
-                    // Hamburger toggle for 64px <-> 200px nav rail
+                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                    // Hamburger toggle for 64px <-> 200px nav rail (centered on 32px collapsed rail axis)
                     let (menu_rect, menu_resp) =
-                        ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+                        ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
                     if menu_resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         ui.painter().circle_filled(
                             menu_rect.center(),
-                            15.0,
+                            17.0,
                             theme.secondary_container,
                         );
                     }
@@ -287,7 +289,7 @@ pub fn render_top_bar(
                     icons::paint_hamburger_icon(
                         ui.painter(),
                         menu_rect.center(),
-                        16.0,
+                        17.0,
                         open_t,
                         theme.on_surface,
                     );
@@ -301,7 +303,7 @@ pub fn render_top_bar(
                         ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
                     mascot_slots.top_left_rect = Some(slot_rect);
 
-                    let title_font = display_font_id(17.0);
+                    let title_font = display_font_id(18.0);
                     let title_w = ui
                         .painter()
                         .layout_no_wrap("Bông".to_owned(), title_font.clone(), theme.on_surface)
@@ -309,12 +311,12 @@ pub fn render_top_bar(
                         .x
                         .ceil();
                     let (title_rect, title_resp) =
-                        ui.allocate_exact_size(vec2(title_w, 30.0), Sense::click());
+                        ui.allocate_exact_size(vec2(title_w, 34.0), Sense::click());
                     if title_resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
                     ui.painter().text(
-                        pos2(title_rect.left(), title_rect.center().y - 1.25),
+                        pos2(title_rect.left(), title_rect.center().y - 1.0),
                         egui::Align2::LEFT_CENTER,
                         "Bông",
                         title_font,
@@ -324,15 +326,23 @@ pub fn render_top_bar(
                         go_home = true;
                     }
 
-                    // Flexible left drag spacer
-                    let side_drag_w = ((panel_rect.width() - search_w - 300.0) * 0.45).max(8.0);
+                    // Keep clear separation from the 200px left Nav Rail and the right window notch.
+                    let cursor_x = ui.cursor().min.x;
+                    let min_search_left = (screen.left() + 220.0).max(cursor_x + 20.0);
+                    let max_fit_w = (content_rect.right() - min_search_left - 16.0).max(160.0);
+                    let search_w = (screen.width() * 0.44)
+                        .clamp(SEARCH_PILL_MIN_WIDTH, SEARCH_PILL_MAX_WIDTH)
+                        .min(max_fit_w);
+                    let extra_space = (content_rect.right() - min_search_left - search_w).max(0.0);
+                    let side_drag_w =
+                        ((min_search_left - cursor_x).max(12.0) + extra_space * 0.35).max(12.0);
                     let (_, drag_left) = ui.allocate_exact_size(
                         vec2(side_drag_w, TOP_BAR_HEIGHT),
                         Sense::click_and_drag(),
                     );
                     handle_drag_response(&drag_left, actions);
 
-                    // Search pill bar + dropdown
+                    // Search pill bar (height 40px, radius 20px, width 360..=520px) + dropdown
                     let (act, deb) =
                         render_search_bar(ui, ctx, theme, search_state, is_searching, search_w);
                     search_action = act;
@@ -347,6 +357,20 @@ pub fn render_top_bar(
                     handle_drag_response(&drag_right, actions);
                 },
             );
+
+            // Window-drag strip directly beneath the 32px top-right notch inside the 58px header.
+            if panel_rect.bottom() > notch_body.bottom() + 1.0 {
+                let under_notch = Rect::from_min_max(
+                    pos2(content_right, notch_body.bottom()),
+                    pos2(screen.right(), panel_rect.bottom()),
+                );
+                let drag_under = ui.interact(
+                    under_notch,
+                    ui.make_persistent_id("bong_top_bar_under_notch_drag"),
+                    Sense::click_and_drag(),
+                );
+                handle_drag_response(&drag_under, actions);
+            }
 
             // Flush top-right window control notch + 12-segment concave top-left fillet.
             let notch_fill = theme.panel_fill(theme.surface_container);

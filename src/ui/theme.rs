@@ -142,8 +142,8 @@ impl BongTheme {
             on_primary_container: hct_tone_color(hue, accent_chroma * 0.90, 90.0),
             secondary_container: hct_tone_color(hue, secondary_chroma, 26.0),
             on_secondary_container: hct_tone_color(hue, secondary_chroma * 0.85, 89.0),
-            on_surface: hct_tone_color(hue, neutral_chroma * 0.6, 91.0),
-            on_surface_variant: hct_tone_color(hue, neutral_chroma * 0.9, 75.0),
+            on_surface: hct_tone_color(hue, neutral_chroma * 0.6, 92.0),
+            on_surface_variant: hct_tone_color(hue, neutral_chroma * 0.85, 80.0),
             error: Color32::from_rgb(0xFF, 0xB4, 0xAB),
             error_container: Color32::from_rgb(0x78, 0x1D, 0x1D),
         }
@@ -151,7 +151,14 @@ impl BongTheme {
 
     pub fn surface_fill_alpha(&self) -> u8 {
         match self.preset {
-            ThemePreset::LinuxRice => 214,
+            ThemePreset::LinuxRice => 176,
+            ThemePreset::BongWarm | ThemePreset::M3eTonal => 255,
+        }
+    }
+
+    pub fn central_fill_alpha(&self) -> u8 {
+        match self.preset {
+            ThemePreset::LinuxRice => 146,
             ThemePreset::BongWarm | ThemePreset::M3eTonal => 255,
         }
     }
@@ -162,6 +169,20 @@ impl BongTheme {
             base
         } else {
             Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a)
+        }
+    }
+
+    pub fn central_panel_fill(&self) -> Color32 {
+        let a = self.central_fill_alpha();
+        if a == 255 {
+            self.surface
+        } else {
+            Color32::from_rgba_unmultiplied(
+                self.surface.r(),
+                self.surface.g(),
+                self.surface.b(),
+                a,
+            )
         }
     }
 
@@ -329,8 +350,15 @@ pub struct WallpaperBackdrop {
 }
 
 impl WallpaperBackdrop {
+    pub const SCRIM_COLOR: Color32 = Color32::from_rgba_premultiplied(3, 4, 6, 108);
+
     pub fn has_texture(&self) -> bool {
         self.texture.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn texture_id(&self) -> Option<egui::TextureId> {
+        self.texture.as_ref().map(TextureHandle::id)
     }
 
     /// Drops the GPU texture when switching away from `Linux Rice` to preserve idle RAM.
@@ -359,7 +387,8 @@ impl WallpaperBackdrop {
         seed
     }
 
-    /// Paints the pre-baked backdrop across the full viewport behind panels.
+    /// Paints the pre-baked backdrop + balanced dark readability scrim strictly on
+    /// `egui::LayerId::background()` (`Order::Background`), underneath all `egui` panels/areas.
     pub fn paint(&self, ctx: &egui::Context) {
         let Some(ref tex) = self.texture else {
             return;
@@ -381,9 +410,10 @@ impl WallpaperBackdrop {
             Rect::from_min_max(pos2(pad, 0.0), pos2(1.0 - pad, 1.0))
         };
 
-        let layer = egui::LayerId::new(Order::Background, egui::Id::new("bong_wallpaper_bg"));
-        let painter = ctx.layer_painter(layer);
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        debug_assert_eq!(painter.layer_id().order, Order::Background);
         painter.image(tex.id(), screen, uv, Color32::WHITE);
+        painter.rect_filled(screen, CornerRadius::ZERO, Self::SCRIM_COLOR);
     }
 }
 
@@ -397,7 +427,7 @@ fn prebake_wallpaper_image(path: Option<&str>) -> (ColorImage, [u8; 3]) {
             let buf = rgba.as_mut();
             let seed = extract_dominant_seed_rgb(buf);
             box_blur_rgba_2pass(buf, w, h, 8);
-            dim_rgba(buf, 0.42);
+            dim_rgba(buf, 0.56);
             return (ColorImage::from_rgba_unmultiplied([w, h], buf), seed);
         }
     }
@@ -410,11 +440,11 @@ fn prebake_wallpaper_image(path: Option<&str>) -> (ColorImage, [u8; 3]) {
         let fy = y as f32 / h as f32;
         for x in 0..w {
             let fx = x as f32 / w as f32;
-            let glow_a = (1.0 - ((fx - 0.24).hypot(fy - 0.26) * 1.45)).clamp(0.0, 1.0);
-            let glow_b = (1.0 - ((fx - 0.78).hypot(fy - 0.72) * 1.35)).clamp(0.0, 1.0);
-            let r = (12.0 + glow_a * 28.0 + glow_b * 46.0).clamp(0.0, 255.0) as u8;
-            let g = (17.0 + glow_a * 56.0 + glow_b * 34.0).clamp(0.0, 255.0) as u8;
-            let b = (26.0 + glow_a * 78.0 + glow_b * 68.0).clamp(0.0, 255.0) as u8;
+            let glow_a = (1.0 - ((fx - 0.24).hypot(fy - 0.26) * 1.38)).clamp(0.0, 1.0);
+            let glow_b = (1.0 - ((fx - 0.78).hypot(fy - 0.72) * 1.28)).clamp(0.0, 1.0);
+            let r = (14.0 + glow_a * 38.0 + glow_b * 64.0).clamp(0.0, 255.0) as u8;
+            let g = (20.0 + glow_a * 82.0 + glow_b * 48.0).clamp(0.0, 255.0) as u8;
+            let b = (32.0 + glow_a * 124.0 + glow_b * 96.0).clamp(0.0, 255.0) as u8;
             let idx = (y * w + x) * 4;
             pixels[idx] = r;
             pixels[idx + 1] = g;
@@ -752,10 +782,181 @@ mod tests {
         let warm_seed = BongTheme::linux_rice_from_seed([0xE0, 0x5A, 0x38]);
         let cool_seed = BongTheme::linux_rice_from_seed([0x38, 0xA8, 0xE8]);
         assert_ne!(warm_seed.primary, cool_seed.primary);
-        assert_eq!(warm_seed.surface_fill_alpha(), 214);
+        assert_eq!(warm_seed.surface_fill_alpha(), 176);
+        assert_eq!(warm_seed.central_fill_alpha(), 146);
         assert_eq!(
             BongTheme::from_preset(ThemePreset::M3eTonal).surface_fill_alpha(),
             255
+        );
+    }
+
+    fn srgb_channel_luminance(c: u8) -> f32 {
+        let v = f32::from(c) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance(color: Color32) -> f32 {
+        0.2126 * srgb_channel_luminance(color.r())
+            + 0.7152 * srgb_channel_luminance(color.g())
+            + 0.0722 * srgb_channel_luminance(color.b())
+    }
+
+    fn blend_premultiplied_over(src: Color32, dst: Color32) -> Color32 {
+        let inv_a = 1.0 - (f32::from(src.a()) / 255.0);
+        Color32::from_rgb(
+            (f32::from(src.r()) + f32::from(dst.r()) * inv_a)
+                .round()
+                .clamp(0.0, 255.0) as u8,
+            (f32::from(src.g()) + f32::from(dst.g()) * inv_a)
+                .round()
+                .clamp(0.0, 255.0) as u8,
+            (f32::from(src.b()) + f32::from(dst.b()) * inv_a)
+                .round()
+                .clamp(0.0, 255.0) as u8,
+        )
+    }
+
+    fn wcag_contrast(fg: Color32, bg: Color32) -> f32 {
+        let l1 = relative_luminance(fg);
+        let l2 = relative_luminance(bg);
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
+
+    #[test]
+    fn linux_rice_backdrop_paints_on_background_layer_underneath_all_panels_with_wcag_contrast() {
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let mut backdrop = WallpaperBackdrop::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let mut theme = BongTheme::from_preset(ThemePreset::LinuxRice);
+        let mut switch_back_clicked = false;
+        let mut btn_rect = Rect::NOTHING;
+
+        // Pass 1: paint LinuxRice backdrop, then TopBottomPanel, SidePanel, and CentralPanel.
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let seed = backdrop.ensure_loaded(ctx, None);
+                theme = BongTheme::linux_rice_from_seed(seed);
+                theme.apply(ctx);
+                backdrop.paint(ctx);
+
+                // Strictly LayerId::background() holds the 2 backdrop shapes (image + scrim)
+                // and zero extra background layers exist.
+                let bg_has_backdrop = ctx.graphics(|g| {
+                    g.get(egui::LayerId::background())
+                        .is_some_and(|list| !list.is_empty())
+                });
+                assert!(
+                    bg_has_backdrop,
+                    "WallpaperBackdrop must strictly emit image + scrim onto LayerId::background()"
+                );
+                let non_bg_layers: Vec<egui::LayerId> = ctx.memory(|m| {
+                    m.layer_ids()
+                        .filter(|id| *id != egui::LayerId::background())
+                        .collect()
+                });
+                assert!(
+                    non_bg_layers.is_empty(),
+                    "WallpaperBackdrop must not register a secondary LayerId: {non_bg_layers:?}"
+                );
+
+                egui::TopBottomPanel::top("test_rice_top")
+                    .frame(egui::Frame::new().fill(theme.panel_fill(theme.surface)))
+                    .show(ctx, |ui| {
+                        ui.label("Header");
+                    });
+                egui::SidePanel::left("test_rice_rail")
+                    .frame(egui::Frame::new().fill(theme.panel_fill(theme.surface_container_low)))
+                    .show(ctx, |ui| {
+                        ui.label("Cài đặt");
+                    });
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(theme.central_panel_fill()))
+                    .show(ctx, |ui| {
+                        let resp = ui.button("Bông Warm");
+                        btn_rect = resp.rect;
+                        if resp.clicked() {
+                            switch_back_clicked = true;
+                        }
+                    });
+            },
+        );
+
+        let tex_id = backdrop.texture_id().expect("backdrop texture loaded");
+        let backdrop_idx = out
+            .shapes
+            .iter()
+            .position(|cs| matches!(&cs.shape, egui::Shape::Mesh(m) if m.texture_id == tex_id))
+            .expect("backdrop texture mesh must be emitted");
+        assert_eq!(
+            backdrop_idx, 0,
+            "backdrop texture mesh must be shape 0 underneath every panel and widget"
+        );
+        assert!(
+            matches!(
+                &out.shapes[1].shape,
+                egui::Shape::Rect(r) if r.fill == WallpaperBackdrop::SCRIM_COLOR
+            ),
+            "dark readability scrim must immediately follow backdrop at shape 1"
+        );
+        assert!(
+            out.shapes.len() > 6,
+            "all panel frames and foreground widgets must emit shapes on top of backdrop"
+        );
+
+        // Verify semi-transparent panel fills and >= 4.5:1 WCAG contrast even over bright wallpaper.
+        assert!(theme.central_panel_fill().a() < 255);
+        assert!(theme.panel_fill(theme.surface_container_low).a() < 255);
+        let brightest_prebaked_bg = Color32::from_rgb(143, 143, 143); // pure white dimmed by 0.56
+        let scrimmed_bg = blend_premultiplied_over(WallpaperBackdrop::SCRIM_COLOR, brightest_prebaked_bg);
+        let panel_bg = blend_premultiplied_over(theme.central_panel_fill(), scrimmed_bg);
+        assert!(wcag_contrast(theme.on_surface, scrimmed_bg) >= 4.5);
+        assert!(wcag_contrast(theme.on_surface_variant, panel_bg) >= 4.5);
+
+        // Pass 2: click the foreground button inside CentralPanel to prove zero hit-test occlusion.
+        let click_pos = btn_rect.center();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                backdrop.paint(ctx);
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(theme.central_panel_fill()))
+                    .show(ctx, |ui| {
+                        if ui.button("Bông Warm").clicked() {
+                            switch_back_clicked = true;
+                        }
+                    });
+            },
+        );
+        assert!(
+            switch_back_clicked,
+            "foreground controls must remain 100% interactive on top of LinuxRice backdrop"
         );
     }
 

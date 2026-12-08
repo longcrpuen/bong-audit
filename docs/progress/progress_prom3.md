@@ -44,3 +44,34 @@
   - Checkpoints: A `PrivateWS=1.1 MB`, B `PrivateWS=1.8 MB`, C `PrivateWS=22.8 MB` (`font+SMTC delta=+0.2 MB`)
   - **4s–5s Clean Idle**: **`PrivateWS=30.01 MiB`**, `WS=70.05 MiB`, `Commit=54.76 MiB`, **`CPU_4s=0%`, `CPU_5s=0%`, `TotalCpuDelta_4_5=0s`**
 - **Commit hash**: `5f97a2f` (implementation on `feat/wave3-ui-rewrite`)
+
+---
+
+## Post-Wave 3 Critical Fix & UI Polish (`Linux Rice` + `ytm-rs` Parity)
+
+### Root-Cause Audit — `Linux Rice` Blank Screen Occlusion
+- **Root Cause**: `WallpaperBackdrop::paint` in `src/ui/theme.rs` previously created a custom `egui::LayerId::new(Order::Background, egui::Id::new("bong_wallpaper_bg"))`. Because `egui` panels (`TopBottomPanel`, `SidePanel`, `CentralPanel`) all paint onto `egui::LayerId::background()` (which `egui::Context::begin_pass` registers first in `Order::Background`), registering a second `Order::Background` layer during `BongApp::update` appended `"bong_wallpaper_bg"` *after* `LayerId::background()`. At `end_pass`, its opaque (`alpha = 255`) full-viewport quad composited **on top of** all panels, leaving only the dark aurora gradient visible—and persisting `"theme_preset" = "linux_rice"` in SQLite reproduced the blank screen across restarts.
+- **Fix**:
+  - Updated `WallpaperBackdrop::paint` (`src/ui/theme.rs`) to draw strictly onto `ctx.layer_painter(egui::LayerId::background())` (`Order::Background`) before any panel runs, followed immediately by `WallpaperBackdrop::SCRIM_COLOR` (`>= 4.5:1` WCAG text contrast even over pure-white custom wallpapers).
+  - Tuned `LinuxRice` semi-transparent panel fills (`surface_fill_alpha = 176`, `central_fill_alpha = 146` via `BongTheme::central_panel_fill`) across `TopBottomPanel`, `SidePanel`, `CentralPanel`, and cards (`src/ui/theme.rs`, `src/app.rs`, `src/ui/home_explore.rs`, `src/ui/search_view.rs`, `src/ui/track_row.rs`) so the blurred Matugen HCT backdrop glows cleanly *behind* the UI while `Cài đặt` and all controls remain 100% visible and interactive.
+  - Added regression unit tests `linux_rice_backdrop_paints_on_background_layer_underneath_all_panels_with_wcag_contrast` (`src/ui/theme.rs`) and `linux_rice_theme_renders_all_panels_above_backdrop_and_stays_zero_hz_idle` (`src/app.rs`).
+
+### UI Polish Upgrades (`ytm-rs` Parity)
+1. **Top Search Header & Pill Proportions (`src/ui/shell.rs`, `src/ui/search_bar.rs`, `src/app.rs`)**:
+   - Increased `TOP_BAR_HEIGHT` from `40.0` to `58.0px` (unified single constant imported by `src/app.rs`), vertically centering the `36x36` vector hamburger, `34x34` `MascotSlots::top_left_rect`, and `"Bông"` wordmark, plus a drag strip beneath the `32px` top-right notch.
+   - Enlarged search pill to `height: 40.0`, `CornerRadius::same(20)`, `min_width: 360.0`, `max_width: 520.0` with `16x8` internal padding, `18x18` focus-aware vector magnifying glass, `24x24` hover-pill clear button, and guaranteed clearance from both the `200px` left Nav Rail and the right `ytm-rs` window notch (`search_bar_pill_matches_ytm_rs_40px_proportions_inside_58px_header` test).
+2. **Horizontal Shelves: Hidden Scrollbars + Drag-to-Scroll + `< >` Steppers (`src/ui/icons.rs`, `src/ui/skeleton.rs`, `src/ui/home_explore.rs`, `src/ui/search_view.rs`)**:
+   - Added `paint_chevron_left_right_icon`, `render_shelf_header`, `render_shelf_steppers`, and `render_horizontal_shelf` with `ScrollBarVisibility::AlwaysHidden` and `drag_to_scroll(true)` across `Nghe gần đây`, `Nghệ sĩ`, `Album & Playlist`, and overflowing `Khám phá` vibe chips.
+   - Exponential smooth step-scrolling cancels immediately on manual drag/wheel and stops requesting repaints once settled (`0 Hz` idle verified by `horizontal_shelf_steppers_scroll_smoothly_and_settle_to_zero_hz`).
+3. **Structured Skeleton Loading Placeholders (`src/ui/skeleton.rs`, `src/ui/home_explore.rs`, `src/ui/search_view.rs`, `src/app.rs`)**:
+   - Replaced plain `"Đang tải..."` / `"Đang lấy..."` text states across `Trang chủ` (`Nghe gần đây` square-card shelf, `Gợi ý theo vibe` 1/2/3-column `56px` track grid), `Khám phá` (`54px` track rows), `Tìm kiếm` (`search_all` Top Result hero + featured rows + circular `96x96` `Nghệ sĩ` avatars + square `Album & Playlist` cards), and Artist/Playlist detail views with pure-Painter tonal shimmer skeletons.
+   - Shimmer schedules `33ms` repaints strictly while `is_loading == true` and emits zero repaints once loaded (`skeleton_placeholders_pulse_only_while_loading_and_stop_at_zero_hz`).
+
+### Post-Fix Verification Log
+- **Static audits**: `0` non-test `.unwrap()` in `src/ui/`, `src/app.rs`, `src/main.rs`; `0` rendered Unicode icon/tofu glyphs; `0` plain `"Đang tải..."` view strings.
+- **`cargo test`**: **PASS** (**103 passed; 0 failed; 0 ignored** — `src/lib.rs`: 61 passed; `src/main.rs`: 42 passed).
+- **`cargo clippy --all-targets -- -D warnings`**: **PASS** (exit 0, 0 warnings).
+- **`cargo build --release`**: **PASS** (exit 0, `target\release\bong.exe` = `9,926,656` bytes / `9.47 MiB`).
+- **Live Windows 11 Release Smoke Probe (`target\release\bong.exe`, 4s–5s idle + `PW_RENDERFULLCONTENT` capture)**:
+  - `Bông Warm` Default: **`PrivateWS = 29.89 MiB`**, `WS = 69.88 MiB`, `Commit = 54.62 MiB`, **`CpuDelta_4_5s = 0.0000s` (`0%` CPU)**.
+  - `Linux Rice` Active (`theme_preset = 'linux_rice'` in SQLite): **`PrivateWS = 31.58 MiB`**, `WS = 71.59 MiB`, `Commit = 56.56 MiB`, **`CpuDelta_4_5s = 0.0000s` (`0%` CPU)**; live D3D11 window capture confirmed aurora backdrop (`206,886` tinted samples) visibly behind translucent panels with crisp foreground glyphs across Header (`551`), Nav Rail (`457`), Central (`1,828`), and Player Bar.

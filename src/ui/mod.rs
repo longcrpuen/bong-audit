@@ -8,6 +8,7 @@ pub mod search_bar;
 pub mod search_view;
 pub mod settings_view;
 pub mod shell;
+pub mod skeleton;
 pub mod theme;
 pub mod track_row;
 pub mod views;

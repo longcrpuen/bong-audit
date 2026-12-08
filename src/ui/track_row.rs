@@ -65,7 +65,7 @@ pub fn format_compact_count(n: u64) -> String {
 
 pub fn empty_box(ui: &mut egui::Ui, theme: &BongTheme, msg: &str) {
     Frame::new()
-        .fill(theme.surface_container_low)
+        .fill(theme.panel_fill(theme.surface_container_low))
         .corner_radius(CornerRadius::same(16))
         .stroke(Stroke::NONE)
         .inner_margin(Margin::same(18))

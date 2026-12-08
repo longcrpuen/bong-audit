@@ -26,7 +26,9 @@ use crate::ui::search_bar::{
     SEARCH_DEBOUNCE_MS, SearchBarAction, SearchBarState, looks_like_soundcloud_url,
 };
 use crate::ui::settings_view::render_settings_view;
-use crate::ui::shell::{handle_edge_resize_hit_targets, render_nav_rail, render_top_bar};
+use crate::ui::shell::{
+    TOP_BAR_HEIGHT, handle_edge_resize_hit_targets, render_nav_rail, render_top_bar,
+};
 use crate::ui::theme::{BongTheme, ThemePreset, WallpaperBackdrop};
 use crate::ui::views::{
     ExploreState, SearchDetailView, SearchState, ViewsActions, render_explore_view,
@@ -41,7 +43,6 @@ const AUTOCOMPLETE_LIMIT: usize = 7;
 const RAIL_ANIM_SECS: f32 = 0.18;
 const RAIL_COLLAPSED_W: f32 = 64.0;
 const RAIL_EXPANDED_W: f32 = 200.0;
-const TOP_BAR_HEIGHT: f32 = 40.0;
 const PLAYER_BAR_HEIGHT: f32 = 78.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1427,7 +1428,7 @@ impl BongApp {
         let view_actions = egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(self.theme.panel_fill(self.theme.surface))
+                    .fill(self.theme.central_panel_fill())
                     .stroke(egui::Stroke::NONE)
                     .inner_margin(egui::Margin::symmetric(20, 14)),
             )
@@ -1438,6 +1439,7 @@ impl BongApp {
                     &state,
                     &self.liked_ids,
                     &self.history,
+                    false,
                     &self.home_recommendations,
                     self.home_recs_loading,
                     &mut self.artwork,
@@ -1458,6 +1460,7 @@ impl BongApp {
                         &self.theme,
                         &state,
                         &self.search_state,
+                        self.is_searching,
                         &self.liked_ids,
                         &mut self.artwork,
                         &self.status_msg,
@@ -2197,5 +2200,72 @@ mod tests {
             Duration::MAX,
             "idle egui context must stay at 0 Hz (Duration::MAX)"
         );
+    }
+
+    #[test]
+    fn linux_rice_theme_renders_all_panels_above_backdrop_and_stays_zero_hz_idle() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let _ = db.set_setting("theme_preset", ThemePreset::LinuxRice.as_str());
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        app.nav = NavDestination::Settings;
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        app.theme.apply(&ctx);
+
+        let mut next_repaint = Some(Duration::from_secs(1));
+        let mut out = egui::FullOutput::default();
+        for f in 0..8 {
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1160.0, 740.0),
+                    )),
+                    time: Some(f as f64 * 0.5),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let (_, rep) = app.update(ctx, false);
+                    next_repaint = rep;
+                },
+            );
+        }
+
+        assert_eq!(app.theme.preset, ThemePreset::LinuxRice);
+        let tex_id = app
+            .wallpaper_backdrop
+            .texture_id()
+            .expect("LinuxRice backdrop texture must be loaded");
+        let backdrop_idx = out
+            .shapes
+            .iter()
+            .position(|cs| matches!(&cs.shape, egui::Shape::Mesh(m) if m.texture_id == tex_id))
+            .expect("LinuxRice backdrop mesh must be emitted");
+        assert_eq!(
+            backdrop_idx, 0,
+            "LinuxRice backdrop must be shape 0 on Order::Background underneath TopBar/NavRail/CentralPanel"
+        );
+        assert!(
+            out.shapes.len() > 30,
+            "full Settings UI must render on top of LinuxRice backdrop without occlusion"
+        );
+        assert_eq!(next_repaint, None);
+        assert_eq!(
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+
+        // Switching back to BongWarm from Settings drops the backdrop texture cleanly.
+        app.apply_theme_preset(&ctx, ThemePreset::BongWarm);
+        assert_eq!(app.theme.preset, ThemePreset::BongWarm);
+        assert!(!app.wallpaper_backdrop.has_texture());
     }
 }

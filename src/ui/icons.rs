@@ -227,6 +227,22 @@ pub fn paint_chevron_up_down_icon(
     painter.line_segment([center + vec2(0.0, dy), center + vec2(w, -dy)], stroke);
 }
 
+/// Draws a crisp left/right chevron (`<` / `>`) for horizontal shelf steppers.
+pub fn paint_chevron_left_right_icon(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    pointing_right: bool,
+    color: Color32,
+) {
+    let w = size * 0.19;
+    let h = size * 0.33;
+    let dx = if pointing_right { w } else { -w };
+    let stroke = Stroke::new(1.65_f32, color);
+    painter.line_segment([center + vec2(-dx, -h), center + vec2(dx, 0.0)], stroke);
+    painter.line_segment([center + vec2(dx, 0.0), center + vec2(-dx, h)], stroke);
+}
+
 /// Draws a crisp heart icon (`filled` solid or stroked outline).
 pub fn paint_heart_icon(
     painter: &Painter,
@@ -676,6 +692,8 @@ mod tests {
                 paint_repeat_icon(p, c, 16.0, RepeatMode::One, Color32::WHITE);
                 paint_more_vert_icon(p, c, 16.0, Color32::WHITE);
                 paint_chevron_up_down_icon(p, c, 16.0, true, Color32::WHITE);
+                paint_chevron_left_right_icon(p, c, 16.0, false, Color32::WHITE);
+                paint_chevron_left_right_icon(p, c, 16.0, true, Color32::WHITE);
             });
         });
         assert!(!out.shapes.is_empty());
