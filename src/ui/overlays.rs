@@ -15,7 +15,7 @@ use crate::ui::theme::{BongTheme, ThemePreset, anim_bool_timed, display_font_id}
 use crate::ui::track_row::{ViewsActions, clickable_artist_label};
 
 const TOAST_DURATION: Duration = Duration::from_millis(4500);
-const QUEUE_DRAWER_W: f32 = 320.0;
+const QUEUE_DRAWER_W: f32 = 340.0;
 const QUEUE_DRAWER_ANIM_SECS: f32 = 0.25;
 const NOW_PLAYING_ANIM_SECS: f32 = 0.28;
 
@@ -171,7 +171,7 @@ pub fn render_queue_drawer(
     open: bool,
     top_bar_h: f32,
     player_bar_h: f32,
-) -> (ViewsActions, bool) {
+) -> (ViewsActions, bool, bool) {
     let t = anim_bool_timed(
         ctx,
         egui::Id::new("queue-drawer"),
@@ -180,10 +180,11 @@ pub fn render_queue_drawer(
     );
     let is_animating = t > 0.001 && t < 0.999;
     if t <= 0.001 {
-        return (ViewsActions::default(), false);
+        return (ViewsActions::default(), false, false);
     }
 
     let mut actions = ViewsActions::default();
+    let mut close_requested = false;
     let screen = ctx.screen_rect();
     let drawer_w = QUEUE_DRAWER_W.min((screen.width() - 24.0).max(220.0));
     let top = screen.top() + top_bar_h;
@@ -192,6 +193,22 @@ pub fn render_queue_drawer(
     let x = screen.right() - drawer_w * t;
     let drawer_rect = Rect::from_min_size(pos2(x, top), vec2(drawer_w, drawer_h));
     let visible_clip = Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), bottom));
+
+    if open && drawer_rect.left() > screen.left() + 1.0 {
+        let outside_rect =
+            Rect::from_min_max(pos2(screen.left(), top), pos2(drawer_rect.left(), bottom));
+        egui::Area::new(egui::Id::new("bong_queue_drawer_backdrop"))
+            .order(Order::Foreground)
+            .movable(false)
+            .fixed_pos(outside_rect.min)
+            .constrain(false)
+            .show(ctx, |ui| {
+                let (_, resp) = ui.allocate_exact_size(outside_rect.size(), Sense::click());
+                if resp.clicked() {
+                    close_requested = true;
+                }
+            });
+    }
 
     egui::Area::new(egui::Id::new("bong_queue_drawer_overlay"))
         .order(Order::Foreground)
@@ -212,13 +229,14 @@ pub fn render_queue_drawer(
                 Stroke::new(1.0_f32, theme.surface_container_highest),
             );
 
-            let inner_rect = panel_rect.shrink(14.0);
+            let inner_rect = panel_rect.shrink(12.0);
             ui.scope_builder(
                 UiBuilder::new()
                     .max_rect(inner_rect)
                     .layout(Layout::top_down(Align::Min)),
                 |ui| {
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         ui.label(
                             RichText::new("Hàng đợi")
                                 .font(display_font_id(17.0))
@@ -239,6 +257,28 @@ pub fn render_queue_drawer(
                             });
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if icons::icon_only_button(
+                                ui,
+                                vec2(28.0, 28.0),
+                                CornerRadius::same(14),
+                                Color32::TRANSPARENT,
+                                Color32::from_white_alpha(24),
+                                Some("Đóng hàng đợi"),
+                                |p, c, hovered| {
+                                    let fg = if hovered {
+                                        Color32::WHITE
+                                    } else {
+                                        theme.on_surface_variant
+                                    };
+                                    icons::paint_close_icon(p, c, 11.0, fg);
+                                },
+                            )
+                            .clicked()
+                            {
+                                close_requested = true;
+                            }
+
                             let clear_btn = egui::Button::new(
                                 RichText::new("Xóa").size(12.0).color(
                                     if state.queue.is_empty() {
@@ -360,7 +400,7 @@ pub fn render_queue_drawer(
                                             );
 
                                             let text_w =
-                                                (row_inner.width() - 40.0 - 94.0).max(56.0);
+                                                (row_inner.width() - 40.0 - 66.0).max(64.0);
                                             ui.vertical(|ui| {
                                                 ui.set_max_width(text_w);
                                                 ui.add(
@@ -395,49 +435,67 @@ pub fn render_queue_drawer(
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
-                                                    if pointer_in_row {
-                                                        let rm_resp = icons::icon_only_button(
-                                                            ui,
-                                                            vec2(24.0, 24.0),
-                                                            CornerRadius::same(12),
-                                                            Color32::TRANSPARENT,
-                                                            theme.error_container,
-                                                            Some("Xóa khỏi hàng đợi"),
-                                                            |p, c, hovered| {
-                                                                let fg = if hovered {
-                                                                    theme.error
-                                                                } else if is_cur {
-                                                                    theme.on_primary_container
-                                                                } else {
-                                                                    theme.on_surface_variant
-                                                                };
-                                                                icons::paint_close_icon(
-                                                                    p, c, 9.0, fg,
-                                                                );
-                                                            },
-                                                        );
-                                                        if rm_resp.clicked() {
-                                                            remove_clicked = true;
-                                                            actions.remove_queue_index = Some(idx);
-                                                        }
-                                                    } else {
-                                                        ui.add_space(24.0);
-                                                    }
-
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(format_duration_ms(
-                                                                track.duration_ms,
-                                                            ))
-                                                            .monospace()
-                                                            .size(11.0)
-                                                            .color(if is_cur {
-                                                                theme.on_primary_container
+                                                    let (slot_rect, _) = ui.allocate_exact_size(
+                                                        vec2(48.0, 26.0),
+                                                        Sense::empty(),
+                                                    );
+                                                    ui.scope_builder(
+                                                        UiBuilder::new()
+                                                            .max_rect(slot_rect)
+                                                            .layout(Layout::right_to_left(
+                                                                Align::Center,
+                                                            )),
+                                                        |ui| {
+                                                            if pointer_in_row {
+                                                                let rm_resp =
+                                                                    icons::icon_only_button(
+                                                                        ui,
+                                                                        vec2(24.0, 24.0),
+                                                                        CornerRadius::same(12),
+                                                                        Color32::TRANSPARENT,
+                                                                        theme.error_container,
+                                                                        Some("Xóa khỏi hàng đợi"),
+                                                                        |p, c, hovered| {
+                                                                            let fg = if hovered {
+                                                                                theme.error
+                                                                            } else if is_cur {
+                                                                                theme
+                                                                                    .on_primary_container
+                                                                            } else {
+                                                                                theme
+                                                                                    .on_surface_variant
+                                                                            };
+                                                                            icons::paint_close_icon(
+                                                                                p, c, 9.5, fg,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                if rm_resp.clicked() {
+                                                                    remove_clicked = true;
+                                                                    actions.remove_queue_index =
+                                                                        Some(idx);
+                                                                }
                                                             } else {
-                                                                theme.on_surface_variant
-                                                            }),
-                                                        )
-                                                        .selectable(false),
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(
+                                                                            format_duration_ms(
+                                                                                track.duration_ms,
+                                                                            ),
+                                                                        )
+                                                                        .monospace()
+                                                                        .size(11.0)
+                                                                        .color(if is_cur {
+                                                                            theme
+                                                                                .on_primary_container
+                                                                        } else {
+                                                                            theme.on_surface_variant
+                                                                        }),
+                                                                    )
+                                                                    .selectable(false),
+                                                                );
+                                                            }
+                                                        },
                                                     );
                                                 },
                                             );
@@ -455,7 +513,7 @@ pub fn render_queue_drawer(
             );
         });
 
-    (actions, is_animating)
+    (actions, close_requested, is_animating)
 }
 
 /// Renders the slide-up Now Playing overlay with a smooth dark gradient wash behind the artwork.
@@ -705,50 +763,92 @@ fn render_now_playing_stage(
         ui.add_space(16.0);
 
         let liked = liked_ids.contains(&track.id);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            let (heart_act, _) = icons::borderless_heart_button(
-                ui,
-                ("now_playing_like", track.id),
-                liked,
-                vec2(34.0, 34.0),
-                18.5,
-                theme,
-            );
-            if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {
-                actions.toggle_like = Some(track.clone());
-            }
+        let btn_dim = 36.0_f32;
+        let btn_gap = 12.0_f32;
+        let row_w = btn_dim * 3.0 + btn_gap * 2.0;
+        let (actions_rect, _) = ui.allocate_exact_size(vec2(row_w, btn_dim), Sense::empty());
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(actions_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = btn_gap;
 
-            if icons::pill_icon_button(
-                ui,
-                "Thêm vào hàng đợi",
-                12.5,
-                theme.surface_container_high,
-                theme.secondary_container,
-                theme.on_surface,
-                13.0,
-                |p, c, fg| icons::paint_plus_icon(p, c, 13.0, fg),
-            )
-            .clicked()
-            {
-                actions.enqueue = Some(track.clone());
-            }
+                let heart_bg_idx = ui.painter().add(Shape::Noop);
+                let (heart_act, heart_resp) = icons::borderless_heart_button(
+                    ui,
+                    ("now_playing_like", track.id),
+                    liked,
+                    vec2(btn_dim, btn_dim),
+                    16.5,
+                    theme,
+                );
+                let heart_fill = if heart_resp.hovered() {
+                    Color32::from_white_alpha(34)
+                } else {
+                    Color32::from_white_alpha(18)
+                };
+                ui.painter().set(
+                    heart_bg_idx,
+                    egui::epaint::CircleShape::filled(
+                        heart_resp.rect.center(),
+                        btn_dim * 0.5,
+                        heart_fill,
+                    ),
+                );
+                let heart_tip = if liked {
+                    "Giữ để bỏ thích"
+                } else {
+                    "Yêu thích"
+                };
+                heart_resp.on_hover_text(heart_tip);
+                if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {
+                    actions.toggle_like = Some(track.clone());
+                }
 
-            if icons::pill_icon_button(
-                ui,
-                "Sao chép liên kết",
-                12.5,
-                theme.surface_container_high,
-                theme.secondary_container,
-                theme.on_surface,
-                13.0,
-                |p, c, fg| paint_copy_link_icon(p, c, 13.0, fg),
-            )
-            .clicked()
-            {
-                actions.copy_url = Some(track.permalink_url.clone());
-            }
-        });
+                if icons::icon_only_button(
+                    ui,
+                    vec2(btn_dim, btn_dim),
+                    CornerRadius::same(18),
+                    Color32::from_white_alpha(18),
+                    Color32::from_white_alpha(34),
+                    Some("Thêm vào hàng đợi"),
+                    |p, c, hovered| {
+                        let fg = if hovered {
+                            Color32::WHITE
+                        } else {
+                            theme.on_surface
+                        };
+                        icons::paint_plus_icon(p, c, 15.0, fg);
+                    },
+                )
+                .clicked()
+                {
+                    actions.enqueue = Some(track.clone());
+                }
+
+                if icons::icon_only_button(
+                    ui,
+                    vec2(btn_dim, btn_dim),
+                    CornerRadius::same(18),
+                    Color32::from_white_alpha(18),
+                    Color32::from_white_alpha(34),
+                    Some("Sao chép liên kết"),
+                    |p, c, hovered| {
+                        let fg = if hovered {
+                            Color32::WHITE
+                        } else {
+                            theme.on_surface
+                        };
+                        paint_copy_link_icon(p, c, 15.0, fg);
+                    },
+                )
+                .clicked()
+                {
+                    actions.copy_url = Some(track.permalink_url.clone());
+                }
+            },
+        );
     } else if let Some(loading) = state.loading_track.as_ref() {
         ui.label(
             RichText::new(&loading.title)
@@ -1013,5 +1113,96 @@ mod tests {
                 v.color.a()
             );
         }
+    }
+
+    #[test]
+    fn queue_drawer_dismisses_on_outside_main_area_click() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        let state = AudioState {
+            is_playing: false,
+            is_buffering: false,
+            is_crossfading: false,
+            next_ready: false,
+            position_ms: 0,
+            duration_ms: 180_000,
+            active_track: Some(sample_track(1)),
+            loading_track: None,
+            queue: vec![sample_track(1)],
+            queue_index: Some(0),
+            crossfade_ms: 0,
+            crossfade_style: bong::models::CrossfadeStyle::Smooth,
+            repeat_mode: bong::models::RepeatMode::Off,
+            shuffle_enabled: false,
+            volume: 1.0,
+            auto_radio_enabled: true,
+            generation_id: 1,
+            confirmed_generation_id: 1,
+            active_voices: 0,
+            last_error: None,
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 720.0));
+
+        // Warm animation to fully open.
+        for step in [0.0, 0.4] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(step),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = render_queue_drawer(ctx, &theme, &state, &mut artwork, true, 58.0, 72.0);
+                },
+            );
+        }
+
+        // Click outside the drawer inside the main content area (x = 300, y = 300).
+        let click_pos = pos2(300.0, 300.0);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.5),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_queue_drawer(ctx, &theme, &state, &mut artwork, true, 58.0, 72.0);
+            },
+        );
+        let mut closed = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.52),
+                events: vec![egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                let (_, req_close, _) =
+                    render_queue_drawer(ctx, &theme, &state, &mut artwork, true, 58.0, 72.0);
+                closed = req_close;
+            },
+        );
+        assert!(closed, "clicking outside Queue Drawer on main content must dismiss it");
     }
 }

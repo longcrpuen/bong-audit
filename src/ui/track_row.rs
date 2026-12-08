@@ -15,8 +15,8 @@ use crate::ui::theme::BongTheme;
 use crate::ui::LibrarySubTab;
 
 const ROW_MENU_MEMORY_KEY: &str = "bong_track_row_menu";
-const TRACK_ROW_HEIGHT: f32 = 54.0;
-const TRACK_ROW_GAP: f32 = 2.0;
+pub(crate) const TRACK_ROW_HEIGHT: f32 = 54.0;
+pub(crate) const TRACK_ROW_GAP: f32 = 6.0;
 
 #[derive(Debug, Default)]
 pub struct ViewsActions {
@@ -335,7 +335,7 @@ pub fn render_track_context_menu_button(
 }
 
 pub(crate) fn row_pill_rect(row_rect: Rect) -> Rect {
-    row_rect.shrink2(vec2(0.0, 1.5))
+    row_rect.shrink2(vec2(0.0, 3.0))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -699,6 +699,7 @@ pub fn render_track_rows_slice(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_track_list(
     ui: &mut egui::Ui,
@@ -851,15 +852,15 @@ mod tests {
 
     #[test]
     fn adjacent_row_pills_never_overlap() {
-        const { assert!(TRACK_ROW_GAP >= 2.0) };
+        const { assert!(TRACK_ROW_GAP >= 6.0) };
         let stride = TRACK_ROW_HEIGHT + TRACK_ROW_GAP;
         let row_a = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, TRACK_ROW_HEIGHT));
         let row_b = Rect::from_min_size(pos2(0.0, stride), vec2(600.0, TRACK_ROW_HEIGHT));
         let pill_a = row_pill_rect(row_a);
         let pill_b = row_pill_rect(row_b);
         assert!(
-            pill_a.bottom() < pill_b.top(),
-            "adjacent row pills must not collide: a.bottom={} vs b.top={}",
+            pill_b.top() - pill_a.bottom() >= 12.0 - 1e-4,
+            "adjacent row pills must keep >=12px visual gap: a.bottom={} vs b.top={}",
             pill_a.bottom(),
             pill_b.top()
         );

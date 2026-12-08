@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use bong::audio::{AudioEngine, AudioState, ProcessMemoryMb, read_process_memory_mb};
 use bong::db::Db;
 use bong::models::{
-    ArtistSummary, EXPLORE_VIBES, PlayHistoryEntry, PlaylistSummary, ResolvedResource, Track,
-    UnifiedSearchResults,
+    ArtistSummary, EXPLORE_VIBES, PlayHistoryEntry, PlaylistSummary, RepeatMode, ResolvedResource,
+    Track, UnifiedSearchResults,
 };
 use bong::sc_api::{ScClient, ScError};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -30,7 +30,7 @@ use crate::ui::search_bar::{
 use crate::ui::settings_view::render_settings_view;
 use crate::ui::shell::{
     TOP_BAR_HEIGHT, TOP_FADE_BAND_H, handle_edge_resize_hit_targets, render_nav_rail,
-    render_top_bar, top_fade_band_mesh,
+    render_top_bar, top_fade_alpha, top_fade_band_mesh,
 };
 use crate::ui::theme::{BongTheme, ThemePreset, WallpaperBackdrop};
 use crate::ui::views::{
@@ -117,6 +117,14 @@ enum SearchOutcome {
         vibe_id: &'static str,
         message: String,
     },
+    AutoVibeRefill {
+        gen_id: u64,
+        seed_id: u64,
+        tracks: Vec<Track>,
+    },
+    AutoVibeError {
+        gen_id: u64,
+    },
     BackgroundPlayTrack(Track),
     Cancelled(u64),
     Error {
@@ -180,6 +188,13 @@ pub struct BongApp {
     history_backfill_started: bool,
     history_backfill_tx: mpsc::Sender<usize>,
     history_backfill_rx: mpsc::Receiver<usize>,
+    auto_vibe_cancel: Option<CancellationToken>,
+    auto_vibe_req_gen: u64,
+    auto_vibe_seed_id: Option<u64>,
+    auto_vibe_loading: bool,
+    auto_vibe_play_on_arrival: bool,
+    was_playing_last_frame: bool,
+    last_playing_track_id: Option<u64>,
     seek_latch: SeekLatchState,
     ram: ProcessMemoryMb,
     last_ram_sample: Instant,
@@ -271,6 +286,13 @@ impl BongApp {
             history_backfill_started: false,
             history_backfill_tx,
             history_backfill_rx,
+            auto_vibe_cancel: None,
+            auto_vibe_req_gen: 0,
+            auto_vibe_seed_id: None,
+            auto_vibe_loading: false,
+            auto_vibe_play_on_arrival: false,
+            was_playing_last_frame: false,
+            last_playing_track_id: None,
             seek_latch: SeekLatchState::default(),
             ram: read_process_memory_mb(),
             last_ram_sample: now,
@@ -839,6 +861,90 @@ impl BongApp {
         });
     }
 
+    fn has_queued_next_track(state: &AudioState) -> bool {
+        let Some(idx) = state.queue_index else {
+            return false;
+        };
+        if state.queue.is_empty() || idx >= state.queue.len() {
+            return false;
+        }
+        idx + 1 < state.queue.len() || state.repeat_mode != RepeatMode::Off
+    }
+
+    fn cancel_auto_vibe_refill(&mut self) {
+        if let Some(prev) = self.auto_vibe_cancel.take() {
+            prev.cancel();
+        }
+        self.auto_vibe_loading = false;
+        self.auto_vibe_play_on_arrival = false;
+        self.auto_vibe_seed_id = None;
+    }
+
+    fn spawn_auto_vibe_refill(
+        &mut self,
+        ctx: &egui::Context,
+        seed_track: &Track,
+        play_on_arrival: bool,
+    ) {
+        let seed_id = seed_track.id;
+        if self.auto_vibe_loading && self.auto_vibe_seed_id == Some(seed_id) {
+            if play_on_arrival {
+                self.auto_vibe_play_on_arrival = true;
+            }
+            return;
+        }
+        if let Some(prev) = self.auto_vibe_cancel.take() {
+            prev.cancel();
+        }
+        self.auto_vibe_req_gen = self.auto_vibe_req_gen.wrapping_add(1);
+        let gen_id = self.auto_vibe_req_gen;
+        let cancel = CancellationToken::new();
+        self.auto_vibe_cancel = Some(cancel.clone());
+        self.auto_vibe_seed_id = Some(seed_id);
+        self.auto_vibe_loading = true;
+        self.auto_vibe_play_on_arrival = play_on_arrival;
+
+        let sc = self.sc.clone();
+        let tx = self.search_tx.clone();
+        let ctx_clone = ctx.clone();
+        self.rt.spawn(async move {
+            match sc.fetch_related_tracks(seed_id, 15, &cancel).await {
+                Ok(tracks) if !cancel.is_cancelled() => {
+                    let _ = tx.send(SearchOutcome::AutoVibeRefill {
+                        gen_id,
+                        seed_id,
+                        tracks,
+                    });
+                    ctx_clone.request_repaint();
+                }
+                _ => {
+                    if !cancel.is_cancelled() {
+                        let _ = tx.send(SearchOutcome::AutoVibeError { gen_id });
+                        ctx_clone.request_repaint();
+                    }
+                }
+            }
+        });
+    }
+
+    fn advance_next_or_auto_vibe(&mut self, ctx: &egui::Context, state: &AudioState) {
+        self.seek_latch.clear();
+        if Self::has_queued_next_track(state) {
+            self.engine.next();
+        } else if state.queue_index.is_none() && !state.queue.is_empty() {
+            self.engine.play_queue_index(0);
+        } else if state.auto_radio_enabled {
+            if let Some(seed) = state.loading_track.as_ref().or(state.active_track.as_ref()) {
+                self.spawn_auto_vibe_refill(ctx, seed, true);
+                ctx.request_repaint();
+            } else {
+                self.engine.next();
+            }
+        } else {
+            self.engine.next();
+        }
+    }
+
     fn maybe_spawn_autocomplete(&mut self, ctx: &egui::Context) {
         let Some(ref typed_at) = self.search_bar.last_typed_at else {
             return;
@@ -978,6 +1084,87 @@ impl BongApp {
                         self.explore_state.error_msg = Some(message);
                     }
                 }
+                SearchOutcome::AutoVibeRefill {
+                    gen_id,
+                    seed_id,
+                    tracks,
+                } => {
+                    if gen_id != self.auto_vibe_req_gen {
+                        continue;
+                    }
+                    let play_now = self.auto_vibe_play_on_arrival;
+                    self.auto_vibe_loading = false;
+                    self.auto_vibe_play_on_arrival = false;
+                    self.auto_vibe_cancel = None;
+
+                    let snap = self.engine.snapshot();
+                    if !snap.auto_radio_enabled {
+                        continue;
+                    }
+                    let cur_track = snap.loading_track.clone().or(snap.active_track.clone());
+                    if cur_track.as_ref().is_some_and(|t| t.id != seed_id) {
+                        continue;
+                    }
+
+                    let existing_ids: HashSet<u64> = snap
+                        .queue
+                        .iter()
+                        .map(|t| t.id)
+                        .chain(std::iter::once(seed_id))
+                        .collect();
+                    let recent_ids: HashSet<u64> =
+                        self.history.iter().take(50).map(|e| e.track_id).collect();
+
+                    let mut seen = existing_ids.clone();
+                    let mut fresh_tracks: Vec<Track> = tracks
+                        .iter()
+                        .filter(|t| !recent_ids.contains(&t.id) && seen.insert(t.id))
+                        .cloned()
+                        .collect();
+                    if fresh_tracks.is_empty() {
+                        let mut fallback_seen = existing_ids;
+                        fresh_tracks = tracks
+                            .into_iter()
+                            .filter(|t| fallback_seen.insert(t.id))
+                            .collect();
+                    }
+
+                    if fresh_tracks.is_empty() {
+                        continue;
+                    }
+
+                    let track_ended = !snap.is_playing
+                        && !snap.is_buffering
+                        && snap.loading_track.is_none()
+                        && snap.duration_ms > 0
+                        && snap.position_ms + 1_500 >= snap.duration_ms;
+
+                    if play_now || track_ended {
+                        self.engine.set_queue_and_play(fresh_tracks, 0);
+                    } else if snap.queue_index.is_none() {
+                        if let Some(seed) = cur_track {
+                            let mut rebuilt = Vec::with_capacity(1 + fresh_tracks.len());
+                            rebuilt.push(seed);
+                            rebuilt.extend(fresh_tracks);
+                            self.engine.set_queue_and_play(rebuilt, 0);
+                        } else {
+                            for t in fresh_tracks {
+                                self.engine.enqueue(t);
+                            }
+                        }
+                    } else {
+                        for t in fresh_tracks {
+                            self.engine.enqueue(t);
+                        }
+                    }
+                }
+                SearchOutcome::AutoVibeError { gen_id } => {
+                    if gen_id == self.auto_vibe_req_gen {
+                        self.auto_vibe_loading = false;
+                        self.auto_vibe_play_on_arrival = false;
+                        self.auto_vibe_cancel = None;
+                    }
+                }
                 SearchOutcome::Error { gen_id, message } => {
                     if gen_id != self.search_state.request_gen {
                         continue;
@@ -1018,6 +1205,7 @@ impl BongApp {
         actions: PlayerBarActions,
     ) {
         if actions.toggle_pause {
+            self.was_playing_last_frame = false;
             self.engine.toggle_pause();
         }
         if actions.prev {
@@ -1025,8 +1213,7 @@ impl BongApp {
             self.engine.prev();
         }
         if actions.next {
-            self.seek_latch.clear();
-            self.engine.next();
+            self.advance_next_or_auto_vibe(ctx, state);
         }
         if actions.toggle_shuffle {
             self.engine.set_shuffle_enabled(!state.shuffle_enabled);
@@ -1082,6 +1269,7 @@ impl BongApp {
         let mut queue_mutated = false;
 
         if let Some((tracks, idx)) = actions.set_queue_and_play {
+            self.cancel_auto_vibe_refill();
             self.engine.set_queue_and_play(tracks, idx);
             queue_mutated = true;
         }
@@ -1128,6 +1316,13 @@ impl BongApp {
         }
         if actions.clear_queue {
             self.engine.clear_queue();
+            if state.auto_radio_enabled {
+                if let Some(seed) = state.loading_track.as_ref().or(state.active_track.as_ref()) {
+                    if state.is_playing || state.is_buffering || state.loading_track.is_some() {
+                        self.spawn_auto_vibe_refill(ctx, seed, false);
+                    }
+                }
+            }
             queue_mutated = true;
         }
         if let Some(entry) = actions.play_history_entry {
@@ -1181,6 +1376,18 @@ impl BongApp {
         }
         if let Some(enabled) = actions.set_auto_radio_enabled {
             self.engine.set_auto_radio_enabled(enabled);
+            if enabled {
+                if !Self::has_queued_next_track(state)
+                    && (state.is_playing || state.is_buffering || state.loading_track.is_some())
+                {
+                    if let Some(seed) = state.loading_track.as_ref().or(state.active_track.as_ref())
+                    {
+                        self.spawn_auto_vibe_refill(ctx, seed, false);
+                    }
+                }
+            } else {
+                self.cancel_auto_vibe_refill();
+            }
             queue_mutated = true;
         }
         if actions.go_search {
@@ -1229,11 +1436,11 @@ impl BongApp {
         if !ctx.wants_keyboard_input()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            if self.now_playing_open {
-                self.now_playing_open = false;
-                ctx.request_repaint();
-            } else if self.queue_drawer_open {
+            if self.queue_drawer_open {
                 self.queue_drawer_open = false;
+                ctx.request_repaint();
+            } else if self.now_playing_open {
+                self.now_playing_open = false;
                 ctx.request_repaint();
             }
         }
@@ -1244,6 +1451,7 @@ impl BongApp {
                     self.search_bar.focus_requested = true;
                 }
                 ShortcutAction::TogglePause => {
+                    self.was_playing_last_frame = false;
                     self.engine.toggle_pause();
                 }
                 ShortcutAction::SeekBackward => {
@@ -1290,8 +1498,7 @@ impl BongApp {
                     self.engine.prev();
                 }
                 ShortcutAction::NextTrack => {
-                    self.seek_latch.clear();
-                    self.engine.next();
+                    self.advance_next_or_auto_vibe(ctx, state);
                 }
                 ShortcutAction::VolumeUp => {
                     self.engine
@@ -1404,6 +1611,27 @@ impl BongApp {
             }
         }
         state = self.engine.snapshot();
+        if self.was_playing_last_frame
+            && !state.is_playing
+            && !state.is_buffering
+            && state.loading_track.is_none()
+            && state.auto_radio_enabled
+            && !Self::has_queued_next_track(&state)
+        {
+            if let Some(ref seed) = state.active_track {
+                if Some(seed.id) == self.last_playing_track_id
+                    && state.duration_ms > 0
+                    && state.position_ms + 1_500 >= state.duration_ms
+                {
+                    let seed_cloned = seed.clone();
+                    self.spawn_auto_vibe_refill(ctx, &seed_cloned, true);
+                }
+            }
+        }
+        self.was_playing_last_frame = state.is_playing;
+        if state.is_playing {
+            self.last_playing_track_id = state.active_track.as_ref().map(|t| t.id);
+        }
         self.sync_smtc(&state);
 
         if state.generation_id != self.last_history_gen && state.active_track.is_some() {
@@ -1518,10 +1746,11 @@ impl BongApp {
                 egui::Frame::new()
                     .fill(self.theme.central_panel_fill())
                     .stroke(egui::Stroke::NONE)
-                    .inner_margin(egui::Margin::symmetric(20, 14)),
+                    .inner_margin(egui::Margin::ZERO),
             )
             .show(ctx, |ui| {
-                let out = match self.nav {
+                let panel_rect = ui.max_rect();
+                let (out, page_scrolled) = match self.nav {
                     NavDestination::Home => render_home_view(
                         ui,
                         &self.theme,
@@ -1606,18 +1835,17 @@ impl BongApp {
                         }
                     }
                 };
-                // shortcut: views do not expose scroll offsets, so the top fade band stays at steady depth rather than deepening on scroll.
-                let content_top = ui.max_rect().top();
-                let band = egui::Rect::from_min_max(
-                    egui::pos2(ui.max_rect().left() - 20.0, content_top),
-                    egui::pos2(ui.max_rect().right() + 20.0, content_top + TOP_FADE_BAND_H),
-                );
-                ui.ctx()
-                    .layer_painter(ui.layer_id())
-                    .add(egui::Shape::mesh(top_fade_band_mesh(
+                let scrolled = top_fade_alpha(page_scrolled);
+                if scrolled > 0.0 {
+                    let band = egui::Rect::from_min_max(
+                        panel_rect.left_top(),
+                        egui::pos2(panel_rect.right(), panel_rect.top() + TOP_FADE_BAND_H),
+                    );
+                    ui.painter().add(egui::Shape::mesh(top_fade_band_mesh(
                         band,
-                        self.theme.central_panel_fill(),
+                        self.theme.central_panel_fill().gamma_multiply(scrolled),
                     )));
+                }
                 out
             })
             .inner;
@@ -1640,7 +1868,7 @@ impl BongApp {
         }
         self.apply_views_actions(ctx, &state, np_actions);
 
-        let (queue_actions, queue_anim) = render_queue_drawer(
+        let (queue_actions, queue_close, queue_anim) = render_queue_drawer(
             ctx,
             &self.theme,
             &state,
@@ -1650,6 +1878,10 @@ impl BongApp {
             PLAYER_BAR_HEIGHT,
         );
         self.queue_drawer_animating = queue_anim;
+        if queue_close {
+            self.queue_drawer_open = false;
+            ctx.request_repaint();
+        }
         self.apply_views_actions(ctx, &state, queue_actions);
 
         if let Some(ToastUndoAction::RestoreLike { track, was_liked }) =
@@ -1689,6 +1921,7 @@ impl BongApp {
             || artist_loading
             || self.home_recs_loading
             || self.explore_state.loading_vibe.is_some()
+            || self.auto_vibe_loading
             || self.seek_latch.pending_seek.is_some()
         {
             Some(Duration::from_millis(55))
@@ -2350,7 +2583,7 @@ mod tests {
                 })
                 .inner;
             assert!(!p_actions.toggle_queue_drawer);
-            let (q_actions, _) = render_queue_drawer(
+            let (q_actions, _, _) = render_queue_drawer(
                 ctx,
                 &theme,
                 &state,
@@ -2571,5 +2804,151 @@ mod tests {
         app.apply_theme_preset(&ctx, ThemePreset::BongWarm);
         assert_eq!(app.theme.preset, ThemePreset::BongWarm);
         assert!(!app.wallpaper_backdrop.has_texture());
+    }
+
+    #[test]
+    fn clear_queue_with_auto_vibe_triggers_refill_and_advances_to_next_track() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        engine.set_auto_radio_enabled(true);
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        let ctx = egui::Context::default();
+
+        let seed = sample_track(101, "Seed Playing Track");
+        let old_queued = sample_track(102, "Old Queued Track");
+        app.engine
+            .set_queue_and_play(vec![seed.clone(), old_queued], 0);
+
+        let playing_state = AudioState {
+            is_playing: true,
+            is_buffering: false,
+            is_crossfading: false,
+            next_ready: false,
+            position_ms: 42_000,
+            duration_ms: 180_000,
+            active_track: Some(seed.clone()),
+            loading_track: None,
+            queue: vec![seed.clone()],
+            queue_index: Some(0),
+            crossfade_ms: 0,
+            crossfade_style: bong::models::CrossfadeStyle::Smooth,
+            repeat_mode: RepeatMode::Off,
+            shuffle_enabled: false,
+            volume: 1.0,
+            auto_radio_enabled: true,
+            generation_id: 1,
+            confirmed_generation_id: 1,
+            active_voices: 1,
+            last_error: None,
+        };
+
+        // 1) Clearing queue while Auto-Vibe is enabled and a track is playing must immediately trigger refill.
+        app.apply_views_actions(
+            &ctx,
+            &playing_state,
+            ViewsActions {
+                clear_queue: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            app.engine.snapshot().queue.is_empty(),
+            "clear_queue must immediately empty the engine queue"
+        );
+        assert!(
+            app.auto_vibe_loading,
+            "clear_queue with auto_vibe=true must immediately spawn related-tracks refill"
+        );
+        assert_eq!(app.auto_vibe_seed_id, Some(seed.id));
+        assert!(!app.auto_vibe_play_on_arrival);
+
+        // Cancel the background network task before injecting deterministic refill outcome on `search_tx`.
+        if let Some(cancel) = app.auto_vibe_cancel.take() {
+            cancel.cancel();
+        }
+        let gen_id = app.auto_vibe_req_gen;
+        let rel_a = sample_track(201, "Related Vibe A");
+        let rel_b = sample_track(202, "Related Vibe B");
+        app.search_tx
+            .send(SearchOutcome::AutoVibeRefill {
+                gen_id,
+                seed_id: seed.id,
+                tracks: vec![seed.clone(), rel_a.clone(), rel_b.clone()],
+            })
+            .expect("send refill");
+        app.poll_async_results();
+
+        let refilled = app.engine.snapshot();
+        assert!(!app.auto_vibe_loading);
+        assert_eq!(
+            refilled.queue.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![101, 201, 202],
+            "refilled queue must anchor active seed at index 0 and append deduplicated related tracks"
+        );
+        assert_eq!(refilled.queue_index, Some(0));
+
+        // 2) Pressing Next now advances smoothly to the first refilled Auto-Vibe track (201).
+        app.apply_player_actions(
+            &ctx,
+            &refilled,
+            PlayerBarActions {
+                next: true,
+                ..Default::default()
+            },
+        );
+        let after_next = app.engine.snapshot();
+        assert_eq!(after_next.queue_index, Some(1));
+        assert_eq!(
+            after_next.active_track.as_ref().map(|t| t.id),
+            Some(rel_a.id)
+        );
+
+        // 3) On-demand Next when queue was cleared and refill hasn't arrived yet auto-plays first track on arrival.
+        app.engine.clear_queue();
+        let cleared_state = AudioState {
+            queue: Vec::new(),
+            queue_index: None,
+            active_track: Some(rel_a.clone()),
+            ..playing_state
+        };
+        app.apply_player_actions(
+            &ctx,
+            &cleared_state,
+            PlayerBarActions {
+                next: true,
+                ..Default::default()
+            },
+        );
+        assert!(app.auto_vibe_loading);
+        assert!(
+            app.auto_vibe_play_on_arrival,
+            "pressing Next with empty queue and Auto-Vibe enabled must arm play-on-arrival"
+        );
+        if let Some(cancel) = app.auto_vibe_cancel.take() {
+            cancel.cancel();
+        }
+        let next_gen = app.auto_vibe_req_gen;
+        let rel_c = sample_track(301, "On-Demand Vibe C");
+        app.search_tx
+            .send(SearchOutcome::AutoVibeRefill {
+                gen_id: next_gen,
+                seed_id: rel_a.id,
+                tracks: vec![rel_c.clone()],
+            })
+            .expect("send on-demand refill");
+        app.poll_async_results();
+        let on_demand_snap = app.engine.snapshot();
+        assert_eq!(on_demand_snap.queue_index, Some(0));
+        assert_eq!(
+            on_demand_snap.active_track.as_ref().map(|t| t.id),
+            Some(rel_c.id),
+            "on-demand Auto-Vibe Next must auto-play the first returned track upon arrival"
+        );
     }
 }

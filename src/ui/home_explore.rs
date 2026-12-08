@@ -7,7 +7,7 @@ use egui::{
     UiBuilder, pos2, vec2,
 };
 
-use crate::ui::NavDestination;
+use crate::ui::{NavDestination, PAGE_CONTENT_MARGIN};
 use crate::ui::arrive;
 use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb, paint_avatar};
 use crate::ui::icons;
@@ -84,7 +84,7 @@ pub fn render_home_view(
     home_recs_loading: bool,
     reset_scroll: bool,
     artwork: &mut ArtworkCache,
-) -> ViewsActions {
+) -> (ViewsActions, f32) {
     let mut actions = ViewsActions::default();
     let active_id = state.active_track.as_ref().map(|t| t.id);
 
@@ -95,8 +95,12 @@ pub fn render_home_view(
         scroll = scroll.vertical_scroll_offset(0.0);
     }
 
-    scroll.show(ui, |ui| {
-        ui.label(
+    let scroll_out = scroll.show(ui, |ui| {
+        Frame::NONE
+            .inner_margin(PAGE_CONTENT_MARGIN)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
             RichText::new("Trang chủ")
                 .font(display_font_id(24.0))
                 .color(theme.on_surface),
@@ -263,9 +267,10 @@ pub fn render_home_view(
                 ui.add_space(4.0);
             }
         }
+            });
     });
 
-    actions
+    (actions, scroll_out.state.offset.y)
 }
 
 /// Reusable square-cover card (`156x216`, `144x144` artwork, generous bottom text padding so
@@ -398,7 +403,7 @@ pub fn render_explore_view(
     liked_ids: &HashSet<u64>,
     reset_scroll: bool,
     artwork: &mut ArtworkCache,
-) -> ViewsActions {
+) -> (ViewsActions, f32) {
     let mut actions = ViewsActions::default();
     let selected_vibe = explore_state.selected_vibe();
     let tracks = explore_state.current_tracks();
@@ -412,8 +417,12 @@ pub fn render_explore_view(
         scroll = scroll.vertical_scroll_offset(0.0);
     }
 
-    scroll.show(ui, |ui| {
-        let chips_shelf_id = "explore_vibe_chips_shelf";
+    let scroll_out = scroll.show(ui, |ui| {
+        Frame::NONE
+            .inner_margin(PAGE_CONTENT_MARGIN)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let chips_shelf_id = "explore_vibe_chips_shelf";
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Khám phá")
@@ -571,9 +580,10 @@ pub fn render_explore_view(
                 &mut actions,
             );
         }
+            });
     });
 
-    actions
+    (actions, scroll_out.state.offset.y)
 }
 
 /// Dedicated Artist Page (`NavDestination::Artist`) opened when clicking any clickable artist name.
@@ -586,7 +596,7 @@ pub fn render_artist_view(
     liked_ids: &HashSet<u64>,
     reset_scroll: bool,
     artwork: &mut ArtworkCache,
-) -> ViewsActions {
+) -> (ViewsActions, f32) {
     let mut actions = ViewsActions::default();
     let active_id = state.active_track.as_ref().map(|t| t.id);
 
@@ -597,8 +607,12 @@ pub fn render_artist_view(
         scroll = scroll.vertical_scroll_offset(0.0);
     }
 
-    scroll.show(ui, |ui| {
-        ui.horizontal(|ui| {
+    let scroll_out = scroll.show(ui, |ui| {
+        Frame::NONE
+            .inner_margin(PAGE_CONTENT_MARGIN)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
             if icons::pill_icon_button(
                 ui,
                 "Quay lại",
@@ -631,73 +645,103 @@ pub fn render_artist_view(
                 .fill(theme.panel_fill(theme.surface_container))
                 .corner_radius(CornerRadius::same(18))
                 .stroke(Stroke::NONE)
-                .inner_margin(Margin::same(18))
+                .inner_margin(Margin::same(22))
                 .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_centered(|ui| {
+                    let row_w = ui.available_width().max(200.0);
+                    let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, 96.0), Sense::empty());
+                    let has_play_all = !artist_page.tracks.is_empty();
+                    let right_reserve = if has_play_all { 132.0 } else { 0.0 };
+
+                    let avatar_slot = egui::Rect::from_min_size(row_rect.min, vec2(96.0, 96.0));
+                    ui.scope_builder(
+                        UiBuilder::new()
+                            .max_rect(avatar_slot)
+                            .layout(Layout::left_to_right(Align::Center)),
+                        |ui| {
                             paint_avatar(
                                 ui,
                                 artwork,
                                 artist.avatar_url.as_deref(),
-                                84.0,
+                                96.0,
                                 theme,
                             );
-                            ui.add_space(10.0);
-                            ui.vertical(|ui| {
-                                ui.set_max_width((ui.available_width() - 170.0).max(150.0));
-                                ui.label(
-                                    RichText::new("NGHỆ SĨ")
-                                        .monospace()
-                                        .size(10.5)
-                                        .color(theme.primary),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&artist.username)
-                                            .font(display_font_id(22.0))
-                                            .color(theme.on_surface),
-                                    )
-                                    .truncate(),
-                                );
-                                let meta = if artist.followers_count > 0 || artist.track_count > 0 {
-                                    format!(
-                                        "{} người theo dõi • {} bài hát",
-                                        format_compact_count(artist.followers_count),
-                                        artist.track_count.max(artist_page.tracks.len() as u64)
-                                    )
-                                } else if artist_page.is_loading {
-                                    "Đang tải thông tin nghệ sĩ...".to_string()
-                                } else {
-                                    format!("{} bài hát", artist_page.tracks.len())
-                                };
-                                ui.label(
+                        },
+                    );
+
+                    let text_left = (row_rect.left() + 96.0 + 16.0).min(row_rect.right());
+                    let text_right = (row_rect.right() - right_reserve).max(text_left + 80.0);
+                    let stack_h = 66.0_f32;
+                    let text_top = row_rect.center().y - stack_h * 0.5;
+                    let text_rect = egui::Rect::from_min_max(
+                        pos2(text_left, text_top),
+                        pos2(text_right, text_top + stack_h),
+                    );
+                    ui.scope_builder(
+                        UiBuilder::new()
+                            .max_rect(text_rect)
+                            .layout(Layout::top_down(Align::Min)),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.label(
+                                RichText::new("NGHỆ SĨ")
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(theme.primary),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&artist.username)
+                                        .font(display_font_id(22.0))
+                                        .color(theme.on_surface),
+                                )
+                                .truncate(),
+                            );
+                            let meta = if artist.followers_count > 0 || artist.track_count > 0 {
+                                format!(
+                                    "{} người theo dõi • {} bài hát",
+                                    format_compact_count(artist.followers_count),
+                                    artist.track_count.max(artist_page.tracks.len() as u64)
+                                )
+                            } else if artist_page.is_loading {
+                                "Đang tải thông tin nghệ sĩ...".to_string()
+                            } else {
+                                format!("{} bài hát", artist_page.tracks.len())
+                            };
+                            ui.add(
+                                egui::Label::new(
                                     RichText::new(meta)
                                         .size(12.5)
                                         .color(theme.on_surface_variant),
-                                );
-                            });
-                            if !artist_page.tracks.is_empty() {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if icons::pill_icon_button(
-                                        ui,
-                                        "Phát tất cả",
-                                        13.0,
-                                        theme.primary,
-                                        theme.primary.linear_multiply(1.08),
-                                        theme.on_primary,
-                                        12.0,
-                                        |p, c, fg| icons::paint_play_icon(p, c, 12.0, fg),
-                                    )
-                                    .clicked()
-                                    {
-                                        actions.set_queue_and_play =
-                                            Some((artist_page.tracks.clone(), 0));
-                                    }
-                                });
-                            }
-                        });
-                    });
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+
+                    if has_play_all {
+                        ui.scope_builder(
+                            UiBuilder::new()
+                                .max_rect(row_rect)
+                                .layout(Layout::right_to_left(Align::Center)),
+                            |ui| {
+                                if icons::pill_icon_button(
+                                    ui,
+                                    "Phát tất cả",
+                                    13.0,
+                                    theme.primary,
+                                    theme.primary.linear_multiply(1.08),
+                                    theme.on_primary,
+                                    12.0,
+                                    |p, c, fg| icons::paint_play_icon(p, c, 12.0, fg),
+                                )
+                                .clicked()
+                                {
+                                    actions.set_queue_and_play =
+                                        Some((artist_page.tracks.clone(), 0));
+                                }
+                            },
+                        );
+                    }
                 });
         });
 
@@ -729,9 +773,10 @@ pub fn render_artist_view(
                 &mut actions,
             );
         }
+            });
     });
 
-    actions
+    (actions, scroll_out.state.offset.y)
 }
 
 #[cfg(test)]
@@ -895,5 +940,63 @@ mod tests {
             });
         });
         assert!(!out.shapes.is_empty());
+
+        // Verify Artist Page header card stays compact (~140px) inside an 800px-tall viewport.
+        let artist_page = ArtistPageState {
+            previous_nav: NavDestination::Home,
+            artist: ArtistSummary {
+                id: 77,
+                username: "Compact Artist".into(),
+                avatar_url: None,
+                permalink_url: "https://soundcloud.com/compact".into(),
+                followers_count: 4200,
+                track_count: 3,
+            },
+            tracks: recs,
+            is_loading: false,
+            error_msg: None,
+            request_gen: 2,
+        };
+        let artist_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let _ = render_artist_view(
+                            ui,
+                            &theme,
+                            &state,
+                            &artist_page,
+                            &liked,
+                            false,
+                            &mut artwork,
+                        );
+                    });
+            },
+        );
+        let hdr_rect = artist_out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if r.corner_radius == CornerRadius::same(18) && r.rect.width() > 600.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("artist header rounded card must render");
+        assert!(
+            (136.0..=148.0).contains(&hdr_rect.height()),
+            "artist header card must stay compact (136..=148px), got {}",
+            hdr_rect.height()
+        );
     }
 }

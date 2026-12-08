@@ -736,6 +736,12 @@ fn draw_nav_icon(
     }
 }
 
+/// Computes the `[0.0, 1.0]` opacity factor for the top scroll fade band from the active
+/// tab's vertical scroll offset (`0.0` at rest so headers stay 100% uncropped).
+pub fn top_fade_alpha(page_scrolled: f32) -> f32 {
+    (page_scrolled / 40.0).clamp(0.0, 1.0)
+}
+
 /// Builds a vertical top-to-bottom fade gradient mesh so scrolled page content glides
 /// smoothly beneath the Search Bar header (`ytm-rs/src/ui/shell.rs` parity).
 pub fn top_fade_band_mesh(rect: Rect, color: Color32) -> Mesh {
@@ -992,6 +998,12 @@ mod tests {
 
     #[test]
     fn top_fade_band_fades_opaque_to_transparent() {
+        assert_eq!(top_fade_alpha(0.0), 0.0);
+        assert_eq!(top_fade_alpha(-5.0), 0.0);
+        assert!((top_fade_alpha(20.0) - 0.5).abs() < 1e-5);
+        assert_eq!(top_fade_alpha(40.0), 1.0);
+        assert_eq!(top_fade_alpha(120.0), 1.0);
+
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, TOP_FADE_BAND_H));
         let mesh = top_fade_band_mesh(rect, Color32::from_rgb(0x12, 0x10, 0x0E));
         assert_eq!(mesh.vertices.len(), 4);

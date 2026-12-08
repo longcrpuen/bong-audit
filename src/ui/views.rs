@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use bong::audio::AudioState;
 use bong::models::{PlayHistoryEntry, Track};
-use egui::{Align, CornerRadius, Layout, RichText, Stroke, vec2};
+use egui::{Align, CornerRadius, Frame, Layout, RichText, Stroke, vec2};
 
 use crate::ui::arrive;
 use crate::ui::artwork::ArtworkCache;
@@ -13,9 +13,10 @@ use crate::ui::icons;
 use crate::ui::skeleton::{render_card_shelf, render_shelf_header};
 use crate::ui::theme::{BongTheme, display_font_id};
 use crate::ui::track_row::{
-    empty_box, render_clickable_track_row, render_track_rows_slice, visible_rows_range,
+    TRACK_ROW_GAP, TRACK_ROW_HEIGHT, empty_box, render_clickable_track_row,
+    render_track_rows_slice, visible_rows_range,
 };
-use crate::ui::{LibrarySubTab, NavDestination};
+use crate::ui::{LibrarySubTab, NavDestination, PAGE_CONTENT_MARGIN};
 
 pub use crate::ui::home_explore::{
     ArtistPageState, ExploreState, render_artist_view, render_explore_view, render_home_view,
@@ -34,7 +35,7 @@ pub fn render_library_view(
     history: &[PlayHistoryEntry],
     reset_scroll: bool,
     artwork: &mut ArtworkCache,
-) -> ViewsActions {
+) -> (ViewsActions, f32) {
     let mut actions = ViewsActions::default();
     let active_id = state.active_track.as_ref().map(|t| t.id);
 
@@ -45,8 +46,12 @@ pub fn render_library_view(
         scroll = scroll.vertical_scroll_offset(0.0);
     }
 
-    scroll.show(ui, |ui| {
-        ui.horizontal(|ui| {
+    let scroll_out = scroll.show(ui, |ui| {
+        Frame::NONE
+            .inner_margin(PAGE_CONTENT_MARGIN)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Thư viện")
                     .font(display_font_id(22.0))
@@ -227,14 +232,14 @@ pub fn render_library_view(
                     );
                     ui.add_space(6.0);
 
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    let stride = 56.0_f32;
+                    ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
+                    let stride = TRACK_ROW_HEIGHT + TRACK_ROW_GAP;
                     let hist_since = arrive::group(ui, "lib_history");
                     let (first, last) =
                         visible_rows_range(history.len(), ui.cursor().min.y, stride, ui.clip_rect());
 
                     if first > 0 {
-                        let top_h = (first as f32 * stride - 2.0).max(0.0);
+                        let top_h = (first as f32 * stride - TRACK_ROW_GAP).max(0.0);
                         ui.allocate_space(vec2(ui.available_width().max(1.0), top_h));
                     }
 
@@ -279,15 +284,16 @@ pub fn render_library_view(
 
                     if last < history.len() {
                         let rem = history.len() - last;
-                        let bot_h = (rem as f32 * stride - 2.0).max(0.0);
+                        let bot_h = (rem as f32 * stride - TRACK_ROW_GAP).max(0.0);
                         ui.allocate_space(vec2(ui.available_width().max(1.0), bot_h));
                     }
                 }
             }
         }
+            });
     });
 
-    actions
+    (actions, scroll_out.state.offset.y)
 }
 
 #[cfg(test)]

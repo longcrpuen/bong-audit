@@ -12,7 +12,6 @@ use egui::{
 use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb};
 use crate::ui::icons::{self, HeartAction};
 use crate::ui::theme::BongTheme;
-use crate::ui::track_row::clickable_artist_label;
 use crate::ui::{MascotSlots, format_duration_ms};
 
 pub const PLAYER_BAR_HEIGHT: f32 = 72.0;
@@ -346,6 +345,21 @@ pub fn render_player_bar(
     actions.seek_commit_ms = seek_commit;
     actions.seek_preview_ms = seek_preview;
 
+    // Background click target across the Player Bar body below the top seekbar strip.
+    // Registered BEFORE child controls so transport/volume/heart/queue buttons keep priority.
+    let body_click_rect = Rect::from_min_max(
+        pos2(
+            bar_rect.left(),
+            (bar_rect.top() + SEEK_HIT_HEIGHT).min(bar_rect.bottom()),
+        ),
+        bar_rect.max,
+    );
+    let bg_toggle_resp = ui.interact(
+        body_click_rect,
+        ui.make_persistent_id("player_bar_body_bg_toggle"),
+        Sense::click(),
+    );
+
     // Single clean horizontal row centered on one shared vertical midline (`~72px` tall).
     let row_rect = Rect::from_min_max(
         pos2(bar_rect.left() + 24.0, bar_rect.top() + SEEK_HOVER_HEIGHT),
@@ -368,18 +382,20 @@ pub fn render_player_bar(
         row_rect.max,
     );
 
-    // LEFT ZONE: 44x44 cover (6px radius) + Title + clickable Artist + borderless Heart (600ms hold)
+    // LEFT ZONE: Vertically centered 44x44 cover + [Title / clickable Artist] + tight borderless Heart
+    let mid_y = row_rect.center().y;
+    let art_slot = Rect::from_min_size(pos2(left_rect.left(), mid_y - 22.0), vec2(44.0, 44.0));
+    let art_track = state
+        .active_track
+        .as_ref()
+        .or(state.loading_track.as_ref());
+    let mut art_rect = art_slot;
     ui.scope_builder(
         UiBuilder::new()
-            .max_rect(left_rect)
+            .max_rect(art_slot)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            let art_track = state
-                .active_track
-                .as_ref()
-                .or(state.loading_track.as_ref());
-            let art_rect = paint_artwork_thumb(
+            art_rect = paint_artwork_thumb(
                 ui,
                 artwork,
                 art_track.and_then(|t| t.artwork_url.as_deref()),
@@ -388,76 +404,141 @@ pub fn render_player_bar(
                 CornerRadius::same(6),
                 theme,
             );
-            if art_track.is_some() {
-                let art_resp = ui.interact(
-                    art_rect,
-                    ui.make_persistent_id("player_bar_cover_toggle"),
-                    Sense::click(),
-                );
-                if art_resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                let tip = if now_playing_open {
-                    "Thu gọn Đang phát"
-                } else {
-                    "Mở Đang phát"
-                };
-                if art_resp.on_hover_text(tip).clicked() {
-                    actions.toggle_now_playing = true;
-                }
-            }
+        },
+    );
+    let art_resp = ui.interact(
+        art_rect,
+        ui.make_persistent_id("player_bar_cover_toggle"),
+        Sense::click(),
+    );
+    if art_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let cover_tip = if now_playing_open {
+        "Thu gọn Đang phát"
+    } else {
+        "Mở Đang phát"
+    };
+    if art_resp.on_hover_text(cover_tip).clicked() {
+        actions.toggle_now_playing = true;
+    }
 
-            let heart_reserve = if state.active_track.is_some() { 38.0 } else { 0.0 };
-            let text_w = (left_rect.width() - 44.0 - heart_reserve - 22.0).clamp(72.0, 280.0);
-            ui.vertical(|ui| {
-                ui.set_max_width(text_w);
-                ui.spacing_mut().item_spacing.y = 2.0;
-                if let Some(ref track) = state.active_track {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&track.title)
-                                .strong()
-                                .size(13.5)
-                                .color(theme.on_surface),
-                        )
-                        .truncate()
-                        .selectable(false),
-                    );
-                    if clickable_artist_label(ui, theme, &track.artist, 12.0).clicked() {
-                        actions.open_artist =
-                            Some((track.artist.clone(), track.permalink_url.clone()));
-                    }
-                } else if let Some(ref loading) = state.loading_track {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&loading.title)
-                                .strong()
-                                .size(13.5)
-                                .color(theme.on_surface),
-                        )
-                        .truncate()
-                        .selectable(false),
-                    );
-                    if clickable_artist_label(ui, theme, &loading.artist, 12.0).clicked() {
-                        actions.open_artist =
-                            Some((loading.artist.clone(), loading.permalink_url.clone()));
-                    }
-                } else {
-                    ui.label(
-                        RichText::new("Chưa phát bài nào")
-                            .size(13.5)
-                            .color(theme.on_surface_variant),
-                    );
-                    ui.label(
-                        RichText::new("Tìm kiếm để bắt đầu")
-                            .size(11.5)
-                            .color(theme.on_surface_variant),
-                    );
-                }
-            });
+    let text_left = (art_rect.right() + 12.0).min(left_rect.right());
+    let heart_reserve = if state.active_track.is_some() { 34.0 } else { 0.0 };
+    let max_text_w = (left_rect.right() - text_left - heart_reserve).clamp(64.0, 280.0);
 
-            if let Some(ref track) = state.active_track {
-                let liked = liked_ids.contains(&track.id);
+    let (title_text, title_color, sub_text, sub_font_sz, artist_target) =
+        if let Some(ref track) = state.active_track {
+            (
+                track.title.as_str(),
+                theme.on_surface,
+                track.artist.as_str(),
+                12.0_f32,
+                Some((track.artist.clone(), track.permalink_url.clone())),
+            )
+        } else if let Some(ref loading) = state.loading_track {
+            (
+                loading.title.as_str(),
+                theme.on_surface,
+                loading.artist.as_str(),
+                12.0_f32,
+                Some((loading.artist.clone(), loading.permalink_url.clone())),
+            )
+        } else {
+            (
+                "Chưa phát bài nào",
+                theme.on_surface_variant,
+                "Tìm kiếm để bắt đầu",
+                11.5_f32,
+                None,
+            )
+        };
+
+    let mut title_job = egui::text::LayoutJob::simple_singleline(
+        title_text.to_owned(),
+        egui::FontId::proportional(13.5),
+        title_color,
+    );
+    title_job.wrap = egui::text::TextWrapping {
+        max_width: max_text_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let title_galley = ui.painter().layout_job(title_job);
+
+    let mut sub_job = egui::text::LayoutJob::simple_singleline(
+        sub_text.to_owned(),
+        egui::FontId::proportional(sub_font_sz),
+        theme.on_surface_variant,
+    );
+    sub_job.wrap = egui::text::TextWrapping {
+        max_width: max_text_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let sub_galley = ui.painter().layout_job(sub_job);
+
+    let title_sz = title_galley.size();
+    let sub_sz = sub_galley.size();
+    let line_gap = 2.5_f32;
+    let stack_h = title_sz.y + line_gap + sub_sz.y;
+    let stack_w = title_sz.x.max(sub_sz.x).clamp(1.0, max_text_w);
+    let stack_top = (mid_y - stack_h * 0.5).max(bar_rect.top() + SEEK_HIT_HEIGHT + 2.0);
+
+    ui.painter()
+        .galley(pos2(text_left, stack_top), title_galley, title_color);
+
+    let sub_top = stack_top + title_sz.y + line_gap;
+    if let Some((artist_name, permalink)) = artist_target {
+        let artist_rect = Rect::from_min_size(
+            pos2(text_left, sub_top),
+            vec2(sub_sz.x.min(max_text_w).max(1.0), sub_sz.y.max(sub_font_sz + 2.0)),
+        );
+        let artist_resp = ui.interact(
+            artist_rect,
+            ui.make_persistent_id("player_bar_artist_link"),
+            Sense::click(),
+        );
+        let artist_hovered = artist_resp.hovered();
+        if artist_hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let artist_fg = if artist_hovered {
+            theme.on_surface
+        } else {
+            theme.on_surface_variant
+        };
+        ui.painter().galley(
+            pos2(artist_rect.left(), artist_rect.center().y - sub_sz.y * 0.5),
+            sub_galley,
+            artist_fg,
+        );
+        if artist_hovered {
+            let ul_y = (artist_rect.bottom() - 1.0).min(artist_rect.center().y + sub_font_sz * 0.55);
+            ui.painter().line_segment(
+                [pos2(artist_rect.left(), ul_y), pos2(artist_rect.right(), ul_y)],
+                Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.75)),
+            );
+        }
+        if artist_resp.clicked() {
+            actions.open_artist = Some((artist_name, permalink));
+        }
+    } else {
+        ui.painter()
+            .galley(pos2(text_left, sub_top), sub_galley, theme.on_surface_variant);
+    }
+
+    if let Some(ref track) = state.active_track {
+        let liked = liked_ids.contains(&track.id);
+        let heart_x = (text_left + stack_w + 6.0).min((left_rect.right() - 28.0).max(text_left));
+        let heart_slot = Rect::from_min_size(pos2(heart_x, mid_y - 14.0), vec2(28.0, 28.0));
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(heart_slot)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
                 let (heart_act, _) = icons::borderless_heart_button(
                     ui,
                     ("player_bar_like", track.id),
@@ -469,9 +550,9 @@ pub fn render_player_bar(
                 if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {
                     actions.toggle_like_track = Some(track.clone());
                 }
-            }
-        },
-    );
+            },
+        );
+    }
 
     // CENTER ZONE: Shuffle / Prev / Play-Pause / Next / Repeat centered on the shared midline
     ui.scope_builder(
@@ -769,6 +850,10 @@ pub fn render_player_bar(
             );
         },
     );
+
+    if bg_toggle_resp.clicked() {
+        actions.toggle_now_playing = true;
+    }
 
     mascot_slots.above_player_rect = Some(Rect::from_min_max(
         pos2(
@@ -1097,5 +1182,150 @@ mod tests {
             slot.left()
         );
         assert!(slot.width() > 200.0);
+    }
+
+    #[test]
+    fn player_bar_empty_body_click_toggles_now_playing_without_stealing_button_clicks() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        theme.apply(&ctx);
+
+        let mut state = sample_audio_state();
+        state.active_track = Some(bong::models::Track {
+            id: 7,
+            title: "Bông".into(),
+            artist: "Đen".into(),
+            duration_ms: 200_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: "https://soundcloud.com/den/bong".into(),
+            transcodings: Vec::new(),
+        });
+        state.is_playing = true;
+        let liked = HashSet::new();
+        let mut mascot_slots = MascotSlots::default();
+        let mut latch = SeekLatchState::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+
+        // Frame 0: warm layout.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::bottom("test_pb_clicks")
+                    .exact_height(PLAYER_BAR_HEIGHT)
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        render_player_bar(
+                            ui,
+                            &theme,
+                            &state,
+                            &liked,
+                            &mut artwork,
+                            false,
+                            false,
+                            200.0,
+                            &mut mascot_slots,
+                            &mut latch,
+                        );
+                    });
+            },
+        );
+
+        let click_at = |ctx: &egui::Context,
+                        pos: egui::Pos2,
+                        artwork: &mut ArtworkCache,
+                        slots: &mut MascotSlots,
+                        latch: &mut SeekLatchState|
+         -> super::PlayerBarActions {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::TopBottomPanel::bottom("test_pb_clicks")
+                        .exact_height(PLAYER_BAR_HEIGHT)
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            render_player_bar(
+                                ui, &theme, &state, &liked, artwork, false, false, 200.0, slots,
+                                latch,
+                            );
+                        });
+                },
+            );
+            let mut act = super::PlayerBarActions::default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    act = egui::TopBottomPanel::bottom("test_pb_clicks")
+                        .exact_height(PLAYER_BAR_HEIGHT)
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            render_player_bar(
+                                ui, &theme, &state, &liked, artwork, false, false, 200.0, slots,
+                                latch,
+                            )
+                        })
+                        .inner;
+                },
+            );
+            act
+        };
+
+        // 1) Click empty space between short title/Heart and center transport (x = 340, y = 686).
+        let empty_act = click_at(
+            &ctx,
+            egui::pos2(340.0, 686.0),
+            &mut artwork,
+            &mut mascot_slots,
+            &mut latch,
+        );
+        assert!(
+            empty_act.toggle_now_playing,
+            "clicking empty Player Bar body must toggle Now Playing"
+        );
+        assert!(!empty_act.toggle_pause);
+
+        // 2) Click center Play/Pause button (x = 640, y = 686) -> must pause without toggling Now Playing.
+        let play_act = click_at(
+            &ctx,
+            egui::pos2(640.0, 686.0),
+            &mut artwork,
+            &mut mascot_slots,
+            &mut latch,
+        );
+        assert!(play_act.toggle_pause);
+        assert!(
+            !play_act.toggle_now_playing,
+            "clicking Play/Pause must not trigger background Now Playing toggle"
+        );
     }
 }

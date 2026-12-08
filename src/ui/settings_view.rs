@@ -2,7 +2,7 @@ use bong::audio::{AudioState, ProcessMemoryMb};
 use bong::models::CrossfadeStyle;
 use egui::{Align, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText, Sense, Stroke, vec2};
 
-use crate::ui::NavDestination;
+use crate::ui::{NavDestination, PAGE_CONTENT_MARGIN};
 use crate::ui::arrive;
 use crate::ui::icons;
 use crate::ui::player_bar::paint_slim_slider;
@@ -42,7 +42,7 @@ pub fn render_settings_view(
     ram: ProcessMemoryMb,
     gpu_adapter_name: &str,
     reset_scroll: bool,
-) -> ViewsActions {
+) -> (ViewsActions, f32) {
     let mut actions = ViewsActions::default();
 
     let mut scroll = egui::ScrollArea::vertical()
@@ -52,8 +52,12 @@ pub fn render_settings_view(
         scroll = scroll.vertical_scroll_offset(0.0);
     }
 
-    scroll.show(ui, |ui| {
-        ui.label(
+    let scroll_out = scroll.show(ui, |ui| {
+        Frame::NONE
+            .inner_margin(PAGE_CONTENT_MARGIN)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
             RichText::new("Cài đặt")
                 .font(display_font_id(24.0))
                 .color(theme.on_surface),
@@ -104,9 +108,10 @@ pub fn render_settings_view(
                 settings_since,
             );
         }
+            });
     });
 
-    actions
+    (actions, scroll_out.state.offset.y)
 }
 
 fn render_audio_column(
