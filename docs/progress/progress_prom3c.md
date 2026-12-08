@@ -52,7 +52,7 @@
   - At 4s: `PrivateWS=30.51 MiB`, `WS=70.59 MiB`, `Commit=55.29 MiB`
   - At 6s: `PrivateWS=30.51 MiB`, `WS=70.59 MiB`, `Commit=55.29 MiB`, **`CpuDelta_4_6s=0s`** (`0%` CPU)
   - At 9s: `PrivateWS=30.51 MiB`, `WS=70.59 MiB`, `Commit=55.29 MiB`, `CpuDelta_6_9s=0.0312s`
-- **Commit hash**: pending
+- **Commit hash**: `d146c0f` (implementation on `feat/wave3-ui-rewrite`)
 
 ## Notes
 - `deepen-on-scroll` for the top fade band was skipped (`shortcut:` comment in `src/app.rs` because views do not expose scroll offsets).
