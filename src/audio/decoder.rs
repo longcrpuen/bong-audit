@@ -1696,22 +1696,16 @@ async fn feed_hls(
             return Ok(());
         }
 
-        let cached_or_target = if let Some(ref sess) = req.session {
-            if rel_idx == 0 {
-                ensure_hls_segment_entry(
-                    &client,
-                    &rt,
-                    &sess.segment_cache,
-                    &sess.session_cancel,
-                    seg_idx,
-                    &seg.url,
-                )
-            } else {
-                sess.segment_cache.lock().ok().and_then(|mut g| g.get(seg_idx))
-            }
-        } else {
-            None
-        };
+        let cached_or_target = req.session.as_ref().and_then(|sess| {
+            ensure_hls_segment_entry(
+                &client,
+                &rt,
+                &sess.segment_cache,
+                &sess.session_cancel,
+                seg_idx,
+                &seg.url,
+            )
+        });
 
         if let Some(entry) = cached_or_target {
             let keep_going = stream_segment_from_entry(
@@ -2760,6 +2754,7 @@ mod tests {
                 artist: "Bông".into(),
                 duration_ms: 50_000,
                 artwork_url: None,
+                waveform_url: None,
                 permalink_url: "https://soundcloud.com/bong/fast-seek".into(),
                 transcodings: vec![Transcoding {
                     url: format!("http://{addr}/api/transcoding"),
@@ -2794,6 +2789,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
 
             // 2. Fast seek to 25,010ms (segment 5, intra-offset 10ms) MUST NOT re-call API or .m3u8!
+            if let Ok(mut g) = session.segment_cache.lock() {
+                g.clear();
+            }
             if let Ok(mut g) = requested_segs.lock() {
                 g.clear();
             }
@@ -2838,6 +2836,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
 
             // 3. Second seek to 40,000ms (segment 8) also hits 0 API and 0 .m3u8 requests.
+            if let Ok(mut g) = session2.segment_cache.lock() {
+                g.clear();
+            }
             if let Ok(mut g) = requested_segs.lock() {
                 g.clear();
             }
@@ -2868,6 +2869,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
 
             // 4. When cached URL returns HTTP 403 (expired), fallback automatically re-resolves API + .m3u8.
+            if let Ok(mut g) = session.segment_cache.lock() {
+                g.clear();
+            }
             expire_next_seg.store(true, Ordering::SeqCst);
             let c4 = CancellationToken::new();
             let (_session4, dec4) = start_track_decoder_with_fallback(
@@ -3060,5 +3064,190 @@ mod tests {
         // 500ms = 22_050 frames; packet 0 sets last_pts, packets 1..=15 skip 15*1152 = 17_280, leaving 4_770 >= 3_969
         assert_eq!(pts_skipped, 15);
         assert_eq!(pts_skipper.src_frames_to_skip, 4_770);
+    }
+
+    #[test]
+    fn hls_forward_playback_caches_segments_for_zero_network_backward_seek() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use crate::db::Db;
+        use crate::models::Transcoding;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local HLS test server");
+            let addr = listener.local_addr().expect("local addr");
+
+            let seg0_wav = Arc::new(make_minimal_stereo_wav_48k(48_000));
+            let seg1_wav = Arc::new(make_minimal_stereo_wav_48k(48_000));
+            let seg2_wav = Arc::new(make_minimal_stereo_wav_48k(48_000));
+            let seg0_hits = Arc::new(AtomicUsize::new(0));
+            let seg1_hits = Arc::new(AtomicUsize::new(0));
+            let cancel = CancellationToken::new();
+
+            let cancel_srv = cancel.clone();
+            let s0 = Arc::clone(&seg0_wav);
+            let s1 = Arc::clone(&seg1_wav);
+            let s2 = Arc::clone(&seg2_wav);
+            let s0_hits_c = Arc::clone(&seg0_hits);
+            let s1_hits_c = Arc::clone(&seg1_hits);
+
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = cancel_srv.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    let s0 = Arc::clone(&s0);
+                    let s1 = Arc::clone(&s1);
+                    let s2 = Arc::clone(&s2);
+                    let s0_hits_c = Arc::clone(&s0_hits_c);
+                    let s1_hits_c = Arc::clone(&s1_hits_c);
+
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let req_str = String::from_utf8_lossy(&buf[..n]);
+                            let path = req_str
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+
+                            if path.starts_with("/api/hls") {
+                                let body = format!(r#"{{"url":"http://{addr}/playlist.m3u8"}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if path == "/playlist.m3u8" {
+                                let m3u8 = format!(
+                                    "#EXTM3U\n#EXTINF:1.0,\nhttp://{addr}/seg0.wav\n#EXTINF:1.0,\nhttp://{addr}/seg1.wav\n#EXTINF:1.0,\nhttp://{addr}/seg2.wav\n#EXT-X-ENDLIST\n"
+                                );
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n{}",
+                                    m3u8.len(),
+                                    m3u8
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if let Some(body) = match path {
+                                "/seg0.wav" => {
+                                    s0_hits_c.fetch_add(1, Ordering::SeqCst);
+                                    Some(&s0)
+                                }
+                                "/seg1.wav" => {
+                                    s1_hits_c.fetch_add(1, Ordering::SeqCst);
+                                    Some(&s1)
+                                }
+                                "/seg2.wav" => Some(&s2),
+                                _ => None,
+                            } {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(body).await;
+                            } else {
+                                let _ = sock
+                                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("in-memory db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed client_id");
+            let sc = ScClient::new(db).expect("sc client");
+            let track = Track {
+                id: 888,
+                title: "HLS Backward Cache".into(),
+                artist: "Bông".into(),
+                duration_ms: 15_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: "https://soundcloud.com/bong/hls-back".into(),
+                transcodings: vec![Transcoding {
+                    url: format!("http://{addr}/api/hls"),
+                    protocol: StreamProtocol::Hls,
+                    mime_type: "audio/wav".into(),
+                    quality: "sq".into(),
+                    snipped: false,
+                }],
+            };
+
+            let handle = tokio::runtime::Handle::current();
+            let c1 = CancellationToken::new();
+            let (session, _dec1) = start_track_decoder_with_fallback(
+                sc.clone(),
+                &handle,
+                &track,
+                1,
+                0,
+                48_000,
+                None,
+                c1.clone(),
+            )
+            .await
+            .expect("initial HLS start");
+
+            // Give the background feeder a moment to cache seg0 and seg1 into HlsSegmentCache.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let hits_before_back_seek = seg0_hits.load(Ordering::SeqCst);
+            assert!(hits_before_back_seek >= 1);
+            assert!(
+                session
+                    .segment_cache
+                    .lock()
+                    .expect("cache lock")
+                    .get(0)
+                    .is_some(),
+                "seg0 must be cached in 3 MB LRU HlsSegmentCache"
+            );
+
+            // Backward seek into seg0 (500ms) -> 0 redundant network fetches!
+            let c2 = CancellationToken::new();
+            let (_session2, dec2) = start_track_decoder_with_fallback(
+                sc,
+                &handle,
+                &track,
+                2,
+                500,
+                48_000,
+                Some(session),
+                c2.clone(),
+            )
+            .await
+            .expect("backward HLS seek from RAM cache");
+            assert!(dec2.pcm_rx.occupied_len() >= 2);
+            assert_eq!(
+                seg0_hits.load(Ordering::SeqCst),
+                hits_before_back_seek,
+                "backward seek into cached segment 0 must perform 0 redundant HTTP requests"
+            );
+            c1.cancel();
+            c2.cancel();
+            cancel.cancel();
+        });
     }
 }

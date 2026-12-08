@@ -1,15 +1,23 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::models::{PlayHistoryEntry, PlaylistSummary, Track, Transcoding};
+use crate::models::{
+    CrossfadeStyle, LocalPlaylistSummary, PlayHistoryEntry, RepeatMode, Track, Transcoding,
+};
 
 const DEFAULT_CROSSFADE_MS: u32 = 3500;
 const DEFAULT_VOLUME: f32 = 1.0;
+const DEFAULT_AUTO_RADIO_ENABLED: bool = true;
 const KEY_CROSSFADE_MS: &str = "crossfade_ms";
+const KEY_CROSSFADE_STYLE: &str = "crossfade_style";
+const KEY_REPEAT_MODE: &str = "repeat_mode";
+const KEY_SHUFFLE_ENABLED: &str = "shuffle_enabled";
 const KEY_VOLUME: &str = "volume";
+const KEY_AUTO_RADIO_ENABLED: &str = "auto_radio_enabled";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS client_id_cache (
@@ -55,6 +63,9 @@ CREATE TABLE IF NOT EXISTS play_history (
     artist TEXT NOT NULL,
     duration_ms INTEGER NOT NULL,
     permalink_url TEXT NOT NULL,
+    artwork_url TEXT,
+    transcodings_json TEXT,
+    waveform_url TEXT,
     played_at INTEGER NOT NULL
 );
 
@@ -114,6 +125,7 @@ impl TrackRow {
             artist: self.artist,
             duration_ms: self.duration_ms as u64,
             artwork_url: self.artwork_url,
+            waveform_url: None,
             permalink_url: self.permalink_url,
             transcodings,
         })
@@ -168,6 +180,7 @@ impl Db {
     fn init_schema(&self) -> Result<(), DbError> {
         let conn = self.lock()?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_play_history(&conn)?;
         Ok(())
     }
 
@@ -305,7 +318,7 @@ impl Db {
         Ok(())
     }
 
-    pub fn list_playlists(&self) -> Result<Vec<PlaylistSummary>, DbError> {
+    pub fn list_playlists(&self) -> Result<Vec<LocalPlaylistSummary>, DbError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT p.id, p.name, COUNT(pt.track_id)
@@ -318,7 +331,7 @@ impl Db {
         let rows = stmt
             .query_map([], |row| {
                 let count: i64 = row.get(2)?;
-                Ok(PlaylistSummary {
+                Ok(LocalPlaylistSummary {
                     id: row.get(0)?,
                     name: row.get(1)?,
                     track_count: usize::try_from(count).unwrap_or(0),
@@ -400,17 +413,31 @@ impl Db {
     }
 
     pub fn record_play(&self, track: &Track) -> Result<(), DbError> {
+        let transcodings_json = serde_json::to_string(&track.transcodings)?;
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO play_history (
-                 track_id, title, artist, duration_ms, permalink_url, played_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 track_id, title, artist, duration_ms, permalink_url,
+                 artwork_url, transcodings_json, waveform_url, played_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(track_id) DO UPDATE SET
+                 title = excluded.title,
+                 artist = excluded.artist,
+                 duration_ms = excluded.duration_ms,
+                 permalink_url = excluded.permalink_url,
+                 artwork_url = excluded.artwork_url,
+                 transcodings_json = excluded.transcodings_json,
+                 waveform_url = COALESCE(excluded.waveform_url, play_history.waveform_url),
+                 played_at = excluded.played_at",
             params![
                 track.id as i64,
                 track.title,
                 track.artist,
                 track.duration_ms as i64,
                 track.permalink_url,
+                track.artwork_url,
+                transcodings_json,
+                track.waveform_url,
                 now_unix_secs(),
             ],
         )?;
@@ -420,7 +447,8 @@ impl Db {
     pub fn list_play_history(&self, limit: usize) -> Result<Vec<PlayHistoryEntry>, DbError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT id, track_id, title, artist, duration_ms, permalink_url, played_at
+            "SELECT id, track_id, title, artist, duration_ms, permalink_url,
+                    artwork_url, transcodings_json, played_at, waveform_url
              FROM play_history
              ORDER BY played_at DESC, id DESC
              LIMIT ?1",
@@ -431,6 +459,11 @@ impl Db {
             .query_map(params![limit_i64], |row| {
                 let track_id: i64 = row.get(1)?;
                 let duration_ms: i64 = row.get(4)?;
+                let transcodings_json: Option<String> = row.get(7)?;
+                let transcodings = transcodings_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Vec<Transcoding>>(raw).ok())
+                    .unwrap_or_default();
                 Ok(PlayHistoryEntry {
                     id: row.get(0)?,
                     track_id: track_id as u64,
@@ -438,12 +471,74 @@ impl Db {
                     artist: row.get(3)?,
                     duration_ms: duration_ms as u64,
                     permalink_url: row.get(5)?,
-                    played_at: row.get(6)?,
+                    artwork_url: row.get(6)?,
+                    waveform_url: row.get(9)?,
+                    transcodings,
+                    played_at: row.get(8)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(rows)
+    }
+
+    /// Lists up to `limit` most recent `play_history` track IDs missing artwork or waveform metadata.
+    pub fn list_history_ids_missing_metadata(&self, limit: usize) -> Result<Vec<u64>, DbError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT track_id
+             FROM play_history
+             WHERE artwork_url IS NULL OR waveform_url IS NULL
+             ORDER BY played_at DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let ids = stmt
+            .query_map(params![limit_i64], |row| {
+                let track_id: i64 = row.get(0)?;
+                Ok(track_id as u64)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    /// Backfills `artwork_url`, `waveform_url`, and `transcodings_json` by `track_id`
+    /// without altering `played_at`.
+    pub fn backfill_history_metadata(&self, tracks: &[Track]) -> Result<usize, DbError> {
+        if tracks.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE play_history
+                 SET artwork_url = COALESCE(?1, artwork_url),
+                     waveform_url = COALESCE(?2, waveform_url),
+                     transcodings_json = COALESCE(?3, transcodings_json)
+                 WHERE track_id = ?4",
+            )?;
+            for track in tracks {
+                let transcodings_json = if track.transcodings.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::to_string(&track.transcodings)?)
+                };
+                let rows = stmt.execute(params![
+                    track.artwork_url,
+                    track.waveform_url,
+                    transcodings_json,
+                    track.id as i64,
+                ])?;
+                updated += rows;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, DbError> {
@@ -511,6 +606,121 @@ impl Db {
         };
         self.set_setting(KEY_VOLUME, &clamped.to_string())
     }
+
+    pub fn get_auto_radio_enabled(&self) -> Result<bool, DbError> {
+        match self.get_setting(KEY_AUTO_RADIO_ENABLED)? {
+            Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Ok(true),
+                "false" | "0" => Ok(false),
+                _ => Err(DbError::InvalidSetting {
+                    key: KEY_AUTO_RADIO_ENABLED.to_string(),
+                    value,
+                }),
+            },
+            None => Ok(DEFAULT_AUTO_RADIO_ENABLED),
+        }
+    }
+
+    pub fn set_auto_radio_enabled(&self, enabled: bool) -> Result<(), DbError> {
+        self.set_setting(
+            KEY_AUTO_RADIO_ENABLED,
+            if enabled { "true" } else { "false" },
+        )
+    }
+
+    pub fn get_crossfade_style(&self) -> Result<CrossfadeStyle, DbError> {
+        match self.get_setting(KEY_CROSSFADE_STYLE)? {
+            Some(value) => CrossfadeStyle::parse(&value).ok_or(DbError::InvalidSetting {
+                key: KEY_CROSSFADE_STYLE.to_string(),
+                value,
+            }),
+            None => Ok(CrossfadeStyle::Smooth),
+        }
+    }
+
+    pub fn set_crossfade_style(&self, style: CrossfadeStyle) -> Result<(), DbError> {
+        self.set_setting(KEY_CROSSFADE_STYLE, style.as_str())
+    }
+
+    pub fn get_repeat_mode(&self) -> Result<RepeatMode, DbError> {
+        match self.get_setting(KEY_REPEAT_MODE)? {
+            Some(value) => RepeatMode::parse(&value).ok_or(DbError::InvalidSetting {
+                key: KEY_REPEAT_MODE.to_string(),
+                value,
+            }),
+            None => Ok(RepeatMode::Off),
+        }
+    }
+
+    pub fn set_repeat_mode(&self, mode: RepeatMode) -> Result<(), DbError> {
+        self.set_setting(KEY_REPEAT_MODE, mode.as_str())
+    }
+
+    pub fn get_shuffle_enabled(&self) -> Result<bool, DbError> {
+        match self.get_setting(KEY_SHUFFLE_ENABLED)? {
+            Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Ok(true),
+                "false" | "0" => Ok(false),
+                _ => Err(DbError::InvalidSetting {
+                    key: KEY_SHUFFLE_ENABLED.to_string(),
+                    value,
+                }),
+            },
+            None => Ok(false),
+        }
+    }
+
+    pub fn set_shuffle_enabled(&self, enabled: bool) -> Result<(), DbError> {
+        self.set_setting(
+            KEY_SHUFFLE_ENABLED,
+            if enabled { "true" } else { "false" },
+        )
+    }
+}
+
+fn migrate_play_history(conn: &Connection) -> Result<(), DbError> {
+    let mut existing_cols = HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(play_history)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            existing_cols.insert(name);
+        }
+    }
+
+    if !existing_cols.contains("artwork_url") {
+        conn.execute("ALTER TABLE play_history ADD COLUMN artwork_url TEXT", [])?;
+    }
+    if !existing_cols.contains("transcodings_json") {
+        conn.execute(
+            "ALTER TABLE play_history ADD COLUMN transcodings_json TEXT",
+            [],
+        )?;
+    }
+    if !existing_cols.contains("waveform_url") {
+        conn.execute("ALTER TABLE play_history ADD COLUMN waveform_url TEXT", [])?;
+    }
+
+    // Deduplicate any legacy duplicate track_id rows keeping the newest (played_at, id).
+    conn.execute(
+        "DELETE FROM play_history
+         WHERE id NOT IN (
+             SELECT p1.id FROM play_history p1
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM play_history p2
+                 WHERE p2.track_id = p1.track_id
+                   AND (p2.played_at > p1.played_at OR (p2.played_at = p1.played_at AND p2.id > p1.id))
+             )
+         )",
+        [],
+    )?;
+
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_play_history_track_id ON play_history(track_id)",
+        [],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -525,6 +735,7 @@ mod tests {
             artist: format!("Artist {id}"),
             duration_ms: 180_000 + id,
             artwork_url: Some(format!("https://i1.sndcdn.com/artworks-{id}-large.jpg")),
+            waveform_url: None,
             permalink_url: format!("https://soundcloud.com/artist-{id}/track-{id}"),
             transcodings: vec![
                 Transcoding {
@@ -684,12 +895,12 @@ mod tests {
         assert_eq!(
             summaries,
             vec![
-                PlaylistSummary {
+                LocalPlaylistSummary {
                     id: p1,
                     name: "Chill".to_string(),
                     track_count: 2,
                 },
-                PlaylistSummary {
+                LocalPlaylistSummary {
                     id: p2,
                     name: "Focus".to_string(),
                     track_count: 0,
@@ -721,34 +932,96 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let t1 = sample_track(10, "One");
         let t2 = sample_track(20, "Two");
+        let mut t1_updated = t1.clone();
+        t1_updated.title = "One Updated".to_string();
 
         db.record_play(&t1).unwrap();
         db.record_play(&t2).unwrap();
-        db.record_play(&t1).unwrap();
+        // Upsert on conflict(track_id) keeps unique row and updates metadata
+        db.record_play(&t1_updated).unwrap();
 
-        // Force distinct played_at for two entries and keep same played_at tiebreak on id
         {
             let conn = db.lock().unwrap();
-            conn.execute("UPDATE play_history SET played_at = 100 WHERE id = 1", [])
-                .unwrap();
-            conn.execute("UPDATE play_history SET played_at = 200 WHERE id = 2", [])
-                .unwrap();
-            conn.execute("UPDATE play_history SET played_at = 200 WHERE id = 3", [])
-                .unwrap();
+            conn.execute(
+                "UPDATE play_history SET played_at = 150 WHERE track_id = ?1",
+                params![t2.id as i64],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE play_history SET played_at = 250 WHERE track_id = ?1",
+                params![t1.id as i64],
+            )
+            .unwrap();
         }
 
-        let top_two = db.list_play_history(2).unwrap();
-        assert_eq!(top_two.len(), 2);
-        assert_eq!(top_two[0].id, 3);
-        assert_eq!(top_two[0].track_id, t1.id);
-        assert_eq!(top_two[1].id, 2);
-        assert_eq!(top_two[1].track_id, t2.id);
-
         let all = db.list_play_history(10).unwrap();
-        assert_eq!(all.len(), 3);
-        assert_eq!(all[2].id, 1);
+        assert_eq!(all.len(), 2, "play_history must deduplicate on track_id");
+        assert_eq!(all[0].track_id, t1.id);
+        assert_eq!(all[0].title, "One Updated");
+        assert_eq!(all[0].artwork_url, t1_updated.artwork_url);
+        assert_eq!(all[0].transcodings, t1_updated.transcodings);
+        assert_eq!(all[0].to_track(), t1_updated);
+        assert_eq!(all[1].track_id, t2.id);
+
+        let top_one = db.list_play_history(1).unwrap();
+        assert_eq!(top_one.len(), 1);
+        assert_eq!(top_one[0].track_id, t1.id);
 
         assert!(db.list_play_history(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn play_history_migration_dedups_legacy_rows_and_adds_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE play_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                track_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                permalink_url TEXT NOT NULL,
+                played_at INTEGER NOT NULL
+            );
+            INSERT INTO play_history (id, track_id, title, artist, duration_ms, permalink_url, played_at)
+            VALUES
+                (1, 100, 'Old A', 'Artist', 120000, 'https://soundcloud.com/a', 10),
+                (2, 200, 'B', 'Artist B', 150000, 'https://soundcloud.com/b', 20),
+                (3, 100, 'New A', 'Artist', 120000, 'https://soundcloud.com/a', 30),
+                (4, 300, 'Tie 1', 'Artist C', 180000, 'https://soundcloud.com/c', 25),
+                (5, 300, 'Tie 2', 'Artist C', 180000, 'https://soundcloud.com/c', 25);",
+        )
+        .unwrap();
+
+        // Run migration twice to confirm idempotency.
+        migrate_play_history(&conn).unwrap();
+        migrate_play_history(&conn).unwrap();
+
+        let db = Db {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        let entries = db.list_play_history(20).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].track_id, 100);
+        assert_eq!(entries[0].title, "New A");
+        assert_eq!(entries[0].artwork_url, None);
+        assert!(entries[0].transcodings.is_empty());
+        assert_eq!(entries[1].track_id, 300);
+        assert_eq!(entries[1].title, "Tie 2");
+        assert_eq!(entries[2].track_id, 200);
+
+        // Subsequent upsert preserves uniqueness and populates artwork/transcodings/waveform_url.
+        let mut fresh_a = sample_track(100, "Fresh A");
+        fresh_a.waveform_url = Some("https://wave.sndcdn.com/fresh-a.json".to_string());
+        db.record_play(&fresh_a).unwrap();
+        let after = db.list_play_history(20).unwrap();
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[0].track_id, 100);
+        assert_eq!(
+            after[0].waveform_url.as_deref(),
+            Some("https://wave.sndcdn.com/fresh-a.json")
+        );
+        assert_eq!(after[0].to_track(), fresh_a);
     }
 
     #[test]
@@ -775,6 +1048,13 @@ mod tests {
         assert!((db.get_volume().unwrap() - 1.0).abs() < f32::EPSILON);
         db.set_volume(-0.2).unwrap();
         assert!((db.get_volume().unwrap() - 0.0).abs() < f32::EPSILON);
+
+        // Auto-radio setting defaults true and persists toggles
+        assert!(db.get_auto_radio_enabled().unwrap());
+        db.set_auto_radio_enabled(false).unwrap();
+        assert!(!db.get_auto_radio_enabled().unwrap());
+        db.set_auto_radio_enabled(true).unwrap();
+        assert!(db.get_auto_radio_enabled().unwrap());
     }
 
     #[test]
@@ -792,5 +1072,81 @@ mod tests {
         db.set_volume(0.75).unwrap();
         assert_eq!(db.get_crossfade_ms().unwrap(), 4500);
         assert!((db.get_volume().unwrap() - 0.75).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn settings_crossfade_style_repeat_and_shuffle_roundtrip() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(db.get_crossfade_style().unwrap(), CrossfadeStyle::Smooth);
+        assert_eq!(db.get_repeat_mode().unwrap(), RepeatMode::Off);
+        assert!(!db.get_shuffle_enabled().unwrap());
+
+        for style in [
+            CrossfadeStyle::Linear,
+            CrossfadeStyle::BassSwap,
+            CrossfadeStyle::Smooth,
+        ] {
+            db.set_crossfade_style(style).unwrap();
+            assert_eq!(db.get_crossfade_style().unwrap(), style);
+        }
+
+        for mode in [RepeatMode::All, RepeatMode::One, RepeatMode::Off] {
+            db.set_repeat_mode(mode).unwrap();
+            assert_eq!(db.get_repeat_mode().unwrap(), mode);
+        }
+
+        db.set_shuffle_enabled(true).unwrap();
+        assert!(db.get_shuffle_enabled().unwrap());
+        db.set_shuffle_enabled(false).unwrap();
+        assert!(!db.get_shuffle_enabled().unwrap());
+
+        db.set_setting("crossfade_style", "bogus").unwrap();
+        assert!(matches!(
+            db.get_crossfade_style(),
+            Err(DbError::InvalidSetting { .. })
+        ));
+    }
+
+    #[test]
+    fn play_history_backfill_updates_metadata_and_preserves_played_at() {
+        let db = Db::open_in_memory().unwrap();
+        let legacy_played_at = 1_700_000_000_i64;
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO play_history (track_id, title, artist, duration_ms, permalink_url, artwork_url, waveform_url, transcodings_json, played_at)
+                 VALUES (4242, 'Legacy Track', 'Legacy Artist', 180000, 'https://soundcloud.com/a/b', NULL, NULL, NULL, ?1)",
+                params![legacy_played_at],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO play_history (track_id, title, artist, duration_ms, permalink_url, artwork_url, waveform_url, transcodings_json, played_at)
+                 VALUES (4243, 'Already Complete', 'Artist', 180000, 'https://soundcloud.com/a/c', 'https://art/4243.jpg', 'https://wave/4243.json', '[]', ?1)",
+                params![legacy_played_at + 10],
+            )
+            .unwrap();
+        }
+
+        let missing = db.list_history_ids_missing_metadata(50).unwrap();
+        assert_eq!(missing, vec![4242]);
+
+        let mut hydrated = sample_track(4242, "Legacy Track");
+        hydrated.artwork_url = Some("https://i1.sndcdn.com/artworks-4242-large.jpg".to_string());
+        hydrated.waveform_url = Some("https://wave.sndcdn.com/4242_m.json".to_string());
+
+        let updated = db.backfill_history_metadata(&[hydrated.clone()]).unwrap();
+        assert_eq!(updated, 1);
+
+        assert!(db.list_history_ids_missing_metadata(50).unwrap().is_empty());
+
+        let history = db.list_play_history(10).unwrap();
+        let entry = history
+            .into_iter()
+            .find(|e| e.track_id == 4242)
+            .expect("backfilled entry");
+        assert_eq!(entry.played_at, legacy_played_at);
+        assert_eq!(entry.artwork_url, hydrated.artwork_url);
+        assert_eq!(entry.waveform_url, hydrated.waveform_url);
+        assert_eq!(entry.transcodings, hydrated.transcodings);
     }
 }
