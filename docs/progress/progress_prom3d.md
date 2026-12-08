@@ -36,4 +36,4 @@
   - At 4s: `PrivateWS = 29.99 MiB`, `WS = 70.11 MiB`, `Commit = 54.73 MiB`
   - At 6s: `PrivateWS = 29.99 MiB`, `CpuDelta_4_6s = 0.0156s` (`0.0%` idle CPU, `ControlFlow::Wait`)
   - At 9s–13s steady state: `PrivateWS = 30.33 MiB`
-- **Commit hash**: pending
+- **Commit hash**: `5e88a47` (implementation on `feat/wave3-ui-rewrite`)
