@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use egui::{ColorImage, CornerRadius, Sense, TextureHandle, TextureOptions, Vec2};
+use egui::{Color32, ColorImage, CornerRadius, Sense, TextureHandle, TextureOptions, Vec2};
 use tokio::sync::Semaphore;
 
 use crate::ui::icons;
@@ -21,6 +21,7 @@ pub fn preferred_artwork_url(url: &str) -> String {
 
 struct CachedArtwork {
     texture: TextureHandle,
+    accent: Color32,
     last_used: u64,
 }
 
@@ -83,6 +84,11 @@ impl ArtworkCache {
         self.entries.contains_key(url)
     }
 
+    /// Returns the pre-computed ambient accent color for a cached artwork URL (O(1) lookup).
+    pub fn accent_color(&self, url: &str) -> Option<Color32> {
+        self.entries.get(url.trim()).map(|entry| entry.accent)
+    }
+
     /// Uploads any finished background-decoded thumbnails into `egui` textures.
     pub fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(res) = self.rx.try_recv() {
@@ -104,12 +110,14 @@ impl ArtworkCache {
     pub fn insert_image(&mut self, ctx: &egui::Context, url: String, image: ColorImage) {
         self.access_clock = self.access_clock.wrapping_add(1);
         let clock = self.access_clock;
+        let accent = extract_image_accent(&image);
         let tex_name = format!("art:{url}");
         let texture = ctx.load_texture(tex_name, image, TextureOptions::LINEAR);
         self.entries.insert(
             url,
             CachedArtwork {
                 texture,
+                accent,
                 last_used: clock,
             },
         );
@@ -173,6 +181,49 @@ impl ArtworkCache {
         });
 
         None
+    }
+}
+
+fn extract_image_accent(image: &ColorImage) -> Color32 {
+    let mut best_score = -1.0_f32;
+    let mut best = Color32::from_rgb(0x88, 0x6A, 0x58);
+    let mut sum_r = 0u64;
+    let mut sum_g = 0u64;
+    let mut sum_b = 0u64;
+    let mut count = 0u64;
+
+    for px in image.pixels.iter().step_by(9) {
+        if px.a() < 128 {
+            continue;
+        }
+        let r = px.r();
+        let g = px.g();
+        let b = px.b();
+        sum_r += u64::from(r);
+        sum_g += u64::from(g);
+        sum_b += u64::from(b);
+        count += 1;
+
+        let max = r.max(g).max(b) as f32;
+        let min = r.min(g).min(b) as f32;
+        let sat = max - min;
+        let luma = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
+        let mid = 1.0 - ((luma - 135.0).abs() / 150.0).clamp(0.0, 0.85);
+        let score = sat * mid;
+        if score > best_score {
+            best_score = score;
+            best = Color32::from_rgb(r, g, b);
+        }
+    }
+
+    if best_score < 16.0 && count > 0 {
+        Color32::from_rgb(
+            (sum_r / count) as u8,
+            (sum_g / count) as u8,
+            (sum_b / count) as u8,
+        )
+    } else {
+        best
     }
 }
 

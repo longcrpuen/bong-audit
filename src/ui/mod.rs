@@ -1,10 +1,15 @@
 pub mod arrive;
 pub mod artwork;
+pub mod home_explore;
 pub mod icons;
+pub mod overlays;
 pub mod player_bar;
 pub mod search_bar;
+pub mod search_view;
+pub mod settings_view;
 pub mod shell;
 pub mod theme;
+pub mod track_row;
 pub mod views;
 pub mod wheel;
 
@@ -13,6 +18,7 @@ use winit::window::ResizeDirection;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavDestination {
     Home,
+    Explore,
     Search,
     Library,
     Settings,
@@ -24,12 +30,11 @@ pub enum LibrarySubTab {
     Liked,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SearchTab {
-    #[default]
-    Tracks,
-    Artists,
-    Playlists,
+/// Reserved empty slot anchors for the next mini-wave Living Cloud Mascot Engine.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MascotSlots {
+    pub top_left_rect: Option<egui::Rect>,
+    pub above_player_rect: Option<egui::Rect>,
 }
 
 #[derive(Debug, Default)]

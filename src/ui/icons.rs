@@ -1,28 +1,13 @@
-use std::f32::consts::{FRAC_PI_2, TAU};
 use std::hash::Hash;
-use std::time::{Duration, Instant};
 
+use bong::models::RepeatMode;
 use egui::epaint::PathShape;
 use egui::{
-    Color32, CornerRadius, CursorIcon, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui,
-    Vec2, pos2, vec2,
+    Color32, CornerRadius, CursorIcon, Painter, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
+    Ui, Vec2, pos2, vec2,
 };
 
 use crate::ui::theme::BongTheme;
-
-pub const HOLD_TO_UNLIKE_DURATION: Duration = Duration::from_millis(550);
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct LikeHoldState {
-    hold_start: Option<Instant>,
-    suppress_next_click: bool,
-    show_hold_hint: bool,
-}
-
-pub struct LikeButtonOutcome {
-    pub response: Response,
-    pub toggled: bool,
-}
 
 /// Draws a filled play triangle optically centered around `center`.
 pub fn paint_play_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
@@ -50,6 +35,196 @@ pub fn paint_pause_icon(painter: &Painter, center: Pos2, size: f32, color: Color
         CornerRadius::same(1),
         color,
     );
+}
+
+/// Draws an animated hamburger (`open_t = 0.0`) <-> `menu_open` (`open_t = 1.0`) vector icon.
+pub fn paint_hamburger_icon(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    open_t: f32,
+    color: Color32,
+) {
+    let t = open_t.clamp(0.0, 1.0);
+    let half = size * 0.42;
+    let dy = size * 0.28;
+    let stroke = Stroke::new((size * 0.11).clamp(1.5, 1.8), color);
+
+    // Top and bottom bars indent left as `open_t` approaches 1.0 to make room for the chevron.
+    let top_bot_left = -half + t * (size * 0.24);
+    let mid_left = -half + t * (size * 0.14);
+    let right = half;
+
+    painter.line_segment(
+        [
+            pos2(center.x + top_bot_left, center.y - dy),
+            pos2(center.x + right, center.y - dy),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x + mid_left, center.y),
+            pos2(center.x + right, center.y),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x + top_bot_left, center.y + dy),
+            pos2(center.x + right, center.y + dy),
+        ],
+        stroke,
+    );
+
+    if t > 0.08 {
+        let chev_fg = color.gamma_multiply(t);
+        let chev_stroke = Stroke::new((size * 0.11).clamp(1.5, 1.8), chev_fg);
+        let tip = pos2(center.x - half * 0.92, center.y);
+        let arm = size * 0.20 * t;
+        painter.line_segment([tip, tip + vec2(arm, -arm)], chev_stroke);
+        painter.line_segment([tip, tip + vec2(arm, arm)], chev_stroke);
+    }
+}
+
+/// Draws a crisp 4-point compass/diamond icon for `Khám phá`.
+pub fn paint_explore_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size * 0.44;
+    let stroke = Stroke::new(1.55_f32, color);
+    painter.circle_stroke(center, r, stroke);
+    let needle = vec![
+        center + vec2(r * 0.44, -r * 0.44),
+        center + vec2(r * 0.14, r * 0.14),
+        center + vec2(-r * 0.44, r * 0.44),
+        center + vec2(-r * 0.14, -r * 0.14),
+    ];
+    painter.add(PathShape::convex_polygon(needle, color, Stroke::NONE));
+}
+
+/// Draws a crisp shuffle crossed-arrows vector icon.
+pub fn paint_shuffle_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size * 0.42;
+    let stroke = Stroke::new(1.45_f32, color);
+    painter.line_segment(
+        [center + vec2(-s, -s * 0.58), center + vec2(-s * 0.18, -s * 0.58)],
+        stroke,
+    );
+    painter.line_segment(
+        [center + vec2(-s * 0.18, -s * 0.58), center + vec2(s * 0.22, s * 0.58)],
+        stroke,
+    );
+    painter.line_segment(
+        [center + vec2(s * 0.22, s * 0.58), center + vec2(s * 0.95, s * 0.58)],
+        stroke,
+    );
+
+    painter.line_segment(
+        [center + vec2(-s, s * 0.58), center + vec2(-s * 0.18, s * 0.58)],
+        stroke,
+    );
+    painter.line_segment(
+        [center + vec2(-s * 0.18, s * 0.58), center + vec2(s * 0.22, -s * 0.58)],
+        stroke,
+    );
+    painter.line_segment(
+        [center + vec2(s * 0.22, -s * 0.58), center + vec2(s * 0.95, -s * 0.58)],
+        stroke,
+    );
+
+    let ah = s * 0.30;
+    for y in [-s * 0.58, s * 0.58] {
+        let tip = center + vec2(s * 0.98, y);
+        painter.line_segment([tip, tip + vec2(-ah, -ah)], stroke);
+        painter.line_segment([tip, tip + vec2(-ah, ah)], stroke);
+    }
+}
+
+/// Draws a crisp repeat loop vector icon (`Off`, `All`, `One` with tiny vector `1`).
+pub fn paint_repeat_icon(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    mode: RepeatMode,
+    color: Color32,
+) {
+    let w = size * 0.42;
+    let h = size * 0.30;
+    let stroke = Stroke::new(1.45_f32, color);
+    let ah = size * 0.14;
+
+    // Top bar -> right arrow
+    painter.line_segment(
+        [center + vec2(-w, 0.0), center + vec2(-w, -h * 0.55)],
+        stroke,
+    );
+    painter.line_segment(
+        [center + vec2(-w, -h * 0.55), center + vec2(-w * 0.55, -h)],
+        stroke,
+    );
+    painter.line_segment(
+        [center + vec2(-w * 0.55, -h), center + vec2(w, -h)],
+        stroke,
+    );
+    let top_tip = center + vec2(w, -h);
+    painter.line_segment([top_tip, top_tip + vec2(-ah, -ah)], stroke);
+    painter.line_segment([top_tip, top_tip + vec2(-ah, ah)], stroke);
+
+    // Bottom bar -> left arrow
+    painter.line_segment(
+        [center + vec2(w, 0.0), center + vec2(w, h * 0.55)],
+        stroke,
+    );
+    painter.line_segment(
+        [center + vec2(w, h * 0.55), center + vec2(w * 0.55, h)],
+        stroke,
+    );
+    painter.line_segment(
+        [center + vec2(w * 0.55, h), center + vec2(-w, h)],
+        stroke,
+    );
+    let bot_tip = center + vec2(-w, h);
+    painter.line_segment([bot_tip, bot_tip + vec2(ah, -ah)], stroke);
+    painter.line_segment([bot_tip, bot_tip + vec2(ah, ah)], stroke);
+
+    if mode == RepeatMode::One {
+        let s1 = Stroke::new(1.5_f32, color);
+        painter.line_segment(
+            [center + vec2(0.0, -size * 0.14), center + vec2(0.0, size * 0.15)],
+            s1,
+        );
+        painter.line_segment(
+            [
+                center + vec2(0.0, -size * 0.14),
+                center + vec2(-size * 0.09, -size * 0.06),
+            ],
+            s1,
+        );
+    }
+}
+
+/// Draws 3 stacked vertical dots (`⋮`) for track row context menus.
+pub fn paint_more_vert_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = (size * 0.095).clamp(1.3, 2.0);
+    let dy = size * 0.28;
+    for offset in [-dy, 0.0, dy] {
+        painter.circle_filled(center + vec2(0.0, offset), r, color);
+    }
+}
+
+/// Draws an up/down chevron for toggling the slide-up Now Playing overlay.
+pub fn paint_chevron_up_down_icon(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    pointing_down: bool,
+    color: Color32,
+) {
+    let w = size * 0.34;
+    let h = size * 0.18;
+    let dy = if pointing_down { h } else { -h };
+    let stroke = Stroke::new(1.6_f32, color);
+    painter.line_segment([center + vec2(-w, -dy), center + vec2(0.0, dy)], stroke);
+    painter.line_segment([center + vec2(0.0, dy), center + vec2(w, -dy)], stroke);
 }
 
 /// Draws a crisp heart icon (`filled` solid or stroked outline).
@@ -313,96 +488,56 @@ pub fn pill_icon_button(
     resp
 }
 
-fn step_like_hold(
-    state: &mut LikeHoldState,
-    is_liked: bool,
-    primary_down_inside: bool,
-    clicked: bool,
-    hovered: bool,
-    now: Instant,
-) -> (bool, f32) {
-    if !is_liked {
-        state.hold_start = None;
-        state.show_hold_hint = false;
-        if state.suppress_next_click {
-            if clicked || !primary_down_inside {
-                state.suppress_next_click = false;
-            }
-            return (false, 0.0);
-        }
-        return (clicked, 0.0);
-    }
-
-    state.suppress_next_click = false;
-    if primary_down_inside {
-        state.show_hold_hint = false;
-        let start = *state.hold_start.get_or_insert(now);
-        let elapsed = now.saturating_duration_since(start);
-        if elapsed >= HOLD_TO_UNLIKE_DURATION {
-            state.hold_start = None;
-            state.suppress_next_click = true;
-            return (true, 0.0);
-        }
-        let progress =
-            (elapsed.as_secs_f32() / HOLD_TO_UNLIKE_DURATION.as_secs_f32()).clamp(0.001, 1.0);
-        return (false, progress);
-    }
-
-    state.hold_start = None;
-    if clicked {
-        state.show_hold_hint = true;
-    } else if !hovered {
-        state.show_hold_hint = false;
-    }
-    (false, 0.0)
-}
-
-/// Shared like button: single-click to like, continuous 550ms primary-hold with progress ring to unlike.
-#[allow(clippy::too_many_arguments)]
-pub fn like_button(
+/// M3E Heart icon-button toggle:
+/// - Unliked: circular outline (`radius = size.y / 2`) + outline heart
+/// - Liked: `12px` squircle filled (`primary_container`) + filled `primary` heart
+///
+/// Single click toggles immediately (paired with bottom Toast `Hoàn tác` undo).
+pub fn m3e_heart_button(
     ui: &mut Ui,
     id_salt: impl Hash,
     is_liked: bool,
     size: Vec2,
     icon_size: f32,
-    hover_bg: Color32,
     theme: &BongTheme,
-) -> LikeButtonOutcome {
+) -> Response {
     let id = ui.make_persistent_id(id_salt);
     let (rect, _) = ui.allocate_exact_size(size, Sense::empty());
-    let mut resp = ui.interact(rect, id, Sense::click());
+    let resp = ui.interact(rect, id, Sense::click());
     let hovered = resp.hovered();
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let primary_down_inside = resp.is_pointer_button_down_on()
-        && ui.input(|i| i.pointer.primary_down())
-        && ui.rect_contains_pointer(rect);
+    let morph_t = ui.ctx().animate_bool_with_time(id.with("m3e"), is_liked, 0.16);
+    let round_r = size.x.min(size.y) * 0.5;
+    let squircle_r = 12.0_f32.min(round_r);
+    let radius = (round_r + (squircle_r - round_r) * morph_t).round() as u8;
 
-    let mut state = ui
-        .memory(|m| m.data.get_temp::<LikeHoldState>(id))
-        .unwrap_or_default();
-    let (toggled, hold_progress) = step_like_hold(
-        &mut state,
-        is_liked,
-        primary_down_inside,
-        resp.clicked(),
-        hovered,
-        Instant::now(),
-    );
-    ui.memory_mut(|m| {
-        if state == LikeHoldState::default() {
-            m.data.remove_temp::<LikeHoldState>(id);
+    let bg = if morph_t > 0.01 {
+        let base = if hovered {
+            theme.primary_container.linear_multiply(1.12)
         } else {
-            m.data.insert_temp(id, state);
-        }
-    });
+            theme.primary_container
+        };
+        base.gamma_multiply(morph_t)
+    } else if hovered {
+        theme.secondary_container
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(radius), bg);
+    }
 
-    if hovered || hold_progress > 0.0 {
-        let radius = (size.x.min(size.y) * 0.5).round() as u8;
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(radius), hover_bg);
+    if morph_t < 0.99 {
+        let outline_alpha = (1.0 - morph_t) * if hovered { 0.85 } else { 0.45 };
+        ui.painter().rect_stroke(
+            rect.shrink(0.6),
+            CornerRadius::same(radius),
+            Stroke::new(1.1_f32, theme.on_surface_variant.gamma_multiply(outline_alpha)),
+            StrokeKind::Inside,
+        );
     }
 
     let fg = if is_liked {
@@ -414,176 +549,66 @@ pub fn like_button(
     };
     paint_heart_icon(ui.painter(), rect.center(), icon_size, is_liked, fg);
 
-    if hold_progress > 0.0 {
-        let ring_r = (size.x.min(size.y) * 0.5 - 1.5).max(icon_size * 0.5 + 1.5);
-        ui.painter().circle_stroke(
-            rect.center(),
-            ring_r,
-            Stroke::new(1.8_f32, theme.primary.gamma_multiply(0.22)),
-        );
-        let steps = ((hold_progress * 28.0).ceil() as usize).clamp(4, 28);
-        let span = TAU * hold_progress;
-        let pts: Vec<Pos2> = (0..=steps)
-            .map(|i| {
-                let angle = -FRAC_PI_2 + span * (i as f32 / steps as f32);
-                rect.center() + vec2(angle.cos(), angle.sin()) * ring_r
-            })
-            .collect();
-        ui.painter()
-            .add(Shape::line(pts, Stroke::new(2.0_f32, theme.primary)));
-        ui.ctx().request_repaint();
-    }
-
-    if is_liked {
-        if state.show_hold_hint && hovered {
-            resp.show_tooltip_text("Giữ để bỏ thích");
-        } else {
-            resp = resp.on_hover_text("Giữ để bỏ thích");
-        }
+    let tip = if is_liked {
+        "Bỏ yêu thích"
     } else {
-        resp = resp.on_hover_text("Yêu thích");
-    }
-
-    LikeButtonOutcome {
-        response: resp,
-        toggled,
-    }
+        "Yêu thích"
+    };
+    resp.on_hover_text(tip)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::theme::ThemePreset;
+    use std::time::Duration;
 
     #[test]
-    fn like_hold_state_machine_likes_on_click_and_unlikes_only_after_550ms_hold() {
-        let mut state = LikeHoldState::default();
-        let t0 = Instant::now();
-
-        // Single click while unliked immediately likes.
-        let (toggled, prog) = step_like_hold(&mut state, false, false, true, true, t0);
-        assert!(toggled);
-        assert_eq!(prog, 0.0);
-
-        // Single click while liked does NOT unlike and sets hold hint.
-        let (toggled, prog) = step_like_hold(&mut state, true, false, true, true, t0);
-        assert!(!toggled);
-        assert_eq!(prog, 0.0);
-        assert!(state.show_hold_hint);
-
-        // Hold for 300ms then release early cancels without unliking.
-        let (_, prog1) = step_like_hold(&mut state, true, true, false, true, t0);
-        assert!(prog1 > 0.0);
-        let (toggled, prog2) = step_like_hold(
-            &mut state,
-            true,
-            true,
-            false,
-            true,
-            t0 + Duration::from_millis(300),
-        );
-        assert!(!toggled);
-        assert!(prog2 > 0.5 && prog2 < 0.6);
-
-        let (toggled, prog_cancel) = step_like_hold(
-            &mut state,
-            true,
-            false,
-            true,
-            true,
-            t0 + Duration::from_millis(320),
-        );
-        assert!(!toggled);
-        assert_eq!(prog_cancel, 0.0);
-        assert!(state.hold_start.is_none());
-
-        // Hold continuously for 550ms triggers unlike.
-        let t_hold = t0 + Duration::from_millis(500);
-        let (toggled, prog_start) = step_like_hold(&mut state, true, true, false, true, t_hold);
-        assert!(!toggled);
-        assert!(prog_start > 0.0);
-
-        let (toggled, prog_done) =
-            step_like_hold(&mut state, true, true, false, true, t_hold + HOLD_TO_UNLIKE_DURATION);
-        assert!(toggled);
-        assert_eq!(prog_done, 0.0);
-        assert!(state.suppress_next_click);
-
-        // Release click immediately after 550ms unlike does NOT re-like.
-        let (re_liked, _) = step_like_hold(
-            &mut state,
-            false,
-            false,
-            true,
-            true,
-            t_hold + Duration::from_millis(560),
-        );
-        assert!(!re_liked);
-        assert!(!state.suppress_next_click);
-    }
-
-    #[test]
-    fn like_button_requests_repaint_only_while_holding_liked_track() {
+    fn m3e_heart_button_toggles_on_click_and_stays_zero_repaint_when_idle() {
         let ctx = egui::Context::default();
         let theme = BongTheme::from_preset(ThemePreset::BongWarm);
-        let mut btn_center = pos2(24.0, 24.0);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0));
+        let mut center = pos2(24.0, 24.0);
+        let mut liked = false;
 
-        // 1. Settle initial layout, then verify idle frame on liked track -> zero repaint requests.
+        // First frames settle the animate_bool_with_time state -> idle repaint_delay == MAX.
         let mut out_idle = egui::FullOutput::default();
-        for _ in 0..2 {
+        for f in 0..4 {
             out_idle = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
+                    time: Some(f as f64 * 0.2),
                     ..Default::default()
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let out = like_button(
+                        let resp = m3e_heart_button(
                             ui,
-                            "test_like",
-                            true,
-                            vec2(28.0, 28.0),
+                            "test_m3e_heart",
+                            liked,
+                            vec2(30.0, 30.0),
                             15.0,
-                            theme.secondary_container,
                             &theme,
                         );
-                        btn_center = out.response.rect.center();
-                        assert!(!out.toggled);
+                        center = resp.rect.center();
                     });
                 },
             );
         }
-        assert_eq!(out_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay, Duration::MAX);
+        assert_eq!(
+            out_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
 
-        // 2. Hover + press and hold primary button -> immediate repaint requested.
+        // Single click toggles liked state immediately.
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
-                events: vec![egui::Event::PointerMoved(btn_center)],
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    like_button(
-                        ui,
-                        "test_like",
-                        true,
-                        vec2(28.0, 28.0),
-                        15.0,
-                        theme.secondary_container,
-                        &theme,
-                    );
-                });
-            },
-        );
-        let out_hold = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
+                time: Some(1.0),
                 events: vec![
-                    egui::Event::PointerMoved(btn_center),
+                    egui::Event::PointerMoved(center),
                     egui::Event::PointerButton {
-                        pos: btn_center,
+                        pos: center,
                         button: egui::PointerButton::Primary,
                         pressed: true,
                         modifiers: Default::default(),
@@ -593,79 +618,66 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let out = like_button(
+                    let resp = m3e_heart_button(
                         ui,
-                        "test_like",
-                        true,
-                        vec2(28.0, 28.0),
+                        "test_m3e_heart",
+                        liked,
+                        vec2(30.0, 30.0),
                         15.0,
-                        theme.secondary_container,
                         &theme,
                     );
-                    assert!(!out.toggled);
+                    if resp.clicked() {
+                        liked = !liked;
+                    }
                 });
             },
         );
-        assert_eq!(
-            out_hold.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
-            Duration::ZERO
-        );
-
-        // 3. Release early and move pointer off -> next idle frame requests zero repaints.
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
-                events: vec![
-                    egui::Event::PointerButton {
-                        pos: btn_center,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: Default::default(),
-                    },
-                    egui::Event::PointerMoved(pos2(190.0, 90.0)),
-                ],
+                time: Some(1.02),
+                events: vec![egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                }],
                 ..Default::default()
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let out = like_button(
+                    let resp = m3e_heart_button(
                         ui,
-                        "test_like",
-                        true,
-                        vec2(28.0, 28.0),
+                        "test_m3e_heart",
+                        liked,
+                        vec2(30.0, 30.0),
                         15.0,
-                        theme.secondary_container,
                         &theme,
                     );
-                    assert!(!out.toggled);
+                    if resp.clicked() {
+                        liked = !liked;
+                    }
                 });
             },
         );
-        let mut out_after_release = egui::FullOutput::default();
-        for _ in 0..2 {
-            out_after_release = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        like_button(
-                            ui,
-                            "test_like",
-                            true,
-                            vec2(28.0, 28.0),
-                            15.0,
-                            theme.secondary_container,
-                            &theme,
-                        );
-                    });
-                },
-            );
-        }
-        assert_eq!(
-            out_after_release.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
-            Duration::MAX
-        );
+        assert!(liked);
+    }
+
+    #[test]
+    fn vector_icons_paint_without_panicking() {
+        let ctx = egui::Context::default();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let p = ui.painter();
+                let c = pos2(50.0, 50.0);
+                paint_hamburger_icon(p, c, 16.0, 0.5, Color32::WHITE);
+                paint_explore_icon(p, c, 16.0, Color32::WHITE);
+                paint_shuffle_icon(p, c, 16.0, Color32::WHITE);
+                paint_repeat_icon(p, c, 16.0, RepeatMode::One, Color32::WHITE);
+                paint_more_vert_icon(p, c, 16.0, Color32::WHITE);
+                paint_chevron_up_down_icon(p, c, 16.0, true, Color32::WHITE);
+            });
+        });
+        assert!(!out.shapes.is_empty());
     }
 }

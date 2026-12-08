@@ -3,16 +3,62 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use egui::epaint::Shadow;
-use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle};
+use egui::{
+    Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Order,
+    Rect, Stroke, TextureHandle, TextureOptions, TextStyle, pos2,
+};
 
-/// Theme preset identifier; structured for Wave 3 `M3eTonal` and `LinuxRice` extensions.
+/// Theme preset identifier (`Bông Warm`, `M3E Tonal`, `Linux Rice`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreset {
     #[default]
     BongWarm,
+    M3eTonal,
+    LinuxRice,
 }
 
-/// Material 3 Expressive strict tonal elevation palette (`Bông Warm` default).
+impl ThemePreset {
+    pub const ALL: [ThemePreset; 3] = [
+        ThemePreset::BongWarm,
+        ThemePreset::M3eTonal,
+        ThemePreset::LinuxRice,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BongWarm => "bong_warm",
+            Self::M3eTonal => "m3e_tonal",
+            Self::LinuxRice => "linux_rice",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bong_warm" | "bongwarm" | "warm" => Some(Self::BongWarm),
+            "m3e_tonal" | "m3etonal" | "tonal" => Some(Self::M3eTonal),
+            "linux_rice" | "linuxrice" | "rice" => Some(Self::LinuxRice),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BongWarm => "Bông Warm",
+            Self::M3eTonal => "M3E Tonal",
+            Self::LinuxRice => "Linux Rice",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::BongWarm => "Tông đất ấm dịu mắt, độ tương phản êm cho nghe nhạc lâu.",
+            Self::M3eTonal => "Hệ bề mặt Material 3 Expressive thuần sắc độ, không viền cứng.",
+            Self::LinuxRice => "Hình nền làm mờ trước (pre-baked) + màu nhấn Matugen HCT tự động.",
+        }
+    }
+}
+
+/// Material 3 Expressive strict tonal elevation palette.
 #[derive(Debug, Clone, Copy)]
 pub struct BongTheme {
     pub preset: ThemePreset,
@@ -31,7 +77,6 @@ pub struct BongTheme {
     pub on_surface_variant: Color32,
     pub error: Color32,
     pub error_container: Color32,
-    pub ready_badge: Color32,
 }
 
 impl BongTheme {
@@ -54,14 +99,69 @@ impl BongTheme {
                 on_surface_variant: Color32::from_rgb(0xB8, 0xAC, 0xA2),
                 error: Color32::from_rgb(0xF2, 0xB8, 0xB5),
                 error_container: Color32::from_rgb(0x5E, 0x1F, 0x1D),
-                ready_badge: Color32::from_rgb(0x7C, 0xD9, 0x92),
             },
+            ThemePreset::M3eTonal => Self {
+                preset,
+                surface: Color32::from_rgb(0x11, 0x13, 0x18),
+                surface_container_low: Color32::from_rgb(0x19, 0x1B, 0x21),
+                surface_container: Color32::from_rgb(0x1E, 0x20, 0x27),
+                surface_container_high: Color32::from_rgb(0x28, 0x2B, 0x33),
+                surface_container_highest: Color32::from_rgb(0x33, 0x36, 0x40),
+                primary: Color32::from_rgb(0xAD, 0xC6, 0xFF),
+                on_primary: Color32::from_rgb(0x10, 0x2F, 0x60),
+                primary_container: Color32::from_rgb(0x29, 0x46, 0x77),
+                on_primary_container: Color32::from_rgb(0xD8, 0xE2, 0xFF),
+                secondary_container: Color32::from_rgb(0x3C, 0x46, 0x59),
+                on_secondary_container: Color32::from_rgb(0xDA, 0xE2, 0xF9),
+                on_surface: Color32::from_rgb(0xE2, 0xE2, 0xE9),
+                on_surface_variant: Color32::from_rgb(0xC4, 0xC6, 0xD0),
+                error: Color32::from_rgb(0xFF, 0xB4, 0xAB),
+                error_container: Color32::from_rgb(0x93, 0x00, 0x0A),
+            },
+            ThemePreset::LinuxRice => Self::linux_rice_from_seed([0x5E, 0xA8, 0xD8]),
         }
     }
 
-    pub fn preset_label(&self) -> &'static str {
+    /// Generates a Matugen-style HCT tonal palette from an extracted wallpaper RGB seed.
+    pub fn linux_rice_from_seed(seed_rgb: [u8; 3]) -> Self {
+        let (hue, raw_chroma, _) = rgb_to_hct(seed_rgb[0], seed_rgb[1], seed_rgb[2]);
+        let accent_chroma = raw_chroma.clamp(38.0, 72.0);
+        let neutral_chroma = (raw_chroma * 0.14).clamp(6.0, 14.0);
+        let secondary_chroma = (raw_chroma * 0.34).clamp(16.0, 30.0);
+
+        Self {
+            preset: ThemePreset::LinuxRice,
+            surface: hct_tone_color(hue, neutral_chroma, 7.0),
+            surface_container_low: hct_tone_color(hue, neutral_chroma, 10.5),
+            surface_container: hct_tone_color(hue, neutral_chroma, 14.0),
+            surface_container_high: hct_tone_color(hue, neutral_chroma, 18.5),
+            surface_container_highest: hct_tone_color(hue, neutral_chroma, 23.5),
+            primary: hct_tone_color(hue, accent_chroma, 78.0),
+            on_primary: hct_tone_color(hue, accent_chroma, 18.0),
+            primary_container: hct_tone_color(hue, accent_chroma * 0.85, 30.0),
+            on_primary_container: hct_tone_color(hue, accent_chroma * 0.90, 90.0),
+            secondary_container: hct_tone_color(hue, secondary_chroma, 26.0),
+            on_secondary_container: hct_tone_color(hue, secondary_chroma * 0.85, 89.0),
+            on_surface: hct_tone_color(hue, neutral_chroma * 0.6, 91.0),
+            on_surface_variant: hct_tone_color(hue, neutral_chroma * 0.9, 75.0),
+            error: Color32::from_rgb(0xFF, 0xB4, 0xAB),
+            error_container: Color32::from_rgb(0x78, 0x1D, 0x1D),
+        }
+    }
+
+    pub fn surface_fill_alpha(&self) -> u8 {
         match self.preset {
-            ThemePreset::BongWarm => "Bông Warm (Mặc định)",
+            ThemePreset::LinuxRice => 214,
+            ThemePreset::BongWarm | ThemePreset::M3eTonal => 255,
+        }
+    }
+
+    pub fn panel_fill(&self, base: Color32) -> Color32 {
+        let a = self.surface_fill_alpha();
+        if a == 255 {
+            base
+        } else {
+            Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a)
         }
     }
 
@@ -78,7 +178,7 @@ impl BongTheme {
         let mut style = (*ctx.style()).clone();
         style.visuals = egui::Visuals::dark();
         style.visuals.dark_mode = true;
-        style.visuals.panel_fill = self.surface;
+        style.visuals.panel_fill = self.panel_fill(self.surface);
         style.visuals.window_fill = self.surface_container;
         style.visuals.extreme_bg_color = self.surface_container_low;
         style.visuals.faint_bg_color = self.surface_container_high;
@@ -162,6 +262,271 @@ impl BongTheme {
 
 pub fn display_font_id(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("display".into()))
+}
+
+/// Converts an RGB color into perceptual `(hue_deg, chroma_0_100, tone_0_100)` for Matugen HCT.
+pub fn rgb_to_hct(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = f32::from(r) / 255.0;
+    let gf = f32::from(g) / 255.0;
+    let bf = f32::from(b) / 255.0;
+
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+
+    let hue = if delta <= 1e-5 {
+        210.0
+    } else if (max - rf).abs() <= 1e-5 {
+        60.0 * (((gf - bf) / delta).rem_euclid(6.0))
+    } else if (max - gf).abs() <= 1e-5 {
+        60.0 * (((bf - rf) / delta) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / delta) + 4.0)
+    };
+
+    let luma = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
+    let tone = (luma * 100.0).clamp(0.0, 100.0);
+    let chroma = (delta * 100.0).clamp(0.0, 100.0);
+    (hue, chroma, tone)
+}
+
+/// Synthesizes an sRGB `Color32` from Matugen-style `(hue_deg, chroma, tone)` coordinates.
+pub fn hct_tone_color(hue_deg: f32, chroma: f32, tone: f32) -> Color32 {
+    let t = (tone / 100.0).clamp(0.0, 1.0);
+    let c = (chroma / 100.0).clamp(0.0, 1.0);
+    let sat = (c * (1.0 - (2.0 * t - 1.0).abs() * 0.45)).clamp(0.0, 0.92);
+    let h = hue_deg.rem_euclid(360.0) / 60.0;
+    let x = 1.0 - ((h % 2.0) - 1.0).abs();
+
+    let (r1, g1, b1) = match h as u32 {
+        0 => (1.0, x, 0.0),
+        1 => (x, 1.0, 0.0),
+        2 => (0.0, 1.0, x),
+        3 => (0.0, x, 1.0),
+        4 => (x, 0.0, 1.0),
+        _ => (1.0, 0.0, x),
+    };
+
+    // Perceptual luminance balance so tonal levels stay consistent across hues.
+    let pure_luma = 0.2126 * r1 + 0.7152 * g1 + 0.0722 * b1;
+    let r_mixed = t + (r1 - pure_luma) * sat * 0.72;
+    let g_mixed = t + (g1 - pure_luma) * sat * 0.72;
+    let b_mixed = t + (b1 - pure_luma) * sat * 0.72;
+
+    Color32::from_rgb(
+        (r_mixed.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (g_mixed.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (b_mixed.clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
+
+/// One-time pre-baked wallpaper texture + extracted seed RGB for `Linux Rice` theme.
+#[derive(Default)]
+pub struct WallpaperBackdrop {
+    texture: Option<TextureHandle>,
+    loaded_key: Option<String>,
+    seed_rgb: [u8; 3],
+}
+
+impl WallpaperBackdrop {
+    pub fn has_texture(&self) -> bool {
+        self.texture.is_some()
+    }
+
+    /// Drops the GPU texture when switching away from `Linux Rice` to preserve idle RAM.
+    pub fn clear(&mut self) {
+        self.texture = None;
+        self.loaded_key = None;
+    }
+
+    /// Pre-bakes the wallpaper ONCE on load or path change (max 1280x720 + box blur + dim).
+    /// Returns the extracted seed RGB used to drive `BongTheme::linux_rice_from_seed`.
+    pub fn ensure_loaded(&mut self, ctx: &egui::Context, path: Option<&str>) -> [u8; 3] {
+        let key = path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("__default_aurora__");
+
+        if self.texture.is_some() && self.loaded_key.as_deref() == Some(key) {
+            return self.seed_rgb;
+        }
+
+        let (img, seed) = prebake_wallpaper_image(path);
+        let tex = ctx.load_texture("bong_linux_rice_backdrop", img, TextureOptions::LINEAR);
+        self.texture = Some(tex);
+        self.loaded_key = Some(key.to_string());
+        self.seed_rgb = seed;
+        seed
+    }
+
+    /// Paints the pre-baked backdrop across the full viewport behind panels.
+    pub fn paint(&self, ctx: &egui::Context) {
+        let Some(ref tex) = self.texture else {
+            return;
+        };
+        let screen = ctx.screen_rect();
+        if screen.width() <= 1.0 || screen.height() <= 1.0 {
+            return;
+        }
+        let tex_size = tex.size_vec2();
+        let tex_aspect = (tex_size.x / tex_size.y.max(1.0)).max(0.01);
+        let screen_aspect = screen.width() / screen.height().max(1.0);
+        let uv = if screen_aspect > tex_aspect {
+            let h = tex_aspect / screen_aspect;
+            let pad = (1.0 - h) * 0.5;
+            Rect::from_min_max(pos2(0.0, pad), pos2(1.0, 1.0 - pad))
+        } else {
+            let w = screen_aspect / tex_aspect;
+            let pad = (1.0 - w) * 0.5;
+            Rect::from_min_max(pos2(pad, 0.0), pos2(1.0 - pad, 1.0))
+        };
+
+        let layer = egui::LayerId::new(Order::Background, egui::Id::new("bong_wallpaper_bg"));
+        let painter = ctx.layer_painter(layer);
+        painter.image(tex.id(), screen, uv, Color32::WHITE);
+    }
+}
+
+fn prebake_wallpaper_image(path: Option<&str>) -> (ColorImage, [u8; 3]) {
+    if let Some(raw_path) = path.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(img) = image::open(raw_path) {
+            let resized = img.resize(1280, 720, image::imageops::FilterType::Triangle);
+            let mut rgba = resized.to_rgba8();
+            let w = rgba.width() as usize;
+            let h = rgba.height() as usize;
+            let buf = rgba.as_mut();
+            let seed = extract_dominant_seed_rgb(buf);
+            box_blur_rgba_2pass(buf, w, h, 8);
+            dim_rgba(buf, 0.42);
+            return (ColorImage::from_rgba_unmultiplied([w, h], buf), seed);
+        }
+    }
+
+    // Built-in pre-baked aurora backdrop (640x360) when no custom path is set.
+    let w = 640usize;
+    let h = 360usize;
+    let mut pixels = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let fy = y as f32 / h as f32;
+        for x in 0..w {
+            let fx = x as f32 / w as f32;
+            let glow_a = (1.0 - ((fx - 0.24).hypot(fy - 0.26) * 1.45)).clamp(0.0, 1.0);
+            let glow_b = (1.0 - ((fx - 0.78).hypot(fy - 0.72) * 1.35)).clamp(0.0, 1.0);
+            let r = (12.0 + glow_a * 28.0 + glow_b * 46.0).clamp(0.0, 255.0) as u8;
+            let g = (17.0 + glow_a * 56.0 + glow_b * 34.0).clamp(0.0, 255.0) as u8;
+            let b = (26.0 + glow_a * 78.0 + glow_b * 68.0).clamp(0.0, 255.0) as u8;
+            let idx = (y * w + x) * 4;
+            pixels[idx] = r;
+            pixels[idx + 1] = g;
+            pixels[idx + 2] = b;
+            pixels[idx + 3] = 255;
+        }
+    }
+    (
+        ColorImage::from_rgba_unmultiplied([w, h], &pixels),
+        [0x5E, 0xA8, 0xD8],
+    )
+}
+
+pub fn extract_dominant_seed_rgb(rgba: &[u8]) -> [u8; 3] {
+    let mut best_score = -1.0_f32;
+    let mut best_rgb = [0x5E_u8, 0xA8, 0xD8];
+    let mut sum_r = 0u64;
+    let mut sum_g = 0u64;
+    let mut sum_b = 0u64;
+    let mut count = 0u64;
+
+    for px in rgba.as_chunks::<4>().0.iter().step_by(17) {
+        let r = px[0];
+        let g = px[1];
+        let b = px[2];
+        sum_r += u64::from(r);
+        sum_g += u64::from(g);
+        sum_b += u64::from(b);
+        count += 1;
+
+        let max = r.max(g).max(b) as f32;
+        let min = r.min(g).min(b) as f32;
+        let sat = max - min;
+        let luma = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
+        // Prefer vivid mid-tone pixels over near-black or blown-out white.
+        let mid_weight = 1.0 - ((luma - 135.0).abs() / 150.0).clamp(0.0, 0.85);
+        let score = sat * mid_weight;
+        if score > best_score {
+            best_score = score;
+            best_rgb = [r, g, b];
+        }
+    }
+
+    if best_score < 18.0 && count > 0 {
+        [
+            (sum_r / count) as u8,
+            (sum_g / count) as u8,
+            (sum_b / count) as u8,
+        ]
+    } else {
+        best_rgb
+    }
+}
+
+fn box_blur_rgba_2pass(buf: &mut [u8], w: usize, h: usize, radius: usize) {
+    if w == 0 || h == 0 || radius == 0 || buf.len() < w * h * 4 {
+        return;
+    }
+    let mut tmp = vec![0u8; w * h * 4];
+    for _ in 0..2 {
+        // Horizontal pass
+        for y in 0..h {
+            let row = y * w * 4;
+            for x in 0..w {
+                let x0 = x.saturating_sub(radius);
+                let x1 = (x + radius).min(w - 1);
+                let cnt = (x1 - x0 + 1) as u32;
+                let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+                for xi in x0..=x1 {
+                    let i = row + xi * 4;
+                    sr += u32::from(buf[i]);
+                    sg += u32::from(buf[i + 1]);
+                    sb += u32::from(buf[i + 2]);
+                }
+                let out = row + x * 4;
+                tmp[out] = (sr / cnt) as u8;
+                tmp[out + 1] = (sg / cnt) as u8;
+                tmp[out + 2] = (sb / cnt) as u8;
+                tmp[out + 3] = 255;
+            }
+        }
+        // Vertical pass
+        for y in 0..h {
+            let y0 = y.saturating_sub(radius);
+            let y1 = (y + radius).min(h - 1);
+            let cnt = (y1 - y0 + 1) as u32;
+            for x in 0..w {
+                let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+                for yi in y0..=y1 {
+                    let i = (yi * w + x) * 4;
+                    sr += u32::from(tmp[i]);
+                    sg += u32::from(tmp[i + 1]);
+                    sb += u32::from(tmp[i + 2]);
+                }
+                let out = (y * w + x) * 4;
+                buf[out] = (sr / cnt) as u8;
+                buf[out + 1] = (sg / cnt) as u8;
+                buf[out + 2] = (sb / cnt) as u8;
+                buf[out + 3] = 255;
+            }
+        }
+    }
+}
+
+fn dim_rgba(buf: &mut [u8], factor: f32) {
+    let f = factor.clamp(0.0, 1.0);
+    for px in buf.as_chunks_mut::<4>().0 {
+        px[0] = (f32::from(px[0]) * f).round() as u8;
+        px[1] = (f32::from(px[1]) * f).round() as u8;
+        px[2] = (f32::from(px[2]) * f).round() as u8;
+        px[3] = 255;
+    }
 }
 
 #[cfg(windows)]
@@ -257,9 +622,22 @@ fn load_first_font(candidates: &[PathBuf]) -> Option<(PathBuf, FontData)> {
     None
 }
 
-/// Builds 3-role Vietnamese-safe `FontDefinitions` (Display, Body, Tabular Mono) from
-/// `assets/fonts/` if present, otherwise Windows system fonts (`Segoe UI Variable` / `Segoe UI`
-/// + `Cascadia Mono` / `Consolas`) with zero `eframe` default_fonts bloat.
+fn asset_font_candidates(filename: &str) -> Vec<PathBuf> {
+    let mut out = vec![PathBuf::from("assets").join("fonts").join(filename)];
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent();
+        for _ in 0..4 {
+            let Some(d) = dir else { break };
+            out.push(d.join("assets").join("fonts").join(filename));
+            dir = d.parent();
+        }
+    }
+    out
+}
+
+/// Builds 3-role Vietnamese-safe `FontDefinitions` (Display `Bricolage Grotesque`, Body
+/// `Be Vietnam Pro`, Tabular Mono `JetBrains Mono`) from `assets/fonts/`, falling back to
+/// Windows system fonts (`SegUIVar.ttf`, `segoeuib.ttf`, `CascadiaMono.ttf`) with zero-copy mmap.
 pub fn build_vietnamese_font_definitions() -> (FontDefinitions, Vec<PathBuf>) {
     let windir = std::env::var("WINDIR")
         .ok()
@@ -268,26 +646,28 @@ pub fn build_vietnamese_font_definitions() -> (FontDefinitions, Vec<PathBuf>) {
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let win_fonts = windir.join("Fonts");
 
-    let body_candidates = [
-        PathBuf::from("assets/fonts/BeVietnamPro-Regular.ttf"),
+    let mut body_candidates = asset_font_candidates("BeVietnamPro-Regular.ttf");
+    body_candidates.extend([
         win_fonts.join("SegUIVar.ttf"),
         win_fonts.join("segoeui.ttf"),
         PathBuf::from(r"C:\Windows\Fonts\segoeui.ttf"),
         win_fonts.join("arial.ttf"),
         PathBuf::from(r"C:\Windows\Fonts\arial.ttf"),
-    ];
-    let display_candidates = [
-        PathBuf::from("assets/fonts/BricolageGrotesque-SemiBold.ttf"),
+    ]);
+
+    let mut display_candidates = asset_font_candidates("BricolageGrotesque-SemiBold.ttf");
+    display_candidates.extend([
         win_fonts.join("segoeuib.ttf"),
         PathBuf::from(r"C:\Windows\Fonts\segoeuib.ttf"),
-    ];
-    let mono_candidates = [
-        PathBuf::from("assets/fonts/JetBrainsMono-Regular.ttf"),
+    ]);
+
+    let mut mono_candidates = asset_font_candidates("JetBrainsMono-Regular.ttf");
+    mono_candidates.extend([
         win_fonts.join("CascadiaMono.ttf"),
         PathBuf::from(r"C:\Windows\Fonts\CascadiaMono.ttf"),
         win_fonts.join("consola.ttf"),
         PathBuf::from(r"C:\Windows\Fonts\consola.ttf"),
-    ];
+    ]);
 
     let Some((body_path, body_data)) = load_first_font(&body_candidates) else {
         return (FontDefinitions::default(), Vec::new());
@@ -329,7 +709,7 @@ pub fn build_vietnamese_font_definitions() -> (FontDefinitions, Vec<PathBuf>) {
     (fonts, loaded_paths)
 }
 
-pub fn configure_vietnamese_fonts(ctx: &egui::Context) {
+pub fn configure_vietnamese_fonts(ctx: &egui::Context) -> Vec<PathBuf> {
     let (fonts, loaded_paths) = build_vietnamese_font_definitions();
     if !loaded_paths.is_empty() {
         let joined = loaded_paths
@@ -340,6 +720,56 @@ pub fn configure_vietnamese_fonts(ctx: &egui::Context) {
         tracing::info!("Loaded Vietnamese 3-role fonts: {joined}");
         ctx.set_fonts(fonts);
     } else {
-        tracing::warn!("Windows system fonts not found; falling back to default egui fonts");
+        tracing::warn!("Vietnamese 3-role fonts not found; falling back to default egui fonts");
+    }
+    loaded_paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_presets_roundtrip_and_maintain_tonal_hierarchy_without_hard_borders() {
+        for preset in ThemePreset::ALL {
+            assert_eq!(ThemePreset::parse(preset.as_str()), Some(preset));
+            let theme = BongTheme::from_preset(preset);
+            assert_eq!(theme.preset, preset);
+            assert_ne!(theme.surface, theme.surface_container);
+            assert_ne!(theme.surface_container, theme.surface_container_highest);
+
+            let ctx = egui::Context::default();
+            theme.apply(&ctx);
+            let style = ctx.style();
+            assert_eq!(style.visuals.window_stroke, Stroke::NONE);
+            assert_eq!(style.visuals.widgets.noninteractive.bg_stroke, Stroke::NONE);
+            assert_eq!(style.visuals.widgets.inactive.bg_stroke, Stroke::NONE);
+        }
+    }
+
+    #[test]
+    fn linux_rice_hct_generator_produces_distinct_surfaces_from_seed() {
+        let warm_seed = BongTheme::linux_rice_from_seed([0xE0, 0x5A, 0x38]);
+        let cool_seed = BongTheme::linux_rice_from_seed([0x38, 0xA8, 0xE8]);
+        assert_ne!(warm_seed.primary, cool_seed.primary);
+        assert_eq!(warm_seed.surface_fill_alpha(), 214);
+        assert_eq!(
+            BongTheme::from_preset(ThemePreset::M3eTonal).surface_fill_alpha(),
+            255
+        );
+    }
+
+    #[test]
+    fn extract_dominant_seed_prefers_saturated_midtones() {
+        let mut rgba = Vec::new();
+        // Mostly dark pixels + one saturated teal accent patch.
+        for _ in 0..80 {
+            rgba.extend_from_slice(&[10, 12, 14, 255]);
+        }
+        for _ in 0..40 {
+            rgba.extend_from_slice(&[35, 190, 210, 255]);
+        }
+        let seed = extract_dominant_seed_rgb(&rgba);
+        assert_eq!(seed, [35, 190, 210]);
     }
 }

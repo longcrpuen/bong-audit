@@ -3,17 +3,17 @@ use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
 use bong::audio::AudioState;
-use bong::models::Track;
+use bong::models::{RepeatMode, Track};
 use egui::epaint::PathShape;
 use egui::{
-    Align, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, pos2,
-    vec2,
+    Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, Sense, Stroke,
+    pos2, vec2,
 };
 
 use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb};
-use crate::ui::format_duration_ms;
 use crate::ui::icons;
 use crate::ui::theme::BongTheme;
+use crate::ui::{MascotSlots, format_duration_ms};
 
 pub const SEEK_LATCH_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -42,12 +42,26 @@ pub struct PlayerBarActions {
     pub toggle_pause: bool,
     pub prev: bool,
     pub next: bool,
+    pub toggle_shuffle: bool,
+    pub cycle_repeat: bool,
     pub seek_commit_ms: Option<u64>,
     pub seek_preview_ms: Option<u64>,
     pub set_volume: Option<f32>,
-    pub set_crossfade_ms: Option<u32>,
     pub toggle_like_track: Option<Track>,
     pub toggle_queue_drawer: bool,
+    pub toggle_now_playing: bool,
+}
+
+/// Returns the M3E wavy seekbar amplitude in px (`3.0px` peak mid-track while playing,
+/// smoothly ramping over `0.10..0.14` and `0.91..0.95`, and `0.0` when paused or at ends).
+pub fn wavy_amplitude_px(is_playing: bool, progress: f32) -> f32 {
+    if !is_playing || progress <= 0.10 || progress >= 0.95 {
+        0.0
+    } else {
+        let low_fade = ((progress - 0.10) / 0.04).clamp(0.0, 1.0);
+        let high_fade = ((0.95 - progress) / 0.04).clamp(0.0, 1.0);
+        3.0_f32 * low_fade * high_fade
+    }
 }
 
 /// Reusable custom M3E slim slider with strictly inset `thumb_r = 6.0` endpoints
@@ -115,10 +129,10 @@ pub fn paint_slim_slider(
     resp
 }
 
-/// Evaluates the zero-jump `pending_seek` latch and renders an M3E Wavy Progress Seek Bar
-/// (animated sine wave while playing, flat when paused or `<= 10%` / `>= 95%`).
+/// Evaluates the zero-jump `pending_seek` latch and renders the M3E Wavy Progress Seek Bar
+/// (`4px` stroke, `3px` peak wave amplitude, `40px` wavelength, `4px` gap + `2px` stop dot;
+/// flattens to a straight `4px` line when paused or at `<= 10%` / `>= 95%` progress).
 /// Returns `(display_ms, committed_seek_ms, held_preview_ms, rect)`.
-#[allow(dead_code)]
 pub fn step_wavy_seek_bar(
     ui: &mut egui::Ui,
     has_track: bool,
@@ -127,23 +141,6 @@ pub fn step_wavy_seek_bar(
     wave_phase: f32,
     theme: &BongTheme,
     now: Instant,
-) -> (u64, Option<u64>, Option<u64>, Rect) {
-    step_seek_bar(ui, has_track, state, latch, wave_phase, theme, now, None)
-}
-
-/// Evaluates the zero-jump `pending_seek` latch and renders either the SoundCloud real
-/// waveform seek bar (when `waveform` is present) or the M3E Wavy Progress fallback.
-/// Returns `(display_ms, committed_seek_ms, held_preview_ms, rect)`.
-#[allow(clippy::too_many_arguments)]
-pub fn step_seek_bar(
-    ui: &mut egui::Ui,
-    has_track: bool,
-    state: &AudioState,
-    latch: &mut SeekLatchState,
-    wave_phase: f32,
-    theme: &BongTheme,
-    now: Instant,
-    waveform: Option<&[f32]>,
 ) -> (u64, Option<u64>, Option<u64>, Rect) {
     if !has_track {
         latch.seek_drag_ms = None;
@@ -176,7 +173,6 @@ pub fn step_seek_bar(
             .min(duration_ms)
     };
 
-    let bars = waveform.filter(|b| !b.is_empty());
     let desired_w = ui.available_width().max(120.0);
     let (rect, seek_resp) = ui.allocate_exact_size(
         vec2(desired_w, 24.0),
@@ -190,11 +186,7 @@ pub fn step_seek_bar(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let handle_r = if has_track && bars.is_some() {
-        2.0_f32
-    } else {
-        7.0_f32
-    };
+    let handle_r = 7.0_f32;
     let left = rect.left() + handle_r;
     let right = (rect.right() - handle_r).max(left + 1.0);
     let cy = rect.center().y;
@@ -241,146 +233,94 @@ pub fn step_seek_bar(
     };
     let thumb_x = left + (right - left) * progress;
 
-    if has_track {
-        if let Some(wave_bars) = bars {
-            let hovered = seek_resp.hovered() || seek_resp.is_pointer_button_down_on();
-            let hover_x = if hovered {
-                ui.input(|i| i.pointer.hover_pos())
-                    .map(|p| p.x.clamp(left, right))
-            } else {
-                None
-            };
-
-            let bar_w = 2.0_f32;
-            let gap = 1.5_f32;
-            let pitch = bar_w + gap;
-            let num_bars = ((right - left + gap) / pitch).floor().max(1.0) as usize;
-            let base_y = rect.top() + rect.height() * 0.70;
-            let up_max = rect.height() * 0.64;
-            let down_max = rect.height() * 0.24;
-
-            let painter = ui.painter();
-            for i in 0..num_bars {
-                let x = left + i as f32 * pitch;
-                if x + bar_w > right + 0.5 {
-                    break;
-                }
-                let src_idx = ((i as f32 + 0.5) * wave_bars.len() as f32 / num_bars as f32)
-                    .floor()
-                    .clamp(0.0, (wave_bars.len() - 1) as f32) as usize;
-                let amp = wave_bars[src_idx].clamp(0.08, 1.0);
-                let bar_cx = x + bar_w * 0.5;
-                let color = if bar_cx <= thumb_x {
-                    if hover_x.is_some_and(|hx| hx < thumb_x && bar_cx > hx) {
-                        theme.primary.gamma_multiply(0.75)
-                    } else {
-                        theme.primary
-                    }
-                } else if hover_x.is_some_and(|hx| bar_cx <= hx) {
-                    theme.primary.gamma_multiply(0.45)
-                } else {
-                    theme.surface_container_highest
-                };
-
-                let top_rect = Rect::from_min_max(
-                    pos2(x, base_y - amp * up_max),
-                    pos2(x + bar_w, base_y - 0.5),
-                );
-                painter.rect_filled(top_rect, CornerRadius::same(1), color);
-
-                let ref_rect = Rect::from_min_max(
-                    pos2(x, base_y + 0.5),
-                    pos2(x + bar_w, base_y + amp * down_max),
-                );
-                painter.rect_filled(ref_rect, CornerRadius::same(1), color.gamma_multiply(0.42));
-            }
-
-            let cursor_rect = Rect::from_center_size(
-                pos2(thumb_x, rect.center().y),
-                vec2(2.0, rect.height() - 2.0),
-            );
-            painter.rect_filled(cursor_rect, CornerRadius::same(1), theme.on_surface);
-
-            if let Some(hx) = hover_x {
-                let frac = ((hx - left) / (right - left)).clamp(0.0, 1.0);
-                let hover_ms = ((duration_ms as f64) * f64::from(frac)).round() as u64;
-                let tip_text = format_duration_ms(hover_ms);
-                let tip_layer = egui::LayerId::new(
-                    egui::Order::Tooltip,
-                    egui::Id::new("bong_waveform_hover_tip"),
-                );
-                let tip_painter = ui.ctx().layer_painter(tip_layer);
-                let font = egui::FontId::monospace(10.5);
-                let galley =
-                    tip_painter.layout_no_wrap(tip_text, font, theme.on_surface);
-                let pill_size = galley.size() + vec2(10.0, 4.0);
-                let screen = ui.ctx().screen_rect();
-                let tip_x = hx.clamp(
-                    screen.left() + pill_size.x * 0.5 + 4.0,
-                    (screen.right() - pill_size.x * 0.5 - 4.0).max(screen.left()),
-                );
-                let tip_y = (rect.top() - pill_size.y * 0.5 - 4.0)
-                    .max(screen.top() + pill_size.y * 0.5 + 2.0);
-                let pill_rect = Rect::from_center_size(pos2(tip_x, tip_y), pill_size);
-                tip_painter.rect_filled(
-                    pill_rect,
-                    CornerRadius::same(6),
-                    theme.surface_container_highest,
-                );
-                tip_painter.galley(
-                    pill_rect.center() - galley.size() * 0.5,
-                    galley,
-                    theme.on_surface,
-                );
-            }
-
-            return (active_ms, committed, preview_out, rect);
-        }
-    }
-
-    // Paint wavy progress bar fallback.
     let painter = ui.painter();
-    if thumb_x < right {
+
+    // Inactive straight track (`4px` stroke after a `4px` gap from active end) + `2px` stop dot.
+    let inactive_start = if has_track {
+        (thumb_x + 4.0).min(right)
+    } else {
+        left
+    };
+    if inactive_start < right - 0.5 {
         painter.line_segment(
-            [pos2(thumb_x, cy), pos2(right, cy)],
-            Stroke::new(3.0_f32, theme.surface_container_high),
+            [pos2(inactive_start, cy), pos2(right, cy)],
+            Stroke::new(4.0_f32, theme.surface_container_highest),
         );
     }
+    if !has_track || thumb_x < right - 4.0 {
+        let stop_color = if has_track {
+            theme.primary
+        } else {
+            theme.on_surface_variant.gamma_multiply(0.45)
+        };
+        painter.circle_filled(pos2(right, cy), 2.0_f32, stop_color);
+    }
 
+    // Active wavy or flat `4px` progress segment.
     if has_track && thumb_x > left + 1.0 {
         let active_len = thumb_x - left;
-        let edge_amp = if !state.is_playing || progress <= 0.10 || progress >= 0.95 {
-            0.0
-        } else {
-            let low_fade = ((progress - 0.10) / 0.04).clamp(0.0, 1.0);
-            let high_fade = ((0.95 - progress) / 0.04).clamp(0.0, 1.0);
-            2.6 * low_fade * high_fade
-        };
+        let amp = wavy_amplitude_px(state.is_playing, progress);
 
-        if edge_amp <= 0.05 {
+        if amp <= 0.05 {
             painter.line_segment(
                 [pos2(left, cy), pos2(thumb_x, cy)],
-                Stroke::new(3.2_f32, theme.primary),
+                Stroke::new(4.0_f32, theme.primary),
             );
         } else {
-            let segments = ((active_len / 4.5).ceil() as usize).clamp(12, 72);
+            let segments = ((active_len / 3.5).ceil() as usize).clamp(16, 120);
+            let wave_freq = TAU / 40.0_f32;
             let mut pts = Vec::with_capacity(segments + 1);
             for i in 0..=segments {
                 let f = i as f32 / segments as f32;
                 let x = left + active_len * f;
-                // Taper wave cleanly right before the thumb dot.
-                let end_taper = (1.0 - f).min(0.12) / 0.12;
-                let y = cy + edge_amp * end_taper * (x * 0.24 - wave_phase * TAU).sin();
+                // Taper wave cleanly into the thumb dot so the endpoint aligns with `cy`.
+                let end_taper = ((1.0 - f) / 0.12).min(1.0);
+                let y = cy + amp * end_taper * (x * wave_freq - wave_phase * TAU).sin();
                 pts.push(pos2(x, y));
             }
-            painter.add(PathShape::line(pts, Stroke::new(3.0_f32, theme.primary)));
+            painter.add(PathShape::line(pts, Stroke::new(4.0_f32, theme.primary)));
         }
     }
 
+    let hovered_or_down = has_track && (seek_resp.hovered() || seek_resp.is_pointer_button_down_on());
     if has_track {
-        let hovered = seek_resp.hovered() || seek_resp.is_pointer_button_down_on();
-        let r = if hovered { 6.8 } else { 5.4 };
+        let r = if hovered_or_down { 6.8 } else { 5.4 };
         painter.circle_filled(pos2(thumb_x, cy), r, theme.primary);
+    }
+
+    if hovered_or_down {
+        if let Some(hx) = ui
+            .input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()))
+            .map(|p| p.x.clamp(left, right))
+        {
+            let frac = ((hx - left) / (right - left)).clamp(0.0, 1.0);
+            let hover_ms = ((duration_ms as f64) * f64::from(frac)).round() as u64;
+            let tip_text = format_duration_ms(hover_ms);
+            let tip_layer =
+                egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("bong_seek_hover_tip"));
+            let tip_painter = ui.ctx().layer_painter(tip_layer);
+            let font = egui::FontId::monospace(10.5);
+            let galley = tip_painter.layout_no_wrap(tip_text, font, theme.on_surface);
+            let pill_size = galley.size() + vec2(10.0, 4.0);
+            let screen = ui.ctx().screen_rect();
+            let tip_x = hx.clamp(
+                screen.left() + pill_size.x * 0.5 + 4.0,
+                (screen.right() - pill_size.x * 0.5 - 4.0).max(screen.left()),
+            );
+            let tip_y = (rect.top() - pill_size.y * 0.5 - 4.0)
+                .max(screen.top() + pill_size.y * 0.5 + 2.0);
+            let pill_rect = Rect::from_center_size(pos2(tip_x, tip_y), pill_size);
+            tip_painter.rect_filled(
+                pill_rect,
+                CornerRadius::same(6),
+                theme.surface_container_highest,
+            );
+            tip_painter.galley(
+                pill_rect.center() - galley.size() * 0.5,
+                galley,
+                theme.on_surface,
+            );
+        }
     }
 
     (active_ms, committed, preview_out, rect)
@@ -393,8 +333,10 @@ pub fn render_player_bar(
     state: &AudioState,
     liked_ids: &HashSet<u64>,
     artwork: &mut ArtworkCache,
-    active_waveform: Option<&[f32]>,
     queue_drawer_open: bool,
+    now_playing_open: bool,
+    rail_width: f32,
+    mascot_slots: &mut MascotSlots,
     latch: &mut SeekLatchState,
     play_morph_t: f32,
     wave_phase: f32,
@@ -407,23 +349,32 @@ pub fn render_player_bar(
         latch.clear();
     }
 
-    Frame::new()
-        .fill(theme.surface_container_low)
+    let frame_resp = Frame::new()
+        .fill(theme.panel_fill(theme.surface_container_low))
         .stroke(Stroke::NONE)
         .inner_margin(Margin {
             left: 16,
-            right: 12,
-            top: 6,
-            bottom: 6,
+            right: 14,
+            top: 8,
+            bottom: 8,
         })
         .show(ui, |ui| {
+            ui.set_min_height(62.0);
             let avail_w = ui.available_width();
-            let right_w = 276.0_f32;
-            let left_w = (avail_w * 0.26).clamp(190.0, 275.0);
-            let center_w = (avail_w - left_w - right_w - 16.0).max(240.0);
+            let time_w: f32 = if state.duration_ms >= 3_600_000 {
+                116.0
+            } else {
+                92.0
+            };
+            let right_w = (220.0 + time_w).min((avail_w * 0.40).max(260.0));
+            let left_w = (avail_w * 0.25).clamp(185.0, 265.0);
+            let center_w = (avail_w - left_w - right_w - 16.0).max(210.0);
+
+            let has_track = state.active_track.is_some();
+            let mut display_ms = 0_u64;
 
             ui.horizontal_centered(|ui| {
-                // LEFT: 48x48 rounded artwork + title/artist + vector heart
+                // LEFT ZONE: 48x48 artwork (click toggles Now Playing) + Title/Artist + M3E Heart
                 ui.allocate_ui_with_layout(
                     vec2(left_w, 62.0),
                     Layout::left_to_right(Align::Center),
@@ -432,7 +383,7 @@ pub fn render_player_bar(
                             .active_track
                             .as_ref()
                             .or(state.loading_track.as_ref());
-                        paint_artwork_thumb(
+                        let art_rect = paint_artwork_thumb(
                             ui,
                             artwork,
                             art_track.and_then(|t| t.artwork_url.as_deref()),
@@ -441,10 +392,28 @@ pub fn render_player_bar(
                             CornerRadius::same(10),
                             theme,
                         );
+                        if art_track.is_some() {
+                            let art_resp = ui.interact(
+                                art_rect,
+                                ui.make_persistent_id("player_bar_cover_toggle"),
+                                Sense::click(),
+                            );
+                            if art_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            let tip = if now_playing_open {
+                                "Thu gọn Đang phát"
+                            } else {
+                                "Mở Đang phát"
+                            };
+                            if art_resp.on_hover_text(tip).clicked() {
+                                actions.toggle_now_playing = true;
+                            }
+                        }
 
-                        ui.add_space(2.0);
+                        ui.add_space(4.0);
                         ui.vertical(|ui| {
-                            ui.set_max_width((left_w - 94.0).max(86.0));
+                            ui.set_max_width((left_w - 94.0).max(76.0));
                             if let Some(ref track) = state.active_track {
                                 ui.add(
                                     egui::Label::new(
@@ -497,36 +466,86 @@ pub fn render_player_bar(
 
                         if let Some(ref track) = state.active_track {
                             let liked = liked_ids.contains(&track.id);
-                            let like_out = icons::like_button(
+                            let like_resp = icons::m3e_heart_button(
                                 ui,
                                 ("player_bar_like", track.id),
                                 liked,
-                                vec2(28.0, 28.0),
+                                vec2(30.0, 30.0),
                                 15.0,
-                                theme.secondary_container,
                                 theme,
                             );
-                            if like_out.toggled {
+                            if like_resp.clicked() {
                                 actions.toggle_like_track = Some(track.clone());
                             }
                         }
                     },
                 );
 
-                // CENTER: Transport buttons + Squircle-Morph Play/Pause + Waveform/Wavy Seek Bar
+                // CENTER ZONE: Shuffle / Prev / Squircle-Morph Play-Pause / Next / Repeat + Wavy Progress
                 ui.allocate_ui_with_layout(
                     vec2(center_w, 62.0),
                     Layout::top_down(Align::Center),
                     |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        let has_track = state.active_track.is_some();
+                        ui.spacing_mut().item_spacing.y = 4.0;
+
+                        let is_loading = state.is_buffering || state.loading_track.is_some();
                         ui.horizontal(|ui| {
-                            let prev_resp = draw_circle_transport_btn(ui, theme, false, true);
-                            if prev_resp.clicked() {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let controls_w = 28.0 + 30.0 + 40.0 + 30.0 + 28.0 + 4.0 * 6.0;
+                            let pill_reserve = if is_loading { 68.0 } else { 0.0 };
+                            let lead = ((center_w - controls_w) * 0.5)
+                                .min((center_w - controls_w - pill_reserve).max(0.0))
+                                .max(0.0);
+                            if lead > 0.0 {
+                                ui.add_space(lead);
+                            }
+
+                            let shuf_bg = if state.shuffle_enabled {
+                                theme.primary_container
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let shuf_hover = if state.shuffle_enabled {
+                                theme.primary_container.linear_multiply(1.12)
+                            } else {
+                                theme.secondary_container
+                            };
+                            let shuf_tip = if state.shuffle_enabled {
+                                "Tắt phát ngẫu nhiên"
+                            } else {
+                                "Phát ngẫu nhiên"
+                            };
+                            if icons::icon_only_button(
+                                ui,
+                                vec2(28.0, 28.0),
+                                CornerRadius::same(14),
+                                shuf_bg,
+                                shuf_hover,
+                                Some(shuf_tip),
+                                |painter, center, hovered| {
+                                    let fg = if state.shuffle_enabled {
+                                        theme.primary
+                                    } else if hovered {
+                                        theme.on_surface
+                                    } else {
+                                        theme.on_surface_variant
+                                    };
+                                    icons::paint_shuffle_icon(painter, center, 15.0, fg);
+                                },
+                            )
+                            .clicked()
+                            {
+                                actions.toggle_shuffle = true;
+                            }
+
+                            if draw_circle_transport_btn(ui, theme, false, true)
+                                .on_hover_text("Bài trước")
+                                .clicked()
+                            {
                                 actions.prev = true;
                             }
 
-                            // Squircle-morph Play/Pause button: 17px (pill/circle) paused <-> 10px playing
+                            // Squircle-morph Play/Pause: 17px (pill) paused <-> 10px (squircle) playing.
                             let play_size = vec2(40.0, 34.0);
                             let (play_rect, play_resp) = ui.allocate_exact_size(
                                 play_size,
@@ -560,80 +579,142 @@ pub fn render_player_bar(
                             } else {
                                 icons::paint_play_icon(ui.painter(), c, 14.0, fg);
                             }
-                            if has_track && play_resp.clicked() {
+                            let play_clicked = if has_track {
+                                let tip = if state.is_playing {
+                                    "Tạm dừng"
+                                } else {
+                                    "Phát"
+                                };
+                                play_resp.on_hover_text(tip).clicked()
+                            } else {
+                                false
+                            };
+                            if play_clicked {
                                 actions.toggle_pause = true;
                             }
 
-                            let next_resp = draw_circle_transport_btn(ui, theme, true, true);
-                            if next_resp.clicked() {
+                            if draw_circle_transport_btn(ui, theme, true, true)
+                                .on_hover_text("Bài tiếp")
+                                .clicked()
+                            {
                                 actions.next = true;
                             }
 
-                            if state.is_buffering || state.loading_track.is_some() {
+                            let repeat_active = state.repeat_mode != RepeatMode::Off;
+                            let rep_bg = if repeat_active {
+                                theme.primary_container
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let rep_hover = if repeat_active {
+                                theme.primary_container.linear_multiply(1.12)
+                            } else {
+                                theme.secondary_container
+                            };
+                            let rep_tip = match state.repeat_mode {
+                                RepeatMode::Off => "Lặp lại: Tắt",
+                                RepeatMode::All => "Lặp lại: Tất cả",
+                                RepeatMode::One => "Lặp lại: Một bài",
+                            };
+                            if icons::icon_only_button(
+                                ui,
+                                vec2(28.0, 28.0),
+                                CornerRadius::same(14),
+                                rep_bg,
+                                rep_hover,
+                                Some(rep_tip),
+                                |painter, center, hovered| {
+                                    let fg = if repeat_active {
+                                        theme.primary
+                                    } else if hovered {
+                                        theme.on_surface
+                                    } else {
+                                        theme.on_surface_variant
+                                    };
+                                    icons::paint_repeat_icon(
+                                        painter,
+                                        center,
+                                        15.0,
+                                        state.repeat_mode,
+                                        fg,
+                                    );
+                                },
+                            )
+                            .clicked()
+                            {
+                                actions.cycle_repeat = true;
+                            }
+
+                            if is_loading {
                                 draw_status_pill(ui, theme, "Đang tải", theme.primary);
-                            } else if state.is_crossfading {
-                                draw_status_pill(ui, theme, "Auto-Mix", theme.primary);
-                            } else if state.next_ready {
-                                draw_status_pill(ui, theme, "[Next Ready]", theme.ready_badge);
                             }
                         });
 
-                        ui.horizontal(|ui| {
-                            let now = Instant::now();
-                            let pre_pos = latch
-                                .seek_drag_ms
-                                .or_else(|| latch.pending_seek.map(|(ms, _)| ms))
-                                .unwrap_or(state.position_ms)
-                                .min(state.duration_ms.max(1));
-                            ui.label(
-                                RichText::new(format_duration_ms(if has_track {
-                                    pre_pos
-                                } else {
-                                    0
-                                }))
-                                .monospace()
-                                .size(11.5)
-                                .color(theme.on_surface_variant),
-                            );
-
-                            let time_reserve = if state.duration_ms >= 3_600_000 {
-                                132.0
-                            } else {
-                                108.0
-                            };
-                            let slider_w = (center_w - time_reserve).max(100.0);
-                            let (_disp, commit, preview, _) = ui
-                                .allocate_ui(vec2(slider_w, 24.0), |ui| {
-                                    step_seek_bar(
-                                        ui,
-                                        has_track,
-                                        state,
-                                        latch,
-                                        wave_phase,
-                                        theme,
-                                        now,
-                                        active_waveform,
-                                    )
-                                })
-                                .inner;
-                            actions.seek_commit_ms = commit;
-                            actions.seek_preview_ms = preview;
-
-                            ui.label(
-                                RichText::new(format_duration_ms(state.duration_ms))
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(theme.on_surface_variant),
-                            );
-                        });
+                        let now = Instant::now();
+                        let (disp_ms, commit, preview, _) = ui
+                            .allocate_ui(vec2(center_w, 24.0), |ui| {
+                                step_wavy_seek_bar(
+                                    ui, has_track, state, latch, wave_phase, theme, now,
+                                )
+                            })
+                            .inner;
+                        display_ms = disp_ms;
+                        actions.seek_commit_ms = commit;
+                        actions.seek_preview_ms = preview;
                     },
                 );
 
-                // RIGHT: Volume + Auto-Mix slim sliders + Global Queue Drawer toggle button
+                // RIGHT ZONE: Time readout + Mute + Volume slim slider + Queue toggle + Now Playing toggle
                 ui.allocate_ui_with_layout(
                     vec2(right_w, 62.0),
                     Layout::right_to_left(Align::Center),
                     |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        let np_bg = if now_playing_open {
+                            theme.primary_container
+                        } else {
+                            theme.surface_container_high
+                        };
+                        let np_hover = if now_playing_open {
+                            theme.primary_container.linear_multiply(1.12)
+                        } else {
+                            theme.secondary_container
+                        };
+                        let np_tip = if now_playing_open {
+                            "Đóng Đang phát"
+                        } else {
+                            "Mở Đang phát"
+                        };
+                        if icons::icon_only_button(
+                            ui,
+                            vec2(30.0, 30.0),
+                            CornerRadius::same(12),
+                            np_bg,
+                            np_hover,
+                            Some(np_tip),
+                            |painter, center, hovered| {
+                                let fg = if now_playing_open {
+                                    theme.primary
+                                } else if hovered {
+                                    theme.on_surface
+                                } else {
+                                    theme.on_surface_variant
+                                };
+                                icons::paint_chevron_up_down_icon(
+                                    painter,
+                                    center,
+                                    15.0,
+                                    now_playing_open,
+                                    fg,
+                                );
+                            },
+                        )
+                        .clicked()
+                        {
+                            actions.toggle_now_playing = true;
+                        }
+
                         let q_count = state.queue.len();
                         let count_label = if q_count > 99 {
                             "99+".to_string()
@@ -656,7 +737,7 @@ pub fn render_player_bar(
                             theme.on_surface_variant
                         };
                         let (q_rect, q_resp) =
-                            ui.allocate_exact_size(vec2(52.0, 36.0), Sense::click());
+                            ui.allocate_exact_size(vec2(52.0, 32.0), Sense::click());
                         if q_resp.hovered() {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
@@ -686,108 +767,84 @@ pub fn render_player_bar(
                             actions.toggle_queue_drawer = true;
                         }
 
-                        ui.add_space(10.0);
+                        let mut vol_pct = (state.volume * 100.0).round();
+                        if paint_slim_slider(
+                            ui,
+                            egui::Id::new("bong_bar_vol_slider"),
+                            &mut vol_pct,
+                            0.0..=100.0,
+                            78.0,
+                            theme,
+                        )
+                        .changed()
+                        {
+                            actions.set_volume = Some((vol_pct / 100.0).clamp(0.0, 1.0));
+                        }
 
-                        ui.allocate_ui_with_layout(
-                            vec2(210.0, 48.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-
-                                ui.horizontal(|ui| {
-                                    let mut vol_pct = (state.volume * 100.0).round();
-                                    ui.allocate_ui_with_layout(
-                                        vec2(52.0, 22.0),
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            let (v_rect, v_resp) = ui.allocate_exact_size(
-                                                vec2(20.0, 20.0),
-                                                Sense::hover(),
-                                            );
-                                            icons::paint_volume_icon(
-                                                ui.painter(),
-                                                v_rect.center(),
-                                                15.0,
-                                                vol_pct <= 0.0,
-                                                theme.on_surface_variant,
-                                            );
-                                            v_resp.on_hover_text("Âm lượng");
-                                        },
-                                    );
-                                    if paint_slim_slider(
-                                        ui,
-                                        egui::Id::new("bong_bar_vol_slider"),
-                                        &mut vol_pct,
-                                        0.0..=100.0,
-                                        92.0,
-                                        theme,
-                                    )
-                                    .changed()
-                                    {
-                                        actions.set_volume = Some((vol_pct / 100.0).clamp(0.0, 1.0));
-                                    }
-                                    ui.allocate_ui_with_layout(
-                                        vec2(54.0, 22.0),
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(format!("{vol_pct:>3.0}%"))
-                                                    .monospace()
-                                                    .size(11.0)
-                                                    .color(theme.on_surface),
-                                            );
-                                        },
-                                    );
-                                });
-
-                                ui.horizontal(|ui| {
-                                    let mut xfade_f = state.crossfade_ms.min(8_000) as f32;
-                                    ui.allocate_ui_with_layout(
-                                        vec2(52.0, 22.0),
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new("Auto-Mix")
-                                                    .size(11.0)
-                                                    .color(theme.on_surface_variant),
-                                            );
-                                        },
-                                    );
-                                    if paint_slim_slider(
-                                        ui,
-                                        egui::Id::new("bong_bar_xfade_slider"),
-                                        &mut xfade_f,
-                                        0.0..=8000.0,
-                                        92.0,
-                                        theme,
-                                    )
-                                    .changed()
-                                    {
-                                        actions.set_crossfade_ms =
-                                            Some(xfade_f.round() as u32);
-                                    }
-                                    ui.allocate_ui_with_layout(
-                                        vec2(54.0, 22.0),
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{:>4} ms",
-                                                    xfade_f.round() as u32
-                                                ))
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(theme.primary),
-                                            );
-                                        },
-                                    );
-                                });
+                        let is_muted = state.volume <= 0.001;
+                        let mute_tip = if is_muted {
+                            "Bật tiếng"
+                        } else {
+                            "Tắt tiếng"
+                        };
+                        if icons::icon_only_button(
+                            ui,
+                            vec2(26.0, 26.0),
+                            CornerRadius::same(13),
+                            Color32::TRANSPARENT,
+                            theme.secondary_container,
+                            Some(mute_tip),
+                            |painter, center, hovered| {
+                                let fg = if is_muted {
+                                    theme.primary
+                                } else if hovered {
+                                    theme.on_surface
+                                } else {
+                                    theme.on_surface_variant
+                                };
+                                icons::paint_volume_icon(painter, center, 15.0, is_muted, fg);
                             },
+                        )
+                        .clicked()
+                        {
+                            let mem_id = egui::Id::new("bong_bar_prev_volume");
+                            if is_muted {
+                                let restored = ui
+                                    .ctx()
+                                    .data(|d| d.get_temp::<f32>(mem_id))
+                                    .filter(|v| *v > 0.01)
+                                    .unwrap_or(0.8);
+                                actions.set_volume = Some(restored.clamp(0.0, 1.0));
+                            } else {
+                                ui.ctx().data_mut(|d| d.insert_temp(mem_id, state.volume));
+                                actions.set_volume = Some(0.0);
+                            }
+                        }
+
+                        let cur_ms = if has_track { display_ms } else { 0 };
+                        ui.label(
+                            RichText::new(format!(
+                                "{} / {}",
+                                format_duration_ms(cur_ms),
+                                format_duration_ms(state.duration_ms)
+                            ))
+                            .monospace()
+                            .size(11.5)
+                            .color(theme.on_surface_variant),
                         );
                     },
                 );
             });
         });
+
+    let bar_rect = frame_resp.response.rect;
+    mascot_slots.above_player_rect = Some(Rect::from_min_max(
+        pos2(
+            (bar_rect.left() + rail_width).min(bar_rect.right()),
+            bar_rect.top() - 40.0,
+        ),
+        pos2(bar_rect.right(), bar_rect.top()),
+    ));
 
     actions
 }
@@ -803,6 +860,7 @@ fn draw_circle_transport_btn(
         if enabled { Sense::click() } else { Sense::hover() },
     );
     if resp.hovered() && enabled {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         ui.painter()
             .circle_filled(rect.center(), 14.0, theme.secondary_container);
     }
@@ -840,7 +898,7 @@ fn draw_circle_transport_btn(
     resp
 }
 
-fn draw_status_pill(ui: &mut egui::Ui, theme: &BongTheme, text: &str, color: egui::Color32) {
+fn draw_status_pill(ui: &mut egui::Ui, theme: &BongTheme, text: &str, color: Color32) {
     Frame::new()
         .fill(theme.secondary_container)
         .corner_radius(CornerRadius::same(10))
@@ -853,8 +911,42 @@ fn draw_status_pill(ui: &mut egui::Ui, theme: &BongTheme, text: &str, color: egu
 
 #[cfg(test)]
 mod tests {
-    use super::paint_slim_slider;
+    use std::collections::HashSet;
+
+    use bong::audio::AudioState;
+    use bong::models::{CrossfadeStyle, RepeatMode};
+
+    use super::{
+        SeekLatchState, paint_slim_slider, render_player_bar, wavy_amplitude_px,
+    };
+    use crate::ui::MascotSlots;
+    use crate::ui::artwork::ArtworkCache;
     use crate::ui::theme::{BongTheme, ThemePreset};
+
+    fn sample_audio_state() -> AudioState {
+        AudioState {
+            is_playing: false,
+            is_buffering: false,
+            is_crossfading: false,
+            next_ready: false,
+            position_ms: 0,
+            duration_ms: 180_000,
+            active_track: None,
+            loading_track: None,
+            queue: Vec::new(),
+            queue_index: None,
+            crossfade_ms: 2500,
+            crossfade_style: CrossfadeStyle::Smooth,
+            repeat_mode: RepeatMode::Off,
+            shuffle_enabled: false,
+            volume: 0.8,
+            auto_radio_enabled: true,
+            generation_id: 1,
+            confirmed_generation_id: 1,
+            active_voices: 0,
+            last_error: None,
+        }
+    }
 
     #[test]
     fn paint_slim_slider_updates_value_within_inset_bounds() {
@@ -927,5 +1019,86 @@ mod tests {
             });
         });
         assert!((val - 100.0).abs() < 0.01, "expected clamp 100.0, got {val}");
+    }
+
+    #[test]
+    fn wavy_amplitude_flattens_when_paused_or_near_ends_and_peaks_mid_track() {
+        assert_eq!(wavy_amplitude_px(false, 0.50), 0.0);
+        assert_eq!(wavy_amplitude_px(true, 0.0), 0.0);
+        assert_eq!(wavy_amplitude_px(true, 0.10), 0.0);
+        assert_eq!(wavy_amplitude_px(true, 0.95), 0.0);
+        assert_eq!(wavy_amplitude_px(true, 1.0), 0.0);
+
+        let ramp_in = wavy_amplitude_px(true, 0.12);
+        assert!(
+            ramp_in > 0.0 && ramp_in < 3.0,
+            "expected smooth ramp in at 12%, got {ramp_in}"
+        );
+        assert!((wavy_amplitude_px(true, 0.14) - 3.0).abs() < 1e-4);
+        assert!((wavy_amplitude_px(true, 0.50) - 3.0).abs() < 1e-4);
+        assert!((wavy_amplitude_px(true, 0.91) - 3.0).abs() < 1e-4);
+
+        let ramp_out = wavy_amplitude_px(true, 0.93);
+        assert!(
+            ramp_out > 0.0 && ramp_out < 3.0,
+            "expected smooth ramp out at 93%, got {ramp_out}"
+        );
+    }
+
+    #[test]
+    fn render_player_bar_records_above_player_mascot_slot_height_in_band() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let ctx = egui::Context::default();
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        let state = sample_audio_state();
+        let liked = HashSet::new();
+        let mut mascot_slots = MascotSlots::default();
+        let mut latch = SeekLatchState::default();
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 640.0));
+        let rail_width = 68.0_f32;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::bottom("test_player_bar").show(ctx, |ui| {
+                    render_player_bar(
+                        ui,
+                        &theme,
+                        &state,
+                        &liked,
+                        &mut artwork,
+                        false,
+                        false,
+                        rail_width,
+                        &mut mascot_slots,
+                        &mut latch,
+                        0.0,
+                        0.0,
+                    );
+                });
+            },
+        );
+
+        let slot = mascot_slots
+            .above_player_rect
+            .expect("above_player_rect must be populated");
+        assert!(
+            (36.0..=44.0).contains(&slot.height()),
+            "expected slot height in 36..=44px, got {}",
+            slot.height()
+        );
+        assert!(
+            slot.left() >= rail_width - 1.0,
+            "expected slot left inset by rail_width ({rail_width}), got {}",
+            slot.left()
+        );
+        assert!(slot.width() > 200.0);
     }
 }

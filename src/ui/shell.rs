@@ -1,25 +1,38 @@
 use std::time::Duration;
 
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Order, PointerButton, Pos2,
-    Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, Vec2, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Mesh, Order, PointerButton,
+    Pos2, Rect, Sense, Stroke, StrokeKind, UiBuilder, Vec2, pos2, vec2,
 };
 use winit::window::ResizeDirection;
 
+use crate::ui::icons;
 use crate::ui::search_bar::{SearchBarAction, SearchBarState, render_search_bar};
 use crate::ui::theme::{BongTheme, display_font_id};
-use crate::ui::{NavDestination, WindowActions};
+use crate::ui::{MascotSlots, NavDestination, WindowActions};
 
-const TOP_BAR_HEIGHT: f32 = 38.0;
-const NOTCH_BTN_W: f32 = 34.0;
-const NOTCH_H: f32 = 30.0;
-const NOTCH_PAD_LEFT: f32 = 6.0;
-const NOTCH_W: f32 = NOTCH_PAD_LEFT + NOTCH_BTN_W * 3.0;
-const NOTCH_SW_RADIUS: u8 = 14;
-const NOTCH_BTN_RADIUS: u8 = 7;
+const TOP_BAR_HEIGHT: f32 = 40.0;
+const NOTCH_H: f32 = 32.0;
+const NOTCH_BTN_W: f32 = 30.0;
+const NOTCH_BTN_H: f32 = 24.0;
+const NOTCH_TOP: f32 = 3.0;
+const NOTCH_GAP: f32 = 2.0;
+const NOTCH_PAD_EDGE: f32 = 3.0;
+const NOTCH_PAD_IN: f32 = 8.0;
+const NOTCH_FLARE: f32 = 8.0;
+const NOTCH_W: f32 = NOTCH_PAD_IN + NOTCH_BTN_W * 3.0 + NOTCH_GAP * 2.0 + NOTCH_PAD_EDGE;
+const NOTCH_CURVE: u8 = 14;
+const NOTCH_BUTTON_RADIUS: u8 = 7;
 const WINDOW_CORNER_RADIUS: u8 = 8;
 const RESIZE_EDGE_PX: f32 = 6.0;
 const RESIZE_CORNER_PX: f32 = 8.0;
+
+pub const NAV_RAIL_ITEMS: [(NavDestination, &str); 4] = [
+    (NavDestination::Home, "Trang chủ"),
+    (NavDestination::Explore, "Khám phá"),
+    (NavDestination::Library, "Thư viện"),
+    (NavDestination::Settings, "Cài đặt"),
+];
 
 pub fn hit_test_resize_direction(screen: Rect, pos: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
     if !screen.contains(pos) {
@@ -200,20 +213,21 @@ pub fn render_top_bar(
     rail_expanded: &mut bool,
     search_state: &mut SearchBarState,
     is_searching: bool,
-    ram_private_mb: f64,
     window_maximized: bool,
+    mascot_slots: &mut MascotSlots,
     actions: &mut WindowActions,
-) -> (SearchBarAction, Option<Duration>, bool) {
+) -> (SearchBarAction, Option<Duration>, bool, bool) {
     let mut search_action = SearchBarAction::None;
     let mut debounce_repaint: Option<Duration> = None;
     let mut go_home = false;
+    let mut hamburger_animating = false;
 
     egui::TopBottomPanel::top("bong_top_bar")
         .exact_height(TOP_BAR_HEIGHT)
         .show_separator_line(false)
         .frame(
             Frame::new()
-                .fill(theme.surface)
+                .fill(theme.panel_fill(theme.surface))
                 .stroke(Stroke::NONE)
                 .inner_margin(Margin {
                     left: 12,
@@ -227,17 +241,22 @@ pub fn render_top_bar(
             let screen = ctx.screen_rect();
             let px = 1.0 / ui.ctx().pixels_per_point().max(1.0);
             let snap_scalar = |v: f32| (v / px).round() * px;
-            let snap_pt = |p: Pos2| pos2((p.x / px).round() * px + px * 0.5, (p.y / px).round() * px + px * 0.5);
+            let snap_pt = |p: Pos2| {
+                pos2(
+                    (p.x / px).round() * px + px * 0.5,
+                    (p.y / px).round() * px + px * 0.5,
+                )
+            };
 
             let notch_left = snap_scalar(screen.right() - NOTCH_W);
-            let notch_rect = Rect::from_min_max(
+            let notch_body = Rect::from_min_max(
                 pos2(notch_left, screen.top()),
                 pos2(screen.right(), snap_scalar(screen.top() + NOTCH_H)),
             );
             let content_rect = Rect::from_min_max(
                 panel_rect.min,
                 pos2(
-                    (notch_rect.left() - 8.0).max(panel_rect.left()),
+                    (notch_body.left() - NOTCH_FLARE - 8.0).max(panel_rect.left()),
                     panel_rect.bottom(),
                 ),
             );
@@ -250,31 +269,38 @@ pub fn render_top_bar(
                 |ui| {
                     // Hamburger toggle for 64px <-> 200px nav rail
                     let (menu_rect, menu_resp) =
-                        ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+                        ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
                     if menu_resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         ui.painter().circle_filled(
                             menu_rect.center(),
-                            14.0,
+                            15.0,
                             theme.secondary_container,
                         );
                     }
-                    let mc = menu_rect.center();
-                    let m_fg = theme.on_surface;
-                    for dy in [-4.0_f32, 0.0, 4.0] {
-                        ui.painter().line_segment(
-                            [mc + vec2(-6.5, dy), mc + vec2(6.5, dy)],
-                            Stroke::new(1.6_f32, m_fg),
-                        );
-                    }
+                    let open_t = ctx.animate_bool_with_time(
+                        egui::Id::new("bong_hamburger_morph"),
+                        *rail_expanded,
+                        0.18,
+                    );
+                    hamburger_animating = open_t > 0.001 && open_t < 0.999;
+                    icons::paint_hamburger_icon(
+                        ui.painter(),
+                        menu_rect.center(),
+                        16.0,
+                        open_t,
+                        theme.on_surface,
+                    );
                     if menu_resp.clicked() {
                         *rail_expanded = !*rail_expanded;
+                        ctx.request_repaint();
                     }
 
-                    // Brand emblem + title aligned with 30px menu button centerline
-                    let (dot_rect, _) = ui.allocate_exact_size(vec2(12.0, 30.0), Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 5.0, theme.primary);
+                    // Mascot Slot #1 (reserved transparent anchor beside "Bông")
+                    let (slot_rect, _) =
+                        ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                    mascot_slots.top_left_rect = Some(slot_rect);
+
                     let title_font = display_font_id(17.0);
                     let title_w = ui
                         .painter()
@@ -312,33 +338,18 @@ pub fn render_top_bar(
                     search_action = act;
                     debounce_repaint = deb;
 
-                    // Right-aligned subtle RAM pill + drag spacer left of concave flare
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        Frame::new()
-                            .fill(theme.surface_container_low)
-                            .corner_radius(CornerRadius::same(10))
-                            .stroke(Stroke::NONE)
-                            .inner_margin(Margin::symmetric(7, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("{ram_private_mb:.1} MB"))
-                                        .monospace()
-                                        .size(10.5)
-                                        .color(theme.on_surface_variant.gamma_multiply(0.72)),
-                                );
-                            });
-
-                        let rem_w = ui.available_width().max(8.0);
-                        let (_, drag_right) = ui.allocate_exact_size(
-                            vec2(rem_w, TOP_BAR_HEIGHT),
-                            Sense::click_and_drag(),
-                        );
-                        handle_drag_response(&drag_right, actions);
-                    });
+                    // Clean drag spacer right of search bar up to notch flare margin
+                    let rem_w = ui.available_width().max(8.0);
+                    let (_, drag_right) = ui.allocate_exact_size(
+                        vec2(rem_w, TOP_BAR_HEIGHT),
+                        Sense::click_and_drag(),
+                    );
+                    handle_drag_response(&drag_right, actions);
                 },
             );
 
-            // Flush top-right window control notch (0px top/right, outer NE radius + inward SW curve).
+            // Flush top-right window control notch + 12-segment concave top-left fillet.
+            let notch_fill = theme.panel_fill(theme.surface_container);
             let outer_ne_radius = if window_maximized {
                 0
             } else {
@@ -347,24 +358,34 @@ pub fn render_top_bar(
             let notch_radius = CornerRadius {
                 nw: 0,
                 ne: outer_ne_radius,
-                sw: NOTCH_SW_RADIUS,
+                sw: NOTCH_CURVE,
                 se: 0,
             };
+            paint_notch_top_left_fillet(ui.painter(), notch_body, screen.top(), notch_fill, px);
             ui.painter()
-                .rect_filled(notch_rect, notch_radius, theme.surface_container);
+                .rect_filled(notch_body, notch_radius, notch_fill);
 
-            let buttons_left = notch_rect.left() + NOTCH_PAD_LEFT;
+            let buttons_left = notch_body.left() + NOTCH_PAD_IN;
+            let btn_top = snap_scalar(screen.top() + NOTCH_TOP);
             for idx in 0..3usize {
-                let x0 = buttons_left + idx as f32 * NOTCH_BTN_W;
-                let x1 = if idx == 2 {
-                    screen.right()
-                } else {
-                    x0 + NOTCH_BTN_W
-                };
-                let r = Rect::from_min_max(pos2(x0, screen.top()), pos2(x1, notch_rect.bottom()));
-                let pill_rect = r.shrink2(vec2(2.0, 3.0));
+                let x0 = snap_scalar(buttons_left + idx as f32 * (NOTCH_BTN_W + NOTCH_GAP));
+                let pill_rect = Rect::from_min_size(
+                    pos2(x0, btn_top),
+                    vec2(NOTCH_BTN_W, NOTCH_BTN_H),
+                );
+                let hit_rect = Rect::from_min_max(
+                    pos2(pill_rect.left(), screen.top()),
+                    pos2(
+                        if idx == 2 {
+                            screen.right()
+                        } else {
+                            pill_rect.right()
+                        },
+                        notch_body.bottom(),
+                    ),
+                );
                 let id = ui.make_persistent_id(("bong_win_ctrl", idx));
-                let resp = ui.interact(r, id, Sense::click());
+                let resp = ui.interact(hit_rect, id, Sense::click());
                 let hovered = resp.hovered();
                 let down = resp.is_pointer_button_down_on();
                 if hovered {
@@ -392,7 +413,7 @@ pub fn render_top_bar(
                     };
                     ui.painter().rect_filled(
                         pill_rect,
-                        CornerRadius::same(NOTCH_BTN_RADIUS),
+                        CornerRadius::same(NOTCH_BUTTON_RADIUS),
                         btn_fill,
                     );
                 }
@@ -465,7 +486,52 @@ pub fn render_top_bar(
             }
         });
 
-    (search_action, debounce_repaint, go_home)
+    (
+        search_action,
+        debounce_repaint,
+        go_home,
+        hamburger_animating,
+    )
+}
+
+fn paint_notch_top_left_fillet(
+    painter: &egui::Painter,
+    notch_body: Rect,
+    screen_top: f32,
+    fill: Color32,
+    aa_px: f32,
+) {
+    const SEGMENTS: usize = 12;
+    let body_left = notch_body.left();
+    let arc_center = pos2(body_left - NOTCH_FLARE, screen_top + NOTCH_FLARE);
+    let apex = pos2(body_left, screen_top);
+    let aa = aa_px.max(0.75);
+
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(apex, fill);
+
+    for i in 0..=SEGMENTS {
+        let t = i as f32 / SEGMENTS as f32;
+        let theta = -std::f32::consts::FRAC_PI_2 * (1.0 - t);
+        let radial = vec2(theta.cos(), theta.sin());
+        let inner = arc_center + radial * NOTCH_FLARE;
+        let outer = inner - radial * aa;
+        mesh.colored_vertex(inner, fill);
+        mesh.colored_vertex(outer, Color32::TRANSPARENT);
+    }
+
+    for i in 0..SEGMENTS {
+        let inner_curr = 1 + (i * 2) as u32;
+        let outer_curr = inner_curr + 1;
+        let inner_next = inner_curr + 2;
+        let outer_next = inner_curr + 3;
+
+        mesh.add_triangle(0, inner_curr, inner_next);
+        mesh.add_triangle(inner_curr, outer_curr, outer_next);
+        mesh.add_triangle(inner_curr, outer_next, inner_next);
+    }
+
+    painter.add(mesh);
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -503,23 +569,19 @@ pub fn render_nav_rail(
         .show_separator_line(false)
         .frame(
             Frame::new()
-                .fill(theme.surface_container_low)
+                .fill(theme.panel_fill(theme.surface_container_low))
                 .stroke(Stroke::NONE)
                 .inner_margin(Margin::symmetric(10, 12)),
         )
         .show(ctx, |ui| {
-            let items = [
-                (NavDestination::Home, "Trang chủ"),
-                (NavDestination::Search, "Tìm kiếm"),
-                (NavDestination::Library, "Thư viện"),
-                (NavDestination::Settings, "Cài đặt"),
-            ];
-
-            for (dest, label) in items {
+            for (dest, label) in NAV_RAIL_ITEMS {
                 let is_active = *active == dest;
                 let row_w = ui.available_width();
                 let (row_rect, resp) =
                     ui.allocate_exact_size(vec2(row_w, 42.0), Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
 
                 if is_active {
                     ui.painter().rect_filled(
@@ -593,6 +655,9 @@ fn draw_nav_icon(
                 egui::StrokeKind::Inside,
             );
         }
+        NavDestination::Explore => {
+            icons::paint_explore_icon(painter, c, 16.0, fg);
+        }
         NavDestination::Search => {
             painter.circle_stroke(c + vec2(-1.5, -1.5), 5.0, stroke);
             painter.line_segment([c + vec2(2.2, 2.2), c + vec2(6.5, 6.5)], stroke);
@@ -665,6 +730,7 @@ mod tests {
         let ne_pos = pos2(screen.right() - 2.0, screen.top() + 2.0);
         let mut search_state = SearchBarState::default();
         let mut rail_expanded = false;
+        let mut mascot_slots = MascotSlots::default();
 
         // Frame 1: lay out top bar + foreground resize areas with pointer hovering NE corner.
         let _ = ctx.run(
@@ -681,8 +747,8 @@ mod tests {
                     &mut rail_expanded,
                     &mut search_state,
                     false,
-                    30.0,
                     false,
+                    &mut mascot_slots,
                     &mut actions,
                 );
                 handle_edge_resize_hit_targets(ctx, false, &mut actions);
@@ -712,8 +778,8 @@ mod tests {
                     &mut rail_expanded,
                     &mut search_state,
                     false,
-                    30.0,
                     false,
+                    &mut mascot_slots,
                     &mut actions,
                 );
                 handle_edge_resize_hit_targets(ctx, false, &mut actions);
@@ -723,5 +789,57 @@ mod tests {
         assert_eq!(actions.start_resize, Some(ResizeDirection::NorthEast));
         assert!(!actions.close);
         assert_eq!(output.platform_output.cursor_icon, CursorIcon::ResizeNeSw);
+    }
+
+    #[test]
+    fn top_bar_assigns_mascot_slot_top_left_within_expected_dimensions() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        theme.apply(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
+        let mut search_state = SearchBarState::default();
+        let mut rail_expanded = false;
+        let mut mascot_slots = MascotSlots::default();
+        let mut actions = WindowActions::default();
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_top_bar(
+                    ctx,
+                    &theme,
+                    &mut rail_expanded,
+                    &mut search_state,
+                    false,
+                    false,
+                    &mut mascot_slots,
+                    &mut actions,
+                );
+            },
+        );
+
+        let slot_rect = mascot_slots
+            .top_left_rect
+            .expect("top_left_rect mascot slot should be populated");
+        assert!((32.0..=36.0).contains(&slot_rect.width()));
+        assert!((32.0..=36.0).contains(&slot_rect.height()));
+    }
+
+    #[test]
+    fn nav_rail_items_contains_explore_and_excludes_search() {
+        assert!(
+            NAV_RAIL_ITEMS
+                .iter()
+                .any(|(dest, label)| *dest == NavDestination::Explore && *label == "Khám phá")
+        );
+        assert!(
+            !NAV_RAIL_ITEMS
+                .iter()
+                .any(|(dest, _)| *dest == NavDestination::Search)
+        );
     }
 }

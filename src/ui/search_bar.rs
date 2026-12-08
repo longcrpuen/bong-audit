@@ -44,14 +44,14 @@ pub fn render_search_bar(
     let mut next_debounce_repaint: Option<Duration> = None;
 
     let pill = Frame::new()
-        .fill(theme.surface_container_high)
-        .corner_radius(CornerRadius::same(14))
+        .fill(theme.panel_fill(theme.surface_container_high))
+        .corner_radius(CornerRadius::same(12))
         .stroke(Stroke::NONE)
-        .inner_margin(Margin::symmetric(12, 3));
+        .inner_margin(Margin::symmetric(12, 2));
 
     let pill_resp = pill.show(ui, |ui| {
         ui.set_width(width);
-        ui.set_height(22.0);
+        ui.set_height(20.0);
         ui.horizontal_centered(|ui| {
             // Vector magnifying glass icon (zero tofu glyphs).
             let (icon_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
@@ -147,7 +147,9 @@ pub fn render_search_bar(
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if is_searching {
-                    ui.add(egui::Spinner::new().size(14.0).color(theme.primary));
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 4.0, theme.primary);
                 } else if !state.query_input.is_empty() {
                     let (clr_rect, clr_resp) =
                         ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
@@ -251,4 +253,39 @@ pub fn render_search_bar(
     }
 
     (action, next_debounce_repaint)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme::ThemePreset;
+
+    #[test]
+    fn search_bar_pill_fits_cleanly_inside_40px_top_bar() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        theme.apply(&ctx);
+        let mut state = SearchBarState::default();
+        let mut pill_height = 0.0_f32;
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 200.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::top("test_top_bar")
+                    .exact_height(40.0)
+                    .show(ctx, |ui| {
+                        let resp = ui.horizontal(|ui| {
+                            render_search_bar(ui, ctx, &theme, &mut state, false, 300.0)
+                        });
+                        pill_height = resp.response.rect.height();
+                    });
+            },
+        );
+
+        assert!(pill_height <= 26.0, "expected ~24px pill height, got {pill_height}");
+    }
 }
