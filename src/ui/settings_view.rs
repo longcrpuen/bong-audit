@@ -2,10 +2,11 @@ use bong::audio::{AudioState, ProcessMemoryMb};
 use bong::models::CrossfadeStyle;
 use egui::{Align, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText, Sense, Stroke, vec2};
 
+use crate::ui::NavDestination;
 use crate::ui::arrive;
 use crate::ui::icons;
 use crate::ui::player_bar::paint_slim_slider;
-use crate::ui::theme::{BongTheme, ThemePreset, display_font_id};
+use crate::ui::theme::{BongTheme, display_font_id};
 use crate::ui::track_row::ViewsActions;
 
 const GROUP_GAP_Y: f32 = 2.0;
@@ -40,70 +41,70 @@ pub fn render_settings_view(
     state: &AudioState,
     ram: ProcessMemoryMb,
     gpu_adapter_name: &str,
-    wallpaper_input_buf: &mut String,
+    reset_scroll: bool,
 ) -> ViewsActions {
     let mut actions = ViewsActions::default();
 
-    egui::ScrollArea::vertical()
-        .id_salt("bong_settings_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new("Cài đặt")
-                    .font(display_font_id(24.0))
-                    .color(theme.on_surface),
-            );
-            ui.add_space(10.0);
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt(NavDestination::Settings.scroll_id_salt())
+        .auto_shrink([false, false]);
+    if reset_scroll {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
 
-            let avail_w = ui.available_width();
-            let two_cols = avail_w >= 720.0;
-            let settings_since = arrive::group(ui, "settings_cards");
+    scroll.show(ui, |ui| {
+        ui.label(
+            RichText::new("Cài đặt")
+                .font(display_font_id(24.0))
+                .color(theme.on_surface),
+        );
+        ui.add_space(10.0);
 
-            if two_cols {
-                let col_w = ((avail_w - COLUMN_GAP_X) * 0.5).max(260.0);
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(
-                        vec2(col_w, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(col_w);
-                            render_audio_column(ui, theme, state, settings_since, &mut actions);
-                        },
-                    );
-                    ui.add_space(COLUMN_GAP_X);
-                    ui.allocate_ui_with_layout(
-                        vec2(col_w, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(col_w);
-                            render_appearance_and_system_column(
-                                ui,
-                                theme,
-                                state,
-                                ram,
-                                gpu_adapter_name,
-                                wallpaper_input_buf,
-                                settings_since,
-                                &mut actions,
-                            );
-                        },
-                    );
-                });
-            } else {
-                render_audio_column(ui, theme, state, settings_since, &mut actions);
-                ui.add_space(16.0);
-                render_appearance_and_system_column(
-                    ui,
-                    theme,
-                    state,
-                    ram,
-                    gpu_adapter_name,
-                    wallpaper_input_buf,
-                    settings_since,
-                    &mut actions,
+        let avail_w = ui.available_width();
+        let two_cols = avail_w >= 720.0;
+        let settings_since = arrive::group(ui, "settings_cards");
+
+        if two_cols {
+            let col_w = ((avail_w - COLUMN_GAP_X) * 0.5).max(260.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(col_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(col_w);
+                        render_audio_column(ui, theme, state, settings_since, &mut actions);
+                    },
                 );
-            }
-        });
+                ui.add_space(COLUMN_GAP_X);
+                ui.allocate_ui_with_layout(
+                    vec2(col_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(col_w);
+                        render_appearance_and_system_column(
+                            ui,
+                            theme,
+                            state,
+                            ram,
+                            gpu_adapter_name,
+                            settings_since,
+                        );
+                    },
+                );
+            });
+        } else {
+            render_audio_column(ui, theme, state, settings_since, &mut actions);
+            ui.add_space(16.0);
+            render_appearance_and_system_column(
+                ui,
+                theme,
+                state,
+                ram,
+                gpu_adapter_name,
+                settings_since,
+            );
+        }
+    });
 
     actions
 }
@@ -338,16 +339,13 @@ fn render_audio_column(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_appearance_and_system_column(
     ui: &mut egui::Ui,
     theme: &BongTheme,
     state: &AudioState,
     ram: ProcessMemoryMb,
     gpu_adapter_name: &str,
-    wallpaper_input_buf: &mut String,
     settings_since: Option<f64>,
-    actions: &mut ViewsActions,
 ) {
     ui.label(
         RichText::new("Giao diện & Hệ thống")
@@ -358,155 +356,82 @@ fn render_appearance_and_system_column(
 
     let count = 2;
 
-    // 1. Theme Preset selector + Linux Rice Wallpaper controls
+    // 1. Clean Classic appearance card
     arrive::item(ui, settings_since, 3, 14.0, |ui| {
         grouped_card(ui, theme, m3e_group_corner_radius(0, count), |ui| {
-            ui.label(
-                RichText::new("Chủ đề M3E Expressive")
-                    .strong()
-                    .size(14.0)
-                    .color(theme.on_surface),
-            );
-            ui.add_space(6.0);
-
-            for (idx, preset) in ThemePreset::ALL.iter().copied().enumerate() {
-                let selected = theme.preset == preset;
-                let preview = if selected {
-                    *theme
-                } else {
-                    BongTheme::from_preset(preset)
-                };
-
-                let row_w = ui.available_width();
-                let (row_rect, row_resp) =
-                    ui.allocate_exact_size(vec2(row_w, 56.0), Sense::click());
-                let hovered = row_resp.hovered();
-                if hovered {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-
-                let row_fill = if selected {
-                    theme.primary_container
-                } else if hovered {
-                    theme.secondary_container
-                } else {
-                    theme.surface_container_high
-                };
-                ui.painter()
-                    .rect_filled(row_rect, CornerRadius::same(14), row_fill);
-
-                // Live 3-swatch tonal preview
-                let sw_y = row_rect.center().y;
-                let sw_x = row_rect.left() + 18.0;
-                ui.painter().circle_filled(
-                    egui::pos2(sw_x, sw_y),
-                    7.0,
-                    preview.surface_container_highest,
-                );
-                ui.painter().circle_filled(
-                    egui::pos2(sw_x + 10.0, sw_y),
-                    7.0,
-                    preview.primary_container,
-                );
-                ui.painter()
-                    .circle_filled(egui::pos2(sw_x + 20.0, sw_y), 7.5, preview.primary);
-
-                let text_left = sw_x + 36.0;
-                let text_rect = egui::Rect::from_min_max(
-                    egui::pos2(text_left, row_rect.top() + 7.0),
-                    egui::pos2(row_rect.right() - 12.0, row_rect.bottom() - 7.0),
-                );
-                let title_fg = if selected {
-                    theme.on_primary_container
-                } else {
-                    theme.on_surface
-                };
-                let desc_fg = if selected {
-                    theme.on_primary_container.gamma_multiply(0.86)
-                } else {
-                    theme.on_surface_variant
-                };
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(text_rect)
-                        .layout(Layout::top_down(Align::Min)),
-                    |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(preset.label())
-                                    .strong()
-                                    .size(13.5)
-                                    .color(title_fg),
-                            )
-                            .truncate()
-                            .selectable(false),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(preset.description())
-                                    .size(11.5)
-                                    .color(desc_fg),
-                            )
-                            .truncate()
-                            .selectable(false),
-                        );
-                    },
-                );
-
-                if row_resp.clicked() && !selected {
-                    actions.set_theme_preset = Some(preset);
-                }
-                if idx + 1 < ThemePreset::ALL.len() {
-                    ui.add_space(6.0);
-                }
-            }
-
-            if theme.preset == ThemePreset::LinuxRice {
-                ui.add_space(10.0);
+            ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Hình nền Linux Rice (Pre-baked 1280x720 + Matugen HCT)")
+                    RichText::new("Giao diện Classic")
                         .strong()
-                        .size(12.5)
+                        .size(14.0)
                         .color(theme.on_surface),
                 );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let input_w = (ui.available_width() - 156.0).max(90.0);
-                    ui.add_sized(
-                        vec2(input_w, 30.0),
-                        egui::TextEdit::singleline(wallpaper_input_buf)
-                            .hint_text("Đường dẫn ảnh PNG / JPG / WebP..."),
-                    );
-
-                    let apply_btn = egui::Button::new(
-                        RichText::new("Áp dụng")
-                            .size(12.0)
-                            .color(theme.on_primary_container),
-                    )
-                    .fill(theme.primary_container)
-                    .corner_radius(CornerRadius::same(12));
-                    if ui.add(apply_btn).clicked() {
-                        let trimmed = wallpaper_input_buf.trim();
-                        actions.set_wallpaper_path = Some(if trimmed.is_empty() {
-                            None
-                        } else {
-                            Some(trimmed.to_string())
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    Frame::new()
+                        .fill(theme.primary_container)
+                        .corner_radius(CornerRadius::same(10))
+                        .stroke(Stroke::NONE)
+                        .inner_margin(Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Đang dùng")
+                                    .size(11.0)
+                                    .color(theme.on_primary_container),
+                            );
                         });
-                    }
-
-                    let reset_btn = egui::Button::new(
-                        RichText::new("Mặc định")
-                            .size(12.0)
-                            .color(theme.on_surface),
-                    )
-                    .fill(theme.surface_container_high)
-                    .corner_radius(CornerRadius::same(12));
-                    if ui.add(reset_btn).clicked() {
-                        wallpaper_input_buf.clear();
-                        actions.set_wallpaper_path = Some(None);
-                    }
                 });
-            }
+            });
+            ui.add_space(6.0);
+
+            let row_w = ui.available_width();
+            let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, 52.0), Sense::hover());
+            ui.painter().rect_filled(
+                row_rect,
+                CornerRadius::same(14),
+                theme.surface_container_high,
+            );
+
+            let sw_y = row_rect.center().y;
+            let sw_x = row_rect.left() + 18.0;
+            ui.painter()
+                .circle_filled(egui::pos2(sw_x, sw_y), 7.0, theme.surface);
+            ui.painter()
+                .circle_filled(egui::pos2(sw_x + 11.0, sw_y), 7.0, theme.primary_container);
+            ui.painter()
+                .circle_filled(egui::pos2(sw_x + 22.0, sw_y), 7.5, theme.primary);
+
+            let text_left = sw_x + 38.0;
+            let text_rect = egui::Rect::from_min_max(
+                egui::pos2(text_left, row_rect.top() + 7.0),
+                egui::pos2(row_rect.right() - 12.0, row_rect.bottom() - 7.0),
+            );
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(text_rect)
+                    .layout(Layout::top_down(Align::Min)),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Bông Classic (Warm Dark)")
+                                .strong()
+                                .size(13.0)
+                                .color(theme.on_surface),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Tông đất ấm dịu mắt, bố cục gọn gàng tối ưu cho nghe nhạc dài.")
+                                .size(11.5)
+                                .color(theme.on_surface_variant),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    );
+                },
+            );
         });
     });
     ui.add_space(GROUP_GAP_Y);

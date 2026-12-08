@@ -10,9 +10,9 @@ use egui::{
 
 use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb};
 use crate::ui::format_duration_ms;
-use crate::ui::icons;
+use crate::ui::icons::{self, HeartAction};
 use crate::ui::theme::{BongTheme, ThemePreset, display_font_id};
-use crate::ui::track_row::ViewsActions;
+use crate::ui::track_row::{ViewsActions, clickable_artist_label};
 
 const TOAST_DURATION: Duration = Duration::from_millis(4500);
 const QUEUE_DRAWER_W: f32 = 320.0;
@@ -617,6 +617,7 @@ pub fn render_now_playing_overlay(
                                         left_w,
                                         content_h,
                                         &mut actions,
+                                        &mut close_requested,
                                     );
                                 },
                             );
@@ -652,6 +653,7 @@ pub fn render_now_playing_overlay(
                                         inner_rect.width(),
                                         content_h,
                                         &mut actions,
+                                        &mut close_requested,
                                     );
                                 });
                             });
@@ -673,6 +675,7 @@ fn render_now_playing_stage(
     stage_w: f32,
     stage_h: f32,
     actions: &mut ViewsActions,
+    close_requested: &mut bool,
 ) {
     let art_dim = (stage_h - 190.0)
         .clamp(200.0, 300.0)
@@ -712,14 +715,11 @@ fn render_now_playing_stage(
                     .wrap(),
                 );
                 ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&track.artist)
-                            .size(15.0)
-                            .color(theme.on_surface_variant),
-                    )
-                    .truncate(),
-                );
+                if clickable_artist_label(ui, theme, &track.artist, 15.0).clicked() {
+                    actions.open_artist_by_name =
+                        Some((track.artist.clone(), track.permalink_url.clone()));
+                    *close_requested = true;
+                }
             },
         );
 
@@ -728,16 +728,15 @@ fn render_now_playing_stage(
         let liked = liked_ids.contains(&track.id);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            if icons::m3e_heart_button(
+            let (heart_act, _) = icons::borderless_heart_button(
                 ui,
                 ("now_playing_like", track.id),
                 liked,
-                vec2(38.0, 38.0),
-                18.0,
+                vec2(34.0, 34.0),
+                18.5,
                 theme,
-            )
-            .clicked()
-            {
+            );
+            if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {
                 actions.toggle_like = Some(track.clone());
             }
 

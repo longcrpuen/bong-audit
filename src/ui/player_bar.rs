@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
 use bong::audio::AudioState;
@@ -7,15 +6,20 @@ use bong::models::{RepeatMode, Track};
 use egui::epaint::PathShape;
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, Sense, Stroke,
-    pos2, vec2,
+    UiBuilder, pos2, vec2,
 };
 
 use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb};
-use crate::ui::icons;
+use crate::ui::icons::{self, HeartAction};
 use crate::ui::theme::BongTheme;
+use crate::ui::track_row::clickable_artist_label;
 use crate::ui::{MascotSlots, format_duration_ms};
 
+pub const PLAYER_BAR_HEIGHT: f32 = 72.0;
 pub const SEEK_LATCH_TIMEOUT: Duration = Duration::from_millis(1500);
+const SEEK_IDLE_HEIGHT: f32 = 3.0;
+const SEEK_HOVER_HEIGHT: f32 = 5.0;
+const SEEK_HIT_HEIGHT: f32 = 12.0;
 
 #[derive(Debug, Default)]
 pub struct SeekLatchState {
@@ -48,20 +52,9 @@ pub struct PlayerBarActions {
     pub seek_preview_ms: Option<u64>,
     pub set_volume: Option<f32>,
     pub toggle_like_track: Option<Track>,
+    pub open_artist: Option<(String, String)>,
     pub toggle_queue_drawer: bool,
     pub toggle_now_playing: bool,
-}
-
-/// Returns the M3E wavy seekbar amplitude in px (`3.0px` peak mid-track while playing,
-/// smoothly ramping over `0.10..0.14` and `0.91..0.95`, and `0.0` when paused or at ends).
-pub fn wavy_amplitude_px(is_playing: bool, progress: f32) -> f32 {
-    if !is_playing || progress <= 0.10 || progress >= 0.95 {
-        0.0
-    } else {
-        let low_fade = ((progress - 0.10) / 0.04).clamp(0.0, 1.0);
-        let high_fade = ((0.95 - progress) / 0.04).clamp(0.0, 1.0);
-        3.0_f32 * low_fade * high_fade
-    }
 }
 
 /// Reusable custom M3E slim slider with strictly inset `thumb_r = 6.0` endpoints
@@ -129,16 +122,16 @@ pub fn paint_slim_slider(
     resp
 }
 
-/// Evaluates the zero-jump `pending_seek` latch and renders the M3E Wavy Progress Seek Bar
-/// (`4px` stroke, `3px` peak wave amplitude, `40px` wavelength, `4px` gap + `2px` stop dot;
-/// flattens to a straight `4px` line when paused or at `<= 10%` / `>= 95%` progress).
-/// Returns `(display_ms, committed_seek_ms, held_preview_ms, rect)`.
-pub fn step_wavy_seek_bar(
+/// Evaluates the zero-jump `pending_seek` latch and renders the `ytm-rs` full-width slim
+/// seekbar flush along the very top edge of the Player Bar (`3px` idle -> `5px` on hover with
+/// grab knob, interactive scrubbing across 100% viewport width).
+/// Returns `(display_ms, committed_seek_ms, held_preview_ms, hit_rect)`.
+pub fn step_top_edge_seek_bar(
     ui: &mut egui::Ui,
+    bar_rect: Rect,
     has_track: bool,
     state: &AudioState,
     latch: &mut SeekLatchState,
-    wave_phase: f32,
     theme: &BongTheme,
     now: Instant,
 ) -> (u64, Option<u64>, Option<u64>, Rect) {
@@ -173,30 +166,33 @@ pub fn step_wavy_seek_bar(
             .min(duration_ms)
     };
 
-    let desired_w = ui.available_width().max(120.0);
-    let (rect, seek_resp) = ui.allocate_exact_size(
-        vec2(desired_w, 24.0),
+    let left = bar_rect.left();
+    let right = bar_rect.right().max(left + 1.0);
+    let hit_rect = Rect::from_min_max(
+        pos2(left, bar_rect.top()),
+        pos2(right, (bar_rect.top() + SEEK_HIT_HEIGHT).min(bar_rect.bottom())),
+    );
+    let seek_id = ui.make_persistent_id("bong_top_edge_seekbar");
+    let seek_resp = ui.interact(
+        hit_rect,
+        seek_id,
         if has_track {
             Sense::click_and_drag()
         } else {
             Sense::hover()
         },
     );
-    if has_track && (seek_resp.hovered() || seek_resp.is_pointer_button_down_on()) {
+    let pointer_held = has_track && (seek_resp.is_pointer_button_down_on() || seek_resp.dragged());
+    let hovered_or_down = has_track && (seek_resp.hovered() || pointer_held);
+    if hovered_or_down {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-
-    let handle_r = 7.0_f32;
-    let left = rect.left() + handle_r;
-    let right = (rect.right() - handle_r).max(left + 1.0);
-    let cy = rect.center().y;
 
     let mut active_ms = display_ms;
     let mut committed: Option<u64> = None;
     let mut preview_out: Option<u64> = None;
 
     if has_track {
-        let pointer_held = seek_resp.is_pointer_button_down_on() || seek_resp.dragged();
         if pointer_held {
             let preview_ms = if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 let frac = ((pos.x - left) / (right - left)).clamp(0.0, 1.0);
@@ -233,59 +229,35 @@ pub fn step_wavy_seek_bar(
     };
     let thumb_x = left + (right - left) * progress;
 
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(seek_id.with("hover_t"), hovered_or_down, 0.12);
+    let track_h = SEEK_IDLE_HEIGHT + (SEEK_HOVER_HEIGHT - SEEK_IDLE_HEIGHT) * hover_t;
+    let track_rect = Rect::from_min_max(
+        pos2(left, bar_rect.top()),
+        pos2(right, bar_rect.top() + track_h),
+    );
+
     let painter = ui.painter();
+    painter.rect_filled(
+        track_rect,
+        CornerRadius::ZERO,
+        theme.surface_container_highest,
+    );
 
-    // Inactive straight track (`4px` stroke after a `4px` gap from active end) + `2px` stop dot.
-    let inactive_start = if has_track {
-        (thumb_x + 4.0).min(right)
-    } else {
-        left
-    };
-    if inactive_start < right - 0.5 {
-        painter.line_segment(
-            [pos2(inactive_start, cy), pos2(right, cy)],
-            Stroke::new(4.0_f32, theme.surface_container_highest),
+    if has_track && thumb_x > left + 0.5 {
+        let active_rect = Rect::from_min_max(
+            pos2(left, bar_rect.top()),
+            pos2(thumb_x, bar_rect.top() + track_h),
         );
-    }
-    if !has_track || thumb_x < right - 4.0 {
-        let stop_color = if has_track {
-            theme.primary
-        } else {
-            theme.on_surface_variant.gamma_multiply(0.45)
-        };
-        painter.circle_filled(pos2(right, cy), 2.0_f32, stop_color);
+        painter.rect_filled(active_rect, CornerRadius::ZERO, theme.primary);
     }
 
-    // Active wavy or flat `4px` progress segment.
-    if has_track && thumb_x > left + 1.0 {
-        let active_len = thumb_x - left;
-        let amp = wavy_amplitude_px(state.is_playing, progress);
-
-        if amp <= 0.05 {
-            painter.line_segment(
-                [pos2(left, cy), pos2(thumb_x, cy)],
-                Stroke::new(4.0_f32, theme.primary),
-            );
-        } else {
-            let segments = ((active_len / 3.5).ceil() as usize).clamp(16, 120);
-            let wave_freq = TAU / 40.0_f32;
-            let mut pts = Vec::with_capacity(segments + 1);
-            for i in 0..=segments {
-                let f = i as f32 / segments as f32;
-                let x = left + active_len * f;
-                // Taper wave cleanly into the thumb dot so the endpoint aligns with `cy`.
-                let end_taper = ((1.0 - f) / 0.12).min(1.0);
-                let y = cy + amp * end_taper * (x * wave_freq - wave_phase * TAU).sin();
-                pts.push(pos2(x, y));
-            }
-            painter.add(PathShape::line(pts, Stroke::new(4.0_f32, theme.primary)));
-        }
-    }
-
-    let hovered_or_down = has_track && (seek_resp.hovered() || seek_resp.is_pointer_button_down_on());
-    if has_track {
-        let r = if hovered_or_down { 6.8 } else { 5.4 };
-        painter.circle_filled(pos2(thumb_x, cy), r, theme.primary);
+    if has_track && hover_t > 0.02 {
+        let knob_r = 6.2_f32 * hover_t;
+        let knob_y = bar_rect.top() + track_h * 0.5;
+        let clamped_x = thumb_x.clamp(left + knob_r, (right - knob_r).max(left));
+        painter.circle_filled(pos2(clamped_x, knob_y), knob_r, theme.primary);
     }
 
     if hovered_or_down {
@@ -307,7 +279,7 @@ pub fn step_wavy_seek_bar(
                 screen.left() + pill_size.x * 0.5 + 4.0,
                 (screen.right() - pill_size.x * 0.5 - 4.0).max(screen.left()),
             );
-            let tip_y = (rect.top() - pill_size.y * 0.5 - 4.0)
+            let tip_y = (bar_rect.top() - pill_size.y * 0.5 - 6.0)
                 .max(screen.top() + pill_size.y * 0.5 + 2.0);
             let pill_rect = Rect::from_center_size(pos2(tip_x, tip_y), pill_size);
             tip_painter.rect_filled(
@@ -323,7 +295,7 @@ pub fn step_wavy_seek_bar(
         }
     }
 
-    (active_ms, committed, preview_out, rect)
+    (active_ms, committed, preview_out, hit_rect)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -339,7 +311,6 @@ pub fn render_player_bar(
     mascot_slots: &mut MascotSlots,
     latch: &mut SeekLatchState,
     play_morph_t: f32,
-    wave_phase: f32,
 ) -> PlayerBarActions {
     let mut actions = PlayerBarActions::default();
 
@@ -349,495 +320,491 @@ pub fn render_player_bar(
         latch.clear();
     }
 
-    let frame_resp = Frame::new()
-        .fill(theme.panel_fill(theme.surface_container_low))
-        .stroke(Stroke::NONE)
-        .inner_margin(Margin {
-            left: 16,
-            right: 14,
-            top: 8,
-            bottom: 8,
-        })
-        .show(ui, |ui| {
-            ui.set_min_height(62.0);
-            let avail_w = ui.available_width();
-            let time_w: f32 = if state.duration_ms >= 3_600_000 {
-                116.0
-            } else {
-                92.0
-            };
-            let right_w = (220.0 + time_w).min((avail_w * 0.40).max(260.0));
-            let left_w = (avail_w * 0.25).clamp(185.0, 265.0);
-            let center_w = (avail_w - left_w - right_w - 16.0).max(210.0);
+    // Span 100% of `ctx.screen_rect().width()` edge-to-edge at all window sizes and DPI scales
+    // (fixes maximized bottom-right clipping / dead black gap).
+    let screen = ui.ctx().screen_rect();
+    let panel_top = ui.max_rect().top();
+    let bar_h = ui.max_rect().height().max(PLAYER_BAR_HEIGHT);
+    let bar_rect = Rect::from_min_max(
+        pos2(screen.left(), panel_top),
+        pos2(screen.right(), panel_top + bar_h),
+    );
+    ui.set_min_width(screen.width());
+    ui.expand_to_include_rect(bar_rect);
+    ui.painter().rect_filled(
+        bar_rect,
+        CornerRadius::ZERO,
+        theme.panel_fill(theme.surface_container_low),
+    );
 
-            let has_track = state.active_track.is_some();
-            let mut display_ms = 0_u64;
+    let has_track = state.active_track.is_some();
+    let now = Instant::now();
+    let (display_ms, seek_commit, seek_preview, _) =
+        step_top_edge_seek_bar(ui, bar_rect, has_track, state, latch, theme, now);
+    actions.seek_commit_ms = seek_commit;
+    actions.seek_preview_ms = seek_preview;
 
-            ui.horizontal_centered(|ui| {
-                // LEFT ZONE: 48x48 artwork (click toggles Now Playing) + Title/Artist + M3E Heart
-                ui.allocate_ui_with_layout(
-                    vec2(left_w, 62.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        let art_track = state
-                            .active_track
-                            .as_ref()
-                            .or(state.loading_track.as_ref());
-                        let art_rect = paint_artwork_thumb(
-                            ui,
-                            artwork,
-                            art_track.and_then(|t| t.artwork_url.as_deref()),
-                            art_track.and_then(|t| t.title.chars().next()),
-                            vec2(48.0, 48.0),
-                            CornerRadius::same(10),
-                            theme,
-                        );
-                        if art_track.is_some() {
-                            let art_resp = ui.interact(
-                                art_rect,
-                                ui.make_persistent_id("player_bar_cover_toggle"),
-                                Sense::click(),
-                            );
-                            if art_resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            let tip = if now_playing_open {
-                                "Thu gọn Đang phát"
-                            } else {
-                                "Mở Đang phát"
-                            };
-                            if art_resp.on_hover_text(tip).clicked() {
-                                actions.toggle_now_playing = true;
-                            }
-                        }
+    // Single clean horizontal row centered on one shared vertical midline (`~72px` tall).
+    let row_rect = Rect::from_min_max(
+        pos2(bar_rect.left() + 16.0, bar_rect.top() + SEEK_HOVER_HEIGHT),
+        pos2(bar_rect.right() - 16.0, bar_rect.bottom()),
+    );
+    let row_w = row_rect.width().max(320.0);
+    let center_w = 196.0_f32.min((row_w * 0.34).max(168.0));
+    let center_left = (bar_rect.center().x - center_w * 0.5)
+        .clamp(row_rect.left() + 170.0, (row_rect.right() - center_w - 220.0).max(row_rect.left()));
+    let center_rect = Rect::from_min_max(
+        pos2(center_left, row_rect.top()),
+        pos2(center_left + center_w, row_rect.bottom()),
+    );
+    let left_rect = Rect::from_min_max(
+        row_rect.min,
+        pos2((center_rect.left() - 16.0).max(row_rect.left() + 80.0), row_rect.bottom()),
+    );
+    let right_rect = Rect::from_min_max(
+        pos2((center_rect.right() + 16.0).min(row_rect.right() - 80.0), row_rect.top()),
+        row_rect.max,
+    );
 
-                        ui.add_space(4.0);
-                        ui.vertical(|ui| {
-                            ui.set_max_width((left_w - 94.0).max(76.0));
-                            if let Some(ref track) = state.active_track {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&track.title)
-                                            .strong()
-                                            .size(13.5)
-                                            .color(theme.on_surface),
-                                    )
-                                    .truncate(),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&track.artist)
-                                            .size(12.0)
-                                            .color(theme.on_surface_variant),
-                                    )
-                                    .truncate(),
-                                );
-                            } else if let Some(ref loading) = state.loading_track {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&loading.title)
-                                            .strong()
-                                            .size(13.5)
-                                            .color(theme.on_surface),
-                                    )
-                                    .truncate(),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&loading.artist)
-                                            .size(12.0)
-                                            .color(theme.on_surface_variant),
-                                    )
-                                    .truncate(),
-                                );
-                            } else {
-                                ui.label(
-                                    RichText::new("Chưa phát bài nào")
-                                        .size(13.5)
-                                        .color(theme.on_surface_variant),
-                                );
-                                ui.label(
-                                    RichText::new("Tìm kiếm để bắt đầu")
-                                        .size(11.5)
-                                        .color(theme.on_surface_variant),
-                                );
-                            }
-                        });
-
-                        if let Some(ref track) = state.active_track {
-                            let liked = liked_ids.contains(&track.id);
-                            let like_resp = icons::m3e_heart_button(
-                                ui,
-                                ("player_bar_like", track.id),
-                                liked,
-                                vec2(30.0, 30.0),
-                                15.0,
-                                theme,
-                            );
-                            if like_resp.clicked() {
-                                actions.toggle_like_track = Some(track.clone());
-                            }
-                        }
-                    },
+    // LEFT ZONE: 44x44 cover (6px radius) + Title + clickable Artist + borderless Heart (600ms hold)
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(left_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let art_track = state
+                .active_track
+                .as_ref()
+                .or(state.loading_track.as_ref());
+            let art_rect = paint_artwork_thumb(
+                ui,
+                artwork,
+                art_track.and_then(|t| t.artwork_url.as_deref()),
+                art_track.and_then(|t| t.title.chars().next()),
+                vec2(44.0, 44.0),
+                CornerRadius::same(6),
+                theme,
+            );
+            if art_track.is_some() {
+                let art_resp = ui.interact(
+                    art_rect,
+                    ui.make_persistent_id("player_bar_cover_toggle"),
+                    Sense::click(),
                 );
+                if art_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let tip = if now_playing_open {
+                    "Thu gọn Đang phát"
+                } else {
+                    "Mở Đang phát"
+                };
+                if art_resp.on_hover_text(tip).clicked() {
+                    actions.toggle_now_playing = true;
+                }
+            }
 
-                // CENTER ZONE: Shuffle / Prev / Squircle-Morph Play-Pause / Next / Repeat + Wavy Progress
-                ui.allocate_ui_with_layout(
-                    vec2(center_w, 62.0),
-                    Layout::top_down(Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-
-                        let is_loading = state.is_buffering || state.loading_track.is_some();
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let controls_w = 28.0 + 30.0 + 40.0 + 30.0 + 28.0 + 4.0 * 6.0;
-                            let pill_reserve = if is_loading { 68.0 } else { 0.0 };
-                            let lead = ((center_w - controls_w) * 0.5)
-                                .min((center_w - controls_w - pill_reserve).max(0.0))
-                                .max(0.0);
-                            if lead > 0.0 {
-                                ui.add_space(lead);
-                            }
-
-                            let shuf_bg = if state.shuffle_enabled {
-                                theme.primary_container
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let shuf_hover = if state.shuffle_enabled {
-                                theme.primary_container.linear_multiply(1.12)
-                            } else {
-                                theme.secondary_container
-                            };
-                            let shuf_tip = if state.shuffle_enabled {
-                                "Tắt phát ngẫu nhiên"
-                            } else {
-                                "Phát ngẫu nhiên"
-                            };
-                            if icons::icon_only_button(
-                                ui,
-                                vec2(28.0, 28.0),
-                                CornerRadius::same(14),
-                                shuf_bg,
-                                shuf_hover,
-                                Some(shuf_tip),
-                                |painter, center, hovered| {
-                                    let fg = if state.shuffle_enabled {
-                                        theme.primary
-                                    } else if hovered {
-                                        theme.on_surface
-                                    } else {
-                                        theme.on_surface_variant
-                                    };
-                                    icons::paint_shuffle_icon(painter, center, 15.0, fg);
-                                },
-                            )
-                            .clicked()
-                            {
-                                actions.toggle_shuffle = true;
-                            }
-
-                            if draw_circle_transport_btn(ui, theme, false, true)
-                                .on_hover_text("Bài trước")
-                                .clicked()
-                            {
-                                actions.prev = true;
-                            }
-
-                            // Squircle-morph Play/Pause: 17px (pill) paused <-> 10px (squircle) playing.
-                            let play_size = vec2(40.0, 34.0);
-                            let (play_rect, play_resp) = ui.allocate_exact_size(
-                                play_size,
-                                if has_track {
-                                    Sense::click()
-                                } else {
-                                    Sense::hover()
-                                },
-                            );
-                            if has_track && play_resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            let r = 17.0 + (10.0 - 17.0) * play_morph_t.clamp(0.0, 1.0);
-                            let bg = if !has_track {
-                                theme.surface_container_high
-                            } else if play_resp.hovered() {
-                                theme.primary.linear_multiply(1.08)
-                            } else {
-                                theme.primary
-                            };
-                            let fg = if has_track {
-                                theme.on_primary
-                            } else {
-                                theme.on_surface_variant
-                            };
-                            ui.painter()
-                                .rect_filled(play_rect, CornerRadius::same(r.round() as u8), bg);
-                            let c = play_resp.rect.center();
-                            if state.is_playing {
-                                icons::paint_pause_icon(ui.painter(), c, 14.0, fg);
-                            } else {
-                                icons::paint_play_icon(ui.painter(), c, 14.0, fg);
-                            }
-                            let play_clicked = if has_track {
-                                let tip = if state.is_playing {
-                                    "Tạm dừng"
-                                } else {
-                                    "Phát"
-                                };
-                                play_resp.on_hover_text(tip).clicked()
-                            } else {
-                                false
-                            };
-                            if play_clicked {
-                                actions.toggle_pause = true;
-                            }
-
-                            if draw_circle_transport_btn(ui, theme, true, true)
-                                .on_hover_text("Bài tiếp")
-                                .clicked()
-                            {
-                                actions.next = true;
-                            }
-
-                            let repeat_active = state.repeat_mode != RepeatMode::Off;
-                            let rep_bg = if repeat_active {
-                                theme.primary_container
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let rep_hover = if repeat_active {
-                                theme.primary_container.linear_multiply(1.12)
-                            } else {
-                                theme.secondary_container
-                            };
-                            let rep_tip = match state.repeat_mode {
-                                RepeatMode::Off => "Lặp lại: Tắt",
-                                RepeatMode::All => "Lặp lại: Tất cả",
-                                RepeatMode::One => "Lặp lại: Một bài",
-                            };
-                            if icons::icon_only_button(
-                                ui,
-                                vec2(28.0, 28.0),
-                                CornerRadius::same(14),
-                                rep_bg,
-                                rep_hover,
-                                Some(rep_tip),
-                                |painter, center, hovered| {
-                                    let fg = if repeat_active {
-                                        theme.primary
-                                    } else if hovered {
-                                        theme.on_surface
-                                    } else {
-                                        theme.on_surface_variant
-                                    };
-                                    icons::paint_repeat_icon(
-                                        painter,
-                                        center,
-                                        15.0,
-                                        state.repeat_mode,
-                                        fg,
-                                    );
-                                },
-                            )
-                            .clicked()
-                            {
-                                actions.cycle_repeat = true;
-                            }
-
-                            if is_loading {
-                                draw_status_pill(ui, theme, "Đang tải", theme.primary);
-                            }
-                        });
-
-                        let now = Instant::now();
-                        let (disp_ms, commit, preview, _) = ui
-                            .allocate_ui(vec2(center_w, 24.0), |ui| {
-                                step_wavy_seek_bar(
-                                    ui, has_track, state, latch, wave_phase, theme, now,
-                                )
-                            })
-                            .inner;
-                        display_ms = disp_ms;
-                        actions.seek_commit_ms = commit;
-                        actions.seek_preview_ms = preview;
-                    },
-                );
-
-                // RIGHT ZONE: Time readout + Mute + Volume slim slider + Queue toggle + Now Playing toggle
-                ui.allocate_ui_with_layout(
-                    vec2(right_w, 62.0),
-                    Layout::right_to_left(Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-
-                        let np_bg = if now_playing_open {
-                            theme.primary_container
-                        } else {
-                            theme.surface_container_high
-                        };
-                        let np_hover = if now_playing_open {
-                            theme.primary_container.linear_multiply(1.12)
-                        } else {
-                            theme.secondary_container
-                        };
-                        let np_tip = if now_playing_open {
-                            "Đóng Đang phát"
-                        } else {
-                            "Mở Đang phát"
-                        };
-                        if icons::icon_only_button(
-                            ui,
-                            vec2(30.0, 30.0),
-                            CornerRadius::same(12),
-                            np_bg,
-                            np_hover,
-                            Some(np_tip),
-                            |painter, center, hovered| {
-                                let fg = if now_playing_open {
-                                    theme.primary
-                                } else if hovered {
-                                    theme.on_surface
-                                } else {
-                                    theme.on_surface_variant
-                                };
-                                icons::paint_chevron_up_down_icon(
-                                    painter,
-                                    center,
-                                    15.0,
-                                    now_playing_open,
-                                    fg,
-                                );
-                            },
+            let heart_reserve = if state.active_track.is_some() { 38.0 } else { 0.0 };
+            let text_w = (left_rect.width() - 44.0 - heart_reserve - 22.0).max(72.0);
+            ui.vertical(|ui| {
+                ui.set_max_width(text_w);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if let Some(ref track) = state.active_track {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&track.title)
+                                .strong()
+                                .size(13.5)
+                                .color(theme.on_surface),
                         )
-                        .clicked()
-                        {
-                            actions.toggle_now_playing = true;
-                        }
-
-                        let q_count = state.queue.len();
-                        let count_label = if q_count > 99 {
-                            "99+".to_string()
-                        } else {
-                            q_count.to_string()
-                        };
-                        let q_bg = if queue_drawer_open {
-                            theme.primary_container
-                        } else {
-                            theme.surface_container_high
-                        };
-                        let q_hover = if queue_drawer_open {
-                            theme.primary_container.linear_multiply(1.12)
-                        } else {
-                            theme.secondary_container
-                        };
-                        let q_fg = if queue_drawer_open {
-                            theme.on_primary_container
-                        } else {
-                            theme.on_surface_variant
-                        };
-                        let (q_rect, q_resp) =
-                            ui.allocate_exact_size(vec2(52.0, 32.0), Sense::click());
-                        if q_resp.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        ui.painter().rect_filled(
-                            q_rect,
-                            CornerRadius::same(14),
-                            if q_resp.hovered() { q_hover } else { q_bg },
-                        );
-                        icons::paint_queue_icon(
-                            ui.painter(),
-                            pos2(q_rect.left() + 16.0, q_rect.center().y),
-                            15.0,
-                            q_fg,
-                        );
-                        ui.painter().text(
-                            pos2(q_rect.right() - 10.0, q_rect.center().y),
-                            egui::Align2::RIGHT_CENTER,
-                            count_label,
-                            egui::FontId::monospace(11.0),
-                            if queue_drawer_open {
-                                theme.primary
-                            } else {
-                                theme.on_surface
-                            },
-                        );
-                        if q_resp.on_hover_text("Hàng đợi").clicked() {
-                            actions.toggle_queue_drawer = true;
-                        }
-
-                        let mut vol_pct = (state.volume * 100.0).round();
-                        if paint_slim_slider(
-                            ui,
-                            egui::Id::new("bong_bar_vol_slider"),
-                            &mut vol_pct,
-                            0.0..=100.0,
-                            78.0,
-                            theme,
+                        .truncate()
+                        .selectable(false),
+                    );
+                    if clickable_artist_label(ui, theme, &track.artist, 12.0).clicked() {
+                        actions.open_artist =
+                            Some((track.artist.clone(), track.permalink_url.clone()));
+                    }
+                } else if let Some(ref loading) = state.loading_track {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&loading.title)
+                                .strong()
+                                .size(13.5)
+                                .color(theme.on_surface),
                         )
-                        .changed()
-                        {
-                            actions.set_volume = Some((vol_pct / 100.0).clamp(0.0, 1.0));
-                        }
-
-                        let is_muted = state.volume <= 0.001;
-                        let mute_tip = if is_muted {
-                            "Bật tiếng"
-                        } else {
-                            "Tắt tiếng"
-                        };
-                        if icons::icon_only_button(
-                            ui,
-                            vec2(26.0, 26.0),
-                            CornerRadius::same(13),
-                            Color32::TRANSPARENT,
-                            theme.secondary_container,
-                            Some(mute_tip),
-                            |painter, center, hovered| {
-                                let fg = if is_muted {
-                                    theme.primary
-                                } else if hovered {
-                                    theme.on_surface
-                                } else {
-                                    theme.on_surface_variant
-                                };
-                                icons::paint_volume_icon(painter, center, 15.0, is_muted, fg);
-                            },
-                        )
-                        .clicked()
-                        {
-                            let mem_id = egui::Id::new("bong_bar_prev_volume");
-                            if is_muted {
-                                let restored = ui
-                                    .ctx()
-                                    .data(|d| d.get_temp::<f32>(mem_id))
-                                    .filter(|v| *v > 0.01)
-                                    .unwrap_or(0.8);
-                                actions.set_volume = Some(restored.clamp(0.0, 1.0));
-                            } else {
-                                ui.ctx().data_mut(|d| d.insert_temp(mem_id, state.volume));
-                                actions.set_volume = Some(0.0);
-                            }
-                        }
-
-                        let cur_ms = if has_track { display_ms } else { 0 };
-                        ui.label(
-                            RichText::new(format!(
-                                "{} / {}",
-                                format_duration_ms(cur_ms),
-                                format_duration_ms(state.duration_ms)
-                            ))
-                            .monospace()
+                        .truncate()
+                        .selectable(false),
+                    );
+                    if clickable_artist_label(ui, theme, &loading.artist, 12.0).clicked() {
+                        actions.open_artist =
+                            Some((loading.artist.clone(), loading.permalink_url.clone()));
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("Chưa phát bài nào")
+                            .size(13.5)
+                            .color(theme.on_surface_variant),
+                    );
+                    ui.label(
+                        RichText::new("Tìm kiếm để bắt đầu")
                             .size(11.5)
                             .color(theme.on_surface_variant),
-                        );
-                    },
-                );
+                    );
+                }
             });
-        });
 
-    let bar_rect = frame_resp.response.rect;
+            if let Some(ref track) = state.active_track {
+                let liked = liked_ids.contains(&track.id);
+                let (heart_act, _) = icons::borderless_heart_button(
+                    ui,
+                    ("player_bar_like", track.id),
+                    liked,
+                    vec2(28.0, 28.0),
+                    15.5,
+                    theme,
+                );
+                if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {
+                    actions.toggle_like_track = Some(track.clone());
+                }
+            }
+        },
+    );
+
+    // CENTER ZONE: Shuffle / Prev / Play-Pause / Next / Repeat centered on the shared midline
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(center_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let controls_w = 28.0 + 30.0 + 38.0 + 30.0 + 28.0 + 4.0 * 6.0;
+            let lead = ((center_rect.width() - controls_w) * 0.5).max(0.0);
+            if lead > 0.0 {
+                ui.add_space(lead);
+            }
+
+            let shuf_bg = if state.shuffle_enabled {
+                theme.primary_container
+            } else {
+                Color32::TRANSPARENT
+            };
+            let shuf_hover = if state.shuffle_enabled {
+                theme.primary_container.linear_multiply(1.12)
+            } else {
+                theme.secondary_container
+            };
+            let shuf_tip = if state.shuffle_enabled {
+                "Tắt phát ngẫu nhiên"
+            } else {
+                "Phát ngẫu nhiên"
+            };
+            if icons::icon_only_button(
+                ui,
+                vec2(28.0, 28.0),
+                CornerRadius::same(14),
+                shuf_bg,
+                shuf_hover,
+                Some(shuf_tip),
+                |painter, center, hovered| {
+                    let fg = if state.shuffle_enabled {
+                        theme.primary
+                    } else if hovered {
+                        theme.on_surface
+                    } else {
+                        theme.on_surface_variant
+                    };
+                    icons::paint_shuffle_icon(painter, center, 15.0, fg);
+                },
+            )
+            .clicked()
+            {
+                actions.toggle_shuffle = true;
+            }
+
+            if draw_circle_transport_btn(ui, theme, false, true)
+                .on_hover_text("Bài trước")
+                .clicked()
+            {
+                actions.prev = true;
+            }
+
+            let play_size = vec2(38.0, 38.0);
+            let (play_rect, play_resp) = ui.allocate_exact_size(
+                play_size,
+                if has_track {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
+            if has_track && play_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let r = 19.0 + (12.0 - 19.0) * play_morph_t.clamp(0.0, 1.0);
+            let bg = if !has_track {
+                theme.surface_container_high
+            } else if play_resp.hovered() {
+                theme.primary.linear_multiply(1.08)
+            } else {
+                theme.primary
+            };
+            let fg = if has_track {
+                theme.on_primary
+            } else {
+                theme.on_surface_variant
+            };
+            ui.painter()
+                .rect_filled(play_rect, CornerRadius::same(r.round() as u8), bg);
+            let c = play_resp.rect.center();
+            if state.is_playing {
+                icons::paint_pause_icon(ui.painter(), c, 14.5, fg);
+            } else {
+                icons::paint_play_icon(ui.painter(), c, 14.5, fg);
+            }
+            let play_clicked = if has_track {
+                let tip = if state.is_playing {
+                    "Tạm dừng"
+                } else {
+                    "Phát"
+                };
+                play_resp.on_hover_text(tip).clicked()
+            } else {
+                false
+            };
+            if play_clicked {
+                actions.toggle_pause = true;
+            }
+
+            if draw_circle_transport_btn(ui, theme, true, true)
+                .on_hover_text("Bài tiếp")
+                .clicked()
+            {
+                actions.next = true;
+            }
+
+            let repeat_active = state.repeat_mode != RepeatMode::Off;
+            let rep_bg = if repeat_active {
+                theme.primary_container
+            } else {
+                Color32::TRANSPARENT
+            };
+            let rep_hover = if repeat_active {
+                theme.primary_container.linear_multiply(1.12)
+            } else {
+                theme.secondary_container
+            };
+            let rep_tip = match state.repeat_mode {
+                RepeatMode::Off => "Lặp lại: Tắt",
+                RepeatMode::All => "Lặp lại: Tất cả",
+                RepeatMode::One => "Lặp lại: Một bài",
+            };
+            if icons::icon_only_button(
+                ui,
+                vec2(28.0, 28.0),
+                CornerRadius::same(14),
+                rep_bg,
+                rep_hover,
+                Some(rep_tip),
+                |painter, center, hovered| {
+                    let fg = if repeat_active {
+                        theme.primary
+                    } else if hovered {
+                        theme.on_surface
+                    } else {
+                        theme.on_surface_variant
+                    };
+                    icons::paint_repeat_icon(
+                        painter,
+                        center,
+                        15.0,
+                        state.repeat_mode,
+                        fg,
+                    );
+                },
+            )
+            .clicked()
+            {
+                actions.cycle_repeat = true;
+            }
+        },
+    );
+
+    // RIGHT ZONE: Time readout + Mute + Volume slim slider + Queue toggle + Now Playing toggle
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(right_rect)
+            .layout(Layout::right_to_left(Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            let np_bg = if now_playing_open {
+                theme.primary_container
+            } else {
+                theme.surface_container_high
+            };
+            let np_hover = if now_playing_open {
+                theme.primary_container.linear_multiply(1.12)
+            } else {
+                theme.secondary_container
+            };
+            let np_tip = if now_playing_open {
+                "Đóng Đang phát"
+            } else {
+                "Mở Đang phát"
+            };
+            if icons::icon_only_button(
+                ui,
+                vec2(30.0, 30.0),
+                CornerRadius::same(12),
+                np_bg,
+                np_hover,
+                Some(np_tip),
+                |painter, center, hovered| {
+                    let fg = if now_playing_open {
+                        theme.primary
+                    } else if hovered {
+                        theme.on_surface
+                    } else {
+                        theme.on_surface_variant
+                    };
+                    icons::paint_chevron_up_down_icon(
+                        painter,
+                        center,
+                        15.0,
+                        now_playing_open,
+                        fg,
+                    );
+                },
+            )
+            .clicked()
+            {
+                actions.toggle_now_playing = true;
+            }
+
+            let q_count = state.queue.len();
+            let count_label = if q_count > 99 {
+                "99+".to_string()
+            } else {
+                q_count.to_string()
+            };
+            let q_bg = if queue_drawer_open {
+                theme.primary_container
+            } else {
+                theme.surface_container_high
+            };
+            let q_hover = if queue_drawer_open {
+                theme.primary_container.linear_multiply(1.12)
+            } else {
+                theme.secondary_container
+            };
+            let q_fg = if queue_drawer_open {
+                theme.on_primary_container
+            } else {
+                theme.on_surface_variant
+            };
+            let (q_rect, q_resp) = ui.allocate_exact_size(vec2(52.0, 30.0), Sense::click());
+            if q_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            ui.painter().rect_filled(
+                q_rect,
+                CornerRadius::same(14),
+                if q_resp.hovered() { q_hover } else { q_bg },
+            );
+            icons::paint_queue_icon(
+                ui.painter(),
+                pos2(q_rect.left() + 16.0, q_rect.center().y),
+                15.0,
+                q_fg,
+            );
+            ui.painter().text(
+                pos2(q_rect.right() - 10.0, q_rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                count_label,
+                egui::FontId::monospace(11.0),
+                if queue_drawer_open {
+                    theme.primary
+                } else {
+                    theme.on_surface
+                },
+            );
+            if q_resp.on_hover_text("Hàng đợi").clicked() {
+                actions.toggle_queue_drawer = true;
+            }
+
+            let mut vol_pct = (state.volume * 100.0).round();
+            if paint_slim_slider(
+                ui,
+                egui::Id::new("bong_bar_vol_slider"),
+                &mut vol_pct,
+                0.0..=100.0,
+                78.0,
+                theme,
+            )
+            .changed()
+            {
+                actions.set_volume = Some((vol_pct / 100.0).clamp(0.0, 1.0));
+            }
+
+            let is_muted = state.volume <= 0.001;
+            let mute_tip = if is_muted {
+                "Bật tiếng"
+            } else {
+                "Tắt tiếng"
+            };
+            if icons::icon_only_button(
+                ui,
+                vec2(26.0, 26.0),
+                CornerRadius::same(13),
+                Color32::TRANSPARENT,
+                theme.secondary_container,
+                Some(mute_tip),
+                |painter, center, hovered| {
+                    let fg = if is_muted {
+                        theme.primary
+                    } else if hovered {
+                        theme.on_surface
+                    } else {
+                        theme.on_surface_variant
+                    };
+                    icons::paint_volume_icon(painter, center, 15.0, is_muted, fg);
+                },
+            )
+            .clicked()
+            {
+                let mem_id = egui::Id::new("bong_bar_prev_volume");
+                if is_muted {
+                    let restored = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<f32>(mem_id))
+                        .filter(|v| *v > 0.01)
+                        .unwrap_or(0.8);
+                    actions.set_volume = Some(restored.clamp(0.0, 1.0));
+                } else {
+                    ui.ctx().data_mut(|d| d.insert_temp(mem_id, state.volume));
+                    actions.set_volume = Some(0.0);
+                }
+            }
+
+            if state.is_buffering || state.loading_track.is_some() {
+                draw_status_pill(ui, theme, "Đang tải", theme.primary);
+            }
+
+            let cur_ms = if has_track { display_ms } else { 0 };
+            ui.label(
+                RichText::new(format!(
+                    "{} / {}",
+                    format_duration_ms(cur_ms),
+                    format_duration_ms(state.duration_ms)
+                ))
+                .monospace()
+                .size(11.5)
+                .color(theme.on_surface_variant),
+            );
+        },
+    );
+
     mascot_slots.above_player_rect = Some(Rect::from_min_max(
         pos2(
             (bar_rect.left() + rail_width).min(bar_rect.right()),
@@ -917,7 +884,7 @@ mod tests {
     use bong::models::{CrossfadeStyle, RepeatMode};
 
     use super::{
-        SeekLatchState, paint_slim_slider, render_player_bar, wavy_amplitude_px,
+        PLAYER_BAR_HEIGHT, SeekLatchState, paint_slim_slider, render_player_bar,
     };
     use crate::ui::MascotSlots;
     use crate::ui::artwork::ArtworkCache;
@@ -1022,27 +989,92 @@ mod tests {
     }
 
     #[test]
-    fn wavy_amplitude_flattens_when_paused_or_near_ends_and_peaks_mid_track() {
-        assert_eq!(wavy_amplitude_px(false, 0.50), 0.0);
-        assert_eq!(wavy_amplitude_px(true, 0.0), 0.0);
-        assert_eq!(wavy_amplitude_px(true, 0.10), 0.0);
-        assert_eq!(wavy_amplitude_px(true, 0.95), 0.0);
-        assert_eq!(wavy_amplitude_px(true, 1.0), 0.0);
+    fn player_bar_spans_full_screen_width_edge_to_edge_at_1920px_with_single_row() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        theme.apply(&ctx);
+        let mut state = sample_audio_state();
+        state.active_track = Some(bong::models::Track {
+            id: 99,
+            title: "Maximized Parity Track".into(),
+            artist: "Nghệ sĩ Demo".into(),
+            duration_ms: 210_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: "https://soundcloud.com/demo/track".into(),
+            transcodings: Vec::new(),
+        });
+        let liked = HashSet::new();
+        let mut mascot_slots = MascotSlots::default();
+        let mut latch = SeekLatchState::default();
 
-        let ramp_in = wavy_amplitude_px(true, 0.12);
-        assert!(
-            ramp_in > 0.0 && ramp_in < 3.0,
-            "expected smooth ramp in at 12%, got {ramp_in}"
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::bottom("test_player_bar_1920")
+                    .exact_height(PLAYER_BAR_HEIGHT)
+                    .show_separator_line(false)
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        render_player_bar(
+                            ui,
+                            &theme,
+                            &state,
+                            &liked,
+                            &mut artwork,
+                            false,
+                            false,
+                            200.0,
+                            &mut mascot_slots,
+                            &mut latch,
+                            0.0,
+                        );
+                    });
+            },
         );
-        assert!((wavy_amplitude_px(true, 0.14) - 3.0).abs() < 1e-4);
-        assert!((wavy_amplitude_px(true, 0.50) - 3.0).abs() < 1e-4);
-        assert!((wavy_amplitude_px(true, 0.91) - 3.0).abs() < 1e-4);
 
-        let ramp_out = wavy_amplitude_px(true, 0.93);
-        assert!(
-            ramp_out > 0.0 && ramp_out < 3.0,
-            "expected smooth ramp out at 93%, got {ramp_out}"
-        );
+        let full_bg = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if (r.rect.left() - 0.0).abs() < 0.5
+                        && (r.rect.right() - 1920.0).abs() < 0.5
+                        && (r.rect.height() - PLAYER_BAR_HEIGHT).abs() < 1.5 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("player bar background must span 100% of 1920px screen width");
+        assert!((full_bg.width() - 1920.0).abs() < 0.5);
+
+        // Top-edge full-width seek track must span 0..=1920px flush at bar top.
+        let seek_track = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if (r.rect.width() - 1920.0).abs() < 0.5
+                        && (r.rect.top() - full_bg.top()).abs() < 0.5
+                        && (2.5..=5.5).contains(&r.rect.height()) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("top-edge slim seekbar must span full 1920px width flush at top edge");
+        assert!((seek_track.right() - 1920.0).abs() < 0.5);
     }
 
     #[test]
@@ -1067,22 +1099,24 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                egui::TopBottomPanel::bottom("test_player_bar").show(ctx, |ui| {
-                    render_player_bar(
-                        ui,
-                        &theme,
-                        &state,
-                        &liked,
-                        &mut artwork,
-                        false,
-                        false,
-                        rail_width,
-                        &mut mascot_slots,
-                        &mut latch,
-                        0.0,
-                        0.0,
-                    );
-                });
+                egui::TopBottomPanel::bottom("test_player_bar")
+                    .exact_height(PLAYER_BAR_HEIGHT)
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        render_player_bar(
+                            ui,
+                            &theme,
+                            &state,
+                            &liked,
+                            &mut artwork,
+                            false,
+                            false,
+                            rail_width,
+                            &mut mascot_slots,
+                            &mut latch,
+                            0.0,
+                        );
+                    });
             },
         );
 

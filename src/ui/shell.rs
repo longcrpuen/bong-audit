@@ -15,6 +15,7 @@ use crate::ui::theme::{BongTheme, display_font_id};
 use crate::ui::{MascotSlots, NavDestination, WindowActions};
 
 pub const TOP_BAR_HEIGHT: f32 = 58.0;
+pub const NOTCH_FILL: Color32 = Color32::from_black_alpha(107);
 const NOTCH_H: f32 = 32.0;
 const NOTCH_BTN_W: f32 = 30.0;
 const NOTCH_BTN_H: f32 = 24.0;
@@ -29,6 +30,19 @@ const NOTCH_BUTTON_RADIUS: u8 = 7;
 const WINDOW_CORNER_RADIUS: u8 = 8;
 const RESIZE_EDGE_PX: f32 = 6.0;
 const RESIZE_CORNER_PX: f32 = 8.0;
+
+/// Computes `(search_left_x, search_width)` centered against the full window midline
+/// (`screen.center().x`) and clamped cleanly between `left_edge` and `right_edge` (`ytm-rs` parity).
+pub fn search_box_layout(screen: Rect, left_edge: f32, right_edge: f32) -> (f32, f32) {
+    let avail = (right_edge - left_edge).max(160.0);
+    let width = (screen.width() * 0.44)
+        .clamp(SEARCH_PILL_MIN_WIDTH, SEARCH_PILL_MAX_WIDTH)
+        .min(avail);
+    let ideal_x = screen.center().x - width * 0.5;
+    let max_x = (right_edge - width).max(left_edge);
+    let x = ideal_x.clamp(left_edge, max_x);
+    (x, width)
+}
 
 pub const NAV_RAIL_ITEMS: [(NavDestination, &str); 4] = [
     (NavDestination::Home, "Trang chủ"),
@@ -223,7 +237,7 @@ pub fn render_top_bar(
     let mut search_action = SearchBarAction::None;
     let mut debounce_repaint: Option<Duration> = None;
     let mut go_home = false;
-    let mut hamburger_animating = false;
+    let hamburger_animating = false;
 
     egui::TopBottomPanel::top("bong_top_bar")
         .exact_height(TOP_BAR_HEIGHT)
@@ -269,7 +283,7 @@ pub fn render_top_bar(
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
 
-                    // Hamburger toggle for 64px <-> 200px nav rail (centered on 32px collapsed rail axis)
+                    // Hamburger toggle for 64px <-> 200px nav rail (3 symmetric rounded bars)
                     let (menu_rect, menu_resp) =
                         ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
                     if menu_resp.hovered() {
@@ -280,19 +294,7 @@ pub fn render_top_bar(
                             theme.secondary_container,
                         );
                     }
-                    let open_t = ctx.animate_bool_with_time(
-                        egui::Id::new("bong_hamburger_morph"),
-                        *rail_expanded,
-                        0.18,
-                    );
-                    hamburger_animating = open_t > 0.001 && open_t < 0.999;
-                    icons::paint_hamburger_icon(
-                        ui.painter(),
-                        menu_rect.center(),
-                        17.0,
-                        open_t,
-                        theme.on_surface,
-                    );
+                    icons::paint_hamburger_icon(ui.painter(), menu_rect.center(), theme.on_surface);
                     if menu_resp.clicked() {
                         *rail_expanded = !*rail_expanded;
                         ctx.request_repaint();
@@ -326,35 +328,61 @@ pub fn render_top_bar(
                         go_home = true;
                     }
 
-                    // Keep clear separation from the 200px left Nav Rail and the right window notch.
-                    let cursor_x = ui.cursor().min.x;
-                    let min_search_left = (screen.left() + 220.0).max(cursor_x + 20.0);
-                    let max_fit_w = (content_rect.right() - min_search_left - 16.0).max(160.0);
-                    let search_w = (screen.width() * 0.44)
-                        .clamp(SEARCH_PILL_MIN_WIDTH, SEARCH_PILL_MAX_WIDTH)
-                        .min(max_fit_w);
-                    let extra_space = (content_rect.right() - min_search_left - search_w).max(0.0);
-                    let side_drag_w =
-                        ((min_search_left - cursor_x).max(12.0) + extra_space * 0.35).max(12.0);
-                    let (_, drag_left) = ui.allocate_exact_size(
-                        vec2(side_drag_w, TOP_BAR_HEIGHT),
-                        Sense::click_and_drag(),
-                    );
-                    handle_drag_response(&drag_left, actions);
+                    // Center the search pill against `screen.center().x`, clamped between
+                    // the left Nav Rail / wordmark and the right notch flare margin.
+                    let brand_right = title_rect.right();
+                    let left_edge = (screen.left() + 216.0).max(brand_right + 16.0);
+                    let right_edge = content_rect.right();
+                    let (search_x, search_w) = search_box_layout(screen, left_edge, right_edge);
 
-                    // Search pill bar (height 40px, radius 20px, width 360..=520px) + dropdown
-                    let (act, deb) =
-                        render_search_bar(ui, ctx, theme, search_state, is_searching, search_w);
-                    search_action = act;
-                    debounce_repaint = deb;
+                    if search_x > brand_right + 4.0 {
+                        let drag_left_rect = Rect::from_min_max(
+                            pos2(brand_right + 4.0, panel_rect.top()),
+                            pos2(search_x, panel_rect.bottom()),
+                        );
+                        let drag_left = ui.interact(
+                            drag_left_rect,
+                            ui.make_persistent_id("bong_top_bar_drag_left"),
+                            Sense::click_and_drag(),
+                        );
+                        handle_drag_response(&drag_left, actions);
+                    }
 
-                    // Clean drag spacer right of search bar up to notch flare margin
-                    let rem_w = ui.available_width().max(8.0);
-                    let (_, drag_right) = ui.allocate_exact_size(
-                        vec2(rem_w, TOP_BAR_HEIGHT),
-                        Sense::click_and_drag(),
+                    let search_rect = Rect::from_min_size(
+                        pos2(search_x, panel_rect.top()),
+                        vec2(search_w, TOP_BAR_HEIGHT),
                     );
-                    handle_drag_response(&drag_right, actions);
+                    ui.scope_builder(
+                        UiBuilder::new()
+                            .max_rect(search_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                        |ui| {
+                            let (act, deb) = render_search_bar(
+                                ui,
+                                ctx,
+                                theme,
+                                search_state,
+                                is_searching,
+                                search_w,
+                            );
+                            search_action = act;
+                            debounce_repaint = deb;
+                        },
+                    );
+
+                    let search_right = search_x + search_w;
+                    if content_rect.right() > search_right + 4.0 {
+                        let drag_right_rect = Rect::from_min_max(
+                            pos2(search_right + 4.0, panel_rect.top()),
+                            pos2(content_rect.right(), panel_rect.bottom()),
+                        );
+                        let drag_right = ui.interact(
+                            drag_right_rect,
+                            ui.make_persistent_id("bong_top_bar_drag_right"),
+                            Sense::click_and_drag(),
+                        );
+                        handle_drag_response(&drag_right, actions);
+                    }
                 },
             );
 
@@ -372,8 +400,9 @@ pub fn render_top_bar(
                 handle_drag_response(&drag_under, actions);
             }
 
-            // Flush top-right window control notch + 12-segment concave top-left fillet.
-            let notch_fill = theme.panel_fill(theme.surface_container);
+            // Flush top-right window control notch + 12-segment concave top-left fillet
+            // (`ytm-rs/src/ui/titlebar.rs` parity: BLACK at 0.42 alpha recessed cutout).
+            let notch_fill = NOTCH_FILL;
             let outer_ne_radius = if window_maximized {
                 0
             } else {
@@ -429,9 +458,9 @@ pub fn render_top_bar(
                         base.gamma_multiply(h)
                     } else {
                         let base = if down {
-                            theme.surface_container_highest
+                            Color32::from_white_alpha(44)
                         } else {
-                            theme.surface_container_high
+                            Color32::from_white_alpha(26)
                         };
                         base.gamma_multiply(h)
                     };
@@ -696,6 +725,10 @@ fn draw_nav_icon(
             painter.circle_stroke(c, 5.2, stroke);
             painter.circle_filled(c, 1.8, fg);
         }
+        NavDestination::Artist => {
+            painter.circle_stroke(c + vec2(0.0, -2.5), 3.2, stroke);
+            painter.line_segment([c + vec2(-5.5, 5.5), c + vec2(5.5, 5.5)], stroke);
+        }
     }
 }
 
@@ -864,6 +897,79 @@ mod tests {
             !NAV_RAIL_ITEMS
                 .iter()
                 .any(|(dest, _)| *dest == NavDestination::Search)
+        );
+        assert!(
+            !NAV_RAIL_ITEMS
+                .iter()
+                .any(|(dest, _)| *dest == NavDestination::Artist)
+        );
+    }
+
+    #[test]
+    fn notch_uses_black_42_alpha_cutout_fill_and_centers_search_at_1920px() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        theme.apply(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut search_state = SearchBarState::default();
+        let mut rail_expanded = true;
+        let mut mascot_slots = MascotSlots::default();
+        let mut actions = WindowActions::default();
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let (_, _, _, hamburger_animating) = render_top_bar(
+                    ctx,
+                    &theme,
+                    &mut rail_expanded,
+                    &mut search_state,
+                    false,
+                    true,
+                    &mut mascot_slots,
+                    &mut actions,
+                );
+                assert!(!hamburger_animating);
+            },
+        );
+
+        let notch_shape = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r) if r.corner_radius.sw == NOTCH_CURVE => Some(r),
+                _ => None,
+            })
+            .expect("top-right notch rect must be emitted");
+        assert_eq!(notch_shape.fill, Color32::from_black_alpha(107));
+        assert!((notch_shape.rect.height() - NOTCH_H).abs() < 1.0);
+        assert!((notch_shape.rect.right() - 1920.0).abs() < 1.0);
+
+        let pill_rect = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if r.corner_radius == CornerRadius::same(crate::ui::search_bar::SEARCH_PILL_RADIUS) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("search pill must be emitted");
+        assert!(
+            (pill_rect.center().x - screen.center().x).abs() <= 1.0,
+            "search bar must be centered on 1920px window midline (960.0), got {}",
+            pill_rect.center().x
+        );
+        assert!(
+            (pill_rect.width() - SEARCH_PILL_MAX_WIDTH).abs() <= 0.5,
+            "expected max width 520px at 1920px, got {}",
+            pill_rect.width()
         );
     }
 }

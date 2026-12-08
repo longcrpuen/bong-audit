@@ -1,13 +1,52 @@
 use std::hash::Hash;
+use std::time::Duration;
 
 use bong::models::RepeatMode;
-use egui::epaint::PathShape;
+use egui::epaint::{PathShape, RectShape};
 use egui::{
-    Color32, CornerRadius, CursorIcon, Painter, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
+    Color32, CornerRadius, CursorIcon, Id, Order, Painter, Pos2, Rect, Response, Sense, Stroke,
     Ui, Vec2, pos2, vec2,
 };
 
 use crate::ui::theme::BongTheme;
+
+pub const DEFAULT_UNLIKE_MS: f64 = 600.0;
+const UNLIKE_RETURN_SECS: f64 = 0.18;
+const UNLIKE_HINT_SECS: f64 = 3.0;
+const UNLIKE_HINT_TEXT: &str = "Giữ để bỏ thích";
+const UNLIKE_HINT_MEMORY_KEY: &str = "bong_unlike_hold_hint";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeartAction {
+    None,
+    Like,
+    Unlike,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum UnlikePhase {
+    Idle,
+    Pressed(f64),
+    Returning { since: f64, from: f32 },
+    Accepted(f64),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UnlikeHintState {
+    owner: Id,
+    anchor: Pos2,
+    until: f64,
+}
+
+impl Default for UnlikeHintState {
+    fn default() -> Self {
+        Self {
+            owner: Id::NULL,
+            anchor: Pos2::ZERO,
+            until: 0.0,
+        }
+    }
+}
 
 /// Draws a filled play triangle optically centered around `center`.
 pub fn paint_play_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
@@ -37,54 +76,58 @@ pub fn paint_pause_icon(painter: &Painter, center: Pos2, size: f32, color: Color
     );
 }
 
-/// Draws an animated hamburger (`open_t = 0.0`) <-> `menu_open` (`open_t = 1.0`) vector icon.
-pub fn paint_hamburger_icon(
-    painter: &Painter,
-    center: Pos2,
-    size: f32,
-    open_t: f32,
-    color: Color32,
-) {
-    let t = open_t.clamp(0.0, 1.0);
-    let half = size * 0.42;
-    let dy = size * 0.28;
-    let stroke = Stroke::new((size * 0.11).clamp(1.5, 1.8), color);
+/// Draws 3 clean symmetric horizontal rounded hamburger bars (`18px` wide, `1.8px` stroke,
+/// `5px` vertical spacing, pixel-snapped).
+pub fn paint_hamburger_icon(painter: &Painter, center: Pos2, color: Color32) {
+    let px = 1.0 / painter.ctx().pixels_per_point().max(1.0);
+    let snap = |v: f32| (v / px).round() * px;
+    let bar_w = 18.0_f32;
+    let bar_h = 1.8_f32;
+    let cx = snap(center.x);
+    let cy = snap(center.y);
 
-    // Top and bottom bars indent left as `open_t` approaches 1.0 to make room for the chevron.
-    let top_bot_left = -half + t * (size * 0.24);
-    let mid_left = -half + t * (size * 0.14);
-    let right = half;
-
-    painter.line_segment(
-        [
-            pos2(center.x + top_bot_left, center.y - dy),
-            pos2(center.x + right, center.y - dy),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            pos2(center.x + mid_left, center.y),
-            pos2(center.x + right, center.y),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            pos2(center.x + top_bot_left, center.y + dy),
-            pos2(center.x + right, center.y + dy),
-        ],
-        stroke,
-    );
-
-    if t > 0.08 {
-        let chev_fg = color.gamma_multiply(t);
-        let chev_stroke = Stroke::new((size * 0.11).clamp(1.5, 1.8), chev_fg);
-        let tip = pos2(center.x - half * 0.92, center.y);
-        let arm = size * 0.20 * t;
-        painter.line_segment([tip, tip + vec2(arm, -arm)], chev_stroke);
-        painter.line_segment([tip, tip + vec2(arm, arm)], chev_stroke);
+    for dy in [-5.0_f32, 0.0, 5.0] {
+        let rect = Rect::from_center_size(pos2(cx, snap(cy + dy)), vec2(bar_w, bar_h));
+        painter.rect_filled(rect, CornerRadius::same(1), color);
     }
+}
+
+/// Paints the 3-bar animated white equalizer matching `ytm-rs/src/ui/widgets.rs`.
+/// Returns the blended `on` animation factor (`0.0` once settled while paused, emitting 0 repaints).
+pub fn paint_equalizer_bars(ui: &Ui, id: Id, rect: Rect, playing: bool) -> f32 {
+    const WAVES: [(f32, f32, f32); 3] = [(4.1, 2.3, 0.0), (3.3, 5.2, 1.9), (4.7, 2.9, 3.7)];
+    const REST: [f32; 3] = [0.35, 0.6, 0.45];
+
+    let on = ui.ctx().animate_bool_with_time(id, playing, 0.35);
+    let bar_w = (rect.width() * 0.22).max(2.0);
+    let gap = bar_w * 0.75;
+    let total_w = bar_w * 3.0 + gap * 2.0;
+    let start_x = rect.center().x - total_w * 0.5;
+    let t = ui.input(|i| i.time) as f32;
+    let painter = ui.painter();
+
+    for i in 0..3 {
+        let (f1, f2, ph) = WAVES[i];
+        let live = (0.5 + 0.3 * (t * f1 + ph).sin() + 0.2 * (t * f2 + ph * 1.3).sin())
+            .clamp(0.18, 1.0);
+        let h_frac = REST[i] + (live - REST[i]) * on;
+        let bar_h = (rect.height() * h_frac).max(2.0);
+        let x0 = start_x + i as f32 * (bar_w + gap);
+        let bar_rect = Rect::from_min_max(
+            pos2(x0, rect.bottom() - bar_h),
+            pos2(x0 + bar_w, rect.bottom()),
+        );
+        painter.add(
+            RectShape::filled(bar_rect, CornerRadius::same(1), Color32::WHITE)
+                .with_round_to_pixels(false),
+        );
+    }
+
+    if on > 0.0 {
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
+    }
+
+    on
 }
 
 /// Draws a crisp 4-point compass/diamond icon for `Khám phá`.
@@ -504,108 +547,258 @@ pub fn pill_icon_button(
     resp
 }
 
-/// M3E Heart icon-button toggle:
-/// - Unliked: circular outline (`radius = size.y / 2`) + outline heart
-/// - Liked: `12px` squircle filled (`primary_container`) + filled `primary` heart
-///
-/// Single click toggles immediately (paired with bottom Toast `Hoàn tác` undo).
-pub fn m3e_heart_button(
+fn lerp_color32(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    Color32::from_rgba_unmultiplied(
+        (f32::from(a.r()) * inv + f32::from(b.r()) * t).round() as u8,
+        (f32::from(a.g()) * inv + f32::from(b.g()) * t).round() as u8,
+        (f32::from(a.b()) * inv + f32::from(b.b()) * t).round() as u8,
+        (f32::from(a.a()) * inv + f32::from(b.a()) * t).round() as u8,
+    )
+}
+
+fn hint_state_id() -> Id {
+    Id::new(UNLIKE_HINT_MEMORY_KEY)
+}
+
+/// Paints the floating `"Giữ để bỏ thích"` tooltip pill on `Order::Tooltip` when active.
+pub fn render_unlike_hold_hint(ctx: &egui::Context, theme: &BongTheme) {
+    let now = ctx.input(|i| i.time);
+    let Some(hint) = ctx.data(|d| d.get_temp::<UnlikeHintState>(hint_state_id())) else {
+        return;
+    };
+    if now >= hint.until {
+        ctx.data_mut(|d| d.remove_temp::<UnlikeHintState>(hint_state_id()));
+        return;
+    }
+
+    let remaining = (hint.until - now) as f32;
+    let fade = (remaining / 0.25).clamp(0.0, 1.0);
+    let layer = egui::LayerId::new(Order::Tooltip, Id::new("bong_unlike_hold_tooltip"));
+    let painter = ctx.layer_painter(layer);
+    let font = egui::FontId::proportional(11.5);
+    let fg = theme.on_surface.gamma_multiply(fade);
+    let bg = theme.surface_container_highest.gamma_multiply(fade);
+    let galley = painter.layout_no_wrap(UNLIKE_HINT_TEXT.to_owned(), font, fg);
+    let pill_size = galley.size() + vec2(14.0, 8.0);
+    let screen = ctx.screen_rect();
+    let cx = hint.anchor.x.clamp(
+        screen.left() + pill_size.x * 0.5 + 6.0,
+        (screen.right() - pill_size.x * 0.5 - 6.0).max(screen.left() + pill_size.x * 0.5),
+    );
+    let cy = (hint.anchor.y - pill_size.y * 0.5 - 6.0)
+        .max(screen.top() + pill_size.y * 0.5 + 4.0);
+    let pill_rect = Rect::from_center_size(pos2(cx, cy), pill_size);
+
+    painter.rect_filled(pill_rect, CornerRadius::same(10), bg);
+    painter.galley(pill_rect.center() - galley.size() * 0.5, galley, fg);
+    ctx.request_repaint_after(Duration::from_millis(16));
+}
+
+/// Borderless vector Heart button with `600ms` Hold-to-Unlike (`ytm-rs/src/ui/ratings.rs` parity):
+/// - Unliked: clicking likes immediately (`HeartAction::Like`).
+/// - Liked: quick click (< 600ms) keeps liked and shows `"Giữ để bỏ thích"` tooltip pill for 3.0s;
+///   holding primary pointer down >= 600ms smoothly drains heart fill toward dim gray and returns
+///   `HeartAction::Unlike`.
+/// - Requests `16ms` repaints ONLY while pressing, returning, or displaying the hint (`0 Hz` idle).
+pub fn borderless_heart_button(
     ui: &mut Ui,
     id_salt: impl Hash,
     is_liked: bool,
     size: Vec2,
     icon_size: f32,
     theme: &BongTheme,
-) -> Response {
+) -> (HeartAction, Response) {
     let id = ui.make_persistent_id(id_salt);
+    let phase_id = id.with("unlike_hold");
     let (rect, _) = ui.allocate_exact_size(size, Sense::empty());
-    let resp = ui.interact(rect, id, Sense::click());
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
     let hovered = resp.hovered();
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let morph_t = ui.ctx().animate_bool_with_time(id.with("m3e"), is_liked, 0.16);
-    let round_r = size.x.min(size.y) * 0.5;
-    let squircle_r = 12.0_f32.min(round_r);
-    let radius = (round_r + (squircle_r - round_r) * morph_t).round() as u8;
+    let now = ui.input(|i| i.time);
+    let mut action = HeartAction::None;
+    let mut drain_progress = 0.0_f32;
 
-    let bg = if morph_t > 0.01 {
-        let base = if hovered {
-            theme.primary_container.linear_multiply(1.12)
+    if !is_liked {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(phase_id, UnlikePhase::Idle));
+        let fg = if hovered {
+            theme.on_surface
         } else {
-            theme.primary_container
+            theme.on_surface_variant
         };
-        base.gamma_multiply(morph_t)
-    } else if hovered {
-        theme.secondary_container
+        paint_heart_icon(ui.painter(), rect.center(), icon_size, false, fg);
+        if resp.clicked() {
+            action = HeartAction::Like;
+        }
+        return (action, resp);
+    }
+
+    let mut phase = ui
+        .ctx()
+        .data(|d| d.get_temp::<UnlikePhase>(phase_id))
+        .unwrap_or(UnlikePhase::Idle);
+    let pointer_primary_down = ui.input(|i| i.pointer.primary_down());
+    let held = (resp.is_pointer_button_down_on() || (pointer_primary_down && hovered))
+        && ui.rect_contains_pointer(rect);
+
+    if held {
+        match phase {
+            UnlikePhase::Idle | UnlikePhase::Returning { .. } => {
+                phase = UnlikePhase::Pressed(now);
+                drain_progress = 0.0;
+                ui.ctx().request_repaint_after(Duration::from_millis(16));
+            }
+            UnlikePhase::Pressed(start) => {
+                let p = (((now - start) * 1000.0) / DEFAULT_UNLIKE_MS).clamp(0.0, 1.0) as f32;
+                if p >= 1.0 {
+                    phase = UnlikePhase::Accepted(now);
+                    drain_progress = 1.0;
+                    action = HeartAction::Unlike;
+                    ui.ctx()
+                        .data_mut(|d| d.remove_temp::<UnlikeHintState>(hint_state_id()));
+                } else {
+                    drain_progress = p;
+                    ui.ctx().request_repaint_after(Duration::from_millis(16));
+                }
+            }
+            UnlikePhase::Accepted(_) => {
+                drain_progress = 1.0;
+            }
+        }
     } else {
-        Color32::TRANSPARENT
-    };
-    if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, CornerRadius::same(radius), bg);
+        match phase {
+            UnlikePhase::Pressed(start) => {
+                let from = (((now - start) * 1000.0) / DEFAULT_UNLIKE_MS).clamp(0.0, 1.0) as f32;
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        hint_state_id(),
+                        UnlikeHintState {
+                            owner: id,
+                            anchor: rect.center_top(),
+                            until: now + UNLIKE_HINT_SECS,
+                        },
+                    );
+                });
+                if from > 0.01 {
+                    phase = UnlikePhase::Returning { since: now, from };
+                    drain_progress = from;
+                } else {
+                    phase = UnlikePhase::Idle;
+                    drain_progress = 0.0;
+                }
+                ui.ctx().request_repaint_after(Duration::from_millis(16));
+            }
+            UnlikePhase::Returning { since, from } => {
+                let frac = ((now - since) / UNLIKE_RETURN_SECS).clamp(0.0, 1.0) as f32;
+                if frac >= 1.0 {
+                    phase = UnlikePhase::Idle;
+                    drain_progress = 0.0;
+                } else {
+                    drain_progress = from * (1.0 - frac);
+                    ui.ctx().request_repaint_after(Duration::from_millis(16));
+                }
+            }
+            UnlikePhase::Accepted(_) => {
+                phase = UnlikePhase::Idle;
+                drain_progress = 0.0;
+            }
+            UnlikePhase::Idle => {
+                if resp.clicked() {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(
+                            hint_state_id(),
+                            UnlikeHintState {
+                                owner: id,
+                                anchor: rect.center_top(),
+                                until: now + UNLIKE_HINT_SECS,
+                            },
+                        );
+                    });
+                    ui.ctx().request_repaint_after(Duration::from_millis(16));
+                }
+            }
+        }
     }
 
-    if morph_t < 0.99 {
-        let outline_alpha = (1.0 - morph_t) * if hovered { 0.85 } else { 0.45 };
-        ui.painter().rect_stroke(
-            rect.shrink(0.6),
-            CornerRadius::same(radius),
-            Stroke::new(1.1_f32, theme.on_surface_variant.gamma_multiply(outline_alpha)),
-            StrokeKind::Inside,
-        );
-    }
+    ui.ctx().data_mut(|d| d.insert_temp(phase_id, phase));
 
-    let fg = if is_liked {
+    let dim_gray = theme.on_surface_variant.gamma_multiply(0.55);
+    let fill_factor = (1.0 - drain_progress).clamp(0.0, 1.0);
+    let active_fg = if hovered && drain_progress <= 0.01 {
+        theme.primary.linear_multiply(1.08)
+    } else {
         theme.primary
-    } else if hovered {
-        theme.on_surface
-    } else {
-        theme.on_surface_variant
     };
-    paint_heart_icon(ui.painter(), rect.center(), icon_size, is_liked, fg);
+    let fg = lerp_color32(dim_gray, active_fg, fill_factor);
 
-    let tip = if is_liked {
-        "Bỏ yêu thích"
+    if drain_progress > 0.001 {
+        // Show dim outline behind the draining filled heart so hold progress reads unmistakably.
+        paint_heart_icon(ui.painter(), rect.center(), icon_size, false, dim_gray);
+        if fill_factor > 0.02 {
+            let half = icon_size * 0.52;
+            let fill_top = rect.center().y + half - (half * 2.0 * fill_factor);
+            let clip_rect = Rect::from_min_max(
+                pos2(rect.left() - 2.0, fill_top),
+                pos2(rect.right() + 2.0, rect.bottom() + 2.0),
+            );
+            let clipped = ui.painter().with_clip_rect(ui.clip_rect().intersect(clip_rect));
+            paint_heart_icon(&clipped, rect.center(), icon_size, true, fg);
+        }
     } else {
-        "Yêu thích"
-    };
-    resp.on_hover_text(tip)
+        paint_heart_icon(ui.painter(), rect.center(), icon_size, true, fg);
+    }
+
+    // Paint the tooltip if this button owns the active hint (works in both app & standalone tests).
+    let owns_hint = ui.ctx().data(|d| {
+        d.get_temp::<UnlikeHintState>(hint_state_id())
+            .is_some_and(|h| h.owner == id)
+    });
+    if owns_hint {
+        render_unlike_hold_hint(ui.ctx(), theme);
+    }
+
+    (action, resp)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::theme::ThemePreset;
-    use std::time::Duration;
 
     #[test]
-    fn m3e_heart_button_toggles_on_click_and_stays_zero_repaint_when_idle() {
+    fn unlike_hold_quick_click_shows_hint_and_600ms_hold_unlikes_with_zero_hz_idle() {
         let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
         let theme = BongTheme::from_preset(ThemePreset::BongWarm);
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0));
-        let mut center = pos2(24.0, 24.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(260.0, 120.0));
+        let mut center = pos2(30.0, 40.0);
         let mut liked = false;
 
-        // First frames settle the animate_bool_with_time state -> idle repaint_delay == MAX.
+        // Warm up egui's initial layout pass; settled unliked frame must be 0 Hz (Duration::MAX).
         let mut out_idle = egui::FullOutput::default();
-        for f in 0..4 {
+        for f in 0..3 {
             out_idle = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
-                    time: Some(f as f64 * 0.2),
+                    time: Some(f as f64 * 0.02),
                     ..Default::default()
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let resp = m3e_heart_button(
+                        let (act, resp) = borderless_heart_button(
                             ui,
-                            "test_m3e_heart",
+                            "test_unlike_hold",
                             liked,
                             vec2(30.0, 30.0),
                             15.0,
                             &theme,
                         );
+                        assert_eq!(act, HeartAction::None);
                         center = resp.rect.center();
                     });
                 },
@@ -616,11 +809,47 @@ mod tests {
             Duration::MAX
         );
 
-        // Single click toggles liked state immediately.
+        // Clicking an unliked heart likes immediately.
+        for (t, pressed) in [(0.10, true), (0.12, false)] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events: vec![
+                        egui::Event::PointerMoved(center),
+                        egui::Event::PointerButton {
+                            pos: center,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (act, _) = borderless_heart_button(
+                            ui,
+                            "test_unlike_hold",
+                            liked,
+                            vec2(30.0, 30.0),
+                            15.0,
+                            &theme,
+                        );
+                        if act == HeartAction::Like {
+                            liked = true;
+                        }
+                    });
+                },
+            );
+        }
+        assert!(liked, "clicking unliked heart must like immediately");
+
+        // Quick click on liked heart (< 600ms) must NOT unlike and must display hint tooltip.
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
-                time: Some(1.0),
+                time: Some(1.00),
                 events: vec![
                     egui::Event::PointerMoved(center),
                     egui::Event::PointerButton {
@@ -634,24 +863,22 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let resp = m3e_heart_button(
+                    let (act, _) = borderless_heart_button(
                         ui,
-                        "test_m3e_heart",
+                        "test_unlike_hold",
                         liked,
                         vec2(30.0, 30.0),
                         15.0,
                         &theme,
                     );
-                    if resp.clicked() {
-                        liked = !liked;
-                    }
+                    assert_eq!(act, HeartAction::None);
                 });
             },
         );
-        let _ = ctx.run(
+        let quick_release_out = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
-                time: Some(1.02),
+                time: Some(1.12),
                 events: vec![egui::Event::PointerButton {
                     pos: center,
                     button: egui::PointerButton::Primary,
@@ -662,21 +889,170 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let resp = m3e_heart_button(
+                    let (act, _) = borderless_heart_button(
                         ui,
-                        "test_m3e_heart",
+                        "test_unlike_hold",
                         liked,
                         vec2(30.0, 30.0),
                         15.0,
                         &theme,
                     );
-                    if resp.clicked() {
-                        liked = !liked;
+                    assert_eq!(act, HeartAction::None, "quick click must not unlike");
+                });
+            },
+        );
+        assert!(liked, "track must remain liked after quick click");
+        assert!(
+            ctx.data(|d| d.get_temp::<UnlikeHintState>(hint_state_id()).is_some()),
+            "quick click on liked heart must activate the 3s hold hint"
+        );
+        assert!(
+            quick_release_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                <= Duration::from_millis(20),
+            "returning animation + hint must schedule ~16ms repaint"
+        );
+
+        // After 3.0s hint expires and return animation finishes -> back to 0 Hz (Duration::MAX).
+        let mut after_hint = egui::FullOutput::default();
+        for t in [1.5, 4.5, 4.6] {
+            after_hint = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = borderless_heart_button(
+                            ui,
+                            "test_unlike_hold",
+                            liked,
+                            vec2(30.0, 30.0),
+                            15.0,
+                            &theme,
+                        );
+                    });
+                },
+            );
+        }
+        assert_eq!(
+            after_hint.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX,
+            "expired hint must settle cleanly to 0 Hz idle"
+        );
+
+        // Holding primary pointer down >= 600ms drains fill and triggers HeartAction::Unlike.
+        let mut unliked = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(5.00),
+                events: vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (act, _) = borderless_heart_button(
+                        ui,
+                        "test_unlike_hold",
+                        liked,
+                        vec2(30.0, 30.0),
+                        15.0,
+                        &theme,
+                    );
+                    assert_eq!(act, HeartAction::None);
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(5.65),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (act, _) = borderless_heart_button(
+                        ui,
+                        "test_unlike_hold",
+                        liked,
+                        vec2(30.0, 30.0),
+                        15.0,
+                        &theme,
+                    );
+                    if act == HeartAction::Unlike {
+                        unliked = true;
+                        liked = false;
                     }
                 });
             },
         );
-        assert!(liked);
+        assert!(unliked && !liked, "holding >= 600ms must trigger Unlike");
+    }
+
+    #[test]
+    fn equalizer_bars_animate_while_playing_and_settle_to_zero_hz_when_paused() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(120.0, 120.0));
+        let eq_rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(24.0, 24.0));
+        let eq_id = Id::new("test_eq_bars");
+
+        // Playing: requests 16ms repaints and ramps `on` upward.
+        let mut on_playing = 0.0_f32;
+        let mut playing_out = egui::FullOutput::default();
+        for (idx, t) in [0.0_f64, 0.2, 0.45].iter().enumerate() {
+            playing_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(*t),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        on_playing = paint_equalizer_bars(ui, eq_id, eq_rect, true);
+                    });
+                },
+            );
+            if idx == 2 {
+                assert!(on_playing > 0.9, "expected on ~= 1.0 while playing, got {on_playing}");
+            }
+        }
+        assert!(
+            playing_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                <= Duration::from_millis(20)
+        );
+
+        // Paused: smoothly settles down to 0.0 and emits zero repaints (Duration::MAX).
+        let mut on_paused = 1.0_f32;
+        let mut paused_out = egui::FullOutput::default();
+        for t in [0.5_f64, 0.7, 1.0, 1.5] {
+            paused_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        on_paused = paint_equalizer_bars(ui, eq_id, eq_rect, false);
+                    });
+                },
+            );
+        }
+        assert_eq!(on_paused, 0.0, "paused EQ must settle to rest heights (on == 0.0)");
+        assert_eq!(
+            paused_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX,
+            "settled paused EQ must request 0 Hz repaints"
+        );
     }
 
     #[test]
@@ -686,7 +1062,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let p = ui.painter();
                 let c = pos2(50.0, 50.0);
-                paint_hamburger_icon(p, c, 16.0, 0.5, Color32::WHITE);
+                paint_hamburger_icon(p, c, Color32::WHITE);
                 paint_explore_icon(p, c, 16.0, Color32::WHITE);
                 paint_shuffle_icon(p, c, 16.0, Color32::WHITE);
                 paint_repeat_icon(p, c, 16.0, RepeatMode::One, Color32::WHITE);

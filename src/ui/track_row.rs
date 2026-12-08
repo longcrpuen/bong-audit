@@ -10,11 +10,13 @@ use egui::{
 use crate::ui::arrive;
 use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb};
 use crate::ui::format_duration_ms;
-use crate::ui::icons;
-use crate::ui::theme::{BongTheme, ThemePreset};
+use crate::ui::icons::{self, HeartAction};
+use crate::ui::theme::BongTheme;
 use crate::ui::LibrarySubTab;
 
 const ROW_MENU_MEMORY_KEY: &str = "bong_track_row_menu";
+const TRACK_ROW_HEIGHT: f32 = 54.0;
+const TRACK_ROW_GAP: f32 = 2.0;
 
 #[derive(Debug, Default)]
 pub struct ViewsActions {
@@ -27,7 +29,6 @@ pub struct ViewsActions {
     pub remove_queue_index: Option<usize>,
     pub clear_queue: bool,
     pub play_history_entry: Option<PlayHistoryEntry>,
-    pub resume_playback: bool,
     pub refresh_history: bool,
     pub switch_library_subtab: Option<LibrarySubTab>,
     pub select_explore_vibe: Option<&'static str>,
@@ -36,21 +37,67 @@ pub struct ViewsActions {
     pub set_crossfade_style: Option<CrossfadeStyle>,
     pub set_volume: Option<f32>,
     pub set_auto_radio_enabled: Option<bool>,
-    pub set_theme_preset: Option<ThemePreset>,
-    pub set_wallpaper_path: Option<Option<String>>,
     pub go_search: bool,
     pub open_artist_detail: Option<ArtistSummary>,
+    pub open_artist_by_name: Option<(String, String)>,
     pub open_playlist_detail: Option<PlaylistSummary>,
     pub close_search_detail: bool,
+    pub close_artist_page: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TrackRowOutcome {
     pub row_clicked: bool,
+    pub artist_clicked: bool,
     pub play_next_clicked: bool,
     pub enqueue_clicked: bool,
     pub copy_url_clicked: bool,
     pub like_clicked: bool,
+}
+
+/// Renders a single-line truncated clickable artist name with pointing-hand cursor and
+/// subtle hover highlight + underline (`ytm-rs` parity).
+pub fn clickable_artist_label(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    artist: &str,
+    font_size: f32,
+) -> egui::Response {
+    let max_w = ui.available_width().max(24.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        artist.to_owned(),
+        egui::FontId::proportional(font_size),
+        theme.on_surface_variant,
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.painter().layout_job(job);
+    let size = vec2(galley.size().x.min(max_w), galley.size().y.max(font_size + 2.0));
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let color = if hovered {
+        theme.on_surface
+    } else {
+        theme.on_surface_variant
+    };
+    ui.painter()
+        .galley(pos2(rect.left(), rect.center().y - galley.size().y * 0.5), galley, color);
+    if hovered {
+        let y = (rect.bottom() - 1.0).min(rect.center().y + font_size * 0.55);
+        ui.painter().line_segment(
+            [pos2(rect.left(), y), pos2(rect.right(), y)],
+            Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.75)),
+        );
+    }
+    resp
 }
 
 pub fn format_compact_count(n: u64) -> String {
@@ -298,6 +345,7 @@ fn render_track_row_core(
     duration_ms: u64,
     artwork_url: Option<&str>,
     is_active: bool,
+    is_playing: bool,
     is_liked: bool,
     row_width: f32,
     row_height: f32,
@@ -315,23 +363,33 @@ fn render_track_row_core(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
+    // Active / Currently Playing row: clean pill-shaped translucent neutral/warm glass highlight
+    // (NOT opaque blue).
     let bg = if is_active {
+        let alpha = if pointer_in { 26 } else { 18 };
         Some(Color32::from_rgba_unmultiplied(
-            theme.primary_container.r(),
-            theme.primary_container.g(),
-            theme.primary_container.b(),
-            145,
+            theme.on_surface.r(),
+            theme.on_surface.g(),
+            theme.on_surface.b(),
+            alpha,
         ))
     } else if pointer_in || menu_open {
-        Some(theme.surface_container)
+        Some(Color32::from_rgba_unmultiplied(
+            theme.on_surface.r(),
+            theme.on_surface.g(),
+            theme.on_surface.b(),
+            12,
+        ))
     } else {
         None
     };
     if let Some(fill) = bg {
+        let rounding = if is_active { 16 } else { 10 };
         ui.painter()
-            .rect_filled(row_rect, CornerRadius::same(10), fill);
+            .rect_filled(row_rect, CornerRadius::same(rounding), fill);
     }
 
+    let mut artist_clicked = false;
     let mut play_next_clicked = false;
     let mut enqueue_clicked = false;
     let mut copy_url_clicked = false;
@@ -353,7 +411,15 @@ fn render_track_row_core(
                 CornerRadius::same(8),
                 theme,
             );
-            if pointer_in || is_active {
+            if is_active {
+                ui.painter().rect_filled(
+                    art_rect,
+                    CornerRadius::same(8),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 132),
+                );
+                let eq_rect = art_rect.shrink(art_rect.width() * 0.24);
+                icons::paint_equalizer_bars(ui, base_id.with("eq"), eq_rect, is_playing);
+            } else if pointer_in {
                 paint_artwork_play_overlay(
                     ui.painter(),
                     art_rect,
@@ -366,6 +432,7 @@ fn render_track_row_core(
             let text_w = (inner.width() - art_dim - right_controls_w - 18.0).max(72.0);
             ui.vertical(|ui| {
                 ui.set_max_width(text_w);
+                ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add(
                     egui::Label::new(
                         RichText::new(title)
@@ -380,15 +447,13 @@ fn render_track_row_core(
                     .truncate()
                     .selectable(false),
                 );
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(artist)
-                            .size(12.0)
-                            .color(theme.on_surface_variant),
-                    )
-                    .truncate()
-                    .selectable(false),
-                );
+                let artist_resp = clickable_artist_label(ui, theme, artist, 12.0);
+                if artist_resp.clicked() {
+                    artist_clicked = true;
+                    secondary_interacted = true;
+                } else if artist_resp.hovered() || artist_resp.is_pointer_button_down_on() {
+                    secondary_interacted = true;
+                }
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -410,7 +475,7 @@ fn render_track_row_core(
 
                 let show_heart = pointer_in || is_liked || menu_open;
                 if show_heart {
-                    let heart_resp = icons::m3e_heart_button(
+                    let (heart_act, heart_resp) = icons::borderless_heart_button(
                         ui,
                         heart_salt,
                         is_liked,
@@ -418,7 +483,7 @@ fn render_track_row_core(
                         14.5,
                         theme,
                     );
-                    if heart_resp.clicked() {
+                    if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {
                         like_clicked = true;
                     }
                     if heart_resp.clicked()
@@ -448,6 +513,7 @@ fn render_track_row_core(
 
     TrackRowOutcome {
         row_clicked: !secondary_interacted && row_resp.clicked(),
+        artist_clicked,
         play_next_clicked,
         enqueue_clicked,
         copy_url_clicked,
@@ -466,6 +532,7 @@ pub fn render_clickable_track_row(
     duration_ms: u64,
     artwork_url: Option<&str>,
     is_active: bool,
+    is_playing: bool,
     is_liked: bool,
 ) -> TrackRowOutcome {
     let row_w = ui.available_width();
@@ -479,16 +546,17 @@ pub fn render_clickable_track_row(
         duration_ms,
         artwork_url,
         is_active,
+        is_playing,
         is_liked,
         row_w,
-        54.0,
+        TRACK_ROW_HEIGHT,
         42.0,
         true,
     )
 }
 
-/// Compact borderless `56px` track tile (`46x46` artwork, hover play overlay, Heart M3E, 3-dot menu)
-/// for multi-column grids like `Gợi ý theo vibe`.
+/// Compact borderless `56px` track tile (`46x46` artwork, hover play / animated EQ, borderless Heart,
+/// 3-dot menu, clickable artist) for multi-column grids like `Gợi ý theo vibe`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_compact_track_tile(
     ui: &mut egui::Ui,
@@ -498,6 +566,7 @@ pub fn render_compact_track_tile(
     track: &Track,
     width: f32,
     is_active: bool,
+    is_playing: bool,
     is_liked: bool,
 ) -> TrackRowOutcome {
     render_track_row_core(
@@ -510,6 +579,7 @@ pub fn render_compact_track_tile(
         track.duration_ms,
         track.artwork_url.as_deref(),
         is_active,
+        is_playing,
         is_liked,
         width,
         56.0,
@@ -525,6 +595,9 @@ pub fn apply_track_row_outcome(
     idx: usize,
     actions: &mut ViewsActions,
 ) {
+    if outcome.artist_clicked {
+        actions.open_artist_by_name = Some((track.artist.clone(), track.permalink_url.clone()));
+    }
     if outcome.play_next_clicked {
         actions.play_next = Some(track.clone());
     }
@@ -542,8 +615,29 @@ pub fn apply_track_row_outcome(
     }
 }
 
-/// Renders track rows inline inside an existing scroll container, indexing into `queue_tracks`
-/// starting at `index_offset`.
+/// Computes the visible index range `(first, last_exclusive)` for fixed-height virtualized rows
+/// inside `clip_rect`, including a small overscan margin to keep scrolling seamless.
+pub fn visible_rows_range(
+    total: usize,
+    origin_y: f32,
+    stride: f32,
+    clip_rect: Rect,
+) -> (usize, usize) {
+    if total == 0 || stride <= 0.0 {
+        return (0, 0);
+    }
+    let overscan = 2usize;
+    let rel_top = (clip_rect.top() - origin_y).max(0.0);
+    let rel_bot = (clip_rect.bottom() - origin_y).max(0.0);
+    let first = ((rel_top / stride).floor() as usize)
+        .saturating_sub(overscan)
+        .min(total);
+    let last = (((rel_bot / stride).ceil() as usize) + overscan).min(total);
+    (first, last.max(first))
+}
+
+/// Renders virtualized track rows inline inside an existing scroll container, skipping
+/// offscreen rows outside `ui.clip_rect()`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_track_rows_slice(
     ui: &mut egui::Ui,
@@ -552,14 +646,26 @@ pub fn render_track_rows_slice(
     queue_tracks: &[Track],
     index_offset: usize,
     active_id: Option<u64>,
+    is_playing: bool,
     liked_ids: &HashSet<u64>,
     artwork: &mut ArtworkCache,
     group_key: &str,
     actions: &mut ViewsActions,
 ) {
-    ui.spacing_mut().item_spacing.y = 2.0;
+    if rows.is_empty() {
+        return;
+    }
+    ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
+    let stride = TRACK_ROW_HEIGHT + TRACK_ROW_GAP;
     let list_since = arrive::group(ui, ("track_list", group_key));
-    for (local_idx, track) in rows.iter().enumerate() {
+    let (first, last) = visible_rows_range(rows.len(), ui.cursor().min.y, stride, ui.clip_rect());
+
+    if first > 0 {
+        let top_h = (first as f32 * stride - TRACK_ROW_GAP).max(0.0);
+        ui.allocate_space(vec2(ui.available_width().max(1.0), top_h));
+    }
+
+    for (local_idx, track) in rows.iter().enumerate().take(last).skip(first) {
         let queue_idx = index_offset + local_idx;
         arrive::item(ui, list_since, local_idx, 12.0, |ui| {
             let is_active = active_id == Some(track.id);
@@ -574,10 +680,17 @@ pub fn render_track_rows_slice(
                 track.duration_ms,
                 track.artwork_url.as_deref(),
                 is_active,
+                is_playing,
                 is_liked,
             );
             apply_track_row_outcome(outcome, track, queue_tracks, queue_idx, actions);
         });
+    }
+
+    if last < rows.len() {
+        let rem = rows.len() - last;
+        let bot_h = (rem as f32 * stride - TRACK_ROW_GAP).max(0.0);
+        ui.allocate_space(vec2(ui.available_width().max(1.0), bot_h));
     }
 }
 
@@ -587,6 +700,7 @@ pub fn render_track_list(
     theme: &BongTheme,
     tracks: &[Track],
     active_id: Option<u64>,
+    is_playing: bool,
     liked_ids: &HashSet<u64>,
     artwork: &mut ArtworkCache,
     scroll_id: &str,
@@ -608,6 +722,7 @@ pub fn render_track_list(
                 tracks,
                 0,
                 active_id,
+                is_playing,
                 liked_ids,
                 artwork,
                 scroll_id,
@@ -651,6 +766,7 @@ mod tests {
         apply_track_row_outcome(
             TrackRowOutcome {
                 row_clicked: true,
+                artist_clicked: true,
                 play_next_clicked: true,
                 enqueue_clicked: true,
                 copy_url_clicked: true,
@@ -663,6 +779,10 @@ mod tests {
         );
 
         assert_eq!(actions.set_queue_and_play, Some((list, 1)));
+        assert_eq!(
+            actions.open_artist_by_name,
+            Some(("Artist".to_string(), "https://soundcloud.com/test/track-2".to_string()))
+        );
         assert_eq!(actions.play_next.as_ref().map(|t| t.id), Some(2));
         assert_eq!(actions.enqueue.as_ref().map(|t| t.id), Some(2));
         assert_eq!(
@@ -670,6 +790,15 @@ mod tests {
             Some("https://soundcloud.com/test/track-2")
         );
         assert_eq!(actions.toggle_like.as_ref().map(|t| t.id), Some(2));
+    }
+
+    #[test]
+    fn visible_rows_range_virtualizes_long_track_lists() {
+        let clip = Rect::from_min_max(pos2(0.0, 560.0), pos2(800.0, 960.0));
+        let (first, last) = visible_rows_range(500, 0.0, 56.0, clip);
+        assert_eq!(first, 8);
+        assert_eq!(last, 20);
+        assert!(last - first < 20, "must skip offscreen rows");
     }
 
     #[test]
@@ -693,6 +822,7 @@ mod tests {
                     &theme,
                     &tracks,
                     Some(1),
+                    true,
                     &liked,
                     &mut artwork,
                     "test_scroll",
@@ -703,6 +833,7 @@ mod tests {
                     &theme,
                     &[],
                     None,
+                    false,
                     &liked,
                     &mut artwork,
                     "test_empty",

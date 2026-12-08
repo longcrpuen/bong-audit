@@ -8,8 +8,10 @@ use egui::{
     Rect, Stroke, TextureHandle, TextureOptions, TextStyle, pos2,
 };
 
-/// Theme preset identifier (`Bông Warm`, `M3E Tonal`, `Linux Rice`).
+/// Theme preset identifier (`Bông Warm` Classic; `M3eTonal` and `LinuxRice` reserved for
+/// dedicated future theme waves).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub enum ThemePreset {
     #[default]
     BongWarm,
@@ -17,6 +19,7 @@ pub enum ThemePreset {
     LinuxRice,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl ThemePreset {
     pub const ALL: [ThemePreset; 3] = [
         ThemePreset::BongWarm,
@@ -38,22 +41,6 @@ impl ThemePreset {
             "m3e_tonal" | "m3etonal" | "tonal" => Some(Self::M3eTonal),
             "linux_rice" | "linuxrice" | "rice" => Some(Self::LinuxRice),
             _ => None,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::BongWarm => "Bông Warm",
-            Self::M3eTonal => "M3E Tonal",
-            Self::LinuxRice => "Linux Rice",
-        }
-    }
-
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::BongWarm => "Tông đất ấm dịu mắt, độ tương phản êm cho nghe nhạc lâu.",
-            Self::M3eTonal => "Hệ bề mặt Material 3 Expressive thuần sắc độ, không viền cứng.",
-            Self::LinuxRice => "Hình nền làm mờ trước (pre-baked) + màu nhấn Matugen HCT tự động.",
         }
     }
 }
@@ -254,7 +241,21 @@ impl BongTheme {
         style.spacing.item_spacing = egui::vec2(10.0, 8.0);
         style.spacing.button_padding = egui::vec2(12.0, 7.0);
         style.spacing.slider_rail_height = 4.0;
-        style.spacing.scroll.bar_width = 6.0;
+
+        // Floating thin overlay scrollbar matching `ytm-rs/src/theme.rs`.
+        let mut scroll = egui::style::ScrollStyle::floating();
+        scroll.bar_width = 6.0;
+        scroll.floating_width = 4.0;
+        scroll.floating_allocated_width = 0.0;
+        scroll.handle_min_length = 32.0;
+        scroll.dormant_handle_opacity = 0.0;
+        scroll.active_handle_opacity = 0.28;
+        scroll.interact_handle_opacity = 0.50;
+        scroll.dormant_background_opacity = 0.0;
+        scroll.active_background_opacity = 0.0;
+        scroll.interact_background_opacity = 0.0;
+        scroll.foreground_color = false;
+        style.spacing.scroll = scroll;
 
         style.text_styles.insert(
             TextStyle::Heading,
@@ -774,6 +775,18 @@ mod tests {
             assert_eq!(style.visuals.window_stroke, Stroke::NONE);
             assert_eq!(style.visuals.widgets.noninteractive.bg_stroke, Stroke::NONE);
             assert_eq!(style.visuals.widgets.inactive.bg_stroke, Stroke::NONE);
+            assert!(style.spacing.scroll.floating);
+            assert!((style.spacing.scroll.bar_width - 6.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.floating_width - 4.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.floating_allocated_width - 0.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.handle_min_length - 32.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.dormant_handle_opacity - 0.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.active_handle_opacity - 0.28).abs() < 1e-4);
+            assert!((style.spacing.scroll.interact_handle_opacity - 0.50).abs() < 1e-4);
+            assert!((style.spacing.scroll.dormant_background_opacity - 0.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.active_background_opacity - 0.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.interact_background_opacity - 0.0).abs() < 1e-4);
+            assert!(!style.spacing.scroll.foreground_color);
         }
     }
 

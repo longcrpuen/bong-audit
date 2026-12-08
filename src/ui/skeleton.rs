@@ -132,6 +132,36 @@ pub fn render_shelf_header(
     });
 }
 
+/// Computes `(visible_whole_cards, viewport_width)` so a horizontal card shelf never slices
+/// its rightmost card in half (`ytm-rs` parity).
+pub fn whole_card_shelf_viewport(full_width: f32, card_width: f32, gap: f32) -> (usize, f32) {
+    let full = full_width.max(card_width);
+    let step = (card_width + gap).max(1.0);
+    let visible = (((full + gap) / step) + 1e-3).floor().max(1.0);
+    let viewport = (visible * step - gap).min(full);
+    (visible as usize, viewport)
+}
+
+/// Renders a horizontal card shelf clamped to fit ONLY whole cards (never slicing the
+/// rightmost card in half), with hidden scrollbars, drag-to-scroll, and `< >` steppers.
+pub fn render_card_shelf(
+    ui: &mut Ui,
+    shelf_id: &str,
+    card_width: f32,
+    gap: f32,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let (_, viewport_w) = whole_card_shelf_viewport(ui.available_width(), card_width, gap);
+    ui.allocate_ui_with_layout(
+        vec2(viewport_w, 0.0),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_max_width(viewport_w);
+            render_horizontal_shelf(ui, shelf_id, add_contents);
+        },
+    );
+}
+
 /// Renders a horizontal shelf with hidden scrollbars, smooth pointer drag-to-scroll,
 /// and animated `< >` stepper support that settles cleanly to `0 Hz` idle.
 pub fn render_horizontal_shelf(
@@ -230,8 +260,8 @@ fn schedule_loading_shimmer(ui: &Ui) {
     ui.ctx().request_repaint_after(SKELETON_REPAINT_INTERVAL);
 }
 
-/// Square-card horizontal shelf skeleton matching `Nghe gần đây` (`156x204`) and
-/// `Album & Playlist` (`142x204`) card geometries.
+/// Square-card horizontal shelf skeleton matching `Nghe gần đây` (`156x216`) and
+/// `Album & Playlist` (`142x212`) card geometries, clamped to whole cards.
 pub fn render_skeleton_square_card_shelf(
     ui: &mut Ui,
     theme: &BongTheme,
@@ -241,9 +271,9 @@ pub fn render_skeleton_square_card_shelf(
     max_cards: usize,
 ) {
     schedule_loading_shimmer(ui);
-    let avail_w = ui.available_width().max(card_w);
     let gap = 12.0_f32;
-    let fit_count = (((avail_w + gap) / (card_w + gap)).floor() as usize).clamp(2, max_cards);
+    let (whole_count, _) = whole_card_shelf_viewport(ui.available_width(), card_w, gap);
+    let fit_count = whole_count.clamp(1, max_cards);
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
@@ -287,14 +317,14 @@ pub fn render_skeleton_square_card_shelf(
     });
 }
 
-/// Circular artist avatar shelf skeleton matching `Nghệ sĩ` (`124x158`, `96x96` circle).
+/// Circular artist avatar shelf skeleton matching `Nghệ sĩ` (`124x168`, `96x96` circle).
 pub fn render_skeleton_artist_shelf(ui: &mut Ui, theme: &BongTheme, max_cards: usize) {
     schedule_loading_shimmer(ui);
     let card_w = 124.0_f32;
-    let card_h = 158.0_f32;
+    let card_h = 168.0_f32;
     let gap = 12.0_f32;
-    let avail_w = ui.available_width().max(card_w);
-    let fit_count = (((avail_w + gap) / (card_w + gap)).floor() as usize).clamp(2, max_cards);
+    let (whole_count, _) = whole_card_shelf_viewport(ui.available_width(), card_w, gap);
+    let fit_count = whole_count.clamp(1, max_cards);
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
@@ -727,6 +757,29 @@ mod tests {
             Duration::MAX,
             "settled horizontal shelf must return to 0 Hz idle"
         );
+    }
+
+    #[test]
+    fn whole_card_shelf_viewport_never_slices_rightmost_card() {
+        let card_w = 156.0_f32;
+        let gap = 12.0_f32;
+        let step = card_w + gap;
+
+        // 720px holds 4 whole cards (4 * 168 - 12 = 660px), never 4.35 cards.
+        let (vis_720, vp_720) = whole_card_shelf_viewport(720.0, card_w, gap);
+        assert_eq!(vis_720, 4);
+        assert!((vp_720 - (4.0 * step - gap)).abs() < 0.01);
+        assert!(vp_720 <= 720.0);
+
+        // Exact fit boundary (3 * 168 - 12 = 492px) must fit all 3 cards cleanly.
+        let (vis_492, vp_492) = whole_card_shelf_viewport(492.0, card_w, gap);
+        assert_eq!(vis_492, 3);
+        assert!((vp_492 - 492.0).abs() < 0.01);
+
+        // Narrow viewport still shows at least 1 whole card.
+        let (vis_100, vp_100) = whole_card_shelf_viewport(100.0, card_w, gap);
+        assert_eq!(vis_100, 1);
+        assert!((vp_100 - card_w).abs() < 0.01);
     }
 
     #[test]

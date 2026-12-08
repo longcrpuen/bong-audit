@@ -21,7 +21,9 @@ use crate::ui::artwork::ArtworkCache;
 use crate::ui::overlays::{
     ToastState, ToastUndoAction, render_now_playing_overlay, render_queue_drawer, render_toast,
 };
-use crate::ui::player_bar::{PlayerBarActions, SeekLatchState, render_player_bar};
+use crate::ui::player_bar::{
+    PLAYER_BAR_HEIGHT, PlayerBarActions, SeekLatchState, render_player_bar,
+};
 use crate::ui::search_bar::{
     SEARCH_DEBOUNCE_MS, SearchBarAction, SearchBarState, looks_like_soundcloud_url,
 };
@@ -31,8 +33,9 @@ use crate::ui::shell::{
 };
 use crate::ui::theme::{BongTheme, ThemePreset, WallpaperBackdrop};
 use crate::ui::views::{
-    ExploreState, SearchDetailView, SearchState, ViewsActions, render_explore_view,
-    render_home_view, render_library_view, render_search_view,
+    ArtistPageState, ExploreState, SearchDetailView, SearchState, ViewsActions,
+    render_artist_view, render_explore_view, render_home_view, render_library_view,
+    render_search_view,
 };
 use crate::ui::{LibrarySubTab, MascotSlots, NavDestination, WindowActions};
 
@@ -43,7 +46,6 @@ const AUTOCOMPLETE_LIMIT: usize = 7;
 const RAIL_ANIM_SECS: f32 = 0.18;
 const RAIL_COLLAPSED_W: f32 = 64.0;
 const RAIL_EXPANDED_W: f32 = 200.0;
-const PLAYER_BAR_HEIGHT: f32 = 78.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DetailKindKey {
@@ -87,10 +89,14 @@ enum SearchOutcome {
         status: String,
         auto_play_first: bool,
     },
-    ArtistTracks {
+    ArtistPageLoaded {
         gen_id: u64,
-        artist_id: u64,
+        artist: ArtistSummary,
         tracks: Vec<Track>,
+    },
+    ArtistPageError {
+        gen_id: u64,
+        message: String,
     },
     PlaylistTracks {
         gen_id: u64,
@@ -130,18 +136,17 @@ pub struct BongApp {
     pub theme: BongTheme,
     theme_preset: ThemePreset,
     wallpaper_path: Option<String>,
-    wallpaper_input_buf: String,
     wallpaper_backdrop: WallpaperBackdrop,
     pub mascot_slots: MascotSlots,
     artwork: ArtworkCache,
     nav: NavDestination,
+    pending_scroll_reset: bool,
     rail_expanded: bool,
     rail_width: f32,
     rail_anim_start: Option<(f32, f32, Instant)>,
     last_view_key: ViewKey,
     arrive_active: bool,
     play_morph_active: bool,
-    hamburger_animating: bool,
     queue_drawer_open: bool,
     queue_drawer_animating: bool,
     now_playing_open: bool,
@@ -150,6 +155,9 @@ pub struct BongApp {
     library_subtab: LibrarySubTab,
     search_bar: SearchBarState,
     search_state: SearchState,
+    artist_page: Option<ArtistPageState>,
+    artist_cancel: Option<CancellationToken>,
+    artist_req_gen: u64,
     explore_state: ExploreState,
     explore_cancel: Option<CancellationToken>,
     home_recommendations: Vec<Track>,
@@ -173,7 +181,6 @@ pub struct BongApp {
     history_backfill_rx: mpsc::Receiver<usize>,
     seek_latch: SeekLatchState,
     play_morph_t: f32,
-    wave_phase: f32,
     last_frame_at: Instant,
     ram: ProcessMemoryMb,
     last_ram_sample: Instant,
@@ -198,19 +205,9 @@ impl BongApp {
         let liked_tracks = db.list_liked_tracks().unwrap_or_default();
         let liked_ids = liked_tracks.iter().map(|t| t.id).collect();
         let history = db.list_play_history(50).unwrap_or_default();
-        let theme_preset = db
-            .get_setting("theme_preset")
-            .ok()
-            .flatten()
-            .and_then(|s| ThemePreset::parse(&s))
-            .unwrap_or(ThemePreset::BongWarm);
-        let wallpaper_path = db
-            .get_setting("wallpaper_path")
-            .ok()
-            .flatten()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let wallpaper_input_buf = wallpaper_path.clone().unwrap_or_default();
+        // Wave 3B focuses strictly on polished Classic (`BongWarm`) appearance.
+        let theme_preset = ThemePreset::BongWarm;
+        let wallpaper_path = None;
 
         let artwork = ArtworkCache::new(sc.http_client().clone(), rt.handle().clone());
         let (search_tx, search_rx) = mpsc::channel();
@@ -227,11 +224,11 @@ impl BongApp {
             theme: BongTheme::from_preset(theme_preset),
             theme_preset,
             wallpaper_path,
-            wallpaper_input_buf,
             wallpaper_backdrop: WallpaperBackdrop::default(),
             mascot_slots: MascotSlots::default(),
             artwork,
             nav: NavDestination::Home,
+            pending_scroll_reset: false,
             rail_expanded: true,
             rail_width: RAIL_EXPANDED_W,
             rail_anim_start: None,
@@ -243,7 +240,6 @@ impl BongApp {
             },
             arrive_active: false,
             play_morph_active: false,
-            hamburger_animating: false,
             queue_drawer_open: false,
             queue_drawer_animating: false,
             now_playing_open: false,
@@ -252,6 +248,9 @@ impl BongApp {
             library_subtab: LibrarySubTab::History,
             search_bar: SearchBarState::default(),
             search_state: SearchState::default(),
+            artist_page: None,
+            artist_cancel: None,
+            artist_req_gen: 0,
             explore_state,
             explore_cancel: None,
             home_recommendations: Vec::new(),
@@ -275,7 +274,6 @@ impl BongApp {
             history_backfill_rx,
             seek_latch: SeekLatchState::default(),
             play_morph_t: 0.0,
-            wave_phase: 0.0,
             last_frame_at: now,
             ram: read_process_memory_mb(),
             last_ram_sample: now,
@@ -290,11 +288,16 @@ impl BongApp {
     }
 
     fn current_view_key(&self) -> ViewKey {
-        let detail = match &self.search_state.detail {
-            None => DetailKindKey::None,
-            Some(SearchDetailView::Artist { artist, .. }) => DetailKindKey::Artist(artist.id),
-            Some(SearchDetailView::Playlist { playlist, .. }) => {
-                DetailKindKey::Playlist(playlist.id)
+        let detail = if self.nav == NavDestination::Artist {
+            self.artist_page
+                .as_ref()
+                .map_or(DetailKindKey::None, |p| DetailKindKey::Artist(p.artist.id))
+        } else {
+            match &self.search_state.detail {
+                None => DetailKindKey::None,
+                Some(SearchDetailView::Playlist { playlist, .. }) => {
+                    DetailKindKey::Playlist(playlist.id)
+                }
             }
         };
         ViewKey {
@@ -309,7 +312,6 @@ impl BongApp {
         self.arrive_active
             || self.rail_anim_start.is_some()
             || self.play_morph_active
-            || self.hamburger_animating
             || self.queue_drawer_animating
             || self.now_playing_animating
     }
@@ -470,7 +472,7 @@ impl BongApp {
                     let msg = if now_liked {
                         format!("Đã thích \"{}\"", track.title)
                     } else {
-                        format!("Đã bỏ thích \"{}\"", track.title)
+                        "Đã bỏ khỏi bài hát đã thích".to_string()
                     };
                     self.toast.show(
                         msg,
@@ -486,6 +488,7 @@ impl BongApp {
         }
     }
 
+    #[cfg(test)]
     fn apply_theme_preset(&mut self, ctx: &egui::Context, preset: ThemePreset) {
         self.theme_preset = preset;
         let _ = self.db.set_setting("theme_preset", preset.as_str());
@@ -502,26 +505,144 @@ impl BongApp {
         ctx.request_repaint();
     }
 
-    fn apply_wallpaper_path(&mut self, ctx: &egui::Context, raw_path: Option<String>) {
-        let cleaned = raw_path
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let _ = self
-            .db
-            .set_setting("wallpaper_path", cleaned.as_deref().unwrap_or(""));
-        self.wallpaper_path = cleaned.clone();
-        self.wallpaper_input_buf = cleaned.unwrap_or_default();
-        self.wallpaper_backdrop.clear();
+    fn open_artist_page_by_summary(&mut self, ctx: &egui::Context, artist: ArtistSummary) {
+        let previous_nav = if self.nav == NavDestination::Artist {
+            self.artist_page
+                .as_ref()
+                .map_or(NavDestination::Home, |p| p.previous_nav)
+        } else {
+            self.nav
+        };
+        self.artist_req_gen = self.artist_req_gen.wrapping_add(1);
+        let gen_id = self.artist_req_gen;
 
-        if self.theme_preset == ThemePreset::LinuxRice {
-            let seed = self
-                .wallpaper_backdrop
-                .ensure_loaded(ctx, self.wallpaper_path.as_deref());
-            self.theme = BongTheme::linux_rice_from_seed(seed);
-            self.theme.apply(ctx);
+        if let Some(prev) = self.artist_cancel.take() {
+            prev.cancel();
         }
-        self.toast
-            .show("Đã cập nhật hình nền Linux Rice", None, Instant::now());
+        let cancel = CancellationToken::new();
+        self.artist_cancel = Some(cancel.clone());
+
+        self.artist_page = Some(ArtistPageState {
+            previous_nav,
+            artist: artist.clone(),
+            tracks: Vec::new(),
+            is_loading: true,
+            error_msg: None,
+            request_gen: gen_id,
+        });
+        self.nav = NavDestination::Artist;
+        self.now_playing_open = false;
+        self.pending_scroll_reset = true;
+
+        let sc = self.sc.clone();
+        let tx = self.search_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        self.rt.spawn(async move {
+            let outcome = match sc.fetch_user_tracks(artist.id, 50, &cancel).await {
+                Ok(tracks) => SearchOutcome::ArtistPageLoaded {
+                    gen_id,
+                    artist,
+                    tracks,
+                },
+                Err(ScError::Cancelled) => return,
+                Err(err) => SearchOutcome::ArtistPageError {
+                    gen_id,
+                    message: err.to_string(),
+                },
+            };
+            let _ = tx.send(outcome);
+            repaint_ctx.request_repaint();
+        });
+        ctx.request_repaint();
+    }
+
+    fn open_artist_page_by_name(
+        &mut self,
+        ctx: &egui::Context,
+        artist_name: String,
+        track_permalink_url: String,
+    ) {
+        let trimmed = artist_name.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(existing) = self
+            .search_state
+            .results
+            .artists
+            .iter()
+            .find(|a| a.username.eq_ignore_ascii_case(&trimmed))
+            .cloned()
+        {
+            self.open_artist_page_by_summary(ctx, existing);
+            return;
+        }
+
+        let previous_nav = if self.nav == NavDestination::Artist {
+            self.artist_page
+                .as_ref()
+                .map_or(NavDestination::Home, |p| p.previous_nav)
+        } else {
+            self.nav
+        };
+        self.artist_req_gen = self.artist_req_gen.wrapping_add(1);
+        let gen_id = self.artist_req_gen;
+
+        if let Some(prev) = self.artist_cancel.take() {
+            prev.cancel();
+        }
+        let cancel = CancellationToken::new();
+        self.artist_cancel = Some(cancel.clone());
+
+        let profile_url = extract_sc_user_profile_url(&track_permalink_url);
+        let placeholder = ArtistSummary {
+            id: 0,
+            username: trimmed.clone(),
+            avatar_url: None,
+            permalink_url: profile_url.clone().unwrap_or_default(),
+            followers_count: 0,
+            track_count: 0,
+        };
+        self.artist_page = Some(ArtistPageState {
+            previous_nav,
+            artist: placeholder,
+            tracks: Vec::new(),
+            is_loading: true,
+            error_msg: None,
+            request_gen: gen_id,
+        });
+        self.nav = NavDestination::Artist;
+        self.now_playing_open = false;
+        self.pending_scroll_reset = true;
+
+        let sc = self.sc.clone();
+        let tx = self.search_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        self.rt.spawn(async move {
+            let outcome = resolve_artist_and_tracks(&sc, &trimmed, profile_url.as_deref(), &cancel)
+                .await
+                .map(|(artist, tracks)| SearchOutcome::ArtistPageLoaded {
+                    gen_id,
+                    artist,
+                    tracks,
+                });
+            match outcome {
+                Ok(msg) => {
+                    let _ = tx.send(msg);
+                    repaint_ctx.request_repaint();
+                }
+                Err(ScError::Cancelled) => {}
+                Err(err) => {
+                    let _ = tx.send(SearchOutcome::ArtistPageError {
+                        gen_id,
+                        message: err.to_string(),
+                    });
+                    repaint_ctx.request_repaint();
+                }
+            }
+        });
         ctx.request_repaint();
     }
 
@@ -544,6 +665,7 @@ impl BongApp {
         let gen_id = self.search_state.start_new_query(&query);
         self.error_msg = None;
         self.nav = NavDestination::Search;
+        self.pending_scroll_reset = true;
 
         let cancel = CancellationToken::new();
         self.search_cancel = Some(cancel.clone());
@@ -669,37 +791,6 @@ impl BongApp {
         }
     }
 
-    fn spawn_artist_tracks_fetch(&mut self, ctx: &egui::Context, artist_id: u64, gen_id: u64) {
-        if let Some(prev) = self.search_cancel.take() {
-            prev.cancel();
-        }
-        let cancel = CancellationToken::new();
-        self.search_cancel = Some(cancel.clone());
-        self.is_searching = true;
-        self.error_msg = None;
-
-        let sc = self.sc.clone();
-        let tx = self.search_tx.clone();
-        let repaint_ctx = ctx.clone();
-
-        self.rt.spawn(async move {
-            let outcome = match sc.fetch_user_tracks(artist_id, 50, &cancel).await {
-                Ok(tracks) => SearchOutcome::ArtistTracks {
-                    gen_id,
-                    artist_id,
-                    tracks,
-                },
-                Err(ScError::Cancelled) => SearchOutcome::Cancelled(gen_id),
-                Err(err) => SearchOutcome::Error {
-                    gen_id,
-                    message: err.to_string(),
-                },
-            };
-            let _ = tx.send(outcome);
-            repaint_ctx.request_repaint();
-        });
-    }
-
     fn spawn_playlist_tracks_fetch(&mut self, ctx: &egui::Context, playlist_id: u64, gen_id: u64) {
         if let Some(prev) = self.search_cancel.take() {
             prev.cancel();
@@ -820,24 +911,25 @@ impl BongApp {
                     }
                     self.search_state.results = results;
                 }
-                SearchOutcome::ArtistTracks {
+                SearchOutcome::ArtistPageLoaded {
                     gen_id,
-                    artist_id,
+                    artist,
                     tracks,
                 } => {
-                    if gen_id != self.search_state.request_gen {
-                        continue;
+                    if let Some(page) = self.artist_page.as_mut() {
+                        if page.request_gen == gen_id {
+                            page.artist = artist;
+                            page.tracks = tracks;
+                            page.is_loading = false;
+                            page.error_msg = None;
+                        }
                     }
-                    self.is_searching = false;
-                    if let Some(SearchDetailView::Artist {
-                        artist,
-                        tracks: dst,
-                        is_loading,
-                    }) = self.search_state.detail.as_mut()
-                    {
-                        if artist.id == artist_id {
-                            *dst = tracks;
-                            *is_loading = false;
+                }
+                SearchOutcome::ArtistPageError { gen_id, message } => {
+                    if let Some(page) = self.artist_page.as_mut() {
+                        if page.request_gen == gen_id {
+                            page.is_loading = false;
+                            page.error_msg = Some(message);
                         }
                     }
                 }
@@ -891,10 +983,8 @@ impl BongApp {
                     self.is_searching = false;
                     self.error_msg = Some(message);
                     self.status_msg = "Yêu cầu thất bại.".to_string();
-                    if let Some(
-                        SearchDetailView::Artist { is_loading, .. }
-                        | SearchDetailView::Playlist { is_loading, .. },
-                    ) = self.search_state.detail.as_mut()
+                    if let Some(SearchDetailView::Playlist { is_loading, .. }) =
+                        self.search_state.detail.as_mut()
                     {
                         *is_loading = false;
                     }
@@ -968,6 +1058,9 @@ impl BongApp {
         if let Some(track) = actions.toggle_like_track {
             self.toggle_like_track_with_toast(&track, true);
         }
+        if let Some((artist_name, permalink)) = actions.open_artist {
+            self.open_artist_page_by_name(ctx, artist_name, permalink);
+        }
         if actions.toggle_queue_drawer {
             self.queue_drawer_open = !self.queue_drawer_open;
             ctx.request_repaint();
@@ -1035,10 +1128,6 @@ impl BongApp {
             self.engine.clear_queue();
             queue_mutated = true;
         }
-        if actions.resume_playback {
-            self.engine.set_paused(false);
-            queue_mutated = true;
-        }
         if let Some(entry) = actions.play_history_entry {
             if let Some(q_idx) = state.queue.iter().position(|t| t.id == entry.track_id) {
                 self.engine.play_queue_index(q_idx);
@@ -1065,6 +1154,7 @@ impl BongApp {
         }
         if let Some(sub) = actions.switch_library_subtab {
             self.library_subtab = sub;
+            self.pending_scroll_reset = true;
             match sub {
                 LibrarySubTab::Liked => self.refresh_liked(),
                 LibrarySubTab::History => self.refresh_history(),
@@ -1072,6 +1162,7 @@ impl BongApp {
         }
         if let Some(vibe_id) = actions.select_explore_vibe {
             self.select_explore_vibe(ctx, vibe_id);
+            self.pending_scroll_reset = true;
             ctx.request_repaint();
         }
         if actions.clear_error {
@@ -1090,20 +1181,14 @@ impl BongApp {
             self.engine.set_auto_radio_enabled(enabled);
             queue_mutated = true;
         }
-        if let Some(preset) = actions.set_theme_preset {
-            self.apply_theme_preset(ctx, preset);
-        }
-        if let Some(path_opt) = actions.set_wallpaper_path {
-            self.apply_wallpaper_path(ctx, path_opt);
-        }
         if actions.go_search {
             self.search_bar.focus_requested = true;
         }
         if let Some(artist) = actions.open_artist_detail {
-            let artist_id = artist.id;
-            let gen_id = self.search_state.open_artist(artist);
-            self.spawn_artist_tracks_fetch(ctx, artist_id, gen_id);
-            ctx.request_repaint();
+            self.open_artist_page_by_summary(ctx, artist);
+        }
+        if let Some((artist_name, permalink)) = actions.open_artist_by_name {
+            self.open_artist_page_by_name(ctx, artist_name, permalink);
         }
         if let Some(playlist) = actions.open_playlist_detail {
             let playlist_id = playlist.id;
@@ -1117,6 +1202,19 @@ impl BongApp {
                 prev.cancel();
             }
             self.is_searching = false;
+            self.pending_scroll_reset = true;
+            ctx.request_repaint();
+        }
+        if actions.close_artist_page {
+            if let Some(prev) = self.artist_cancel.take() {
+                prev.cancel();
+            }
+            let target = self
+                .artist_page
+                .as_ref()
+                .map_or(NavDestination::Home, |p| p.previous_nav);
+            self.nav = target;
+            self.pending_scroll_reset = true;
             ctx.request_repaint();
         }
 
@@ -1325,15 +1423,12 @@ impl BongApp {
         if (morph_target - self.play_morph_t).abs() <= 0.01 {
             self.play_morph_t = morph_target;
         }
-        if state.is_playing {
-            self.wave_phase = (self.wave_phase + dt * 0.65) % 1.0;
-        }
 
         let mut win_actions = WindowActions::default();
         self.mascot_slots = MascotSlots::default();
 
         let prev_rail_expanded = self.rail_expanded;
-        let (search_action, debounce_repaint, go_home, hamburger_animating) = render_top_bar(
+        let (search_action, debounce_repaint, go_home, _hamburger_animating) = render_top_bar(
             ctx,
             &self.theme,
             &mut self.rail_expanded,
@@ -1343,7 +1438,6 @@ impl BongApp {
             &mut self.mascot_slots,
             &mut win_actions,
         );
-        self.hamburger_animating = hamburger_animating;
         if self.rail_expanded != prev_rail_expanded {
             let target_w = if self.rail_expanded {
                 RAIL_EXPANDED_W
@@ -1365,11 +1459,14 @@ impl BongApp {
         if go_home {
             self.nav = NavDestination::Home;
             self.now_playing_open = false;
+            self.pending_scroll_reset = true;
         }
         if let SearchBarAction::SubmitQuery(q) = search_action {
             self.submit_query(ctx, &q, false);
         }
 
+        // Render Bottom Player Bar BEFORE SidePanel and CentralPanel so it always spans
+        // 100% of `ctx.screen_rect().width()` edge-to-edge (`ytm-rs` parity).
         let player_actions = egui::TopBottomPanel::bottom("bong_player_bar")
             .exact_height(PLAYER_BAR_HEIGHT)
             .show_separator_line(false)
@@ -1387,7 +1484,6 @@ impl BongApp {
                     &mut self.mascot_slots,
                     &mut self.seek_latch,
                     self.play_morph_t,
-                    self.wave_phase,
                 )
             })
             .inner;
@@ -1395,6 +1491,7 @@ impl BongApp {
 
         if let Some(dest) = render_nav_rail(ctx, &self.theme, self.rail_width, &mut self.nav) {
             self.now_playing_open = false;
+            self.pending_scroll_reset = true;
             match dest {
                 NavDestination::Home | NavDestination::Library => {
                     self.refresh_history();
@@ -1407,7 +1504,7 @@ impl BongApp {
                 NavDestination::Settings => {
                     self.ram = read_process_memory_mb();
                 }
-                NavDestination::Search => {}
+                NavDestination::Search | NavDestination::Artist => {}
             }
         } else if self.nav == NavDestination::Explore
             && self.explore_state.current_tracks().is_empty()
@@ -1421,10 +1518,12 @@ impl BongApp {
         let cur_view_key = self.current_view_key();
         if cur_view_key != self.last_view_key {
             self.last_view_key = cur_view_key;
+            self.pending_scroll_reset = true;
             let changed_at = ctx.input(|i| i.time);
             arrive::page(ctx, changed_at);
         }
 
+        let reset_scroll = std::mem::take(&mut self.pending_scroll_reset);
         let view_actions = egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -1442,6 +1541,7 @@ impl BongApp {
                     false,
                     &self.home_recommendations,
                     self.home_recs_loading,
+                    reset_scroll,
                     &mut self.artwork,
                 ),
                 NavDestination::Explore => render_explore_view(
@@ -1450,6 +1550,7 @@ impl BongApp {
                     &state,
                     &self.explore_state,
                     &self.liked_ids,
+                    reset_scroll,
                     &mut self.artwork,
                 ),
                 NavDestination::Search => {
@@ -1466,6 +1567,7 @@ impl BongApp {
                         &self.status_msg,
                         combined_err.as_deref(),
                         self.error_msg.is_some(),
+                        reset_scroll,
                     )
                 }
                 NavDestination::Library => render_library_view(
@@ -1476,6 +1578,7 @@ impl BongApp {
                     &self.liked_tracks,
                     &self.liked_ids,
                     &self.history,
+                    reset_scroll,
                     &mut self.artwork,
                 ),
                 NavDestination::Settings => render_settings_view(
@@ -1484,8 +1587,34 @@ impl BongApp {
                     &state,
                     self.ram,
                     &self.gpu_adapter_name,
-                    &mut self.wallpaper_input_buf,
+                    reset_scroll,
                 ),
+                NavDestination::Artist => {
+                    if let Some(ref artist_page) = self.artist_page {
+                        render_artist_view(
+                            ui,
+                            &self.theme,
+                            &state,
+                            artist_page,
+                            &self.liked_ids,
+                            reset_scroll,
+                            &mut self.artwork,
+                        )
+                    } else {
+                        render_home_view(
+                            ui,
+                            &self.theme,
+                            &state,
+                            &self.liked_ids,
+                            &self.history,
+                            false,
+                            &self.home_recommendations,
+                            self.home_recs_loading,
+                            reset_scroll,
+                            &mut self.artwork,
+                        )
+                    }
+                }
             })
             .inner;
         self.apply_views_actions(ctx, &state, view_actions);
@@ -1528,11 +1657,13 @@ impl BongApp {
             ctx.request_repaint();
         }
 
+        crate::ui::icons::render_unlike_hold_hint(ctx, &self.theme);
         handle_edge_resize_hit_targets(ctx, window_maximized, &mut win_actions);
 
         let post_view_key = self.current_view_key();
         if post_view_key != self.last_view_key {
             self.last_view_key = post_view_key;
+            self.pending_scroll_reset = true;
             let changed_at = ctx.input(|i| i.time);
             arrive::page(ctx, changed_at);
             ctx.request_repaint();
@@ -1540,6 +1671,7 @@ impl BongApp {
         self.arrive_active = arrive::is_active(ctx);
 
         self.play_morph_active = (morph_target - self.play_morph_t).abs() > 0.01;
+        let artist_loading = self.artist_page.as_ref().is_some_and(|p| p.is_loading);
         let next_repaint = if self.has_active_animation() {
             Some(Duration::from_millis(16))
         } else if self.seek_latch.pending_key_seek.is_some() {
@@ -1551,6 +1683,7 @@ impl BongApp {
             || state.is_crossfading
             || state.active_voices > 0
             || self.is_searching
+            || artist_loading
             || self.home_recs_loading
             || self.explore_state.loading_vibe.is_some()
             || self.seek_latch.pending_seek.is_some()
@@ -1564,6 +1697,74 @@ impl BongApp {
 
         (win_actions, next_repaint)
     }
+}
+
+/// Extracts `https://soundcloud.com/<user_slug>` from a SoundCloud track permalink URL.
+fn extract_sc_user_profile_url(permalink_url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(permalink_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !host.ends_with("soundcloud.com") {
+        return None;
+    }
+    let user_slug = parsed.path_segments()?.find(|s| !s.is_empty())?;
+    Some(format!("https://soundcloud.com/{user_slug}"))
+}
+
+async fn resolve_artist_and_tracks(
+    sc: &ScClient,
+    artist_name: &str,
+    profile_url: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<(ArtistSummary, Vec<Track>), ScError> {
+    let slug_hint = profile_url
+        .and_then(|u| u.rsplit('/').next())
+        .map(str::to_ascii_lowercase);
+
+    if let Ok(users) = sc.search_users(artist_name, 6, cancel).await {
+        let best = users
+            .iter()
+            .find(|u| {
+                slug_hint
+                    .as_deref()
+                    .is_some_and(|slug| u.permalink_url.to_ascii_lowercase().ends_with(slug))
+            })
+            .or_else(|| {
+                users
+                    .iter()
+                    .find(|u| u.username.eq_ignore_ascii_case(artist_name))
+            })
+            .or_else(|| users.first())
+            .cloned();
+
+        if let Some(artist) = best {
+            let tracks = sc.fetch_user_tracks(artist.id, 50, cancel).await?;
+            return Ok((artist, tracks));
+        }
+    }
+
+    if let Some(url) = profile_url {
+        if let Ok(ResolvedResource::User {
+            id,
+            username,
+            tracks,
+        }) = sc.resolve_url(url, cancel).await
+        {
+            let summary = ArtistSummary {
+                id,
+                username,
+                avatar_url: tracks.first().and_then(|t| t.artwork_url.clone()),
+                permalink_url: url.to_string(),
+                followers_count: 0,
+                track_count: tracks.len() as u64,
+            };
+            return Ok((summary, tracks));
+        }
+    }
+
+    Err(ScError::ApiStatus(
+        404,
+        format!("Không tìm thấy nghệ sĩ \"{artist_name}\""),
+    ))
 }
 
 /// Inserts `track` immediately after `queue_index` without restarting the active track.
@@ -1739,7 +1940,7 @@ pub fn init_media_controls(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::player_bar::step_wavy_seek_bar;
+    use crate::ui::player_bar::step_top_edge_seek_bar;
     use crate::ui::theme::build_vietnamese_font_definitions;
 
     fn sample_track(id: u64, title: &str) -> Track {
@@ -1913,11 +2114,12 @@ mod tests {
         let mut latch = SeekLatchState::default();
         let t0 = Instant::now();
 
+        let bar_rect = egui::Rect::from_min_size(egui::pos2(0.0, 500.0), egui::vec2(800.0, 72.0));
         let mut slider_rect = egui::Rect::NOTHING;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let (disp, commit, _preview, rect) =
-                    step_wavy_seek_bar(ui, true, &state, &mut latch, 0.0, &theme, t0);
+                    step_top_edge_seek_bar(ui, bar_rect, true, &state, &mut latch, &theme, t0);
                 assert_eq!(disp, 10_000);
                 assert_eq!(commit, None);
                 slider_rect = rect;
@@ -1946,12 +2148,12 @@ mod tests {
         let mut pressed_preview = None;
         let _ = ctx.run(press_input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                (pressed_disp, pressed_commit, pressed_preview, _) = step_wavy_seek_bar(
+                (pressed_disp, pressed_commit, pressed_preview, _) = step_top_edge_seek_bar(
                     ui,
+                    bar_rect,
                     true,
                     &state,
                     &mut latch,
-                    0.0,
                     &theme,
                     t0 + Duration::from_millis(16),
                 );
@@ -1978,12 +2180,12 @@ mod tests {
         let mut release_commit = None;
         let _ = ctx.run(release_input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                (release_disp, release_commit, _, _) = step_wavy_seek_bar(
+                (release_disp, release_commit, _, _) = step_top_edge_seek_bar(
                     ui,
+                    bar_rect,
                     true,
                     &state,
                     &mut latch,
-                    0.0,
                     &theme,
                     t0 + Duration::from_millis(32),
                 );
@@ -2004,12 +2206,12 @@ mod tests {
             let mut disp = 0;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    (disp, _, _, _) = step_wavy_seek_bar(
+                    (disp, _, _, _) = step_top_edge_seek_bar(
                         ui,
+                        bar_rect,
                         true,
                         &state,
                         &mut latch,
-                        0.0,
                         &theme,
                         t0 + Duration::from_millis(100 + f * 100),
                     );
@@ -2025,12 +2227,12 @@ mod tests {
         let mut confirmed_disp = 0;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                (confirmed_disp, _, _, _) = step_wavy_seek_bar(
+                (confirmed_disp, _, _, _) = step_top_edge_seek_bar(
                     ui,
+                    bar_rect,
                     true,
                     &state,
                     &mut latch,
-                    0.0,
                     &theme,
                     t0 + Duration::from_millis(550),
                 );
@@ -2045,12 +2247,12 @@ mod tests {
         let mut timeout_disp = 0;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                (timeout_disp, _, _, _) = step_wavy_seek_bar(
+                (timeout_disp, _, _, _) = step_top_edge_seek_bar(
                     ui,
+                    bar_rect,
                     true,
                     &state,
                     &mut latch,
-                    0.0,
                     &theme,
                     t0 + Duration::from_millis(1505),
                 );
@@ -2128,6 +2330,7 @@ mod tests {
         let _ = ctx.run(raw, |ctx| {
             let p_actions = egui::TopBottomPanel::bottom("test_player_bar")
                 .exact_height(PLAYER_BAR_HEIGHT)
+                .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
                     render_player_bar(
                         ui,
@@ -2140,7 +2343,6 @@ mod tests {
                         200.0,
                         &mut slots,
                         &mut latch,
-                        0.0,
                         0.0,
                     )
                 })
@@ -2203,6 +2405,107 @@ mod tests {
     }
 
     #[test]
+    fn per_tab_scroll_isolation_resets_home_to_top_on_tab_switch() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        app.home_recommendations = (1..=30)
+            .map(|id| sample_track(id, &format!("Rec Track {id}")))
+            .collect();
+
+        // Distinct scroll salts across all 6 destinations.
+        let all_salts: HashSet<&str> = [
+            NavDestination::Home,
+            NavDestination::Explore,
+            NavDestination::Search,
+            NavDestination::Library,
+            NavDestination::Settings,
+            NavDestination::Artist,
+        ]
+        .iter()
+        .map(|d| d.scroll_id_salt())
+        .collect();
+        assert_eq!(all_salts.len(), 6);
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        app.theme.apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 560.0));
+
+        // Frame 1: render Home
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.update(ctx, false);
+            },
+        );
+
+        // Scroll Home down via wheel event inside CentralPanel.
+        let center_pos = egui::pos2(600.0, 300.0);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.2),
+                events: vec![
+                    egui::Event::PointerMoved(center_pos),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -320.0),
+                        modifiers: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.update(ctx, false);
+            },
+        );
+
+        // Switch away to Settings, then back to Home -> must trigger pending_scroll_reset -> 0.0!
+        app.nav = NavDestination::Settings;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.4),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.update(ctx, false);
+            },
+        );
+        app.nav = NavDestination::Home;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.6),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.update(ctx, false);
+            },
+        );
+        // Verify Home scroll offset was reset cleanly to 0.0 on tab switch.
+        let home_scroll_id = egui::Id::new(NavDestination::Home.scroll_id_salt());
+        let saved_offset = egui::scroll_area::State::load(&ctx, home_scroll_id)
+            .map(|s| s.offset.y)
+            .unwrap_or(0.0);
+        assert!(
+            saved_offset.abs() <= 0.5,
+            "returning to Trang chủ must reset vertical scroll offset to 0.0, got {saved_offset}"
+        );
+    }
+
+    #[test]
     fn linux_rice_theme_renders_all_panels_above_backdrop_and_stays_zero_hz_idle() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -2210,7 +2513,6 @@ mod tests {
             .build()
             .expect("tokio rt");
         let db = Db::open_in_memory().expect("in-memory db");
-        let _ = db.set_setting("theme_preset", ThemePreset::LinuxRice.as_str());
         let sc = ScClient::new(db.clone()).expect("sc client");
         let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
         let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
@@ -2218,7 +2520,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         crate::ui::theme::configure_vietnamese_fonts(&ctx);
-        app.theme.apply(&ctx);
+        app.apply_theme_preset(&ctx, ThemePreset::LinuxRice);
 
         let mut next_repaint = Some(Duration::from_secs(1));
         let mut out = egui::FullOutput::default();

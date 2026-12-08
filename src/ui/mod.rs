@@ -23,6 +23,22 @@ pub enum NavDestination {
     Search,
     Library,
     Settings,
+    Artist,
+}
+
+impl NavDestination {
+    /// Returns a distinct vertical `ScrollArea` salt per tab so scrolling in one tab
+    /// never leaks into or shifts another tab.
+    pub fn scroll_id_salt(self) -> &'static str {
+        match self {
+            Self::Home => "bong_tab_home_scroll",
+            Self::Explore => "bong_tab_explore_scroll",
+            Self::Search => "bong_tab_search_scroll",
+            Self::Library => "bong_tab_library_scroll",
+            Self::Settings => "bong_tab_settings_scroll",
+            Self::Artist => "bong_tab_artist_scroll",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
