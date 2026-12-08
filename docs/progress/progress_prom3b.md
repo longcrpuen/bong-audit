@@ -41,4 +41,4 @@
   - `NV_DLL_COUNT=0`, `D3DCOMPILER_COUNT=0`
   - Checkpoints: A `PrivateWS=1.1 MB`, B `PrivateWS=1.7 MB`, C `PrivateWS=22.8 MB` (`font+SMTC delta=+2.1 MB`)
   - **Idle `PrivateWS` (4s–6s clean idle)**: **`29.87–30.18 MiB`**, `WS=69.97–70.26 MiB`, `Commit=54.90 MiB`, **`CpuDelta_4_6s=0s` (`0%` CPU)**
-- **Commit hash**: (recording on commit)
+- **Commit hash**: `7a36ff2` (implementation on `feat/wave3-ui-rewrite`)
