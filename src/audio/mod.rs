@@ -1,7 +1,9 @@
 pub mod decoder;
+pub mod limiter;
 pub mod mixer;
 pub mod resampler;
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -19,13 +21,13 @@ use crate::audio::decoder::{
     start_track_decoder_with_fallback_bounded, start_track_decoder_with_options,
 };
 use crate::audio::mixer::{
-    AMBIENT_GLUE_MANUAL_WET, AMBIENT_GLUE_NATURAL_WET, BASS_SWAP_MIN_OVERLAP_MS,
-    MANUAL_SWITCH_MAX_MS, MANUAL_SWITCH_MIN_MS, MAX_LEADING_SILENCE_TRIM_MS, MICRO_RAMP_MS,
-    MixerCmd, MixerTelemetry, MultiVoiceMixer, OUTRO_SILENCE_THRESHOLD_LINEAR, PAUSE_FADE_OUT_MS,
-    RAPID_SKIP_CROSSFADE_MS, SEEK_CROSSFADE_MS, Voice,
+    MANUAL_SWITCH_MAX_MS, MAX_LEADING_SILENCE_TRIM_MS, MICRO_RAMP_MS, MixerCmd, MixerTelemetry,
+    MultiVoiceMixer, OUTRO_SILENCE_THRESHOLD_LINEAR, PAUSE_FADE_MS, RAPID_SKIP_CROSSFADE_MS,
+    SEEK_CROSSFADE_MS, Voice,
 };
 use crate::db::Db;
 use crate::models::Track;
+pub use crate::models::{CrossfadeStyle, RepeatMode};
 use crate::sc_api::ScClient;
 
 const DEFAULT_CROSSFADE_MS: u32 = 3500;
@@ -33,8 +35,10 @@ const MAX_CROSSFADE_MS: u32 = 12_000;
 const AUDIO_HOST_STACK_BYTES: usize = 256 * 1024;
 const PREFETCH_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const RAPID_SKIP_WINDOW: Duration = Duration::from_millis(600);
-const SEEK_CANCEL_DELAY_MS: u64 = 55;
+const SEEK_CANCEL_DELAY_MS: u64 = 110;
 const OUTRO_SILENCE_HOLD: Duration = Duration::from_millis(400);
+const RELATED_FETCH_LIMIT: usize = 15;
+const RELATED_FETCH_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Snapshot of process Private Working Set, total Working Set, and Private Commit Charge in MiB.
 #[derive(Debug, Clone, Copy, Default)]
@@ -138,15 +142,23 @@ pub struct AudioState {
     pub position_ms: u64,
     pub duration_ms: u64,
     pub active_track: Option<Track>,
+    pub loading_track: Option<Track>,
     pub queue: Vec<Track>,
     pub queue_index: Option<usize>,
     pub crossfade_ms: u32,
+    pub crossfade_style: CrossfadeStyle,
+    pub repeat_mode: RepeatMode,
+    pub shuffle_enabled: bool,
     pub volume: f32,
+    pub auto_radio_enabled: bool,
     pub generation_id: u64,
     pub confirmed_generation_id: u64,
     pub active_voices: usize,
     pub last_error: Option<String>,
 }
+
+/// Alias for [`AudioState`] matching UI/telemetry snapshot terminology.
+pub type PlaybackSnapshot = AudioState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TransitionKind {
@@ -167,8 +179,7 @@ enum TransitionGate {
 #[derive(Debug, Clone, Copy)]
 struct AutoMixParams {
     crossfade_ms: u32,
-    bass_swap: bool,
-    ambient_wet_gain: f32,
+    style: CrossfadeStyle,
     loudness_match: bool,
 }
 
@@ -176,42 +187,109 @@ fn compute_automix_params(
     kind: TransitionKind,
     is_rapid_skip: bool,
     user_crossfade_ms: u32,
+    style: CrossfadeStyle,
 ) -> AutoMixParams {
     match kind {
         TransitionKind::Seek => AutoMixParams {
             crossfade_ms: SEEK_CROSSFADE_MS,
-            bass_swap: false,
-            ambient_wet_gain: 0.0,
+            style: CrossfadeStyle::Smooth,
             loudness_match: false,
         },
         TransitionKind::AutoAdvance => {
-            let crossfade_ms = user_crossfade_ms.max(MICRO_RAMP_MS);
-            AutoMixParams {
-                crossfade_ms,
-                bass_swap: crossfade_ms >= BASS_SWAP_MIN_OVERLAP_MS,
-                ambient_wet_gain: AMBIENT_GLUE_NATURAL_WET,
-                loudness_match: true,
+            if user_crossfade_ms == 0 {
+                AutoMixParams {
+                    crossfade_ms: MICRO_RAMP_MS,
+                    style: CrossfadeStyle::Smooth,
+                    loudness_match: true,
+                }
+            } else {
+                AutoMixParams {
+                    crossfade_ms: user_crossfade_ms.clamp(MICRO_RAMP_MS, 8_000),
+                    style,
+                    loudness_match: true,
+                }
             }
         }
         TransitionKind::ManualSwitch => {
             if is_rapid_skip {
                 AutoMixParams {
                     crossfade_ms: RAPID_SKIP_CROSSFADE_MS,
-                    bass_swap: false,
-                    ambient_wet_gain: 0.0,
+                    style: CrossfadeStyle::Smooth,
+                    loudness_match: true,
+                }
+            } else if user_crossfade_ms == 0 {
+                AutoMixParams {
+                    crossfade_ms: MICRO_RAMP_MS,
+                    style: CrossfadeStyle::Smooth,
                     loudness_match: true,
                 }
             } else {
-                let crossfade_ms = if user_crossfade_ms < MANUAL_SWITCH_MIN_MS {
-                    user_crossfade_ms.max(MICRO_RAMP_MS)
-                } else {
-                    (user_crossfade_ms / 5).clamp(MANUAL_SWITCH_MIN_MS, MANUAL_SWITCH_MAX_MS)
-                };
                 AutoMixParams {
-                    crossfade_ms,
-                    bass_swap: false,
-                    ambient_wet_gain: AMBIENT_GLUE_MANUAL_WET,
+                    crossfade_ms: user_crossfade_ms.clamp(MICRO_RAMP_MS, MANUAL_SWITCH_MAX_MS),
+                    style,
                     loudness_match: true,
+                }
+            }
+        }
+    }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn deterministic_shuffle_slice(tracks: &mut [Track], anchor_id: u64) {
+    if tracks.len() < 2 {
+        return;
+    }
+    let orig_ids: Vec<u64> = tracks.iter().map(|t| t.id).collect();
+    let mut seed = splitmix64(anchor_id ^ (tracks.len() as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
+    for t in tracks.iter() {
+        seed = splitmix64(seed ^ t.id);
+    }
+    for i in (1..tracks.len()).rev() {
+        seed = splitmix64(seed);
+        let j = (seed as usize) % (i + 1);
+        tracks.swap(i, j);
+    }
+    if tracks.iter().map(|t| t.id).eq(orig_ids.iter().copied()) {
+        tracks.rotate_left(1);
+    }
+}
+
+fn resolve_next_queue_index(
+    queue_len: usize,
+    queue_index: Option<usize>,
+    repeat_mode: RepeatMode,
+    is_manual: bool,
+) -> Option<usize> {
+    if queue_len == 0 {
+        return None;
+    }
+    let idx = queue_index?;
+    if idx >= queue_len {
+        return None;
+    }
+    if is_manual {
+        if idx + 1 < queue_len {
+            Some(idx + 1)
+        } else if repeat_mode == RepeatMode::All {
+            Some(0)
+        } else {
+            None
+        }
+    } else {
+        match repeat_mode {
+            RepeatMode::One => Some(idx),
+            RepeatMode::All => Some((idx + 1) % queue_len),
+            RepeatMode::Off => {
+                if idx + 1 < queue_len {
+                    Some(idx + 1)
+                } else {
+                    None
                 }
             }
         }
@@ -262,14 +340,23 @@ struct ClaimedArmingPrefetch {
     is_rapid_skip: bool,
 }
 
+struct RelatedFetchState {
+    seed_track_id: u64,
+    cancel: CancellationToken,
+    in_flight: bool,
+    last_attempt_at: Instant,
+}
+
 struct EngineMutableState {
     snapshot: AudioState,
+    unshuffled_queue: Option<Vec<Track>>,
     next_generation: u64,
     desired_paused: bool,
     pending_load: Option<PendingLoad>,
     active_load: Option<ActiveMixerLoad>,
     active_session: Option<Arc<TrackStreamSession>>,
     prefetched_next: Option<Arc<Mutex<PrefetchedDeck>>>,
+    related_fetch: Option<RelatedFetchState>,
     transition_gate: TransitionGate,
     last_switch_at: Option<Instant>,
     outro_silence_started_at: Option<Instant>,
@@ -321,6 +408,9 @@ impl Drop for EngineInner {
         self.monitor_cancel.cancel();
         if let Ok(mut st) = self.state.lock() {
             st.cancel_prefetch();
+            if let Some(rf) = st.related_fetch.take() {
+                rf.cancel.cancel();
+            }
             if let Some(pending) = st.pending_load.take() {
                 pending.cancel.cancel();
             }
@@ -351,7 +441,11 @@ impl AudioEngine {
             .get_crossfade_ms()
             .unwrap_or(DEFAULT_CROSSFADE_MS)
             .min(MAX_CROSSFADE_MS);
+        let crossfade_style = db.get_crossfade_style().unwrap_or_default();
+        let repeat_mode = db.get_repeat_mode().unwrap_or_default();
+        let shuffle_enabled = db.get_shuffle_enabled().unwrap_or(false);
         let volume = db.get_volume().unwrap_or(1.0).clamp(0.0, 1.0);
+        let auto_radio_enabled = db.get_auto_radio_enabled().unwrap_or(true);
 
         let cmd_rb = HeapRb::<MixerCmd>::new(64);
         let (cmd_tx, cmd_rx) = cmd_rb.split();
@@ -371,7 +465,11 @@ impl AudioEngine {
             rt,
             sample_rate,
             crossfade_ms,
+            crossfade_style,
+            repeat_mode,
+            shuffle_enabled,
             volume,
+            auto_radio_enabled,
             telemetry,
             cmd_tx,
             audio_thread_error,
@@ -391,7 +489,16 @@ impl AudioEngine {
             .get_crossfade_ms()
             .unwrap_or(DEFAULT_CROSSFADE_MS)
             .min(MAX_CROSSFADE_MS);
+        let crossfade_style = db.get_crossfade_style().unwrap_or_default();
+        let repeat_mode = db.get_repeat_mode().unwrap_or_default();
+        let shuffle_enabled = db.get_shuffle_enabled().unwrap_or(false);
         let volume = db.get_volume().unwrap_or(1.0).clamp(0.0, 1.0);
+        // Keep headless tests isolated from live SoundCloud unless explicitly enabled in DB or via setter.
+        let auto_radio_enabled = db
+            .get_setting("auto_radio_enabled")
+            .ok()
+            .flatten()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
 
         let cmd_rb = HeapRb::<MixerCmd>::new(64);
         let (cmd_tx, cmd_rx) = cmd_rb.split();
@@ -407,7 +514,11 @@ impl AudioEngine {
             rt,
             rate,
             crossfade_ms,
+            crossfade_style,
+            repeat_mode,
+            shuffle_enabled,
             volume,
+            auto_radio_enabled,
             telemetry,
             cmd_tx,
             audio_thread_error,
@@ -423,7 +534,11 @@ impl AudioEngine {
         rt: tokio::runtime::Handle,
         sample_rate: u32,
         crossfade_ms: u32,
+        crossfade_style: CrossfadeStyle,
+        repeat_mode: RepeatMode,
+        shuffle_enabled: bool,
         volume: f32,
+        auto_radio_enabled: bool,
         telemetry: Arc<MixerTelemetry>,
         cmd_tx: HeapProd<MixerCmd>,
         audio_thread_error: Arc<Mutex<Option<String>>>,
@@ -438,10 +553,15 @@ impl AudioEngine {
             position_ms: 0,
             duration_ms: 0,
             active_track: None,
+            loading_track: None,
             queue: Vec::new(),
             queue_index: None,
             crossfade_ms,
+            crossfade_style,
+            repeat_mode,
+            shuffle_enabled,
             volume,
+            auto_radio_enabled,
             generation_id: 0,
             confirmed_generation_id: 0,
             active_voices: 0,
@@ -457,12 +577,14 @@ impl AudioEngine {
             cmd_tx: Mutex::new(cmd_tx),
             state: Mutex::new(EngineMutableState {
                 snapshot,
+                unshuffled_queue: None,
                 next_generation: 0,
                 desired_paused: false,
                 pending_load: None,
                 active_load: None,
                 active_session: None,
                 prefetched_next: None,
+                related_fetch: None,
                 transition_gate: TransitionGate::Idle,
                 last_switch_at: None,
                 outro_silence_started_at: None,
@@ -509,6 +631,11 @@ impl AudioEngine {
         if let Ok(mut st) = self.inner.state.lock() {
             st.snapshot.queue = vec![track.clone()];
             st.snapshot.queue_index = Some(0);
+            st.unshuffled_queue = if st.snapshot.shuffle_enabled {
+                Some(vec![track.clone()])
+            } else {
+                None
+            };
         }
         self.start_track_playback(track, 0, TransitionKind::ManualSwitch);
     }
@@ -634,16 +761,23 @@ impl AudioEngine {
             generation_id: new_gen,
             cancel: cancel.clone(),
         });
+        let has_outgoing_deck = st.active_load.is_some() && st.snapshot.active_track.is_some();
         st.transition_gate = TransitionGate::PreparingIncoming {
             generation_id: new_gen,
             target_track_id: target_track.id,
         };
         st.outro_silence_started_at = None;
         st.desired_paused = false;
-        st.snapshot.active_track = Some(target_track.clone());
+        if has_outgoing_deck {
+            // Keep `active_track` and `position_ms` tracking outgoing Deck A until Deck B commits.
+            st.snapshot.loading_track = Some(target_track.clone());
+        } else {
+            st.snapshot.active_track = Some(target_track.clone());
+            st.snapshot.loading_track = Some(target_track.clone());
+            st.snapshot.duration_ms = target_track.duration_ms;
+            st.snapshot.position_ms = 0;
+        }
         st.snapshot.queue_index = Some(index);
-        st.snapshot.duration_ms = target_track.duration_ms;
-        st.snapshot.position_ms = 0;
         st.snapshot.is_playing = true;
         st.snapshot.is_buffering = true;
         st.snapshot.generation_id = new_gen;
@@ -659,39 +793,131 @@ impl AudioEngine {
         })
     }
 
-    /// Replaces the queue with `tracks` and starts playing at `start_index`, reusing the active
-    /// queue (and armed Deck B) when the track ID list is unchanged.
+    /// Replaces the queue with `tracks` and starts playing at `start_index`.
+    /// If the target track at `start_index` is already playing/loading, updates `queue` and
+    /// `queue_index` in-place without restarting playback or interrupting audio.
     pub fn set_queue_and_play(&self, tracks: Vec<Track>, start_index: usize) {
         if tracks.is_empty() {
             self.clear_queue();
             return;
         }
         let clamped_idx = start_index.min(tracks.len() - 1);
-        let same_queue = self.inner.state.lock().is_ok_and(|st| {
-            st.snapshot.queue.len() == tracks.len()
-                && st
-                    .snapshot
-                    .queue
-                    .iter()
-                    .zip(tracks.iter())
-                    .all(|(a, b)| a.id == b.id)
-        });
-        if same_queue {
-            self.play_queue_index(clamped_idx);
-            return;
+        let target_id = tracks[clamped_idx].id;
+
+        enum QueueSwitchOutcome {
+            UpdatedInPlace,
+            SameQueuePlayIndex,
+            StartNew(Track),
         }
 
-        let track = tracks[clamped_idx].clone();
-        if let Ok(mut st) = self.inner.state.lock() {
-            st.snapshot.queue = tracks;
-            st.snapshot.queue_index = Some(clamped_idx);
+        let outcome = {
+            let Ok(mut st) = self.inner.state.lock() else {
+                return;
+            };
+            let already_active_or_loading = st
+                .snapshot
+                .loading_track
+                .as_ref()
+                .is_some_and(|t| t.id == target_id)
+                || (st.snapshot.loading_track.is_none()
+                    && st
+                        .snapshot
+                        .active_track
+                        .as_ref()
+                        .is_some_and(|t| t.id == target_id)
+                    && (st.snapshot.is_playing
+                        || st.snapshot.is_buffering
+                        || st.active_load.is_some()
+                        || st.pending_load.is_some()));
+
+            if already_active_or_loading {
+                let mut ordered = tracks;
+                if st.snapshot.shuffle_enabled {
+                    st.unshuffled_queue = Some(ordered.clone());
+                    let anchor_id = ordered[clamped_idx].id;
+                    if clamped_idx + 1 < ordered.len() {
+                        deterministic_shuffle_slice(&mut ordered[clamped_idx + 1..], anchor_id);
+                    }
+                } else {
+                    st.unshuffled_queue = None;
+                }
+                let next_id = ordered.get(clamped_idx + 1).map(|t| t.id);
+                st.snapshot.queue = ordered;
+                st.snapshot.queue_index = Some(clamped_idx);
+                let keep_prefetch = next_id.is_some_and(|nid| {
+                    st.prefetched_next.as_ref().is_some_and(|pf| {
+                        if let Ok(mut g) = pf.lock() {
+                            if g.track.id == nid {
+                                g.queue_index = clamped_idx + 1;
+                                return true;
+                            }
+                        }
+                        false
+                    })
+                });
+                if !keep_prefetch {
+                    st.cancel_prefetch();
+                }
+                QueueSwitchOutcome::UpdatedInPlace
+            } else {
+                let same_queue = st.snapshot.queue.len() == tracks.len()
+                    && st
+                        .snapshot
+                        .queue
+                        .iter()
+                        .zip(tracks.iter())
+                        .all(|(a, b)| a.id == b.id);
+                let same_unshuffled = st.unshuffled_queue.as_ref().is_some_and(|orig| {
+                    orig.len() == tracks.len() && orig.iter().zip(tracks.iter()).all(|(a, b)| a.id == b.id)
+                });
+                if same_queue || same_unshuffled {
+                    QueueSwitchOutcome::SameQueuePlayIndex
+                } else {
+                    let mut ordered = tracks;
+                    if st.snapshot.shuffle_enabled {
+                        st.unshuffled_queue = Some(ordered.clone());
+                        let anchor_id = ordered[clamped_idx].id;
+                        if clamped_idx + 1 < ordered.len() {
+                            deterministic_shuffle_slice(&mut ordered[clamped_idx + 1..], anchor_id);
+                        }
+                    } else {
+                        st.unshuffled_queue = None;
+                    }
+                    let track = ordered[clamped_idx].clone();
+                    st.snapshot.queue = ordered;
+                    st.snapshot.queue_index = Some(clamped_idx);
+                    QueueSwitchOutcome::StartNew(track)
+                }
+            }
+        };
+
+        match outcome {
+            QueueSwitchOutcome::UpdatedInPlace => {
+                maybe_schedule_prefetch(&self.inner);
+                notify_ui(&self.inner);
+            }
+            QueueSwitchOutcome::SameQueuePlayIndex => {
+                let actual_idx = self
+                    .inner
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|st| st.snapshot.queue.iter().position(|t| t.id == target_id))
+                    .unwrap_or(clamped_idx);
+                self.play_queue_index(actual_idx);
+            }
+            QueueSwitchOutcome::StartNew(track) => {
+                self.start_track_playback(track, 0, TransitionKind::ManualSwitch);
+            }
         }
-        self.start_track_playback(track, 0, TransitionKind::ManualSwitch);
     }
 
     /// Appends `track` to the end of the playback queue and arms Deck B if it is now next up.
     pub fn enqueue(&self, track: Track) {
         if let Ok(mut st) = self.inner.state.lock() {
+            if let Some(ref mut orig) = st.unshuffled_queue {
+                orig.push(track.clone());
+            }
             st.snapshot.queue.push(track);
         }
         maybe_schedule_prefetch(&self.inner);
@@ -706,7 +932,13 @@ impl AudioEngine {
             if index >= st.snapshot.queue.len() {
                 return;
             }
+            let removed_id = st.snapshot.queue[index].id;
             st.snapshot.queue.remove(index);
+            if let Some(ref mut orig) = st.unshuffled_queue {
+                if let Some(pos) = orig.iter().position(|t| t.id == removed_id) {
+                    orig.remove(pos);
+                }
+            }
             if let Some(cur) = st.snapshot.queue_index {
                 if st.snapshot.queue.is_empty() {
                     st.snapshot.queue_index = None;
@@ -726,20 +958,26 @@ impl AudioEngine {
         if let Ok(mut st) = self.inner.state.lock() {
             st.snapshot.queue.clear();
             st.snapshot.queue_index = None;
+            st.unshuffled_queue = None;
             st.cancel_prefetch();
+            if let Some(rf) = st.related_fetch.take() {
+                rf.cancel.cancel();
+            }
         }
     }
 
-    /// Skips to the next track in the queue with an equal-power fade-out/fade-in transition.
+    /// Skips to the next track in the queue with a smooth crossfade transition.
     pub fn next(&self) {
         let next_idx = {
             let Ok(st) = self.inner.state.lock() else {
                 return;
             };
-            match st.snapshot.queue_index {
-                Some(idx) if idx + 1 < st.snapshot.queue.len() => Some(idx + 1),
-                _ => None,
-            }
+            resolve_next_queue_index(
+                st.snapshot.queue.len(),
+                st.snapshot.queue_index,
+                st.snapshot.repeat_mode,
+                true,
+            )
         };
         if let Some(idx) = next_idx {
             self.play_queue_index(idx);
@@ -764,6 +1002,9 @@ impl AudioEngine {
             } else if let Some(idx) = st.snapshot.queue_index {
                 if idx > 0 {
                     Some(Err(idx - 1))
+                } else if st.snapshot.repeat_mode == RepeatMode::All && st.snapshot.queue.len() > 1
+                {
+                    Some(Err(st.snapshot.queue.len() - 1))
                 } else if st.snapshot.active_track.is_some() {
                     Some(Ok(0u64))
                 } else {
@@ -851,6 +1092,87 @@ impl AudioEngine {
         }
     }
 
+    /// Sets and persists the active [`CrossfadeStyle`] (`Linear`, `Smooth`, or `BassSwap`).
+    pub fn set_crossfade_style(&self, style: CrossfadeStyle) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.snapshot.crossfade_style = style;
+        }
+        if let Ok(db) = self.inner.db.lock() {
+            if let Err(err) = db.set_crossfade_style(style) {
+                warn!("failed to persist crossfade_style={}: {err}", style.as_str());
+            }
+        }
+        notify_ui(&self.inner);
+    }
+
+    /// Sets and persists the queue [`RepeatMode`] (`Off`, `All`, `One`), re-syncing Deck B prefetch.
+    pub fn set_repeat_mode(&self, mode: RepeatMode) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            if st.snapshot.repeat_mode != mode {
+                st.snapshot.repeat_mode = mode;
+                st.cancel_prefetch();
+            }
+        }
+        if let Ok(db) = self.inner.db.lock() {
+            if let Err(err) = db.set_repeat_mode(mode) {
+                warn!("failed to persist repeat_mode={}: {err}", mode.as_str());
+            }
+        }
+        maybe_schedule_prefetch(&self.inner);
+        notify_ui(&self.inner);
+    }
+
+    /// Cycles [`RepeatMode`] (`Off -> All -> One -> Off`), persists it, and returns the new mode.
+    pub fn toggle_repeat_mode(&self) -> RepeatMode {
+        let next = self
+            .inner
+            .state
+            .lock()
+            .map(|st| st.snapshot.repeat_mode.next())
+            .unwrap_or(RepeatMode::Off);
+        self.set_repeat_mode(next);
+        next
+    }
+
+    /// Enables or disables deterministic queue shuffling, preserving the currently playing track
+    /// at its current position and restoring the original order cleanly when turned off.
+    pub fn set_shuffle_enabled(&self, enabled: bool) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.snapshot.shuffle_enabled = enabled;
+            if enabled {
+                if st.unshuffled_queue.is_none() && !st.snapshot.queue.is_empty() {
+                    st.unshuffled_queue = Some(st.snapshot.queue.clone());
+                    if let Some(cur) = st.snapshot.queue_index {
+                        let anchor_id = st.snapshot.queue.get(cur).map_or(0, |t| t.id);
+                        if cur + 1 < st.snapshot.queue.len() {
+                            deterministic_shuffle_slice(&mut st.snapshot.queue[cur + 1..], anchor_id);
+                        }
+                    } else {
+                        deterministic_shuffle_slice(&mut st.snapshot.queue, 0);
+                    }
+                    st.cancel_prefetch();
+                }
+            } else if let Some(orig) = st.unshuffled_queue.take() {
+                let cur_id = st
+                    .snapshot
+                    .queue_index
+                    .and_then(|idx| st.snapshot.queue.get(idx).map(|t| t.id))
+                    .or_else(|| st.snapshot.active_track.as_ref().map(|t| t.id));
+                st.snapshot.queue = orig;
+                st.snapshot.queue_index =
+                    cur_id.and_then(|id| st.snapshot.queue.iter().position(|t| t.id == id));
+                st.cancel_prefetch();
+            }
+        }
+        if let Ok(db) = self.inner.db.lock() {
+            if let Err(err) = db.set_shuffle_enabled(enabled) {
+                warn!("failed to persist shuffle_enabled={enabled}: {err}");
+            }
+        }
+        maybe_schedule_prefetch(&self.inner);
+        notify_ui(&self.inner);
+    }
+
     /// Sets and persists master playback volume `[0.0, 1.0]`.
     pub fn set_volume(&self, vol: f32) {
         let clamped = vol.clamp(0.0, 1.0);
@@ -862,6 +1184,27 @@ impl AudioEngine {
             if let Err(err) = db.set_volume(clamped) {
                 warn!("failed to persist volume={clamped}: {err}");
             }
+        }
+    }
+
+    /// Enables or disables Vibe Auto-Queue (`/tracks/{id}/related` radio) and persists the setting.
+    pub fn set_auto_radio_enabled(&self, enabled: bool) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.snapshot.auto_radio_enabled = enabled;
+            if !enabled {
+                if let Some(rf) = st.related_fetch.take() {
+                    rf.cancel.cancel();
+                }
+            }
+        }
+        if let Ok(db) = self.inner.db.lock() {
+            if let Err(err) = db.set_auto_radio_enabled(enabled) {
+                warn!("failed to persist auto_radio_enabled={enabled}: {err}");
+            }
+        }
+        notify_ui(&self.inner);
+        if enabled {
+            maybe_schedule_prefetch(&self.inner);
         }
     }
 
@@ -877,10 +1220,15 @@ impl AudioEngine {
                     position_ms: 0,
                     duration_ms: 0,
                     active_track: None,
+                    loading_track: None,
                     queue: Vec::new(),
                     queue_index: None,
                     crossfade_ms: DEFAULT_CROSSFADE_MS,
+                    crossfade_style: CrossfadeStyle::Smooth,
+                    repeat_mode: RepeatMode::Off,
+                    shuffle_enabled: false,
                     volume: 1.0,
+                    auto_radio_enabled: true,
                     generation_id: 0,
                     confirmed_generation_id: 0,
                     active_voices: 0,
@@ -935,7 +1283,10 @@ impl AudioEngine {
                 false
             };
 
-            // Zero-Gap Transition Gate: Deck A remains at 100% gain while Deck B buffers!
+            // Zero-Gap Transition Gate: Deck A remains at 100% gain (and keeps `active_track`
+            // + `position_ms` updating in snapshot) while Deck B buffers into `loading_track`.
+            let has_outgoing_deck =
+                !is_seek && st.active_load.is_some() && st.snapshot.active_track.is_some();
             st.transition_gate = TransitionGate::PreparingIncoming {
                 generation_id: new_gen,
                 target_track_id: track.id,
@@ -951,9 +1302,17 @@ impl AudioEngine {
             if !preserve_paused_state {
                 st.desired_paused = false;
             }
-            st.snapshot.active_track = Some(track.clone());
-            st.snapshot.duration_ms = track.duration_ms;
-            st.snapshot.position_ms = seek_ms;
+            if has_outgoing_deck {
+                st.snapshot.loading_track = Some(track.clone());
+            } else if !is_seek {
+                st.snapshot.active_track = Some(track.clone());
+                st.snapshot.loading_track = Some(track.clone());
+                st.snapshot.duration_ms = track.duration_ms;
+                st.snapshot.position_ms = seek_ms;
+            } else {
+                st.snapshot.loading_track = None;
+                st.snapshot.position_ms = seek_ms;
+            }
             st.snapshot.is_playing = !st.desired_paused;
             st.snapshot.is_buffering = true;
             st.snapshot.generation_id = new_gen;
@@ -1021,6 +1380,7 @@ impl AudioEngine {
                         if st.snapshot.generation_id == new_gen {
                             st.pending_load = None;
                             st.transition_gate = TransitionGate::Idle;
+                            st.snapshot.loading_track = None;
                             st.snapshot.is_buffering = false;
                             st.snapshot.is_playing = false;
                             st.snapshot.last_error = Some(err_msg);
@@ -1033,10 +1393,10 @@ impl AudioEngine {
                         send_mixer_cmd(
                             &self.inner.cmd_tx,
                             MixerCmd::StopAll {
-                                fade_out_ms: PAUSE_FADE_OUT_MS,
+                                fade_out_ms: PAUSE_FADE_MS,
                             },
                         );
-                        let delay = u64::from(PAUSE_FADE_OUT_MS) + 100;
+                        let delay = u64::from(PAUSE_FADE_MS) + 100;
                         self.inner.rt.spawn(async move {
                             tokio::time::sleep(Duration::from_millis(delay)).await;
                             prev.cancel.cancel();
@@ -1098,12 +1458,19 @@ impl AudioEngine {
                 has_audio: Arc::clone(&decoded.has_audio),
                 error: Arc::clone(&decoded.error),
             });
+            st.snapshot.active_track = Some(track.clone());
+            st.snapshot.loading_track = None;
+            st.snapshot.duration_ms = track.duration_ms;
             if !is_seek {
                 st.snapshot.position_ms = trimmed_pos_ms;
             }
             st.snapshot.is_buffering = false;
-            let params =
-                compute_automix_params(kind, is_rapid_skip, st.snapshot.crossfade_ms);
+            let params = compute_automix_params(
+                kind,
+                is_rapid_skip,
+                st.snapshot.crossfade_ms,
+                st.snapshot.crossfade_style,
+            );
             (prev, !st.desired_paused, params)
         };
 
@@ -1112,8 +1479,7 @@ impl AudioEngine {
             MixerCmd::AutoMixTo {
                 voice,
                 crossfade_ms: params.crossfade_ms,
-                bass_swap: params.bass_swap,
-                ambient_wet_gain: params.ambient_wet_gain,
+                style: params.style,
                 loudness_match: params.loudness_match,
             },
         );
@@ -1237,10 +1603,18 @@ fn sync_state_from_telemetry(
             .is_ok_and(|g| matches!(g.stage, PrefetchStage::Armed { voice: Some(_), .. }))
     });
 
-    if tel_gen == st.snapshot.generation_id && active_voices > 0 {
+    let outgoing_gen_matches = st.snapshot.loading_track.is_some()
+        && matches!(st.transition_gate, TransitionGate::PreparingIncoming { .. })
+        && st
+            .active_load
+            .as_ref()
+            .is_some_and(|l| l.generation_id == tel_gen);
+
+    if (tel_gen == st.snapshot.generation_id || outgoing_gen_matches) && active_voices > 0 {
         st.snapshot.position_ms = tel_pos;
         st.snapshot.is_playing = !tel_paused && !st.desired_paused;
-        if st.snapshot.is_playing
+        if tel_gen == st.snapshot.generation_id
+            && st.snapshot.is_playing
             && !st.snapshot.is_buffering
             && st.logged_playback_mem_gen != tel_gen
         {
@@ -1330,67 +1704,233 @@ async fn prepare_incoming_voice_post_silence(
     }
 }
 
+/// Filters related tracks against existing queue IDs, recent play history IDs, and duplicates.
+pub(crate) fn filter_new_related_tracks(
+    related: Vec<Track>,
+    existing_queue: &[Track],
+    recent_history_ids: &HashSet<u64>,
+) -> Vec<Track> {
+    let mut seen: HashSet<u64> = existing_queue.iter().map(|t| t.id).collect();
+    seen.extend(recent_history_ids.iter().copied());
+    let mut filtered = Vec::new();
+    for track in related {
+        if seen.insert(track.id) {
+            filtered.push(track);
+        }
+    }
+    filtered
+}
+
+fn spawn_auto_radio_related_fetch(inner: &Arc<EngineInner>, seed_id: u64, cancel: CancellationToken) {
+    let inner_bg = Arc::clone(inner);
+    inner.rt.spawn(async move {
+        let fetched = inner_bg
+            .sc
+            .fetch_related_tracks(seed_id, RELATED_FETCH_LIMIT, &cancel)
+            .await;
+
+        if cancel.is_cancelled() {
+            if let Ok(mut st) = inner_bg.state.lock() {
+                if st
+                    .related_fetch
+                    .as_ref()
+                    .is_some_and(|rf| rf.seed_track_id == seed_id)
+                {
+                    st.related_fetch = None;
+                }
+            }
+            return;
+        }
+
+        let recent_history_ids: HashSet<u64> = inner_bg
+            .db
+            .lock()
+            .ok()
+            .and_then(|db| db.list_play_history(50).ok())
+            .map(|entries| entries.into_iter().map(|e| e.track_id).collect())
+            .unwrap_or_default();
+
+        let appended = match fetched {
+            Ok(related) => {
+                let Ok(mut st) = inner_bg.state.lock() else {
+                    return;
+                };
+                if let Some(ref mut rf) = st.related_fetch {
+                    if rf.seed_track_id == seed_id {
+                        rf.in_flight = false;
+                    }
+                }
+                let still_seed = st.snapshot.auto_radio_enabled
+                    && st
+                        .snapshot
+                        .active_track
+                        .as_ref()
+                        .is_some_and(|t| t.id == seed_id);
+                if !still_seed {
+                    false
+                } else {
+                    let new_tracks = filter_new_related_tracks(
+                        related,
+                        &st.snapshot.queue,
+                        &recent_history_ids,
+                    );
+                    if new_tracks.is_empty() {
+                        false
+                    } else {
+                        if let Some(ref mut orig) = st.unshuffled_queue {
+                            orig.extend(new_tracks.clone());
+                        }
+                        st.snapshot.queue.extend(new_tracks);
+                        true
+                    }
+                }
+            }
+            Err(err) => {
+                warn!("auto-radio related tracks fetch failed for track {seed_id}: {err}");
+                if let Ok(mut st) = inner_bg.state.lock() {
+                    if let Some(ref mut rf) = st.related_fetch {
+                        if rf.seed_track_id == seed_id {
+                            rf.in_flight = false;
+                        }
+                    }
+                }
+                false
+            }
+        };
+
+        if appended {
+            notify_ui(&inner_bg);
+            maybe_schedule_prefetch(&inner_bg);
+        }
+    });
+}
+
 /// Ensures Deck B (`prefetched_next`) is prefetching and arming the next track in `queue`
 /// whenever Deck A (`active_load`) is playing and no foreground load is pending.
+/// When at the last track and `auto_radio_enabled` is true, fetches `/tracks/{id}/related`
+/// to extend the queue and arm Deck B automatically.
 fn maybe_schedule_prefetch(inner: &Arc<EngineInner>) {
-    let to_spawn = {
+    enum ScheduleAction {
+        None,
+        PrefetchNext(
+            (
+                Arc<Mutex<PrefetchedDeck>>,
+                Track,
+                CancellationToken,
+                Arc<Notify>,
+            ),
+        ),
+        FetchRelated {
+            seed_id: u64,
+            cancel: CancellationToken,
+        },
+    }
+
+    let action = {
         let Ok(mut st) = inner.state.lock() else {
             return;
         };
         if st.active_load.is_none() || st.pending_load.is_some() {
             return;
         }
-        let next_entry = st
-            .snapshot
-            .queue_index
-            .and_then(|idx| st.snapshot.queue.get(idx + 1).cloned().map(|t| (idx + 1, t)));
+        let next_entry = resolve_next_queue_index(
+            st.snapshot.queue.len(),
+            st.snapshot.queue_index,
+            st.snapshot.repeat_mode,
+            false,
+        )
+        .and_then(|next_idx| {
+            st.snapshot
+                .queue
+                .get(next_idx)
+                .cloned()
+                .map(|t| (next_idx, t))
+        });
 
-        let Some((next_idx, next_track)) = next_entry else {
+        if let Some((next_idx, next_track)) = next_entry {
+            let already_matching = st.prefetched_next.as_ref().is_some_and(|pf| {
+                pf.lock().is_ok_and(|g| {
+                    if g.queue_index != next_idx || g.track.id != next_track.id {
+                        return false;
+                    }
+                    match g.stage {
+                        PrefetchStage::Arming { .. } | PrefetchStage::Armed { .. } => true,
+                        PrefetchStage::Failed { failed_at } => {
+                            failed_at.elapsed() < PREFETCH_RETRY_BACKOFF
+                        }
+                        PrefetchStage::Cancelled => false,
+                    }
+                })
+            });
+
+            if already_matching {
+                st.snapshot.next_ready = st.prefetched_next.as_ref().is_some_and(|pf| {
+                    pf.lock()
+                        .is_ok_and(|g| matches!(g.stage, PrefetchStage::Armed { voice: Some(_), .. }))
+                });
+                ScheduleAction::None
+            } else {
+                st.cancel_prefetch();
+                let cancel = CancellationToken::new();
+                let ready_notify = Arc::new(Notify::new());
+                let pf = Arc::new(Mutex::new(PrefetchedDeck {
+                    track: next_track.clone(),
+                    queue_index: next_idx,
+                    cancel: cancel.clone(),
+                    stage: PrefetchStage::Arming {
+                        ready_notify: Arc::clone(&ready_notify),
+                    },
+                }));
+                st.prefetched_next = Some(Arc::clone(&pf));
+                ScheduleAction::PrefetchNext((pf, next_track, cancel, ready_notify))
+            }
+        } else {
             if st.prefetched_next.is_some() {
                 st.cancel_prefetch();
             }
-            return;
-        };
-
-        let already_matching = st.prefetched_next.as_ref().is_some_and(|pf| {
-            pf.lock().is_ok_and(|g| {
-                if g.queue_index != next_idx || g.track.id != next_track.id {
-                    return false;
-                }
-                match g.stage {
-                    PrefetchStage::Arming { .. } | PrefetchStage::Armed { .. } => true,
-                    PrefetchStage::Failed { failed_at } => {
-                        failed_at.elapsed() < PREFETCH_RETRY_BACKOFF
+            let at_end = st
+                .snapshot
+                .queue_index
+                .is_some_and(|idx| idx + 1 >= st.snapshot.queue.len());
+            if st.snapshot.auto_radio_enabled && at_end {
+                if let Some(seed_id) = st.snapshot.active_track.as_ref().map(|t| t.id) {
+                    let skip = st.related_fetch.as_ref().is_some_and(|rf| {
+                        rf.seed_track_id == seed_id
+                            && (rf.in_flight
+                                || rf.last_attempt_at.elapsed() < RELATED_FETCH_RETRY_BACKOFF)
+                    });
+                    if !skip {
+                        if let Some(prev_rf) = st.related_fetch.take() {
+                            prev_rf.cancel.cancel();
+                        }
+                        let cancel = CancellationToken::new();
+                        st.related_fetch = Some(RelatedFetchState {
+                            seed_track_id: seed_id,
+                            cancel: cancel.clone(),
+                            in_flight: true,
+                            last_attempt_at: Instant::now(),
+                        });
+                        ScheduleAction::FetchRelated { seed_id, cancel }
+                    } else {
+                        ScheduleAction::None
                     }
-                    PrefetchStage::Cancelled => false,
+                } else {
+                    ScheduleAction::None
                 }
-            })
-        });
-
-        if already_matching {
-            st.snapshot.next_ready = st.prefetched_next.as_ref().is_some_and(|pf| {
-                pf.lock()
-                    .is_ok_and(|g| matches!(g.stage, PrefetchStage::Armed { voice: Some(_), .. }))
-            });
-            return;
+            } else {
+                ScheduleAction::None
+            }
         }
-
-        st.cancel_prefetch();
-        let cancel = CancellationToken::new();
-        let ready_notify = Arc::new(Notify::new());
-        let pf = Arc::new(Mutex::new(PrefetchedDeck {
-            track: next_track.clone(),
-            queue_index: next_idx,
-            cancel: cancel.clone(),
-            stage: PrefetchStage::Arming {
-                ready_notify: Arc::clone(&ready_notify),
-            },
-        }));
-        st.prefetched_next = Some(Arc::clone(&pf));
-        (pf, next_track, cancel, ready_notify)
     };
 
-    let (pf, track, cancel, ready_notify) = to_spawn;
+    let (pf, track, cancel, ready_notify) = match action {
+        ScheduleAction::None => return,
+        ScheduleAction::FetchRelated { seed_id, cancel } => {
+            spawn_auto_radio_related_fetch(inner, seed_id, cancel);
+            return;
+        }
+        ScheduleAction::PrefetchNext(parts) => parts,
+    };
     let inner_bg = Arc::clone(inner);
     inner.rt.spawn(async move {
         let verified = start_track_decoder_with_fallback_bounded(
@@ -1590,11 +2130,17 @@ fn try_trigger_prefetched_transition(
         } else {
             TransitionKind::ManualSwitch
         };
-        let params = compute_automix_params(kind, is_rapid_skip, st.snapshot.crossfade_ms);
+        let params = compute_automix_params(
+            kind,
+            is_rapid_skip,
+            st.snapshot.crossfade_ms,
+            st.snapshot.crossfade_style,
+        );
         let start_pos_ms =
             (voice.start_offset_frames * 1000) / u64::from(inner.sample_rate.max(1));
 
         st.snapshot.active_track = Some(target_track.clone());
+        st.snapshot.loading_track = None;
         st.snapshot.queue_index = Some(target_idx);
         st.snapshot.duration_ms = target_track.duration_ms;
         st.snapshot.position_ms = start_pos_ms;
@@ -1617,8 +2163,7 @@ fn try_trigger_prefetched_transition(
         MixerCmd::AutoMixTo {
             voice: handoff.voice,
             crossfade_ms: handoff.params.crossfade_ms,
-            bass_swap: handoff.params.bass_swap,
-            ambient_wet_gain: handoff.params.ambient_wet_gain,
+            style: handoff.params.style,
             loudness_match: handoff.params.loudness_match,
         },
     );
@@ -1680,10 +2225,19 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
             let crossfade_ms = st.snapshot.crossfade_ms;
             let remaining_ms = duration_ms.saturating_sub(pos_ms);
 
-            let next_entry = st
-                .snapshot
-                .queue_index
-                .and_then(|idx| st.snapshot.queue.get(idx + 1).cloned().map(|t| (idx + 1, t)));
+            let next_entry = resolve_next_queue_index(
+                st.snapshot.queue.len(),
+                st.snapshot.queue_index,
+                st.snapshot.repeat_mode,
+                false,
+            )
+            .and_then(|next_idx| {
+                st.snapshot
+                    .queue
+                    .get(next_idx)
+                    .cloned()
+                    .map(|t| (next_idx, t))
+            });
 
             let active_voice_finished = tel_gen == cur_gen
                 && active_voices == 0
@@ -1726,7 +2280,25 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
                     st.snapshot.is_playing = false;
                     st.snapshot.is_crossfading = false;
                 }
-                TickAction::None { notify }
+                let should_auto_radio = !active_voice_finished
+                    && st.snapshot.auto_radio_enabled
+                    && st.active_load.is_some()
+                    && st
+                        .snapshot
+                        .queue_index
+                        .is_some_and(|idx| idx + 1 >= st.snapshot.queue.len())
+                    && st.snapshot.active_track.as_ref().is_some_and(|active| {
+                        !st.related_fetch.as_ref().is_some_and(|rf| {
+                            rf.seed_track_id == active.id
+                                && (rf.in_flight
+                                    || rf.last_attempt_at.elapsed() < RELATED_FETCH_RETRY_BACKOFF)
+                        })
+                    });
+                if should_auto_radio {
+                    TickAction::EnsurePrefetch
+                } else {
+                    TickAction::None { notify }
+                }
             }
         };
         (act, mem_checkpoint)
@@ -2105,6 +2677,7 @@ mod tests {
                     artist: "Bông DSP".into(),
                     duration_ms: 3_000,
                     artwork_url: None,
+                    waveform_url: None,
                     permalink_url: format!("https://soundcloud.com/bong/deck-{id}"),
                     transcodings: vec![Transcoding {
                         url: format!("http://{addr}/api/track_{id}"),
@@ -2328,6 +2901,7 @@ mod tests {
                 artist: "Bông".into(),
                 duration_ms: 3_000,
                 artwork_url: None,
+                waveform_url: None,
                 permalink_url: "https://soundcloud.com/bong/1".into(),
                 transcodings: vec![Transcoding {
                     url: format!("http://{addr}/api/track_1"),
@@ -2343,6 +2917,7 @@ mod tests {
                 artist: "Bông".into(),
                 duration_ms: 3_000,
                 artwork_url: None,
+                waveform_url: None,
                 permalink_url: "https://soundcloud.com/bong/2".into(),
                 transcodings: vec![Transcoding {
                     url: format!("http://{addr}/api/track_2"),
@@ -2357,7 +2932,7 @@ mod tests {
             let mut deck_a_ready = false;
             for _ in 0..80 {
                 let snap = engine.snapshot();
-                if !snap.is_buffering && snap.active_voices == 1 {
+                if !snap.is_buffering && snap.active_voices == 1 && snap.position_ms >= 40 {
                     deck_a_ready = true;
                     break;
                 }
@@ -2371,6 +2946,20 @@ mod tests {
 
             let mid_snap = engine.snapshot();
             assert!(mid_snap.is_buffering, "Deck B must still be buffering");
+            assert_eq!(
+                mid_snap.active_track.as_ref().map(|t| t.id),
+                Some(1),
+                "active_track must remain outgoing Deck A during PreparingIncoming"
+            );
+            assert_eq!(
+                mid_snap.loading_track.as_ref().map(|t| t.id),
+                Some(2),
+                "loading_track must carry incoming Deck B during PreparingIncoming"
+            );
+            assert!(
+                mid_snap.position_ms > 0,
+                "position_ms must keep tracking outgoing Deck A instead of snapping to 00:00"
+            );
             assert_eq!(
                 mid_snap.active_voices, 1,
                 "Deck A must remain active (1 voice) while Deck B fetches"
@@ -2392,6 +2981,8 @@ mod tests {
             for _ in 0..80 {
                 let snap = engine.snapshot();
                 if !snap.is_buffering && snap.confirmed_generation_id == 2 && snap.active_voices >= 2 {
+                    assert_eq!(snap.active_track.as_ref().map(|t| t.id), Some(2));
+                    assert!(snap.loading_track.is_none());
                     overlapped = true;
                     break;
                 }
@@ -2418,5 +3009,806 @@ mod tests {
             assert!(mem.working_set_mb >= mem.private_working_set_mb);
             assert!(mem.private_commit_mb > 0.0);
         }
+    }
+
+    #[test]
+    fn automix_params_respect_user_slider_on_manual_and_auto_transitions() {
+        // Manual switch with Auto-Mix slider = 0 -> 20ms anti-click floor, Smooth
+        let p0 = compute_automix_params(
+            TransitionKind::ManualSwitch,
+            false,
+            0,
+            CrossfadeStyle::BassSwap,
+        );
+        assert_eq!(p0.crossfade_ms, MICRO_RAMP_MS);
+        assert_eq!(p0.style, CrossfadeStyle::Smooth);
+
+        // Manual switch with 1500ms -> full 1500ms preserving requested CrossfadeStyle
+        let p1500 = compute_automix_params(
+            TransitionKind::ManualSwitch,
+            false,
+            1500,
+            CrossfadeStyle::BassSwap,
+        );
+        assert_eq!(p1500.crossfade_ms, 1500);
+        assert_eq!(p1500.style, CrossfadeStyle::BassSwap);
+
+        // Manual switch with 3500ms -> full 3500ms (since MANUAL_SWITCH_MAX_MS == 4000ms)
+        let p3500 = compute_automix_params(
+            TransitionKind::ManualSwitch,
+            false,
+            3500,
+            CrossfadeStyle::Linear,
+        );
+        assert_eq!(p3500.crossfade_ms, 3500);
+        assert_eq!(MANUAL_SWITCH_MAX_MS, 4_000);
+        assert_eq!(p3500.style, CrossfadeStyle::Linear);
+
+        // Manual switch with 7500ms -> capped cleanly at MANUAL_SWITCH_MAX_MS (4000ms)
+        let p7500 = compute_automix_params(
+            TransitionKind::ManualSwitch,
+            false,
+            7500,
+            CrossfadeStyle::Smooth,
+        );
+        assert_eq!(p7500.crossfade_ms, MANUAL_SWITCH_MAX_MS);
+        assert_eq!(p7500.style, CrossfadeStyle::Smooth);
+
+        // Rapid consecutive skip (< 600ms) -> snappy 250ms, Smooth
+        let prapid = compute_automix_params(
+            TransitionKind::ManualSwitch,
+            true,
+            6000,
+            CrossfadeStyle::BassSwap,
+        );
+        assert_eq!(prapid.crossfade_ms, RAPID_SKIP_CROSSFADE_MS);
+        assert_eq!(prapid.style, CrossfadeStyle::Smooth);
+
+        // Natural auto-advance -> full slider up to 8000ms, 0ms uses 20ms Smooth floor
+        let pauto = compute_automix_params(
+            TransitionKind::AutoAdvance,
+            false,
+            8000,
+            CrossfadeStyle::BassSwap,
+        );
+        assert_eq!(pauto.crossfade_ms, 8000);
+        assert_eq!(pauto.style, CrossfadeStyle::BassSwap);
+
+        let pauto_zero = compute_automix_params(
+            TransitionKind::AutoAdvance,
+            false,
+            0,
+            CrossfadeStyle::BassSwap,
+        );
+        assert_eq!(pauto_zero.crossfade_ms, MICRO_RAMP_MS);
+        assert_eq!(pauto_zero.style, CrossfadeStyle::Smooth);
+
+        // Seek -> 75ms crossfade, 110ms outgoing cancel delay, no loudness match
+        let pseek = compute_automix_params(
+            TransitionKind::Seek,
+            false,
+            3500,
+            CrossfadeStyle::BassSwap,
+        );
+        assert_eq!(pseek.crossfade_ms, 75);
+        assert_eq!(SEEK_CANCEL_DELAY_MS, 110);
+        assert_eq!(pseek.style, CrossfadeStyle::Smooth);
+        assert!(!pseek.loudness_match);
+    }
+
+    #[test]
+    fn backward_seek_holds_deck_a_uninterrupted_and_crossfades_75ms() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local test server");
+            let addr = listener.local_addr().expect("local addr");
+
+            let wav = Arc::new(make_test_wav_48k(0, 48_000 * 6, 440.0));
+            let srv_cancel = CancellationToken::new();
+            let srv_cancel_bg = srv_cancel.clone();
+            let wav_c = Arc::clone(&wav);
+
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    let wav_c = Arc::clone(&wav_c);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let req_str = String::from_utf8_lossy(&buf[..n]);
+                            let path = req_str
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if path.starts_with("/api/seek") {
+                                let body = format!(r#"{{"url":"http://{addr}/media/seek.wav"}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if path.starts_with("/media/seek.wav") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\n\r\n",
+                                    wav_c.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&wav_c).await;
+                            } else {
+                                let _ = sock
+                                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("in-memory db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed client_id");
+            let sc = ScClient::new(db.clone()).expect("sc client");
+            let engine =
+                AudioEngine::new_headless_for_test(sc, db, tokio::runtime::Handle::current(), 48_000);
+
+            let track = Track {
+                id: 777,
+                title: "Backward Seek Track".into(),
+                artist: "Bông".into(),
+                duration_ms: 6_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: "https://soundcloud.com/bong/seek".into(),
+                transcodings: vec![Transcoding {
+                    url: format!("http://{addr}/api/seek"),
+                    protocol: StreamProtocol::Progressive,
+                    mime_type: "audio/wav".into(),
+                    quality: "sq".into(),
+                    snipped: false,
+                }],
+            };
+
+            engine.play_track_now(track);
+            let mut ready = false;
+            for _ in 0..80 {
+                let s = engine.snapshot();
+                if !s.is_buffering && s.active_voices == 1 && s.position_ms >= 200 {
+                    ready = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(ready, "initial playback failed to advance");
+
+            // Seek forward first to 3000ms, then seek BACKWARD to 500ms.
+            engine.seek(3_000);
+            for _ in 0..80 {
+                let s = engine.snapshot();
+                if !s.is_buffering && s.confirmed_generation_id >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+
+            engine.seek(500);
+            let mut saw_seek_overlap = false;
+            let mut settled = false;
+            for _ in 0..100 {
+                let s = engine.snapshot();
+                if s.is_crossfading && s.active_voices >= 2 {
+                    saw_seek_overlap = true;
+                }
+                if !s.is_buffering && s.confirmed_generation_id >= 3 && s.active_voices == 1 {
+                    settled = true;
+                    assert!(
+                        s.position_ms >= 450 && s.position_ms < 2_000,
+                        "backward seek landed at unexpected position: {} ms",
+                        s.position_ms
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(12)).await;
+            }
+            assert!(
+                settled,
+                "backward seek did not settle cleanly without truncation"
+            );
+            let _ = saw_seek_overlap;
+
+            srv_cancel.cancel();
+        });
+    }
+
+    #[test]
+    fn set_queue_and_play_matching_active_track_updates_queue_without_restarting() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local test server");
+            let addr = listener.local_addr().expect("local addr");
+
+            let wav = Arc::new(make_test_wav_48k(0, 48_000 * 3, 440.0));
+            let track1_api_hits = Arc::new(AtomicUsize::new(0));
+            let srv_cancel = CancellationToken::new();
+
+            let srv_cancel_bg = srv_cancel.clone();
+            let wav_c = Arc::clone(&wav);
+            let t1_hits_c = Arc::clone(&track1_api_hits);
+
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    let wav_c = Arc::clone(&wav_c);
+                    let t1_hits_c = Arc::clone(&t1_hits_c);
+
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let req_str = String::from_utf8_lossy(&buf[..n]);
+                            let path = req_str
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if let Some(rest) = path.strip_prefix("/api/track_") {
+                                let id_str = rest.split('?').next().unwrap_or("1");
+                                if id_str == "1" {
+                                    t1_hits_c.fetch_add(1, Ordering::SeqCst);
+                                }
+                                let body =
+                                    format!(r#"{{"url":"http://{addr}/media/track_{id_str}.wav"}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if path.starts_with("/media/track_") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                                    wav_c.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&wav_c).await;
+                            } else {
+                                let _ = sock
+                                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("in-memory db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed client_id");
+            let sc = ScClient::new(db.clone()).expect("sc client");
+            let engine =
+                AudioEngine::new_headless_for_test(sc, db, tokio::runtime::Handle::current(), 48_000);
+            engine.set_crossfade_ms(600);
+
+            let make_track = |id: u64| Track {
+                id,
+                title: format!("Track {id}"),
+                artist: "Bông".into(),
+                duration_ms: 3_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: format!("https://soundcloud.com/bong/{id}"),
+                transcodings: vec![Transcoding {
+                    url: format!("http://{addr}/api/track_{id}"),
+                    protocol: StreamProtocol::Progressive,
+                    mime_type: "audio/wav".into(),
+                    quality: "sq".into(),
+                    snipped: false,
+                }],
+            };
+
+            let t1 = make_track(1);
+            let t2 = make_track(2);
+            let t3 = make_track(3);
+
+            engine.set_queue_and_play(vec![t1.clone(), t2], 0);
+            let mut started = false;
+            for _ in 0..80 {
+                let snap = engine.snapshot();
+                if !snap.is_buffering && snap.confirmed_generation_id == 1 && snap.active_voices == 1
+                {
+                    started = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(started, "Track 1 failed to start");
+
+            // Replace queue with [T1, T3] at index 0 -> must NOT restart Track 1!
+            engine.set_queue_and_play(vec![t1, t3], 0);
+            let snap_after = engine.snapshot();
+            assert_eq!(snap_after.generation_id, 1);
+            assert_eq!(snap_after.confirmed_generation_id, 1);
+            assert_eq!(snap_after.active_voices, 1);
+            assert_eq!(
+                snap_after.queue.iter().map(|t| t.id).collect::<Vec<_>>(),
+                vec![1, 3]
+            );
+            assert_eq!(snap_after.queue_index, Some(0));
+            assert_eq!(track1_api_hits.load(Ordering::SeqCst), 1);
+
+            // Deck B must automatically re-arm Track 3
+            let mut armed_t3 = false;
+            for _ in 0..80 {
+                if engine.snapshot().next_ready {
+                    armed_t3 = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(armed_t3, "Deck B should arm new next track T3 after in-place queue update");
+
+            srv_cancel.cancel();
+        });
+    }
+
+    #[test]
+    fn auto_radio_related_tracks_dedup_and_queue_extension() {
+        let make_plain_track = |id: u64| Track {
+            id,
+            title: format!("Track {id}"),
+            artist: "Bông".into(),
+            duration_ms: 3_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: format!("https://soundcloud.com/bong/{id}"),
+            transcodings: Vec::new(),
+        };
+
+        // 1. Unit dedup check against queue, recent history, and duplicate response items
+        let related = vec![
+            make_plain_track(1),
+            make_plain_track(2),
+            make_plain_track(3),
+            make_plain_track(3),
+            make_plain_track(4),
+        ];
+        let queue = vec![make_plain_track(1)];
+        let history: HashSet<u64> = [2].into_iter().collect();
+        let filtered = filter_new_related_tracks(related, &queue, &history);
+        assert_eq!(
+            filtered.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+
+        // 2. End-to-end headless AudioEngine auto-radio queue extension + Deck B auto-arm
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local test server");
+            let addr = listener.local_addr().expect("local addr");
+
+            let wav = Arc::new(make_test_wav_48k(0, 48_000 * 3, 440.0));
+            let srv_cancel = CancellationToken::new();
+            let srv_cancel_bg = srv_cancel.clone();
+            let wav_c = Arc::clone(&wav);
+
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    let wav_c = Arc::clone(&wav_c);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let req_str = String::from_utf8_lossy(&buf[..n]);
+                            let path = req_str
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if path.starts_with("/tracks/1/related") {
+                                let body = format!(
+                                    r#"{{
+                                        "collection": [
+                                            {{
+                                                "id": 1,
+                                                "title": "Seed Duplicate",
+                                                "user": {{ "id": 9, "username": "Bông" }},
+                                                "duration": 3000,
+                                                "media": {{ "transcodings": [{{ "url": "http://{addr}/api/track_1", "snipped": false, "quality": "sq", "format": {{ "protocol": "progressive", "mime_type": "audio/wav" }} }}] }}
+                                            }},
+                                            {{
+                                                "id": 99,
+                                                "title": "History Duplicate",
+                                                "user": {{ "id": 9, "username": "Bông" }},
+                                                "duration": 3000,
+                                                "media": {{ "transcodings": [{{ "url": "http://{addr}/api/track_99", "snipped": false, "quality": "sq", "format": {{ "protocol": "progressive", "mime_type": "audio/wav" }} }}] }}
+                                            }},
+                                            {{
+                                                "id": 10,
+                                                "title": "Related Ten",
+                                                "user": {{ "id": 9, "username": "Bông" }},
+                                                "duration": 3000,
+                                                "media": {{ "transcodings": [{{ "url": "http://{addr}/api/track_10", "snipped": false, "quality": "sq", "format": {{ "protocol": "progressive", "mime_type": "audio/wav" }} }}] }}
+                                            }},
+                                            {{
+                                                "id": 10,
+                                                "title": "Related Ten Again",
+                                                "user": {{ "id": 9, "username": "Bông" }},
+                                                "duration": 3000,
+                                                "media": {{ "transcodings": [{{ "url": "http://{addr}/api/track_10", "snipped": false, "quality": "sq", "format": {{ "protocol": "progressive", "mime_type": "audio/wav" }} }}] }}
+                                            }}
+                                        ]
+                                    }}"#
+                                );
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if let Some(rest) = path.strip_prefix("/api/track_") {
+                                let id_str = rest.split('?').next().unwrap_or("1");
+                                let body =
+                                    format!(r#"{{"url":"http://{addr}/media/track_{id_str}.wav"}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if path.starts_with("/media/track_") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                                    wav_c.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&wav_c).await;
+                            } else {
+                                let _ = sock
+                                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("in-memory db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed client_id");
+            db.record_play(&make_plain_track(99))
+                .expect("seed recent history");
+
+            let sc = ScClient::new_with_api_base(db.clone(), format!("http://{addr}"))
+                .expect("sc client");
+            let engine =
+                AudioEngine::new_headless_for_test(sc, db, tokio::runtime::Handle::current(), 48_000);
+            engine.set_crossfade_ms(600);
+            engine.set_auto_radio_enabled(true);
+
+            let seed = Track {
+                id: 1,
+                title: "Seed Track".into(),
+                artist: "Bông".into(),
+                duration_ms: 3_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: "https://soundcloud.com/bong/1".into(),
+                transcodings: vec![Transcoding {
+                    url: format!("http://{addr}/api/track_1"),
+                    protocol: StreamProtocol::Progressive,
+                    mime_type: "audio/wav".into(),
+                    quality: "sq".into(),
+                    snipped: false,
+                }],
+            };
+
+            engine.play_track_now(seed);
+            let mut radio_armed = false;
+            for _ in 0..100 {
+                let snap = engine.snapshot();
+                if snap.queue.len() == 2 && snap.next_ready {
+                    assert_eq!(
+                        snap.queue.iter().map(|t| t.id).collect::<Vec<_>>(),
+                        vec![1, 10]
+                    );
+                    radio_armed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                radio_armed,
+                "auto-radio should append deduped related track 10 and arm Deck B"
+            );
+
+            srv_cancel.cancel();
+        });
+    }
+
+    #[test]
+    fn repeat_mode_all_wraps_and_one_replays_while_manual_next_advances() {
+        // 1. Pure queue index resolution matrix across Off / All / One for manual vs auto-advance.
+        assert_eq!(resolve_next_queue_index(3, Some(2), RepeatMode::Off, false), None);
+        assert_eq!(resolve_next_queue_index(3, Some(2), RepeatMode::Off, true), None);
+        assert_eq!(resolve_next_queue_index(3, Some(2), RepeatMode::All, false), Some(0));
+        assert_eq!(resolve_next_queue_index(3, Some(2), RepeatMode::All, true), Some(0));
+        assert_eq!(resolve_next_queue_index(3, Some(1), RepeatMode::One, false), Some(1));
+        assert_eq!(resolve_next_queue_index(3, Some(1), RepeatMode::One, true), Some(2));
+        assert_eq!(resolve_next_queue_index(3, Some(2), RepeatMode::One, true), None);
+
+        // 2. End-to-end headless AudioEngine repeat wrap + replay + persistence.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local test server");
+            let addr = listener.local_addr().expect("local addr");
+            let short_wav = Arc::new(make_test_wav_48k(0, 14_400, 440.0)); // 300ms
+            let srv_cancel = CancellationToken::new();
+            let srv_cancel_bg = srv_cancel.clone();
+            let wav_c = Arc::clone(&short_wav);
+
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    let wav_c = Arc::clone(&wav_c);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let req_str = String::from_utf8_lossy(&buf[..n]);
+                            let path = req_str
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if let Some(rest) = path.strip_prefix("/api/track_") {
+                                let id_str = rest.split('?').next().unwrap_or("1");
+                                let body = format!(r#"{{"url":"http://{addr}/media/track_{id_str}.wav"}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if path.starts_with("/media/track_") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                                    wav_c.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&wav_c).await;
+                            } else {
+                                let _ = sock
+                                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("in-memory db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed client_id");
+            let sc = ScClient::new(db.clone()).expect("sc client");
+            let engine = AudioEngine::new_headless_for_test(
+                sc,
+                db.clone(),
+                tokio::runtime::Handle::current(),
+                48_000,
+            );
+            engine.set_crossfade_ms(20);
+            engine.set_crossfade_style(CrossfadeStyle::Linear);
+
+            let make_track = |id: u64| Track {
+                id,
+                title: format!("Repeat {id}"),
+                artist: "Bông".into(),
+                duration_ms: 300,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: format!("https://soundcloud.com/bong/rep-{id}"),
+                transcodings: vec![Transcoding {
+                    url: format!("http://{addr}/api/track_{id}"),
+                    protocol: StreamProtocol::Progressive,
+                    mime_type: "audio/wav".into(),
+                    quality: "sq".into(),
+                    snipped: false,
+                }],
+            };
+
+            assert_eq!(engine.toggle_repeat_mode(), RepeatMode::All);
+            assert_eq!(db.get_repeat_mode().unwrap(), RepeatMode::All);
+            assert_eq!(db.get_crossfade_style().unwrap(), CrossfadeStyle::Linear);
+
+            engine.set_queue_and_play(vec![make_track(1), make_track(2)], 1);
+
+            // RepeatMode::All at index 1 should prefetch index 0 and wrap naturally back to track 1.
+            let mut wrapped = false;
+            for _ in 0..80 {
+                let s = engine.snapshot();
+                if s.queue_index == Some(0) && s.active_track.as_ref().map(|t| t.id) == Some(1) {
+                    wrapped = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(wrapped, "RepeatMode::All did not wrap from end of queue to index 0");
+
+            // Switch to RepeatMode::One -> natural end replays track 1 (generation increments, stays at idx 0).
+            assert_eq!(engine.toggle_repeat_mode(), RepeatMode::One);
+            let gen_before_replay = engine.snapshot().confirmed_generation_id;
+            let mut replayed = false;
+            for _ in 0..80 {
+                let s = engine.snapshot();
+                if s.confirmed_generation_id > gen_before_replay
+                    && s.queue_index == Some(0)
+                    && s.active_track.as_ref().map(|t| t.id) == Some(1)
+                {
+                    replayed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(replayed, "RepeatMode::One failed to replay current track seamlessly");
+
+            // Manual Next still advances to track 2 even when RepeatMode::One is active.
+            engine.next();
+            let mut advanced = false;
+            for _ in 0..40 {
+                let s = engine.snapshot();
+                if s.queue_index == Some(1) && s.active_track.as_ref().map(|t| t.id) == Some(2) {
+                    advanced = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(advanced, "manual Next should advance even in RepeatMode::One");
+
+            srv_cancel.cancel();
+        });
+    }
+
+    #[test]
+    fn shuffle_deterministically_reorders_upcoming_and_restores_original_order() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+
+        rt.block_on(async {
+            let db = Db::open_in_memory().expect("in-memory db");
+            let sc = ScClient::new(db.clone()).expect("sc client");
+            let engine = AudioEngine::new_headless_for_test(
+                sc,
+                db.clone(),
+                tokio::runtime::Handle::current(),
+                48_000,
+            );
+
+            let tracks: Vec<Track> = (1..=8u64)
+                .map(|id| Track {
+                    id,
+                    title: format!("Shuffle {id}"),
+                    artist: "Bông".into(),
+                    duration_ms: 60_000,
+                    artwork_url: None,
+                    waveform_url: None,
+                    permalink_url: format!("https://soundcloud.com/bong/shuf-{id}"),
+                    transcodings: Vec::new(),
+                })
+                .collect();
+
+            engine.set_queue_and_play(tracks, 2); // Currently on track 3 (index 2)
+            engine.set_shuffle_enabled(true);
+            assert!(db.get_shuffle_enabled().unwrap());
+
+            let snap_shuf = engine.snapshot();
+            assert!(snap_shuf.shuffle_enabled);
+            assert_eq!(snap_shuf.queue_index, Some(2));
+            assert_eq!(snap_shuf.queue[..3].iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+            let upcoming: Vec<u64> = snap_shuf.queue[3..].iter().map(|t| t.id).collect();
+            assert_ne!(upcoming, vec![4, 5, 6, 7, 8]);
+            let mut sorted_upcoming = upcoming.clone();
+            sorted_upcoming.sort_unstable();
+            assert_eq!(sorted_upcoming, vec![4, 5, 6, 7, 8]);
+
+            // Deterministic: re-enabling on same original queue produces identical shuffle order.
+            engine.set_shuffle_enabled(false);
+            let snap_restored = engine.snapshot();
+            assert!(!snap_restored.shuffle_enabled);
+            assert_eq!(
+                snap_restored.queue.iter().map(|t| t.id).collect::<Vec<_>>(),
+                vec![1, 2, 3, 4, 5, 6, 7, 8]
+            );
+            assert_eq!(snap_restored.queue_index, Some(2));
+
+            engine.set_shuffle_enabled(true);
+            let snap_shuf2 = engine.snapshot();
+            assert_eq!(
+                snap_shuf2.queue[3..].iter().map(|t| t.id).collect::<Vec<_>>(),
+                upcoming
+            );
+
+            // Simulate advancing to shuffled index 4, then turning shuffle off -> restores order and maps queue_index!
+            let playing_id_at_4 = snap_shuf2.queue[4].id;
+            {
+                let mut st = engine.inner.state.lock().expect("state lock");
+                st.snapshot.queue_index = Some(4);
+                st.snapshot.active_track = Some(snap_shuf2.queue[4].clone());
+            }
+            engine.set_shuffle_enabled(false);
+            assert!(!db.get_shuffle_enabled().unwrap());
+            let snap_final = engine.snapshot();
+            assert_eq!(
+                snap_final.queue.iter().map(|t| t.id).collect::<Vec<_>>(),
+                vec![1, 2, 3, 4, 5, 6, 7, 8]
+            );
+            let expected_idx = (playing_id_at_4 - 1) as usize;
+            assert_eq!(snap_final.queue_index, Some(expected_idx));
+        });
     }
 }

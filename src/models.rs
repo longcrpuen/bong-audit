@@ -23,6 +23,8 @@ pub struct Track {
     pub artist: String,
     pub duration_ms: u64,
     pub artwork_url: Option<String>,
+    #[serde(default)]
+    pub waveform_url: Option<String>,
     pub permalink_url: String,
     pub transcodings: Vec<Transcoding>,
 }
@@ -44,10 +46,31 @@ pub enum ResolvedResource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlaylistSummary {
+pub struct LocalPlaylistSummary {
     pub id: i64,
     pub name: String,
     pub track_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtistSummary {
+    pub id: u64,
+    pub username: String,
+    pub avatar_url: Option<String>,
+    pub permalink_url: String,
+    pub followers_count: u64,
+    pub track_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistSummary {
+    pub id: u64,
+    pub title: String,
+    pub creator: String,
+    pub artwork_url: Option<String>,
+    pub permalink_url: String,
+    pub track_count: u64,
+    pub is_album: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +81,26 @@ pub struct PlayHistoryEntry {
     pub artist: String,
     pub duration_ms: u64,
     pub permalink_url: String,
+    pub artwork_url: Option<String>,
+    pub waveform_url: Option<String>,
+    pub transcodings: Vec<Transcoding>,
     pub played_at: i64,
+}
+
+impl PlayHistoryEntry {
+    /// Converts this persisted history entry into a directly playable `Track`.
+    pub fn to_track(&self) -> Track {
+        Track {
+            id: self.track_id,
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            duration_ms: self.duration_ms,
+            artwork_url: self.artwork_url.clone(),
+            waveform_url: self.waveform_url.clone(),
+            permalink_url: self.permalink_url.clone(),
+            transcodings: self.transcodings.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +109,124 @@ pub struct StreamInfo {
     pub protocol: StreamProtocol,
     pub mime_type: String,
     pub is_preview: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossfadeStyle {
+    Linear,
+    #[default]
+    Smooth,
+    BassSwap,
+}
+
+impl CrossfadeStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::Smooth => "smooth",
+            Self::BassSwap => "bass_swap",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "linear" => Some(Self::Linear),
+            "smooth" => Some(Self::Smooth),
+            "bass_swap" | "bassswap" | "bass-swap" => Some(Self::BassSwap),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::All => "all",
+            Self::One => "one",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "all" => Some(Self::All),
+            "one" => Some(Self::One),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnifiedSearchResults {
+    pub top_track: Option<Track>,
+    pub tracks: Vec<Track>,
+    pub artists: Vec<ArtistSummary>,
+    pub playlists: Vec<PlaylistSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExploreVibe {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub query: &'static str,
+}
+
+pub const EXPLORE_VIBES: &[ExploreVibe] = &[
+    ExploreVibe {
+        id: "remix_vinahouse",
+        label: "Remix & Vinahouse",
+        query: "vinahouse remix vietnam",
+    },
+    ExploreVibe {
+        id: "rap_hiphop",
+        label: "Rap & Hip-Hop",
+        query: "rap viet hip hop",
+    },
+    ExploreVibe {
+        id: "chill_lofi",
+        label: "Chill & Lofi",
+        query: "lofi chill viet",
+    },
+    ExploreVibe {
+        id: "ballad_viet",
+        label: "Ballad Việt",
+        query: "nhac viet ballad acoustic",
+    },
+    ExploreVibe {
+        id: "edm_house",
+        label: "EDM & House",
+        query: "edm house melodic",
+    },
+    ExploreVibe {
+        id: "late_night",
+        label: "Đêm khuya",
+        query: "nhac buon dem khuya chill",
+    },
+];
+
+impl ExploreVibe {
+    pub fn presets() -> &'static [ExploreVibe] {
+        EXPLORE_VIBES
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

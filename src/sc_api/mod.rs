@@ -1,7 +1,7 @@
 pub mod client_id;
 pub mod stream;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,11 +9,18 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use crate::db::{Db, DbError};
-use crate::models::{HlsSegment, ResolvedResource, StreamInfo, StreamProtocol, Track, Transcoding};
+use crate::models::{
+    ArtistSummary, HlsSegment, PlaylistSummary, ResolvedResource, StreamInfo, StreamProtocol,
+    Track, Transcoding, UnifiedSearchResults,
+};
 
 pub const CLIENT_ID_TTL_SECS: i64 = 86_400;
+
+/// Alias for [`ScClient`] matching SoundCloud API v2 client naming.
+pub type SoundCloudClient = ScClient;
 
 const API_BASE: &str = "https://api-v2.soundcloud.com";
 const SOUNDCLOUD_HOME_URL: &str = "https://soundcloud.com";
@@ -44,12 +51,25 @@ pub enum ScError {
 pub struct ScClient {
     http: reqwest::Client,
     db: Db,
+    api_base: String,
     client_id: Arc<RwLock<Option<String>>>,
     refresh_lock: Arc<Mutex<()>>,
 }
 
 impl ScClient {
     pub fn new(db: Db) -> Result<Self, ScError> {
+        Self::new_with_base(db, API_BASE.to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_api_base(
+        db: Db,
+        api_base: impl Into<String>,
+    ) -> Result<Self, ScError> {
+        Self::new_with_base(db, api_base.into())
+    }
+
+    fn new_with_base(db: Db, api_base: String) -> Result<Self, ScError> {
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .connect_timeout(Duration::from_secs(15))
@@ -63,6 +83,7 @@ impl ScClient {
         Ok(Self {
             http,
             db,
+            api_base,
             client_id: Arc::new(RwLock::new(None)),
             refresh_lock: Arc::new(Mutex::new(())),
         })
@@ -223,7 +244,7 @@ impl ScClient {
         cancel: &CancellationToken,
     ) -> Result<Vec<Track>, ScError> {
         let limit_str = limit.clamp(1, 200).to_string();
-        let endpoint = format!("{API_BASE}/search/tracks");
+        let endpoint = format!("{}/search/tracks", self.api_base);
         let resp: ApiTrackCollection = self
             .request_json_with_refresh(&endpoint, &[("q", query), ("limit", &limit_str)], cancel)
             .await?;
@@ -233,6 +254,325 @@ impl ScClient {
             .into_iter()
             .filter_map(ApiTrack::into_track)
             .collect())
+    }
+
+    pub async fn search_users(
+        &self,
+        query: &str,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ArtistSummary>, ScError> {
+        let limit_str = limit.clamp(1, 200).to_string();
+        let endpoint = format!("{}/search/users", self.api_base);
+        let resp: ApiUserCollection = self
+            .request_json_with_refresh(&endpoint, &[("q", query), ("limit", &limit_str)], cancel)
+            .await?;
+
+        Ok(resp
+            .collection
+            .into_iter()
+            .filter_map(ApiUser::into_artist_summary)
+            .collect())
+    }
+
+    pub async fn search_playlists(
+        &self,
+        query: &str,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<PlaylistSummary>, ScError> {
+        let limit_str = limit.clamp(1, 200).to_string();
+        let endpoint = format!("{}/search/playlists", self.api_base);
+        let resp: ApiPlaylistCollection = self
+            .request_json_with_refresh(&endpoint, &[("q", query), ("limit", &limit_str)], cancel)
+            .await?;
+
+        Ok(resp
+            .collection
+            .into_iter()
+            .filter_map(ApiPlaylist::into_playlist_summary)
+            .collect())
+    }
+
+    pub async fn fetch_related_tracks(
+        &self,
+        track_id: u64,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Track>, ScError> {
+        let limit_str = limit.clamp(1, 50).to_string();
+        let endpoint = format!("{}/tracks/{track_id}/related", self.api_base);
+        let resp: ApiTrackCollection = self
+            .request_json_with_refresh(&endpoint, &[("limit", &limit_str)], cancel)
+            .await?;
+
+        Ok(resp
+            .collection
+            .into_iter()
+            .filter_map(ApiTrack::into_track)
+            .collect())
+    }
+
+    /// Runs `search_tracks`, `search_users`, and `search_playlists` concurrently via `tokio::join!`,
+    /// degrading gracefully if a subset of endpoints fail.
+    pub async fn search_all(
+        &self,
+        query: &str,
+        cancel: &CancellationToken,
+    ) -> Result<UnifiedSearchResults, ScError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(UnifiedSearchResults::default());
+        }
+        if cancel.is_cancelled() {
+            return Err(ScError::Cancelled);
+        }
+
+        // Pre-resolve client_id once before fanning out concurrent search requests.
+        let _ = self.get_client_id(cancel).await?;
+
+        let (tracks_res, artists_res, playlists_res) = tokio::join!(
+            self.search_tracks(trimmed, 25, cancel),
+            self.search_users(trimmed, 10, cancel),
+            self.search_playlists(trimmed, 10, cancel),
+        );
+
+        if cancel.is_cancelled()
+            || matches!(tracks_res, Err(ScError::Cancelled))
+            || matches!(artists_res, Err(ScError::Cancelled))
+            || matches!(playlists_res, Err(ScError::Cancelled))
+        {
+            return Err(ScError::Cancelled);
+        }
+
+        if let (Err(err), Err(_), Err(_)) = (&tracks_res, &artists_res, &playlists_res) {
+            return Err(match tracks_res {
+                Err(e) => e,
+                Ok(_) => {
+                    warn!("unreachable state while collapsing search_all error: {err}");
+                    ScError::ClientIdDiscovery
+                }
+            });
+        }
+
+        let tracks = match tracks_res {
+            Ok(v) => v,
+            Err(err) => {
+                warn!("search_all tracks sub-call failed: {err}");
+                Vec::new()
+            }
+        };
+        let artists = match artists_res {
+            Ok(v) => v,
+            Err(err) => {
+                warn!("search_all users sub-call failed: {err}");
+                Vec::new()
+            }
+        };
+        let playlists = match playlists_res {
+            Ok(v) => v,
+            Err(err) => {
+                warn!("search_all playlists sub-call failed: {err}");
+                Vec::new()
+            }
+        };
+
+        let top_track = tracks.first().cloned();
+        Ok(UnifiedSearchResults {
+            top_track,
+            tracks,
+            artists,
+            playlists,
+        })
+    }
+
+    /// Fetches curated Explore vibe tracks via SoundCloud track search, deduplicated by track ID.
+    pub async fn fetch_vibe_tracks(
+        &self,
+        vibe_query: &str,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Track>, ScError> {
+        let trimmed = vibe_query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let tracks = self
+            .search_tracks(trimmed, limit.clamp(1, 50), cancel)
+            .await?;
+        let mut seen = HashSet::with_capacity(tracks.len());
+        let mut deduped = Vec::with_capacity(limit.min(tracks.len()));
+        for track in tracks {
+            if seen.insert(track.id) {
+                deduped.push(track);
+                if deduped.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(deduped)
+    }
+
+    /// Pulls deduplicated `/tracks/{id}/related` recommendations from up to 2 recent seed tracks.
+    pub async fn fetch_home_recommendations(
+        &self,
+        seed_track_ids: &[u64],
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Track>, ScError> {
+        if seed_track_ids.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        if cancel.is_cancelled() {
+            return Err(ScError::Cancelled);
+        }
+
+        let mut seeds = Vec::with_capacity(2);
+        let mut seen_seeds = HashSet::new();
+        for &id in seed_track_ids {
+            if seen_seeds.insert(id) {
+                seeds.push(id);
+                if seeds.len() == 2 {
+                    break;
+                }
+            }
+        }
+
+        let _ = self.get_client_id(cancel).await?;
+        let per_seed = limit.clamp(1, 50);
+
+        let lists: Vec<Vec<Track>> = if seeds.len() == 1 {
+            vec![self.fetch_related_tracks(seeds[0], per_seed, cancel).await?]
+        } else {
+            let (r0, r1) = tokio::join!(
+                self.fetch_related_tracks(seeds[0], per_seed, cancel),
+                self.fetch_related_tracks(seeds[1], per_seed, cancel),
+            );
+            if cancel.is_cancelled()
+                || matches!(r0, Err(ScError::Cancelled))
+                || matches!(r1, Err(ScError::Cancelled))
+            {
+                return Err(ScError::Cancelled);
+            }
+            match (r0, r1) {
+                (Ok(a), Ok(b)) => vec![a, b],
+                (Ok(a), Err(err)) => {
+                    warn!("home recommendations seed {} failed: {err}", seeds[1]);
+                    vec![a]
+                }
+                (Err(err), Ok(b)) => {
+                    warn!("home recommendations seed {} failed: {err}", seeds[0]);
+                    vec![b]
+                }
+                (Err(err), Err(_)) => return Err(err),
+            }
+        };
+
+        let mut seen: HashSet<u64> = seed_track_ids.iter().copied().collect();
+        let mut out = Vec::with_capacity(limit);
+        let max_len = lists.iter().map(Vec::len).max().unwrap_or(0);
+        'outer: for i in 0..max_len {
+            for list in &lists {
+                if let Some(track) = list.get(i) {
+                    if seen.insert(track.id) {
+                        out.push(track.clone());
+                        if out.len() >= limit {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetches hydrated `Track` metadata in batches of 50 via `GET /tracks?ids=...`.
+    pub async fn fetch_tracks_by_ids(
+        &self,
+        ids: &[u64],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Track>, ScError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if cancel.is_cancelled() {
+            return Err(ScError::Cancelled);
+        }
+
+        let mut seen = HashSet::with_capacity(ids.len());
+        let unique_ids: Vec<u64> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+
+        let _ = self.get_client_id(cancel).await?;
+        let endpoint = format!("{}/tracks", self.api_base);
+        let mut tracks = Vec::with_capacity(unique_ids.len());
+        for chunk in unique_ids.chunks(50) {
+            let ids_param = chunk
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let fetched: Vec<ApiTrack> = self
+                .request_json_with_refresh(&endpoint, &[("ids", &ids_param)], cancel)
+                .await?;
+            for api_track in fetched {
+                if let Some(track) = api_track.into_track() {
+                    tracks.push(track);
+                }
+            }
+        }
+        Ok(tracks)
+    }
+
+    pub async fn fetch_user_tracks(
+        &self,
+        user_id: u64,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Track>, ScError> {
+        let limit_str = limit.clamp(1, 200).to_string();
+        let endpoint = format!("{}/users/{user_id}/tracks", self.api_base);
+        let collection: ApiTrackCollection = self
+            .request_json_with_refresh(&endpoint, &[("limit", &limit_str)], cancel)
+            .await?;
+        Ok(collection
+            .collection
+            .into_iter()
+            .filter_map(ApiTrack::into_track)
+            .collect())
+    }
+
+    pub async fn fetch_playlist_tracks(
+        &self,
+        playlist_id: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Track>, ScError> {
+        let endpoint = format!("{}/playlists/{playlist_id}", self.api_base);
+        let playlist: ApiPlaylist = self.request_json_with_refresh(&endpoint, &[], cancel).await?;
+        self.hydrate_playlist_tracks(playlist.tracks, cancel).await
+    }
+
+    /// Fetches live search query autocomplete suggestions from SoundCloud API v2.
+    pub async fn search_suggestions(
+        &self,
+        query: &str,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<String>, ScError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_str = limit.clamp(1, 20).to_string();
+        let endpoint = format!("{}/search/queries", self.api_base);
+        let resp: ApiSearchQueryCollection = self
+            .request_json_with_refresh(
+                &endpoint,
+                &[("q", trimmed), ("limit", &limit_str), ("offset", "0")],
+                cancel,
+            )
+            .await?;
+
+        Ok(collect_suggestions(resp, limit))
     }
 
     pub async fn resolve_url(
@@ -245,7 +585,7 @@ impl ScClient {
             return Err(ScError::InvalidUrl);
         }
 
-        let endpoint = format!("{API_BASE}/resolve");
+        let endpoint = format!("{}/resolve", self.api_base);
         let value: serde_json::Value = self
             .request_json_with_refresh(&endpoint, &[("url", parsed.as_str())], cancel)
             .await?;
@@ -279,15 +619,7 @@ impl ScClient {
             }
             "user" => {
                 let user: ApiUser = serde_json::from_value(value)?;
-                let tracks_endpoint = format!("{API_BASE}/users/{}/tracks", user.id);
-                let collection: ApiTrackCollection = self
-                    .request_json_with_refresh(&tracks_endpoint, &[("limit", "25")], cancel)
-                    .await?;
-                let tracks = collection
-                    .collection
-                    .into_iter()
-                    .filter_map(ApiTrack::into_track)
-                    .collect();
+                let tracks = self.fetch_user_tracks(user.id, 25, cancel).await?;
                 Ok(ResolvedResource::User {
                     id: user.id,
                     username: user.username.unwrap_or_default(),
@@ -315,21 +647,8 @@ impl ScClient {
 
         let mut hydrated_map: HashMap<u64, Track> = HashMap::new();
         if !stub_ids.is_empty() {
-            let endpoint = format!("{API_BASE}/tracks");
-            for chunk in stub_ids.chunks(50) {
-                let ids_param = chunk
-                    .iter()
-                    .map(u64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let fetched: Vec<ApiTrack> = self
-                    .request_json_with_refresh(&endpoint, &[("ids", &ids_param)], cancel)
-                    .await?;
-                for api_track in fetched {
-                    if let Some(track) = api_track.into_track() {
-                        hydrated_map.insert(track.id, track);
-                    }
-                }
+            for track in self.fetch_tracks_by_ids(&stub_ids, cancel).await? {
+                hydrated_map.insert(track.id, track);
             }
         }
 
@@ -440,6 +759,76 @@ impl ScClient {
     ) -> Result<Vec<HlsSegment>, ScError> {
         Ok(self.fetch_hls_playlist(m3u8_url, cancel).await?.segments)
     }
+
+    pub async fn fetch_waveform(
+        &self,
+        url: &str,
+        bars: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<f32>, ScError> {
+        let parsed = reqwest::Url::parse(url).map_err(|_| ScError::InvalidUrl)?;
+        let resp = self.send_get(parsed, cancel).await?;
+        let status = resp.status();
+        let bytes = read_bytes(resp, cancel).await?;
+        if !status.is_success() {
+            let msg = String::from_utf8_lossy(&bytes).into_owned();
+            return Err(ScError::ApiStatus(status.as_u16(), msg));
+        }
+        parse_and_downsample_waveform(&bytes, bars)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WaveformPayload {
+    #[serde(default)]
+    height: f32,
+    #[serde(default)]
+    samples: Vec<f32>,
+}
+
+/// Parses a SoundCloud waveform JSON payload and downsamples it into `bars`
+/// peak-weighted amplitudes clamped to `0.08..=1.0`.
+pub fn parse_and_downsample_waveform(bytes: &[u8], bars: usize) -> Result<Vec<f32>, ScError> {
+    let payload: WaveformPayload = serde_json::from_slice(bytes)?;
+    if bars == 0 || payload.samples.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let max_sample = payload
+        .samples
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .fold(0.0_f32, f32::max);
+    let denom = if payload.height.is_finite() && payload.height > 0.0 {
+        payload.height.max(max_sample)
+    } else {
+        max_sample.max(1.0)
+    };
+
+    let n = payload.samples.len();
+    let mut out = Vec::with_capacity(bars);
+    for i in 0..bars {
+        let start = (i * n) / bars;
+        let end = (((i + 1) * n) / bars).max(start + 1).min(n);
+        let slice = &payload.samples[start..end];
+        let mut peak = 0.0_f32;
+        let mut sum = 0.0_f32;
+        let mut count = 0usize;
+        for &raw in slice {
+            if raw.is_finite() {
+                let val = raw.max(0.0);
+                peak = peak.max(val);
+                sum += val;
+                count += 1;
+            }
+        }
+        let mean = if count > 0 { sum / count as f32 } else { 0.0 };
+        let blended = (0.65 * peak + 0.35 * mean) / denom;
+        out.push(blended.clamp(0.08, 1.0));
+    }
+
+    Ok(out)
 }
 
 fn build_url_with_client_id(
@@ -473,12 +862,89 @@ struct ApiTrackCollection {
 }
 
 #[derive(Debug, Deserialize)]
+struct ApiUserCollection {
+    #[serde(default)]
+    collection: Vec<ApiUser>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiPlaylistCollection {
+    #[serde(default)]
+    collection: Vec<ApiPlaylist>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiSearchQueryCollection {
+    #[serde(default)]
+    collection: Vec<ApiSearchQueryItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiSearchQueryItem {
+    #[serde(default)]
+    output: Option<String>,
+}
+
+fn collect_suggestions(resp: ApiSearchQueryCollection, limit: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(limit.min(resp.collection.len()));
+    for item in resp.collection {
+        let Some(raw) = item.output else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed)) {
+            continue;
+        }
+        out.push(trimmed.to_string());
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn parse_search_suggestions_json(
+    bytes: &[u8],
+    limit: usize,
+) -> Result<Vec<String>, ScError> {
+    let parsed: ApiSearchQueryCollection = serde_json::from_slice(bytes)?;
+    Ok(collect_suggestions(parsed, limit))
+}
+
+#[derive(Debug, Deserialize)]
 struct ApiUser {
     id: u64,
     #[serde(default)]
     username: Option<String>,
     #[serde(default)]
     avatar_url: Option<String>,
+    #[serde(default)]
+    permalink_url: Option<String>,
+    #[serde(default)]
+    followers_count: u64,
+    #[serde(default)]
+    track_count: u64,
+}
+
+impl ApiUser {
+    fn into_artist_summary(self) -> Option<ArtistSummary> {
+        let username = self.username?.trim().to_string();
+        if username.is_empty() {
+            return None;
+        }
+        Some(ArtistSummary {
+            id: self.id,
+            username,
+            avatar_url: self.avatar_url,
+            permalink_url: self.permalink_url.unwrap_or_default(),
+            followers_count: self.followers_count,
+            track_count: self.track_count,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -489,7 +955,48 @@ struct ApiPlaylist {
     #[serde(default)]
     user: Option<ApiUser>,
     #[serde(default)]
+    artwork_url: Option<String>,
+    #[serde(default)]
+    permalink_url: Option<String>,
+    #[serde(default)]
+    track_count: Option<u64>,
+    #[serde(default)]
+    is_album: bool,
+    #[serde(default)]
+    set_type: Option<String>,
+    #[serde(default)]
     tracks: Vec<ApiTrack>,
+}
+
+impl ApiPlaylist {
+    fn into_playlist_summary(self) -> Option<PlaylistSummary> {
+        let title = self.title.trim().to_string();
+        if title.is_empty() {
+            return None;
+        }
+        let first_track_art = self.tracks.iter().find_map(|t| t.artwork_url.clone());
+        let user_avatar = self.user.as_ref().and_then(|u| u.avatar_url.clone());
+        let creator = self
+            .user
+            .and_then(|u| u.username)
+            .unwrap_or_default();
+        let is_album = self.is_album
+            || self
+                .set_type
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("album"));
+        let track_count = self.track_count.unwrap_or(self.tracks.len() as u64);
+
+        Some(PlaylistSummary {
+            id: self.id,
+            title,
+            creator,
+            artwork_url: self.artwork_url.or(first_track_art).or(user_avatar),
+            permalink_url: self.permalink_url.unwrap_or_default(),
+            track_count,
+            is_album,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -505,6 +1012,8 @@ struct ApiTrack {
     full_duration: Option<u64>,
     #[serde(default)]
     artwork_url: Option<String>,
+    #[serde(default)]
+    waveform_url: Option<String>,
     #[serde(default)]
     permalink_url: Option<String>,
     #[serde(default)]
@@ -537,6 +1046,7 @@ impl ApiTrack {
             artist,
             duration_ms: self.duration.or(self.full_duration).unwrap_or(0),
             artwork_url: self.artwork_url.or(avatar_fallback),
+            waveform_url: self.waveform_url,
             permalink_url: self.permalink_url.unwrap_or_default(),
             transcodings,
         })
@@ -675,5 +1185,318 @@ mod tests {
         let t1 = iter.next().expect("second");
         assert_eq!(t1.id, 20);
         assert!(t1.into_track().is_none());
+    }
+
+    #[test]
+    fn parses_search_queries_suggestions_with_dedup_and_vietnamese() {
+        let json = r#"{
+            "collection": [
+                { "output": "  sơn tùng mtp  ", "query": "sơn tùng" },
+                { "output": "Sơn Tùng MTP" },
+                { "output": "" },
+                { "output": "   " },
+                { "output": "lofi chill beats" },
+                { "output": "đen vâu" },
+                { "output": "extra ignored item" }
+            ]
+        }"#
+        .as_bytes();
+
+        let parsed = parse_search_suggestions_json(json, 3).expect("valid suggestions JSON");
+        assert_eq!(
+            parsed,
+            vec![
+                "sơn tùng mtp".to_string(),
+                "lofi chill beats".to_string(),
+                "đen vâu".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_related_tracks_search_users_and_search_playlists_json() {
+        let related_json = r#"{
+            "collection": [
+                {
+                    "id": 401,
+                    "title": "Related Vibes",
+                    "user": { "id": 7, "username": "Vibe Maker", "avatar_url": "https://i1.sndcdn.com/av7.jpg" },
+                    "duration": 215000,
+                    "artwork_url": "https://i1.sndcdn.com/art401.jpg",
+                    "permalink_url": "https://soundcloud.com/vibemaker/related-vibes",
+                    "media": {
+                        "transcodings": [
+                            {
+                                "url": "https://api-v2.soundcloud.com/media/401",
+                                "snipped": false,
+                                "quality": "sq",
+                                "format": { "protocol": "progressive", "mime_type": "audio/mpeg" }
+                            }
+                        ]
+                    }
+                },
+                { "id": 402 }
+            ]
+        }"#;
+        let related: ApiTrackCollection =
+            serde_json::from_str(related_json).expect("related collection JSON");
+        let related_tracks: Vec<Track> = related
+            .collection
+            .into_iter()
+            .filter_map(ApiTrack::into_track)
+            .collect();
+        assert_eq!(related_tracks.len(), 1);
+        assert_eq!(related_tracks[0].id, 401);
+        assert_eq!(related_tracks[0].artist, "Vibe Maker");
+
+        let users_json = r#"{
+            "collection": [
+                {
+                    "id": 501,
+                    "username": "Sơn Tùng M-TP",
+                    "avatar_url": "https://i1.sndcdn.com/av501.jpg",
+                    "permalink_url": "https://soundcloud.com/sontungmtp",
+                    "followers_count": 1200000,
+                    "track_count": 42
+                },
+                { "id": 502, "username": "   " }
+            ]
+        }"#;
+        let users: ApiUserCollection =
+            serde_json::from_str(users_json).expect("users collection JSON");
+        let artists: Vec<ArtistSummary> = users
+            .collection
+            .into_iter()
+            .filter_map(ApiUser::into_artist_summary)
+            .collect();
+        assert_eq!(
+            artists,
+            vec![ArtistSummary {
+                id: 501,
+                username: "Sơn Tùng M-TP".to_string(),
+                avatar_url: Some("https://i1.sndcdn.com/av501.jpg".to_string()),
+                permalink_url: "https://soundcloud.com/sontungmtp".to_string(),
+                followers_count: 1_200_000,
+                track_count: 42,
+            }]
+        );
+
+        let playlists_json = r#"{
+            "collection": [
+                {
+                    "id": 601,
+                    "title": "Midnight Lofi",
+                    "user": { "id": 10, "username": "Curator" },
+                    "artwork_url": "https://i1.sndcdn.com/pl601.jpg",
+                    "permalink_url": "https://soundcloud.com/curator/sets/midnight-lofi",
+                    "track_count": 18,
+                    "is_album": false
+                },
+                {
+                    "id": 602,
+                    "title": "Debut Album",
+                    "user": { "id": 11, "username": "Band", "avatar_url": "https://i1.sndcdn.com/band.jpg" },
+                    "artwork_url": null,
+                    "permalink_url": "https://soundcloud.com/band/sets/debut",
+                    "track_count": 9,
+                    "set_type": "album"
+                }
+            ]
+        }"#;
+        let playlists: ApiPlaylistCollection =
+            serde_json::from_str(playlists_json).expect("playlists collection JSON");
+        let summaries: Vec<PlaylistSummary> = playlists
+            .collection
+            .into_iter()
+            .filter_map(ApiPlaylist::into_playlist_summary)
+            .collect();
+        assert_eq!(summaries.len(), 2);
+        assert!(!summaries[0].is_album);
+        assert_eq!(summaries[0].track_count, 18);
+        assert!(summaries[1].is_album);
+        assert_eq!(
+            summaries[1].artwork_url.as_deref(),
+            Some("https://i1.sndcdn.com/band.jpg")
+        );
+    }
+
+    #[test]
+    fn parses_and_downsamples_soundcloud_waveform_json() {
+        let json = br#"{"width":1800,"height":140,"samples":[0,4,70,140,28,0,112,56]}"#;
+        let bars = parse_and_downsample_waveform(json, 4).expect("waveform json");
+        assert_eq!(bars.len(), 4);
+        assert!(bars.iter().all(|&v| (0.08..=1.0).contains(&v)));
+        assert!(bars[1] > bars[3]);
+        assert!(bars[3] > bars[0]);
+        assert_eq!(bars[0], 0.08);
+
+        let empty = parse_and_downsample_waveform(br#"{"height":140,"samples":[]}"#, 128)
+            .expect("empty samples");
+        assert!(empty.is_empty());
+
+        let track_json = r#"{
+            "id": 999,
+            "title": "Wave Track",
+            "user": { "id": 1, "username": "Artist" },
+            "duration": 120000,
+            "waveform_url": "https://wave.sndcdn.com/abc_m.json",
+            "permalink_url": "https://soundcloud.com/a/b",
+            "media": { "transcodings": [] }
+        }"#;
+        let api_track: ApiTrack = serde_json::from_str(track_json).expect("track json");
+        let track = api_track.into_track().expect("hydrated track");
+        assert_eq!(
+            track.waveform_url.as_deref(),
+            Some("https://wave.sndcdn.com/abc_m.json")
+        );
+    }
+
+    #[test]
+    fn fetch_tracks_by_ids_search_all_and_explore_recommendations() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock server");
+            let addr = listener.local_addr().expect("addr");
+            let srv_cancel = CancellationToken::new();
+            let srv_cancel_bg = srv_cancel.clone();
+
+            let track_json = |id: u64, title: &str| -> String {
+                format!(
+                    r#"{{"id":{id},"title":"{title}","user":{{"id":1,"username":"Bông Artist"}},"duration":180000,"artwork_url":"https://art/{id}.jpg","waveform_url":"https://wave/{id}.json","permalink_url":"https://soundcloud.com/a/{id}","media":{{"transcodings":[]}}}}"#
+                )
+            };
+
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let Ok(n) = sock.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+
+                        let (status, body) = if path.starts_with("/tracks?") {
+                            (
+                                "200 OK",
+                                format!("[{},{}]", track_json(10, "Ten"), track_json(20, "Twenty")),
+                            )
+                        } else if path.starts_with("/search/tracks?") {
+                            (
+                                "200 OK",
+                                format!(
+                                    r#"{{"collection":[{},{}]}}"#,
+                                    track_json(100, "Top Hit"),
+                                    track_json(100, "Top Hit Dup")
+                                ),
+                            )
+                        } else if path.starts_with("/search/users?") {
+                            (
+                                "200 OK",
+                                r#"{"collection":[{"id":5,"username":"User Five","followers_count":10,"track_count":2}]}"#.to_string(),
+                            )
+                        } else if path.starts_with("/search/playlists?") {
+                            // Simulate partial sub-call failure on playlists to verify graceful degradation.
+                            ("500 Internal Server Error", "oops".to_string())
+                        } else if path.starts_with("/tracks/1/related?") {
+                            (
+                                "200 OK",
+                                format!(
+                                    r#"{{"collection":[{},{},{}]}}"#,
+                                    track_json(1, "Seed 1"),
+                                    track_json(201, "Rec A"),
+                                    track_json(202, "Rec Shared")
+                                ),
+                            )
+                        } else if path.starts_with("/tracks/2/related?") {
+                            (
+                                "200 OK",
+                                format!(
+                                    r#"{{"collection":[{},{}]}}"#,
+                                    track_json(202, "Rec Shared"),
+                                    track_json(203, "Rec B")
+                                ),
+                            )
+                        } else {
+                            ("404 Not Found", "{}".to_string())
+                        };
+
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("in-memory db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed client_id");
+            let sc = ScClient::new_with_api_base(db, format!("http://{addr}")).expect("sc client");
+            let cancel = CancellationToken::new();
+
+            // 1. Batch fetch by IDs deduplicates input IDs and hydrates tracks.
+            let fetched = sc
+                .fetch_tracks_by_ids(&[10, 20, 10], &cancel)
+                .await
+                .expect("fetch_tracks_by_ids");
+            assert_eq!(fetched.iter().map(|t| t.id).collect::<Vec<_>>(), vec![10, 20]);
+            assert_eq!(
+                fetched[0].artwork_url.as_deref(),
+                Some("https://art/10.jpg")
+            );
+
+            // 2. search_all runs tracks+users+playlists concurrently and degrades gracefully if playlists 500s.
+            let unified = sc.search_all("vinahouse", &cancel).await.expect("search_all");
+            assert_eq!(unified.top_track.as_ref().map(|t| t.id), Some(100));
+            assert_eq!(unified.tracks.len(), 2);
+            assert_eq!(unified.artists.len(), 1);
+            assert!(unified.playlists.is_empty());
+
+            // 3. fetch_vibe_tracks deduplicates tracks & ExploreVibe presets are non-empty.
+            assert_eq!(crate::models::ExploreVibe::presets().len(), 6);
+            let vibe_tracks = sc
+                .fetch_vibe_tracks(crate::models::ExploreVibe::presets()[0].query, 5, &cancel)
+                .await
+                .expect("fetch_vibe_tracks");
+            assert_eq!(vibe_tracks.iter().map(|t| t.id).collect::<Vec<_>>(), vec![100]);
+
+            // 4. fetch_home_recommendations pulls from up to 2 seeds and deduplicates seeds/overlaps.
+            let recs = sc
+                .fetch_home_recommendations(&[1, 2, 3], 10, &cancel)
+                .await
+                .expect("fetch_home_recommendations");
+            assert_eq!(
+                recs.iter().map(|t| t.id).collect::<Vec<_>>(),
+                vec![202, 201, 203]
+            );
+
+            srv_cancel.cancel();
+        });
     }
 }

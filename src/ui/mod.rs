@@ -1,0 +1,73 @@
+pub mod arrive;
+pub mod artwork;
+pub mod icons;
+pub mod player_bar;
+pub mod search_bar;
+pub mod shell;
+pub mod theme;
+pub mod views;
+pub mod wheel;
+
+use winit::window::ResizeDirection;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavDestination {
+    Home,
+    Search,
+    Library,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibrarySubTab {
+    History,
+    Liked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchTab {
+    #[default]
+    Tracks,
+    Artists,
+    Playlists,
+}
+
+#[derive(Debug, Default)]
+pub struct WindowActions {
+    pub start_drag: bool,
+    pub toggle_maximize: bool,
+    pub minimize: bool,
+    pub close: bool,
+    pub start_resize: Option<ResizeDirection>,
+}
+
+/// Formats a millisecond duration as `MM:SS` (`< 1h`) or `H:MM:SS` (`>= 1h`).
+pub fn format_duration_ms(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_duration_ms;
+
+    #[test]
+    fn format_duration_ms_handles_minutes_and_hours() {
+        assert_eq!(format_duration_ms(0), "00:00");
+        assert_eq!(format_duration_ms(999), "00:00");
+        assert_eq!(format_duration_ms(366_000), "06:06");
+        assert_eq!(format_duration_ms(3_599_000), "59:59");
+        assert_eq!(format_duration_ms(3_599_999), "59:59");
+        assert_eq!(format_duration_ms(3_600_000), "1:00:00");
+        assert_eq!(format_duration_ms(5_825_000), "1:37:05");
+        assert_eq!(format_duration_ms(11_888_000), "3:18:08");
+        assert_eq!(format_duration_ms(36_000_000), "10:00:00");
+    }
+}

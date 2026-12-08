@@ -1,21 +1,24 @@
-use std::f32::consts::{FRAC_PI_2, PI};
+use std::f32::consts::PI;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use ringbuf::HeapCons;
 use ringbuf::traits::{Consumer, Observer};
 
+use crate::audio::limiter::Limiter;
+pub use crate::models::CrossfadeStyle;
+
 /// Internal anti-click micro-ramp duration in milliseconds (20ms).
 pub const MICRO_RAMP_MS: u32 = 20;
 
-/// Smooth cosine fade-out duration in milliseconds when pausing (~200ms).
-pub const PAUSE_FADE_OUT_MS: u32 = 200;
+/// Smooth pause/resume fade duration in milliseconds (200ms).
+pub const PAUSE_FADE_MS: u32 = 200;
 
-/// Smooth cosine fade-in duration in milliseconds when resuming (~160ms).
-pub const RESUME_FADE_IN_MS: u32 = 160;
+/// Minimum pause/resume fade duration floor in milliseconds (5ms).
+pub const PAUSE_FADE_FLOOR_MS: u32 = 5;
 
-/// Overlap crossfade duration in milliseconds for intra-track fast seeks (25ms).
-pub const SEEK_CROSSFADE_MS: u32 = 25;
+/// Overlap crossfade duration in milliseconds for intra-track fast seeks (75ms).
+pub const SEEK_CROSSFADE_MS: u32 = 75;
 
 /// Default crossfade duration in milliseconds for rapid skip transitions (250ms).
 pub const RAPID_SKIP_CROSSFADE_MS: u32 = 250;
@@ -23,23 +26,11 @@ pub const RAPID_SKIP_CROSSFADE_MS: u32 = 250;
 /// Default fade-out duration in milliseconds for manual track skips / sweeps (350ms).
 pub const MANUAL_SKIP_FADE_MS: u32 = 350;
 
-/// Minimum manual track-switch crossfade duration in milliseconds (450ms).
-pub const MANUAL_SWITCH_MIN_MS: u32 = 450;
+/// Maximum manual track-switch crossfade duration in milliseconds (4000ms).
+pub const MANUAL_SWITCH_MAX_MS: u32 = 4_000;
 
-/// Maximum manual track-switch crossfade duration in milliseconds (800ms).
-pub const MANUAL_SWITCH_MAX_MS: u32 = 800;
-
-/// 4th-order Linkwitz-Riley crossover frequency in Hz for Bass-Swap low/high split (230 Hz).
-pub const BASS_SWAP_CROSSOVER_HZ: f32 = 230.0;
-
-/// Minimum crossfade overlap in milliseconds to engage Bass-Swap (1200ms).
-pub const BASS_SWAP_MIN_OVERLAP_MS: u32 = 1200;
-
-/// Ambient glue wet mix gain during natural auto-advance overlap (0.16).
-pub const AMBIENT_GLUE_NATURAL_WET: f32 = 0.16;
-
-/// Ambient glue wet mix gain during manual track-switch overlap (0.10).
-pub const AMBIENT_GLUE_MANUAL_WET: f32 = 0.10;
+/// 1-pole bass isolator cutoff frequency in Hz for `CrossfadeStyle::BassSwap` (160 Hz).
+pub const BASS_ISOLATOR_HZ: f32 = 160.0;
 
 /// Near-silence threshold in dBFS (`-45.0 dBFS`) for incoming leading-silence trim.
 pub const LEADING_SILENCE_THRESHOLD_DBFS: f32 = -45.0;
@@ -56,20 +47,12 @@ pub const OUTRO_SILENCE_THRESHOLD_DBFS: f32 = -38.0;
 /// Linear RMS threshold corresponding to `-38.0 dBFS` (`10^(-38/20)`).
 pub const OUTRO_SILENCE_THRESHOLD_LINEAR: f32 = 0.012_589_254;
 
-/// Soft-clip ceiling linear passthrough knee (0.92).
-pub const MASTER_CEILING_KNEE: f32 = 0.92;
-
 /// Maximum loudness matching gain adjustment in dB (`±6.0 dB`).
 pub const MAX_LOUDNESS_MATCH_DB: f32 = 6.0;
 
 /// Loudness match return slew rate in dB per second (`1.5 dB/s`).
 pub const LOUDNESS_SLEW_DB_PER_SEC: f32 = 1.5;
 
-const AMBIENT_GLUE_DELAY_L_MS: u32 = 73;
-const AMBIENT_GLUE_DELAY_R_MS: u32 = 109;
-const AMBIENT_GLUE_DAMPING_HZ: f32 = 3_000.0;
-const AMBIENT_GLUE_CROSS_FEEDBACK: f32 = 0.22;
-const AMBIENT_GLUE_DECAY_MS: u32 = 180;
 const UNDERRUN_RECOVERY_MS: u32 = 2;
 
 /// Normalized 2nd-order IIR biquad coefficients (`a0 = 1`).
@@ -96,82 +79,6 @@ impl BiquadState {
         self.z1 = c.b1 * x - c.a1 * y + self.z2;
         self.z2 = c.b2 * x - c.a2 * y;
         y
-    }
-}
-
-/// Precomputed 4th-order Linkwitz-Riley (24 dB/oct) crossover coefficients (`Q = 1/sqrt(2)`).
-#[derive(Debug, Clone, Copy)]
-pub struct Lr4Coeffs {
-    lp: BiquadCoeffs,
-    hp: BiquadCoeffs,
-}
-
-impl Lr4Coeffs {
-    /// Computes cascaded 2nd-order Butterworth (`Q = 1/sqrt(2)`) coefficients at `crossover_hz`.
-    pub fn new(crossover_hz: f32, sample_rate: u32) -> Self {
-        let rate = f64::from(sample_rate.max(1));
-        let fc = f64::from(crossover_hz).clamp(1.0, rate * 0.45);
-        let w0 = (2.0 * std::f64::consts::PI * fc) / rate;
-        let (sin_w0, cos_w0) = w0.sin_cos();
-        let alpha = sin_w0 / std::f64::consts::SQRT_2;
-        let a0 = 1.0 + alpha;
-        let a1 = (-2.0 * cos_w0) / a0;
-        let a2 = (1.0 - alpha) / a0;
-
-        let lp_b0 = (1.0 - cos_w0) / (2.0 * a0);
-        let lp = BiquadCoeffs {
-            b0: lp_b0,
-            b1: 2.0 * lp_b0,
-            b2: lp_b0,
-            a1,
-            a2,
-        };
-
-        let hp_b0 = (1.0 + cos_w0) / (2.0 * a0);
-        let hp = BiquadCoeffs {
-            b0: hp_b0,
-            b1: -2.0 * hp_b0,
-            b2: hp_b0,
-            a1,
-            a2,
-        };
-
-        Self { lp, hp }
-    }
-}
-
-/// Stereo 4th-order Linkwitz-Riley crossover (`24 dB/oct`) using `f64` TDF-II biquads.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Lr4Crossover {
-    lp: [[BiquadState; 2]; 2],
-    hp: [[BiquadState; 2]; 2],
-}
-
-impl Lr4Crossover {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Splits one stereo frame into `(low, high)` bands whose sum `low + high` has flat `0 dB`
-    /// all-pass magnitude across frequency.
-    #[inline]
-    pub fn process_stereo(
-        &mut self,
-        pair: [f32; 2],
-        coeffs: &Lr4Coeffs,
-    ) -> ([f32; 2], [f32; 2]) {
-        let mut low = [0.0_f32; 2];
-        let mut high = [0.0_f32; 2];
-        for ch in 0..2 {
-            let x = f64::from(pair[ch]);
-            let l1 = self.lp[0][ch].process(x, &coeffs.lp);
-            let l2 = self.lp[1][ch].process(l1, &coeffs.lp);
-            let h1 = self.hp[0][ch].process(x, &coeffs.hp);
-            let h2 = self.hp[1][ch].process(h1, &coeffs.hp);
-            low[ch] = l2 as f32;
-            high[ch] = h2 as f32;
-        }
-        (low, high)
     }
 }
 
@@ -342,166 +249,6 @@ impl LoudnessMeter {
     }
 }
 
-/// Overlap-only prime-tap stereo delay (`73 ms` L / `109 ms` R, `~35 KB <= 48 KB` @ 48 kHz)
-/// with warm LP damping and gentle stereo cross-feedback (`0.22`), fed only from outgoing highs
-/// while both outgoing and incoming voices are simultaneously active.
-pub struct AmbientGlueUnit {
-    buf_l: Vec<f32>,
-    buf_r: Vec<f32>,
-    idx_l: usize,
-    idx_r: usize,
-    damp_alpha: f32,
-    damp_l: f32,
-    damp_r: f32,
-    active: bool,
-    current_wet_gain: f32,
-    target_wet_gain: f32,
-    attack_step: f32,
-    decay_step: f32,
-}
-
-impl AmbientGlueUnit {
-    pub fn new(sample_rate: u32) -> Self {
-        let rate = sample_rate.max(1);
-        let delay_l = ((u64::from(rate) * u64::from(AMBIENT_GLUE_DELAY_L_MS)) / 1000).max(1) as usize;
-        let delay_r = ((u64::from(rate) * u64::from(AMBIENT_GLUE_DELAY_R_MS)) / 1000).max(1) as usize;
-
-        let rate_f = rate as f32;
-        let fc = AMBIENT_GLUE_DAMPING_HZ.clamp(1.0, rate_f * 0.45);
-        let damp_alpha = (1.0 - (-2.0 * PI * fc / rate_f).exp()).clamp(0.0, 1.0);
-        let attack_frames = ((u64::from(rate) * u64::from(MICRO_RAMP_MS)) / 1000).max(1) as f32;
-        let decay_frames =
-            ((u64::from(rate) * u64::from(AMBIENT_GLUE_DECAY_MS)) / 1000).max(1) as f32;
-
-        Self {
-            buf_l: vec![0.0; delay_l],
-            buf_r: vec![0.0; delay_r],
-            idx_l: 0,
-            idx_r: 0,
-            damp_alpha,
-            damp_l: 0.0,
-            damp_r: 0.0,
-            active: false,
-            current_wet_gain: 0.0,
-            target_wet_gain: 0.0,
-            attack_step: 1.0 / attack_frames,
-            decay_step: 1.0 / decay_frames,
-        }
-    }
-
-    #[inline]
-    pub fn is_active(&self) -> bool {
-        self.active
-    }
-
-    /// Returns allocated delay-line storage in bytes.
-    pub fn buffer_bytes(&self) -> usize {
-        (self.buf_l.len() + self.buf_r.len()) * std::mem::size_of::<f32>()
-    }
-
-    fn set_target_wet(&mut self, wet_gain: f32) {
-        let clamped = wet_gain.clamp(0.0, 1.0);
-        self.target_wet_gain = clamped;
-        if clamped > 1e-6 {
-            self.active = true;
-        }
-    }
-
-    fn fade_out_fast(&mut self, fade_frames: u64) {
-        self.target_wet_gain = 0.0;
-        if !self.active {
-            return;
-        }
-        if fade_frames == 0 || self.current_wet_gain <= 1e-6 {
-            self.clear();
-        } else {
-            self.decay_step = (self.current_wet_gain / (fade_frames as f32)).max(self.decay_step);
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.active = false;
-        self.current_wet_gain = 0.0;
-        self.target_wet_gain = 0.0;
-        self.damp_l = 0.0;
-        self.damp_r = 0.0;
-        self.idx_l = 0;
-        self.idx_r = 0;
-        self.buf_l.fill(0.0);
-        self.buf_r.fill(0.0);
-    }
-
-    /// Advances one stereo frame. Feeds `outgoing_highs` only while `overlap_active` is `true`
-    /// and `target_wet_gain > 0`, smoothly decaying and clearing to `0.0` once single-voice.
-    #[inline]
-    pub fn step(&mut self, outgoing_highs: [f32; 2], overlap_active: bool) -> [f32; 2] {
-        if !self.active {
-            return [0.0, 0.0];
-        }
-
-        let feeding = overlap_active && self.target_wet_gain > 1e-6;
-        if feeding {
-            let step = (self.target_wet_gain * self.attack_step).max(1e-6);
-            if (self.current_wet_gain - self.target_wet_gain).abs() <= step {
-                self.current_wet_gain = self.target_wet_gain;
-            } else if self.current_wet_gain < self.target_wet_gain {
-                self.current_wet_gain += step;
-            } else {
-                self.current_wet_gain -= step;
-            }
-        } else {
-            let step = self.decay_step.max(1e-6);
-            self.current_wet_gain = (self.current_wet_gain - step).max(0.0);
-            if self.current_wet_gain <= 1e-6 {
-                self.clear();
-                return [0.0, 0.0];
-            }
-        }
-
-        let delayed_l = self.buf_l[self.idx_l];
-        let delayed_r = self.buf_r[self.idx_r];
-
-        self.damp_l += self.damp_alpha * (delayed_l - self.damp_l);
-        self.damp_r += self.damp_alpha * (delayed_r - self.damp_r);
-
-        let send = if feeding { outgoing_highs } else { [0.0, 0.0] };
-        self.buf_l[self.idx_l] = send[0] + self.damp_r * AMBIENT_GLUE_CROSS_FEEDBACK;
-        self.buf_r[self.idx_r] = send[1] + self.damp_l * AMBIENT_GLUE_CROSS_FEEDBACK;
-
-        self.idx_l += 1;
-        if self.idx_l >= self.buf_l.len() {
-            self.idx_l = 0;
-        }
-        self.idx_r += 1;
-        if self.idx_r >= self.buf_r.len() {
-            self.idx_r = 0;
-        }
-
-        [
-            self.damp_l * self.current_wet_gain,
-            self.damp_r * self.current_wet_gain,
-        ]
-    }
-}
-
-/// Master soft-clip ceiling: linear passthrough for `|x| <= 0.92`, smooth `C^1` `tanh`
-/// soft-knee compression above `0.92` asymptotically bounded by `±1.0`.
-#[inline]
-pub fn soft_clip_ceiling(x: f32) -> f32 {
-    if x.is_nan() {
-        return 0.0;
-    }
-    let abs_x = x.abs();
-    if abs_x <= MASTER_CEILING_KNEE {
-        x
-    } else {
-        let headroom = 1.0 - MASTER_CEILING_KNEE;
-        let compressed =
-            MASTER_CEILING_KNEE + headroom * ((abs_x - MASTER_CEILING_KNEE) / headroom).tanh();
-        compressed.copysign(x).clamp(-1.0, 1.0)
-    }
-}
-
 /// Shared leading-silence onset finder using a `2 ms` RMS hysteresis window (`>= -45 dBFS`,
 /// requiring two consecutive disjoint `2 ms` windows to reject isolated 1-sample clicks) plus
 /// backward zero-crossing snap (up to `2 ms` before onset).
@@ -639,20 +386,6 @@ pub fn count_leading_silent_frames(
     trimmed as usize
 }
 
-/// Equal-power fade-in curve: `sin(t * pi / 2)` for `t in [0.0, 1.0]`.
-#[inline]
-pub fn equal_power_fade_in(t: f32) -> f32 {
-    let clamped = t.clamp(0.0, 1.0);
-    (clamped * FRAC_PI_2).sin()
-}
-
-/// Equal-power fade-out curve: `cos(t * pi / 2)` for `t in [0.0, 1.0]`.
-#[inline]
-pub fn equal_power_fade_out(t: f32) -> f32 {
-    let clamped = t.clamp(0.0, 1.0);
-    (clamped * FRAC_PI_2).cos()
-}
-
 /// Raised-cosine S-curve micro-ramp: `0.5 * (1 - cos(t * pi))` for `t in [0.0, 1.0]`.
 #[inline]
 pub fn cosine_micro_ramp(t: f32) -> f32 {
@@ -660,12 +393,37 @@ pub fn cosine_micro_ramp(t: f32) -> f32 {
     0.5 * (1.0 - (clamped * PI).cos())
 }
 
-/// Aligned constant-power bass-swap progress: maps `t` smoothly over `[0.25, 0.75]`
-/// via `cosine_micro_ramp` for `sin`/`cos` equal-power sub-bass handoff.
+/// Complementary gain pair returned by [`CrossfadeStyle::gains`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FadeGains {
+    pub full: f32,
+    pub bass: f32,
+}
+
+/// Smoothstep curve: `x * x * (3.0 - 2.0 * x)` for `x in [0.0, 1.0]`.
 #[inline]
-fn aligned_bass_swap_progress(t: f32) -> f32 {
-    let w = ((t.clamp(0.0, 1.0) - 0.25) / 0.50).clamp(0.0, 1.0);
-    cosine_micro_ramp(w)
+pub fn smoothstep(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+impl CrossfadeStyle {
+    /// Computes exact complementary `(full, bass)` gains for normalized progress `x in [0.0, 1.0]`.
+    #[inline]
+    pub fn gains(self, x: f32) -> FadeGains {
+        let x = x.clamp(0.0, 1.0);
+        match self {
+            Self::Linear => FadeGains { full: x, bass: x },
+            Self::Smooth => {
+                let g = smoothstep(x);
+                FadeGains { full: g, bass: g }
+            }
+            Self::BassSwap => FadeGains {
+                full: x,
+                bass: smoothstep(((x - 0.3) / 0.4).clamp(0.0, 1.0)),
+            },
+        }
+    }
 }
 
 /// Per-voice fade envelope state.
@@ -675,14 +433,14 @@ pub enum VoiceFadeState {
     FadeIn {
         elapsed_frames: u64,
         total_frames: u64,
-        bass_swap: bool,
+        style: CrossfadeStyle,
     },
     FadeOut {
-        start_low_gain: f32,
-        start_high_gain: f32,
+        start_full_gain: f32,
+        start_bass_gain: f32,
         elapsed_frames: u64,
         total_frames: u64,
-        bass_swap: bool,
+        style: CrossfadeStyle,
     },
 }
 
@@ -697,7 +455,7 @@ pub struct Voice {
     pub fade: VoiceFadeState,
     pub pre_delay_frames: u64,
     pub loudness: LoudnessMeter,
-    crossover: Lr4Crossover,
+    bass_lp: [f32; 2],
     loudness_gain: f64,
     loudness_slew_factor: f64,
     last_output: [f32; 2],
@@ -726,7 +484,7 @@ impl Voice {
             fade: VoiceFadeState::Steady,
             pre_delay_frames: 0,
             loudness: LoudnessMeter::new(48_000),
-            crossover: Lr4Crossover::new(),
+            bass_lp: [0.0; 2],
             loudness_gain: 1.0,
             loudness_slew_factor: 1.0,
             last_output: [0.0; 2],
@@ -830,90 +588,85 @@ impl Voice {
         trimmed
     }
 
-    /// Returns `(low_band_gain, high_band_gain)` in `[0.0, 1.0]`.
+    /// Returns instantaneous `(full, bass)` envelope gains in `[0.0, 1.0]`.
     #[inline]
-    pub fn current_band_gains(&self) -> (f32, f32) {
+    pub fn current_fade_gains(&self) -> FadeGains {
         match self.fade {
-            VoiceFadeState::Steady => (1.0, 1.0),
+            VoiceFadeState::Steady => FadeGains {
+                full: 1.0,
+                bass: 1.0,
+            },
             VoiceFadeState::FadeIn {
                 elapsed_frames,
                 total_frames,
-                bass_swap,
+                style,
             } => {
                 if total_frames == 0 {
-                    (1.0, 1.0)
-                } else {
-                    let t = elapsed_frames as f32 / total_frames as f32;
-                    if bass_swap {
-                        (
-                            equal_power_fade_in(aligned_bass_swap_progress(t)),
-                            equal_power_fade_in(t),
-                        )
-                    } else {
-                        let g = equal_power_fade_in(t);
-                        (g, g)
+                    FadeGains {
+                        full: 1.0,
+                        bass: 1.0,
                     }
+                } else {
+                    style.gains(elapsed_frames as f32 / total_frames as f32)
                 }
             }
             VoiceFadeState::FadeOut {
-                start_low_gain,
-                start_high_gain,
+                start_full_gain,
+                start_bass_gain,
                 elapsed_frames,
                 total_frames,
-                bass_swap,
+                style,
             } => {
                 if total_frames == 0 {
-                    (0.0, 0.0)
+                    FadeGains {
+                        full: 0.0,
+                        bass: 0.0,
+                    }
                 } else {
-                    let t = elapsed_frames as f32 / total_frames as f32;
-                    if bass_swap {
-                        (
-                            start_low_gain * equal_power_fade_out(aligned_bass_swap_progress(t)),
-                            start_high_gain * equal_power_fade_out(t),
-                        )
-                    } else {
-                        let g = equal_power_fade_out(t);
-                        (start_low_gain * g, start_high_gain * g)
+                    let m = style.gains(1.0 - (elapsed_frames as f32 / total_frames as f32));
+                    FadeGains {
+                        full: start_full_gain * m.full,
+                        bass: start_bass_gain * m.bass,
                     }
                 }
             }
         }
     }
 
-    /// Returns the instantaneous full/high-band envelope gain `[0.0, 1.0]` for this voice.
+    /// Returns the instantaneous full/bass envelope gain `[0.0, 1.0]` for this voice.
     #[inline]
     pub fn current_gain(&self) -> f32 {
-        let (low, high) = self.current_band_gains();
-        low.max(high)
+        let g = self.current_fade_gains();
+        g.full.max(g.bass)
     }
 
-    /// Transitions this voice into standard Equal-Power `FadeOut`.
+    /// Transitions this voice into standard `Smooth` `FadeOut`.
     pub fn begin_fade_out(&mut self, fade_out_frames: u64) {
-        self.begin_fade_out_styled(fade_out_frames, false);
+        self.begin_fade_out_styled(fade_out_frames, CrossfadeStyle::Smooth);
     }
 
-    /// Transitions this voice into `FadeOut` (optionally with 230 Hz LR4 Bass-Swap),
-    /// capturing instantaneous band gains so mid-fade interruptions never produce DC clicks.
-    pub fn begin_fade_out_styled(&mut self, fade_out_frames: u64, bass_swap: bool) {
+    /// Transitions this voice into `FadeOut` with `style`, capturing instantaneous gains
+    /// so mid-fade interruptions never produce DC clicks.
+    pub fn begin_fade_out_styled(&mut self, fade_out_frames: u64, style: CrossfadeStyle) {
         if self.pre_delay_frames > 0 {
             self.pre_delay_frames = 0;
             self.fade = VoiceFadeState::FadeOut {
-                start_low_gain: 0.0,
-                start_high_gain: 0.0,
+                start_full_gain: 0.0,
+                start_bass_gain: 0.0,
                 elapsed_frames: 0,
                 total_frames: 0,
-                bass_swap: false,
+                style: CrossfadeStyle::Smooth,
             };
             return;
         }
-        let (start_low_gain, start_high_gain) = self.current_band_gains();
-        if fade_out_frames == 0 || start_low_gain.max(start_high_gain) <= 1e-6 {
+        let start = self.current_fade_gains();
+        if fade_out_frames == 0 || start.full.max(start.bass) <= 1e-6 {
             self.fade = VoiceFadeState::FadeOut {
-                start_low_gain: 0.0,
-                start_high_gain: 0.0,
+                start_full_gain: 0.0,
+                start_bass_gain: 0.0,
                 elapsed_frames: 0,
                 total_frames: 0,
-                bass_swap: false,
+                style: CrossfadeStyle::Smooth,
             };
             return;
         }
@@ -929,39 +682,35 @@ impl Voice {
             _ => fade_out_frames,
         };
         self.fade = VoiceFadeState::FadeOut {
-            start_low_gain,
-            start_high_gain,
+            start_full_gain: start.full,
+            start_bass_gain: start.bass,
             elapsed_frames: 0,
             total_frames: target_frames,
-            bass_swap,
+            style,
         };
     }
 
-    /// Configures standard Equal-Power `FadeIn` envelope if `fade_in_frames > 0`, otherwise `Steady`.
+    /// Configures standard `Smooth` `FadeIn` envelope if `fade_in_frames > 0`, otherwise `Steady`.
     pub fn begin_fade_in(&mut self, fade_in_frames: u64) {
-        self.begin_fade_in_styled(fade_in_frames, false);
+        self.begin_fade_in_styled(fade_in_frames, CrossfadeStyle::Smooth);
     }
 
-    /// Configures `FadeIn` envelope (optionally with 230 Hz LR4 Bass-Swap crossover).
-    pub fn begin_fade_in_styled(&mut self, fade_in_frames: u64, bass_swap: bool) {
+    /// Configures `FadeIn` envelope with the requested [`CrossfadeStyle`].
+    pub fn begin_fade_in_styled(&mut self, fade_in_frames: u64, style: CrossfadeStyle) {
         if fade_in_frames == 0 {
             self.fade = VoiceFadeState::Steady;
         } else {
             self.fade = VoiceFadeState::FadeIn {
                 elapsed_frames: 0,
                 total_frames: fade_in_frames,
-                bass_swap,
+                style,
             };
         }
     }
 
-    /// Renders one stereo frame `([L, R], high_band_for_ambient, keep_alive)`.
+    /// Renders one stereo frame `([L, R], keep_alive)`.
     #[inline]
-    fn render_frame(
-        &mut self,
-        sample_rate: u32,
-        crossover_coeffs: &Lr4Coeffs,
-    ) -> ([f32; 2], [f32; 2], bool) {
+    fn render_frame(&mut self, sample_rate: u32, bass_alpha: f32) -> ([f32; 2], bool) {
         if let VoiceFadeState::FadeOut {
             elapsed_frames,
             total_frames,
@@ -969,13 +718,13 @@ impl Voice {
         } = self.fade
         {
             if total_frames == 0 || elapsed_frames >= total_frames {
-                return ([0.0, 0.0], [0.0, 0.0], false);
+                return ([0.0, 0.0], false);
             }
         }
 
         if self.pre_delay_frames > 0 {
             self.pre_delay_frames -= 1;
-            return ([0.0, 0.0], [0.0, 0.0], true);
+            return ([0.0, 0.0], true);
         }
 
         let rate = sample_rate.max(1);
@@ -989,24 +738,22 @@ impl Voice {
             self.loudness.ensure_sample_rate(rate);
             self.loudness.process_frame(pair);
 
-            // Continuously warm LR4 crossover on every active frame so mid-stream Bass-Swap
-            // transitions start with zero transient, while non-bass-swap playback passes direct.
-            let (low, high) = self.crossover.process_stereo(pair, crossover_coeffs);
-            let (low_gain, high_gain) = self.current_band_gains();
+            // Continuously track 160 Hz 1-pole bass isolator per channel so BassSwap starts
+            // cleanly without transients, while full == bass stays 100% bit-clean transparent.
+            self.bass_lp[0] += bass_alpha * (pair[0] - self.bass_lp[0]);
+            self.bass_lp[1] += bass_alpha * (pair[1] - self.bass_lp[1]);
 
-            let mut out = if (low_gain - high_gain).abs() <= 1e-6 {
-                [pair[0] * high_gain, pair[1] * high_gain]
+            let gains = self.current_fade_gains();
+            let l_gain = self.loudness_gain as f32;
+            let bass_delta = gains.bass - gains.full;
+            let mut out = if bass_delta == 0.0 {
+                [pair[0] * gains.full * l_gain, pair[1] * gains.full * l_gain]
             } else {
                 [
-                    low[0] * low_gain + high[0] * high_gain,
-                    low[1] * low_gain + high[1] * high_gain,
+                    (pair[0] * gains.full + self.bass_lp[0] * bass_delta) * l_gain,
+                    (pair[1] * gains.full + self.bass_lp[1] * bass_delta) * l_gain,
                 ]
             };
-
-            let l_gain = self.loudness_gain as f32;
-            out[0] *= l_gain;
-            out[1] *= l_gain;
-            let high_out = [high[0] * high_gain * l_gain, high[1] * high_gain * l_gain];
 
             if self.underrun_active {
                 self.underrun_active = false;
@@ -1061,11 +808,11 @@ impl Voice {
                     *elapsed_frames < *total_frames
                 }
             };
-            return (out, high_out, keep);
+            return (out, keep);
         }
 
         if self.eof.load(Ordering::Acquire) {
-            return ([0.0, 0.0], [0.0, 0.0], false);
+            return ([0.0, 0.0], false);
         }
 
         // Non-EOF ringbuf underrun: micro-decay smoothly toward zero instead of hard-stepping,
@@ -1092,152 +839,7 @@ impl Voice {
             }
             VoiceFadeState::Steady | VoiceFadeState::FadeIn { .. } => true,
         };
-        (self.last_output, [0.0, 0.0], keep)
-    }
-}
-
-/// Master smooth cosine fade ramp (~200ms pause fade-out, ~160ms resume fade-in).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum MasterRamp {
-    Playing,
-    Paused,
-    RampingToPause {
-        start_gain: f32,
-        elapsed_frames: u64,
-        total_frames: u64,
-    },
-    RampingToPlay {
-        start_gain: f32,
-        elapsed_frames: u64,
-        total_frames: u64,
-    },
-}
-
-impl MasterRamp {
-    #[inline]
-    pub fn current_gain(&self) -> f32 {
-        match *self {
-            Self::Playing => 1.0,
-            Self::Paused => 0.0,
-            Self::RampingToPause {
-                start_gain,
-                elapsed_frames,
-                total_frames,
-            } => {
-                if total_frames == 0 {
-                    0.0
-                } else {
-                    start_gain
-                        * (1.0 - cosine_micro_ramp(elapsed_frames as f32 / total_frames as f32))
-                }
-            }
-            Self::RampingToPlay {
-                start_gain,
-                elapsed_frames,
-                total_frames,
-            } => {
-                if total_frames == 0 {
-                    1.0
-                } else {
-                    start_gain
-                        + (1.0 - start_gain)
-                            * cosine_micro_ramp(elapsed_frames as f32 / total_frames as f32)
-                }
-            }
-        }
-    }
-
-    pub fn set_paused(&mut self, paused: bool, ramp_frames: u64) {
-        if paused {
-            match *self {
-                Self::Paused | Self::RampingToPause { .. } => {}
-                Self::Playing | Self::RampingToPlay { .. } => {
-                    let start_gain = self.current_gain();
-                    if ramp_frames == 0 || start_gain <= 1e-6 {
-                        *self = Self::Paused;
-                    } else {
-                        *self = Self::RampingToPause {
-                            start_gain,
-                            elapsed_frames: 0,
-                            total_frames: ramp_frames,
-                        };
-                    }
-                }
-            }
-        } else {
-            match *self {
-                Self::Playing | Self::RampingToPlay { .. } => {}
-                Self::Paused | Self::RampingToPause { .. } => {
-                    let start_gain = self.current_gain();
-                    if ramp_frames == 0 {
-                        *self = Self::Playing;
-                    } else {
-                        *self = Self::RampingToPlay {
-                            start_gain,
-                            elapsed_frames: 0,
-                            total_frames: ramp_frames,
-                        };
-                    }
-                }
-            }
-        }
-    }
-
-    /// Returns `None` when fully `Paused` (so voices freeze without advancing),
-    /// or `Some(gain)` while playing / ramping.
-    #[inline]
-    fn next_gain_and_advance(&mut self) -> Option<f32> {
-        match *self {
-            Self::Paused => None,
-            Self::Playing => Some(1.0),
-            Self::RampingToPause {
-                start_gain,
-                elapsed_frames,
-                total_frames,
-            } => {
-                let g = if total_frames == 0 {
-                    0.0
-                } else {
-                    start_gain
-                        * (1.0 - cosine_micro_ramp(elapsed_frames as f32 / total_frames as f32))
-                };
-                let next = elapsed_frames + 1;
-                if next >= total_frames {
-                    *self = Self::Paused;
-                } else {
-                    *self = Self::RampingToPause {
-                        start_gain,
-                        elapsed_frames: next,
-                        total_frames,
-                    };
-                }
-                Some(g)
-            }
-            Self::RampingToPlay {
-                start_gain,
-                elapsed_frames,
-                total_frames,
-            } => {
-                let g = if total_frames == 0 {
-                    1.0
-                } else {
-                    start_gain
-                        + (1.0 - start_gain)
-                            * cosine_micro_ramp(elapsed_frames as f32 / total_frames as f32)
-                };
-                let next = elapsed_frames + 1;
-                if next >= total_frames {
-                    *self = Self::Playing;
-                } else {
-                    *self = Self::RampingToPlay {
-                        start_gain,
-                        elapsed_frames: next,
-                        total_frames,
-                    };
-                }
-                Some(g)
-            }
-        }
+        (self.last_output, keep)
     }
 }
 
@@ -1258,8 +860,7 @@ pub enum MixerCmd {
     AutoMixTo {
         voice: Box<Voice>,
         crossfade_ms: u32,
-        bass_swap: bool,
-        ambient_wet_gain: f32,
+        style: CrossfadeStyle,
         loudness_match: bool,
     },
     SetPaused(bool),
@@ -1290,13 +891,15 @@ impl MixerTelemetry {
 /// Lock-free multi-voice audio mixer executing on the `cpal` callback thread.
 pub struct MultiVoiceMixer {
     sample_rate: u32,
-    lr4_coeffs: Lr4Coeffs,
+    bass_alpha: f32,
     cmd_rx: HeapCons<MixerCmd>,
     telemetry: Arc<MixerTelemetry>,
     voices: Vec<Voice>,
-    ambient_glue: AmbientGlueUnit,
+    limiter: Limiter,
     latest_generation_id: u64,
-    master_ramp: MasterRamp,
+    pause_gain: f32,
+    paused_target: bool,
+    pause_step: f32,
     current_volume: f32,
     target_volume: f32,
     volume_slew_step: f32,
@@ -1313,15 +916,21 @@ impl MultiVoiceMixer {
         let vol = initial_volume.clamp(0.0, 1.0);
         // 5 ms full-scale volume slew avoids zipper noise when dragging volume sliders.
         let slew_frames = ((rate as f32) * 0.005).max(1.0);
+        let pause_fade_ms = PAUSE_FADE_MS.max(PAUSE_FADE_FLOOR_MS);
+        let pause_frames = ((u64::from(rate) * u64::from(pause_fade_ms)) / 1000).max(1) as f32;
+        let bass_alpha = (1.0 - (-2.0 * PI * BASS_ISOLATOR_HZ / (rate as f32)).exp())
+            .clamp(0.0001, 1.0);
         Self {
             sample_rate: rate,
-            lr4_coeffs: Lr4Coeffs::new(BASS_SWAP_CROSSOVER_HZ, rate),
+            bass_alpha,
             cmd_rx,
             telemetry,
             voices: Vec::with_capacity(4),
-            ambient_glue: AmbientGlueUnit::new(rate),
+            limiter: Limiter::new(rate),
             latest_generation_id: 0,
-            master_ramp: MasterRamp::Playing,
+            pause_gain: 1.0,
+            paused_target: false,
+            pause_step: 1.0 / pause_frames,
             current_volume: vol,
             target_volume: vol,
             volume_slew_step: 1.0 / slew_frames,
@@ -1333,8 +942,13 @@ impl MultiVoiceMixer {
         (u64::from(ms) * u64::from(self.sample_rate)) / 1000
     }
 
+    #[inline]
+    fn is_fully_paused(&self) -> bool {
+        self.paused_target && self.pause_gain <= 0.0
+    }
+
     fn has_audible_outgoing_for(&self, incoming_gen: u64) -> bool {
-        !matches!(self.master_ramp, MasterRamp::Paused)
+        !self.is_fully_paused()
             && self.voices.iter().any(|v| {
                 v.generation_id != incoming_gen
                     && v.pre_delay_frames == 0
@@ -1376,7 +990,6 @@ impl MultiVoiceMixer {
                     fade_out_ms,
                 } => {
                     self.latest_generation_id = self.latest_generation_id.max(keep_generation);
-                    self.ambient_glue.set_target_wet(0.0);
                     let fade_frames = self.ms_to_frames(fade_out_ms);
                     for v in &mut self.voices {
                         if v.generation_id != keep_generation {
@@ -1392,16 +1005,14 @@ impl MultiVoiceMixer {
                         continue;
                     }
                     self.latest_generation_id = self.latest_generation_id.max(voice.generation_id);
-                    self.ambient_glue.set_target_wet(0.0);
 
-                    if matches!(self.master_ramp, MasterRamp::Paused) {
+                    if self.is_fully_paused() {
                         for v in &mut self.voices {
                             if v.generation_id != voice.generation_id {
                                 v.begin_fade_out(0);
                             }
                         }
                         voice.begin_fade_in(0);
-                        self.ambient_glue.clear();
                     } else if self.has_audible_outgoing_for(voice.generation_id) {
                         let fade_frames = self.ms_to_frames(crossfade_ms.max(MICRO_RAMP_MS)).max(1);
                         for v in &mut self.voices {
@@ -1424,8 +1035,7 @@ impl MultiVoiceMixer {
                 MixerCmd::AutoMixTo {
                     mut voice,
                     crossfade_ms,
-                    bass_swap,
-                    ambient_wet_gain,
+                    style,
                     loudness_match,
                 } => {
                     if voice.generation_id < self.latest_generation_id {
@@ -1433,14 +1043,13 @@ impl MultiVoiceMixer {
                     }
                     self.latest_generation_id = self.latest_generation_id.max(voice.generation_id);
 
-                    if matches!(self.master_ramp, MasterRamp::Paused) {
+                    if self.is_fully_paused() {
                         for v in &mut self.voices {
                             if v.generation_id != voice.generation_id {
                                 v.begin_fade_out(0);
                             }
                         }
                         voice.begin_fade_in(0);
-                        self.ambient_glue.clear();
                     } else if self.has_audible_outgoing_for(voice.generation_id) {
                         let fade_frames = self.ms_to_frames(crossfade_ms.max(MICRO_RAMP_MS)).max(1);
 
@@ -1456,42 +1065,32 @@ impl MultiVoiceMixer {
                             }
                         }
 
-                        self.ambient_glue.set_target_wet(ambient_wet_gain);
-
                         for v in &mut self.voices {
                             if v.generation_id != voice.generation_id {
-                                v.begin_fade_out_styled(fade_frames, bass_swap);
+                                v.begin_fade_out_styled(fade_frames, style);
                             }
                         }
-                        voice.begin_fade_in_styled(fade_frames, bass_swap);
+                        voice.begin_fade_in_styled(fade_frames, style);
                     } else {
                         for v in &mut self.voices {
                             if v.generation_id != voice.generation_id {
                                 v.begin_fade_out(0);
                             }
                         }
-                        self.ambient_glue.set_target_wet(0.0);
                         let anti_click_frames = self.ms_to_frames(MICRO_RAMP_MS).max(1);
-                        voice.begin_fade_in(anti_click_frames);
+                        voice.begin_fade_in_styled(anti_click_frames, CrossfadeStyle::Smooth);
                     }
 
                     self.voices.push(*voice);
                 }
                 MixerCmd::SetPaused(paused) => {
-                    let ramp_ms = if paused {
-                        PAUSE_FADE_OUT_MS
-                    } else {
-                        RESUME_FADE_IN_MS
-                    };
-                    let ramp_frames = self.ms_to_frames(ramp_ms);
-                    self.master_ramp.set_paused(paused, ramp_frames);
+                    self.paused_target = paused;
                 }
                 MixerCmd::SetVolume(vol) => {
                     self.target_volume = vol.clamp(0.0, 1.0);
                 }
                 MixerCmd::StopAll { fade_out_ms } => {
                     let fade_frames = self.ms_to_frames(fade_out_ms);
-                    self.ambient_glue.fade_out_fast(fade_frames);
                     for v in &mut self.voices {
                         v.begin_fade_out(fade_frames);
                     }
@@ -1513,39 +1112,32 @@ impl MultiVoiceMixer {
                 self.current_volume -= self.volume_slew_step;
             }
 
-            let Some(master_gain) = self.master_ramp.next_gain_and_advance() else {
+            if self.paused_target && self.pause_gain <= 0.0 {
                 // While fully paused (0.0 master gain), drop any fading-out voices immediately
                 // so seeking or skipping while paused never retains superseded ring buffers.
                 self.voices
                     .retain(|v| !matches!(v.fade, VoiceFadeState::FadeOut { .. }));
-                self.ambient_glue.clear();
-                frame[0] = 0.0;
-                frame[1] = 0.0;
+                let limited = self.limiter.process_frame([0.0, 0.0]);
+                frame[0] = limited[0];
+                frame[1] = limited[1];
                 continue;
-            };
+            }
 
-            let mut outgoing_dry = [0.0_f32; 2];
-            let mut outgoing_highs = [0.0_f32; 2];
-            let mut incoming_dry = [0.0_f32; 2];
-            let mut has_outgoing = false;
-            let mut has_incoming = false;
+            let pause_scale = smoothstep(self.pause_gain);
+            if self.paused_target {
+                self.pause_gain = (self.pause_gain - self.pause_step).max(0.0);
+            } else if self.pause_gain < 1.0 {
+                self.pause_gain = (self.pause_gain + self.pause_step).min(1.0);
+            }
+
+            let mut sum_l = 0.0_f32;
+            let mut sum_r = 0.0_f32;
 
             let mut idx = 0;
             while idx < self.voices.len() {
-                let is_fading_out = matches!(self.voices[idx].fade, VoiceFadeState::FadeOut { .. });
-                let (sample, high_band, keep) =
-                    self.voices[idx].render_frame(self.sample_rate, &self.lr4_coeffs);
-                if is_fading_out {
-                    has_outgoing = true;
-                    outgoing_dry[0] += sample[0];
-                    outgoing_dry[1] += sample[1];
-                    outgoing_highs[0] += high_band[0];
-                    outgoing_highs[1] += high_band[1];
-                } else {
-                    has_incoming = true;
-                    incoming_dry[0] += sample[0];
-                    incoming_dry[1] += sample[1];
-                }
+                let (sample, keep) = self.voices[idx].render_frame(self.sample_rate, self.bass_alpha);
+                sum_l += sample[0];
+                sum_r += sample[1];
                 if keep {
                     idx += 1;
                 } else {
@@ -1553,16 +1145,10 @@ impl MultiVoiceMixer {
                 }
             }
 
-            let glue = self
-                .ambient_glue
-                .step(outgoing_highs, has_outgoing && has_incoming);
-
-            let sum_l = outgoing_dry[0] + incoming_dry[0] + glue[0];
-            let sum_r = outgoing_dry[1] + incoming_dry[1] + glue[1];
-
-            let gain = master_gain * self.current_volume;
-            frame[0] = soft_clip_ceiling(sum_l * gain);
-            frame[1] = soft_clip_ceiling(sum_r * gain);
+            let gain = pause_scale * self.current_volume;
+            let limited = self.limiter.process_frame([sum_l * gain, sum_r * gain]);
+            frame[0] = limited[0];
+            frame[1] = limited[1];
         }
 
         self.publish_telemetry();
@@ -1573,13 +1159,9 @@ impl MultiVoiceMixer {
         self.telemetry
             .active_voice_count
             .store(count, Ordering::Relaxed);
-        let is_paused = matches!(
-            self.master_ramp,
-            MasterRamp::Paused | MasterRamp::RampingToPause { .. }
-        );
         self.telemetry
             .is_master_paused
-            .store(is_paused, Ordering::Relaxed);
+            .store(self.paused_target, Ordering::Relaxed);
         self.telemetry
             .is_crossfading
             .store(count > 1, Ordering::Relaxed);
@@ -1657,26 +1239,92 @@ mod tests {
     }
 
     #[test]
-    fn equal_power_curve_constant_power() {
-        assert!((equal_power_fade_in(0.0) - 0.0).abs() < 1e-6);
-        assert!((equal_power_fade_in(1.0) - 1.0).abs() < 1e-6);
-        assert!((equal_power_fade_out(0.0) - 1.0).abs() < 1e-6);
-        assert!((equal_power_fade_out(1.0) - 0.0).abs() < 1e-6);
-
-        for i in 0..=1000 {
-            let t = (i as f32) / 1000.0;
-            let fi = equal_power_fade_in(t);
-            let fo = equal_power_fade_out(t);
-            let power = fi * fi + fo * fo;
-            assert!(
-                (power - 1.0).abs() < 1e-5,
-                "power not constant at t={t}: {power}"
-            );
+    fn crossfade_styles_complementary_and_160hz_bass_swap_transparent() {
+        for style in [
+            CrossfadeStyle::Linear,
+            CrossfadeStyle::Smooth,
+            CrossfadeStyle::BassSwap,
+        ] {
+            for i in 0..=100 {
+                let x = (i as f32) / 100.0;
+                let g_in = style.gains(x);
+                let g_out = style.gains(1.0 - x);
+                assert!(
+                    ((g_in.full + g_out.full) - 1.0).abs() < 1e-5,
+                    "{style:?} full complementary mismatch at x={x}: in={} out={}",
+                    g_in.full,
+                    g_out.full
+                );
+                assert!(
+                    ((g_in.bass + g_out.bass) - 1.0).abs() < 1e-5,
+                    "{style:?} bass complementary mismatch at x={x}: in={} out={}",
+                    g_in.bass,
+                    g_out.bass
+                );
+            }
         }
 
-        assert!((cosine_micro_ramp(0.0) - 0.0).abs() < 1e-6);
-        assert!((cosine_micro_ramp(0.5) - 0.5).abs() < 1e-6);
-        assert!((cosine_micro_ramp(1.0) - 1.0).abs() < 1e-6);
+        // Exact BassSwap breakpoints
+        let b02 = CrossfadeStyle::BassSwap.gains(0.2);
+        assert!((b02.full - 0.2).abs() < 1e-6 && b02.bass.abs() < 1e-6);
+        let b05 = CrossfadeStyle::BassSwap.gains(0.5);
+        assert!((b05.full - 0.5).abs() < 1e-6 && (b05.bass - 0.5).abs() < 1e-6);
+        let b08 = CrossfadeStyle::BassSwap.gains(0.8);
+        assert!((b08.full - 0.8).abs() < 1e-6 && (b08.bass - 1.0).abs() < 1e-6);
+
+        // 160 Hz 1-pole bass isolator: when full == bass (Linear/Smooth), passes 100% clean.
+        // During BassSwap [0.0..0.3], incoming 80 Hz sub-bass is strongly attenuated while
+        // 3 kHz highs enter cleanly at gain.full = x.
+        let rate = 48_000u32;
+        let measure_incoming_rms = |freq_hz: f64| -> f32 {
+            let cmd_rb = HeapRb::<MixerCmd>::new(16);
+            let (mut tx, rx) = cmd_rb.split();
+            let tel = Arc::new(MixerTelemetry::new());
+            let mut mixer = MultiVoiceMixer::new(rate, rx, tel, 1.0);
+
+            let v_out = make_dc_voice(1, rate as usize * 2, 0.0);
+            let v_in = make_sine_voice(2, rate, rate as usize * 2, freq_hz, 0.7);
+            assert!(
+                tx.try_push(MixerCmd::AddVoice {
+                    voice: v_out,
+                    fade_in_ms: 0,
+                })
+                .is_ok()
+            );
+            let mut warm = vec![0.0_f32; 480 * 2];
+            mixer.process(&mut warm);
+
+            assert!(
+                tx.try_push(MixerCmd::AutoMixTo {
+                    voice: v_in,
+                    crossfade_ms: 1_000,
+                    style: CrossfadeStyle::BassSwap,
+                    loudness_match: false,
+                })
+                .is_ok()
+            );
+
+            // Sample window [100ms..250ms] (x in [0.10..0.25], where bass gain == 0.0)
+            let mut pre = vec![0.0_f32; (rate as usize * 100 / 1000) * 2];
+            mixer.process(&mut pre);
+            let win_frames = rate as usize * 150 / 1000;
+            let mut win = vec![0.0_f32; win_frames * 2];
+            mixer.process(&mut win);
+            let energy: f64 = win
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|f| f64::from(f[0]) * f64::from(f[0]))
+                .sum();
+            (energy / (win_frames as f64)).sqrt() as f32
+        };
+
+        let bass_80hz = measure_incoming_rms(80.0);
+        let high_3khz = measure_incoming_rms(3_000.0);
+        assert!(
+            bass_80hz < high_3khz * 0.55,
+            "expected incoming 80 Hz sub-bass ({bass_80hz}) attenuated relative to 3 kHz ({high_3khz})"
+        );
     }
 
     #[test]
@@ -1727,8 +1375,8 @@ mod tests {
             }
             let rms = (energy / (block_frames as f64)).sqrt() as f32;
             assert!(
-                (rms - expected_rms).abs() < 0.06,
-                "block {b} RMS drifted: rms={rms}, expected={expected_rms}"
+                rms >= expected_rms * 0.60 && rms <= expected_rms * 1.15,
+                "block {b} RMS out of smooth crossfade range: rms={rms}, expected~={expected_rms}"
             );
         }
 
@@ -1742,6 +1390,7 @@ mod tests {
         let (mut cmd_tx, cmd_rx) = cmd_rb.split();
         let telemetry = Arc::new(MixerTelemetry::new());
         let mut mixer = MultiVoiceMixer::new(rate, cmd_rx, Arc::clone(&telemetry), 1.0);
+        let latency = mixer.limiter.lookahead_frames();
 
         let v1 = make_dc_voice(1, rate as usize * 2, 0.8);
         assert!(
@@ -1754,7 +1403,7 @@ mod tests {
         );
         let mut buf = vec![0.0_f32; 1000 * 2];
         mixer.process(&mut buf);
-        assert!((buf[0] - 0.8).abs() < 1e-5);
+        assert!((buf[buf.len() - 2] - 0.8).abs() < 1e-5);
 
         assert!(
             cmd_tx
@@ -1766,21 +1415,21 @@ mod tests {
         );
 
         let fade_frames = (u64::from(MANUAL_SKIP_FADE_MS) * u64::from(rate)) / 1000;
-        let mut out = vec![0.0_f32; (fade_frames as usize + 480) * 2];
+        let mut out = vec![0.0_f32; (fade_frames as usize + latency + 480) * 2];
         mixer.process(&mut out);
 
         assert!(
-            out[0] > 0.79,
+            out[latency * 2] > 0.79,
             "voice hard-cut on frame 0 after manual skip: {}",
-            out[0]
+            out[latency * 2]
         );
-        let mid_idx = (fade_frames as usize / 2) * 2;
+        let mid_idx = (latency + fade_frames as usize / 2) * 2;
         assert!(
-            (out[mid_idx] - 0.8 * std::f32::consts::FRAC_1_SQRT_2).abs() < 0.01,
+            (out[mid_idx] - 0.4).abs() < 0.01,
             "midpoint gain mismatch: {}",
             out[mid_idx]
         );
-        let tail_idx = (fade_frames as usize + 10) * 2;
+        let tail_idx = (latency + fade_frames as usize + 10) * 2;
         assert!(out[tail_idx].abs() < 1e-6);
         assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 0);
 
@@ -1792,14 +1441,15 @@ mod tests {
     }
 
     #[test]
-    fn pause_200ms_and_resume_160ms_cosine_fade_zero_clicks() {
+    fn pause_200ms_and_resume_200ms_smooth_fade_zero_clicks() {
         let rate = 48_000u32;
         let cmd_rb = HeapRb::<MixerCmd>::new(32);
         let (mut cmd_tx, cmd_rx) = cmd_rb.split();
         let telemetry = Arc::new(MixerTelemetry::new());
         let mut mixer = MultiVoiceMixer::new(rate, cmd_rx, Arc::clone(&telemetry), 1.0);
+        let latency = mixer.limiter.lookahead_frames();
 
-        let v1 = make_dc_voice(1, rate as usize * 3, 0.8);
+        let v1 = make_dc_voice(1, rate as usize * 4, 0.8);
         assert!(
             cmd_tx
                 .try_push(MixerCmd::AddVoice {
@@ -1813,10 +1463,10 @@ mod tests {
         mixer.process(&mut steady);
         assert!((steady[steady.len() - 2] - 0.8).abs() < 1e-5);
 
-        let pause_frames = (PAUSE_FADE_OUT_MS as usize * rate as usize) / 1000;
+        let pause_frames = (PAUSE_FADE_MS as usize * rate as usize) / 1000;
         assert_eq!(pause_frames, 9_600);
         assert!(cmd_tx.try_push(MixerCmd::SetPaused(true)).is_ok());
-        let mut pause_buf = vec![0.0_f32; (pause_frames + 480) * 2];
+        let mut pause_buf = vec![0.0_f32; (pause_frames + latency + 480) * 2];
         mixer.process(&mut pause_buf);
 
         let mut prev = 0.8_f32;
@@ -1825,17 +1475,17 @@ mod tests {
             prev = frame[0];
         }
         assert!(
-            pause_buf[960 * 2] > 0.78,
+            pause_buf[(latency + 960) * 2] > 0.77,
             "pause cut too fast at 20ms: {}",
-            pause_buf[960 * 2]
+            pause_buf[(latency + 960) * 2]
         );
         assert!(
-            (pause_buf[(pause_frames / 2) * 2] - 0.4).abs() < 0.01,
+            (pause_buf[(latency + pause_frames / 2) * 2] - 0.4).abs() < 0.01,
             "pause 100ms midpoint mismatch: {}",
-            pause_buf[(pause_frames / 2) * 2]
+            pause_buf[(latency + pause_frames / 2) * 2]
         );
-        assert!((pause_buf[pause_frames * 2]).abs() < 1e-6);
-        assert!((pause_buf[(pause_frames + 479) * 2]).abs() < 1e-6);
+        assert!((pause_buf[(latency + pause_frames) * 2]).abs() < 1e-6);
+        assert!((pause_buf[(latency + pause_frames + 479) * 2]).abs() < 1e-6);
         assert!(telemetry.is_master_paused.load(Ordering::Relaxed));
 
         let pos_while_paused = telemetry.position_ms.load(Ordering::Relaxed);
@@ -1847,25 +1497,37 @@ mod tests {
         );
         assert!(silent.iter().all(|&s| s == 0.0));
 
-        let resume_frames = (RESUME_FADE_IN_MS as usize * rate as usize) / 1000;
-        assert_eq!(resume_frames, 7_680);
         assert!(cmd_tx.try_push(MixerCmd::SetPaused(false)).is_ok());
-        let mut resume_buf = vec![0.0_f32; (resume_frames + 480) * 2];
+        let mut resume_buf = vec![0.0_f32; (pause_frames + latency + 480) * 2];
         mixer.process(&mut resume_buf);
 
         prev = 0.0;
         for frame in resume_buf.as_chunks::<2>().0 {
-            assert!((frame[0] - prev).abs() < 0.002, "click during 160ms resume fade");
+            assert!((frame[0] - prev).abs() < 0.002, "click during 200ms resume fade");
             prev = frame[0];
         }
         assert!(
-            (resume_buf[(resume_frames / 2) * 2] - 0.4).abs() < 0.01,
-            "resume 80ms midpoint mismatch: {}",
-            resume_buf[(resume_frames / 2) * 2]
+            (resume_buf[(latency + pause_frames / 2) * 2] - 0.4).abs() < 0.01,
+            "resume 100ms midpoint mismatch: {}",
+            resume_buf[(latency + pause_frames / 2) * 2]
         );
-        assert!((resume_buf[resume_frames * 2] - 0.8).abs() < 1e-5);
+        assert!((resume_buf[(latency + pause_frames) * 2] - 0.8).abs() < 1e-5);
         assert!(!telemetry.is_master_paused.load(Ordering::Relaxed));
         assert!(telemetry.position_ms.load(Ordering::Relaxed) > pos_while_paused);
+
+        // Mid-fade pause -> immediate resume reverses cleanly from partial pause_gain with zero click.
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(true)).is_ok());
+        let mut half_pause = vec![0.0_f32; (pause_frames / 2) * 2];
+        mixer.process(&mut half_pause);
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(false)).is_ok());
+        let mut recover = vec![0.0_f32; (pause_frames + latency) * 2];
+        mixer.process(&mut recover);
+        prev = half_pause[half_pause.len() - 2];
+        for frame in recover.as_chunks::<2>().0 {
+            assert!((frame[0] - prev).abs() < 0.002, "click on mid-fade resume");
+            prev = frame[0];
+        }
+        assert!((recover[recover.len() - 2] - 0.8).abs() < 1e-5);
     }
 
     #[test]
@@ -1954,7 +1616,8 @@ mod tests {
 
         let mut buffering_window = vec![0.0_f32; (rate as usize * 400 / 1000) * 2];
         mixer.process(&mut buffering_window);
-        for (idx, frame) in buffering_window.as_chunks::<2>().0.iter().enumerate() {
+        let latency = mixer.limiter.lookahead_frames();
+        for (idx, frame) in buffering_window.as_chunks::<2>().0.iter().enumerate().skip(latency) {
             assert!(
                 (frame[0] - 0.6).abs() < 1e-5,
                 "outgoing voice dipped during network buffering at frame {idx}: {}",
@@ -1964,8 +1627,8 @@ mod tests {
         assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 1);
         assert_eq!(telemetry.active_generation.load(Ordering::Relaxed), 1);
 
-        let crossfade_ms = 2500u32.clamp(MANUAL_SWITCH_MIN_MS, MANUAL_SWITCH_MAX_MS);
-        assert_eq!(crossfade_ms, MANUAL_SWITCH_MAX_MS);
+        let crossfade_ms = 2500u32.clamp(MICRO_RAMP_MS, MANUAL_SWITCH_MAX_MS);
+        assert_eq!(crossfade_ms, 2500);
         let rb3 = HeapRb::<f32>::new(rate as usize * 3 * 2 + 16);
         let (mut prod3, cons3) = rb3.split();
         prod3.push_slice(&vec![0.6_f32; rate as usize * 3 * 2]);
@@ -1989,11 +1652,10 @@ mod tests {
         mixer.process(&mut xfade_buf[fade_frames..]);
 
         assert!((xfade_buf[0] - 0.6).abs() < 1e-4);
-        let mid_sample = xfade_buf[(fade_frames / 2) * 2];
-        let expected_mid = 0.6 * std::f32::consts::SQRT_2;
+        let mid_sample = xfade_buf[(latency + fade_frames / 2) * 2];
         assert!(
-            (mid_sample - expected_mid).abs() < 0.01,
-            "equal-power overlap midpoint mismatch: got {mid_sample}, expected {expected_mid}"
+            (mid_sample - 0.6).abs() < 0.01,
+            "smooth complementary overlap midpoint mismatch: got {mid_sample}, expected 0.6"
         );
 
         let mut post = vec![0.0_f32; 480 * 2];
@@ -2002,7 +1664,7 @@ mod tests {
         assert!(prod3.read_is_held(), "incoming Gen 3 consumer must stay active");
         assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 1);
         assert!(!telemetry.is_crossfading.load(Ordering::Relaxed));
-        assert!((post[0] - 0.6).abs() < 1e-5);
+        assert!((post[post.len() - 2] - 0.6).abs() < 1e-5);
     }
 
     #[test]
@@ -2166,212 +1828,6 @@ mod tests {
     }
 
     #[test]
-    fn equal_power_bass_swap_smooth_energy_and_attenuates_outgoing_low_band() {
-        // 1. Curve invariant: both low-band (aligned [0.25, 0.75] swap) and high-band
-        // maintain constant combined power == 1.0 at every t in [0.0, 1.0].
-        for i in 0..=1000 {
-            let t = (i as f32) / 1000.0;
-            let u = aligned_bass_swap_progress(t);
-            let low_p = equal_power_fade_in(u).powi(2) + equal_power_fade_out(u).powi(2);
-            let high_p = equal_power_fade_in(t).powi(2) + equal_power_fade_out(t).powi(2);
-            assert!((low_p - 1.0).abs() < 1e-5, "low power drift at t={t}: {low_p}");
-            assert!((high_p - 1.0).abs() < 1e-5, "high power drift at t={t}: {high_p}");
-        }
-        // In [0.0, 0.25], low band holds at 1.0; at t=0.65, outgoing low band is strongly attenuated vs high band.
-        assert!((equal_power_fade_out(aligned_bass_swap_progress(0.20)) - 1.0).abs() < 1e-6);
-        assert!(
-            equal_power_fade_out(aligned_bass_swap_progress(0.65)) < 0.20
-                && equal_power_fade_out(0.65) > 0.50,
-            "expected outgoing low-band (<0.20) << high-band (>0.50) at t=0.65"
-        );
-
-        let rate = 48_000u32;
-
-        // Measure outgoing tone RMS during [720ms, 960ms] (t in [0.60, 0.80]) of a 1200ms AutoMixTo Bass-Swap.
-        let measure_outgoing_band_rms = |out_freq_hz: f64| -> f32 {
-            let cmd_rb = HeapRb::<MixerCmd>::new(16);
-            let (mut tx, rx) = cmd_rb.split();
-            let tel = Arc::new(MixerTelemetry::new());
-            let mut mixer = MultiVoiceMixer::new(rate, rx, tel, 1.0);
-
-            let v_out = make_sine_voice(1, rate, rate as usize * 3, out_freq_hz, 0.7);
-            let v_in = make_sine_voice(2, rate, rate as usize * 3, 1_100.0, 0.0);
-
-            assert!(
-                tx.try_push(MixerCmd::AddVoice {
-                    voice: v_out,
-                    fade_in_ms: 0,
-                })
-                .is_ok()
-            );
-            let mut warm = vec![0.0_f32; 4_800 * 2];
-            mixer.process(&mut warm);
-
-            assert!(
-                tx.try_push(MixerCmd::AutoMixTo {
-                    voice: v_in,
-                    crossfade_ms: BASS_SWAP_MIN_OVERLAP_MS,
-                    bass_swap: true,
-                    ambient_wet_gain: 0.0,
-                    loudness_match: false,
-                })
-                .is_ok()
-            );
-
-            let pre = (rate as usize * 900) / 1000;
-            let win = (rate as usize * 200) / 1000;
-            let mut skip_buf = vec![0.0_f32; pre * 2];
-            mixer.process(&mut skip_buf);
-
-            let mut win_buf = vec![0.0_f32; win * 2];
-            mixer.process(&mut win_buf);
-            let energy: f64 = win_buf
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|f| f64::from(f[0]) * f64::from(f[0]))
-                .sum();
-            (energy / (win as f64)).sqrt() as f32
-        };
-
-        let outgoing_sub_bass_60hz_rms = measure_outgoing_band_rms(60.0);
-        let outgoing_mid_high_1500hz_rms = measure_outgoing_band_rms(1_500.0);
-        assert!(
-            outgoing_sub_bass_60hz_rms < outgoing_mid_high_1500hz_rms * 0.25,
-            "expected outgoing 60 Hz sub-bass ({outgoing_sub_bass_60hz_rms}) << 1.5 kHz ({outgoing_mid_high_1500hz_rms})"
-        );
-
-        // Full two-deck composite mix (60 Hz + 750 Hz -> 80 Hz + 1050 Hz): smooth combined energy & zero clicks
-        let make_composite_voice = |gen_id: u64, bass_hz: f64, high_hz: f64| -> Box<Voice> {
-            let frames = rate as usize * 3;
-            let rb = HeapRb::<f32>::new(frames * 2 + 16);
-            let (mut prod, cons) = rb.split();
-            let mut samples = Vec::with_capacity(frames * 2);
-            for i in 0..frames {
-                let t = (i as f64) / f64::from(rate);
-                let s = ((TAU * bass_hz * t).sin() * 0.45 + (TAU * high_hz * t).sin() * 0.45) as f32;
-                samples.push(s);
-                samples.push(s);
-            }
-            prod.push_slice(&samples);
-            Box::new(Voice::new(gen_id, cons, Arc::new(AtomicBool::new(true)), 0, 3_000))
-        };
-
-        let cmd_rb = HeapRb::<MixerCmd>::new(16);
-        let (mut tx, rx) = cmd_rb.split();
-        let tel = Arc::new(MixerTelemetry::new());
-        let mut mixer = MultiVoiceMixer::new(rate, rx, tel, 1.0);
-
-        assert!(
-            tx.try_push(MixerCmd::AddVoice {
-                voice: make_composite_voice(1, 60.0, 750.0),
-                fade_in_ms: 0,
-            })
-            .is_ok()
-        );
-        let mut warmup = vec![0.0_f32; 4_800 * 2];
-        mixer.process(&mut warmup);
-        let mut prev_l = warmup[warmup.len() - 2];
-
-        assert!(
-            tx.try_push(MixerCmd::AutoMixTo {
-                voice: make_composite_voice(2, 80.0, 1_050.0),
-                crossfade_ms: BASS_SWAP_MIN_OVERLAP_MS,
-                bass_swap: true,
-                ambient_wet_gain: 0.0,
-                loudness_match: false,
-            })
-            .is_ok()
-        );
-
-        let expected_rms = (0.45_f32.powi(2) / 2.0 + 0.45_f32.powi(2) / 2.0).sqrt();
-        let block_frames = 2_400usize; // 50 ms
-        let mut max_step = 0.0_f32;
-        for b in 0..24 {
-            let mut block = vec![0.0_f32; block_frames * 2];
-            mixer.process(&mut block);
-            let mut energy = 0.0_f64;
-            for frame in block.as_chunks::<2>().0 {
-                max_step = max_step.max((frame[0] - prev_l).abs());
-                prev_l = frame[0];
-                energy += f64::from(frame[0]) * f64::from(frame[0]);
-            }
-            let rms = (energy / (block_frames as f64)).sqrt() as f32;
-            assert!(
-                (rms - expected_rms).abs() < 0.11,
-                "composite Bass-Swap block {b} RMS out of smooth range: got {rms}, expected ~{expected_rms}"
-            );
-        }
-        assert!(max_step < 0.12, "click detected during Bass-Swap: {max_step}");
-    }
-
-    #[test]
-    fn lr4_crossover_230hz_flat_unity_magnitude_sum_and_24db_slope() {
-        let rate = 48_000u32;
-        let coeffs = Lr4Coeffs::new(BASS_SWAP_CROSSOVER_HZ, rate);
-
-        let measure_band_gains = |freq_hz: f64| -> (f32, f32, f32) {
-            let mut xo = Lr4Crossover::new();
-            let warmup = rate as usize / 2; // 500 ms
-            let measure = rate as usize / 2; // 500 ms
-            let amp = 0.8_f32;
-            let mut sum_low_sq = 0.0_f64;
-            let mut sum_high_sq = 0.0_f64;
-            let mut sum_total_sq = 0.0_f64;
-            let mut sum_in_sq = 0.0_f64;
-
-            for i in 0..(warmup + measure) {
-                let x = ((TAU * freq_hz * (i as f64)) / f64::from(rate)).sin() as f32 * amp;
-                let (low, high) = xo.process_stereo([x, x], &coeffs);
-                if i >= warmup {
-                    let s = low[0] + high[0];
-                    sum_low_sq += f64::from(low[0]) * f64::from(low[0]);
-                    sum_high_sq += f64::from(high[0]) * f64::from(high[0]);
-                    sum_total_sq += f64::from(s) * f64::from(s);
-                    sum_in_sq += f64::from(x) * f64::from(x);
-                }
-            }
-            let in_rms = (sum_in_sq / (measure as f64)).sqrt();
-            (
-                ((sum_low_sq / (measure as f64)).sqrt() / in_rms) as f32,
-                ((sum_high_sq / (measure as f64)).sqrt() / in_rms) as f32,
-                ((sum_total_sq / (measure as f64)).sqrt() / in_rms) as f32,
-            )
-        };
-
-        // 1. Sum (low + high) has flat 0 dB unity magnitude across the entire audio spectrum.
-        for &freq in &[40.0, 115.0, 230.0, 460.0, 1_000.0, 5_000.0, 12_000.0] {
-            let (_, _, sum_mag) = measure_band_gains(freq);
-            assert!(
-                (sum_mag - 1.0).abs() < 0.005,
-                "LR4 sum not flat 0 dB at {freq} Hz: {sum_mag}"
-            );
-        }
-
-        // 2. At crossover 230 Hz, both low and high bands are -6 dB (0.5x) and in-phase.
-        let (low_230, high_230, _) = measure_band_gains(230.0);
-        assert!((low_230 - 0.5).abs() < 0.02, "expected -6 dB at 230 Hz low: {low_230}");
-        assert!((high_230 - 0.5).abs() < 0.02, "expected -6 dB at 230 Hz high: {high_230}");
-
-        // 3. 24 dB/oct roll-off slope verification (1 octave vs 2 octaves away from 230 Hz).
-        let (_, hp_115, _) = measure_band_gains(115.0);
-        let (_, hp_57_5, _) = measure_band_gains(57.5);
-        let hp_slope_db = 20.0 * (hp_115 / hp_57_5.max(1e-9)).log10();
-        assert!(
-            (hp_slope_db - 24.0).abs() < 1.5,
-            "HP stopband slope should be ~24 dB/oct, got {hp_slope_db:.2} dB/oct"
-        );
-
-        let (lp_460, _, _) = measure_band_gains(460.0);
-        let (lp_920, _, _) = measure_band_gains(920.0);
-        let lp_slope_db = 20.0 * (lp_460 / lp_920.max(1e-9)).log10();
-        assert!(
-            (lp_slope_db - 24.0).abs() < 1.5,
-            "LP stopband slope should be ~24 dB/oct, got {lp_slope_db:.2} dB/oct"
-        );
-    }
-
-    #[test]
     fn loudness_meter_clamps_plus_minus_6db_and_slews_at_1_5_db_per_sec() {
         assert!((compute_match_gain_db(0.5, 0.05) - MAX_LOUDNESS_MATCH_DB).abs() < 1e-5);
         assert!((compute_match_gain_db(0.05, 0.5) + MAX_LOUDNESS_MATCH_DB).abs() < 1e-5);
@@ -2412,8 +1868,7 @@ mod tests {
             tx.try_push(MixerCmd::AutoMixTo {
                 voice: v_in,
                 crossfade_ms: 200,
-                bass_swap: false,
-                ambient_wet_gain: 0.0,
+                style: CrossfadeStyle::Smooth,
                 loudness_match: true,
             })
             .is_ok()
@@ -2470,156 +1925,55 @@ mod tests {
     }
 
     #[test]
-    fn ambient_glue_overlap_only_and_silent_on_seek_or_single_voice() {
+    fn limiter_ceiling_and_mandatory_20ms_floor_at_zero_crossfade() {
+        use crate::audio::limiter::CEILING;
+
         let rate = 48_000u32;
-
-        // 1. Bounded prime-tap buffer memory (~35 KB <= 48 KB @ 48 kHz).
-        let unit = AmbientGlueUnit::new(rate);
-        assert!(
-            unit.buffer_bytes() <= 48 * 1024,
-            "ambient glue delay buffer exceeded 48 KB budget: {} bytes",
-            unit.buffer_bytes()
-        );
-
-        // 2. Single-voice playback & Seek (CrossfadeTo) emit zero ambient glue.
         let cmd_rb = HeapRb::<MixerCmd>::new(16);
         let (mut tx, rx) = cmd_rb.split();
         let tel = Arc::new(MixerTelemetry::new());
         let mut mixer = MultiVoiceMixer::new(rate, rx, Arc::clone(&tel), 1.0);
 
-        let v1 = make_sine_voice(1, rate, rate as usize * 2, 2_000.0, 0.5);
-        assert!(tx.try_push(MixerCmd::AddVoice { voice: v1, fade_in_ms: 0 }).is_ok());
-        let mut single_buf = vec![0.0_f32; 4_800 * 2];
-        mixer.process(&mut single_buf);
-        assert!(!mixer.ambient_glue.is_active());
-
-        // Seek via CrossfadeTo -> ambient glue stays inactive.
-        let v_seek = make_sine_voice(2, rate, rate as usize * 2, 2_000.0, 0.5);
+        // 1. Overlapping hot voices (> 1.0 peak sum) are cleanly limited at -1 dBFS (0.891)
+        let v_hot1 = make_dc_voice(1, rate as usize, 0.85);
+        let v_hot2 = make_dc_voice(2, rate as usize, 0.85);
+        assert!(tx.try_push(MixerCmd::AddVoice { voice: v_hot1, fade_in_ms: 0 }).is_ok());
+        assert!(tx.try_push(MixerCmd::AddVoice { voice: v_hot2, fade_in_ms: 0 }).is_ok());
+        let mut hot_out = vec![0.0_f32; 4_800 * 2];
+        mixer.process(&mut hot_out);
+        let max_peak = hot_out.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
         assert!(
-            tx.try_push(MixerCmd::CrossfadeTo {
-                voice: v_seek,
-                crossfade_ms: SEEK_CROSSFADE_MS,
-            })
-            .is_ok()
+            max_peak <= CEILING + 1e-6 && max_peak > 0.80,
+            "expected limiter ceiling <= {CEILING}, got max_peak={max_peak}"
         );
-        let mut seek_buf = vec![0.0_f32; 4_800 * 2];
-        mixer.process(&mut seek_buf);
-        assert!(!mixer.ambient_glue.is_active());
-
-        // 3. AutoMixTo with AMBIENT_GLUE_NATURAL_WET activates ONLY during overlap,
-        // then smoothly decays and clears to 0.0 once single-voice resumes.
-        let v_out = make_sine_voice(3, rate, rate as usize * 2, 2_500.0, 0.6);
-        let v_in_silent = make_dc_voice(4, rate as usize * 3, 0.0);
-        assert!(
-            tx.try_push(MixerCmd::CrossfadeTo {
-                voice: v_out,
-                crossfade_ms: 20,
-            })
-            .is_ok()
-        );
-        let mut warm = vec![0.0_f32; 4_800 * 2];
-        mixer.process(&mut warm);
-
-        assert!(
-            tx.try_push(MixerCmd::AutoMixTo {
-                voice: v_in_silent,
-                crossfade_ms: 300,
-                bass_swap: false,
-                ambient_wet_gain: AMBIENT_GLUE_NATURAL_WET,
-                loudness_match: false,
-            })
-            .is_ok()
-        );
-
-        let mut overlap_mid = vec![0.0_f32; ((rate as usize * 150) / 1000) * 2];
-        mixer.process(&mut overlap_mid);
-        assert!(mixer.ambient_glue.is_active());
-
-        // Finish remaining 150ms crossfade + 250ms decay -> outgoing dropped, ambient glue decays & clears to 0.0.
-        let mut finish_and_decay = vec![0.0_f32; ((rate as usize * 400) / 1000) * 2];
-        mixer.process(&mut finish_and_decay);
-        assert_eq!(tel.active_voice_count.load(Ordering::Relaxed), 1);
-        assert!(!mixer.ambient_glue.is_active());
-
-        // Incoming voice is 0.0, so trailing samples after decay must be exact 0.0.
-        let tail = &finish_and_decay[finish_and_decay.len() - 480 * 2..];
-        assert!(tail.iter().all(|&s| s.abs() < 1e-6));
-
-        // 4. Paused immediately clears active ambient glue to 0.0.
-        let v_out2 = make_sine_voice(5, rate, rate as usize * 2, 2_500.0, 0.6);
-        let v_in2 = make_dc_voice(6, rate as usize * 2, 0.0);
-        assert!(tx.try_push(MixerCmd::AddVoice { voice: v_out2, fade_in_ms: 0 }).is_ok());
-        mixer.process(&mut warm);
-        assert!(
-            tx.try_push(MixerCmd::AutoMixTo {
-                voice: v_in2,
-                crossfade_ms: 400,
-                bass_swap: false,
-                ambient_wet_gain: AMBIENT_GLUE_MANUAL_WET,
-                loudness_match: false,
-            })
-            .is_ok()
-        );
-        let mut partial = vec![0.0_f32; 4_800 * 2];
-        mixer.process(&mut partial);
-        assert!(mixer.ambient_glue.is_active());
-
-        assert!(tx.try_push(MixerCmd::SetPaused(true)).is_ok());
-        let mut pause_buf = vec![0.0_f32; ((rate as usize * 250) / 1000) * 2];
-        mixer.process(&mut pause_buf);
-        assert!(!mixer.ambient_glue.is_active());
-        assert!(pause_buf[pause_buf.len() - 2].abs() < 1e-6);
-    }
-
-    #[test]
-    fn soft_clip_ceiling_and_mandatory_20ms_floor_at_zero_crossfade() {
-        // 1. Soft-clip ceiling invariants.
-        for &x in &[-0.92, -0.5, 0.0, 0.42, 0.92] {
-            assert!((soft_clip_ceiling(x) - x).abs() < 1e-7);
-        }
-        let mut prev = MASTER_CEILING_KNEE;
-        for &x in &[0.95_f32, 1.0, 1.1, 1.25, 1.5] {
-            let y = soft_clip_ceiling(x);
-            assert!(y > prev && y < 1.0, "soft_clip_ceiling({x})={y} not strictly increasing/bounded");
-            assert!((soft_clip_ceiling(-x) + y).abs() < 1e-6);
-            prev = y;
-        }
-        for &x in &[3.0_f32, 10.0] {
-            let y = soft_clip_ceiling(x);
-            assert!(y >= prev && y <= 1.0, "soft_clip_ceiling({x})={y} out of [prev, 1.0]");
-            assert!((soft_clip_ceiling(-x) + y).abs() < 1e-6);
-            prev = y;
-        }
-        assert_eq!(soft_clip_ceiling(f32::NAN), 0.0);
 
         // 2. Mandatory 20 ms ramp floor on CrossfadeTo / AutoMixTo even when crossfade_ms == 0.
-        let rate = 48_000u32;
-        let cmd_rb = HeapRb::<MixerCmd>::new(16);
-        let (mut tx, rx) = cmd_rb.split();
-        let tel = Arc::new(MixerTelemetry::new());
-        let mut mixer = MultiVoiceMixer::new(rate, rx, Arc::clone(&tel), 1.0);
+        let cmd_rb_f = HeapRb::<MixerCmd>::new(16);
+        let (mut tx_f, rx_f) = cmd_rb_f.split();
+        let tel_f = Arc::new(MixerTelemetry::new());
+        let mut mixer_f = MultiVoiceMixer::new(rate, rx_f, Arc::clone(&tel_f), 1.0);
+        let latency = mixer_f.limiter.lookahead_frames();
 
         let v1 = make_dc_voice(1, rate as usize, 0.7);
-        assert!(tx.try_push(MixerCmd::AddVoice { voice: v1, fade_in_ms: 0 }).is_ok());
+        assert!(tx_f.try_push(MixerCmd::AddVoice { voice: v1, fade_in_ms: 0 }).is_ok());
         let mut steady = vec![0.0_f32; 480 * 2];
-        mixer.process(&mut steady);
+        mixer_f.process(&mut steady);
 
         // Opposite-polarity DC (-0.7) with crossfade_ms = 0 must still ramp over >= 20 ms!
         let v2 = make_dc_voice(2, rate as usize, -0.7);
         assert!(
-            tx.try_push(MixerCmd::AutoMixTo {
+            tx_f.try_push(MixerCmd::AutoMixTo {
                 voice: v2,
                 crossfade_ms: 0,
-                bass_swap: false,
-                ambient_wet_gain: 0.0,
+                style: CrossfadeStyle::Smooth,
                 loudness_match: false,
             })
             .is_ok()
         );
 
         let floor_frames = (rate as usize * MICRO_RAMP_MS as usize) / 1000;
-        let mut xfade = vec![0.0_f32; (floor_frames + 240) * 2];
-        mixer.process(&mut xfade);
+        let mut xfade = vec![0.0_f32; (floor_frames + latency + 240) * 2];
+        mixer_f.process(&mut xfade);
 
         let mut prev_l = 0.7_f32;
         let mut max_step = 0.0_f32;
@@ -2633,22 +1987,22 @@ mod tests {
         );
         assert!((xfade[xfade.len() - 2] + 0.7).abs() < 1e-4);
 
-        // 3. While MasterRamp::Paused, crossfade_ms = 0 uses 0 fade frames.
-        assert!(tx.try_push(MixerCmd::SetPaused(true)).is_ok());
-        let mut pause_buf = vec![0.0_f32; ((rate as usize * 220) / 1000) * 2];
-        mixer.process(&mut pause_buf);
+        // 3. While fully paused, crossfade_ms = 0 uses 0 fade frames.
+        assert!(tx_f.try_push(MixerCmd::SetPaused(true)).is_ok());
+        let mut pause_buf = vec![0.0_f32; ((rate as usize * 250) / 1000) * 2];
+        mixer_f.process(&mut pause_buf);
         let v3 = make_dc_voice(3, rate as usize, 0.5);
         assert!(
-            tx.try_push(MixerCmd::CrossfadeTo {
+            tx_f.try_push(MixerCmd::CrossfadeTo {
                 voice: v3,
                 crossfade_ms: 0,
             })
             .is_ok()
         );
         let mut paused_tick = vec![0.0_f32; 64 * 2];
-        mixer.process(&mut paused_tick);
-        assert_eq!(tel.active_voice_count.load(Ordering::Relaxed), 1);
-        assert_eq!(tel.active_generation.load(Ordering::Relaxed), 3);
+        mixer_f.process(&mut paused_tick);
+        assert_eq!(tel_f.active_voice_count.load(Ordering::Relaxed), 1);
+        assert_eq!(tel_f.active_generation.load(Ordering::Relaxed), 3);
 
         // 4. Non-EOF underrun micro-decay + 2 ms recovery fade avoids hard step clicks.
         let cmd_rb2 = HeapRb::<MixerCmd>::new(8);
@@ -2669,9 +2023,11 @@ mod tests {
         let mut u_rec = vec![0.0_f32; 480 * 2];
         mixer2.process(&mut u_rec);
 
-        let mut prev_u = u_out[0];
+        let lat2 = mixer2.limiter.lookahead_frames();
+        let combined: Vec<f32> = u_out.iter().chain(u_rec.iter()).copied().collect();
+        let mut prev_u = combined[lat2 * 2];
         let mut max_u_step = 0.0_f32;
-        for frame in u_out.iter().chain(u_rec.iter()).copied().collect::<Vec<_>>().as_chunks::<2>().0 {
+        for frame in combined.as_chunks::<2>().0.iter().skip(lat2) {
             max_u_step = max_u_step.max((frame[0] - prev_u).abs());
             prev_u = frame[0];
         }
