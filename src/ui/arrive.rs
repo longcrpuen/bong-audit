@@ -2,9 +2,10 @@ use std::collections::{HashMap, HashSet};
 
 use egui::{Id, Rect, Shape, emath::TSTransform, vec2};
 
-pub const FADE: f64 = 0.56;
-pub const STEP: f64 = 0.045;
+pub const FADE: f64 = 0.48;
+pub const STEP: f64 = 0.04;
 pub const MAX_SEQ: usize = 14;
+pub const RISE: f32 = 14.0;
 
 #[derive(Clone, Default)]
 struct ArriveState {
@@ -18,13 +19,13 @@ fn state_id() -> Id {
     Id::new("bong_arrive_state")
 }
 
-/// Resets active arrival timestamps when the active view changes, while keeping
-/// already-settled groups visible so returning to loaded tabs never flashes blank.
+/// Resets active arrival and settled timestamps when the active view changes so every tab replays once.
 pub fn page(ctx: &egui::Context, changed_time: f64) {
     ctx.data_mut(|d| {
         let state = d.get_temp_mut_or_default::<ArriveState>(state_id());
         state.page_at = changed_time;
         state.groups.clear();
+        state.settled.clear();
         state.active = false;
     });
 }
@@ -227,6 +228,39 @@ mod tests {
                 });
             });
             assert!(!is_active(ctx));
+        });
+    }
+
+    #[test]
+    fn page_reset_replays_settled_groups_on_tab_switch() {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput {
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw.clone(), |ctx| {
+            begin_frame(ctx);
+            page(ctx, 0.0);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert_eq!(group(ui, "replay_group"), Some(0.0));
+            });
+        });
+
+        raw.time = Some(2.0);
+        let _ = ctx.run(raw.clone(), |ctx| {
+            begin_frame(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let since = group(ui, "replay_group").expect("settled group timestamp");
+                assert!(since < 2.0, "expected settled timestamp before 2.0, got {since}");
+            });
+        });
+
+        page(&ctx, 2.0);
+        let _ = ctx.run(raw, |ctx| {
+            begin_frame(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert_eq!(group(ui, "replay_group"), Some(2.0));
+            });
         });
     }
 }

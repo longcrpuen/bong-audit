@@ -126,7 +126,7 @@ pub fn render_library_view(
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                             for (idx, track) in highlights.iter().enumerate() {
-                                arrive::item(ui, shelf_since, idx, 14.0, |ui| {
+                                arrive::item(ui, shelf_since, idx, arrive::RISE, |ui| {
                                     let (clicked, artist_clicked) = render_square_track_card(
                                         ui,
                                         theme,
@@ -194,7 +194,7 @@ pub fn render_library_view(
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                             for (idx, entry) in deduped_highlights.iter().enumerate() {
-                                arrive::item(ui, shelf_since, idx, 14.0, |ui| {
+                                arrive::item(ui, shelf_since, idx, arrive::RISE, |ui| {
                                     let (clicked, artist_clicked) = render_square_track_card(
                                         ui,
                                         theme,
@@ -239,7 +239,7 @@ pub fn render_library_view(
                     }
 
                     for (idx, entry) in history.iter().enumerate().take(last).skip(first) {
-                        arrive::item(ui, hist_since, idx, 12.0, |ui| {
+                        arrive::item(ui, hist_since, idx, arrive::RISE, |ui| {
                             let is_active = active_id == Some(entry.track_id);
                             let is_liked = liked_ids.contains(&entry.track_id);
                             let outcome = render_clickable_track_row(

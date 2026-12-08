@@ -334,6 +334,10 @@ pub fn render_track_context_menu_button(
     )
 }
 
+pub(crate) fn row_pill_rect(row_rect: Rect) -> Rect {
+    row_rect.shrink2(vec2(0.0, 1.5))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_track_row_core(
     ui: &mut egui::Ui,
@@ -386,7 +390,7 @@ fn render_track_row_core(
     if let Some(fill) = bg {
         let rounding = if is_active { 16 } else { 10 };
         ui.painter()
-            .rect_filled(row_rect, CornerRadius::same(rounding), fill);
+            .rect_filled(row_pill_rect(row_rect), CornerRadius::same(rounding), fill);
     }
 
     let mut artist_clicked = false;
@@ -402,6 +406,7 @@ fn render_track_row_core(
             .max_rect(inner)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
             let art_rect = paint_artwork_thumb(
                 ui,
                 artwork,
@@ -429,7 +434,7 @@ fn render_track_row_core(
             }
 
             let right_controls_w = if show_duration { 130.0 } else { 72.0 };
-            let text_w = (inner.width() - art_dim - right_controls_w - 18.0).max(72.0);
+            let text_w = (inner.width() - art_dim - right_controls_w - 24.0).max(72.0);
             ui.vertical(|ui| {
                 ui.set_max_width(text_w);
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -667,7 +672,7 @@ pub fn render_track_rows_slice(
 
     for (local_idx, track) in rows.iter().enumerate().take(last).skip(first) {
         let queue_idx = index_offset + local_idx;
-        arrive::item(ui, list_since, local_idx, 12.0, |ui| {
+        arrive::item(ui, list_since, local_idx, arrive::RISE, |ui| {
             let is_active = active_id == Some(track.id);
             let is_liked = liked_ids.contains(&track.id);
             let outcome = render_clickable_track_row(
@@ -842,5 +847,21 @@ mod tests {
             });
         });
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn adjacent_row_pills_never_overlap() {
+        const { assert!(TRACK_ROW_GAP >= 2.0) };
+        let stride = TRACK_ROW_HEIGHT + TRACK_ROW_GAP;
+        let row_a = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, TRACK_ROW_HEIGHT));
+        let row_b = Rect::from_min_size(pos2(0.0, stride), vec2(600.0, TRACK_ROW_HEIGHT));
+        let pill_a = row_pill_rect(row_a);
+        let pill_b = row_pill_rect(row_b);
+        assert!(
+            pill_a.bottom() < pill_b.top(),
+            "adjacent row pills must not collide: a.bottom={} vs b.top={}",
+            pill_a.bottom(),
+            pill_b.top()
+        );
     }
 }

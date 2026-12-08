@@ -4,14 +4,14 @@ use std::time::{Duration, Instant};
 use bong::audio::AudioState;
 use bong::models::Track;
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Order, Pos2, Rect, RichText,
-    Sense, Stroke, UiBuilder, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Mesh, Order, Pos2, Rect,
+    RichText, Sense, Shape, Stroke, UiBuilder, pos2, vec2,
 };
 
 use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb};
 use crate::ui::format_duration_ms;
 use crate::ui::icons::{self, HeartAction};
-use crate::ui::theme::{BongTheme, ThemePreset, display_font_id};
+use crate::ui::theme::{BongTheme, ThemePreset, anim_bool_timed, display_font_id};
 use crate::ui::track_row::{ViewsActions, clickable_artist_label};
 
 const TOAST_DURATION: Duration = Duration::from_millis(4500);
@@ -172,7 +172,12 @@ pub fn render_queue_drawer(
     top_bar_h: f32,
     player_bar_h: f32,
 ) -> (ViewsActions, bool) {
-    let t = ctx.animate_bool_with_time(egui::Id::new("queue-drawer"), open, QUEUE_DRAWER_ANIM_SECS);
+    let t = anim_bool_timed(
+        ctx,
+        egui::Id::new("queue-drawer"),
+        open,
+        QUEUE_DRAWER_ANIM_SECS,
+    );
     let is_animating = t > 0.001 && t < 0.999;
     if t <= 0.001 {
         return (ViewsActions::default(), false);
@@ -453,7 +458,7 @@ pub fn render_queue_drawer(
     (actions, is_animating)
 }
 
-/// Renders the slide-up Now Playing overlay with concentric `egui::Painter` ambient tonal glow.
+/// Renders the slide-up Now Playing overlay with a smooth dark gradient wash behind the artwork.
 #[allow(clippy::too_many_arguments)]
 pub fn render_now_playing_overlay(
     ctx: &egui::Context,
@@ -465,7 +470,8 @@ pub fn render_now_playing_overlay(
     top_bar_h: f32,
     player_bar_h: f32,
 ) -> (ViewsActions, bool, bool) {
-    let t = ctx.animate_bool_with_time(
+    let t = anim_bool_timed(
+        ctx,
         egui::Id::new("now-playing-overlay"),
         open,
         NOW_PLAYING_ANIM_SECS,
@@ -495,6 +501,8 @@ pub fn render_now_playing_overlay(
         .and_then(|u| artwork.accent_color(u))
         .unwrap_or(theme.primary);
 
+    // `visible_clip` ends at `screen.bottom() - player_bar_h`, keeping the slide-up panel
+    // visually layered behind the Bottom Player Bar (`Order::Middle`).
     egui::Area::new(egui::Id::new("bong_now_playing_overlay"))
         .order(Order::Middle)
         .movable(false)
@@ -517,47 +525,7 @@ pub fn render_now_playing_overlay(
             };
             let painter = ui.painter();
             painter.rect_filled(panel_rect, CornerRadius::ZERO, base_fill);
-
-            // Pure Painter concentric translucent ambient glow behind artwork (zero blur shaders).
-            let glow_center = if wide {
-                pos2(
-                    panel_rect.left() + avail_w * 0.28,
-                    panel_rect.top() + avail_h * 0.44,
-                )
-            } else {
-                pos2(panel_rect.center().x, panel_rect.top() + avail_h * 0.34)
-            };
-            let max_r = (avail_w.min(avail_h) * 0.62).max(180.0);
-            for (scale, alpha) in [
-                (1.00_f32, 6_u8),
-                (0.82, 9),
-                (0.65, 13),
-                (0.49, 17),
-                (0.35, 21),
-                (0.22, 25),
-            ] {
-                painter.circle_filled(
-                    glow_center,
-                    max_r * scale,
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), alpha),
-                );
-            }
-            let secondary_center = pos2(
-                panel_rect.right() - avail_w * 0.20,
-                panel_rect.bottom() - avail_h * 0.22,
-            );
-            for (scale, alpha) in [(0.65_f32, 5_u8), (0.42, 8)] {
-                painter.circle_filled(
-                    secondary_center,
-                    max_r * scale,
-                    Color32::from_rgba_unmultiplied(
-                        theme.primary.r(),
-                        theme.primary.g(),
-                        theme.primary.b(),
-                        alpha,
-                    ),
-                );
-            }
+            painter.add(Shape::mesh(now_playing_wash_mesh(panel_rect, accent)));
 
             let inner_rect = panel_rect.shrink2(vec2(28.0, 18.0));
             ui.scope_builder(
@@ -688,14 +656,25 @@ fn render_now_playing_stage(
         .as_ref()
         .or(state.loading_track.as_ref());
 
-    paint_artwork_thumb(
+    let shadow_idx = ui.painter().add(Shape::Noop);
+    let art_rect = paint_artwork_thumb(
         ui,
         artwork,
         track_opt.and_then(|t| t.artwork_url.as_deref()),
         track_opt.and_then(|t| t.title.chars().next()),
         vec2(art_dim, art_dim),
-        CornerRadius::same(22),
+        CornerRadius::same(12),
         theme,
+    );
+    ui.painter().set(
+        shadow_idx,
+        egui::epaint::Shadow {
+            offset: [0, 10],
+            blur: 28,
+            spread: 0,
+            color: Color32::from_black_alpha(110),
+        }
+        .as_shape(art_rect, CornerRadius::same(12)),
     );
 
     ui.add_space(18.0);
@@ -943,6 +922,21 @@ fn render_up_next_panel(
         });
 }
 
+fn now_playing_wash_mesh(rect: Rect, accent: Color32) -> Mesh {
+    let mut mesh = Mesh::default();
+    let lt = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44);
+    let rt = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26);
+    let rb = Color32::TRANSPARENT;
+    let lb = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 8);
+    mesh.colored_vertex(rect.left_top(), lt);
+    mesh.colored_vertex(rect.right_top(), rt);
+    mesh.colored_vertex(rect.right_bottom(), rb);
+    mesh.colored_vertex(rect.left_bottom(), lb);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    mesh
+}
+
 fn paint_copy_link_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
     let stroke = Stroke::new((size * 0.11).clamp(1.2, 1.6), color);
     let back = Rect::from_center_size(center + vec2(-size * 0.14, -size * 0.14), vec2(size * 0.48, size * 0.56));
@@ -1004,5 +998,20 @@ mod tests {
         toast.clear();
         assert!(!toast.is_visible(after));
         assert_eq!(toast.remaining(after), None);
+    }
+
+    #[test]
+    fn now_playing_wash_tint_stays_under_18_percent() {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let mesh = now_playing_wash_mesh(rect, Color32::from_rgb(0xF2, 0x8B, 0x50));
+        assert_eq!(mesh.vertices.len(), 4);
+        assert!(mesh.vertices.iter().any(|v| v.color.a() > 0));
+        for v in &mesh.vertices {
+            assert!(
+                v.color.a() <= 46,
+                "wash tint alpha must stay <= 18% (46), got {}",
+                v.color.a()
+            );
+        }
     }
 }

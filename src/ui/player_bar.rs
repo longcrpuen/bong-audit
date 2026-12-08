@@ -229,9 +229,12 @@ pub fn step_top_edge_seek_bar(
     };
     let thumb_x = left + (right - left) * progress;
 
-    let hover_t = ui
-        .ctx()
-        .animate_bool_with_time(seek_id.with("hover_t"), hovered_or_down, 0.12);
+    let hover_t = crate::ui::theme::anim_bool_timed(
+        ui.ctx(),
+        seek_id.with("hover_t"),
+        hovered_or_down,
+        0.12,
+    );
     let track_h = SEEK_IDLE_HEIGHT + (SEEK_HOVER_HEIGHT - SEEK_IDLE_HEIGHT) * hover_t;
     let track_rect = Rect::from_min_max(
         pos2(left, bar_rect.top()),
@@ -310,7 +313,6 @@ pub fn render_player_bar(
     rail_width: f32,
     mascot_slots: &mut MascotSlots,
     latch: &mut SeekLatchState,
-    play_morph_t: f32,
 ) -> PlayerBarActions {
     let mut actions = PlayerBarActions::default();
 
@@ -346,8 +348,8 @@ pub fn render_player_bar(
 
     // Single clean horizontal row centered on one shared vertical midline (`~72px` tall).
     let row_rect = Rect::from_min_max(
-        pos2(bar_rect.left() + 16.0, bar_rect.top() + SEEK_HOVER_HEIGHT),
-        pos2(bar_rect.right() - 16.0, bar_rect.bottom()),
+        pos2(bar_rect.left() + 24.0, bar_rect.top() + SEEK_HOVER_HEIGHT),
+        pos2(bar_rect.right() - 24.0, bar_rect.bottom()),
     );
     let row_w = row_rect.width().max(320.0);
     let center_w = 196.0_f32.min((row_w * 0.34).max(168.0));
@@ -406,7 +408,7 @@ pub fn render_player_bar(
             }
 
             let heart_reserve = if state.active_track.is_some() { 38.0 } else { 0.0 };
-            let text_w = (left_rect.width() - 44.0 - heart_reserve - 22.0).max(72.0);
+            let text_w = (left_rect.width() - 44.0 - heart_reserve - 22.0).clamp(72.0, 280.0);
             ui.vertical(|ui| {
                 ui.set_max_width(text_w);
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -478,22 +480,12 @@ pub fn render_player_bar(
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let controls_w = 28.0 + 30.0 + 38.0 + 30.0 + 28.0 + 4.0 * 6.0;
+            let controls_w = 28.0 + 30.0 + 40.0 + 30.0 + 28.0 + 4.0 * 6.0;
             let lead = ((center_rect.width() - controls_w) * 0.5).max(0.0);
             if lead > 0.0 {
                 ui.add_space(lead);
             }
 
-            let shuf_bg = if state.shuffle_enabled {
-                theme.primary_container
-            } else {
-                Color32::TRANSPARENT
-            };
-            let shuf_hover = if state.shuffle_enabled {
-                theme.primary_container.linear_multiply(1.12)
-            } else {
-                theme.secondary_container
-            };
             let shuf_tip = if state.shuffle_enabled {
                 "Tắt phát ngẫu nhiên"
             } else {
@@ -503,18 +495,21 @@ pub fn render_player_bar(
                 ui,
                 vec2(28.0, 28.0),
                 CornerRadius::same(14),
-                shuf_bg,
-                shuf_hover,
+                Color32::TRANSPARENT,
+                Color32::from_white_alpha(24),
                 Some(shuf_tip),
                 |painter, center, hovered| {
                     let fg = if state.shuffle_enabled {
-                        theme.primary
+                        Color32::WHITE
                     } else if hovered {
                         theme.on_surface
                     } else {
                         theme.on_surface_variant
                     };
                     icons::paint_shuffle_icon(painter, center, 15.0, fg);
+                    if state.shuffle_enabled {
+                        painter.circle_filled(center + vec2(0.0, 11.0), 1.5, Color32::WHITE);
+                    }
                 },
             )
             .clicked()
@@ -529,7 +524,7 @@ pub fn render_player_bar(
                 actions.prev = true;
             }
 
-            let play_size = vec2(38.0, 38.0);
+            let play_size = vec2(40.0, 40.0);
             let (play_rect, play_resp) = ui.allocate_exact_size(
                 play_size,
                 if has_track {
@@ -540,27 +535,22 @@ pub fn render_player_bar(
             );
             if has_track && play_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                ui.painter().circle_filled(
+                    play_rect.center(),
+                    19.0,
+                    Color32::from_white_alpha(24),
+                );
             }
-            let r = 19.0 + (12.0 - 19.0) * play_morph_t.clamp(0.0, 1.0);
-            let bg = if !has_track {
-                theme.surface_container_high
-            } else if play_resp.hovered() {
-                theme.primary.linear_multiply(1.08)
-            } else {
-                theme.primary
-            };
             let fg = if has_track {
-                theme.on_primary
+                Color32::WHITE
             } else {
                 theme.on_surface_variant
             };
-            ui.painter()
-                .rect_filled(play_rect, CornerRadius::same(r.round() as u8), bg);
             let c = play_resp.rect.center();
             if state.is_playing {
-                icons::paint_pause_icon(ui.painter(), c, 14.5, fg);
+                icons::paint_pause_icon(ui.painter(), c, 20.0, fg);
             } else {
-                icons::paint_play_icon(ui.painter(), c, 14.5, fg);
+                icons::paint_play_icon(ui.painter(), c, 20.0, fg);
             }
             let play_clicked = if has_track {
                 let tip = if state.is_playing {
@@ -584,16 +574,6 @@ pub fn render_player_bar(
             }
 
             let repeat_active = state.repeat_mode != RepeatMode::Off;
-            let rep_bg = if repeat_active {
-                theme.primary_container
-            } else {
-                Color32::TRANSPARENT
-            };
-            let rep_hover = if repeat_active {
-                theme.primary_container.linear_multiply(1.12)
-            } else {
-                theme.secondary_container
-            };
             let rep_tip = match state.repeat_mode {
                 RepeatMode::Off => "Lặp lại: Tắt",
                 RepeatMode::All => "Lặp lại: Tất cả",
@@ -603,12 +583,12 @@ pub fn render_player_bar(
                 ui,
                 vec2(28.0, 28.0),
                 CornerRadius::same(14),
-                rep_bg,
-                rep_hover,
+                Color32::TRANSPARENT,
+                Color32::from_white_alpha(24),
                 Some(rep_tip),
                 |painter, center, hovered| {
                     let fg = if repeat_active {
-                        theme.primary
+                        Color32::WHITE
                     } else if hovered {
                         theme.on_surface
                     } else {
@@ -621,6 +601,9 @@ pub fn render_player_bar(
                         state.repeat_mode,
                         fg,
                     );
+                    if repeat_active {
+                        painter.circle_filled(center + vec2(0.0, 11.0), 1.5, Color32::WHITE);
+                    }
                 },
             )
             .clicked()
@@ -638,16 +621,6 @@ pub fn render_player_bar(
         |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
 
-            let np_bg = if now_playing_open {
-                theme.primary_container
-            } else {
-                theme.surface_container_high
-            };
-            let np_hover = if now_playing_open {
-                theme.primary_container.linear_multiply(1.12)
-            } else {
-                theme.secondary_container
-            };
             let np_tip = if now_playing_open {
                 "Đóng Đang phát"
             } else {
@@ -656,13 +629,13 @@ pub fn render_player_bar(
             if icons::icon_only_button(
                 ui,
                 vec2(30.0, 30.0),
-                CornerRadius::same(12),
-                np_bg,
-                np_hover,
+                CornerRadius::same(15),
+                Color32::TRANSPARENT,
+                Color32::from_white_alpha(24),
                 Some(np_tip),
                 |painter, center, hovered| {
                     let fg = if now_playing_open {
-                        theme.primary
+                        Color32::WHITE
                     } else if hovered {
                         theme.on_surface
                     } else {
@@ -688,50 +661,42 @@ pub fn render_player_bar(
             } else {
                 q_count.to_string()
             };
-            let q_bg = if queue_drawer_open {
-                theme.primary_container
-            } else {
-                theme.surface_container_high
-            };
-            let q_hover = if queue_drawer_open {
-                theme.primary_container.linear_multiply(1.12)
-            } else {
-                theme.secondary_container
-            };
-            let q_fg = if queue_drawer_open {
-                theme.on_primary_container
-            } else {
-                theme.on_surface_variant
-            };
-            let (q_rect, q_resp) = ui.allocate_exact_size(vec2(52.0, 30.0), Sense::click());
-            if q_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            ui.painter().rect_filled(
-                q_rect,
-                CornerRadius::same(14),
-                if q_resp.hovered() { q_hover } else { q_bg },
-            );
-            icons::paint_queue_icon(
-                ui.painter(),
-                pos2(q_rect.left() + 16.0, q_rect.center().y),
-                15.0,
-                q_fg,
-            );
-            ui.painter().text(
-                pos2(q_rect.right() - 10.0, q_rect.center().y),
-                egui::Align2::RIGHT_CENTER,
-                count_label,
-                egui::FontId::monospace(11.0),
-                if queue_drawer_open {
-                    theme.primary
-                } else {
-                    theme.on_surface
-                },
-            );
-            if q_resp.on_hover_text("Hàng đợi").clicked() {
-                actions.toggle_queue_drawer = true;
-            }
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if q_count > 0 {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(count_label)
+                                .monospace()
+                                .size(10.5)
+                                .color(theme.on_surface_variant),
+                        )
+                        .selectable(false),
+                    );
+                }
+                if icons::icon_only_button(
+                    ui,
+                    vec2(30.0, 30.0),
+                    CornerRadius::same(15),
+                    Color32::TRANSPARENT,
+                    Color32::from_white_alpha(24),
+                    Some("Hàng đợi"),
+                    |painter, center, hovered| {
+                        let fg = if queue_drawer_open {
+                            Color32::WHITE
+                        } else if hovered {
+                            theme.on_surface
+                        } else {
+                            theme.on_surface_variant
+                        };
+                        icons::paint_queue_icon(painter, center, 15.0, fg);
+                    },
+                )
+                .clicked()
+                {
+                    actions.toggle_queue_drawer = true;
+                }
+            });
 
             let mut vol_pct = (state.volume * 100.0).round();
             if paint_slim_slider(
@@ -758,13 +723,13 @@ pub fn render_player_bar(
                 vec2(26.0, 26.0),
                 CornerRadius::same(13),
                 Color32::TRANSPARENT,
-                theme.secondary_container,
+                Color32::from_white_alpha(24),
                 Some(mute_tip),
                 |painter, center, hovered| {
                     let fg = if is_muted {
-                        theme.primary
-                    } else if hovered {
                         theme.on_surface
+                    } else if hovered {
+                        Color32::WHITE
                     } else {
                         theme.on_surface_variant
                     };
@@ -829,12 +794,12 @@ fn draw_circle_transport_btn(
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         ui.painter()
-            .circle_filled(rect.center(), 14.0, theme.secondary_container);
+            .circle_filled(rect.center(), 14.0, Color32::from_white_alpha(24));
     }
     let fg = if resp.hovered() {
-        theme.on_surface
+        Color32::WHITE
     } else {
-        theme.on_surface_variant
+        theme.on_surface
     };
     let c = rect.center();
     if is_next {
@@ -1037,7 +1002,6 @@ mod tests {
                             200.0,
                             &mut mascot_slots,
                             &mut latch,
-                            0.0,
                         );
                     });
             },
@@ -1114,7 +1078,6 @@ mod tests {
                             rail_width,
                             &mut mascot_slots,
                             &mut latch,
-                            0.0,
                         );
                     });
             },

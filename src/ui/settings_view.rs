@@ -126,7 +126,7 @@ fn render_audio_column(
     let count = 3;
 
     // 1. Auto-Mix duration (0..=8000 ms)
-    arrive::item(ui, settings_since, 0, 14.0, |ui| {
+    arrive::item(ui, settings_since, 0, arrive::RISE, |ui| {
         grouped_card(ui, theme, m3e_group_corner_radius(0, count), |ui| {
             ui.label(
                 RichText::new("Auto-Mix mặc định")
@@ -169,7 +169,7 @@ fn render_audio_column(
     ui.add_space(GROUP_GAP_Y);
 
     // 2. CrossfadeStyle selector (Linear, Smooth, BassSwap)
-    arrive::item(ui, settings_since, 1, 14.0, |ui| {
+    arrive::item(ui, settings_since, 1, arrive::RISE, |ui| {
         grouped_card(ui, theme, m3e_group_corner_radius(1, count), |ui| {
             ui.label(
                 RichText::new("Kiểu chuyển tiếp (CrossfadeStyle)")
@@ -251,7 +251,7 @@ fn render_audio_column(
     ui.add_space(GROUP_GAP_Y);
 
     // 3. Master volume + Auto-Vibe toggle
-    arrive::item(ui, settings_since, 2, 14.0, |ui| {
+    arrive::item(ui, settings_since, 2, arrive::RISE, |ui| {
         grouped_card(ui, theme, m3e_group_corner_radius(2, count), |ui| {
             ui.label(
                 RichText::new("Âm lượng tổng")
@@ -357,7 +357,7 @@ fn render_appearance_and_system_column(
     let count = 2;
 
     // 1. Clean Classic appearance card
-    arrive::item(ui, settings_since, 3, 14.0, |ui| {
+    arrive::item(ui, settings_since, 3, arrive::RISE, |ui| {
         grouped_card(ui, theme, m3e_group_corner_radius(0, count), |ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -437,7 +437,7 @@ fn render_appearance_and_system_column(
     ui.add_space(GROUP_GAP_Y);
 
     // 2. System, Font hierarchy, GPU & RAM telemetry
-    arrive::item(ui, settings_since, 4, 14.0, |ui| {
+    arrive::item(ui, settings_since, 4, arrive::RISE, |ui| {
         grouped_card(ui, theme, m3e_group_corner_radius(1, count), |ui| {
             ui.label(
                 RichText::new("Hệ thống & Font")

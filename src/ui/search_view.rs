@@ -9,7 +9,7 @@ use egui::{
 
 use crate::ui::NavDestination;
 use crate::ui::arrive;
-use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb};
+use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb, paint_avatar};
 use crate::ui::format_duration_ms;
 use crate::ui::icons::{self, HeartAction};
 use crate::ui::skeleton::{
@@ -174,84 +174,88 @@ pub fn render_search_view(
 
             // Section 1: Kết quả hàng đầu + Bài hát nổi bật (Top 4)
             if results.top_track.is_some() || !top_tracks.is_empty() {
-                let split = avail_w >= 680.0 && results.top_track.is_some() && !top_tracks.is_empty();
-                let gap = 14.0_f32;
-                if split {
-                    let left_w = ((avail_w - gap) * 0.42).floor().max(260.0);
-                    let right_w = (avail_w - gap - left_w).max(260.0);
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.allocate_ui_with_layout(
-                            vec2(left_w, 232.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.set_min_width(left_w);
-                                ui.set_max_width(left_w);
-                                if let Some(ref top) = results.top_track {
-                                    render_top_result_section(
+                let top_since = arrive::group(ui, "search_top_section");
+                arrive::item(ui, top_since, 0, arrive::RISE, |ui| {
+                    let split =
+                        avail_w >= 680.0 && results.top_track.is_some() && !top_tracks.is_empty();
+                    let gap = 14.0_f32;
+                    if split {
+                        let left_w = ((avail_w - gap) * 0.42).floor().max(260.0);
+                        let right_w = (avail_w - gap - left_w).max(260.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.allocate_ui_with_layout(
+                                vec2(left_w, 232.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_min_width(left_w);
+                                    ui.set_max_width(left_w);
+                                    if let Some(ref top) = results.top_track {
+                                        render_top_result_section(
+                                            ui,
+                                            theme,
+                                            top,
+                                            &results.tracks,
+                                            active_id == Some(top.id),
+                                            liked_ids.contains(&top.id),
+                                            artwork,
+                                            left_w,
+                                            &mut actions,
+                                        );
+                                    }
+                                },
+                            );
+                            ui.add_space(gap);
+                            ui.allocate_ui_with_layout(
+                                vec2(right_w, 232.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_min_width(right_w);
+                                    ui.set_max_width(right_w);
+                                    render_featured_tracks_section(
                                         ui,
                                         theme,
-                                        top,
+                                        top_tracks,
                                         &results.tracks,
-                                        active_id == Some(top.id),
-                                        liked_ids.contains(&top.id),
+                                        active_id,
+                                        state.is_playing,
+                                        liked_ids,
                                         artwork,
-                                        left_w,
                                         &mut actions,
                                     );
-                                }
-                            },
-                        );
-                        ui.add_space(gap);
-                        ui.allocate_ui_with_layout(
-                            vec2(right_w, 232.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.set_min_width(right_w);
-                                ui.set_max_width(right_w);
-                                render_featured_tracks_section(
-                                    ui,
-                                    theme,
-                                    top_tracks,
-                                    &results.tracks,
-                                    active_id,
-                                    state.is_playing,
-                                    liked_ids,
-                                    artwork,
-                                    &mut actions,
-                                );
-                            },
-                        );
-                    });
-                } else {
-                    if let Some(ref top) = results.top_track {
-                        render_top_result_section(
-                            ui,
-                            theme,
-                            top,
-                            &results.tracks,
-                            active_id == Some(top.id),
-                            liked_ids.contains(&top.id),
-                            artwork,
-                            avail_w,
-                            &mut actions,
-                        );
-                        ui.add_space(16.0);
+                                },
+                            );
+                        });
+                    } else {
+                        if let Some(ref top) = results.top_track {
+                            render_top_result_section(
+                                ui,
+                                theme,
+                                top,
+                                &results.tracks,
+                                active_id == Some(top.id),
+                                liked_ids.contains(&top.id),
+                                artwork,
+                                avail_w,
+                                &mut actions,
+                            );
+                            ui.add_space(16.0);
+                        }
+                        if !top_tracks.is_empty() {
+                            render_featured_tracks_section(
+                                ui,
+                                theme,
+                                top_tracks,
+                                &results.tracks,
+                                active_id,
+                                state.is_playing,
+                                liked_ids,
+                                artwork,
+                                &mut actions,
+                            );
+                        }
                     }
-                    if !top_tracks.is_empty() {
-                        render_featured_tracks_section(
-                            ui,
-                            theme,
-                            top_tracks,
-                            &results.tracks,
-                            active_id,
-                            state.is_playing,
-                            liked_ids,
-                            artwork,
-                            &mut actions,
-                        );
-                    }
-                }
+                });
                 ui.add_space(18.0);
             }
 
@@ -515,14 +519,14 @@ fn render_artists_shelf(
     actions: &mut ViewsActions,
 ) {
     let card_w = 124.0_f32;
-    let card_h = 168.0_f32;
+    let card_h = 184.0_f32;
     let gap = 12.0_f32;
     render_card_shelf(ui, "search_artists_shelf", card_w, gap, |ui| {
         let since = arrive::group(ui, "search_artists_shelf_items");
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for (idx, artist) in artists.iter().enumerate() {
-                arrive::item(ui, since, idx, 14.0, |ui| {
+                arrive::item(ui, since, idx, arrive::RISE, |ui| {
                     ui.allocate_ui_with_layout(
                         vec2(card_w, card_h),
                         Layout::top_down(Align::Center),
@@ -542,20 +546,18 @@ fn render_artists_shelf(
                                 );
                             }
 
-                            let inner = card_rect.shrink2(vec2(10.0, 10.0));
+                            let inner = card_rect.shrink2(vec2(10.0, 12.0));
                             ui.scope_builder(
                                 UiBuilder::new()
                                     .max_rect(inner)
                                     .layout(Layout::top_down(Align::Center)),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.y = 3.0;
-                                    paint_artwork_thumb(
+                                    paint_avatar(
                                         ui,
                                         artwork,
                                         artist.avatar_url.as_deref(),
-                                        artist.username.chars().next(),
-                                        vec2(96.0, 96.0),
-                                        CornerRadius::same(48),
+                                        96.0,
                                         theme,
                                     );
                                     ui.add_space(6.0);
@@ -610,7 +612,7 @@ fn render_playlists_shelf(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for (idx, pl) in playlists.iter().enumerate() {
-                arrive::item(ui, since, idx, 14.0, |ui| {
+                arrive::item(ui, since, idx, arrive::RISE, |ui| {
                     ui.allocate_ui_with_layout(
                         vec2(card_w, card_h),
                         Layout::top_down(Align::Min),
@@ -738,7 +740,7 @@ fn render_search_detail(
             tracks,
             is_loading,
         } => {
-            arrive::item(ui, hdr_since, 0, 16.0, |ui| {
+            arrive::item(ui, hdr_since, 0, arrive::RISE, |ui| {
                 Frame::new()
                     .fill(theme.panel_fill(theme.surface_container))
                     .corner_radius(CornerRadius::same(18))

@@ -19,6 +19,11 @@ pub fn preferred_artwork_url(url: &str) -> String {
     url.replace("-large.jpg", "-t200x200.jpg")
 }
 
+/// Detects SoundCloud default placeholder avatar URLs so we can paint a clean tonal silhouette.
+pub fn is_default_avatar_url(url: &str) -> bool {
+    url.contains("default_avatar")
+}
+
 struct CachedArtwork {
     texture: TextureHandle,
     accent: Color32,
@@ -310,6 +315,34 @@ pub fn paint_artwork_thumb(
     rect
 }
 
+/// Renders a circular artist avatar, falling back to a dark tonal circle and vector user
+/// silhouette when `url` is absent or points to SoundCloud's `default_avatar` placeholder.
+pub fn paint_avatar(
+    ui: &mut egui::Ui,
+    cache: &mut ArtworkCache,
+    url: Option<&str>,
+    size: f32,
+    theme: &BongTheme,
+) -> egui::Rect {
+    let real_url = url
+        .map(str::trim)
+        .filter(|u| !u.is_empty() && !is_default_avatar_url(u));
+    if let Some(u) = real_url {
+        if let Some(id) = cache.get_or_request(ui.ctx(), u) {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::empty());
+            egui::Image::from_texture(egui::load::SizedTexture::new(id, egui::vec2(size, size)))
+                .corner_radius(CornerRadius::same((size * 0.5).round() as u8))
+                .paint_at(ui, rect);
+            return rect;
+        }
+    }
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::empty());
+    ui.painter()
+        .circle_filled(rect.center(), size * 0.5, theme.surface_container_high);
+    icons::paint_user_silhouette_icon(ui.painter(), rect.center(), size, theme.on_surface_variant);
+    rect
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,5 +384,15 @@ mod tests {
         assert!(!cache.contains("https://example.com/2.jpg"));
         assert!(cache.contains("https://example.com/3.jpg"));
         assert!(cache.contains("https://example.com/4.jpg"));
+    }
+
+    #[test]
+    fn default_avatar_urls_are_detected() {
+        assert!(is_default_avatar_url(
+            "https://a1.sndcdn.com/images/default_avatar_large.png"
+        ));
+        assert!(!is_default_avatar_url(
+            "https://i1.sndcdn.com/avatars-000123-abc-large.jpg"
+        ));
     }
 }

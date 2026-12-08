@@ -15,6 +15,7 @@ use crate::ui::theme::{BongTheme, display_font_id};
 use crate::ui::{MascotSlots, NavDestination, WindowActions};
 
 pub const TOP_BAR_HEIGHT: f32 = 58.0;
+pub const TOP_FADE_BAND_H: f32 = 18.0;
 pub const NOTCH_FILL: Color32 = Color32::from_black_alpha(107);
 const NOTCH_H: f32 = 32.0;
 const NOTCH_BTN_W: f32 = 30.0;
@@ -445,9 +446,12 @@ pub fn render_top_bar(
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
 
-                let h = ui
-                    .ctx()
-                    .animate_bool_with_time(id.with("h"), hovered || down, 0.10);
+                let h = crate::ui::theme::anim_bool_timed(
+                    ui.ctx(),
+                    id.with("h"),
+                    hovered || down,
+                    0.10,
+                );
                 if h > 0.001 {
                     let btn_fill = if idx == 2 {
                         let base = if down {
@@ -732,6 +736,19 @@ fn draw_nav_icon(
     }
 }
 
+/// Builds a vertical top-to-bottom fade gradient mesh so scrolled page content glides
+/// smoothly beneath the Search Bar header (`ytm-rs/src/ui/shell.rs` parity).
+pub fn top_fade_band_mesh(rect: Rect, color: Color32) -> Mesh {
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.left_top(), color);
+    mesh.colored_vertex(rect.right_top(), color);
+    mesh.colored_vertex(rect.right_bottom(), Color32::TRANSPARENT);
+    mesh.colored_vertex(rect.left_bottom(), Color32::TRANSPARENT);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    mesh
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -971,5 +988,16 @@ mod tests {
             "expected max width 520px at 1920px, got {}",
             pill_rect.width()
         );
+    }
+
+    #[test]
+    fn top_fade_band_fades_opaque_to_transparent() {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, TOP_FADE_BAND_H));
+        let mesh = top_fade_band_mesh(rect, Color32::from_rgb(0x12, 0x10, 0x0E));
+        assert_eq!(mesh.vertices.len(), 4);
+        assert_eq!(mesh.vertices[0].color.a(), 255);
+        assert_eq!(mesh.vertices[1].color.a(), 255);
+        assert_eq!(mesh.vertices[2].color.a(), 0);
+        assert_eq!(mesh.vertices[3].color.a(), 0);
     }
 }

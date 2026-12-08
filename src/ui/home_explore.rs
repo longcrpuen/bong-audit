@@ -9,7 +9,7 @@ use egui::{
 
 use crate::ui::NavDestination;
 use crate::ui::arrive;
-use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb};
+use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb, paint_avatar};
 use crate::ui::icons;
 use crate::ui::skeleton::{
     render_card_shelf, render_horizontal_shelf, render_shelf_header, render_shelf_steppers,
@@ -171,7 +171,7 @@ pub fn render_home_view(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                         for (idx, entry) in deduped_recent.iter().enumerate() {
-                            arrive::item(ui, recent_since, idx, 14.0, |ui| {
+                            arrive::item(ui, recent_since, idx, arrive::RISE, |ui| {
                                 let (clicked, artist_clicked) = render_square_track_card(
                                     ui,
                                     theme,
@@ -236,7 +236,7 @@ pub fn render_home_view(
                     ui.spacing_mut().item_spacing.x = gap;
                     for (col_idx, track) in row.iter().enumerate() {
                         let idx = row_idx * cols + col_idx;
-                        arrive::item(ui, recs_since, idx, 12.0, |ui| {
+                        arrive::item(ui, recs_since, idx, arrive::RISE, |ui| {
                             let is_active = active_id == Some(track.id);
                             let is_liked = liked_ids.contains(&track.id);
                             let outcome = render_compact_track_tile(
@@ -499,7 +499,7 @@ pub fn render_explore_view(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                         for (idx, track) in highlights.iter().enumerate() {
-                            arrive::item(ui, shelf_since, idx, 14.0, |ui| {
+                            arrive::item(ui, shelf_since, idx, arrive::RISE, |ui| {
                                 let (clicked, artist_clicked) = render_square_track_card(
                                     ui,
                                     theme,
@@ -625,80 +625,81 @@ pub fn render_artist_view(
         ui.add_space(10.0);
 
         let artist = &artist_page.artist;
-        Frame::new()
-            .fill(theme.panel_fill(theme.surface_container))
-            .corner_radius(CornerRadius::same(18))
-            .stroke(Stroke::NONE)
-            .inner_margin(Margin::same(18))
-            .show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_centered(|ui| {
-                        paint_artwork_thumb(
-                            ui,
-                            artwork,
-                            artist.avatar_url.as_deref(),
-                            artist.username.chars().next(),
-                            vec2(84.0, 84.0),
-                            CornerRadius::same(42),
-                            theme,
-                        );
-                        ui.add_space(10.0);
-                        ui.vertical(|ui| {
-                            ui.set_max_width((ui.available_width() - 170.0).max(150.0));
-                            ui.label(
-                                RichText::new("NGHỆ SĨ")
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(theme.primary),
+        let hdr_since = arrive::group(ui, ("artist_page_hdr", artist.id));
+        arrive::item(ui, hdr_since, 0, arrive::RISE, |ui| {
+            Frame::new()
+                .fill(theme.panel_fill(theme.surface_container))
+                .corner_radius(CornerRadius::same(18))
+                .stroke(Stroke::NONE)
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_centered(|ui| {
+                            paint_avatar(
+                                ui,
+                                artwork,
+                                artist.avatar_url.as_deref(),
+                                84.0,
+                                theme,
                             );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&artist.username)
-                                        .font(display_font_id(22.0))
-                                        .color(theme.on_surface),
-                                )
-                                .truncate(),
-                            );
-                            let meta = if artist.followers_count > 0 || artist.track_count > 0 {
-                                format!(
-                                    "{} người theo dõi • {} bài hát",
-                                    format_compact_count(artist.followers_count),
-                                    artist.track_count.max(artist_page.tracks.len() as u64)
-                                )
-                            } else if artist_page.is_loading {
-                                "Đang tải thông tin nghệ sĩ...".to_string()
-                            } else {
-                                format!("{} bài hát", artist_page.tracks.len())
-                            };
-                            ui.label(
-                                RichText::new(meta)
-                                    .size(12.5)
-                                    .color(theme.on_surface_variant),
-                            );
-                        });
-                        if !artist_page.tracks.is_empty() {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icons::pill_icon_button(
-                                    ui,
-                                    "Phát tất cả",
-                                    13.0,
-                                    theme.primary,
-                                    theme.primary.linear_multiply(1.08),
-                                    theme.on_primary,
-                                    12.0,
-                                    |p, c, fg| icons::paint_play_icon(p, c, 12.0, fg),
-                                )
-                                .clicked()
-                                {
-                                    actions.set_queue_and_play =
-                                        Some((artist_page.tracks.clone(), 0));
-                                }
+                            ui.add_space(10.0);
+                            ui.vertical(|ui| {
+                                ui.set_max_width((ui.available_width() - 170.0).max(150.0));
+                                ui.label(
+                                    RichText::new("NGHỆ SĨ")
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(theme.primary),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&artist.username)
+                                            .font(display_font_id(22.0))
+                                            .color(theme.on_surface),
+                                    )
+                                    .truncate(),
+                                );
+                                let meta = if artist.followers_count > 0 || artist.track_count > 0 {
+                                    format!(
+                                        "{} người theo dõi • {} bài hát",
+                                        format_compact_count(artist.followers_count),
+                                        artist.track_count.max(artist_page.tracks.len() as u64)
+                                    )
+                                } else if artist_page.is_loading {
+                                    "Đang tải thông tin nghệ sĩ...".to_string()
+                                } else {
+                                    format!("{} bài hát", artist_page.tracks.len())
+                                };
+                                ui.label(
+                                    RichText::new(meta)
+                                        .size(12.5)
+                                        .color(theme.on_surface_variant),
+                                );
                             });
-                        }
+                            if !artist_page.tracks.is_empty() {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if icons::pill_icon_button(
+                                        ui,
+                                        "Phát tất cả",
+                                        13.0,
+                                        theme.primary,
+                                        theme.primary.linear_multiply(1.08),
+                                        theme.on_primary,
+                                        12.0,
+                                        |p, c, fg| icons::paint_play_icon(p, c, 12.0, fg),
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.set_queue_and_play =
+                                            Some((artist_page.tracks.clone(), 0));
+                                    }
+                                });
+                            }
+                        });
                     });
                 });
-            });
+        });
 
         ui.add_space(16.0);
         ui.label(

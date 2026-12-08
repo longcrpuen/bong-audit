@@ -98,7 +98,7 @@ pub fn paint_equalizer_bars(ui: &Ui, id: Id, rect: Rect, playing: bool) -> f32 {
     const WAVES: [(f32, f32, f32); 3] = [(4.1, 2.3, 0.0), (3.3, 5.2, 1.9), (4.7, 2.9, 3.7)];
     const REST: [f32; 3] = [0.35, 0.6, 0.45];
 
-    let on = ui.ctx().animate_bool_with_time(id, playing, 0.35);
+    let on = crate::ui::theme::anim_bool_timed(ui.ctx(), id, playing, 0.35);
     let bar_w = (rect.width() * 0.22).max(2.0);
     let gap = bar_w * 0.75;
     let total_w = bar_w * 3.0 + gap * 2.0;
@@ -476,6 +476,23 @@ pub fn paint_volume_icon(
             stroke,
         );
     }
+}
+
+/// Paints a minimal vector user silhouette (head + upper shoulders arc) inside a circular avatar.
+pub fn paint_user_silhouette_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let head_center = center + vec2(0.0, -size * 0.10);
+    painter.circle_filled(head_center, size * 0.16, color);
+
+    let sh_center = center + vec2(0.0, size * 0.30);
+    let sh_r = size * 0.27;
+    let steps = 16usize;
+    let pts: Vec<Pos2> = (0..=steps)
+        .map(|i| {
+            let angle = std::f32::consts::PI + (i as f32 / steps as f32) * std::f32::consts::PI;
+            sh_center + vec2(angle.cos() * sh_r, angle.sin() * sh_r)
+        })
+        .collect();
+    painter.add(PathShape::convex_polygon(pts, color, Stroke::NONE));
 }
 
 /// Allocates and renders an icon-only clickable button with pointer cursor and optional tooltip.

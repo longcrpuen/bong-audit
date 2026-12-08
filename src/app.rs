@@ -29,7 +29,8 @@ use crate::ui::search_bar::{
 };
 use crate::ui::settings_view::render_settings_view;
 use crate::ui::shell::{
-    TOP_BAR_HEIGHT, handle_edge_resize_hit_targets, render_nav_rail, render_top_bar,
+    TOP_BAR_HEIGHT, TOP_FADE_BAND_H, handle_edge_resize_hit_targets, render_nav_rail,
+    render_top_bar, top_fade_band_mesh,
 };
 use crate::ui::theme::{BongTheme, ThemePreset, WallpaperBackdrop};
 use crate::ui::views::{
@@ -60,6 +61,7 @@ struct ViewKey {
     library_subtab: LibrarySubTab,
     explore_vibe: &'static str,
     detail: DetailKindKey,
+    search_gen: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,7 +148,6 @@ pub struct BongApp {
     rail_anim_start: Option<(f32, f32, Instant)>,
     last_view_key: ViewKey,
     arrive_active: bool,
-    play_morph_active: bool,
     queue_drawer_open: bool,
     queue_drawer_animating: bool,
     now_playing_open: bool,
@@ -180,8 +181,6 @@ pub struct BongApp {
     history_backfill_tx: mpsc::Sender<usize>,
     history_backfill_rx: mpsc::Receiver<usize>,
     seek_latch: SeekLatchState,
-    play_morph_t: f32,
-    last_frame_at: Instant,
     ram: ProcessMemoryMb,
     last_ram_sample: Instant,
     last_history_gen: u64,
@@ -237,9 +236,9 @@ impl BongApp {
                 library_subtab: LibrarySubTab::History,
                 explore_vibe: explore_state.selected_vibe_id,
                 detail: DetailKindKey::None,
+                search_gen: 0,
             },
             arrive_active: false,
-            play_morph_active: false,
             queue_drawer_open: false,
             queue_drawer_animating: false,
             now_playing_open: false,
@@ -273,8 +272,6 @@ impl BongApp {
             history_backfill_tx,
             history_backfill_rx,
             seek_latch: SeekLatchState::default(),
-            play_morph_t: 0.0,
-            last_frame_at: now,
             ram: read_process_memory_mb(),
             last_ram_sample: now,
             last_history_gen: 0,
@@ -300,18 +297,23 @@ impl BongApp {
                 }
             }
         };
+        let search_gen = if self.nav == NavDestination::Search {
+            self.search_state.request_gen
+        } else {
+            0
+        };
         ViewKey {
             nav: self.nav,
             library_subtab: self.library_subtab,
             explore_vibe: self.explore_state.selected_vibe_id,
             detail,
+            search_gen,
         }
     }
 
     pub fn has_active_animation(&self) -> bool {
         self.arrive_active
             || self.rail_anim_start.is_some()
-            || self.play_morph_active
             || self.queue_drawer_animating
             || self.now_playing_animating
     }
@@ -1364,11 +1366,6 @@ impl BongApp {
         window_maximized: bool,
     ) -> (WindowActions, Option<Duration>) {
         let now = Instant::now();
-        let dt = now
-            .saturating_duration_since(self.last_frame_at)
-            .as_secs_f32()
-            .clamp(0.0, 0.1);
-        self.last_frame_at = now;
 
         arrive::begin_frame(ctx);
         self.maybe_start_history_backfill(ctx);
@@ -1415,13 +1412,6 @@ impl BongApp {
             if self.home_recommendations.is_empty() {
                 self.home_recs_started = false;
             }
-        }
-
-        let morph_target = if state.is_playing { 1.0_f32 } else { 0.0_f32 };
-        let morph_step = (dt * 9.0).min(1.0);
-        self.play_morph_t += (morph_target - self.play_morph_t) * morph_step;
-        if (morph_target - self.play_morph_t).abs() <= 0.01 {
-            self.play_morph_t = morph_target;
         }
 
         let mut win_actions = WindowActions::default();
@@ -1483,7 +1473,6 @@ impl BongApp {
                     self.rail_width,
                     &mut self.mascot_slots,
                     &mut self.seek_latch,
-                    self.play_morph_t,
                 )
             })
             .inner;
@@ -1531,90 +1520,105 @@ impl BongApp {
                     .stroke(egui::Stroke::NONE)
                     .inner_margin(egui::Margin::symmetric(20, 14)),
             )
-            .show(ctx, |ui| match self.nav {
-                NavDestination::Home => render_home_view(
-                    ui,
-                    &self.theme,
-                    &state,
-                    &self.liked_ids,
-                    &self.history,
-                    false,
-                    &self.home_recommendations,
-                    self.home_recs_loading,
-                    reset_scroll,
-                    &mut self.artwork,
-                ),
-                NavDestination::Explore => render_explore_view(
-                    ui,
-                    &self.theme,
-                    &state,
-                    &self.explore_state,
-                    &self.liked_ids,
-                    reset_scroll,
-                    &mut self.artwork,
-                ),
-                NavDestination::Search => {
-                    let combined_err =
-                        self.error_msg.clone().or_else(|| state.last_error.clone());
-                    render_search_view(
+            .show(ctx, |ui| {
+                let out = match self.nav {
+                    NavDestination::Home => render_home_view(
                         ui,
                         &self.theme,
                         &state,
-                        &self.search_state,
-                        self.is_searching,
                         &self.liked_ids,
-                        &mut self.artwork,
-                        &self.status_msg,
-                        combined_err.as_deref(),
-                        self.error_msg.is_some(),
+                        &self.history,
+                        false,
+                        &self.home_recommendations,
+                        self.home_recs_loading,
                         reset_scroll,
-                    )
-                }
-                NavDestination::Library => render_library_view(
-                    ui,
-                    &self.theme,
-                    &state,
-                    self.library_subtab,
-                    &self.liked_tracks,
-                    &self.liked_ids,
-                    &self.history,
-                    reset_scroll,
-                    &mut self.artwork,
-                ),
-                NavDestination::Settings => render_settings_view(
-                    ui,
-                    &self.theme,
-                    &state,
-                    self.ram,
-                    &self.gpu_adapter_name,
-                    reset_scroll,
-                ),
-                NavDestination::Artist => {
-                    if let Some(ref artist_page) = self.artist_page {
-                        render_artist_view(
+                        &mut self.artwork,
+                    ),
+                    NavDestination::Explore => render_explore_view(
+                        ui,
+                        &self.theme,
+                        &state,
+                        &self.explore_state,
+                        &self.liked_ids,
+                        reset_scroll,
+                        &mut self.artwork,
+                    ),
+                    NavDestination::Search => {
+                        let combined_err =
+                            self.error_msg.clone().or_else(|| state.last_error.clone());
+                        render_search_view(
                             ui,
                             &self.theme,
                             &state,
-                            artist_page,
+                            &self.search_state,
+                            self.is_searching,
                             &self.liked_ids,
-                            reset_scroll,
                             &mut self.artwork,
-                        )
-                    } else {
-                        render_home_view(
-                            ui,
-                            &self.theme,
-                            &state,
-                            &self.liked_ids,
-                            &self.history,
-                            false,
-                            &self.home_recommendations,
-                            self.home_recs_loading,
+                            &self.status_msg,
+                            combined_err.as_deref(),
+                            self.error_msg.is_some(),
                             reset_scroll,
-                            &mut self.artwork,
                         )
                     }
-                }
+                    NavDestination::Library => render_library_view(
+                        ui,
+                        &self.theme,
+                        &state,
+                        self.library_subtab,
+                        &self.liked_tracks,
+                        &self.liked_ids,
+                        &self.history,
+                        reset_scroll,
+                        &mut self.artwork,
+                    ),
+                    NavDestination::Settings => render_settings_view(
+                        ui,
+                        &self.theme,
+                        &state,
+                        self.ram,
+                        &self.gpu_adapter_name,
+                        reset_scroll,
+                    ),
+                    NavDestination::Artist => {
+                        if let Some(ref artist_page) = self.artist_page {
+                            render_artist_view(
+                                ui,
+                                &self.theme,
+                                &state,
+                                artist_page,
+                                &self.liked_ids,
+                                reset_scroll,
+                                &mut self.artwork,
+                            )
+                        } else {
+                            render_home_view(
+                                ui,
+                                &self.theme,
+                                &state,
+                                &self.liked_ids,
+                                &self.history,
+                                false,
+                                &self.home_recommendations,
+                                self.home_recs_loading,
+                                reset_scroll,
+                                &mut self.artwork,
+                            )
+                        }
+                    }
+                };
+                // shortcut: views do not expose scroll offsets, so the top fade band stays at steady depth rather than deepening on scroll.
+                let content_top = ui.max_rect().top();
+                let band = egui::Rect::from_min_max(
+                    egui::pos2(ui.max_rect().left() - 20.0, content_top),
+                    egui::pos2(ui.max_rect().right() + 20.0, content_top + TOP_FADE_BAND_H),
+                );
+                ui.ctx()
+                    .layer_painter(ui.layer_id())
+                    .add(egui::Shape::mesh(top_fade_band_mesh(
+                        band,
+                        self.theme.central_panel_fill(),
+                    )));
+                out
             })
             .inner;
         self.apply_views_actions(ctx, &state, view_actions);
@@ -1670,7 +1674,6 @@ impl BongApp {
         }
         self.arrive_active = arrive::is_active(ctx);
 
-        self.play_morph_active = (morph_target - self.play_morph_t).abs() > 0.01;
         let artist_loading = self.artist_page.as_ref().is_some_and(|p| p.is_loading);
         let next_repaint = if self.has_active_animation() {
             Some(Duration::from_millis(16))
@@ -2343,7 +2346,6 @@ mod tests {
                         200.0,
                         &mut slots,
                         &mut latch,
-                        0.0,
                     )
                 })
                 .inner;

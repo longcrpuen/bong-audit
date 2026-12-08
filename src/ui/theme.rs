@@ -243,18 +243,22 @@ impl BongTheme {
         style.spacing.slider_rail_height = 4.0;
 
         // Floating thin overlay scrollbar matching `ytm-rs/src/theme.rs`.
+        // `foreground_color = true` paints the handle via `widgets.*.fg_stroke.color`
+        // (neutral soft white) instead of `bg_fill` (dark orange/brown).
         let mut scroll = egui::style::ScrollStyle::floating();
-        scroll.bar_width = 6.0;
-        scroll.floating_width = 4.0;
+        scroll.bar_width = 8.0;
+        scroll.floating_width = 2.5;
         scroll.floating_allocated_width = 0.0;
-        scroll.handle_min_length = 32.0;
+        scroll.handle_min_length = 36.0;
+        scroll.bar_inner_margin = 4.0;
+        scroll.bar_outer_margin = 4.0;
         scroll.dormant_handle_opacity = 0.0;
-        scroll.active_handle_opacity = 0.28;
-        scroll.interact_handle_opacity = 0.50;
+        scroll.active_handle_opacity = 0.35;
+        scroll.interact_handle_opacity = 0.65;
         scroll.dormant_background_opacity = 0.0;
         scroll.active_background_opacity = 0.0;
         scroll.interact_background_opacity = 0.0;
-        scroll.foreground_color = false;
+        scroll.foreground_color = true;
         style.spacing.scroll = scroll;
 
         style.text_styles.insert(
@@ -284,6 +288,16 @@ impl BongTheme {
 
 pub fn display_font_id(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("display".into()))
+}
+
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// `ytm-rs` `anim_bool_timed` parity: egui's linear bool animation remapped through cubic ease-out.
+pub fn anim_bool_timed(ctx: &egui::Context, id: egui::Id, value: bool, secs: f32) -> f32 {
+    ease_out_cubic(ctx.animate_bool_with_time(id, value, secs))
 }
 
 /// Converts an RGB color into perceptual `(hue_deg, chroma_0_100, tone_0_100)` for Matugen HCT.
@@ -776,17 +790,24 @@ mod tests {
             assert_eq!(style.visuals.widgets.noninteractive.bg_stroke, Stroke::NONE);
             assert_eq!(style.visuals.widgets.inactive.bg_stroke, Stroke::NONE);
             assert!(style.spacing.scroll.floating);
-            assert!((style.spacing.scroll.bar_width - 6.0).abs() < 1e-4);
-            assert!((style.spacing.scroll.floating_width - 4.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.bar_width - 8.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.floating_width - 2.5).abs() < 1e-4);
             assert!((style.spacing.scroll.floating_allocated_width - 0.0).abs() < 1e-4);
-            assert!((style.spacing.scroll.handle_min_length - 32.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.handle_min_length - 36.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.bar_inner_margin - 4.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.bar_outer_margin - 4.0).abs() < 1e-4);
             assert!((style.spacing.scroll.dormant_handle_opacity - 0.0).abs() < 1e-4);
-            assert!((style.spacing.scroll.active_handle_opacity - 0.28).abs() < 1e-4);
-            assert!((style.spacing.scroll.interact_handle_opacity - 0.50).abs() < 1e-4);
+            assert!((style.spacing.scroll.active_handle_opacity - 0.35).abs() < 1e-4);
+            assert!((style.spacing.scroll.interact_handle_opacity - 0.65).abs() < 1e-4);
             assert!((style.spacing.scroll.dormant_background_opacity - 0.0).abs() < 1e-4);
             assert!((style.spacing.scroll.active_background_opacity - 0.0).abs() < 1e-4);
             assert!((style.spacing.scroll.interact_background_opacity - 0.0).abs() < 1e-4);
-            assert!(!style.spacing.scroll.foreground_color);
+            assert!(style.spacing.scroll.foreground_color);
+            let fg = style.visuals.widgets.inactive.fg_stroke.color;
+            assert!(
+                fg.r() >= 0xD0 && fg.g() >= 0xD0 && fg.b() >= 0xD0,
+                "scrollbar handle color must be neutral soft white, got {fg:?}"
+            );
         }
     }
 
@@ -985,5 +1006,21 @@ mod tests {
         }
         let seed = extract_dominant_seed_rgb(&rgba);
         assert_eq!(seed, [35, 190, 210]);
+    }
+
+    #[test]
+    fn ease_out_cubic_matches_ytm_rs_curve() {
+        assert!((ease_out_cubic(0.0) - 0.0).abs() < 1e-6);
+        assert!((ease_out_cubic(0.5) - 0.875).abs() < 1e-6);
+        assert!((ease_out_cubic(1.0) - 1.0).abs() < 1e-6);
+        assert!((ease_out_cubic(-0.5) - 0.0).abs() < 1e-6);
+        assert!((ease_out_cubic(1.5) - 1.0).abs() < 1e-6);
+
+        let mut prev = -1.0_f32;
+        for step in 0..=10 {
+            let v = ease_out_cubic(step as f32 / 10.0);
+            assert!(v >= prev, "ease_out_cubic must be monotonic");
+            prev = v;
+        }
     }
 }
