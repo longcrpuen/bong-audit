@@ -26,6 +26,7 @@ const NOTCH_PAD_EDGE: f32 = 3.0;
 const NOTCH_PAD_IN: f32 = 8.0;
 const NOTCH_FLARE: f32 = 8.0;
 const NOTCH_W: f32 = NOTCH_PAD_IN + NOTCH_BTN_W * 3.0 + NOTCH_GAP * 2.0 + NOTCH_PAD_EDGE;
+pub const NOTCH_TOTAL_W: f32 = NOTCH_W + NOTCH_FLARE;
 const NOTCH_CURVE: u8 = 14;
 const NOTCH_BUTTON_RADIUS: u8 = 7;
 const WINDOW_CORNER_RADIUS: u8 = 8;
@@ -240,6 +241,21 @@ pub fn render_top_bar(
     let mut go_home = false;
     let hamburger_animating = false;
 
+    let screen = ctx.screen_rect();
+    let px = 1.0 / ctx.pixels_per_point().max(1.0);
+    let snap_scalar = |v: f32| (v / px).round() * px;
+    let snap_pt = |p: Pos2| {
+        pos2(
+            (p.x / px).round() * px + px * 0.5,
+            (p.y / px).round() * px + px * 0.5,
+        )
+    };
+    let notch_left = snap_scalar(screen.right() - NOTCH_W);
+    let notch_body = Rect::from_min_max(
+        pos2(notch_left, screen.top()),
+        pos2(screen.right(), snap_scalar(screen.top() + NOTCH_H)),
+    );
+
     egui::TopBottomPanel::top("bong_top_bar")
         .exact_height(TOP_BAR_HEIGHT)
         .show_separator_line(false)
@@ -256,21 +272,6 @@ pub fn render_top_bar(
         )
         .show(ctx, |ui| {
             let panel_rect = ui.max_rect();
-            let screen = ctx.screen_rect();
-            let px = 1.0 / ui.ctx().pixels_per_point().max(1.0);
-            let snap_scalar = |v: f32| (v / px).round() * px;
-            let snap_pt = |p: Pos2| {
-                pos2(
-                    (p.x / px).round() * px + px * 0.5,
-                    (p.y / px).round() * px + px * 0.5,
-                )
-            };
-
-            let notch_left = snap_scalar(screen.right() - NOTCH_W);
-            let notch_body = Rect::from_min_max(
-                pos2(notch_left, screen.top()),
-                pos2(screen.right(), snap_scalar(screen.top() + NOTCH_H)),
-            );
             let content_right = (notch_body.left() - NOTCH_FLARE - 16.0).max(panel_rect.left());
             let content_rect = Rect::from_min_max(
                 panel_rect.min,
@@ -400,9 +401,29 @@ pub fn render_top_bar(
                 );
                 handle_drag_response(&drag_under, actions);
             }
+        });
 
-            // Flush top-right window control notch + 12-segment concave top-left fillet
-            // (`ytm-rs/src/ui/titlebar.rs` parity: BLACK at 0.42 alpha recessed cutout).
+    // Render top-right window control notch on `Order::Foreground` so its `0.42` black cutout fill
+    // floats and blends naturally over full-bleed Now Playing (`y = 0.0`) as well as the Top Bar.
+    let notch_area_left = (notch_body.left() - NOTCH_FLARE - 2.0).max(screen.left());
+    let notch_area_rect = Rect::from_min_max(
+        pos2(notch_area_left, screen.top()),
+        pos2(screen.right(), notch_body.bottom()),
+    );
+    let notch_gfx_painter = ctx.layer_painter(egui::LayerId::new(
+        Order::Foreground,
+        egui::Id::new("bong_window_control_notch_gfx"),
+    ));
+    egui::Area::new(egui::Id::new("bong_window_control_notch"))
+        .order(Order::Foreground)
+        .movable(false)
+        .constrain(false)
+        .default_size(notch_area_rect.size())
+        .fixed_pos(notch_area_rect.min)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(notch_area_rect);
+            let _ = ui.allocate_exact_size(notch_area_rect.size(), Sense::empty());
+
             let notch_fill = NOTCH_FILL;
             let outer_ne_radius = if window_maximized {
                 0
@@ -415,9 +436,8 @@ pub fn render_top_bar(
                 sw: NOTCH_CURVE,
                 se: 0,
             };
-            paint_notch_top_left_fillet(ui.painter(), notch_body, screen.top(), notch_fill, px);
-            ui.painter()
-                .rect_filled(notch_body, notch_radius, notch_fill);
+            paint_notch_top_left_fillet(&notch_gfx_painter, notch_body, screen.top(), notch_fill, px);
+            notch_gfx_painter.rect_filled(notch_body, notch_radius, notch_fill);
 
             let buttons_left = notch_body.left() + NOTCH_PAD_IN;
             let btn_top = snap_scalar(screen.top() + NOTCH_TOP);
@@ -468,7 +488,7 @@ pub fn render_top_bar(
                         };
                         base.gamma_multiply(h)
                     };
-                    ui.painter().rect_filled(
+                    notch_gfx_painter.rect_filled(
                         pill_rect,
                         CornerRadius::same(NOTCH_BUTTON_RADIUS),
                         btn_fill,
@@ -485,7 +505,7 @@ pub fn render_top_bar(
 
                 match idx {
                     0 => {
-                        ui.painter().line_segment(
+                        notch_gfx_painter.line_segment(
                             [snap_pt(c + vec2(-4.5, 0.0)), snap_pt(c + vec2(4.5, 0.0))],
                             stroke,
                         );
@@ -499,7 +519,7 @@ pub fn render_top_bar(
                                 snap_pt(c + vec2(-4.5, -2.5)),
                                 snap_pt(c + vec2(2.5, 4.5)),
                             );
-                            ui.painter().rect_stroke(
+                            notch_gfx_painter.rect_stroke(
                                 front,
                                 CornerRadius::same(1),
                                 stroke,
@@ -508,14 +528,14 @@ pub fn render_top_bar(
                             let back_tl = snap_pt(c + vec2(-2.5, -4.5));
                             let back_tr = snap_pt(c + vec2(4.5, -4.5));
                             let back_br = snap_pt(c + vec2(4.5, 2.5));
-                            ui.painter().line_segment([back_tl, back_tr], stroke);
-                            ui.painter().line_segment([back_tr, back_br], stroke);
+                            notch_gfx_painter.line_segment([back_tl, back_tr], stroke);
+                            notch_gfx_painter.line_segment([back_tr, back_br], stroke);
                         } else {
                             let sq = Rect::from_min_max(
                                 snap_pt(c + vec2(-4.5, -4.5)),
                                 snap_pt(c + vec2(4.5, 4.5)),
                             );
-                            ui.painter().rect_stroke(
+                            notch_gfx_painter.rect_stroke(
                                 sq,
                                 CornerRadius::same(2),
                                 stroke,
@@ -527,11 +547,11 @@ pub fn render_top_bar(
                         }
                     }
                     _ => {
-                        ui.painter().line_segment(
+                        notch_gfx_painter.line_segment(
                             [snap_pt(c + vec2(-4.5, -4.5)), snap_pt(c + vec2(4.5, 4.5))],
                             stroke,
                         );
-                        ui.painter().line_segment(
+                        notch_gfx_painter.line_segment(
                             [snap_pt(c + vec2(4.5, -4.5)), snap_pt(c + vec2(-4.5, 4.5))],
                             stroke,
                         );
@@ -591,7 +611,7 @@ fn paint_notch_top_left_fillet(
     painter.add(mesh);
 }
 
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+pub(crate) fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let inv = 1.0 - t;
     Color32::from_rgba_unmultiplied(
@@ -602,7 +622,7 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-fn handle_drag_response(resp: &egui::Response, actions: &mut WindowActions) {
+pub(crate) fn handle_drag_response(resp: &egui::Response, actions: &mut WindowActions) {
     if resp.double_clicked() {
         actions.toggle_maximize = true;
     } else if resp.drag_started_by(PointerButton::Primary) {

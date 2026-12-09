@@ -206,55 +206,56 @@ impl BongTheme {
         style.visuals.selection.bg_fill = self.primary_container;
         style.visuals.selection.stroke = Stroke::new(1.0_f32, self.primary);
 
+        // Keep widget foreground strokes crisp neutral white so floating scrollbars (`foreground_color = true`)
+        // never inherit a warm brownish or peach tint (`override_text_color` still drives body text).
+        const SCROLL_HANDLE_WHITE: Color32 = Color32::from_rgb(245, 245, 245);
         let w = &mut style.visuals.widgets;
         w.noninteractive.bg_fill = self.surface_container;
         w.noninteractive.weak_bg_fill = self.surface_container_low;
         w.noninteractive.bg_stroke = Stroke::NONE;
-        w.noninteractive.fg_stroke = Stroke::new(1.0_f32, self.on_surface_variant);
+        w.noninteractive.fg_stroke = Stroke::new(1.0_f32, SCROLL_HANDLE_WHITE);
         w.noninteractive.corner_radius = CornerRadius::same(12);
 
         w.inactive.bg_fill = self.surface_container_high;
         w.inactive.weak_bg_fill = self.surface_container;
         w.inactive.bg_stroke = Stroke::NONE;
-        w.inactive.fg_stroke = Stroke::new(1.0_f32, self.on_surface);
+        w.inactive.fg_stroke = Stroke::new(1.0_f32, SCROLL_HANDLE_WHITE);
         w.inactive.corner_radius = CornerRadius::same(14);
 
         w.hovered.bg_fill = self.secondary_container;
         w.hovered.weak_bg_fill = self.secondary_container;
         w.hovered.bg_stroke = Stroke::NONE;
-        w.hovered.fg_stroke = Stroke::new(1.0_f32, self.on_secondary_container);
+        w.hovered.fg_stroke = Stroke::new(1.0_f32, SCROLL_HANDLE_WHITE);
         w.hovered.corner_radius = CornerRadius::same(14);
         w.hovered.expansion = 0.0;
 
         w.active.bg_fill = self.primary_container;
         w.active.weak_bg_fill = self.primary_container;
         w.active.bg_stroke = Stroke::NONE;
-        w.active.fg_stroke = Stroke::new(1.0_f32, self.on_primary_container);
+        w.active.fg_stroke = Stroke::new(1.0_f32, SCROLL_HANDLE_WHITE);
         w.active.corner_radius = CornerRadius::same(14);
         w.active.expansion = 0.0;
 
         w.open.bg_fill = self.secondary_container;
         w.open.weak_bg_fill = self.secondary_container;
         w.open.bg_stroke = Stroke::NONE;
-        w.open.fg_stroke = Stroke::new(1.0_f32, self.on_secondary_container);
+        w.open.fg_stroke = Stroke::new(1.0_f32, SCROLL_HANDLE_WHITE);
 
         style.spacing.item_spacing = egui::vec2(10.0, 8.0);
         style.spacing.button_padding = egui::vec2(12.0, 7.0);
         style.spacing.slider_rail_height = 4.0;
 
-        // Floating thin overlay scrollbar matching `ytm-rs/src/theme.rs`.
-        // `foreground_color = true` paints the handle via `widgets.*.fg_stroke.color`
-        // (neutral soft white) instead of `bg_fill` (dark orange/brown).
+        // Floating thin overlay scrollbar matching `ytm-rs/src/theme.rs` with crisp neutral white handle.
         let mut scroll = egui::style::ScrollStyle::floating();
-        scroll.bar_width = 8.0;
+        scroll.bar_width = 9.0;
         scroll.floating_width = 2.5;
         scroll.floating_allocated_width = 0.0;
         scroll.handle_min_length = 36.0;
         scroll.bar_inner_margin = 4.0;
         scroll.bar_outer_margin = 4.0;
         scroll.dormant_handle_opacity = 0.0;
-        scroll.active_handle_opacity = 0.35;
-        scroll.interact_handle_opacity = 0.65;
+        scroll.active_handle_opacity = 0.40;
+        scroll.interact_handle_opacity = 0.72;
         scroll.dormant_background_opacity = 0.0;
         scroll.active_background_opacity = 0.0;
         scroll.interact_background_opacity = 0.0;
@@ -790,24 +791,24 @@ mod tests {
             assert_eq!(style.visuals.widgets.noninteractive.bg_stroke, Stroke::NONE);
             assert_eq!(style.visuals.widgets.inactive.bg_stroke, Stroke::NONE);
             assert!(style.spacing.scroll.floating);
-            assert!((style.spacing.scroll.bar_width - 8.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.bar_width - 9.0).abs() < 1e-4);
             assert!((style.spacing.scroll.floating_width - 2.5).abs() < 1e-4);
             assert!((style.spacing.scroll.floating_allocated_width - 0.0).abs() < 1e-4);
             assert!((style.spacing.scroll.handle_min_length - 36.0).abs() < 1e-4);
             assert!((style.spacing.scroll.bar_inner_margin - 4.0).abs() < 1e-4);
             assert!((style.spacing.scroll.bar_outer_margin - 4.0).abs() < 1e-4);
             assert!((style.spacing.scroll.dormant_handle_opacity - 0.0).abs() < 1e-4);
-            assert!((style.spacing.scroll.active_handle_opacity - 0.35).abs() < 1e-4);
-            assert!((style.spacing.scroll.interact_handle_opacity - 0.65).abs() < 1e-4);
+            assert!((style.spacing.scroll.active_handle_opacity - 0.40).abs() < 1e-4);
+            assert!((style.spacing.scroll.interact_handle_opacity - 0.72).abs() < 1e-4);
             assert!((style.spacing.scroll.dormant_background_opacity - 0.0).abs() < 1e-4);
             assert!((style.spacing.scroll.active_background_opacity - 0.0).abs() < 1e-4);
             assert!((style.spacing.scroll.interact_background_opacity - 0.0).abs() < 1e-4);
             assert!(style.spacing.scroll.foreground_color);
-            let fg = style.visuals.widgets.inactive.fg_stroke.color;
-            assert!(
-                fg.r() >= 0xD0 && fg.g() >= 0xD0 && fg.b() >= 0xD0,
-                "scrollbar handle color must be neutral soft white, got {fg:?}"
-            );
+            let crisp_white = Color32::from_rgb(245, 245, 245);
+            assert_eq!(style.visuals.widgets.noninteractive.fg_stroke.color, crisp_white);
+            assert_eq!(style.visuals.widgets.inactive.fg_stroke.color, crisp_white);
+            assert_eq!(style.visuals.widgets.hovered.fg_stroke.color, crisp_white);
+            assert_eq!(style.visuals.widgets.active.fg_stroke.color, crisp_white);
         }
     }
 

@@ -177,6 +177,10 @@ fn active_row_menu_id(ctx: &egui::Context) -> Option<Id> {
     ctx.memory(|m| m.data.get_temp::<Option<Id>>(Id::new(ROW_MENU_MEMORY_KEY)).flatten())
 }
 
+pub(crate) fn close_active_row_menu(ctx: &egui::Context) {
+    set_active_row_menu_id(ctx, None);
+}
+
 fn set_active_row_menu_id(ctx: &egui::Context, id: Option<Id>) {
     ctx.memory_mut(|m| m.data.insert_temp(Id::new(ROW_MENU_MEMORY_KEY), id));
 }
@@ -485,7 +489,7 @@ fn render_track_row_core(
                         heart_salt,
                         is_liked,
                         vec2(28.0, 28.0),
-                        14.5,
+                        18.0,
                         theme,
                     );
                     if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {

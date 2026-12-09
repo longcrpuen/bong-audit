@@ -421,7 +421,7 @@ fn render_top_result_section(
                     ("search_top_heart", top.id),
                     is_liked,
                     vec2(30.0, 30.0),
-                    15.5,
+                    18.0,
                     theme,
                 );
                 if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {

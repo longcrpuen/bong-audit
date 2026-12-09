@@ -19,7 +19,8 @@ use tokio_util::sync::CancellationToken;
 use crate::ui::arrive;
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::overlays::{
-    ToastState, ToastUndoAction, render_now_playing_overlay, render_queue_drawer, render_toast,
+    NowPlayingTransition, ToastState, ToastUndoAction, render_now_playing_overlay,
+    render_queue_drawer, render_toast,
 };
 use crate::ui::player_bar::{
     PLAYER_BAR_HEIGHT, PlayerBarActions, SeekLatchState, render_player_bar,
@@ -160,6 +161,8 @@ pub struct BongApp {
     queue_drawer_animating: bool,
     now_playing_open: bool,
     now_playing_animating: bool,
+    np_queue_open: bool,
+    np_transition: NowPlayingTransition,
     toast: ToastState,
     library_subtab: LibrarySubTab,
     search_bar: SearchBarState,
@@ -258,6 +261,8 @@ impl BongApp {
             queue_drawer_animating: false,
             now_playing_open: false,
             now_playing_animating: false,
+            np_queue_open: true,
+            np_transition: NowPlayingTransition::default(),
             toast: ToastState::default(),
             library_subtab: LibrarySubTab::History,
             search_bar: SearchBarState::default(),
@@ -689,6 +694,7 @@ impl BongApp {
         let gen_id = self.search_state.start_new_query(&query);
         self.error_msg = None;
         self.nav = NavDestination::Search;
+        self.now_playing_open = false;
         self.pending_scroll_reset = true;
 
         let cancel = CancellationToken::new();
@@ -1251,11 +1257,25 @@ impl BongApp {
             self.open_artist_page_by_name(ctx, artist_name, permalink);
         }
         if actions.toggle_queue_drawer {
-            self.queue_drawer_open = !self.queue_drawer_open;
+            if self.now_playing_open {
+                self.np_queue_open = !self.np_queue_open;
+            } else {
+                self.queue_drawer_open = !self.queue_drawer_open;
+            }
             ctx.request_repaint();
         }
         if actions.toggle_now_playing {
             self.now_playing_open = !self.now_playing_open;
+            if self.now_playing_open {
+                self.queue_drawer_open = false;
+                self.search_bar.suggestions_open = false;
+                crate::ui::track_row::close_active_row_menu(ctx);
+                ctx.memory_mut(|m| {
+                    if let Some(focused) = m.focused() {
+                        m.surrender_focus(focused);
+                    }
+                });
+            }
             ctx.request_repaint();
         }
     }
@@ -1351,6 +1371,7 @@ impl BongApp {
         }
         if let Some(sub) = actions.switch_library_subtab {
             self.library_subtab = sub;
+            self.now_playing_open = false;
             self.pending_scroll_reset = true;
             match sub {
                 LibrarySubTab::Liked => self.refresh_liked(),
@@ -1359,6 +1380,7 @@ impl BongApp {
         }
         if let Some(vibe_id) = actions.select_explore_vibe {
             self.select_explore_vibe(ctx, vibe_id);
+            self.now_playing_open = false;
             self.pending_scroll_reset = true;
             ctx.request_repaint();
         }
@@ -1391,7 +1413,9 @@ impl BongApp {
             queue_mutated = true;
         }
         if actions.go_search {
+            self.now_playing_open = false;
             self.search_bar.focus_requested = true;
+            ctx.request_repaint();
         }
         if let Some(artist) = actions.open_artist_detail {
             self.open_artist_page_by_summary(ctx, artist);
@@ -1400,6 +1424,7 @@ impl BongApp {
             self.open_artist_page_by_name(ctx, artist_name, permalink);
         }
         if let Some(playlist) = actions.open_playlist_detail {
+            self.now_playing_open = false;
             let playlist_id = playlist.id;
             let gen_id = self.search_state.open_playlist(playlist);
             self.spawn_playlist_tracks_fetch(ctx, playlist_id, gen_id);
@@ -1436,7 +1461,7 @@ impl BongApp {
         if !ctx.wants_keyboard_input()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            if self.queue_drawer_open {
+            if self.queue_drawer_open && !self.now_playing_open {
                 self.queue_drawer_open = false;
                 ctx.request_repaint();
             } else if self.now_playing_open {
@@ -1448,7 +1473,9 @@ impl BongApp {
         for action in consume_shortcut_actions(ctx) {
             match action {
                 ShortcutAction::FocusSearch => {
+                    self.now_playing_open = false;
                     self.search_bar.focus_requested = true;
+                    ctx.request_repaint();
                 }
                 ShortcutAction::TogglePause => {
                     self.was_playing_last_frame = false;
@@ -1685,6 +1712,11 @@ impl BongApp {
 
         // Render Bottom Player Bar BEFORE SidePanel and CentralPanel so it always spans
         // 100% of `ctx.screen_rect().width()` edge-to-edge (`ytm-rs` parity).
+        let queue_btn_active = if self.now_playing_open {
+            self.np_queue_open
+        } else {
+            self.queue_drawer_open
+        };
         let player_actions = egui::TopBottomPanel::bottom("bong_player_bar")
             .exact_height(PLAYER_BAR_HEIGHT)
             .show_separator_line(false)
@@ -1696,7 +1728,7 @@ impl BongApp {
                     &state,
                     &self.liked_ids,
                     &mut self.artwork,
-                    self.queue_drawer_open,
+                    queue_btn_active,
                     self.now_playing_open,
                     self.rail_width,
                     &mut self.mascot_slots,
@@ -1858,8 +1890,10 @@ impl BongApp {
             &self.liked_ids,
             &mut self.artwork,
             self.now_playing_open,
-            TOP_BAR_HEIGHT,
+            self.np_queue_open,
             PLAYER_BAR_HEIGHT,
+            &mut self.np_transition,
+            &mut win_actions,
         );
         self.now_playing_animating = np_anim;
         if np_close {
@@ -1868,12 +1902,13 @@ impl BongApp {
         }
         self.apply_views_actions(ctx, &state, np_actions);
 
+        let side_queue_open = self.queue_drawer_open && !self.now_playing_open;
         let (queue_actions, queue_close, queue_anim) = render_queue_drawer(
             ctx,
             &self.theme,
             &state,
             &mut self.artwork,
-            self.queue_drawer_open,
+            side_queue_open,
             TOP_BAR_HEIGHT,
             PLAYER_BAR_HEIGHT,
         );
@@ -2950,5 +2985,101 @@ mod tests {
             Some(rel_c.id),
             "on-demand Auto-Vibe Next must auto-play the first returned track upon arrival"
         );
+    }
+
+    #[test]
+    fn two_mode_queue_and_now_playing_auto_close_on_ctrl_k_search_and_navigation() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        let state = app.engine.snapshot();
+
+        assert!(!app.queue_drawer_open);
+        assert!(!app.now_playing_open);
+        assert!(app.np_queue_open, "integrated Now Playing queue defaults to open");
+
+        // 1) Outside Now Playing: Queue button toggles side Queue Drawer.
+        app.apply_player_actions(
+            &ctx,
+            &state,
+            PlayerBarActions {
+                toggle_queue_drawer: true,
+                ..Default::default()
+            },
+        );
+        assert!(app.queue_drawer_open);
+        assert!(app.np_queue_open);
+
+        // 2) Opening Now Playing hides side Queue Drawer; Queue button now toggles `np_queue_open`.
+        app.apply_player_actions(
+            &ctx,
+            &state,
+            PlayerBarActions {
+                toggle_now_playing: true,
+                ..Default::default()
+            },
+        );
+        assert!(app.now_playing_open);
+        assert!(!app.queue_drawer_open, "side Queue Drawer must never coexist with Now Playing");
+
+        app.apply_player_actions(
+            &ctx,
+            &state,
+            PlayerBarActions {
+                toggle_queue_drawer: true,
+                ..Default::default()
+            },
+        );
+        assert!(!app.np_queue_open, "Queue button inside Now Playing must toggle np_queue_open");
+        assert!(!app.queue_drawer_open);
+
+        // 3) Ctrl+K immediately closes Now Playing and requests Search input focus.
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::K,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::CTRL,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_keyboard_shortcuts(ctx, &state);
+            },
+        );
+        assert!(!app.now_playing_open, "Ctrl+K must immediately close Now Playing");
+        assert!(app.search_bar.focus_requested, "Ctrl+K must focus Search input");
+
+        // 4) Submitting a search query closes Now Playing.
+        app.now_playing_open = true;
+        app.submit_query(&ctx, "lofi chill", false);
+        if let Some(cancel) = app.search_cancel.take() {
+            cancel.cancel();
+        }
+        assert!(!app.now_playing_open, "submitting a search must close Now Playing");
+        assert_eq!(app.nav, NavDestination::Search);
+
+        // 5) Opening an artist page closes Now Playing.
+        app.now_playing_open = true;
+        app.open_artist_page_by_name(
+            &ctx,
+            "Chill Artist".to_string(),
+            "https://soundcloud.com/chill-artist/track".to_string(),
+        );
+        if let Some(cancel) = app.artist_cancel.take() {
+            cancel.cancel();
+        }
+        assert!(!app.now_playing_open, "opening an artist must close Now Playing");
+        assert_eq!(app.nav, NavDestination::Artist);
     }
 }

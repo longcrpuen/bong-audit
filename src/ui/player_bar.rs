@@ -424,7 +424,7 @@ pub fn render_player_bar(
     }
 
     let text_left = (art_rect.right() + 12.0).min(left_rect.right());
-    let heart_reserve = if state.active_track.is_some() { 34.0 } else { 0.0 };
+    let heart_reserve = if state.active_track.is_some() { 36.0 } else { 0.0 };
     let max_text_w = (left_rect.right() - text_left - heart_reserve).clamp(64.0, 280.0);
 
     let (title_text, title_color, sub_text, sub_font_sz, artist_target) =
@@ -532,8 +532,8 @@ pub fn render_player_bar(
 
     if let Some(ref track) = state.active_track {
         let liked = liked_ids.contains(&track.id);
-        let heart_x = (text_left + stack_w + 6.0).min((left_rect.right() - 28.0).max(text_left));
-        let heart_slot = Rect::from_min_size(pos2(heart_x, mid_y - 14.0), vec2(28.0, 28.0));
+        let heart_x = (text_left + stack_w + 6.0).min((left_rect.right() - 30.0).max(text_left));
+        let heart_slot = Rect::from_min_size(pos2(heart_x, mid_y - 15.0), vec2(30.0, 30.0));
         ui.scope_builder(
             UiBuilder::new()
                 .max_rect(heart_slot)
@@ -543,8 +543,8 @@ pub fn render_player_bar(
                     ui,
                     ("player_bar_like", track.id),
                     liked,
-                    vec2(28.0, 28.0),
-                    15.5,
+                    vec2(30.0, 30.0),
+                    19.0,
                     theme,
                 );
                 if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {

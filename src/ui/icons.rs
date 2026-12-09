@@ -144,41 +144,41 @@ pub fn paint_explore_icon(painter: &Painter, center: Pos2, size: f32, color: Col
     painter.add(PathShape::convex_polygon(needle, color, Stroke::NONE));
 }
 
-/// Draws a crisp shuffle crossed-arrows vector icon.
+/// Draws a crisp shuffle crossed-arrows vector icon using connected polylines whose strokes
+/// stay strictly within the icon's padded inner bounding box (`size x size` shrunk by `1.2px`).
 pub fn paint_shuffle_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    let s = size * 0.42;
-    let stroke = Stroke::new(1.45_f32, color);
-    painter.line_segment(
-        [center + vec2(-s, -s * 0.58), center + vec2(-s * 0.18, -s * 0.58)],
-        stroke,
-    );
-    painter.line_segment(
-        [center + vec2(-s * 0.18, -s * 0.58), center + vec2(s * 0.22, s * 0.58)],
-        stroke,
-    );
-    painter.line_segment(
-        [center + vec2(s * 0.22, s * 0.58), center + vec2(s * 0.95, s * 0.58)],
-        stroke,
-    );
+    let rx = size * 0.35;
+    let ry = size * 0.22;
+    let bend_l = -size * 0.12;
+    let bend_r = size * 0.12;
+    let ah = size * 0.11;
+    let stroke = Stroke::new((size * 0.095).clamp(1.3, 1.5), color);
 
-    painter.line_segment(
-        [center + vec2(-s, s * 0.58), center + vec2(-s * 0.18, s * 0.58)],
+    painter.add(PathShape::line(
+        vec![
+            center + vec2(-rx, -ry),
+            center + vec2(bend_l, -ry),
+            center + vec2(bend_r, ry),
+            center + vec2(rx, ry),
+        ],
         stroke,
-    );
-    painter.line_segment(
-        [center + vec2(-s * 0.18, s * 0.58), center + vec2(s * 0.22, -s * 0.58)],
+    ));
+    painter.add(PathShape::line(
+        vec![
+            center + vec2(-rx, ry),
+            center + vec2(bend_l, ry),
+            center + vec2(bend_r, -ry),
+            center + vec2(rx, -ry),
+        ],
         stroke,
-    );
-    painter.line_segment(
-        [center + vec2(s * 0.22, -s * 0.58), center + vec2(s * 0.95, -s * 0.58)],
-        stroke,
-    );
+    ));
 
-    let ah = s * 0.30;
-    for y in [-s * 0.58, s * 0.58] {
-        let tip = center + vec2(s * 0.98, y);
-        painter.line_segment([tip, tip + vec2(-ah, -ah)], stroke);
-        painter.line_segment([tip, tip + vec2(-ah, ah)], stroke);
+    for y in [-ry, ry] {
+        let tip = center + vec2(rx, y);
+        painter.add(PathShape::line(
+            vec![tip + vec2(-ah, -ah), tip, tip + vec2(-ah, ah)],
+            stroke,
+        ));
     }
 }
 
@@ -286,7 +286,15 @@ pub fn paint_chevron_left_right_icon(
     painter.line_segment([center + vec2(dx, 0.0), center + vec2(-dx, h)], stroke);
 }
 
-/// Draws a crisp heart icon (`filled` solid or stroked outline).
+fn cubic_bezier(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, t: f32) -> Vec2 {
+    let u = 1.0 - t;
+    p0 * (u * u * u)
+        + p1 * (3.0 * u * u * t)
+        + p2 * (3.0 * u * t * t)
+        + p3 * (t * t * t)
+}
+
+/// Draws a crisp Material / `ytm-rs`-proportioned heart icon (`filled` solid or `~1.8px` outline).
 pub fn paint_heart_icon(
     painter: &Painter,
     center: Pos2,
@@ -294,32 +302,58 @@ pub fn paint_heart_icon(
     filled: bool,
     color: Color32,
 ) {
-    let s = size * 0.44;
+    let scale = size / 21.6;
+    let map_pt = |v: Vec2| center + vec2((v.x - 12.0) * scale, (v.y - 12.15) * scale);
+
+    // Smooth C1 right-half contour in a 24x24 viewbox from top cleft (12.0, 5.2) to tip (12.0, 21.2).
+    let mut right_raw = Vec::with_capacity(17);
+    right_raw.push(vec2(12.0, 5.2));
+    for i in 1..=5 {
+        right_raw.push(cubic_bezier(
+            vec2(12.0, 5.2),
+            vec2(13.1, 3.85),
+            vec2(14.75, 3.0),
+            vec2(16.5, 3.0),
+            i as f32 / 5.0,
+        ));
+    }
+    for i in 1..=5 {
+        right_raw.push(cubic_bezier(
+            vec2(16.5, 3.0),
+            vec2(19.58, 3.0),
+            vec2(22.0, 5.42),
+            vec2(22.0, 8.5),
+            i as f32 / 5.0,
+        ));
+    }
+    for i in 1..=6 {
+        right_raw.push(cubic_bezier(
+            vec2(22.0, 8.5),
+            vec2(22.0, 12.55),
+            vec2(17.8, 16.4),
+            vec2(12.0, 21.2),
+            i as f32 / 6.0,
+        ));
+    }
+
     if filled {
-        let lobe_r = s * 0.50;
-        painter.circle_filled(center + vec2(-s * 0.46, -s * 0.26), lobe_r, color);
-        painter.circle_filled(center + vec2(s * 0.46, -s * 0.26), lobe_r, color);
-        let lower = vec![
-            center + vec2(-s * 0.94, -s * 0.14),
-            center + vec2(0.0, -s * 0.34),
-            center + vec2(s * 0.94, -s * 0.14),
-            center + vec2(0.0, s * 0.94),
-        ];
-        painter.add(PathShape::convex_polygon(lower, color, Stroke::NONE));
+        let mut right_half: Vec<Pos2> = right_raw.iter().copied().map(map_pt).collect();
+        right_half.push(map_pt(vec2(11.75, 13.0)));
+
+        let mut left_half = Vec::with_capacity(right_raw.len() + 1);
+        left_half.push(map_pt(vec2(12.25, 13.0)));
+        for v in right_raw.iter().rev() {
+            left_half.push(map_pt(vec2(24.0 - v.x, v.y)));
+        }
+
+        painter.add(PathShape::convex_polygon(left_half, color, Stroke::NONE));
+        painter.add(PathShape::convex_polygon(right_half, color, Stroke::NONE));
     } else {
-        let pts = vec![
-            center + vec2(0.0, s * 0.92),
-            center + vec2(-s * 0.88, s * 0.08),
-            center + vec2(-s * 0.94, -s * 0.38),
-            center + vec2(-s * 0.56, -s * 0.76),
-            center + vec2(-s * 0.16, -s * 0.68),
-            center + vec2(0.0, -s * 0.40),
-            center + vec2(s * 0.16, -s * 0.68),
-            center + vec2(s * 0.56, -s * 0.76),
-            center + vec2(s * 0.94, -s * 0.38),
-            center + vec2(s * 0.88, s * 0.08),
-        ];
-        let stroke = Stroke::new((size * 0.105).clamp(1.3, 1.8), color);
+        let mut pts: Vec<Pos2> = right_raw.iter().copied().map(map_pt).collect();
+        for v in right_raw[1..right_raw.len() - 1].iter().rev() {
+            pts.push(map_pt(vec2(24.0 - v.x, v.y)));
+        }
+        let stroke = Stroke::new((size * 0.096).clamp(1.5, 1.85), color);
         painter.add(PathShape::closed_line(pts, stroke));
     }
 }
@@ -512,7 +546,19 @@ pub fn icon_only_button(
     }
     let fill = if hovered { hover_bg } else { bg };
     if fill != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, rounding, fill);
+        let min_side = size.x.min(size.y);
+        let is_circle = (size.x - size.y).abs() < 0.5
+            && f32::from(rounding.nw) >= min_side * 0.45
+            && rounding.nw == rounding.ne
+            && rounding.nw == rounding.sw
+            && rounding.nw == rounding.se;
+        if is_circle {
+            // Paint circular hover targets via `circle_filled` rather than `rect_filled` with
+            // `r == size / 2`, preventing fractional-DPI corner-arc fold lines on translucent fills.
+            ui.painter().circle_filled(rect.center(), min_side * 0.5, fill);
+        } else {
+            ui.painter().rect_filled(rect, rounding, fill);
+        }
     }
     paint_icon(ui.painter(), rect.center(), hovered);
     if let Some(tip) = tooltip {
@@ -1090,5 +1136,172 @@ mod tests {
             });
         });
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn paint_shuffle_icon_strokes_stay_within_padded_inner_bounds_and_hover_uses_circle() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.25);
+        for size in [14.0_f32, 15.0, 16.0, 20.0] {
+            let center = pos2(64.3, 48.7);
+            let inner_bounds = Rect::from_center_size(center, vec2(size, size)).shrink(1.2);
+            let mut icon_shapes = Vec::new();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (_, painter) =
+                        ui.allocate_painter(vec2(128.0, 96.0), Sense::hover());
+                    let before = ui.ctx().graphics(|g| {
+                        g.get(painter.layer_id())
+                            .map_or(0, |l| l.all_entries().count())
+                    });
+                    paint_shuffle_icon(&painter, center, size, Color32::WHITE);
+                    ui.ctx().graphics(|g| {
+                        if let Some(list) = g.get(painter.layer_id()) {
+                            for cs in list.all_entries().skip(before) {
+                                if !matches!(cs.shape, egui::Shape::Noop) {
+                                    icon_shapes.push(cs.shape.clone());
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+
+            assert_eq!(
+                icon_shapes.len(),
+                4,
+                "shuffle icon must emit exactly 4 connected polylines (2 crossed shafts + 2 arrowheads)"
+            );
+            for shape in &icon_shapes {
+                match shape {
+                    egui::Shape::Path(path) => {
+                        let half_w = path.stroke.width * 0.5;
+                        for pt in &path.points {
+                            let pt_box = Rect::from_center_size(*pt, vec2(half_w * 2.0, half_w * 2.0));
+                            assert!(
+                                inner_bounds.contains_rect(pt_box),
+                                "shuffle stroke point {pt:?} (+-{half_w}) exceeded padded inner box {inner_bounds:?} at size {size}"
+                            );
+                        }
+                    }
+                    other => panic!("unexpected non-polyline shape in paint_shuffle_icon: {other:?}"),
+                }
+            }
+        }
+
+        // Verify circular `icon_only_button` hover emits `Shape::Circle` (never `Shape::Rect` with r=14).
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 200.0));
+        let hover_pos = pos2(24.0, 24.0);
+        let mut hover_out = egui::FullOutput::default();
+        for _ in 0..2 {
+            hover_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(hover_pos)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            ui.scope_builder(
+                                egui::UiBuilder::new()
+                                    .max_rect(Rect::from_min_size(pos2(10.0, 10.0), vec2(28.0, 28.0))),
+                                |ui| {
+                                    let _ = icon_only_button(
+                                        ui,
+                                        vec2(28.0, 28.0),
+                                        CornerRadius::same(14),
+                                        Color32::TRANSPARENT,
+                                        Color32::from_white_alpha(24),
+                                        None,
+                                        |p, c, _| paint_shuffle_icon(p, c, 15.0, Color32::WHITE),
+                                    );
+                                },
+                            );
+                        });
+                },
+            );
+        }
+        assert!(
+            hover_out.shapes.iter().any(|cs| matches!(
+                &cs.shape,
+                egui::Shape::Circle(c) if c.fill == Color32::from_white_alpha(24)
+            )),
+            "circular icon_only_button hover must emit Shape::Circle"
+        );
+        assert!(
+            !hover_out.shapes.iter().any(|cs| matches!(
+                &cs.shape,
+                egui::Shape::Rect(r) if r.fill == Color32::from_white_alpha(24)
+            )),
+            "circular icon_only_button hover must never emit rounded-rect corner-fold Shape::Rect"
+        );
+    }
+
+    #[test]
+    fn heart_icon_filled_halves_are_strictly_convex_and_outline_uses_1_8px_stroke() {
+        let ctx = egui::Context::default();
+        let mut filled_shapes = Vec::new();
+        let mut outline_shapes = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (_, painter) = ui.allocate_painter(vec2(120.0, 60.0), Sense::hover());
+                let b0 = ui.ctx().graphics(|g| {
+                    g.get(painter.layer_id())
+                        .map_or(0, |l| l.all_entries().count())
+                });
+                paint_heart_icon(&painter, pos2(30.0, 30.0), 19.0, true, Color32::WHITE);
+                let b1 = ui.ctx().graphics(|g| {
+                    let list = g.get(painter.layer_id()).expect("layer");
+                    for cs in list.all_entries().skip(b0) {
+                        if !matches!(cs.shape, egui::Shape::Noop) {
+                            filled_shapes.push(cs.shape.clone());
+                        }
+                    }
+                    list.all_entries().count()
+                });
+                paint_heart_icon(&painter, pos2(80.0, 30.0), 18.0, false, Color32::WHITE);
+                ui.ctx().graphics(|g| {
+                    if let Some(list) = g.get(painter.layer_id()) {
+                        for cs in list.all_entries().skip(b1) {
+                            if !matches!(cs.shape, egui::Shape::Noop) {
+                                outline_shapes.push(cs.shape.clone());
+                            }
+                        }
+                    }
+                });
+            });
+        });
+
+        assert_eq!(filled_shapes.len(), 2, "filled heart must emit 2 convex halves");
+        for shape in &filled_shapes {
+            let egui::Shape::Path(poly) = shape else {
+                panic!("expected PathShape::convex_polygon, got {shape:?}");
+            };
+            let n = poly.points.len();
+            assert!(n >= 10);
+            for i in 0..n {
+                let a = poly.points[i];
+                let b = poly.points[(i + 1) % n];
+                let c = poly.points[(i + 2) % n];
+                let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+                assert!(
+                    cross > -1e-4,
+                    "filled heart half vertex {i} must turn monotonically clockwise, cross = {cross}"
+                );
+            }
+        }
+
+        assert_eq!(outline_shapes.len(), 1);
+        let egui::Shape::Path(outline) = &outline_shapes[0] else {
+            panic!("expected closed_line PathShape");
+        };
+        assert!(outline.closed);
+        assert!(
+            (outline.stroke.width - 1.8).abs() <= 0.12,
+            "18px heart outline stroke must be ~1.8px, got {}",
+            outline.stroke.width
+        );
     }
 }
