@@ -352,7 +352,7 @@ mod tests {
         // Idle start (no cover yet): not animating.
         let f0 = bd.step(
             &ctx,
-            PresetId::YtmRs,
+            PresetId::Clarity,
             true,
             None,
             None,
@@ -370,7 +370,7 @@ mod tests {
         // First track loads: starts 0.0 -> 1.0 fade!
         let f1 = bd.step(
             &ctx,
-            PresetId::YtmRs,
+            PresetId::Clarity,
             true,
             Some("a"),
             Some(&small_a),
@@ -389,7 +389,7 @@ mod tests {
         // Settles at t >= 1.0 -> stops animating (0% idle CPU).
         let f2 = bd.step(
             &ctx,
-            PresetId::YtmRs,
+            PresetId::Clarity,
             true,
             Some("a"),
             Some(&small_a),
@@ -408,7 +408,7 @@ mod tests {
         // Track switch: ping-pongs to second texture so prev_tex != cur_tex during fade.
         let f3 = bd.step(
             &ctx,
-            PresetId::YtmRs,
+            PresetId::Clarity,
             true,
             Some("b"),
             Some(&small_b),
@@ -428,7 +428,7 @@ mod tests {
         // Preset switch while track is settled: triggers crossfade too.
         let _ = bd.step(
             &ctx,
-            PresetId::YtmRs,
+            PresetId::Clarity,
             true,
             Some("b"),
             Some(&small_b),

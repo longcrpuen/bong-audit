@@ -6,7 +6,7 @@ use bong::models::{CrossfadeStyle, Track};
 use egui::scroll_area::ScrollBarVisibility;
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect, RichText, Sense,
-    Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
+    Stroke, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
 use crate::ui::artwork::{ArtworkCache, is_default_avatar_url};
@@ -15,7 +15,6 @@ use crate::ui::classic::icons::{self, HeartAction};
 use crate::ui::classic::preset::RowLook;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::color::{anim_bool_timed, unorm_ink};
-use crate::ui::fonts::{display_font_id, medium};
 use crate::ui::state::{ViewsActions, format_duration_ms};
 
 const ROW_MENU_MEMORY_KEY: &str = "bong_track_row_menu";
@@ -115,7 +114,7 @@ pub fn paint_artwork_thumb(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 glyph,
-                display_font_id(font_sz),
+                theme.display(font_sz),
                 theme.on_surface_variant,
             );
         } else {
@@ -254,7 +253,20 @@ pub fn render_error_banner(
                                 .font(theme.body_font(13.0))
                                 .color(theme.error),
                         );
-                        if has_dismissable_error && ui.small_button("Đóng").clicked() {
+                        if has_dismissable_error
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Đóng")
+                                            .font(theme.medium(12.0))
+                                            .color(theme.error),
+                                    )
+                                    .fill(theme.surface_container_high)
+                                    .stroke(egui::Stroke::NONE)
+                                    .corner_radius(egui::CornerRadius::same(10)),
+                                )
+                                .clicked()
+                        {
                             actions.clear_error = true;
                         }
                     });
@@ -404,7 +416,7 @@ pub fn render_track_context_menu_button(
                                 pos2(item_rect.left() + 10.0, item_rect.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 *label,
-                                medium(13.0),
+                                theme.medium(13.0),
                                 fg,
                             );
                             if item_resp.clicked() {
@@ -572,18 +584,6 @@ fn render_track_row_core(
             fill.gamma_multiply(ui.opacity()),
         );
     }
-    if look.hover_border_alpha > 0.0 && hover_t > 0.01 {
-        ui.painter().rect_stroke(
-            row_rect,
-            rounding,
-            Stroke::new(
-                1.0_f32,
-                unorm_ink(theme.is_light, look.hover_border_alpha * hover_t)
-                    .gamma_multiply(ui.opacity()),
-            ),
-            StrokeKind::Inside,
-        );
-    }
     if is_active && look.current_bar_px > 0.0 {
         paint_current_row_left_bar(
             ui.painter(),
@@ -723,7 +723,7 @@ fn render_track_row_core(
                 menu_id,
                 pointer_in,
                 vec2(28.0, 28.0),
-                15.0,
+                18.0,
             );
             play_next_clicked = pn;
             enqueue_clicked = enq;
@@ -759,8 +759,7 @@ fn render_track_row_core(
                 ui.add(
                     egui::Label::new(
                         RichText::new(format_duration_ms(duration_ms))
-                            .monospace()
-                            .size(12.0)
+                            .font(theme.mono(12.0))
                             .color(theme.text_faint),
                     )
                     .selectable(false),
@@ -1151,7 +1150,7 @@ pub fn render_shelf_header(
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(title)
-                .font(display_font_id(18.0))
+                .font(theme.display(18.0))
                 .color(theme.on_surface),
         );
         if show_steppers {
@@ -1518,7 +1517,7 @@ pub fn render_skeleton_unified_search(ui: &mut Ui, theme: &BongTheme) {
     let render_hero_card = |ui: &mut Ui, width: f32| {
         ui.label(
             RichText::new("Kết quả hàng đầu")
-                .font(display_font_id(18.0))
+                .font(theme.display(18.0))
                 .color(theme.on_surface),
         );
         ui.add_space(8.0);
@@ -1588,7 +1587,7 @@ pub fn render_skeleton_unified_search(ui: &mut Ui, theme: &BongTheme) {
                     ui.set_max_width(right_w);
                     ui.label(
                         RichText::new("Bài hát nổi bật")
-                            .font(display_font_id(18.0))
+                            .font(theme.display(18.0))
                             .color(theme.on_surface),
                     );
                     ui.add_space(6.0);
@@ -1609,7 +1608,7 @@ pub fn render_skeleton_unified_search(ui: &mut Ui, theme: &BongTheme) {
         ui.add_space(16.0);
         ui.label(
             RichText::new("Bài hát nổi bật")
-                .font(display_font_id(18.0))
+                .font(theme.display(18.0))
                 .color(theme.on_surface),
         );
         ui.add_space(6.0);
@@ -1619,7 +1618,7 @@ pub fn render_skeleton_unified_search(ui: &mut Ui, theme: &BongTheme) {
     ui.add_space(18.0);
     ui.label(
         RichText::new("Nghệ sĩ")
-            .font(display_font_id(18.0))
+            .font(theme.display(18.0))
             .color(theme.on_surface),
     );
     ui.add_space(8.0);
@@ -1628,7 +1627,7 @@ pub fn render_skeleton_unified_search(ui: &mut Ui, theme: &BongTheme) {
     ui.add_space(18.0);
     ui.label(
         RichText::new("Album & Playlist")
-            .font(display_font_id(18.0))
+            .font(theme.display(18.0))
             .color(theme.on_surface),
     );
     ui.add_space(8.0);
@@ -1665,11 +1664,11 @@ mod tests {
         assert_eq!(row_pill_fill_for_theme(&theme, false, 0.0), None);
         assert_eq!(
             row_pill_fill_for_theme(&theme, false, 1.0),
-            Some(unorm_white(0.07))
+            Some(unorm_white(theme.classic.row_look.hover_alpha))
         );
         assert_eq!(
             row_pill_fill_for_theme(&theme, true, 0.0),
-            Some(unorm_white(0.07))
+            Some(unorm_white(theme.classic.row_look.current_alpha))
         );
 
         let rt = tokio::runtime::Builder::new_current_thread()

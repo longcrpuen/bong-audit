@@ -18,7 +18,6 @@ use crate::ui::classic::widgets::{
     render_track_rows_slice, reset_vertical_scroll_state,
 };
 use crate::ui::color::unorm_ink;
-use crate::ui::fonts::{bold, display_font_id};
 use crate::ui::state::{NavDestination, SearchDetailView, SearchState, ViewsActions, format_duration_ms};
 
 #[allow(clippy::too_many_arguments)]
@@ -80,7 +79,7 @@ pub fn render_search_view(
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Tìm kiếm")
-                            .font(bold(24.0))
+                            .font(theme.display(24.0))
                             .color(theme.on_surface),
                     );
                     if !(is_searching && is_all_empty) {
@@ -88,7 +87,7 @@ pub fn render_search_view(
                         ui.add(
                             egui::Label::new(
                                 RichText::new(status_msg)
-                                    .font(theme.body_font(13.0))
+                                    .font(theme.regular(13.0))
                                     .color(theme.on_surface_variant),
                             )
                             .truncate(),
@@ -98,6 +97,7 @@ pub fn render_search_view(
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if icons::pill_icon_button(
                                 ui,
+                                theme,
                                 "Phát tất cả",
                                 13.0,
                                 theme.primary_container,
@@ -257,7 +257,7 @@ pub fn render_search_view(
                 if results.tracks.len() > 4 {
                     ui.label(
                         RichText::new("Thêm bài hát")
-                            .font(display_font_id(18.0))
+                            .font(theme.display(18.0))
                             .color(theme.on_surface),
                     );
                     ui.add_space(6.0);
@@ -299,7 +299,7 @@ fn render_top_result_section(
 ) {
     ui.label(
         RichText::new("Kết quả hàng đầu")
-            .font(display_font_id(18.0))
+            .font(theme.display(18.0))
             .color(theme.on_surface),
     );
     ui.add_space(8.0);
@@ -350,7 +350,7 @@ fn render_top_result_section(
             ui.add(
                 egui::Label::new(
                     RichText::new(&top.title)
-                        .font(display_font_id(18.0))
+                        .font(theme.display(18.0))
                         .color(theme.on_surface),
                 )
                 .truncate()
@@ -370,8 +370,7 @@ fn render_top_result_section(
                 ui.add(
                     egui::Label::new(
                         RichText::new(format!("• {}", format_duration_ms(top.duration_ms)))
-                            .monospace()
-                            .size(12.0)
+                            .font(theme.mono(12.0))
                             .color(theme.on_surface_variant),
                     )
                     .selectable(false),
@@ -405,7 +404,7 @@ fn render_top_result_section(
                     Id::new(("search_top_menu", top.id)),
                     true,
                     vec2(30.0, 30.0),
-                    15.0,
+                    18.0,
                 );
                 if pn {
                     actions.play_next = Some(top.clone());
@@ -446,7 +445,7 @@ fn render_featured_tracks_section(
 ) {
     ui.label(
         RichText::new("Bài hát nổi bật")
-            .font(display_font_id(18.0))
+            .font(theme.display(18.0))
             .color(theme.on_surface),
     );
     ui.add_space(6.0);
@@ -688,6 +687,7 @@ fn render_search_detail(
                 ui.horizontal(|ui| {
                     if icons::pill_icon_button(
                         ui,
+                        theme,
                         "Quay lại",
                         13.0,
                         theme.surface_container_high,
@@ -766,14 +766,13 @@ fn render_search_detail(
                                                 } else {
                                                     "PLAYLIST"
                                                 })
-                                                .monospace()
-                                                .size(10.5)
+                                                .font(theme.mono(10.5))
                                                 .color(theme.primary),
                                             );
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(&playlist.title)
-                                                        .font(display_font_id(20.0))
+                                                        .font(theme.display(20.0))
                                                         .color(theme.on_surface),
                                                 )
                                                 .truncate(),
@@ -800,6 +799,7 @@ fn render_search_detail(
                                             |ui| {
                                                 if icons::pill_icon_button(
                                                     ui,
+                                                    theme,
                                                     "Phát tất cả",
                                                     13.0,
                                                     theme.primary,

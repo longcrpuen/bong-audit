@@ -2159,10 +2159,11 @@ mod tests {
     #[test]
     fn loads_bundled_5_weight_fonts_for_inter_and_plus_jakarta_sans() {
         for family in [UiFontFamily::Inter, UiFontFamily::PlusJakartaSans] {
-            let fonts = build_font_definitions(family);
+            let fonts = build_font_definitions(family, false);
             let expected_data_count = match family {
                 UiFontFamily::Inter => 7,
                 UiFontFamily::PlusJakartaSans => 11,
+                UiFontFamily::SegoeUi => 7,
             };
             assert_eq!(fonts.font_data.len(), expected_data_count);
             assert!(!fonts.font_data.contains_key("Ubuntu-Light"));

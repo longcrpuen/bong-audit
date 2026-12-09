@@ -14,7 +14,6 @@ use crate::ui::classic::widgets::{
     render_skeleton_square_card_shelf, render_skeleton_track_grid, render_square_track_card,
     reset_vertical_scroll_state,
 };
-use crate::ui::fonts::{bold, display_font_id};
 use crate::ui::state::{NavDestination, ViewsActions};
 
 #[allow(clippy::too_many_arguments)]
@@ -52,7 +51,7 @@ pub fn render_home_view(
                 ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new("Trang chủ")
-                        .font(bold(24.0))
+                        .font(theme.display(24.0))
                         .color(theme.on_surface),
                 );
                 ui.add_space(12.0);
@@ -100,6 +99,7 @@ pub fn render_home_view(
                                 ui.add_space(10.0);
                                 if icons::pill_icon_button(
                                     ui,
+                                    theme,
                                     "Khám phá tìm kiếm",
                                     13.0,
                                     theme.primary_container,
@@ -158,7 +158,7 @@ pub fn render_home_view(
                 // Section 2: Gợi ý theo vibe
                 ui.label(
                     RichText::new("Gợi ý theo vibe")
-                        .font(display_font_id(18.0))
+                        .font(theme.display(18.0))
                         .color(theme.on_surface),
                 );
                 ui.add_space(8.0);

@@ -15,7 +15,6 @@ use crate::ui::classic::preset::{BarLayout, ClassicPreset, PlayButtonStyle, Prog
 use crate::ui::classic::theme::{BongTheme, ThemePreset};
 use crate::ui::classic::widgets::paint_artwork_thumb;
 use crate::ui::color::{anim_bool_timed, unorm_ink, unorm_white};
-use crate::ui::fonts::medium;
 use crate::ui::state::{MascotSlots, PlayerBarActions, SeekLatchState, format_duration_ms};
 
 pub const PLAYER_BAR_HEIGHT: f32 = 72.0;
@@ -218,8 +217,7 @@ fn step_seek_interaction(
     );
     let (track_rect, track_rounding) = calc_track_rect(hover_t);
 
-    let base_prog = theme.classic.progress_color.unwrap_or(theme.primary);
-    let active_color = base_prog.gamma_multiply(theme.classic.progress_alpha);
+    let active_color = theme.classic.progress_color.unwrap_or(theme.primary);
 
     let painter = ui.painter();
     painter.rect_filled(
@@ -240,8 +238,7 @@ fn step_seek_interaction(
         painter.rect_filled(active_rect, track_rounding, active_color);
     }
 
-    let show_knob = has_track
-        && (theme.seek_knob_always || (theme.classic.progress_thumb && hover_t > 0.02));
+    let show_knob = has_track && (theme.seek_knob_always || hover_t > 0.02);
     if show_knob {
         let knob_r = if theme.seek_knob_always {
             5.2 + 1.2 * hover_t
@@ -263,7 +260,7 @@ fn step_seek_interaction(
             let tip_text = format_duration_ms(hover_ms);
             let tip_layer = egui::LayerId::new(egui::Order::Tooltip, Id::new("bong_seek_hover_tip"));
             let tip_painter = ui.ctx().layer_painter(tip_layer);
-            let font = egui::FontId::monospace(10.5);
+            let font = theme.mono(10.5);
             let galley = tip_painter.layout_no_wrap(tip_text, font, theme.on_surface);
             let pill_size = galley.size() + vec2(10.0, 4.0);
             let screen = ui.ctx().screen_rect();
@@ -743,7 +740,7 @@ pub fn render_player_bar(
                     format_duration_ms(cur_ms),
                     format_duration_ms(state.duration_ms)
                 ),
-                egui::FontId::monospace(10.5),
+                theme.mono(10.5),
                 theme.on_surface_variant,
             );
 
@@ -1094,7 +1091,7 @@ fn render_track_info_zone(
                                     pos2(item_rect.left() + 10.0, item_rect.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     *label,
-                                    medium(13.0),
+                                    theme.medium(13.0),
                                     fg,
                                 );
                                 if item_resp.clicked() {
@@ -1170,7 +1167,9 @@ fn render_transport_zone(
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let controls_w = 34.0 + 38.0 + 46.0 + 38.0 + 34.0 + 4.0 * 6.0;
+            let play_scale = theme.classic.play_scale;
+            let play_dim = 46.0 * play_scale;
+            let controls_w = 34.0 + 38.0 + play_dim + 38.0 + 34.0 + 4.0 * 6.0;
             let lead = if matches!(theme.classic.bar_layout, BarLayout::SongMiddle) {
                 0.0
             } else {
@@ -1222,7 +1221,7 @@ fn render_transport_zone(
             let buffering = state.is_buffering || state.loading_track.is_some();
             let active = has_track || buffering;
             let (play_rect, play_resp) = ui.allocate_exact_size(
-                vec2(46.0, 46.0),
+                vec2(play_dim, play_dim),
                 if has_track {
                     Sense::click()
                 } else {
@@ -1244,7 +1243,7 @@ fn render_transport_zone(
             } else {
                 1.0 + 0.05 * ph
             };
-            let r = 23.0 * scale;
+            let r = 23.0 * play_scale * scale;
 
             let c = play_rect.center();
             let dim = if active { 1.0 } else { 0.5 };
@@ -1275,25 +1274,12 @@ fn render_transport_zone(
                         }
                         theme.on_surface.gamma_multiply(dim)
                     }
-                    PlayButtonStyle::Ghost => {
-                        ui.painter().circle_filled(
-                            c,
-                            r,
-                            unorm_ink(theme.is_light, (0.10 + 0.05 * ph) * dim),
-                        );
-                        ui.painter().circle_stroke(
-                            c,
-                            r,
-                            Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.20 * dim)),
-                        );
-                        theme.on_surface.gamma_multiply(dim)
-                    }
                 }
             };
 
             if buffering {
                 let angle = ui.input(|i| i.time) as f32 * 6.0;
-                let radius = 9.0_f32;
+                let radius = 9.0 * play_scale;
                 let pts: Vec<Pos2> = (0..=20)
                     .map(|i| {
                         let a = angle + i as f32 * 0.22;
@@ -1306,9 +1292,9 @@ fn render_transport_zone(
                 ));
                 ui.ctx().request_repaint_after(Duration::from_millis(33));
             } else if state.is_playing {
-                icons::paint_pause_icon(ui.painter(), c, 17.0, fg);
+                icons::paint_pause_bars(ui.painter(), c, 8.0 * play_scale * scale, fg);
             } else {
-                icons::paint_play_icon(ui.painter(), c, 17.0, fg);
+                icons::paint_play_triangle(ui.painter(), c, 8.5 * play_scale * scale, fg);
             }
             let play_clicked = if has_track {
                 let tip = if state.is_playing {
@@ -1446,8 +1432,7 @@ fn render_right_controls_zone(
                     ui.add(
                         egui::Label::new(
                             RichText::new(count_label)
-                                .monospace()
-                                .size(10.5)
+                                .font(theme.mono(10.5))
                                 .color(theme.on_surface_variant),
                         )
                         .selectable(false),
@@ -1544,8 +1529,7 @@ fn render_right_controls_zone(
                         format_duration_ms(cur_ms),
                         format_duration_ms(state.duration_ms)
                     ))
-                    .monospace()
-                    .size(11.5)
+                    .font(theme.mono(11.5))
                     .color(theme.on_surface_variant),
                 );
             }
@@ -1883,5 +1867,112 @@ mod tests {
         );
         assert!(toggled);
         assert!(mascot_slots.above_player_rect.is_some());
+    }
+
+    #[test]
+    fn player_bar_play_pause_renders_bold_bars_and_triangle_on_bare_and_filled() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let mut state = sample_audio_state();
+        let liked = HashSet::new();
+        let mut mascot_slots = MascotSlots::default();
+        let mut latch = SeekLatchState::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+
+        for (preset, min_bar_h, expect_bare) in [
+            (PresetId::AppleMusicRefine, 17.5_f32, true),
+            (PresetId::Clarity, 15.9_f32, true),
+            (PresetId::BetterYtm, 15.9_f32, false),
+        ] {
+            let ctx = egui::Context::default();
+            configure_vietnamese_fonts(&ctx);
+            let cfg = AppearanceConfig {
+                preset,
+                ..Default::default()
+            };
+            let theme = BongTheme::from_appearance(&cfg, None, Color32::WHITE, false);
+
+            state.is_playing = true;
+            let playing_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_player_bar(
+                            ui,
+                            &theme,
+                            &state,
+                            &liked,
+                            &mut artwork,
+                            false,
+                            false,
+                            200.0,
+                            &mut mascot_slots,
+                            &mut latch,
+                        );
+                    });
+                },
+            );
+            let pause_bars: Vec<Rect> = playing_out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Rect(r)
+                        if (r.rect.height() >= min_bar_h)
+                            && r.rect.width() >= 4.0
+                            && r.rect.width() <= 6.0 =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                pause_bars.len(),
+                2,
+                "{preset:?} must draw 2 bold pause bars (>= {min_bar_h}px)"
+            );
+            if expect_bare {
+                let has_play_disc = playing_out.shapes.iter().any(|cs| match &cs.shape {
+                    egui::Shape::Circle(c) => (c.radius - 23.0 * theme.classic.play_scale).abs() < 0.5,
+                    _ => false,
+                });
+                assert!(!has_play_disc, "{preset:?} Bare resting play button must not fill disc");
+            }
+
+            state.is_playing = false;
+            let paused_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_player_bar(
+                            ui,
+                            &theme,
+                            &state,
+                            &liked,
+                            &mut artwork,
+                            false,
+                            false,
+                            200.0,
+                            &mut mascot_slots,
+                            &mut latch,
+                        );
+                    });
+                },
+            );
+            let has_triangle = paused_out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Path(path) => path.closed && path.points.len() == 3,
+                _ => false,
+            });
+            assert!(has_triangle, "{preset:?} paused state must draw 3-point play triangle");
+        }
     }
 }

@@ -8,7 +8,6 @@ use egui::{
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::vector::{self, IconKey};
 use crate::ui::color::{unorm_black, unorm_ink, unorm_white};
-use crate::ui::fonts::regular;
 use crate::ui::state::{
     SEARCH_DEBOUNCE_MS, SearchBarAction, SearchBarState, looks_like_soundcloud_url,
 };
@@ -60,12 +59,12 @@ pub fn render_search_bar(
                 vec2(edit_width, 22.0),
                 egui::TextEdit::singleline(&mut state.query_input)
                     .id(egui::Id::new("bong_search_input"))
-                    .font(regular(14.0))
+                    .font(theme.regular(14.0))
                     .frame(false)
                     .text_color(theme.on_surface)
                     .hint_text(
                         RichText::new("Tìm kiếm SoundCloud hoặc dán URL... (Ctrl+K)")
-                            .size(13.5)
+                            .font(theme.regular(13.5))
                             .color(theme.on_surface_variant),
                     ),
             );

@@ -8,7 +8,7 @@ use crate::ui::classic::preset::{
 use crate::ui::color::{
     hct_tone_color, mix_rgb, relative_luminance, rgb_to_hct, unorm_tint, wcag_contrast,
 };
-use crate::ui::fonts::{bold, medium, regular, semibold};
+use crate::ui::fonts::{FontWeight, bold, light, medium, regular, semibold};
 
 /// Theme preset identifier (`Bông Warm` Classic; `M3eTonal` and `LinuxRice` reserved for
 /// dedicated future theme waves).
@@ -94,7 +94,7 @@ pub struct BongTheme {
 impl BongTheme {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_preset(preset: ThemePreset) -> Self {
-        let classic = PresetId::YtmRs.spec();
+        let classic = PresetId::BetterYtm.spec();
         match preset {
             ThemePreset::BongWarm => Self {
                 preset,
@@ -354,20 +354,72 @@ impl BongTheme {
         }
     }
 
-    pub fn body_font(&self, size: f32) -> FontId {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn light(&self, size: f32) -> FontId {
         if self.classic.all_bold {
-            semibold(size)
+            bold(size)
+        } else {
+            light(size)
+        }
+    }
+
+    pub fn regular(&self, size: f32) -> FontId {
+        if self.classic.all_bold {
+            bold(size)
         } else {
             regular(size)
         }
     }
 
-    pub fn ui_font(&self, size: f32) -> FontId {
+    pub fn medium(&self, size: f32) -> FontId {
         if self.classic.all_bold {
             bold(size)
         } else {
             medium(size)
         }
+    }
+
+    pub fn semibold(&self, size: f32) -> FontId {
+        if self.classic.all_bold {
+            bold(size)
+        } else {
+            semibold(size)
+        }
+    }
+
+    pub fn bold(&self, size: f32) -> FontId {
+        bold(size)
+    }
+
+    pub fn display(&self, size: f32) -> FontId {
+        FontId::new(size, egui::FontFamily::Name("display".into()))
+    }
+
+    pub fn mono(&self, size: f32) -> FontId {
+        if self.classic.all_bold {
+            bold(size)
+        } else {
+            FontId::new(size, egui::FontFamily::Monospace)
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn weighted(&self, weight: FontWeight, size: f32) -> FontId {
+        match weight {
+            FontWeight::Light => self.light(size),
+            FontWeight::Regular => self.regular(size),
+            FontWeight::Medium => self.medium(size),
+            FontWeight::SemiBold => self.semibold(size),
+            FontWeight::Bold => self.bold(size),
+        }
+    }
+
+    pub fn body_font(&self, size: f32) -> FontId {
+        self.regular(size)
+    }
+
+    pub fn ui_font(&self, size: f32) -> FontId {
+        self.medium(size)
     }
 
     pub fn menu_fill(&self) -> Color32 {
@@ -433,7 +485,7 @@ impl BongTheme {
 
         Self {
             preset: ThemePreset::LinuxRice,
-            classic: PresetId::YtmRs.spec(),
+            classic: PresetId::BetterYtm.spec(),
             is_light: false,
             accent_controls: false,
             classic_titlebar: false,
@@ -606,28 +658,25 @@ impl BongTheme {
 
         let mut scroll = egui::style::ScrollStyle::floating();
         scroll.bar_width = self.classic.scrollbar_width;
-        scroll.floating_width = (self.classic.scrollbar_width * 0.45).clamp(2.5, 4.0);
+        scroll.floating_width = 4.0;
         scroll.floating_allocated_width = 0.0;
-        scroll.handle_min_length = 36.0;
+        scroll.handle_min_length = 28.0;
         scroll.bar_inner_margin = 4.0;
-        scroll.bar_outer_margin = 4.0;
+        scroll.bar_outer_margin = 2.0;
         scroll.dormant_handle_opacity = 0.0;
-        scroll.active_handle_opacity = 0.40;
-        scroll.interact_handle_opacity = 0.72;
+        scroll.active_handle_opacity = 0.45;
+        scroll.interact_handle_opacity = 0.85;
         scroll.dormant_background_opacity = 0.0;
         scroll.active_background_opacity = 0.0;
         scroll.interact_background_opacity = 0.0;
         scroll.foreground_color = true;
         style.spacing.scroll = scroll;
 
-        style.text_styles.insert(TextStyle::Heading, bold(20.0));
-        style.text_styles.insert(TextStyle::Body, self.body_font(14.0));
-        style.text_styles.insert(TextStyle::Button, self.ui_font(13.5));
-        style.text_styles.insert(TextStyle::Small, self.body_font(12.0));
-        style.text_styles.insert(
-            TextStyle::Monospace,
-            FontId::new(12.5, egui::FontFamily::Monospace),
-        );
+        style.text_styles.insert(TextStyle::Heading, self.display(20.0));
+        style.text_styles.insert(TextStyle::Body, self.regular(14.0));
+        style.text_styles.insert(TextStyle::Button, self.medium(13.5));
+        style.text_styles.insert(TextStyle::Small, self.regular(12.0));
+        style.text_styles.insert(TextStyle::Monospace, self.mono(12.5));
 
         ctx.set_style(style);
     }
@@ -659,7 +708,11 @@ mod tests {
             assert_eq!(style.visuals.widgets.hovered.bg_stroke, Stroke::NONE);
             assert_eq!(style.visuals.widgets.active.bg_stroke, Stroke::NONE);
             assert!(style.spacing.scroll.floating);
-            assert!((style.spacing.scroll.bar_width - 6.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.bar_width - 10.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.floating_width - 4.0).abs() < 1e-4);
+            assert_eq!(style.spacing.scroll.floating_allocated_width, 0.0);
+            assert!((style.spacing.scroll.bar_outer_margin - 2.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.handle_min_length - 28.0).abs() < 1e-4);
 
             let white_pill = unorm_white(0.07);
             let base_bg = Color32::from_rgb(0x0F, 0x0E, 0x0D);
@@ -681,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn all_eight_presets_pass_wcag_aa_including_queue_row_duration_in_light_and_dark() {
+    fn all_five_presets_pass_wcag_aa_including_queue_row_duration_in_light_and_dark() {
         for preset_id in PresetId::ALL {
             for mode in [ThemeMode::Dark, ThemeMode::Light] {
                 let cfg = AppearanceConfig {
@@ -695,6 +748,12 @@ mod tests {
                     Color32::from_rgb(0x60, 0xCD, 0xFF),
                     false,
                 );
+                let ctx = egui::Context::default();
+                theme.apply(&ctx);
+                let scroll = ctx.style().spacing.scroll;
+                assert!(scroll.floating);
+                assert!((scroll.bar_width - 10.0).abs() < 1e-4, "{preset_id:?} scrollbar must be 10px");
+
                 assert!(wcag_contrast(theme.on_surface, theme.surface) >= 4.5);
                 assert!(wcag_contrast(theme.on_surface_variant, theme.surface) >= 4.5);
 
@@ -708,6 +767,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn apple_music_refine_all_bold_resolves_every_weight_and_text_style_to_bold() {
+        let amr = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::AppleMusicRefine,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        assert_eq!(amr.light(12.0), bold(12.0));
+        assert_eq!(amr.regular(14.0), bold(14.0));
+        assert_eq!(amr.medium(13.0), bold(13.0));
+        assert_eq!(amr.semibold(15.0), bold(15.0));
+        assert_eq!(amr.weighted(FontWeight::Light, 11.0), bold(11.0));
+        assert_eq!(amr.weighted(FontWeight::Regular, 13.0), bold(13.0));
+        assert_eq!(amr.weighted(FontWeight::Medium, 13.0), bold(13.0));
+        assert_eq!(amr.weighted(FontWeight::SemiBold, 14.0), bold(14.0));
+        assert_eq!(amr.weighted(FontWeight::Bold, 16.0), bold(16.0));
+        assert_eq!(amr.body_font(13.0), bold(13.0));
+        assert_eq!(amr.ui_font(14.0), bold(14.0));
+        assert_eq!(amr.mono(11.5), bold(11.5));
+
+        let ctx = egui::Context::default();
+        amr.apply(&ctx);
+        let style = ctx.style();
+        assert_eq!(style.text_styles[&TextStyle::Body], bold(14.0));
+        assert_eq!(style.text_styles[&TextStyle::Small], bold(12.0));
+        assert_eq!(style.text_styles[&TextStyle::Button], bold(13.5));
+        assert_eq!(style.text_styles[&TextStyle::Monospace], bold(12.5));
+
+        let bytm = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::BetterYtm,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        assert_eq!(bytm.regular(14.0), regular(14.0));
+        assert_eq!(bytm.medium(13.0), medium(13.0));
+        assert_eq!(bytm.semibold(15.0), semibold(15.0));
+        assert_eq!(bytm.weighted(FontWeight::Medium, 13.0), medium(13.0));
+        assert_eq!(bytm.weighted(FontWeight::SemiBold, 15.0), semibold(15.0));
+        assert_eq!(bytm.weighted(FontWeight::Bold, 16.0), bold(16.0));
     }
 
     #[test]

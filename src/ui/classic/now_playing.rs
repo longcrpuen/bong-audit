@@ -12,7 +12,7 @@ use crate::ui::classic::chrome::{
     CLASSIC_BTN_W, NOTCH_TOTAL_W, backdrop_scrim, paint_drift_glows, paint_start_notch,
 };
 use crate::ui::classic::icons;
-use crate::ui::classic::preset::{CoverShape, TitleAlign};
+use crate::ui::classic::preset::TitleAlign;
 use crate::ui::classic::queue::{
     apply_queue_row_click, render_queue_track_row, should_autoscroll_queue,
 };
@@ -22,7 +22,6 @@ use crate::ui::color::{
     anim_bool_timed, attenuate_wash_color, ease_out_cubic, lerp_color, unorm_black, unorm_ink,
     unorm_white,
 };
-use crate::ui::fonts::{bold, display_font_id, semibold, semibold_font_id};
 use crate::ui::state::{ViewsActions, WindowActions};
 use crate::ui::window_frame::handle_drag_response;
 
@@ -216,7 +215,6 @@ pub fn render_now_playing_sheet(
     transition: &NowPlayingTransition,
     np_backdrop: &mut CoverBackdrop,
     win_actions: &mut WindowActions,
-    vinyl_angle_rad: f32,
     bg_phase: f32,
 ) -> (ViewsActions, bool, bool) {
     if !step.sheet_visible {
@@ -480,7 +478,6 @@ pub fn render_now_playing_sheet(
                                     cur_tex,
                                     prev_tex,
                                     step.accent_blend,
-                                    vinyl_angle_rad,
                                     stage_rect.width(),
                                     content_h,
                                     &mut actions,
@@ -527,7 +524,6 @@ pub fn render_now_playing_sheet(
                                         cur_tex,
                                         prev_tex,
                                         step.accent_blend,
-                                        vinyl_angle_rad,
                                         inner_rect.width().min(560.0),
                                         content_h,
                                         &mut actions,
@@ -556,7 +552,6 @@ fn render_now_playing_stage(
     cur_tex: Option<egui::TextureId>,
     prev_tex: Option<egui::TextureId>,
     blend: f32,
-    vinyl_angle_rad: f32,
     stage_w: f32,
     stage_h: f32,
     actions: &mut ViewsActions,
@@ -573,12 +568,7 @@ fn render_now_playing_stage(
 
     let shadow_idx = ui.painter().add(Shape::Noop);
     let art_size = vec2(art_dim, art_dim);
-    let is_vinyl = theme.classic.cover_shape == CoverShape::SpinningRecord;
-    let art_rounding = if is_vinyl {
-        CornerRadius::same((art_dim * 0.5).round().min(255.0) as u8)
-    } else {
-        CornerRadius::same(theme.classic.cover_radius)
-    };
+    let art_rounding = CornerRadius::same(theme.classic.cover_radius);
     let (art_rect, art_resp) = ui.allocate_exact_size(
         art_size,
         if track_opt.is_some() {
@@ -587,20 +577,9 @@ fn render_now_playing_stage(
             Sense::empty()
         },
     );
-    let brightness = theme.classic.cover_brightness.clamp(0.4, 1.0);
-    let base_tint = Color32::from_gray((brightness * 255.0).round() as u8);
+    let base_tint = Color32::WHITE;
 
-    if is_vinyl {
-        if blend < 1.0 {
-            if let Some(prev_id) = prev_tex {
-                paint_vinyl_disc(ui.painter(), art_rect, Some(prev_id), vinyl_angle_rad, base_tint, theme);
-            }
-            let cur_tint = base_tint.gamma_multiply(blend);
-            paint_vinyl_disc(ui.painter(), art_rect, cur_tex, vinyl_angle_rad, cur_tint, theme);
-        } else {
-            paint_vinyl_disc(ui.painter(), art_rect, cur_tex, vinyl_angle_rad, base_tint, theme);
-        }
-    } else if blend < 1.0 {
+    if blend < 1.0 {
         if let Some(prev_id) = prev_tex {
             egui::Image::from_texture(egui::load::SizedTexture::new(prev_id, art_size))
                 .corner_radius(art_rounding)
@@ -667,12 +646,7 @@ fn render_now_playing_stage(
         );
         if h > 0.005 {
             let scrim_col = unorm_black(theme.classic.cover_hover_dim * h);
-            if is_vinyl {
-                ui.painter()
-                    .circle_filled(art_rect.center(), art_dim * 0.5, scrim_col);
-            } else {
-                ui.painter().rect_filled(art_rect, art_rounding, scrim_col);
-            }
+            ui.painter().rect_filled(art_rect, art_rounding, scrim_col);
 
             let center = art_rect.center();
             let play_sz = theme.classic.cover_play_px * 0.49 * (0.92 + 0.08 * h);
@@ -685,9 +659,9 @@ fn render_now_playing_stage(
             }
             let play_fg = Color32::WHITE.gamma_multiply(h);
             if state.is_playing {
-                icons::paint_pause_icon(ui.painter(), center, play_sz, play_fg);
+                icons::paint_lucide_pause_icon(ui.painter(), center, play_sz, play_fg);
             } else {
-                icons::paint_play_icon(ui.painter(), center, play_sz, play_fg);
+                icons::paint_lucide_play_icon(ui.painter(), center, play_sz, play_fg);
             }
 
             if theme.classic.cover_controls {
@@ -738,7 +712,7 @@ fn render_now_playing_stage(
                 }
             }
 
-            if theme.classic.cover_progress && !is_vinyl && state.duration_ms > 0 {
+            if theme.classic.cover_progress && state.duration_ms > 0 {
                 let prog = (state.position_ms as f32 / state.duration_ms as f32).clamp(0.0, 1.0);
                 let pad_x = (f32::from(theme.classic.cover_radius) + 8.0).min(art_dim * 0.2);
                 let bar_y = art_rect.bottom() - 12.0;
@@ -778,22 +752,20 @@ fn render_now_playing_stage(
         } else {
             (art_dim + 48.0).min((stage_w - 24.0).max(200.0))
         };
-        if theme.classic.show_title {
-            render_now_playing_title_and_artist(
-                ui,
-                theme,
-                &track.title,
-                &track.artist,
-                &track.permalink_url,
-                max_text_w,
-                actions,
-                close_requested,
-            );
-        }
+        render_now_playing_title_and_artist(
+            ui,
+            theme,
+            &track.title,
+            &track.artist,
+            &track.permalink_url,
+            max_text_w,
+            actions,
+            close_requested,
+        );
     } else {
         ui.label(
             RichText::new("Chưa có bài hát đang phát")
-                .font(semibold_font_id(20.0))
+                .font(theme.semibold(20.0))
                 .color(theme.on_surface_variant),
         );
     }
@@ -814,9 +786,9 @@ fn render_now_playing_title_and_artist(
     let title_px = theme.classic.title_px;
     let artist_px = theme.classic.artist_px;
     let title_font = if theme.classic.title_bold || theme.classic.all_bold {
-        bold(title_px)
+        theme.bold(title_px)
     } else {
-        semibold(title_px)
+        theme.semibold(title_px)
     };
     let mut title_job = egui::text::LayoutJob {
         halign: if center { Align::Center } else { Align::LEFT },
@@ -918,54 +890,6 @@ fn render_now_playing_title_and_artist(
     }
 }
 
-fn paint_vinyl_disc(
-    painter: &egui::Painter,
-    rect: Rect,
-    tex_id: Option<egui::TextureId>,
-    angle_rad: f32,
-    tint: Color32,
-    theme: &BongTheme,
-) {
-    const SEGS: usize = 48;
-    let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.5;
-    if let Some(tid) = tex_id {
-        let mut mesh = Mesh::with_texture(tid);
-        mesh.vertices.push(egui::epaint::Vertex {
-            pos: c,
-            uv: pos2(0.5, 0.5),
-            color: tint,
-        });
-        for i in 0..=SEGS {
-            let theta = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
-            let rot = theta - angle_rad;
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos: pos2(c.x + theta.cos() * r, c.y + theta.sin() * r),
-                uv: pos2(0.5 + 0.5 * rot.cos(), 0.5 + 0.5 * rot.sin()),
-                color: tint,
-            });
-        }
-        for i in 0..SEGS {
-            mesh.add_triangle(0, 1 + i as u32, 2 + i as u32);
-        }
-        painter.add(Shape::mesh(mesh));
-    } else {
-        painter.circle_filled(c, r, theme.surface_container_high);
-    }
-
-    painter.circle_stroke(c, r - 1.0, Stroke::new(2.0_f32, Color32::from_black_alpha(150)));
-    for frac in [0.84_f32, 0.66_f32, 0.48_f32] {
-        painter.circle_stroke(c, r * frac, Stroke::new(0.8_f32, unorm_white(0.09)));
-    }
-    painter.circle_filled(c, (r * 0.14).max(12.0), Color32::from_rgb(18, 18, 22));
-    painter.circle_stroke(
-        c,
-        (r * 0.14).max(12.0),
-        Stroke::new(1.5_f32, unorm_white(0.19)),
-    );
-    painter.circle_filled(c, (r * 0.055).max(4.5), theme.surface);
-}
-
 fn paint_cover_fallback(
     painter: &egui::Painter,
     rect: Rect,
@@ -987,7 +911,7 @@ fn paint_cover_fallback(
             rect.center(),
             Align2::CENTER_CENTER,
             glyph,
-            display_font_id(font_sz),
+            theme.display(font_sz),
             fg,
         );
     } else {
@@ -1022,7 +946,7 @@ fn render_up_next_panel(
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(
                     RichText::new("Tiếp theo")
-                        .font(display_font_id(17.0))
+                        .font(theme.display(17.0))
                         .color(theme.on_surface),
                 );
                 Frame::new()
@@ -1033,8 +957,7 @@ fn render_up_next_panel(
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(state.queue.len().to_string())
-                                .monospace()
-                                .size(11.0)
+                                .font(theme.mono(11.0))
                                 .color(theme.on_surface_variant),
                         );
                     });
@@ -1058,6 +981,7 @@ fn render_up_next_panel(
                     };
                     if icons::pill_icon_button(
                         ui,
+                        theme,
                         "Auto-Vibe",
                         11.5,
                         vibe_bg,
@@ -1162,7 +1086,7 @@ mod tests {
     use crate::ui::fonts::configure_vietnamese_fonts;
 
     #[test]
-    fn now_playing_renders_zero_circular_action_buttons_under_artist_across_all_8_presets() {
+    fn now_playing_renders_zero_circular_action_buttons_under_artist_across_all_5_presets() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1240,7 +1164,6 @@ mod tests {
                         &mut np_bd,
                         &mut win_actions,
                         0.0,
-                        0.0,
                     );
                 },
             );
@@ -1301,7 +1224,7 @@ mod tests {
         for (preset, expect_controls) in [
             (PresetId::BetterYtm, true),
             (PresetId::Spicy, true),
-            (PresetId::YtmRs, false),
+            (PresetId::Fluent, false),
         ] {
             let ctx = egui::Context::default();
             configure_vietnamese_fonts(&ctx);
@@ -1345,7 +1268,6 @@ mod tests {
                             &mut np_bd,
                             &mut win_actions,
                             0.0,
-                            0.0,
                         );
                     },
                 );
@@ -1370,6 +1292,22 @@ mod tests {
             assert_eq!(
                 has_side_transport, expect_controls,
                 "{preset:?} cover_controls transport expectation"
+            );
+            let expected_pause_sz = theme.classic.cover_play_px * 0.49;
+            let has_hollow_pause = out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Text(t) => {
+                    t.galley.job.text == "\u{e12e}"
+                        && t.galley
+                            .job
+                            .sections
+                            .first()
+                            .is_some_and(|s| s.format.font_id.size >= expected_pause_sz * 0.95)
+                }
+                _ => false,
+            });
+            assert!(
+                has_hollow_pause,
+                "{preset:?} cover hover must render hollow Lucide PAUSE glyph at ~{expected_pause_sz}px"
             );
             if preset == PresetId::BetterYtm {
                 let expected_btn_r = theme.classic.cover_buttons[0] * 0.5;

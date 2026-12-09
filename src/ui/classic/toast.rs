@@ -8,7 +8,6 @@ use egui::{
 use crate::ui::classic::icons;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::color::unorm_ink;
-use crate::ui::fonts::{medium, semibold};
 use crate::ui::state::{ToastState, ToastUndoAction};
 
 /// Renders the bottom floating snackbar toast with optional `"Hoàn tác"` undo button.
@@ -41,7 +40,7 @@ pub fn render_toast(
         ctx.fonts(|f| {
             f.layout_no_wrap(
                 "Hoàn tác".to_string(),
-                semibold(12.5),
+                theme.semibold(12.5),
                 theme.on_primary_container,
             )
         })
@@ -62,7 +61,8 @@ pub fn render_toast(
         + if has_undo { gap + undo_btn_size.x } else { 0.0 };
     let max_msg_w = (max_toast_w - chrome_w).max(48.0);
 
-    let mut msg_job = egui::text::LayoutJob::simple_singleline(msg, medium(13.0), theme.on_surface);
+    let mut msg_job =
+        egui::text::LayoutJob::simple_singleline(msg, theme.medium(13.0), theme.on_surface);
     msg_job.wrap = egui::text::TextWrapping {
         max_width: max_msg_w,
         max_rows: 1,

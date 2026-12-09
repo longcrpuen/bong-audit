@@ -11,7 +11,6 @@ use crate::ui::classic::widgets::{
     empty_box, format_compact_count, paint_avatar, render_error_banner, render_skeleton_track_rows,
     render_track_rows_slice, reset_vertical_scroll_state,
 };
-use crate::ui::fonts::display_font_id;
 use crate::ui::state::{ArtistPageState, NavDestination, ViewsActions};
 
 #[allow(clippy::too_many_arguments)]
@@ -47,6 +46,7 @@ pub fn render_artist_view(
                 ui.horizontal(|ui| {
                     if icons::pill_icon_button(
                         ui,
+                        theme,
                         "Quay lại",
                         13.0,
                         theme.surface_container_high,
@@ -117,14 +117,13 @@ pub fn render_artist_view(
                                     ui.spacing_mut().item_spacing.y = 3.0;
                                     ui.label(
                                         RichText::new("NGHỆ SĨ")
-                                            .monospace()
-                                            .size(10.5)
+                                            .font(theme.mono(10.5))
                                             .color(theme.primary),
                                     );
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(&artist.username)
-                                                .font(display_font_id(22.0))
+                                                .font(theme.display(22.0))
                                                 .color(theme.on_surface),
                                         )
                                         .truncate(),
@@ -159,6 +158,7 @@ pub fn render_artist_view(
                                     |ui| {
                                         if icons::pill_icon_button(
                                             ui,
+                                            theme,
                                             "Phát tất cả",
                                             13.0,
                                             theme.primary,
@@ -181,7 +181,7 @@ pub fn render_artist_view(
                 ui.add_space(16.0);
                 ui.label(
                     RichText::new("Bài hát")
-                        .font(display_font_id(18.0))
+                        .font(theme.display(18.0))
                         .color(theme.on_surface),
                 );
                 ui.add_space(6.0);

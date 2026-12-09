@@ -24,7 +24,6 @@ pub struct RowLook {
     pub current_alpha: f32,
     pub current_bar_px: f32,
     pub accent_playing_title: bool,
-    pub hover_border_alpha: f32,
 }
 
 impl RowLook {
@@ -35,7 +34,6 @@ impl RowLook {
         current_alpha: 0.07,
         current_bar_px: 0.0,
         accent_playing_title: false,
-        hover_border_alpha: 0.0,
     };
 }
 
@@ -56,34 +54,43 @@ impl QueueLook {
     };
 }
 
-/// Exactly 8 layout-distinct Classic presets. Removed ids stay loadable through serde aliases.
+/// Exactly 5 layout-distinct Classic presets. Removed ids stay loadable through serde aliases
+/// and migrate gracefully to `BetterYtm`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PresetId {
-    #[serde(alias = "appletify", alias = "apple-music", alias = "darky")]
+    #[serde(
+        alias = "apple-music-v3",
+        alias = "appletify",
+        alias = "apple-music",
+        alias = "darky"
+    )]
     AppleMusicRefine,
-    BetterYtm,
-    #[serde(alias = "modern-player")]
-    Clarity,
     #[default]
-    #[serde(alias = "classic", alias = "lucid", alias = "glassy-blur")]
-    YtmRs,
+    #[serde(
+        alias = "wolfthee-theme-bytm",
+        alias = "ytm-rs",
+        alias = "classic",
+        alias = "lucid",
+        alias = "glassy-blur",
+        alias = "spinning-record",
+        alias = "minimal"
+    )]
+    BetterYtm,
+    #[serde(alias = "spicy-for-ytm")]
     Spicy,
+    #[serde(alias = "clarity-theme", alias = "modern-player")]
+    Clarity,
     Fluent,
-    SpinningRecord,
-    Minimal,
 }
 
 impl PresetId {
-    pub const ALL: [PresetId; 8] = [
-        PresetId::YtmRs,
+    pub const ALL: [PresetId; 5] = [
         PresetId::AppleMusicRefine,
         PresetId::BetterYtm,
-        PresetId::Clarity,
         PresetId::Spicy,
+        PresetId::Clarity,
         PresetId::Fluent,
-        PresetId::SpinningRecord,
-        PresetId::Minimal,
     ];
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -91,12 +98,9 @@ impl PresetId {
         match self {
             Self::AppleMusicRefine => "apple-music-refine",
             Self::BetterYtm => "better-ytm",
-            Self::Clarity => "clarity",
-            Self::YtmRs => "ytm-rs",
             Self::Spicy => "spicy",
+            Self::Clarity => "clarity",
             Self::Fluent => "fluent",
-            Self::SpinningRecord => "spinning-record",
-            Self::Minimal => "minimal",
         }
     }
 
@@ -104,12 +108,9 @@ impl PresetId {
         match self {
             Self::AppleMusicRefine => "Apple Music Refine",
             Self::BetterYtm => "Better-YTM",
-            Self::Clarity => "Clarity",
-            Self::YtmRs => "ytm-rs",
             Self::Spicy => "Spicy",
+            Self::Clarity => "Clarity",
             Self::Fluent => "Fluent",
-            Self::SpinningRecord => "Spinning Record",
-            Self::Minimal => "Minimal",
         }
     }
 
@@ -117,12 +118,9 @@ impl PresetId {
         match self {
             Self::AppleMusicRefine => "Viên thuốc nổi 60px có bóng, bài hát ở giữa, Đang phát gọn với tiêu đề không viền.",
             Self::BetterYtm => "Thanh nổi 90px bo nhẹ, bìa trái 60px, tiến trình ngắn đặt giữa.",
-            Self::Clarity => "Kính tối sâu sắc, nhấn xanh Spotify, đĩa than nhỏ xoay cạnh bìa.",
-            Self::YtmRs => "Màu nhấn theo bìa nhạc, thanh phát kính mờ mặc định.",
             Self::Spicy => "Kính mờ 84px, nền bìa bão hòa, Đang phát tiêu đề lớn ở giữa.",
+            Self::Clarity => "Kính tối sâu sắc, nhấn xanh Spotify, đĩa than nhỏ xoay cạnh bìa.",
             Self::Fluent => "Lấy màu hệ thống Windows, chỉ báo thanh bên dạng vạch.",
-            Self::SpinningRecord => "Đĩa than xoay tròn liên tục khi phát trong Đang phát.",
-            Self::Minimal => "Nút phát viền mảnh, thanh dưới trong suốt thanh thoát.",
         }
     }
 
@@ -148,6 +146,7 @@ impl PresetId {
                 progress_inset: 60.0,
                 progress_color: Some(Color32::WHITE),
                 play_button: PlayButtonStyle::Bare,
+                play_scale: 1.1,
                 sidebar: SidebarStyle::Glass,
                 nav_radius: 6,
                 cover_radius: 20,
@@ -176,7 +175,6 @@ impl PresetId {
                     current_alpha: 0.06,
                     current_bar_px: 0.0,
                     accent_playing_title: true,
-                    hover_border_alpha: 0.0,
                 },
                 queue_look: QueueLook {
                     thumb_radius: 5,
@@ -222,7 +220,6 @@ impl PresetId {
                     current_alpha: 0.09,
                     current_bar_px: 4.0,
                     accent_playing_title: false,
-                    hover_border_alpha: 0.0,
                 },
                 queue_look: QueueLook {
                     radius: 6,
@@ -233,50 +230,6 @@ impl PresetId {
                 crossfade_secs: 0.85,
                 font: UiFontFamily::Inter,
                 ..ClassicPreset::base(Self::BetterYtm)
-            },
-            Self::Clarity => ClassicPreset {
-                id: Self::Clarity,
-                accent: AccentMode::Fixed(Color32::from_rgb(0x1D, 0xB9, 0x54)),
-                solid_dark: Color32::from_rgb(0x0C, 0x0A, 0x0E),
-                player_bar_floating: true,
-                bar_height: 92.0,
-                bar_radius: 20,
-                bar_margin: [16.0, 5.0],
-                bar_shadow: Some([12.0, 40.0, 0.45]),
-                page_bg: PageBg::Same,
-                bg_saturation: 1.4,
-                page_dim: 0.76,
-                np_dim: 0.64,
-                bar_color: Some(Color32::from_rgb(0x0E, 0x0E, 0x12)),
-                bar_alpha: 0.86,
-                menu_color: Some(Color32::from_rgb(0x0E, 0x0E, 0x12)),
-                bar_layout: BarLayout::Standard,
-                progress_placement: ProgressPlacement::BottomEdge,
-                progress_px: 4.0,
-                progress_color: Some(Color32::WHITE),
-                play_button: PlayButtonStyle::Bare,
-                disc_secs: Some(10.0),
-                sidebar: SidebarStyle::Glass,
-                cover_radius: 20,
-                crossfade_secs: 0.95,
-                font: UiFontFamily::PlusJakartaSans,
-                ..ClassicPreset::base(Self::Clarity)
-            },
-            Self::YtmRs => ClassicPreset {
-                id: Self::YtmRs,
-                accent: AccentMode::Cover,
-                solid_dark: Color32::from_rgb(0x0C, 0x0A, 0x0E),
-                bar_height: 86.0,
-                bar_layout: BarLayout::Standard,
-                progress_placement: ProgressPlacement::TopEdge,
-                progress_px: 3.0,
-                sidebar: SidebarStyle::Glass,
-                cover_radius: 12,
-                title_px: 28.0,
-                artist_px: 17.0,
-                crossfade_secs: 0.95,
-                font: UiFontFamily::Inter,
-                ..ClassicPreset::base(Self::YtmRs)
             },
             Self::Spicy => ClassicPreset {
                 id: Self::Spicy,
@@ -312,6 +265,34 @@ impl PresetId {
                 font: UiFontFamily::Inter,
                 ..ClassicPreset::base(Self::Spicy)
             },
+            Self::Clarity => ClassicPreset {
+                id: Self::Clarity,
+                accent: AccentMode::Fixed(Color32::from_rgb(0x1D, 0xB9, 0x54)),
+                solid_dark: Color32::from_rgb(0x0C, 0x0A, 0x0E),
+                player_bar_floating: true,
+                bar_height: 92.0,
+                bar_radius: 20,
+                bar_margin: [16.0, 5.0],
+                bar_shadow: Some([12.0, 40.0, 0.45]),
+                page_bg: PageBg::Same,
+                bg_saturation: 1.4,
+                page_dim: 0.76,
+                np_dim: 0.64,
+                bar_color: Some(Color32::from_rgb(0x0E, 0x0E, 0x12)),
+                bar_alpha: 0.86,
+                menu_color: Some(Color32::from_rgb(0x0E, 0x0E, 0x12)),
+                bar_layout: BarLayout::Standard,
+                progress_placement: ProgressPlacement::BottomEdge,
+                progress_px: 4.0,
+                progress_color: Some(Color32::WHITE),
+                play_button: PlayButtonStyle::Bare,
+                disc_secs: Some(10.0),
+                sidebar: SidebarStyle::Glass,
+                cover_radius: 20,
+                crossfade_secs: 0.95,
+                font: UiFontFamily::Inter,
+                ..ClassicPreset::base(Self::Clarity)
+            },
             Self::Fluent => ClassicPreset {
                 id: Self::Fluent,
                 accent: AccentMode::System,
@@ -339,55 +320,10 @@ impl PresetId {
                     current_alpha: 0.06,
                     current_bar_px: 3.0,
                     accent_playing_title: false,
-                    hover_border_alpha: 0.0,
                 },
                 crossfade_secs: 0.85,
-                font: UiFontFamily::Inter,
+                font: UiFontFamily::SegoeUi,
                 ..ClassicPreset::base(Self::Fluent)
-            },
-            Self::SpinningRecord => ClassicPreset {
-                id: Self::SpinningRecord,
-                accent: AccentMode::Cover,
-                solid_dark: Color32::from_rgb(0x0C, 0x0A, 0x0E),
-                bar_height: 86.0,
-                sidebar: SidebarStyle::Glass,
-                cover_shape: CoverShape::SpinningRecord,
-                cover_brightness: 0.72,
-                show_title: false,
-                progress_color: Some(Color32::from_rgb(0xC4, 0xC4, 0xC4)),
-                crossfade_secs: 1.0,
-                font: UiFontFamily::Inter,
-                ..ClassicPreset::base(Self::SpinningRecord)
-            },
-            Self::Minimal => ClassicPreset {
-                id: Self::Minimal,
-                accent: AccentMode::Fixed(Color32::WHITE),
-                solid_dark: Color32::from_rgb(0x0C, 0x0A, 0x0E),
-                menu_color: Some(Color32::from_rgb(0x21, 0x21, 0x21)),
-                page_bg: PageBg::Solid,
-                bar_height: 78.0,
-                play_button: PlayButtonStyle::Ghost,
-                chip_style: ChipStyle::Ghost,
-                progress_color: Some(Color32::WHITE),
-                progress_thumb: false,
-                progress_alpha: 0.60,
-                bar_alpha: 0.0,
-                sidebar: SidebarStyle::Transparent,
-                search_radius: 20,
-                search_border_alpha: 0.12,
-                row_radius: 14,
-                row_look: RowLook {
-                    height: 56.0,
-                    radius: 14,
-                    hover_alpha: 0.08,
-                    current_alpha: 0.07,
-                    current_bar_px: 0.0,
-                    accent_playing_title: false,
-                    hover_border_alpha: 0.08,
-                },
-                crossfade_secs: 0.9,
-                font: UiFontFamily::PlusJakartaSans,
-                ..ClassicPreset::base(Self::Minimal)
             },
         }
     }
@@ -436,7 +372,6 @@ pub enum ProgressPlacement {
 pub enum PlayButtonStyle {
     #[default]
     Filled,
-    Ghost,
     Bare,
 }
 
@@ -454,20 +389,6 @@ pub enum NavStyle {
     Pill,
     Inverse,
     LeftBar,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CoverShape {
-    #[default]
-    Rounded,
-    SpinningRecord,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ChipStyle {
-    #[default]
-    Filled,
-    Ghost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -530,7 +451,6 @@ pub struct ClassicPreset {
     pub cover_play_bare: bool,
     pub cover_hover_dim: f32,
     pub crossfade_secs: f32,
-    pub show_title: bool,
     pub title_align: TitleAlign,
     pub title_px: f32,
     pub title_bold: bool,
@@ -542,15 +462,12 @@ pub struct ClassicPreset {
     pub progress_inset: f32,
     pub inline_progress_frac: f32,
     pub progress_color: Option<Color32>,
-    pub progress_thumb: bool,
-    pub progress_alpha: f32,
     pub play_button: PlayButtonStyle,
+    pub play_scale: f32,
     pub sidebar: SidebarStyle,
     pub nav_style: NavStyle,
     pub nav_radius: u8,
     pub accent_controls_default: bool,
-    pub cover_shape: CoverShape,
-    pub cover_brightness: f32,
     pub disc_secs: Option<f32>,
     pub cover_radius: u8,
     pub card_radius: u8,
@@ -561,7 +478,6 @@ pub struct ClassicPreset {
     pub row_radius: u8,
     pub row_look: RowLook,
     pub queue_look: QueueLook,
-    pub chip_style: ChipStyle,
     pub chip_radius: u8,
     pub chip_height: f32,
     pub scrollbar_width: f32,
@@ -630,7 +546,6 @@ impl ClassicPreset {
             cover_play_bare: false,
             cover_hover_dim: 0.42,
             crossfade_secs: 0.95,
-            show_title: true,
             title_align: TitleAlign::Left,
             title_px: 26.0,
             title_bold: false,
@@ -642,15 +557,12 @@ impl ClassicPreset {
             progress_inset: 0.0,
             inline_progress_frac: 0.44,
             progress_color: None,
-            progress_thumb: true,
-            progress_alpha: 1.0,
             play_button: PlayButtonStyle::Filled,
+            play_scale: 1.0,
             sidebar: SidebarStyle::Glass,
             nav_style: NavStyle::Pill,
             nav_radius: 10,
             accent_controls_default: false,
-            cover_shape: CoverShape::Rounded,
-            cover_brightness: 1.0,
             disc_secs: None,
             cover_radius: 12,
             card_radius: 8,
@@ -661,10 +573,9 @@ impl ClassicPreset {
             row_radius: 14,
             row_look: RowLook::BASE,
             queue_look: QueueLook::BASE,
-            chip_style: ChipStyle::Filled,
             chip_radius: 16,
             chip_height: 32.0,
-            scrollbar_width: 6.0,
+            scrollbar_width: 10.0,
             font: UiFontFamily::Inter,
         }
     }
@@ -702,7 +613,7 @@ impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
             theme_family: ThemeFamily::Classic,
-            preset: PresetId::YtmRs,
+            preset: PresetId::BetterYtm,
             theme_mode: ThemeMode::Dark,
             accent_source: AccentSource::Preset,
             custom_accent: [0xFF, 0x30, 0x48],
@@ -766,6 +677,7 @@ impl AppearanceConfig {
             FontChoice::Preset => self.preset.spec().font,
             FontChoice::Inter => UiFontFamily::Inter,
             FontChoice::PlusJakartaSans => UiFontFamily::PlusJakartaSans,
+            FontChoice::SegoeUi => UiFontFamily::SegoeUi,
         }
     }
 
@@ -913,17 +825,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classic_presets_are_exactly_eight_unique_and_match_ytm_rs_defaults() {
-        assert_eq!(PresetId::ALL.len(), 8);
+    fn classic_presets_are_exactly_five_unique_and_match_ytm_rs_defaults() {
+        assert_eq!(PresetId::ALL.len(), 5);
         let want = [
-            "ytm-rs",
             "apple-music-refine",
             "better-ytm",
-            "clarity",
             "spicy",
+            "clarity",
             "fluent",
-            "spinning-record",
-            "minimal",
         ];
         let got: Vec<&str> = PresetId::ALL.iter().map(|p| p.id_str()).collect();
         assert_eq!(got, want);
@@ -936,6 +845,7 @@ mod tests {
             assert_eq!(spec.id, id);
             assert!(spec.nav_radius <= 10);
             assert!((0.8..=1.2).contains(&spec.crossfade_secs));
+            assert_eq!(spec.scrollbar_width, 10.0);
         }
 
         let legacy_orange = Color32::from_rgb(0xF2, 0x8B, 0x50);
@@ -967,6 +877,8 @@ mod tests {
         assert!(amr.page_cover_alpha <= 0.14);
         assert!(!amr.page_drift_glows);
         assert!(amr.all_bold);
+        assert_eq!(amr.play_scale, 1.1);
+        assert_eq!(amr.font, UiFontFamily::Inter);
         assert!(amr.row_look.accent_playing_title);
         assert_eq!(amr.queue_look.thumb_radius, 5);
         assert_eq!(amr.preset_idle_accent(FLUENT_FALLBACK_ACCENT), YTM_IDLE_ACCENT);
@@ -987,6 +899,7 @@ mod tests {
         assert_eq!(bytm.row_look.current_bar_px, 4.0);
         assert_eq!(bytm.queue_look.side_pad, 12.0);
         assert_eq!(bytm.accent, AccentMode::Fixed(Color32::WHITE));
+        assert_eq!(bytm.font, UiFontFamily::Inter);
 
         let clarity = PresetId::Clarity.spec();
         assert!(clarity.player_bar_floating);
@@ -999,6 +912,7 @@ mod tests {
             AccentMode::Fixed(Color32::from_rgb(0x1D, 0xB9, 0x54))
         );
         assert_eq!(clarity.disc_secs, Some(10.0));
+        assert_eq!(clarity.font, UiFontFamily::Inter);
 
         let spicy = PresetId::Spicy.spec();
         assert!(spicy.bar_border);
@@ -1014,16 +928,14 @@ mod tests {
         assert_eq!(spicy.np_dim, 0.65);
         assert_eq!(spicy.queue_look.radius, 12);
         assert_eq!(spicy.queue_look.thumb_radius, 7);
+        assert_eq!(spicy.font, UiFontFamily::Inter);
 
         let fluent = PresetId::Fluent.spec();
         assert_eq!(fluent.nav_style, NavStyle::LeftBar);
         assert_eq!(fluent.row_look.current_bar_px, 3.0);
         assert_eq!(fluent.solid_dark, Color32::from_rgb(0x20, 0x20, 0x20));
         assert_eq!(fluent.solid_light, Color32::from_rgb(0xF3, 0xF3, 0xF3));
-
-        let minimal = PresetId::Minimal.spec();
-        assert_eq!(minimal.play_button, PlayButtonStyle::Ghost);
-        assert_eq!(minimal.row_look.hover_border_alpha, 0.08);
+        assert_eq!(fluent.font, UiFontFamily::SegoeUi);
     }
 
     #[test]
@@ -1033,13 +945,24 @@ mod tests {
                 .expect("legacy preset")
                 .preset
         };
-        for s in ["appletify", "apple-music", "darky"] {
+        for s in ["apple-music-v3", "appletify", "apple-music", "darky"] {
             assert_eq!(parse(s), PresetId::AppleMusicRefine, "{s}");
         }
-        for s in ["classic", "lucid", "glassy-blur"] {
-            assert_eq!(parse(s), PresetId::YtmRs);
+        for s in [
+            "wolfthee-theme-bytm",
+            "ytm-rs",
+            "classic",
+            "lucid",
+            "glassy-blur",
+            "spinning-record",
+            "minimal",
+        ] {
+            assert_eq!(parse(s), PresetId::BetterYtm, "{s}");
         }
-        assert_eq!(parse("modern-player"), PresetId::Clarity);
+        assert_eq!(parse("spicy-for-ytm"), PresetId::Spicy);
+        for s in ["clarity-theme", "modern-player"] {
+            assert_eq!(parse(s), PresetId::Clarity, "{s}");
+        }
     }
 
     #[test]
@@ -1092,7 +1015,7 @@ mod tests {
     #[test]
     fn appearance_config_deserializes_empty_and_partial_json_to_defaults() {
         let empty: AppearanceConfig = serde_json::from_str("{}").expect("empty");
-        assert_eq!(empty.preset, PresetId::YtmRs);
+        assert_eq!(empty.preset, PresetId::BetterYtm);
         let partial: AppearanceConfig =
             serde_json::from_str(r#"{"ui_zoom": 9.0, "bg_speed": -3.0}"#).expect("partial");
         let mut s = partial;

@@ -13,7 +13,6 @@ use crate::ui::classic::widgets::{
     render_clickable_track_row, render_shelf_header, render_square_track_card,
     render_track_rows_slice, reset_vertical_scroll_state, visible_rows_range,
 };
-use crate::ui::fonts::{bold, display_font_id};
 use crate::ui::state::{LibrarySubTab, NavDestination, ViewsActions};
 
 #[allow(clippy::too_many_arguments)]
@@ -51,7 +50,7 @@ pub fn render_library_view(
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Thư viện")
-                            .font(bold(22.0))
+                            .font(theme.display(22.0))
                             .color(theme.on_surface),
                     );
                     ui.add_space(10.0);
@@ -99,6 +98,7 @@ pub fn render_library_view(
                         if !play_all_tracks.is_empty()
                             && icons::pill_icon_button(
                                 ui,
+                                theme,
                                 "Phát tất cả",
                                 13.0,
                                 theme.primary_container,
@@ -111,7 +111,21 @@ pub fn render_library_view(
                         {
                             actions.set_queue_and_play = Some((play_all_tracks, 0));
                         }
-                        if sub_tab == LibrarySubTab::History && ui.small_button("Làm mới").clicked() {
+                        if sub_tab == LibrarySubTab::History
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Làm mới")
+                                            .font(theme.medium(12.0))
+                                            .color(theme.on_surface_variant),
+                                    )
+                                    .fill(theme.surface_container_low)
+                                    .stroke(Stroke::NONE)
+                                    .min_size(vec2(0.0, theme.classic.chip_height))
+                                    .corner_radius(CornerRadius::same(theme.classic.chip_radius)),
+                                )
+                                .clicked()
+                        {
                             actions.refresh_history = true;
                         }
                     });
@@ -169,7 +183,7 @@ pub fn render_library_view(
                             ui.add_space(18.0);
                             ui.label(
                                 RichText::new("Tất cả bài đã thích")
-                                    .font(display_font_id(18.0))
+                                    .font(theme.display(18.0))
                                     .color(theme.on_surface),
                             );
                             ui.add_space(6.0);
@@ -244,7 +258,7 @@ pub fn render_library_view(
                             ui.add_space(18.0);
                             ui.label(
                                 RichText::new("Lịch sử phát")
-                                    .font(display_font_id(18.0))
+                                    .font(theme.display(18.0))
                                     .color(theme.on_surface),
                             );
                             ui.add_space(6.0);

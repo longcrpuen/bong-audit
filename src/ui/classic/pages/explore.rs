@@ -2,12 +2,11 @@ use std::collections::HashSet;
 
 use bong::audio::AudioState;
 use bong::models::EXPLORE_VIBES;
-use egui::{Align, Color32, CornerRadius, Frame, Id, Layout, RichText, Stroke, vec2};
+use egui::{Align, CornerRadius, Frame, Id, Layout, RichText, Stroke, vec2};
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::arrive;
 use crate::ui::classic::icons;
-use crate::ui::classic::preset::ChipStyle;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
     SQUARE_CARD_ART, SQUARE_CARD_GAP, SQUARE_CARD_H, SQUARE_CARD_W, empty_box, render_card_shelf,
@@ -15,7 +14,6 @@ use crate::ui::classic::widgets::{
     render_skeleton_square_card_shelf, render_skeleton_track_rows, render_square_track_card,
     render_track_rows_slice, reset_vertical_scroll_state, shelf_is_overflowing,
 };
-use crate::ui::fonts::{bold, display_font_id};
 use crate::ui::state::{ExploreState, NavDestination, ViewsActions};
 
 #[allow(clippy::too_many_arguments)]
@@ -55,7 +53,7 @@ pub fn render_explore_view(
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Khám phá")
-                            .font(bold(24.0))
+                            .font(theme.display(24.0))
                             .color(theme.on_surface),
                     );
                     if shelf_is_overflowing(ui.ctx(), chips_shelf_id) {
@@ -71,38 +69,15 @@ pub fn render_explore_view(
                         ui.spacing_mut().item_spacing.x = 8.0;
                         for vibe in EXPLORE_VIBES {
                             let selected = vibe.id == selected_vibe.id;
-                            let (fill, fg, stroke) = match theme.classic.chip_style {
-                                ChipStyle::Filled => (
-                                    if selected {
-                                        theme.primary_container
-                                    } else {
-                                        theme.panel_fill(theme.surface_container_high)
-                                    },
-                                    if selected {
-                                        theme.on_primary_container
-                                    } else {
-                                        theme.on_surface_variant
-                                    },
-                                    Stroke::NONE,
-                                ),
-                                ChipStyle::Ghost => (
-                                    if selected {
-                                        theme.on_surface.gamma_multiply(0.10)
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    },
-                                    if selected {
-                                        theme.on_surface
-                                    } else {
-                                        theme.on_surface_variant
-                                    },
-                                    Stroke::new(
-                                        1.0_f32,
-                                        theme
-                                            .on_surface
-                                            .gamma_multiply(if selected { 0.35 } else { 0.14 }),
-                                    ),
-                                ),
+                            let fill = if selected {
+                                theme.primary_container
+                            } else {
+                                theme.panel_fill(theme.surface_container_high)
+                            };
+                            let fg = if selected {
+                                theme.on_primary_container
+                            } else {
+                                theme.on_surface_variant
                             };
                             let btn = egui::Button::new(
                                 RichText::new(vibe.label)
@@ -110,7 +85,7 @@ pub fn render_explore_view(
                                     .color(fg),
                             )
                             .fill(fill)
-                            .stroke(stroke)
+                            .stroke(Stroke::NONE)
                             .min_size(vec2(0.0, theme.classic.chip_height))
                             .corner_radius(CornerRadius::same(theme.classic.chip_radius));
                             if ui.add(btn).clicked() && !selected {
@@ -197,7 +172,7 @@ pub fn render_explore_view(
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Danh sách bài hát")
-                                .font(display_font_id(18.0))
+                                .font(theme.display(18.0))
                                 .color(theme.on_surface),
                         );
                         ui.label(
@@ -208,6 +183,7 @@ pub fn render_explore_view(
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if icons::pill_icon_button(
                                 ui,
+                                theme,
                                 "Phát tất cả",
                                 13.0,
                                 theme.primary_container,

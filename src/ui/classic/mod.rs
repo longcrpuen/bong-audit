@@ -36,7 +36,7 @@ use crate::ui::classic::pages::{
 };
 use crate::ui::classic::player_bar::{DISC_ANGLE_KEY, compute_floating_bar_rect, render_player_bar};
 use crate::ui::classic::preset::{
-    AppearanceConfig, BgAnimGuardInput, CoverShape, read_windows_accent_color,
+    AppearanceConfig, BgAnimGuardInput, read_windows_accent_color,
     read_windows_apps_use_light_theme, should_animate_bg, should_spin_disc,
 };
 use crate::ui::classic::queue::render_queue_drawer;
@@ -96,7 +96,6 @@ pub struct ClassicShell {
     pub sys_accent: Color32,
     pub sys_light: bool,
     pub bg_drift_phase: f32,
-    pub vinyl_angle_rad: f32,
     pub last_frame_at: Instant,
     pub applied_zoom: f32,
     pub last_theme_accent: Option<Color32>,
@@ -120,7 +119,6 @@ pub struct ClassicShell {
     pub np_backdrop: CoverBackdrop,
     pub backdrop_animating: bool,
     pub bg_drift_active: bool,
-    pub vinyl_spin_active: bool,
     pub disc_spin_active: bool,
     pub toast: ToastState,
     pub search_bar: SearchBarState,
@@ -151,7 +149,6 @@ impl ClassicShell {
             sys_accent,
             sys_light,
             bg_drift_phase: 0.0,
-            vinyl_angle_rad: 0.0,
             last_frame_at: now,
             applied_zoom,
             last_theme_accent: None,
@@ -181,7 +178,6 @@ impl ClassicShell {
             np_backdrop: CoverBackdrop::new("np-backdrop"),
             backdrop_animating: false,
             bg_drift_active: false,
-            vinyl_spin_active: false,
             disc_spin_active: false,
             toast: ToastState::default(),
             search_bar: SearchBarState::default(),
@@ -223,7 +219,7 @@ impl ClassicShell {
     }
 
     pub fn apply_initial(&self, ctx: &egui::Context) {
-        install_fonts(ctx, self.appearance.resolved_font());
+        install_fonts(ctx, self.appearance.resolved_font(), self.theme.classic.all_bold);
         ctx.set_zoom_factor(self.appearance.ui_zoom);
         self.theme.apply(ctx);
     }
@@ -249,7 +245,7 @@ impl ClassicShell {
             );
             self.theme.apply(ctx);
         }
-        install_fonts(ctx, self.appearance.resolved_font());
+        install_fonts(ctx, self.appearance.resolved_font(), self.theme.classic.all_bold);
         if (self.appearance.ui_zoom - self.applied_zoom).abs() > 0.001 {
             ctx.set_zoom_factor(self.appearance.ui_zoom);
             self.applied_zoom = self.appearance.ui_zoom;
@@ -269,7 +265,6 @@ impl ClassicShell {
             || self.now_playing_animating
             || self.backdrop_animating
             || self.bg_drift_active
-            || self.vinyl_spin_active
             || self.disc_spin_active
     }
 
@@ -353,17 +348,6 @@ impl ClassicShell {
         if self.bg_drift_active {
             self.bg_drift_phase =
                 (self.bg_drift_phase + dt * 0.45 * self.theme.bg_speed) % std::f32::consts::TAU;
-        }
-
-        self.vinyl_spin_active = self.now_playing_open
-            && self.theme.classic.cover_shape == CoverShape::SpinningRecord
-            && input.state.is_playing
-            && input.state.active_track.is_some()
-            && input.window_visible
-            && !input.window_minimized;
-        if self.vinyl_spin_active {
-            self.vinyl_angle_rad =
-                (self.vinyl_angle_rad + dt * (std::f32::consts::TAU / 60.0)) % std::f32::consts::TAU;
         }
 
         self.disc_spin_active = should_spin_disc(
@@ -691,7 +675,6 @@ impl ClassicShell {
             &self.np_transition,
             &mut self.np_backdrop,
             &mut out.win_actions,
-            self.vinyl_angle_rad,
             self.bg_drift_phase,
         );
         self.now_playing_animating = np_step.slide_animating || np_extra_anim;

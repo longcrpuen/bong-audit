@@ -16,7 +16,6 @@ use crate::ui::color::{
     anim_bool_timed, attenuate_wash_color, hct_tone_color, lerp_color, rgb_to_hct, unorm_black,
     unorm_ink, unorm_white,
 };
-use crate::ui::fonts::{display_font_id, medium, regular};
 use crate::ui::state::{MascotSlots, NavDestination, SearchBarAction, SearchBarState, WindowActions};
 use crate::ui::window_frame::handle_drag_response;
 
@@ -118,7 +117,7 @@ fn render_reload_button(ui: &mut egui::Ui, theme: &BongTheme, hover_pill: Color3
             } else {
                 theme.on_surface_variant
             };
-            icons::paint_reload_icon(p, c, 16.5, fg);
+            icons::paint_reload_icon(p, c, 18.0, fg);
         },
     )
     .clicked()
@@ -846,7 +845,7 @@ pub(crate) fn render_nav_rail_measured(
                             ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
                         mascot_slots.top_left_rect = Some(slot_rect);
 
-                        let title_font = display_font_id(18.0);
+                        let title_font = theme.display(18.0);
                         let title_col = theme.on_surface.gamma_multiply(label_alpha);
                         let title_w = ui
                             .painter()
@@ -1002,10 +1001,10 @@ fn render_nav_item_row(
 
     if label_alpha > 0.02 {
         let text_color = fg.gamma_multiply(label_alpha);
-        let font = if is_active || theme.classic.all_bold {
-            medium(14.0)
+        let font = if is_active {
+            theme.medium(14.0)
         } else {
-            regular(14.0)
+            theme.regular(14.0)
         };
         ui.painter().text(
             pos2(row_rect.left() + 42.0, row_rect.center().y),
@@ -1411,9 +1410,22 @@ mod tests {
 
     #[test]
     fn ambient_fills_are_translucent_and_subtle() {
-        let t = BongTheme::from_preset(ThemePreset::BongWarm);
-        assert_eq!(sidebar_fill(&t), unorm_black(0.28));
-        assert_eq!(central_fill(&t), Color32::TRANSPARENT);
+        let solid = BongTheme::from_preset(ThemePreset::BongWarm);
+        assert_eq!(sidebar_fill(&solid), Color32::from_rgb(0x05, 0x05, 0x05));
+        assert_eq!(central_fill(&solid), Color32::TRANSPARENT);
+
+        let clarity = BongTheme::from_appearance(
+            &crate::ui::classic::preset::AppearanceConfig {
+                preset: crate::ui::classic::preset::PresetId::Clarity,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        assert_eq!(sidebar_fill(&clarity), unorm_black(0.28));
+        assert_eq!(central_fill(&clarity), Color32::TRANSPARENT);
+
         let m = ambient_wash_mesh(Rect::from_min_size(Pos2::ZERO, vec2(10.0, 10.0)), Color32::RED);
         assert!(m.vertices.iter().all(|v| v.color.a() as f32 / 255.0 <= 0.14));
     }

@@ -8,7 +8,7 @@ use egui::{
 };
 
 use crate::ui::artwork::ArtworkCache;
-use crate::ui::classic::chrome::{smooth_vgradient, titlebar_buttons_rect};
+use crate::ui::classic::chrome::{smooth_vgradient, titlebar_buttons_rect, titlebar_right_gap};
 use crate::ui::classic::icons;
 use crate::ui::classic::preset::{QUEUE_DRAWER_MAX_W, QUEUE_DRAWER_MIN_W};
 use crate::ui::classic::theme::{BongTheme, ThemePreset};
@@ -16,8 +16,7 @@ use crate::ui::classic::widgets::{
     TRACK_ROW_GAP, TRACK_THUMB_PX, paint_artwork_thumb, paint_current_row_left_bar,
     paint_row_thumb_overlay, row_pill_fill_for_theme_with_look,
 };
-use crate::ui::color::{anim_bool_timed, ease_out_cubic, unorm_ink};
-use crate::ui::fonts::{display_font_id, medium};
+use crate::ui::color::{anim_bool_timed, ease_out_cubic, lerp_color, unorm_ink};
 use crate::ui::state::{ViewsActions, WindowActions, format_duration_ms};
 use crate::ui::window_frame::handle_drag_response;
 
@@ -32,16 +31,65 @@ pub(crate) fn queue_bottom_padding(theme: &BongTheme) -> f32 {
     }
 }
 
-pub(crate) fn queue_header_top_offset(
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct QueueHeaderLayout {
+    pub header_rect: Rect,
+    pub title_rect: Rect,
+    pub trash_rect: Rect,
+    pub close_rect: Rect,
+    pub auto_vibe_rect: Rect,
+}
+
+pub(crate) fn compute_queue_header_layout(
     screen: Rect,
     panel_rect: Rect,
+    side_pad: f32,
     classic_titlebar: bool,
-) -> f32 {
-    let btn = titlebar_buttons_rect(screen, classic_titlebar);
-    if panel_rect.right() > btn.left() + 1.0 && panel_rect.top() < btn.bottom() {
-        (btn.bottom() + 8.0 - panel_rect.top()).max(12.0)
+) -> QueueHeaderLayout {
+    let btn_rect = titlebar_buttons_rect(screen, classic_titlebar);
+    let right_gap = titlebar_right_gap(screen, classic_titlebar);
+    let header_top = panel_rect.top() + 3.0;
+    let header_h = 30.0_f32;
+    let header_left = panel_rect.left() + side_pad;
+    let controls_limit = screen.right() - right_gap;
+    let header_right = if panel_rect.top() < btn_rect.bottom() && panel_rect.right() > controls_limit {
+        controls_limit.min(panel_rect.right() - side_pad)
     } else {
-        12.0
+        panel_rect.right() - side_pad
+    }
+    .max(header_left + 72.0);
+
+    let btn_sz = 28.0_f32;
+    let btn_gap = 4.0_f32;
+    let title_gap = 6.0_f32;
+
+    let close_rect = Rect::from_min_size(pos2(header_right - btn_sz, header_top + 1.0), vec2(btn_sz, btn_sz));
+    let trash_rect = Rect::from_min_size(
+        pos2(close_rect.left() - btn_gap - btn_sz, header_top + 1.0),
+        vec2(btn_sz, btn_sz),
+    );
+    let title_right = (trash_rect.left() - title_gap).max(header_left + 16.0);
+    let title_rect = Rect::from_min_max(
+        pos2(header_left, header_top),
+        pos2(title_right, header_top + header_h),
+    );
+    let header_rect = Rect::from_min_max(
+        pos2(header_left, header_top),
+        pos2(header_right, header_top + header_h),
+    );
+
+    let auto_vibe_top = (header_top + header_h).max(btn_rect.bottom()) + 6.0;
+    let auto_vibe_rect = Rect::from_min_size(
+        pos2(header_left, auto_vibe_top),
+        vec2((panel_rect.width() - side_pad * 2.0).max(40.0), 28.0),
+    );
+
+    QueueHeaderLayout {
+        header_rect,
+        title_rect,
+        trash_rect,
+        close_rect,
+        auto_vibe_rect,
     }
 }
 
@@ -355,20 +403,14 @@ fn render_queue_drawer_contents(
     close_requested: &mut bool,
     win_actions: &mut WindowActions,
 ) {
-    let btn_rect = titlebar_buttons_rect(screen, theme.classic_titlebar);
-    let overlaps_btns =
-        panel_rect.right() > btn_rect.left() + 1.0 && panel_rect.top() < btn_rect.bottom();
+    let side_pad = theme.classic.queue_look.side_pad;
+    let hdr = compute_queue_header_layout(screen, panel_rect, side_pad, theme.classic_titlebar);
 
-    let drag_h = (btn_rect.bottom() + 8.0 - panel_rect.top()).max(36.0);
-    let drag_right = if overlaps_btns {
-        (btn_rect.left() - 4.0).min(panel_rect.right())
-    } else {
-        panel_rect.right()
-    };
+    let drag_right = (hdr.trash_rect.left() - 2.0).min(hdr.header_rect.right());
     if drag_right > panel_rect.left() + 8.0 {
         let drag_rect = Rect::from_min_max(
             panel_rect.min,
-            pos2(drag_right, (panel_rect.top() + drag_h).min(panel_rect.bottom())),
+            pos2(drag_right, (hdr.header_rect.bottom() + 2.0).min(panel_rect.bottom())),
         );
         let drag_resp = ui.interact(
             drag_rect,
@@ -378,115 +420,185 @@ fn render_queue_drawer_contents(
         handle_drag_response(&drag_resp, win_actions);
     }
 
-    let side_pad = theme.classic.queue_look.side_pad;
-    let inner_rect = panel_rect.shrink2(vec2(side_pad, 0.0));
-    let top_offset = queue_header_top_offset(screen, panel_rect, theme.classic_titlebar);
-
     let pill_rest = unorm_ink(theme.is_light, 0.07);
     let pill_hover = unorm_ink(theme.is_light, 0.12);
 
+    let count_text = state.queue.len().to_string();
+    let count_galley = ui
+        .painter()
+        .layout_no_wrap(count_text, theme.mono(10.5), theme.on_surface_variant);
+    let count_pill_w = count_galley.size().x + 12.0;
+    let count_pill_h = (count_galley.size().y + 4.0).max(16.0);
+
+    let title_unwrapped_w = ui
+        .painter()
+        .layout_no_wrap("Hàng đợi".to_owned(), theme.display(16.0), theme.on_surface)
+        .size()
+        .x;
+    let show_count_pill = hdr.title_rect.width() >= title_unwrapped_w + 6.0 + count_pill_w;
+    let max_title_w = if show_count_pill {
+        (hdr.title_rect.width() - count_pill_w - 6.0).max(16.0)
+    } else {
+        hdr.title_rect.width().max(16.0)
+    };
+    let mut title_job = egui::text::LayoutJob::simple_singleline(
+        "Hàng đợi".to_owned(),
+        theme.display(16.0),
+        theme.on_surface,
+    );
+    title_job.wrap = egui::text::TextWrapping {
+        max_width: max_title_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let title_galley = ui.painter().layout_job(title_job);
+    let title_pos = pos2(
+        hdr.title_rect.left(),
+        hdr.title_rect.center().y - title_galley.size().y * 0.5,
+    );
+    let title_w = title_galley.size().x;
+    ui.painter().galley(title_pos, title_galley, theme.on_surface);
+
+    if show_count_pill {
+        let pill_rect = Rect::from_min_size(
+            pos2(
+                hdr.title_rect.left() + title_w + 6.0,
+                hdr.title_rect.center().y - count_pill_h * 0.5,
+            ),
+            vec2(count_pill_w, count_pill_h),
+        );
+        ui.painter()
+            .rect_filled(pill_rect, CornerRadius::same(8), pill_rest);
+        ui.painter().galley(
+            pill_rect.center() - count_galley.size() * 0.5,
+            count_galley,
+            theme.on_surface_variant,
+        );
+    }
+
+    let queue_empty = state.queue.is_empty();
+    let trash_resp = ui.interact(
+        hdr.trash_rect,
+        ui.make_persistent_id("bong_queue_clear_btn"),
+        if queue_empty { Sense::hover() } else { Sense::click() },
+    );
+    let trash_hov = !queue_empty && trash_resp.hovered();
+    if trash_hov {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter()
+            .circle_filled(hdr.trash_rect.center(), 14.0, pill_hover);
+    }
+    let trash_fg = if queue_empty {
+        theme.text_faint.gamma_multiply(0.45)
+    } else if trash_hov {
+        theme.on_surface
+    } else {
+        theme.on_surface_variant
+    };
+    icons::paint_trash_icon(ui.painter(), hdr.trash_rect.center(), 15.0, trash_fg);
+    if !queue_empty && trash_resp.on_hover_text("Xóa hàng đợi").clicked() {
+        actions.clear_queue = true;
+    }
+
+    let close_resp = ui.interact(
+        hdr.close_rect,
+        ui.make_persistent_id("bong_queue_close_btn"),
+        Sense::click(),
+    );
+    let close_hov = close_resp.hovered();
+    if close_hov {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter()
+            .circle_filled(hdr.close_rect.center(), 14.0, pill_hover);
+    }
+    let close_fg = if close_hov {
+        theme.on_surface
+    } else {
+        theme.on_surface_variant
+    };
+    icons::paint_close_icon(ui.painter(), hdr.close_rect.center(), 16.0, close_fg);
+    if close_resp.on_hover_text("Đóng hàng đợi").clicked() {
+        *close_requested = true;
+    }
+
+    let vibe_on = state.auto_radio_enabled;
+    let vibe_id = ui.make_persistent_id("bong_queue_auto_vibe_row");
+    let vibe_resp = ui.interact(hdr.auto_vibe_rect, vibe_id, Sense::click());
+    let vibe_hov = vibe_resp.hovered();
+    if vibe_hov {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter().rect_filled(
+            hdr.auto_vibe_rect,
+            CornerRadius::same(8),
+            unorm_ink(theme.is_light, 0.06),
+        );
+    }
+    let vibe_fg = if vibe_on || vibe_hov {
+        theme.on_surface
+    } else {
+        theme.on_surface_variant
+    };
+    let icon_fg = if vibe_on { theme.primary } else { vibe_fg };
+    icons::paint_sparkle_radio_icon(
+        ui.painter(),
+        pos2(hdr.auto_vibe_rect.left() + 12.0, hdr.auto_vibe_rect.center().y),
+        14.0,
+        icon_fg,
+    );
+    let vibe_label = ui.painter().layout_no_wrap(
+        "Auto-Vibe".to_owned(),
+        theme.medium(12.5),
+        vibe_fg,
+    );
+    ui.painter().galley(
+        pos2(
+            hdr.auto_vibe_rect.left() + 26.0,
+            hdr.auto_vibe_rect.center().y - vibe_label.size().y * 0.5,
+        ),
+        vibe_label,
+        vibe_fg,
+    );
+    let sw_t = anim_bool_timed(
+        ui.ctx(),
+        vibe_id.with("sw"),
+        vibe_on,
+        theme.scaled_anim_secs(0.14),
+    );
+    let sw_rect = Rect::from_center_size(
+        pos2(hdr.auto_vibe_rect.right() - 20.0, hdr.auto_vibe_rect.center().y),
+        vec2(28.0, 16.0),
+    );
+    let sw_track = lerp_color(unorm_ink(theme.is_light, 0.18), theme.primary, sw_t);
+    ui.painter()
+        .rect_filled(sw_rect, CornerRadius::same(8), sw_track);
+    let thumb_x = egui::lerp((sw_rect.left() + 8.0)..=(sw_rect.right() - 8.0), sw_t);
+    let thumb_col = lerp_color(theme.on_surface_variant, theme.on_primary, sw_t);
+    ui.painter()
+        .circle_filled(pos2(thumb_x, sw_rect.center().y), 5.5, thumb_col);
+    if vibe_resp
+        .on_hover_text("Tự động thêm nhạc cùng vibe khi sắp hết hàng đợi")
+        .clicked()
+    {
+        actions.set_auto_radio_enabled = Some(!vibe_on);
+    }
+
+    let body_rect = Rect::from_min_max(
+        pos2(
+            panel_rect.left() + side_pad,
+            (hdr.auto_vibe_rect.bottom() + 8.0).min(panel_rect.bottom()),
+        ),
+        pos2(
+            (panel_rect.right() - side_pad).max(panel_rect.left() + side_pad + 40.0),
+            panel_rect.bottom(),
+        ),
+    );
+
     ui.scope_builder(
         UiBuilder::new()
-            .max_rect(inner_rect)
+            .max_rect(body_rect)
             .layout(Layout::top_down(Align::Min)),
         |ui| {
-            ui.add_space(top_offset);
-
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(
-                    RichText::new("Hàng đợi")
-                        .font(display_font_id(17.0))
-                        .color(theme.on_surface),
-                );
-                Frame::new()
-                    .fill(pill_rest)
-                    .corner_radius(CornerRadius::same(10))
-                    .stroke(Stroke::NONE)
-                    .inner_margin(Margin::symmetric(7, 2))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(state.queue.len().to_string())
-                                .monospace()
-                                .size(11.0)
-                                .color(theme.on_surface_variant),
-                        );
-                    });
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if icons::icon_only_button(
-                        ui,
-                        vec2(32.0, 32.0),
-                        CornerRadius::same(16),
-                        Color32::TRANSPARENT,
-                        pill_hover,
-                        Some("Đóng hàng đợi"),
-                        |p, c, hovered| {
-                            let fg = if hovered {
-                                theme.on_surface
-                            } else {
-                                theme.on_surface_variant
-                            };
-                            icons::paint_close_icon(p, c, 16.0, fg);
-                        },
-                    )
-                    .clicked()
-                    {
-                        *close_requested = true;
-                    }
-
-                    let clear_btn = egui::Button::new(
-                        RichText::new("Xóa")
-                            .font(medium(12.0))
-                            .color(if state.queue.is_empty() {
-                                theme.text_faint
-                            } else {
-                                theme.on_surface
-                            }),
-                    )
-                    .fill(pill_rest)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(12));
-                    if ui.add_enabled(!state.queue.is_empty(), clear_btn).clicked() {
-                        actions.clear_queue = true;
-                    }
-
-                    let vibe_on = state.auto_radio_enabled;
-                    let vibe_bg = if vibe_on {
-                        theme.primary_container
-                    } else {
-                        pill_rest
-                    };
-                    let vibe_hover = if vibe_on {
-                        theme.primary_container.linear_multiply(1.1)
-                    } else {
-                        pill_hover
-                    };
-                    let vibe_fg = if vibe_on {
-                        theme.on_primary_container
-                    } else {
-                        theme.on_surface_variant
-                    };
-                    if icons::pill_icon_button(
-                        ui,
-                        "Auto-Vibe",
-                        11.5,
-                        vibe_bg,
-                        vibe_hover,
-                        vibe_fg,
-                        14.0,
-                        |p, c, fg| icons::paint_sparkle_radio_icon(p, c, 14.0, fg),
-                    )
-                    .on_hover_text("Tự động thêm nhạc cùng vibe khi sắp hết hàng đợi")
-                    .clicked()
-                    {
-                        actions.set_auto_radio_enabled = Some(!vibe_on);
-                    }
-                });
-            });
-
-            ui.add_space(10.0);
 
             if state.queue.is_empty() {
                 Frame::new()
@@ -603,18 +715,6 @@ pub(crate) fn render_queue_track_row(
     if let Some(fill) = row_pill_fill_for_theme_with_look(theme, look, is_current, hover_t) {
         ui.painter()
             .rect_filled(row_rect, rounding, fill.gamma_multiply(opacity));
-    }
-    if look.hover_border_alpha > 0.0 && hover_t > 0.01 {
-        ui.painter().rect_stroke(
-            row_rect,
-            rounding,
-            Stroke::new(
-                1.0_f32,
-                unorm_ink(theme.is_light, look.hover_border_alpha * hover_t)
-                    .gamma_multiply(opacity),
-            ),
-            egui::StrokeKind::Inside,
-        );
     }
     if is_current && look.current_bar_px > 0.0 {
         paint_current_row_left_bar(
@@ -745,8 +845,7 @@ pub(crate) fn render_queue_track_row(
                 ui.add(
                     egui::Label::new(
                         RichText::new(format_duration_ms(track.duration_ms))
-                            .monospace()
-                            .size(12.0)
+                            .font(theme.mono(12.0))
                             .color(theme.text_faint),
                     )
                     .selectable(false),
@@ -820,7 +919,7 @@ mod tests {
         let state = sample_state(tracks);
 
         let cfg = AppearanceConfig {
-            preset: PresetId::YtmRs,
+            preset: PresetId::Fluent,
             theme_mode: ThemeMode::Light,
             ..Default::default()
         };
@@ -1018,7 +1117,7 @@ mod tests {
 
         let docked = BongTheme::from_appearance(
             &AppearanceConfig {
-                preset: PresetId::YtmRs,
+                preset: PresetId::Fluent,
                 ..Default::default()
             },
             None,
@@ -1027,10 +1126,30 @@ mod tests {
         );
         assert_eq!(queue_bottom_padding(&docked), 0.0);
 
-        let btn = titlebar_buttons_rect(screen, false);
-        let top_off = queue_header_top_offset(screen, screen, false);
-        assert!(top_off >= btn.bottom() + 7.5);
         assert!(queue_drawer_ease(0.25, true) > 0.25);
         assert!(queue_drawer_ease(0.75, false) < 0.75);
+    }
+
+    #[test]
+    fn queue_header_single_row_aligns_with_titlebar_and_never_overlaps() {
+        for (screen_w, drawer_w, classic_tb) in [
+            (1280.0_f32, 340.0_f32, false),
+            (1280.0, 260.0, false),
+            (800.0, 260.0, false),
+            (1280.0, 340.0, true),
+            (1280.0, 260.0, true),
+            (800.0, 260.0, true),
+        ] {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(screen_w, 720.0));
+            let panel = Rect::from_min_size(pos2(screen_w - drawer_w, 0.0), vec2(drawer_w, 640.0));
+            let btn = titlebar_buttons_rect(screen, classic_tb);
+            let hdr = compute_queue_header_layout(screen, panel, 14.0, classic_tb);
+
+            assert!(hdr.header_rect.top() < btn.bottom());
+            assert!(hdr.title_rect.right() <= hdr.trash_rect.left() + 0.01);
+            assert!(hdr.trash_rect.right() <= hdr.close_rect.left() + 0.01);
+            assert!(hdr.close_rect.right() <= btn.left() + 0.01);
+            assert!(hdr.auto_vibe_rect.top() >= btn.bottom() - 0.01);
+        }
     }
 }

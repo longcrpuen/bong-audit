@@ -22,7 +22,8 @@ pub enum IconKey {
     Search,
     Artist,
     Play,
-    Pause,
+    PlayOutline,
+    PauseOutline,
     Prev,
     Next,
     Shuffle,
@@ -34,6 +35,7 @@ pub enum IconKey {
     QueueClarity,
     Hamburger,
     Close,
+    Trash,
     ChevronUp,
     ChevronDown,
     ChevronLeft,
@@ -92,12 +94,14 @@ fn lucide_glyph(key: IconKey) -> Option<char> {
         IconKey::ChevronRight => Some('\u{e06f}'),
         IconKey::MusicNote => Some('\u{e122}'),
         IconKey::SparkleRadio => Some('\u{e412}'),
+        IconKey::PlayOutline => Some('\u{e13c}'),
+        IconKey::PauseOutline => Some('\u{e12e}'),
         IconKey::Play
-        | IconKey::Pause
         | IconKey::HeartFilled
         | IconKey::Hamburger
         | IconKey::BackArrow
         | IconKey::Reload
+        | IconKey::Trash
         | IconKey::QueueBetterYtm
         | IconKey::QueueSpicy
         | IconKey::QueueClarity => None,
@@ -212,10 +216,7 @@ fn layers_for(key: IconKey) -> &'static [SvgLayer] {
             path: "M 6.8 4.4 L 19.6 12 L 6.8 19.6 Z",
             mode: PaintMode::Fill,
         }],
-        IconKey::Pause => &[SvgLayer {
-            path: "M 6.5 5 L 10 5 L 10 19 L 6.5 19 Z M 14 5 L 17.5 5 L 17.5 19 L 14 19 Z",
-            mode: PaintMode::Fill,
-        }],
+        IconKey::PlayOutline | IconKey::PauseOutline => &[],
         IconKey::Prev => &[SvgLayer {
             path: "M 5.5 5.5 L 8 5.5 L 8 18.5 L 5.5 18.5 Z M 18.5 5.5 L 9.5 12 L 18.5 18.5 Z",
             mode: PaintMode::Fill,
@@ -314,6 +315,10 @@ fn layers_for(key: IconKey) -> &'static [SvgLayer] {
             path: "M 6 6 L 18 18 M 18 6 L 6 18",
             mode: PaintMode::Stroke(2.0),
         }],
+        IconKey::Trash => &[SvgLayer {
+            path: "M 3 6 L 21 6 M 19 6 L 19 20 C 19 21 18 22 17 22 L 7 22 C 6 22 5 21 5 20 L 5 6 M 8 6 L 8 4 C 8 3 9 2 10 2 L 14 2 C 15 2 16 3 16 4 L 16 6 M 10 11 L 10 17 M 14 11 L 14 17",
+            mode: PaintMode::Stroke(1.9),
+        }],
         IconKey::ChevronUp => &[SvgLayer {
             path: "M 5.5 15 L 12 8.5 L 18.5 15",
             mode: PaintMode::Stroke(2.1),
@@ -337,11 +342,11 @@ fn layers_for(key: IconKey) -> &'static [SvgLayer] {
         IconKey::Reload => &[
             SvgLayer {
                 path: "M 21 12 A 9 9 0 1 1 12 3 C 14.52 3 16.93 4 18.74 5.74 L 21 8",
-                mode: PaintMode::Stroke(2.0),
+                mode: PaintMode::Stroke(1.9),
             },
             SvgLayer {
                 path: "M 21 3 L 21 8 L 16 8",
-                mode: PaintMode::Stroke(2.0),
+                mode: PaintMode::Stroke(1.9),
             },
         ],
         IconKey::MusicNote => &[
@@ -935,6 +940,7 @@ mod tests {
             IconKey::Explore,
             IconKey::Library,
             IconKey::Reload,
+            IconKey::Trash,
         ] {
             let img = rasterize_icon(key, 24);
             assert_eq!(img.size, [24, 24]);
@@ -966,6 +972,7 @@ mod tests {
         assert_eq!(queue_icon_for_preset(PresetId::BetterYtm), IconKey::QueueBetterYtm);
         assert_eq!(queue_icon_for_preset(PresetId::Spicy), IconKey::QueueSpicy);
         assert_eq!(queue_icon_for_preset(PresetId::Clarity), IconKey::QueueClarity);
-        assert_eq!(queue_icon_for_preset(PresetId::YtmRs), IconKey::QueueDefault);
+        assert_eq!(queue_icon_for_preset(PresetId::AppleMusicRefine), IconKey::QueueDefault);
+        assert_eq!(queue_icon_for_preset(PresetId::Fluent), IconKey::QueueDefault);
     }
 }

@@ -10,13 +10,13 @@ use crate::ui::classic::arrive;
 use crate::ui::classic::icons;
 use crate::ui::classic::player_bar::paint_slim_slider;
 use crate::ui::classic::preset::{
-    AccentMode, AccentSource, AppearanceConfig, BarLayout, CoverShape, FLUENT_FALLBACK_ACCENT,
-    NavStyle, PlayButtonStyle, PresetId, ProgressPlacement, SidebarStyle, ThemeMode,
+    AccentMode, AccentSource, AppearanceConfig, BarLayout, FLUENT_FALLBACK_ACCENT, NavStyle,
+    PlayButtonStyle, PresetId, ProgressPlacement, SidebarStyle, ThemeMode,
 };
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::reset_vertical_scroll_state;
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_white};
-use crate::ui::fonts::{FontChoice, bold, medium, regular, semibold};
+use crate::ui::fonts::FontChoice;
 use crate::ui::state::{NavDestination, ViewsActions};
 
 const GROUP_GAP_Y: f32 = 2.0;
@@ -105,7 +105,7 @@ pub fn render_settings_view(
                 ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new("Cài đặt")
-                        .font(bold(24.0))
+                        .font(theme.display(24.0))
                         .color(theme.on_surface),
                 );
                 ui.add_space(10.0);
@@ -185,7 +185,7 @@ fn render_theme_family_header(ui: &mut egui::Ui, theme: &BongTheme, cfg: &mut Ap
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
         ui.label(
             RichText::new("Hệ giao diện (ThemeFamily):")
-                .font(medium(13.5))
+                .font(theme.medium(13.5))
                 .color(theme.on_surface),
         );
         for fam in ThemeFamily::ALL {
@@ -208,7 +208,7 @@ fn render_theme_family_header(ui: &mut egui::Ui, theme: &BongTheme, cfg: &mut Ap
             } else {
                 format!("{} • Sắp ra mắt", fam.display_name())
             };
-            let btn = egui::Button::new(RichText::new(label).font(medium(12.0)).color(fg))
+            let btn = egui::Button::new(RichText::new(label).font(theme.medium(12.0)).color(fg))
                 .fill(fill)
                 .stroke(Stroke::NONE)
                 .min_size(vec2(0.0, 28.0))
@@ -233,7 +233,7 @@ fn render_appearance_section(
 ) {
     ui.label(
         RichText::new("Giao diện & Chủ đề")
-            .font(semibold(17.0))
+            .font(theme.semibold(17.0))
             .color(theme.on_surface),
     );
     ui.add_space(8.0);
@@ -278,7 +278,7 @@ fn render_appearance_section(
                     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                     ui.label(
                         RichText::new("Màu tùy chỉnh:")
-                            .font(regular(12.5))
+                            .font(theme.regular(12.5))
                             .color(theme.on_surface_variant),
                     );
                     for swatch in ACCENT_SWATCHES {
@@ -322,8 +322,8 @@ fn render_appearance_section(
 
             ui.add_space(14.0);
             ui.label(
-                RichText::new("Classic Presets (8 mẫu)")
-                    .font(semibold(14.0))
+                RichText::new("Classic Presets (5 mẫu)")
+                    .font(theme.semibold(14.0))
                     .color(theme.on_surface),
             );
             ui.add_space(8.0);
@@ -337,7 +337,7 @@ fn render_appearance_section(
         grouped_card(ui, theme, m3e_group_corner_radius(1, 2), |ui| {
             ui.label(
                 RichText::new("Giao diện & Hiển thị")
-                    .font(semibold(15.0))
+                    .font(theme.semibold(15.0))
                     .color(theme.on_surface),
             );
             ui.add_space(10.0);
@@ -382,7 +382,7 @@ fn render_theme_mode_selector(
 ) {
     ui.label(
         RichText::new("Chế độ màu")
-            .font(medium(13.5))
+            .font(theme.medium(13.5))
             .color(theme.on_surface),
     );
     ui.add_space(6.0);
@@ -410,7 +410,7 @@ fn render_accent_source_selector(
 ) {
     ui.label(
         RichText::new("Màu nhấn")
-            .font(medium(13.5))
+            .font(theme.medium(13.5))
             .color(theme.on_surface),
     );
     ui.add_space(6.0);
@@ -584,22 +584,17 @@ fn render_preset_card(
         unorm_ink(theme.is_light, 0.12),
     );
     let art_center = pos2(body_left + 16.0, preview_rect.top() + 34.0);
-    if spec.cover_shape == CoverShape::SpinningRecord {
-        p.circle_filled(art_center, 11.0, raw_preview_accent.gamma_multiply(0.85));
-        p.circle_filled(art_center, 3.0, preview_bg);
-    } else {
-        let cr = (spec.cover_radius / 3).clamp(2, 8);
-        p.rect_filled(
-            Rect::from_center_size(art_center, vec2(22.0, 22.0)),
-            CornerRadius::same(cr),
-            raw_preview_accent.gamma_multiply(0.80),
-        );
-        p.rect_filled(
-            Rect::from_min_size(pos2(body_left + 32.0, preview_rect.top() + 23.0), vec2(22.0, 22.0)),
-            CornerRadius::same(cr),
-            unorm_ink(theme.is_light, 0.14),
-        );
-    }
+    let cr = (spec.cover_radius / 3).clamp(2, 8);
+    p.rect_filled(
+        Rect::from_center_size(art_center, vec2(22.0, 22.0)),
+        CornerRadius::same(cr),
+        raw_preview_accent.gamma_multiply(0.80),
+    );
+    p.rect_filled(
+        Rect::from_min_size(pos2(body_left + 32.0, preview_rect.top() + 23.0), vec2(22.0, 22.0)),
+        CornerRadius::same(cr),
+        unorm_ink(theme.is_light, 0.14),
+    );
 
     let bar_h = if spec.bar_height <= 64.0 {
         15.0
@@ -674,7 +669,7 @@ fn render_preset_card(
                     vec2((bar_rect.width() - prog_inset * 2.0) * 0.62, prog_h),
                 ),
                 CornerRadius::same(1),
-                prog_col.gamma_multiply(spec.progress_alpha),
+                prog_col,
             );
         }
         ProgressPlacement::BottomEdge => {
@@ -684,7 +679,7 @@ fn render_preset_card(
                     vec2((bar_rect.width() - prog_inset * 2.0) * 0.62, prog_h),
                 ),
                 CornerRadius::same(1),
-                prog_col.gamma_multiply(spec.progress_alpha),
+                prog_col,
             );
         }
         ProgressPlacement::AboveTransport => {
@@ -694,7 +689,7 @@ fn render_preset_card(
                     vec2(bar_rect.width() * 0.44, 2.2),
                 ),
                 CornerRadius::same(1),
-                prog_col.gamma_multiply(spec.progress_alpha),
+                prog_col,
             );
         }
     }
@@ -707,13 +702,6 @@ fn render_preset_card(
     match spec.play_button {
         PlayButtonStyle::Filled => {
             p.circle_filled(play_pos, 3.8, raw_preview_accent);
-        }
-        PlayButtonStyle::Ghost => {
-            p.circle_stroke(
-                play_pos,
-                3.8,
-                Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.55)),
-            );
         }
         PlayButtonStyle::Bare => {
             p.circle_filled(play_pos, 2.4, raw_preview_accent);
@@ -741,7 +729,7 @@ fn render_preset_card(
     let title_col = if selected { theme.primary } else { theme.on_surface };
     let title = p.layout(
         preset_id.display_name().to_owned(),
-        semibold(13.0),
+        theme.semibold(13.0),
         title_col,
         text_w,
     );
@@ -750,7 +738,7 @@ fn render_preset_card(
     p.galley(title_pos, title, title_col);
     let mut blurb = egui::text::LayoutJob::simple(
         preset_id.blurb().to_owned(),
-        regular(11.0),
+        theme.regular(11.0),
         theme.on_surface_variant,
         text_w,
     );
@@ -889,7 +877,7 @@ fn render_display_toggles_col(
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             ui.label(
                 RichText::new("Màu nền phẳng:")
-                    .font(regular(12.0))
+                    .font(theme.regular(12.0))
                     .color(theme.on_surface_variant),
             );
             for sw in FLAT_SWATCHES {
@@ -976,7 +964,7 @@ fn render_display_sliders_col(
 
     ui.label(
         RichText::new("Font chữ")
-            .font(medium(13.5))
+            .font(theme.medium(13.5))
             .color(theme.on_surface),
     );
     ui.add_space(6.0);
@@ -984,6 +972,7 @@ fn render_display_sliders_col(
         (FontChoice::Preset, "Theo preset"),
         (FontChoice::Inter, "Inter"),
         (FontChoice::PlusJakartaSans, "Plus Jakarta Sans"),
+        (FontChoice::SegoeUi, "Segoe UI"),
     ];
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
@@ -1037,7 +1026,7 @@ fn stepped_percent_slider(
 ) -> bool {
     ui.label(
         RichText::new(label)
-            .font(medium(13.0))
+            .font(theme.medium(13.0))
             .color(theme.on_surface),
     );
     ui.add_space(2.0);
@@ -1060,8 +1049,7 @@ fn stepped_percent_slider(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 RichText::new(format!("{:.0}%", *pct_val))
-                    .monospace()
-                    .size(12.5)
+                    .font(theme.mono(12.5))
                     .color(theme.primary),
             );
         });
@@ -1080,7 +1068,7 @@ fn chip_option(ui: &mut egui::Ui, theme: &BongTheme, label: &str, selected: bool
     } else {
         theme.on_surface_variant
     };
-    let btn = egui::Button::new(RichText::new(label).font(medium(12.5)).color(fg))
+    let btn = egui::Button::new(RichText::new(label).font(theme.medium(12.5)).color(fg))
         .fill(fill)
         .stroke(Stroke::NONE)
         .min_size(vec2(0.0, 30.0))
@@ -1106,12 +1094,12 @@ fn toggle_row(
             ui.set_max_width((ui.available_width() - 56.0).max(120.0));
             ui.label(
                 RichText::new(title)
-                    .font(medium(13.5))
+                    .font(theme.medium(13.5))
                     .color(theme.on_surface),
             );
             ui.label(
                 RichText::new(subtitle)
-                    .font(regular(11.5))
+                    .font(theme.regular(11.5))
                     .color(theme.on_surface_variant),
             );
         });
@@ -1158,7 +1146,7 @@ fn render_audio_column(
 ) {
     ui.label(
         RichText::new("Âm thanh & Phát lại")
-            .font(semibold(16.0))
+            .font(theme.semibold(16.0))
             .color(theme.on_surface),
     );
     ui.add_space(8.0);
@@ -1169,12 +1157,12 @@ fn render_audio_column(
         grouped_card(ui, theme, m3e_group_corner_radius(0, count), |ui| {
             ui.label(
                 RichText::new("Auto-Mix mặc định")
-                    .font(medium(14.0))
+                    .font(theme.medium(14.0))
                     .color(theme.on_surface),
             );
             ui.label(
                 RichText::new("Thời lượng chồng âm giữa hai bài hát (0 - 8000 ms).")
-                    .font(regular(12.0))
+                    .font(theme.regular(12.0))
                     .color(theme.on_surface_variant),
             );
             ui.add_space(4.0);
@@ -1196,8 +1184,7 @@ fn render_audio_column(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("{} ms", xfade_f.round() as u32))
-                            .monospace()
-                            .size(12.5)
+                            .font(theme.mono(12.5))
                             .color(theme.primary),
                     );
                 });
@@ -1210,12 +1197,12 @@ fn render_audio_column(
         grouped_card(ui, theme, m3e_group_corner_radius(1, count), |ui| {
             ui.label(
                 RichText::new("Kiểu chuyển tiếp (CrossfadeStyle)")
-                    .font(medium(14.0))
+                    .font(theme.medium(14.0))
                     .color(theme.on_surface),
             );
             ui.label(
                 RichText::new("Chọn đường cong gain & bộ lọc tần số khi chuyển bài tự động.")
-                    .font(regular(12.0))
+                    .font(theme.regular(12.0))
                     .color(theme.on_surface_variant),
             );
             ui.add_space(6.0);
@@ -1267,14 +1254,14 @@ fn render_audio_column(
                         rect.center() + vec2(0.0, -7.0),
                         egui::Align2::CENTER_CENTER,
                         title,
-                        medium(13.0),
+                        theme.medium(13.0),
                         fg,
                     );
                     ui.painter().text(
                         rect.center() + vec2(0.0, 9.0),
                         egui::Align2::CENTER_CENTER,
                         hint,
-                        regular(10.5),
+                        theme.regular(10.5),
                         sub_fg,
                     );
                     if resp.clicked() && !selected {
@@ -1290,7 +1277,7 @@ fn render_audio_column(
         grouped_card(ui, theme, m3e_group_corner_radius(2, count), |ui| {
             ui.label(
                 RichText::new("Âm lượng tổng")
-                    .font(medium(14.0))
+                    .font(theme.medium(14.0))
                     .color(theme.on_surface),
             );
             ui.add_space(2.0);
@@ -1312,8 +1299,7 @@ fn render_audio_column(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("{vol:.0}%"))
-                            .monospace()
-                            .size(12.5)
+                            .font(theme.mono(12.5))
                             .color(theme.on_surface),
                     );
                 });
@@ -1326,12 +1312,12 @@ fn render_audio_column(
                     ui.set_max_width((ui.available_width() - 110.0).max(120.0));
                     ui.label(
                         RichText::new("Auto-Vibe")
-                            .font(medium(13.5))
+                            .font(theme.medium(13.5))
                             .color(theme.on_surface),
                     );
                     ui.label(
                         RichText::new("Tự động nối bài liên quan khi sắp hết hàng đợi.")
-                            .font(regular(11.5))
+                            .font(theme.regular(11.5))
                             .color(theme.on_surface_variant),
                     );
                 });
@@ -1354,6 +1340,7 @@ fn render_audio_column(
                     };
                     if icons::pill_icon_button(
                         ui,
+                        theme,
                         if vibe_on { "Đang bật" } else { "Đang tắt" },
                         12.0,
                         vibe_bg,
@@ -1383,7 +1370,7 @@ fn render_system_column(
 ) {
     ui.label(
         RichText::new("Hệ thống & Hiệu năng")
-            .font(semibold(16.0))
+            .font(theme.semibold(16.0))
             .color(theme.on_surface),
     );
     ui.add_space(8.0);
@@ -1392,7 +1379,7 @@ fn render_system_column(
         grouped_card(ui, theme, m3e_group_corner_radius(0, 1), |ui| {
             ui.label(
                 RichText::new("Thông tin hệ thống & Typography")
-                    .font(medium(14.0))
+                    .font(theme.medium(14.0))
                     .color(theme.on_surface),
             );
             ui.add_space(6.0);
@@ -1403,14 +1390,13 @@ fn render_system_column(
                     cfg.preset.display_name(),
                     cfg.resolved_font().display_name()
                 ))
-                .font(regular(12.0))
+                .font(theme.regular(12.0))
                 .color(theme.on_surface_variant),
             );
             ui.add_space(6.0);
             ui.label(
                 RichText::new(format!("GPU Adapter (D3D11): {gpu_adapter_name}"))
-                    .monospace()
-                    .size(12.0)
+                    .font(theme.mono(12.0))
                     .color(theme.on_surface),
             );
             ui.label(
@@ -1418,8 +1404,7 @@ fn render_system_column(
                     "RAM PrivateWS: {:.1} MB  |  WS: {:.1} MB  |  Commit: {:.1} MB",
                     ram.private_working_set_mb, ram.working_set_mb, ram.private_commit_mb
                 ))
-                .monospace()
-                .size(12.0)
+                .font(theme.mono(12.0))
                 .color(theme.primary),
             );
             ui.label(
@@ -1427,8 +1412,7 @@ fn render_system_column(
                     "Engine generation_id: {}  |  active_voices: {}",
                     state.generation_id, state.active_voices
                 ))
-                .monospace()
-                .size(12.0)
+                .font(theme.mono(12.0))
                 .color(theme.on_surface_variant),
             );
         });
@@ -1461,7 +1445,7 @@ mod tests {
     use crate::ui::fonts::configure_vietnamese_fonts;
 
     #[test]
-    fn settings_view_renders_theme_family_and_all_eight_preset_cards() {
+    fn settings_view_renders_theme_family_and_all_five_preset_cards() {
         let ctx = egui::Context::default();
         configure_vietnamese_fonts(&ctx);
         let mut cfg = AppearanceConfig::default();
@@ -1530,7 +1514,7 @@ mod tests {
     }
 
     #[test]
-    fn rendered_preset_grid_is_4x2_with_disjoint_cards() {
+    fn rendered_preset_grid_renders_five_disjoint_cards() {
         let ctx = egui::Context::default();
         configure_vietnamese_fonts(&ctx);
         let theme = BongTheme::from_preset(ThemePreset::BongWarm);
@@ -1558,6 +1542,6 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(cards.len(), 8);
+        assert_eq!(cards.len(), 5);
     }
 }

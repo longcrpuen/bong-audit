@@ -11,7 +11,6 @@ use crate::ui::classic::preset::PresetId;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::vector::{self, IconKey};
 use crate::ui::color::lerp_color;
-use crate::ui::fonts::medium;
 
 const DEFAULT_UNLIKE_MS: f64 = 600.0;
 const UNLIKE_RETURN_SECS: f64 = 0.22;
@@ -63,8 +62,36 @@ pub fn paint_play_icon(painter: &Painter, center: Pos2, size: f32, color: Color3
     vector::paint_icon(painter, IconKey::Play, center, size * 1.15, color);
 }
 
-pub fn paint_pause_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    vector::paint_icon(painter, IconKey::Pause, center, size * 1.15, color);
+/// Bold rounded vertical pause bars for the Player Bar (`height = 2 * radius`).
+pub fn paint_pause_bars(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
+    let w = (radius * 0.52).max(2.6);
+    let dx = radius * 0.48;
+    let cr = CornerRadius::same((w * 0.28).round().clamp(1.0, 255.0) as u8);
+    for sign in [-1.0_f32, 1.0_f32] {
+        let r = Rect::from_center_size(
+            pos2(center.x + sign * dx, center.y),
+            vec2(w, radius * 2.0),
+        );
+        painter.rect_filled(r, cr, color);
+    }
+}
+
+/// Crisp optically centered right-pointing triangle for the Player Bar (`height = 2 * radius`).
+pub fn paint_play_triangle(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
+    let pts = vec![
+        pos2(center.x - radius * 0.62, center.y - radius),
+        pos2(center.x - radius * 0.62, center.y + radius),
+        pos2(center.x + radius * 0.96, center.y),
+    ];
+    painter.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
+}
+
+pub fn paint_lucide_play_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    vector::paint_icon(painter, IconKey::PlayOutline, center, size, color);
+}
+
+pub fn paint_lucide_pause_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    vector::paint_icon(painter, IconKey::PauseOutline, center, size, color);
 }
 
 pub fn paint_prev_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
@@ -209,7 +236,11 @@ pub fn paint_back_arrow_icon(painter: &Painter, center: Pos2, size: f32, color: 
 }
 
 pub fn paint_reload_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    vector::paint_icon(painter, IconKey::Reload, center, size * 1.1, color);
+    vector::paint_icon(painter, IconKey::Reload, center, size, color);
+}
+
+pub fn paint_trash_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    vector::paint_icon(painter, IconKey::Trash, center, size, color);
 }
 
 pub fn paint_sparkle_radio_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
@@ -280,6 +311,7 @@ pub fn icon_only_button(
 #[allow(clippy::too_many_arguments)]
 pub fn pill_icon_button(
     ui: &mut Ui,
+    theme: &BongTheme,
     label: &str,
     font_size: f32,
     bg: Color32,
@@ -290,7 +322,7 @@ pub fn pill_icon_button(
 ) -> Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), medium(font_size), fg);
+        .layout_no_wrap(label.to_owned(), theme.medium(font_size), fg);
     let pad_x = 13.0_f32;
     let gap = 7.0_f32;
     let total_w = pad_x * 2.0 + icon_size + gap + galley.size().x;
@@ -337,7 +369,7 @@ pub fn render_unlike_hold_hint(ctx: &egui::Context, theme: &BongTheme) {
     let fade = (remaining / 0.25).clamp(0.0, 1.0);
     let layer = egui::LayerId::new(Order::Tooltip, Id::new("bong_unlike_hold_tooltip"));
     let painter = ctx.layer_painter(layer);
-    let font = medium(11.5);
+    let font = theme.medium(11.5);
     let fg = theme.on_surface.gamma_multiply(fade);
     let bg = theme.surface_container_highest.gamma_multiply(fade);
     let galley = painter.layout_no_wrap(UNLIKE_HINT_TEXT.to_owned(), font, fg);
