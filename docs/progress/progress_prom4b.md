@@ -30,6 +30,7 @@
 
 ## Execution Log
 
+- **Implementation Commit**: `bd2241e` (`feat/wave4a-preset-engine-fonts`)
 - **Tests**: `cargo test --quiet` — `61 + 89 = 150 passed, 0 failed` (0 compiler warnings).
 - **Clippy**: `cargo clippy --all-targets -- -D warnings` — `PASS (0 warnings)`.
 - **Release binary**: `target\release\bong.exe` = `11,938,304` bytes (`11.39 MiB`, limit `<= 12 MiB`). Existing running `bong.exe` (PID `10132`) was preserved by renaming to `target\release\bong.prev.exe` prior to linking.
