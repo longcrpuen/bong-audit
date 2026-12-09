@@ -45,6 +45,11 @@ impl ThemePreset {
     }
 }
 
+pub const TEXT: Color32 = Color32::from_rgb(242, 240, 245);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(178, 172, 186);
+pub const TEXT_FAINT: Color32 = Color32::from_rgb(130, 124, 140);
+pub const ACTIVE_TITLE_WARM: Color32 = Color32::from_rgb(255, 176, 133);
+
 /// Material 3 Expressive strict tonal elevation palette.
 #[derive(Debug, Clone, Copy)]
 pub struct BongTheme {
@@ -62,6 +67,8 @@ pub struct BongTheme {
     pub on_secondary_container: Color32,
     pub on_surface: Color32,
     pub on_surface_variant: Color32,
+    pub text_faint: Color32,
+    pub active_title: Color32,
     pub error: Color32,
     pub error_container: Color32,
 }
@@ -81,9 +88,11 @@ impl BongTheme {
                 primary_container: Color32::from_rgb(0x54, 0x29, 0x0E),
                 on_primary_container: Color32::from_rgb(0xFF, 0xDC, 0xC6),
                 secondary_container: Color32::from_rgb(0x38, 0x2F, 0x28),
-                on_secondary_container: Color32::from_rgb(0xF3, 0xEC, 0xE6),
-                on_surface: Color32::from_rgb(0xF3, 0xEC, 0xE6),
-                on_surface_variant: Color32::from_rgb(0xB8, 0xAC, 0xA2),
+                on_secondary_container: TEXT,
+                on_surface: TEXT,
+                on_surface_variant: TEXT_DIM,
+                text_faint: TEXT_FAINT,
+                active_title: ACTIVE_TITLE_WARM,
                 error: Color32::from_rgb(0xF2, 0xB8, 0xB5),
                 error_container: Color32::from_rgb(0x5E, 0x1F, 0x1D),
             },
@@ -99,9 +108,11 @@ impl BongTheme {
                 primary_container: Color32::from_rgb(0x29, 0x46, 0x77),
                 on_primary_container: Color32::from_rgb(0xD8, 0xE2, 0xFF),
                 secondary_container: Color32::from_rgb(0x3C, 0x46, 0x59),
-                on_secondary_container: Color32::from_rgb(0xDA, 0xE2, 0xF9),
-                on_surface: Color32::from_rgb(0xE2, 0xE2, 0xE9),
-                on_surface_variant: Color32::from_rgb(0xC4, 0xC6, 0xD0),
+                on_secondary_container: TEXT,
+                on_surface: TEXT,
+                on_surface_variant: TEXT_DIM,
+                text_faint: TEXT_FAINT,
+                active_title: Color32::from_rgb(0xC4, 0xD7, 0xFF),
                 error: Color32::from_rgb(0xFF, 0xB4, 0xAB),
                 error_container: Color32::from_rgb(0x93, 0x00, 0x0A),
             },
@@ -131,9 +142,23 @@ impl BongTheme {
             on_secondary_container: hct_tone_color(hue, secondary_chroma * 0.85, 89.0),
             on_surface: hct_tone_color(hue, neutral_chroma * 0.6, 92.0),
             on_surface_variant: hct_tone_color(hue, neutral_chroma * 0.85, 80.0),
+            text_faint: hct_tone_color(hue, neutral_chroma * 0.75, 62.0),
+            active_title: hct_tone_color(hue, accent_chroma, 83.0),
             error: Color32::from_rgb(0xFF, 0xB4, 0xAB),
             error_container: Color32::from_rgb(0x78, 0x1D, 0x1D),
         }
+    }
+
+    /// High-contrast light warm/cover accent for the active playing row title (`>= 4.5:1` WCAG
+    /// contrast over `white(0.07)` blended onto `#0F0E0D`).
+    pub fn active_row_title_color(&self, cover_accent: Option<Color32>) -> Color32 {
+        if let Some(acc) = cover_accent {
+            let (hue, chroma, _) = rgb_to_hct(acc.r(), acc.g(), acc.b());
+            if chroma >= 12.0 {
+                return hct_tone_color(hue, chroma.clamp(32.0, 68.0), 82.0);
+            }
+        }
+        self.active_title
     }
 
     pub fn surface_fill_alpha(&self) -> u8 {
@@ -289,6 +314,10 @@ impl BongTheme {
 
 pub fn display_font_id(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("display".into()))
+}
+
+pub fn semibold_font_id(size: f32) -> FontId {
+    display_font_id(size)
 }
 
 pub fn ease_out_cubic(t: f32) -> f32 {
@@ -809,7 +838,31 @@ mod tests {
             assert_eq!(style.visuals.widgets.inactive.fg_stroke.color, crisp_white);
             assert_eq!(style.visuals.widgets.hovered.fg_stroke.color, crisp_white);
             assert_eq!(style.visuals.widgets.active.fg_stroke.color, crisp_white);
+
+            let white_pill = Color32::from_white_alpha((0.07 * 255.0) as u8);
+            let base_bg = Color32::from_rgb(0x0F, 0x0E, 0x0D);
+            let inv_a = 1.0 - f32::from(white_pill.a()) / 255.0;
+            let bg_lum = relative_luminance(white_pill) + relative_luminance(base_bg) * inv_a;
+            let contrast_vs_active_row = |fg: Color32| {
+                let l_fg = relative_luminance(fg);
+                (l_fg.max(bg_lum) + 0.05) / (l_fg.min(bg_lum) + 0.05)
+            };
+            assert!(
+                contrast_vs_active_row(theme.active_row_title_color(None)) >= 4.5,
+                "active row title accent must have >= 4.5:1 contrast on white(0.07) over #0F0E0D"
+            );
+            assert!(
+                contrast_vs_active_row(
+                    theme.active_row_title_color(Some(Color32::from_rgb(40, 20, 10))),
+                ) >= 4.5,
+                "dynamically lightened dark cover accent must maintain >= 4.5:1 contrast"
+            );
         }
+        let warm = BongTheme::from_preset(ThemePreset::BongWarm);
+        assert_eq!(warm.on_surface, Color32::from_rgb(242, 240, 245));
+        assert_eq!(warm.on_surface_variant, Color32::from_rgb(178, 172, 186));
+        assert_eq!(warm.text_faint, Color32::from_rgb(130, 124, 140));
+        assert_eq!(warm.active_title, Color32::from_rgb(255, 176, 133));
     }
 
     #[test]

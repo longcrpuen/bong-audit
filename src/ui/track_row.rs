@@ -11,12 +11,15 @@ use crate::ui::arrive;
 use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb};
 use crate::ui::format_duration_ms;
 use crate::ui::icons::{self, HeartAction};
-use crate::ui::theme::BongTheme;
+use crate::ui::theme::{BongTheme, anim_bool_timed, semibold_font_id};
 use crate::ui::LibrarySubTab;
 
 const ROW_MENU_MEMORY_KEY: &str = "bong_track_row_menu";
-pub(crate) const TRACK_ROW_HEIGHT: f32 = 54.0;
-pub(crate) const TRACK_ROW_GAP: f32 = 6.0;
+pub(crate) const TRACK_ROW_HEIGHT: f32 = 56.0;
+pub(crate) const TRACK_ROW_GAP: f32 = 4.0;
+pub(crate) const TRACK_THUMB_PX: f32 = 40.0;
+pub(crate) const TRACK_THUMB_RADIUS: u8 = 6;
+pub const ROW_PILL_RADIUS: u8 = 14;
 
 #[derive(Debug, Default)]
 pub struct ViewsActions {
@@ -339,7 +342,66 @@ pub fn render_track_context_menu_button(
 }
 
 pub(crate) fn row_pill_rect(row_rect: Rect) -> Rect {
-    row_rect.shrink2(vec2(0.0, 3.0))
+    row_rect
+}
+
+/// Computes `ytm-rs` 1:1 row background pill color:
+/// - Rest (`!is_current && hover_t <= 0.0`): `None` (100% `Color32::TRANSPARENT`).
+/// - Non-active hover: `Color32::from_white_alpha((0.07 * hover_t * 255.0) as u8)`.
+/// - Active playing row: `Color32::from_white_alpha(((0.07 + 0.05 * hover_t) * 255.0) as u8)`.
+pub fn row_pill_fill(is_current: bool, hover_t: f32) -> Option<Color32> {
+    let hover_t = hover_t.clamp(0.0, 1.0);
+    if is_current {
+        let a = ((0.07 + 0.05 * hover_t) * 255.0) as u8;
+        Some(Color32::from_white_alpha(a))
+    } else if hover_t > 0.0 {
+        let a = (0.07 * hover_t * 255.0) as u8;
+        (a > 0).then_some(Color32::from_white_alpha(a))
+    } else {
+        None
+    }
+}
+
+/// Paints `ytm-rs` 1:1 row thumbnail overlay:
+/// - Active row: `rgba(0, 0, 0, 0.45)` dim + 3-bar white equalizer on `art_rect.shrink(10.0)`.
+/// - Hovered inactive row: `rgba(0, 0, 0, 0.50)` dim + centered white play triangle (`r = 7.0`).
+pub(crate) fn paint_row_thumb_overlay(
+    ui: &egui::Ui,
+    eq_id: Id,
+    art_rect: Rect,
+    rounding: CornerRadius,
+    is_active: bool,
+    is_playing: bool,
+    hovered: bool,
+) {
+    let opacity = ui.opacity();
+    if is_active {
+        ui.painter().rect_filled(
+            art_rect,
+            rounding,
+            Color32::from_black_alpha(115).gamma_multiply(opacity),
+        );
+        let eq_rect = art_rect.shrink(10.0);
+        icons::paint_equalizer_bars(ui, eq_id, eq_rect, is_playing);
+    } else if hovered {
+        ui.painter().rect_filled(
+            art_rect,
+            rounding,
+            Color32::from_black_alpha(128).gamma_multiply(opacity),
+        );
+        let c = art_rect.center();
+        let r = 7.0_f32;
+        let pts = vec![
+            c + vec2(-r * 0.72, -r),
+            c + vec2(r * 0.96, 0.0),
+            c + vec2(-r * 0.72, r),
+        ];
+        ui.painter().add(egui::epaint::PathShape::convex_polygon(
+            pts,
+            Color32::WHITE.gamma_multiply(opacity),
+            Stroke::NONE,
+        ));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -371,30 +433,13 @@ fn render_track_row_core(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    // Active / Currently Playing row: clean pill-shaped translucent neutral/warm glass highlight
-    // (NOT opaque blue).
-    let bg = if is_active {
-        let alpha = if pointer_in { 26 } else { 18 };
-        Some(Color32::from_rgba_unmultiplied(
-            theme.on_surface.r(),
-            theme.on_surface.g(),
-            theme.on_surface.b(),
-            alpha,
-        ))
-    } else if pointer_in || menu_open {
-        Some(Color32::from_rgba_unmultiplied(
-            theme.on_surface.r(),
-            theme.on_surface.g(),
-            theme.on_surface.b(),
-            12,
-        ))
-    } else {
-        None
-    };
-    if let Some(fill) = bg {
-        let rounding = if is_active { 16 } else { 10 };
-        ui.painter()
-            .rect_filled(row_pill_rect(row_rect), CornerRadius::same(rounding), fill);
+    let hover_t = anim_bool_timed(ui.ctx(), base_id.with("hov"), pointer_in || menu_open, 0.12);
+    if let Some(fill) = row_pill_fill(is_active, hover_t) {
+        ui.painter().rect_filled(
+            row_pill_rect(row_rect),
+            CornerRadius::same(ROW_PILL_RADIUS),
+            fill.gamma_multiply(ui.opacity()),
+        );
     }
 
     let mut artist_clicked = false;
@@ -404,119 +449,171 @@ fn render_track_row_core(
     let mut like_clicked = false;
     let mut secondary_interacted = false;
 
-    let inner = row_rect.shrink2(vec2(10.0, 5.0));
+    let cy = row_rect.center().y;
+    let pad_x = 10.0_f32;
+    let thumb_rounding = CornerRadius::same(TRACK_THUMB_RADIUS);
+    let art_slot = Rect::from_min_size(
+        pos2(row_rect.left() + pad_x, cy - art_dim * 0.5),
+        vec2(art_dim, art_dim),
+    );
+    let mut art_rect = art_slot;
     ui.scope_builder(
         UiBuilder::new()
-            .max_rect(inner)
+            .max_rect(art_slot)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            let art_rect = paint_artwork_thumb(
+            art_rect = paint_artwork_thumb(
                 ui,
                 artwork,
                 artwork_url,
                 title.chars().next(),
                 vec2(art_dim, art_dim),
-                CornerRadius::same(8),
+                thumb_rounding,
                 theme,
             );
-            if is_active {
-                ui.painter().rect_filled(
-                    art_rect,
-                    CornerRadius::same(8),
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 132),
-                );
-                let eq_rect = art_rect.shrink(art_rect.width() * 0.24);
-                icons::paint_equalizer_bars(ui, base_id.with("eq"), eq_rect, is_playing);
-            } else if pointer_in {
-                paint_artwork_play_overlay(
-                    ui.painter(),
-                    art_rect,
-                    CornerRadius::same(8),
-                    (art_dim * 0.36).clamp(13.0, 18.0),
-                );
+        },
+    );
+    paint_row_thumb_overlay(
+        ui,
+        base_id.with("eq"),
+        art_rect,
+        thumb_rounding,
+        is_active,
+        is_playing,
+        pointer_in,
+    );
+
+    let right_controls_w = if show_duration { 118.0 } else { 66.0 };
+    let right_rect = Rect::from_min_max(
+        pos2(
+            (row_rect.right() - pad_x - right_controls_w).max(art_rect.right() + 14.0),
+            row_rect.top(),
+        ),
+        pos2(row_rect.right() - pad_x, row_rect.bottom()),
+    );
+
+    let text_x = art_rect.right() + 14.0;
+    let text_w = (right_rect.left() - text_x - 8.0).max(48.0);
+    let title_color = if is_active {
+        let cover_acc = artwork_url.and_then(|u| artwork.accent_color(u));
+        theme.active_row_title_color(cover_acc)
+    } else {
+        theme.on_surface
+    };
+
+    let mut title_job = egui::text::LayoutJob::simple_singleline(
+        title.to_owned(),
+        semibold_font_id(14.5),
+        title_color,
+    );
+    title_job.wrap = egui::text::TextWrapping {
+        max_width: text_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let title_galley = ui.painter().layout_job(title_job);
+    ui.painter()
+        .galley(pos2(text_x, cy - 18.0), title_galley, title_color);
+
+    let mut artist_job = egui::text::LayoutJob::simple_singleline(
+        artist.to_owned(),
+        egui::FontId::proportional(13.0),
+        theme.on_surface_variant,
+    );
+    artist_job.wrap = egui::text::TextWrapping {
+        max_width: text_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let artist_galley = ui.painter().layout_job(artist_job);
+    let artist_sz = vec2(
+        artist_galley.size().x.min(text_w).max(1.0),
+        artist_galley.size().y.max(15.0),
+    );
+    let artist_rect = Rect::from_min_size(pos2(text_x, cy + 2.0), artist_sz);
+    let artist_resp = ui.interact(artist_rect, base_id.with("artist"), Sense::click());
+    let artist_hovered = artist_resp.hovered();
+    if artist_hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let artist_fg = if artist_hovered {
+        theme.on_surface
+    } else {
+        theme.on_surface_variant
+    };
+    ui.painter()
+        .galley(pos2(text_x, cy + 2.0), artist_galley, artist_fg);
+    if artist_hovered {
+        let ul_y = (artist_rect.bottom() - 1.0).min(cy + 16.0);
+        ui.painter().line_segment(
+            [pos2(artist_rect.left(), ul_y), pos2(artist_rect.right(), ul_y)],
+            Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.75)),
+        );
+    }
+    if artist_resp.clicked() {
+        artist_clicked = true;
+        secondary_interacted = true;
+    } else if artist_hovered || artist_resp.is_pointer_button_down_on() {
+        secondary_interacted = true;
+    }
+
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(right_rect)
+            .layout(Layout::right_to_left(Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let (pn, enq, copy, _, menu_interacted) = render_track_context_menu_button(
+                ui,
+                theme,
+                menu_id,
+                pointer_in,
+                vec2(28.0, 28.0),
+                15.0,
+            );
+            play_next_clicked = pn;
+            enqueue_clicked = enq;
+            copy_url_clicked = copy;
+            if menu_interacted {
+                secondary_interacted = true;
             }
 
-            let right_controls_w = if show_duration { 130.0 } else { 72.0 };
-            let text_w = (inner.width() - art_dim - right_controls_w - 24.0).max(72.0);
-            ui.vertical(|ui| {
-                ui.set_max_width(text_w);
-                ui.spacing_mut().item_spacing.y = 2.0;
+            let show_heart = pointer_in || is_liked || menu_open;
+            if show_heart {
+                let (heart_act, heart_resp) = icons::borderless_heart_button(
+                    ui,
+                    heart_salt,
+                    is_liked,
+                    vec2(28.0, 28.0),
+                    18.0,
+                    theme,
+                );
+                if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {
+                    like_clicked = true;
+                }
+                if heart_resp.clicked()
+                    || heart_resp.is_pointer_button_down_on()
+                    || heart_resp.hovered()
+                {
+                    secondary_interacted = true;
+                }
+            } else {
+                ui.allocate_exact_size(vec2(28.0, 28.0), Sense::empty());
+            }
+
+            if show_duration {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(title)
-                            .strong()
-                            .size(13.5)
-                            .color(if is_active {
-                                theme.primary
-                            } else {
-                                theme.on_surface
-                            }),
+                        RichText::new(format_duration_ms(duration_ms))
+                            .monospace()
+                            .size(12.0)
+                            .color(theme.text_faint),
                     )
-                    .truncate()
                     .selectable(false),
                 );
-                let artist_resp = clickable_artist_label(ui, theme, artist, 12.0);
-                if artist_resp.clicked() {
-                    artist_clicked = true;
-                    secondary_interacted = true;
-                } else if artist_resp.hovered() || artist_resp.is_pointer_button_down_on() {
-                    secondary_interacted = true;
-                }
-            });
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let (pn, enq, copy, _, menu_interacted) = render_track_context_menu_button(
-                    ui,
-                    theme,
-                    menu_id,
-                    pointer_in,
-                    vec2(28.0, 28.0),
-                    15.0,
-                );
-                play_next_clicked = pn;
-                enqueue_clicked = enq;
-                copy_url_clicked = copy;
-                if menu_interacted {
-                    secondary_interacted = true;
-                }
-
-                let show_heart = pointer_in || is_liked || menu_open;
-                if show_heart {
-                    let (heart_act, heart_resp) = icons::borderless_heart_button(
-                        ui,
-                        heart_salt,
-                        is_liked,
-                        vec2(28.0, 28.0),
-                        18.0,
-                        theme,
-                    );
-                    if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {
-                        like_clicked = true;
-                    }
-                    if heart_resp.clicked()
-                        || heart_resp.is_pointer_button_down_on()
-                        || heart_resp.hovered()
-                    {
-                        secondary_interacted = true;
-                    }
-                } else {
-                    ui.allocate_exact_size(vec2(28.0, 28.0), Sense::empty());
-                }
-
-                if show_duration {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format_duration_ms(duration_ms))
-                                .monospace()
-                                .size(12.0)
-                                .color(theme.on_surface_variant),
-                        )
-                        .selectable(false),
-                    );
-                }
-            });
+            }
         },
     );
 
@@ -559,12 +656,12 @@ pub fn render_clickable_track_row(
         is_liked,
         row_w,
         TRACK_ROW_HEIGHT,
-        42.0,
+        TRACK_THUMB_PX,
         true,
     )
 }
 
-/// Compact borderless `56px` track tile (`46x46` artwork, hover play / animated EQ, borderless Heart,
+/// Compact borderless `56px` track tile (`40x40` artwork, hover play / animated EQ, borderless Heart,
 /// 3-dot menu, clickable artist) for multi-column grids like `Gợi ý theo vibe`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_compact_track_tile(
@@ -591,8 +688,8 @@ pub fn render_compact_track_tile(
         is_playing,
         is_liked,
         width,
-        56.0,
-        46.0,
+        TRACK_ROW_HEIGHT,
+        TRACK_THUMB_PX,
         false,
     )
 }
@@ -856,17 +953,109 @@ mod tests {
 
     #[test]
     fn adjacent_row_pills_never_overlap() {
-        const { assert!(TRACK_ROW_GAP >= 6.0) };
+        const { assert!(TRACK_ROW_HEIGHT == 56.0) };
+        const { assert!(TRACK_ROW_GAP == 4.0) };
         let stride = TRACK_ROW_HEIGHT + TRACK_ROW_GAP;
         let row_a = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, TRACK_ROW_HEIGHT));
         let row_b = Rect::from_min_size(pos2(0.0, stride), vec2(600.0, TRACK_ROW_HEIGHT));
         let pill_a = row_pill_rect(row_a);
         let pill_b = row_pill_rect(row_b);
         assert!(
-            pill_b.top() - pill_a.bottom() >= 12.0 - 1e-4,
-            "adjacent row pills must keep >=12px visual gap: a.bottom={} vs b.top={}",
+            pill_b.top() - pill_a.bottom() >= 4.0 - 1e-4,
+            "adjacent row pills must keep >=4px visual gap: a.bottom={} vs b.top={}",
             pill_a.bottom(),
             pill_b.top()
+        );
+    }
+
+    #[test]
+    fn track_row_rest_is_transparent_and_active_or_hovered_uses_white_alpha_14px_pill() {
+        assert_eq!(row_pill_fill(false, 0.0), None);
+        assert_eq!(
+            row_pill_fill(false, 1.0),
+            Some(Color32::from_white_alpha((0.07 * 255.0) as u8))
+        );
+        assert_eq!(
+            row_pill_fill(true, 0.0),
+            Some(Color32::from_white_alpha((0.07 * 255.0) as u8))
+        );
+        assert_eq!(
+            row_pill_fill(true, 1.0),
+            Some(Color32::from_white_alpha((0.12 * 255.0) as u8))
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 400.0));
+
+        // Frame with 1 inactive unhovered row + 1 active unhovered row (pointer offscreen).
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        let _ = render_clickable_track_row(
+                            ui,
+                            &theme,
+                            &mut artwork,
+                            "rest_row",
+                            "Resting Track",
+                            "Artist A",
+                            180_000,
+                            None,
+                            false,
+                            false,
+                            false,
+                        );
+                        ui.add_space(TRACK_ROW_GAP);
+                        let _ = render_clickable_track_row(
+                            ui,
+                            &theme,
+                            &mut artwork,
+                            "active_row",
+                            "Active Track",
+                            "Artist B",
+                            200_000,
+                            None,
+                            true,
+                            false,
+                            false,
+                        );
+                    });
+            },
+        );
+
+        let pill_rects: Vec<&egui::epaint::RectShape> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if r.corner_radius == CornerRadius::same(ROW_PILL_RADIUS)
+                        && r.rect.width() > 400.0 =>
+                {
+                    Some(r)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pill_rects.len(),
+            1,
+            "resting row must stay 100% transparent; only active row may emit a 14px pill rect"
+        );
+        assert_eq!(
+            pill_rects[0].fill,
+            Color32::from_white_alpha((0.07 * 255.0) as u8)
         );
     }
 }

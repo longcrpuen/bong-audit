@@ -5,8 +5,8 @@ use bong::audio::AudioState;
 use bong::models::{RepeatMode, Track};
 use egui::epaint::PathShape;
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, Sense, Stroke,
-    UiBuilder, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, Layout, Rect, RichText, Sense, Stroke, UiBuilder,
+    pos2, vec2,
 };
 
 use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb};
@@ -605,6 +605,7 @@ pub fn render_player_bar(
                 actions.prev = true;
             }
 
+            let buffering = state.is_buffering || state.loading_track.is_some();
             let play_size = vec2(40.0, 40.0);
             let (play_rect, play_resp) = ui.allocate_exact_size(
                 play_size,
@@ -622,13 +623,27 @@ pub fn render_player_bar(
                     Color32::from_white_alpha(24),
                 );
             }
-            let fg = if has_track {
+            let fg = if has_track || buffering {
                 Color32::WHITE
             } else {
                 theme.on_surface_variant
             };
             let c = play_resp.rect.center();
-            if state.is_playing {
+            if buffering {
+                let angle = ui.input(|i| i.time) as f32 * 6.0;
+                let radius = 9.0_f32;
+                let pts: Vec<egui::Pos2> = (0..=20)
+                    .map(|i| {
+                        let a = angle + i as f32 * 0.22;
+                        c + vec2(a.cos() * radius, a.sin() * radius)
+                    })
+                    .collect();
+                ui.painter().add(PathShape::line(
+                    pts,
+                    egui::epaint::PathStroke::new(2.5_f32, fg),
+                ));
+                ui.ctx().request_repaint_after(Duration::from_millis(33));
+            } else if state.is_playing {
                 icons::paint_pause_icon(ui.painter(), c, 20.0, fg);
             } else {
                 icons::paint_play_icon(ui.painter(), c, 20.0, fg);
@@ -833,10 +848,6 @@ pub fn render_player_bar(
                 }
             }
 
-            if state.is_buffering || state.loading_track.is_some() {
-                draw_status_pill(ui, theme, "Đang tải", theme.primary);
-            }
-
             let cur_ms = if has_track { display_ms } else { 0 };
             ui.label(
                 RichText::new(format!(
@@ -913,17 +924,6 @@ fn draw_circle_transport_btn(
         );
     }
     resp
-}
-
-fn draw_status_pill(ui: &mut egui::Ui, theme: &BongTheme, text: &str, color: Color32) {
-    Frame::new()
-        .fill(theme.secondary_container)
-        .corner_radius(CornerRadius::same(10))
-        .stroke(Stroke::NONE)
-        .inner_margin(Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).monospace().size(11.0).color(color));
-        });
 }
 
 #[cfg(test)]
@@ -1326,6 +1326,122 @@ mod tests {
         assert!(
             !play_act.toggle_now_playing,
             "clicking Play/Pause must not trigger background Now Playing toggle"
+        );
+    }
+
+    #[test]
+    fn player_bar_buffering_renders_inline_play_arc_without_status_pill_and_settles_to_zero_hz() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        theme.apply(&ctx);
+
+        let mut state = sample_audio_state();
+        state.is_playing = false;
+        state.is_buffering = true;
+        let liked = HashSet::new();
+        let mut mascot_slots = MascotSlots::default();
+        let mut latch = SeekLatchState::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+
+        let buf_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.5),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::bottom("test_buf_bar")
+                    .exact_height(PLAYER_BAR_HEIGHT)
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let _ = render_player_bar(
+                            ui,
+                            &theme,
+                            &state,
+                            &liked,
+                            &mut artwork,
+                            false,
+                            false,
+                            200.0,
+                            &mut mascot_slots,
+                            &mut latch,
+                        );
+                    });
+            },
+        );
+
+        let has_dang_tai_text = buf_out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Text(t) => t.galley.job.text.contains("Đang tải"),
+            _ => false,
+        });
+        assert!(
+            !has_dang_tai_text,
+            "Player Bar must never render a 'Đang tải' status pill"
+        );
+
+        let arc_shape = buf_out.shapes.iter().find_map(|cs| match &cs.shape {
+            egui::Shape::Path(p)
+                if !p.closed && p.points.len() == 21 && (p.stroke.width - 2.5).abs() < 1e-3 =>
+            {
+                Some(p)
+            }
+            _ => None,
+        });
+        assert!(
+            arc_shape.is_some(),
+            "buffering Play/Pause button must emit the 20-segment (21-point) stroke=2.5 open arc"
+        );
+        assert!(
+            buf_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                <= std::time::Duration::from_millis(33),
+            "buffering arc must request ~33ms repaint"
+        );
+
+        // Clearing `is_buffering` restores paused Play icon and 0 Hz idle repaint.
+        state.is_buffering = false;
+        let idle_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::bottom("test_buf_bar")
+                    .exact_height(PLAYER_BAR_HEIGHT)
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let _ = render_player_bar(
+                            ui,
+                            &theme,
+                            &state,
+                            &liked,
+                            &mut artwork,
+                            false,
+                            false,
+                            200.0,
+                            &mut mascot_slots,
+                            &mut latch,
+                        );
+                    });
+            },
+        );
+        let still_has_arc = idle_out.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                egui::Shape::Path(p) if !p.closed && p.points.len() == 21
+            )
+        });
+        assert!(!still_has_arc, "buffering arc must disappear once buffering finishes");
+        assert_eq!(
+            idle_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::MAX,
+            "paused non-buffering Player Bar must settle to 0 Hz idle"
         );
     }
 }

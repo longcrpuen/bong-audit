@@ -18,6 +18,7 @@ pub const TOP_BAR_HEIGHT: f32 = 58.0;
 pub const TOP_FADE_BAND_H: f32 = 18.0;
 pub const NOTCH_FILL: Color32 = Color32::from_black_alpha(107);
 const NOTCH_H: f32 = 32.0;
+pub const NOTCH_HEIGHT: f32 = NOTCH_H;
 const NOTCH_BTN_W: f32 = 30.0;
 const NOTCH_BTN_H: f32 = 24.0;
 const NOTCH_TOP: f32 = 3.0;
@@ -272,7 +273,15 @@ pub fn render_top_bar(
         )
         .show(ctx, |ui| {
             let panel_rect = ui.max_rect();
-            let content_right = (notch_body.left() - NOTCH_FLARE - 16.0).max(panel_rect.left());
+            let notch_clearance_right = notch_body.left() - NOTCH_FLARE - 16.0;
+            let docked_right_limit = if panel_rect.right() < screen.right() - 1.0 {
+                panel_rect.right() - 12.0
+            } else {
+                notch_clearance_right
+            };
+            let content_right = docked_right_limit
+                .min(notch_clearance_right)
+                .max(panel_rect.left());
             let content_rect = Rect::from_min_max(
                 panel_rect.min,
                 pos2(content_right, panel_rect.bottom()),
@@ -335,7 +344,12 @@ pub fn render_top_bar(
                     let brand_right = title_rect.right();
                     let left_edge = (screen.left() + 216.0).max(brand_right + 16.0);
                     let right_edge = content_rect.right();
-                    let (search_x, search_w) = search_box_layout(screen, left_edge, right_edge);
+                    let search_domain = Rect::from_min_max(
+                        pos2(screen.left(), screen.top()),
+                        pos2(panel_rect.right(), screen.bottom()),
+                    );
+                    let (search_x, search_w) =
+                        search_box_layout(search_domain, left_edge, right_edge);
 
                     if search_x > brand_right + 4.0 {
                         let drag_left_rect = Rect::from_min_max(
@@ -389,10 +403,12 @@ pub fn render_top_bar(
             );
 
             // Window-drag strip directly beneath the 32px top-right notch inside the 58px header.
-            if panel_rect.bottom() > notch_body.bottom() + 1.0 {
+            let under_right = panel_rect.right();
+            let under_left = content_right.min(under_right);
+            if panel_rect.bottom() > notch_body.bottom() + 1.0 && under_right > under_left + 1.0 {
                 let under_notch = Rect::from_min_max(
-                    pos2(content_right, notch_body.bottom()),
-                    pos2(screen.right(), panel_rect.bottom()),
+                    pos2(under_left, notch_body.bottom()),
+                    pos2(under_right, panel_rect.bottom()),
                 );
                 let drag_under = ui.interact(
                     under_notch,

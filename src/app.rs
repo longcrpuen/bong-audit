@@ -30,8 +30,8 @@ use crate::ui::search_bar::{
 };
 use crate::ui::settings_view::render_settings_view;
 use crate::ui::shell::{
-    TOP_BAR_HEIGHT, TOP_FADE_BAND_H, handle_edge_resize_hit_targets, render_nav_rail,
-    render_top_bar, top_fade_alpha, top_fade_band_mesh,
+    TOP_FADE_BAND_H, handle_edge_resize_hit_targets, render_nav_rail, render_top_bar,
+    top_fade_alpha, top_fade_band_mesh,
 };
 use crate::ui::theme::{BongTheme, ThemePreset, WallpaperBackdrop};
 use crate::ui::views::{
@@ -1672,6 +1672,53 @@ impl BongApp {
         let mut win_actions = WindowActions::default();
         self.mascot_slots = MascotSlots::default();
 
+        // 1) Render Bottom Player Bar FIRST so it spans 100% of `ctx.screen_rect().width()` edge-to-edge.
+        let queue_btn_active = if self.now_playing_open {
+            self.np_queue_open
+        } else {
+            self.queue_drawer_open
+        };
+        let player_actions = egui::TopBottomPanel::bottom("bong_player_bar")
+            .exact_height(PLAYER_BAR_HEIGHT)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                render_player_bar(
+                    ui,
+                    &self.theme,
+                    &state,
+                    &self.liked_ids,
+                    &mut self.artwork,
+                    queue_btn_active,
+                    self.now_playing_open,
+                    self.rail_width,
+                    &mut self.mascot_slots,
+                    &mut self.seek_latch,
+                )
+            })
+            .inner;
+        self.apply_player_actions(ctx, &state, player_actions);
+
+        // 2) Render full-height Side Queue Drawer BEFORE Top Bar, Nav Rail, and CentralPanel so it
+        // spans continuously from `y = 0.0` (`screen.top()`) down to the top edge of the Player Bar.
+        let side_queue_open = self.queue_drawer_open && !self.now_playing_open;
+        let (queue_actions, queue_close, queue_anim) = render_queue_drawer(
+            ctx,
+            &self.theme,
+            &state,
+            &mut self.artwork,
+            side_queue_open,
+            PLAYER_BAR_HEIGHT,
+            &mut win_actions,
+        );
+        self.queue_drawer_animating = queue_anim;
+        if queue_close {
+            self.queue_drawer_open = false;
+            ctx.request_repaint();
+        }
+        self.apply_views_actions(ctx, &state, queue_actions);
+
+        // 3) Render Top Bar (Search Bar + `Order::Foreground` top-right `— □ ×` notch).
         let prev_rail_expanded = self.rail_expanded;
         let (search_action, debounce_repaint, go_home, _hamburger_animating) = render_top_bar(
             ctx,
@@ -1709,34 +1756,6 @@ impl BongApp {
         if let SearchBarAction::SubmitQuery(q) = search_action {
             self.submit_query(ctx, &q, false);
         }
-
-        // Render Bottom Player Bar BEFORE SidePanel and CentralPanel so it always spans
-        // 100% of `ctx.screen_rect().width()` edge-to-edge (`ytm-rs` parity).
-        let queue_btn_active = if self.now_playing_open {
-            self.np_queue_open
-        } else {
-            self.queue_drawer_open
-        };
-        let player_actions = egui::TopBottomPanel::bottom("bong_player_bar")
-            .exact_height(PLAYER_BAR_HEIGHT)
-            .show_separator_line(false)
-            .frame(egui::Frame::NONE)
-            .show(ctx, |ui| {
-                render_player_bar(
-                    ui,
-                    &self.theme,
-                    &state,
-                    &self.liked_ids,
-                    &mut self.artwork,
-                    queue_btn_active,
-                    self.now_playing_open,
-                    self.rail_width,
-                    &mut self.mascot_slots,
-                    &mut self.seek_latch,
-                )
-            })
-            .inner;
-        self.apply_player_actions(ctx, &state, player_actions);
 
         if let Some(dest) = render_nav_rail(ctx, &self.theme, self.rail_width, &mut self.nav) {
             self.now_playing_open = false;
@@ -1901,23 +1920,6 @@ impl BongApp {
             ctx.request_repaint();
         }
         self.apply_views_actions(ctx, &state, np_actions);
-
-        let side_queue_open = self.queue_drawer_open && !self.now_playing_open;
-        let (queue_actions, queue_close, queue_anim) = render_queue_drawer(
-            ctx,
-            &self.theme,
-            &state,
-            &mut self.artwork,
-            side_queue_open,
-            TOP_BAR_HEIGHT,
-            PLAYER_BAR_HEIGHT,
-        );
-        self.queue_drawer_animating = queue_anim;
-        if queue_close {
-            self.queue_drawer_open = false;
-            ctx.request_repaint();
-        }
-        self.apply_views_actions(ctx, &state, queue_actions);
 
         if let Some(ToastUndoAction::RestoreLike { track, was_liked }) =
             render_toast(ctx, &self.theme, &mut self.toast, PLAYER_BAR_HEIGHT, now)
@@ -2618,14 +2620,15 @@ mod tests {
                 })
                 .inner;
             assert!(!p_actions.toggle_queue_drawer);
+            let mut test_win = WindowActions::default();
             let (q_actions, _, _) = render_queue_drawer(
                 ctx,
                 &theme,
                 &state,
                 &mut artwork,
                 true,
-                TOP_BAR_HEIGHT,
                 PLAYER_BAR_HEIGHT,
+                &mut test_win,
             );
             assert!(!q_actions.clear_queue);
         });
