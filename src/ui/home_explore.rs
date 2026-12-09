@@ -7,7 +7,7 @@ use egui::{
     UiBuilder, pos2, vec2,
 };
 
-use crate::ui::{NavDestination, PAGE_CONTENT_MARGIN};
+use crate::ui::NavDestination;
 use crate::ui::arrive;
 use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb, paint_avatar};
 use crate::ui::icons;
@@ -98,7 +98,7 @@ pub fn render_home_view(
 
     let scroll_out = scroll.show(ui, |ui| {
         Frame::NONE
-            .inner_margin(PAGE_CONTENT_MARGIN)
+            .inner_margin(theme.content_margin())
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
@@ -268,10 +268,25 @@ pub fn render_home_view(
                 ui.add_space(4.0);
             }
         }
+                let bottom_sp = theme.page_bottom_spacer();
+                if bottom_sp > 0.0 {
+                    ui.add_space(bottom_sp);
+                }
             });
     });
 
     (actions, scroll_out.state.offset.y)
+}
+
+/// Returns `(card_fill, title_color, artist_color)` for active playing/hovered square cards
+/// with neutral translucent surfaces and >= 7:1 primary text contrast in both Dark & Light modes.
+pub fn active_card_colors(theme: &BongTheme) -> (Color32, Color32, Color32) {
+    let fill = if theme.is_light {
+        Color32::from_black_alpha(15)
+    } else {
+        Color32::from_white_alpha(20)
+    };
+    (fill, theme.on_surface, theme.on_surface_variant)
 }
 
 /// Reusable square-cover card (`156x216`, `144x144` artwork, generous bottom text padding so
@@ -306,21 +321,23 @@ pub fn render_square_track_card(
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
 
-            let fill = if is_active {
-                Some(Color32::from_rgba_unmultiplied(
-                    theme.on_surface.r(),
-                    theme.on_surface.g(),
-                    theme.on_surface.b(),
-                    20,
-                ))
-            } else if pointer_in {
-                Some(theme.surface_container)
+            let (active_fill, active_title_col, _) = active_card_colors(theme);
+            let fill = if is_active || pointer_in {
+                Some(active_fill)
             } else {
                 None
             };
             if let Some(bg) = fill {
                 ui.painter()
                     .rect_filled(card_rect, CornerRadius::same(theme.classic.card_radius), bg);
+            }
+            if is_active {
+                ui.painter().rect_stroke(
+                    card_rect,
+                    CornerRadius::same(theme.classic.card_radius),
+                    Stroke::new(1.0_f32, theme.primary.gamma_multiply(0.55)),
+                    egui::StrokeKind::Inside,
+                );
             }
 
             let mut artist_interacted = false;
@@ -368,7 +385,7 @@ pub fn render_square_track_card(
                             RichText::new(title)
                                 .font(medium(13.0))
                                 .color(if is_active {
-                                    theme.primary
+                                    active_title_col
                                 } else {
                                     theme.on_surface
                                 }),
@@ -420,7 +437,7 @@ pub fn render_explore_view(
 
     let scroll_out = scroll.show(ui, |ui| {
         Frame::NONE
-            .inner_margin(PAGE_CONTENT_MARGIN)
+            .inner_margin(theme.content_margin())
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let chips_shelf_id = "explore_vibe_chips_shelf";
@@ -605,6 +622,10 @@ pub fn render_explore_view(
                 &mut actions,
             );
         }
+                let bottom_sp = theme.page_bottom_spacer();
+                if bottom_sp > 0.0 {
+                    ui.add_space(bottom_sp);
+                }
             });
     });
 
@@ -634,7 +655,7 @@ pub fn render_artist_view(
 
     let scroll_out = scroll.show(ui, |ui| {
         Frame::NONE
-            .inner_margin(PAGE_CONTENT_MARGIN)
+            .inner_margin(theme.content_margin())
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -798,6 +819,10 @@ pub fn render_artist_view(
                 &mut actions,
             );
         }
+                let bottom_sp = theme.page_bottom_spacer();
+                if bottom_sp > 0.0 {
+                    ui.add_space(bottom_sp);
+                }
             });
     });
 
@@ -1023,5 +1048,58 @@ mod tests {
             "artist header card must stay compact (136..=148px), got {}",
             hdr_rect.height()
         );
+    }
+
+    #[test]
+    fn active_playing_card_maintains_at_least_7_to_1_title_contrast_in_dark_and_light() {
+        use crate::ui::preset::{AppearanceConfig, PresetId, ThemeMode};
+        let srgb_lum = |c: u8| {
+            let v = f32::from(c) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let rel_lum = |col: Color32| {
+            0.2126 * srgb_lum(col.r()) + 0.7152 * srgb_lum(col.g()) + 0.0722 * srgb_lum(col.b())
+        };
+        let blend_over = |fg: Color32, bg: Color32| {
+            let a = f32::from(fg.a()) / 255.0;
+            let inv = 1.0 - a;
+            Color32::from_rgb(
+                (f32::from(fg.r()) * a + f32::from(bg.r()) * inv).round() as u8,
+                (f32::from(fg.g()) * a + f32::from(bg.g()) * inv).round() as u8,
+                (f32::from(fg.b()) * a + f32::from(bg.b()) * inv).round() as u8,
+            )
+        };
+        let contrast = |fg: Color32, bg: Color32| {
+            let l1 = rel_lum(fg);
+            let l2 = rel_lum(bg);
+            (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+        };
+
+        for preset_id in PresetId::ALL {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                let cfg = AppearanceConfig {
+                    preset: preset_id,
+                    theme_mode: mode,
+                    ..Default::default()
+                };
+                let theme = BongTheme::from_appearance(&cfg, None, Color32::WHITE, false);
+                let (card_fill, title_col, artist_col) = active_card_colors(&theme);
+                let effective_bg = blend_over(card_fill, theme.surface);
+                let title_c = contrast(title_col, effective_bg);
+                let artist_c = contrast(artist_col, effective_bg);
+                assert!(
+                    title_c >= 7.0,
+                    "{preset_id:?} {mode:?}: active card title contrast {title_c:.2} < 7.0"
+                );
+                assert!(
+                    artist_c >= 4.5,
+                    "{preset_id:?} {mode:?}: active card artist contrast {artist_c:.2} < 4.5"
+                );
+            }
+        }
     }
 }

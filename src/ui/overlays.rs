@@ -5,7 +5,7 @@ use bong::audio::AudioState;
 use bong::models::Track;
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Mesh, Order, Pos2,
-    Rect, RichText, Sense, Shape, Stroke, UiBuilder, Vec2, pos2, vec2,
+    Rect, RichText, Sense, Shape, Stroke, StrokeKind, UiBuilder, Vec2, pos2, vec2,
 };
 
 use crate::ui::WindowActions;
@@ -29,10 +29,10 @@ use crate::ui::track_row::{
 const TOAST_DURATION: Duration = Duration::from_millis(4500);
 const QUEUE_DRAWER_W: f32 = 340.0;
 const QUEUE_DRAWER_DOCK_MIN_W: f32 = 1000.0;
-const QUEUE_DRAWER_ANIM_SECS: f32 = 0.25;
+const QUEUE_DRAWER_ANIM_SECS: f32 = 0.30;
 const NOW_PLAYING_ANIM_SECS: f32 = 0.28;
 pub const NOW_PLAYING_PANEL_ANIM_SECS: f32 = 0.6;
-pub const NOW_PLAYING_CROSSFADE_SECS: f32 = 0.45;
+pub const NOW_PLAYING_CROSSFADE_SECS: f32 = 0.55;
 const NOW_PLAYING_TOP_STRIP_H: f32 = 44.0;
 
 /// Computes `ytm-rs` Now Playing right `"Tiếp theo"` column visibility (`0.0..=1.0`) from linear `p`.
@@ -58,18 +58,14 @@ pub fn np_panel_visibility(p: f32, np_queue_open: bool) -> f32 {
     }
 }
 
-pub fn ease_in_out(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// Tracks previous track accent & cover art so Now Playing crossfades smoothly over `0.45s`
-/// whenever the active track ID changes, settling to `0 Hz` once `blend >= 1.0`.
+/// Tracks previous track accent & cover art so Now Playing crossfades smoothly over `0.55s`
+/// (including first track start from neutral background) and settles to `0 Hz` once `blend >= 1.0`.
 #[derive(Debug, Clone, Default)]
 pub struct NowPlayingTransition {
     pub current_track_id: Option<u64>,
     pub current_cover_url: Option<String>,
     pub last_accent: Option<Color32>,
+    pub target_accent: Option<Color32>,
     pub prev_track_id: Option<u64>,
     pub prev_accent: Option<Color32>,
     pub prev_cover_url: Option<String>,
@@ -77,25 +73,40 @@ pub struct NowPlayingTransition {
 }
 
 impl NowPlayingTransition {
-    pub fn step_scaled(
+    pub fn step_with_bg(
         &mut self,
         cur_id: Option<u64>,
         cur_url: Option<&str>,
         target_accent: Color32,
+        neutral_bg: Color32,
         now_secs: f64,
         crossfade_secs: f32,
     ) -> (Color32, f32) {
         if cur_id != self.current_track_id {
-            if self.current_track_id.is_some() && cur_id.is_some() {
+            if cur_id.is_some() {
+                let from_col = self.last_accent.unwrap_or(neutral_bg);
                 self.prev_track_id = self.current_track_id;
-                self.prev_accent = Some(self.last_accent.unwrap_or(target_accent));
+                self.prev_accent = Some(from_col);
                 self.prev_cover_url = self.current_cover_url.take();
                 self.art_changed_time = Some(now_secs);
+            } else {
+                self.prev_track_id = None;
+                self.prev_accent = None;
+                self.prev_cover_url = None;
+                self.art_changed_time = None;
             }
             self.current_track_id = cur_id;
             self.current_cover_url = cur_url.map(str::to_owned);
-        } else if self.current_cover_url.as_deref() != cur_url {
-            self.current_cover_url = cur_url.map(str::to_owned);
+            self.target_accent = Some(target_accent);
+        } else {
+            if self.current_cover_url.as_deref() != cur_url {
+                self.current_cover_url = cur_url.map(str::to_owned);
+            }
+            if cur_id.is_some() && self.target_accent != Some(target_accent) {
+                self.prev_accent = Some(self.last_accent.unwrap_or(neutral_bg));
+                self.target_accent = Some(target_accent);
+                self.art_changed_time = Some(now_secs);
+            }
         }
 
         let blend = if crossfade_secs <= 0.001 {
@@ -113,14 +124,16 @@ impl NowPlayingTransition {
                 self.prev_cover_url = None;
                 1.0
             } else {
-                ease_in_out(raw_t)
+                ease_out_cubic(raw_t)
             }
         } else {
             1.0
         };
 
-        let blended = if blend < 1.0 {
-            let from = self.prev_accent.unwrap_or(target_accent);
+        let blended = if cur_id.is_none() {
+            neutral_bg
+        } else if blend < 1.0 {
+            let from = self.prev_accent.unwrap_or(neutral_bg);
             lerp_color(from, target_accent, blend)
         } else {
             target_accent
@@ -320,7 +333,38 @@ pub fn render_toast(
     triggered_undo
 }
 
-/// Renders the `0.25s` animated full-height (`y = 0.0`) right Side Queue Drawer (`ytm-rs` parity):
+/// Decelerating ease-out curve for the `0.30s` Queue Drawer open/close transition.
+pub fn queue_drawer_ease(raw_t: f32, opening: bool) -> f32 {
+    let t = raw_t.clamp(0.0, 1.0);
+    if opening {
+        ease_out_cubic(t)
+    } else {
+        1.0 - ease_out_cubic(1.0 - t)
+    }
+}
+
+/// Theme-derived `(fill, left_border)` for the Queue Drawer in both Dark and Light modes.
+pub fn queue_drawer_surface(theme: &BongTheme, is_floating: bool) -> (Color32, Color32) {
+    let base = theme.surface_elevated();
+    if theme.is_light {
+        let fill = if is_floating && theme.glass_on {
+            Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 240)
+        } else {
+            base
+        };
+        (fill, Color32::from_black_alpha(20))
+    } else {
+        let fill = if theme.glass_on {
+            let a = if is_floating { 232 } else { 219 }; // ~0.86 in docked Dark + glass
+            Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a)
+        } else {
+            base
+        };
+        (fill, Color32::from_white_alpha(20))
+    }
+}
+
+/// Renders the `0.30s` ease-out animated full-height (`y = 0.0`) right Side Queue Drawer (`ytm-rs` parity):
 /// - `screen.width() >= 1000.0`: docks as `SidePanel::right("queue_drawer")` (`exact_width(drawer_w * q)`).
 /// - `screen.width() < 1000.0`: floats as an `Area` sliding from `screen.right() - drawer_w * q`.
 pub fn render_queue_drawer(
@@ -339,7 +383,7 @@ pub fn render_queue_drawer(
             theme.scaled_anim_secs(QUEUE_DRAWER_ANIM_SECS),
         )
         .clamp(0.0, 1.0);
-    let q = ease_out_cubic(raw_q).clamp(0.0, 1.0);
+    let q = queue_drawer_ease(raw_q, open).clamp(0.0, 1.0);
     let is_animating = raw_q > 0.0 && raw_q < 1.0;
     if is_animating {
         ctx.request_repaint_after(Duration::from_millis(16));
@@ -355,11 +399,7 @@ pub fn render_queue_drawer(
     let docked = screen.width() >= QUEUE_DRAWER_DOCK_MIN_W;
 
     if docked {
-        let base_drawer = if theme.is_light {
-            theme.surface_container_low
-        } else {
-            Color32::from_rgb(16, 15, 14)
-        };
+        let (base_drawer, border_col) = queue_drawer_surface(theme, false);
         let docked_fill = if theme.preset == ThemePreset::LinuxRice {
             theme.panel_fill(base_drawer)
         } else {
@@ -380,7 +420,7 @@ pub fn render_queue_drawer(
                 ui.set_clip_rect(clip_rect);
                 ui.painter().line_segment(
                     [clip_rect.left_top(), clip_rect.left_bottom()],
-                    Stroke::new(1.0_f32, Color32::from_white_alpha(16)),
+                    Stroke::new(1.0_f32, border_col),
                 );
                 let full_rect =
                     Rect::from_min_size(clip_rect.min, vec2(drawer_w, clip_rect.height()));
@@ -423,16 +463,7 @@ pub fn render_queue_drawer(
                 });
         }
 
-        let floating_fill = if theme.is_light {
-            Color32::from_rgba_unmultiplied(
-                theme.surface_container_low.r(),
-                theme.surface_container_low.g(),
-                theme.surface_container_low.b(),
-                244,
-            )
-        } else {
-            Color32::from_rgba_unmultiplied(14, 13, 12, 240)
-        };
+        let (floating_fill, border_col) = queue_drawer_surface(theme, true);
         egui::Area::new(egui::Id::new("bong_queue_drawer_overlay"))
             .order(Order::Foreground)
             .movable(false)
@@ -447,7 +478,7 @@ pub fn render_queue_drawer(
                     .rect_filled(panel_rect, CornerRadius::ZERO, floating_fill);
                 ui.painter().line_segment(
                     [panel_rect.left_top(), panel_rect.left_bottom()],
-                    Stroke::new(1.0_f32, Color32::from_white_alpha(18)),
+                    Stroke::new(1.0_f32, border_col),
                 );
                 render_queue_drawer_contents(
                     ui,
@@ -532,7 +563,11 @@ fn render_queue_drawer_contents(
                         .color(theme.on_surface),
                 );
                 Frame::new()
-                    .fill(Color32::from_white_alpha(18))
+                    .fill(if theme.is_light {
+                        Color32::from_black_alpha(15)
+                    } else {
+                        Color32::from_white_alpha(18)
+                    })
                     .corner_radius(CornerRadius::same(10))
                     .stroke(Stroke::NONE)
                     .inner_margin(Margin::symmetric(7, 2))
@@ -919,11 +954,12 @@ pub fn render_now_playing_overlay_with_vinyl(
         let idle_accent = cur_url
             .and_then(|u| artwork.accent_color(u))
             .unwrap_or(theme.primary);
-        // Keep stepping while closed so the app-wide ambient wash crossfades in lockstep.
-        let (_, blend) = transition.step_scaled(
+        // Keep stepping while closed so the app-wide ambient wash crossfades smoothly from neutral.
+        let (_, blend) = transition.step_with_bg(
             cur_id,
             cur_url,
             idle_accent,
+            theme.surface,
             ctx.input(|i| i.time),
             crossfade_secs,
         );
@@ -950,8 +986,14 @@ pub fn render_now_playing_overlay_with_vinyl(
     let target_accent = cur_url
         .and_then(|u| artwork.accent_color(u))
         .unwrap_or(theme.primary);
-    let (accent, blend) =
-        transition.step_scaled(cur_id, cur_url, target_accent, now_secs, crossfade_secs);
+    let (accent, blend) = transition.step_with_bg(
+        cur_id,
+        cur_url,
+        target_accent,
+        theme.surface,
+        now_secs,
+        crossfade_secs,
+    );
     let prev_tex = if blend < 1.0 {
         transition
             .prev_cover_url
@@ -1502,7 +1544,27 @@ fn render_now_playing_title_and_artist(
     };
     let artist_h = artist_galley.size().y.max(17.0);
     let block_h = artist_offset_y + artist_h;
-    let (block_rect, _) = ui.allocate_exact_size(vec2(max_text_w, block_h), Sense::empty());
+    let pad_x = if theme.classic.np_title_glass_card { 16.0 } else { 0.0 };
+    let pad_y = if theme.classic.np_title_glass_card { 12.0 } else { 0.0 };
+    let (outer_rect, _) = ui.allocate_exact_size(
+        vec2(max_text_w + pad_x * 2.0, block_h + pad_y * 2.0),
+        Sense::empty(),
+    );
+    if theme.classic.np_title_glass_card {
+        let (card_fill, card_stroke) = if theme.is_light {
+            (Color32::from_black_alpha(13), Color32::from_black_alpha(31))
+        } else {
+            (Color32::from_white_alpha(13), Color32::from_white_alpha(31))
+        };
+        ui.painter().rect(
+            outer_rect,
+            CornerRadius::same(20),
+            card_fill,
+            Stroke::new(1.0_f32, card_stroke),
+            StrokeKind::Inside,
+        );
+    }
+    let block_rect = outer_rect.shrink2(vec2(pad_x, pad_y));
 
     // `halign = Align::Center` anchors centered rows around `pos.x = block_rect.center().x`.
     ui.painter().galley(
@@ -1672,7 +1734,11 @@ fn render_up_next_panel(
                         .color(theme.on_surface),
                 );
                 Frame::new()
-                    .fill(Color32::from_white_alpha(18))
+                    .fill(if theme.is_light {
+                        Color32::from_black_alpha(15)
+                    } else {
+                        Color32::from_white_alpha(18)
+                    })
                     .corner_radius(CornerRadius::same(10))
                     .stroke(Stroke::NONE)
                     .inner_margin(Margin::symmetric(7, 2))
@@ -2176,7 +2242,7 @@ mod tests {
             .shapes
             .iter()
             .find_map(|cs| match &cs.shape {
-                Shape::Rect(r) if r.fill == Color32::from_rgb(16, 15, 14) => Some(r.rect),
+                Shape::Rect(r) if r.fill == queue_drawer_surface(&theme, false).0 => Some(r.rect),
                 _ => None,
             })
             .expect("docked unified drawer surface rect");
@@ -2218,7 +2284,7 @@ mod tests {
             },
         );
         let mut settled_closed = egui::FullOutput::default();
-        for step in [0.80, 0.82] {
+        for step in [0.85, 0.87] {
             settled_closed = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -2322,7 +2388,7 @@ mod tests {
 
         // Settle open with `np_queue_open = false` (centered at 640.0).
         let mut centered_out = egui::FullOutput::default();
-        for step in [0.0, 0.35, 0.40] {
+        for step in [0.0, 0.60, 0.65] {
             centered_out = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -2560,8 +2626,8 @@ mod tests {
         let mut transition = NowPlayingTransition::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
 
-        // Settle slide-up animation open at y = 0.0 on Track A.
-        for step in [0.0, 0.35] {
+        // Settle slide-up animation + 0.55s first-play crossfade at y = 0.0 on Track A.
+        for step in [0.0, 0.60] {
             let _ = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -2590,7 +2656,7 @@ mod tests {
         let settled_out = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
-                time: Some(0.40),
+                time: Some(0.65),
                 ..Default::default()
             },
             |ctx| {
@@ -2678,11 +2744,11 @@ mod tests {
             "active crossfade must request 16ms repaints"
         );
 
-        // Advance past 0.45s (t = 1.50s) -> crossfade completes while 0.60s `np-panel` glide finishes at t = 1.65s.
+        // Advance past 0.55s (t = 1.57s) -> crossfade completes while 0.60s `np-panel` glide finishes at t = 1.65s.
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
-                time: Some(1.50),
+                time: Some(1.57),
                 ..Default::default()
             },
             |ctx| {
@@ -2701,11 +2767,11 @@ mod tests {
                 );
                 assert_eq!(
                     transition.art_changed_time, None,
-                    "0.45s cover/wash crossfade must complete by +0.50s"
+                    "0.55s cover/wash crossfade must complete by +0.57s"
                 );
                 assert!(
                     anim,
-                    "0.60s np-panel glide opened at t=1.00s must still be finishing at t=1.50s"
+                    "0.60s np-panel glide opened at t=1.00s must still be finishing at t=1.57s"
                 );
             },
         );
@@ -2742,5 +2808,68 @@ mod tests {
             Duration::MAX,
             "settled Now Playing after crossfade + np-panel glide must emit 0 Hz idle repaints"
         );
+    }
+
+    #[test]
+    fn first_play_now_playing_transition_crossfades_from_neutral_bg_and_settles() {
+        let mut transition = NowPlayingTransition::default();
+        let neutral = Color32::from_rgb(0x0C, 0x0A, 0x0E);
+        let target = Color32::from_rgb(0xFA, 0x24, 0x3C);
+        let (col0, blend0) =
+            transition.step_with_bg(Some(1), None, target, neutral, 10.0, 0.55);
+        assert_eq!(blend0, 0.0);
+        assert_eq!(col0, neutral);
+
+        let (col_mid, blend_mid) =
+            transition.step_with_bg(Some(1), None, target, neutral, 10.15, 0.55);
+        assert!(blend_mid > 0.0 && blend_mid < 1.0);
+        assert_ne!(col_mid, neutral);
+        assert_ne!(col_mid, target);
+
+        let (col_end, blend_end) =
+            transition.step_with_bg(Some(1), None, target, neutral, 10.55, 0.55);
+        assert_eq!(blend_end, 1.0);
+        assert_eq!(col_end, target);
+    }
+
+    #[test]
+    fn queue_drawer_ease_decelerates_monotonically_and_adapts_to_dark_and_light() {
+        let vel_early = (queue_drawer_ease(0.15, true) - queue_drawer_ease(0.05, true)) / 0.10;
+        let vel_late = (queue_drawer_ease(0.85, true) - queue_drawer_ease(0.75, true)) / 0.10;
+        assert!(
+            vel_early > vel_late,
+            "ease_out_cubic must decelerate monotonically (early={vel_early}, late={vel_late})"
+        );
+        assert_eq!(queue_drawer_ease(0.0, true), 0.0);
+        assert_eq!(queue_drawer_ease(1.0, true), 1.0);
+
+        use crate::ui::preset::{AppearanceConfig, PresetId, ThemeMode};
+        let dark = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::YtmRs,
+                theme_mode: ThemeMode::Dark,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let (dark_fill, dark_border) = queue_drawer_surface(&dark, false);
+        assert_eq!(dark_fill.a(), 219);
+        assert_eq!(dark_border, Color32::from_white_alpha(20));
+
+        let light = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::YtmRs,
+                theme_mode: ThemeMode::Light,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let (light_fill, light_border) = queue_drawer_surface(&light, false);
+        assert_eq!(light_fill, light.surface_elevated());
+        assert_eq!(light_border, Color32::from_black_alpha(20));
     }
 }

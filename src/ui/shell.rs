@@ -13,7 +13,8 @@ use crate::ui::search_bar::{
     render_search_bar,
 };
 use crate::ui::theme::{
-    BongTheme, attenuate_wash_color, display_font_id, hct_tone_color, medium, regular, rgb_to_hct,
+    BongTheme, attenuate_wash_color, display_font_id, ease_out_cubic, hct_tone_color, medium,
+    regular, rgb_to_hct,
 };
 use crate::ui::{MascotSlots, NavDestination, WindowActions};
 
@@ -78,12 +79,132 @@ pub fn classic_titlebar_button_rects(screen: Rect) -> [Rect; 3] {
     ]
 }
 
-pub const NAV_RAIL_ITEMS: [(NavDestination, &str); 4] = [
+pub const NAV_MAIN_ITEMS: [(NavDestination, &str); 3] = [
     (NavDestination::Home, "Trang chủ"),
     (NavDestination::Explore, "Khám phá"),
     (NavDestination::Library, "Thư viện"),
-    (NavDestination::Settings, "Cài đặt"),
 ];
+
+pub const THEME_RIPPLE_DURATION_SECS: f32 = 0.42;
+pub const THEME_SURFACE_CROSSFADE_SECS: f32 = 0.30;
+
+/// Lightweight pure-`egui::Painter` radial wash ripple + smooth surface crossfade triggered on
+/// preset or Light/Dark switches (`0 MB` extra texture RAM, `0%` idle CPU once settled).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThemeRipple {
+    pub origin: Pos2,
+    pub color: Color32,
+    pub started_at: f64,
+    pub duration_secs: f32,
+    pub from_surface: Color32,
+    pub to_surface: Color32,
+    pub surface_duration_secs: f32,
+}
+
+impl ThemeRipple {
+    pub fn start(
+        origin: Pos2,
+        color: Color32,
+        from_surface: Color32,
+        to_surface: Color32,
+        now_secs: f64,
+        anim_speed: f32,
+    ) -> Option<Self> {
+        if anim_speed <= 0.01 {
+            return None;
+        }
+        let scale = anim_speed.clamp(0.25, 2.0);
+        Some(Self {
+            origin,
+            color,
+            started_at: now_secs,
+            duration_secs: (THEME_RIPPLE_DURATION_SECS / scale).clamp(0.15, 1.2),
+            from_surface,
+            to_surface,
+            surface_duration_secs: (THEME_SURFACE_CROSSFADE_SECS / scale).clamp(0.10, 1.0),
+        })
+    }
+
+    pub fn is_active(&self, now_secs: f64) -> bool {
+        let elapsed = (now_secs - self.started_at) as f32;
+        elapsed >= 0.0 && elapsed < self.duration_secs
+    }
+
+    pub fn progress(&self, now_secs: f64) -> f32 {
+        let elapsed = ((now_secs - self.started_at) as f32).max(0.0);
+        (elapsed / self.duration_secs.max(f32::EPSILON)).clamp(0.0, 1.0)
+    }
+
+    pub fn max_corner_distance(&self, screen: Rect) -> f32 {
+        [
+            screen.left_top(),
+            screen.right_top(),
+            screen.left_bottom(),
+            screen.right_bottom(),
+        ]
+        .into_iter()
+        .map(|corner| self.origin.distance(corner))
+        .fold(1.0_f32, f32::max)
+    }
+
+    pub fn radius(&self, screen: Rect, now_secs: f64) -> f32 {
+        self.max_corner_distance(screen) * ease_out_cubic(self.progress(now_secs))
+    }
+
+    pub fn alpha(&self, now_secs: f64) -> f32 {
+        0.28 * (1.0 - ease_out_cubic(self.progress(now_secs)))
+    }
+
+    pub fn blended_surface(&self, now_secs: f64) -> Color32 {
+        let elapsed = ((now_secs - self.started_at) as f32).max(0.0);
+        let t = (elapsed / self.surface_duration_secs.max(f32::EPSILON)).clamp(0.0, 1.0);
+        lerp_color(self.from_surface, self.to_surface, ease_out_cubic(t))
+    }
+
+    pub fn paint(&self, ctx: &egui::Context, now_secs: f64) {
+        if !self.is_active(now_secs) {
+            return;
+        }
+        let screen = ctx.screen_rect();
+        if screen.width() <= 1.0 || screen.height() <= 1.0 {
+            return;
+        }
+        let radius = self.radius(screen, now_secs).max(2.0);
+        let alpha = self.alpha(now_secs);
+        if alpha <= 0.002 {
+            return;
+        }
+        let painter = ctx
+            .layer_painter(egui::LayerId::new(
+                Order::Foreground,
+                egui::Id::new("bong_theme_ripple_fx"),
+            ))
+            .with_clip_rect(screen);
+
+        const SEGS: usize = 36;
+        let center_col = self.color.gamma_multiply(alpha * 0.55);
+        let edge_col = self.color.gamma_multiply(alpha);
+        let mut mesh = Mesh::default();
+        mesh.colored_vertex(self.origin, center_col);
+        for i in 0..=SEGS {
+            let theta = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+            let p = pos2(
+                self.origin.x + theta.cos() * radius,
+                self.origin.y + theta.sin() * radius,
+            );
+            mesh.colored_vertex(p, edge_col);
+        }
+        for i in 0..SEGS {
+            mesh.add_triangle(0, 1 + i as u32, 2 + i as u32);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+        painter.circle_stroke(
+            self.origin,
+            radius,
+            Stroke::new(2.0_f32, self.color.gamma_multiply(alpha * 1.15)),
+        );
+    }
+}
 
 pub fn hit_test_resize_direction(screen: Rect, pos: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
     if !screen.contains(pos) {
@@ -257,22 +378,137 @@ pub fn handle_edge_resize_hit_targets(
     }
 }
 
+/// Renders the transparent floating search pill + top window-drag zones directly over the
+/// Main Content area at `y = 0` (`TOP_BAR_HEIGHT`), with zero opaque strip slicing the window.
 #[allow(clippy::too_many_arguments)]
-pub fn render_top_bar(
+pub fn render_floating_search_header(
     ctx: &egui::Context,
     theme: &BongTheme,
-    rail_expanded: &mut bool,
+    content_rect: Rect,
     search_state: &mut SearchBarState,
     is_searching: bool,
-    window_maximized: bool,
-    mascot_slots: &mut MascotSlots,
     actions: &mut WindowActions,
-) -> (SearchBarAction, Option<Duration>, bool, bool) {
+) -> (SearchBarAction, Option<Duration>) {
     let mut search_action = SearchBarAction::None;
     let mut debounce_repaint: Option<Duration> = None;
-    let mut go_home = false;
-    let hamburger_animating = false;
 
+    let screen = ctx.screen_rect();
+    let px = 1.0 / ctx.pixels_per_point().max(1.0);
+    let snap_scalar = |v: f32| (v / px).round() * px;
+    let notch_left = snap_scalar(screen.right() - NOTCH_W);
+    let classic_rects = classic_titlebar_button_rects(screen);
+
+    let controls_clearance_right = if theme.classic_titlebar {
+        classic_rects[0].left() - 12.0
+    } else {
+        notch_left - NOTCH_FLARE - 16.0
+    };
+    let header_left = content_rect.left().max(screen.left());
+    let header_right = screen.right().max(header_left + 1.0);
+    let header_rect = Rect::from_min_max(
+        pos2(header_left, screen.top()),
+        pos2(header_right, screen.top() + TOP_BAR_HEIGHT),
+    );
+    let left_edge = (header_left + 24.0).min(controls_clearance_right.max(header_left));
+    let right_edge = controls_clearance_right.max(left_edge);
+
+    egui::Area::new(egui::Id::new("bong_floating_search_header"))
+        .order(Order::Middle)
+        .movable(false)
+        .constrain(false)
+        .fade_in(false)
+        .fixed_pos(header_rect.min)
+        .default_size(header_rect.size())
+        .show(ctx, |ui| {
+            ui.set_clip_rect(header_rect);
+            let _ = ui.allocate_exact_size(header_rect.size(), Sense::empty());
+
+            let (search_x, search_w) = search_box_layout_aligned(
+                screen,
+                left_edge,
+                right_edge,
+                theme.centered_search_bar,
+            );
+
+            if search_x > header_left + 4.0 {
+                let drag_left_rect = Rect::from_min_max(
+                    pos2(header_left, header_rect.top()),
+                    pos2(search_x - 4.0, header_rect.bottom()),
+                );
+                let drag_left = ui.interact(
+                    drag_left_rect,
+                    ui.make_persistent_id("bong_top_bar_drag_left"),
+                    Sense::click_and_drag(),
+                );
+                handle_drag_response(&drag_left, actions);
+            }
+
+            let search_rect = Rect::from_min_size(
+                pos2(search_x, header_rect.top()),
+                vec2(search_w, TOP_BAR_HEIGHT),
+            );
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(search_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    let (act, deb) = render_search_bar(
+                        ui,
+                        ctx,
+                        theme,
+                        search_state,
+                        is_searching,
+                        search_w,
+                    );
+                    search_action = act;
+                    debounce_repaint = deb;
+                },
+            );
+
+            let search_right = search_x + search_w;
+            if right_edge > search_right + 4.0 {
+                let drag_right_rect = Rect::from_min_max(
+                    pos2(search_right + 4.0, header_rect.top()),
+                    pos2(right_edge, header_rect.bottom()),
+                );
+                let drag_right = ui.interact(
+                    drag_right_rect,
+                    ui.make_persistent_id("bong_top_bar_drag_right"),
+                    Sense::click_and_drag(),
+                );
+                handle_drag_response(&drag_right, actions);
+            }
+
+            if !theme.classic_titlebar {
+                let notch_bottom = snap_scalar(screen.top() + NOTCH_H);
+                let under_left = right_edge.min(header_rect.right());
+                if header_rect.bottom() > notch_bottom + 1.0 && header_rect.right() > under_left + 1.0
+                {
+                    let under_notch = Rect::from_min_max(
+                        pos2(under_left, notch_bottom),
+                        pos2(header_rect.right(), header_rect.bottom()),
+                    );
+                    let drag_under = ui.interact(
+                        under_notch,
+                        ui.make_persistent_id("bong_top_bar_under_notch_drag"),
+                        Sense::click_and_drag(),
+                    );
+                    handle_drag_response(&drag_under, actions);
+                }
+            }
+        });
+
+    (search_action, debounce_repaint)
+}
+
+/// Renders the top-right window controls (`— □ ×` curved notch or `3 × 46px` classic buttons)
+/// on `Order::Foreground` without stretching an opaque bar across the window.
+pub fn render_window_controls(
+    ctx: &egui::Context,
+    theme: &BongTheme,
+    window_maximized: bool,
+    actions: &mut WindowActions,
+) {
     let screen = ctx.screen_rect();
     let px = 1.0 / ctx.pixels_per_point().max(1.0);
     let snap_scalar = |v: f32| (v / px).round() * px;
@@ -289,188 +525,11 @@ pub fn render_top_bar(
     );
     let classic_rects = classic_titlebar_button_rects(screen);
 
-    egui::TopBottomPanel::top("bong_top_bar")
-        .exact_height(TOP_BAR_HEIGHT)
-        .show_separator_line(false)
-        .frame(
-            Frame::new()
-                .fill(if theme.glass_on && theme.classic.sidebar == SidebarStyle::Glass {
-                    theme.panel_fill(theme.surface)
-                } else {
-                    theme.surface_container_low
-                })
-                .stroke(Stroke::NONE)
-                .inner_margin(Margin {
-                    left: 14,
-                    right: 0,
-                    top: 0,
-                    bottom: 0,
-                }),
-        )
-        .show(ctx, |ui| {
-            let panel_rect = ui.max_rect();
-            let controls_clearance_right = if theme.classic_titlebar {
-                classic_rects[0].left() - 12.0
-            } else {
-                notch_body.left() - NOTCH_FLARE - 16.0
-            };
-            let docked_right_limit = if panel_rect.right() < screen.right() - 1.0 {
-                panel_rect.right() - 12.0
-            } else {
-                controls_clearance_right
-            };
-            let content_right = docked_right_limit
-                .min(controls_clearance_right)
-                .max(panel_rect.left());
-            let content_rect = Rect::from_min_max(
-                panel_rect.min,
-                pos2(content_right, panel_rect.bottom()),
-            );
-
-            ui.scope_builder(
-                UiBuilder::new()
-                    .max_rect(content_rect)
-                    .layout(Layout::left_to_right(Align::Center)),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-
-                    // Hamburger toggle for 64px <-> 200px nav rail (3 symmetric rounded bars)
-                    let (menu_rect, menu_resp) =
-                        ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
-                    if menu_resp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        ui.painter().circle_filled(
-                            menu_rect.center(),
-                            17.0,
-                            theme.secondary_container,
-                        );
-                    }
-                    icons::paint_hamburger_icon(ui.painter(), menu_rect.center(), theme.on_surface);
-                    if menu_resp.clicked() {
-                        *rail_expanded = !*rail_expanded;
-                        ctx.request_repaint();
-                    }
-
-                    // Mascot Slot #1 (reserved transparent anchor beside "Bông")
-                    let (slot_rect, _) =
-                        ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
-                    mascot_slots.top_left_rect = Some(slot_rect);
-
-                    let title_font = display_font_id(18.0);
-                    let title_w = ui
-                        .painter()
-                        .layout_no_wrap("Bông".to_owned(), title_font.clone(), theme.on_surface)
-                        .size()
-                        .x
-                        .ceil();
-                    let (title_rect, title_resp) =
-                        ui.allocate_exact_size(vec2(title_w, 34.0), Sense::click());
-                    if title_resp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    ui.painter().text(
-                        pos2(title_rect.left(), title_rect.center().y - 1.0),
-                        egui::Align2::LEFT_CENTER,
-                        "Bông",
-                        title_font,
-                        theme.on_surface,
-                    );
-                    if title_resp.clicked() {
-                        go_home = true;
-                    }
-
-                    // Center the search pill against `screen.center().x`, clamped between
-                    // the left Nav Rail / wordmark and the right notch flare margin.
-                    let brand_right = title_rect.right();
-                    let left_edge = (screen.left() + 216.0).max(brand_right + 16.0);
-                    let right_edge = content_rect.right();
-                    let search_domain = Rect::from_min_max(
-                        pos2(screen.left(), screen.top()),
-                        pos2(panel_rect.right(), screen.bottom()),
-                    );
-                    let (search_x, search_w) = search_box_layout_aligned(
-                        search_domain,
-                        left_edge,
-                        right_edge,
-                        theme.centered_search_bar,
-                    );
-
-                    if search_x > brand_right + 4.0 {
-                        let drag_left_rect = Rect::from_min_max(
-                            pos2(brand_right + 4.0, panel_rect.top()),
-                            pos2(search_x, panel_rect.bottom()),
-                        );
-                        let drag_left = ui.interact(
-                            drag_left_rect,
-                            ui.make_persistent_id("bong_top_bar_drag_left"),
-                            Sense::click_and_drag(),
-                        );
-                        handle_drag_response(&drag_left, actions);
-                    }
-
-                    let search_rect = Rect::from_min_size(
-                        pos2(search_x, panel_rect.top()),
-                        vec2(search_w, TOP_BAR_HEIGHT),
-                    );
-                    ui.scope_builder(
-                        UiBuilder::new()
-                            .max_rect(search_rect)
-                            .layout(Layout::left_to_right(Align::Center)),
-                        |ui| {
-                            let (act, deb) = render_search_bar(
-                                ui,
-                                ctx,
-                                theme,
-                                search_state,
-                                is_searching,
-                                search_w,
-                            );
-                            search_action = act;
-                            debounce_repaint = deb;
-                        },
-                    );
-
-                    let search_right = search_x + search_w;
-                    if content_rect.right() > search_right + 4.0 {
-                        let drag_right_rect = Rect::from_min_max(
-                            pos2(search_right + 4.0, panel_rect.top()),
-                            pos2(content_rect.right(), panel_rect.bottom()),
-                        );
-                        let drag_right = ui.interact(
-                            drag_right_rect,
-                            ui.make_persistent_id("bong_top_bar_drag_right"),
-                            Sense::click_and_drag(),
-                        );
-                        handle_drag_response(&drag_right, actions);
-                    }
-                },
-            );
-
-            // Window-drag strip directly beneath the 32px top-right notch inside the 58px header.
-            if !theme.classic_titlebar {
-                let under_right = panel_rect.right();
-                let under_left = content_right.min(under_right);
-                if panel_rect.bottom() > notch_body.bottom() + 1.0 && under_right > under_left + 1.0
-                {
-                    let under_notch = Rect::from_min_max(
-                        pos2(under_left, notch_body.bottom()),
-                        pos2(under_right, panel_rect.bottom()),
-                    );
-                    let drag_under = ui.interact(
-                        under_notch,
-                        ui.make_persistent_id("bong_top_bar_under_notch_drag"),
-                        Sense::click_and_drag(),
-                    );
-                    handle_drag_response(&drag_under, actions);
-                }
-            }
-        });
-
     if theme.classic_titlebar {
         render_classic_window_buttons(ctx, theme, screen, classic_rects, window_maximized, snap_pt, actions);
     } else {
         // Render top-right window control notch on `Order::Foreground` so its `0.42` black cutout fill
-        // floats and blends naturally over full-bleed Now Playing (`y = 0.0`) as well as the Top Bar.
+        // floats and blends naturally over full-bleed pages and Now Playing (`y = 0.0`).
         let notch_area_left = (notch_body.left() - NOTCH_FLARE - 2.0).max(screen.left());
         let notch_area_rect = Rect::from_min_max(
             pos2(notch_area_left, screen.top()),
@@ -599,13 +658,6 @@ pub fn render_top_bar(
                 }
             });
     }
-
-    (
-        search_action,
-        debounce_repaint,
-        go_home,
-        hamburger_animating,
-    )
 }
 
 fn render_classic_window_buttons(
@@ -826,9 +878,13 @@ pub fn render_nav_rail(
     ctx: &egui::Context,
     theme: &BongTheme,
     rail_width: f32,
+    rail_expanded: &mut bool,
     active: &mut NavDestination,
-) -> Option<NavDestination> {
+    mascot_slots: &mut MascotSlots,
+    win_actions: &mut WindowActions,
+) -> (Option<NavDestination>, bool) {
     let mut switched = None;
+    let mut go_home = false;
     let label_alpha = ((rail_width - 96.0) / 60.0).clamp(0.0, 1.0);
     let show_tooltip = rail_width < 120.0;
 
@@ -840,95 +896,254 @@ pub fn render_nav_rail(
             Frame::new()
                 .fill(sidebar_fill(theme))
                 .stroke(Stroke::NONE)
-                .inner_margin(Margin::symmetric(10, 12)),
+                .inner_margin(Margin {
+                    left: 10,
+                    right: 10,
+                    top: 0,
+                    bottom: 12,
+                }),
         )
         .show(ctx, |ui| {
-            for (dest, label) in NAV_RAIL_ITEMS {
-                let is_active = *active == dest;
-                let row_w = ui.available_width();
-                let (row_rect, resp) =
-                    ui.allocate_exact_size(vec2(row_w, 42.0), Sense::click());
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-
-                if is_active {
-                    match theme.classic.nav_indicator {
-                        NavIndicatorStyle::Pill => {
-                            ui.painter().rect_filled(
-                                row_rect,
-                                CornerRadius::same(21),
-                                theme.secondary_container,
-                            );
-                        }
-                        NavIndicatorStyle::LeftBar => {
-                            ui.painter().rect_filled(
-                                row_rect,
-                                CornerRadius::same(8),
-                                theme.secondary_container,
-                            );
-                            let bar = Rect::from_center_size(
-                                pos2(row_rect.left() + 2.5, row_rect.center().y),
-                                vec2(3.0, 18.0),
-                            );
-                            ui.painter().rect_filled(bar, CornerRadius::same(2), theme.primary);
-                        }
-                    }
-                } else if resp.hovered() {
-                    let r = match theme.classic.nav_indicator {
-                        NavIndicatorStyle::Pill => 21,
-                        NavIndicatorStyle::LeftBar => 8,
-                    };
-                    ui.painter().rect_filled(
-                        row_rect,
-                        CornerRadius::same(r),
-                        theme.surface_container,
-                    );
-                }
-
-                let fg = if is_active {
-                    theme.primary
-                } else if resp.hovered() {
-                    theme.on_surface
+            if theme.classic.sidebar == SidebarStyle::Transparent {
+                let hairline = if theme.is_light {
+                    Color32::from_black_alpha(15)
                 } else {
-                    theme.on_surface_variant
+                    Color32::from_white_alpha(14)
                 };
-                let icon_center = pos2(row_rect.left() + 22.0, row_rect.center().y);
-                draw_nav_icon(ui.painter(), dest, icon_center, fg);
+                let edge_x = (ui.max_rect().right() + 10.0).min(ctx.screen_rect().right());
+                ui.painter().line_segment(
+                    [pos2(edge_x, ui.max_rect().top()), pos2(edge_x, ui.max_rect().bottom())],
+                    Stroke::new(1.0_f32, hairline),
+                );
+            }
 
-                if label_alpha > 0.02 {
-                    let text_color = if is_active {
-                        theme.on_secondary_container
-                    } else {
-                        fg
+            // Full-bleed brand header at y = 0 (`≡ Bông` + Mascot Slot #1 + window drag strip).
+            let header_rect = Rect::from_min_size(
+                ui.max_rect().min,
+                vec2(ui.available_width(), TOP_BAR_HEIGHT),
+            );
+            let mut brand_right = header_rect.left();
+            ui.allocate_ui_with_layout(
+                header_rect.size(),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (menu_rect, menu_resp) =
+                        ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+                    if menu_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        let hov = if theme.is_light {
+                            Color32::from_black_alpha(18)
+                        } else {
+                            Color32::from_white_alpha(22)
+                        };
+                        ui.painter().circle_filled(menu_rect.center(), 17.0, hov);
                     }
-                    .gamma_multiply(label_alpha);
-                    let font = if is_active {
-                        medium(14.0)
-                    } else {
-                        regular(14.0)
-                    };
-                    ui.painter().text(
-                        pos2(row_rect.left() + 44.0, row_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        label,
-                        font,
-                        text_color,
-                    );
-                }
-                if show_tooltip {
-                    resp.clone().on_hover_text(label);
-                }
+                    icons::paint_hamburger_icon(ui.painter(), menu_rect.center(), theme.on_surface);
+                    if menu_resp.clicked() {
+                        *rail_expanded = !*rail_expanded;
+                        ctx.request_repaint();
+                    }
+                    brand_right = menu_rect.right();
 
-                if resp.clicked() && *active != dest {
-                    *active = dest;
-                    switched = Some(dest);
+                    if label_alpha > 0.02 {
+                        let (slot_rect, _) =
+                            ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                        mascot_slots.top_left_rect = Some(slot_rect);
+
+                        let title_font = display_font_id(18.0);
+                        let title_col = theme.on_surface.gamma_multiply(label_alpha);
+                        let title_w = ui
+                            .painter()
+                            .layout_no_wrap("Bông".to_owned(), title_font.clone(), title_col)
+                            .size()
+                            .x
+                            .ceil();
+                        let (title_rect, title_resp) =
+                            ui.allocate_exact_size(vec2(title_w, 34.0), Sense::click());
+                        if title_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        ui.painter().text(
+                            pos2(title_rect.left(), title_rect.center().y - 1.0),
+                            egui::Align2::LEFT_CENTER,
+                            "Bông",
+                            title_font,
+                            title_col,
+                        );
+                        if title_resp.clicked() {
+                            go_home = true;
+                        }
+                        brand_right = title_rect.right();
+                    } else {
+                        mascot_slots.top_left_rect = Some(Rect::from_min_size(
+                            pos2(menu_rect.right() + 4.0, menu_rect.top() + 1.0),
+                            vec2(34.0, 34.0),
+                        ));
+                    }
+                },
+            );
+            if header_rect.right() > brand_right + 6.0 {
+                let drag_rect = Rect::from_min_max(
+                    pos2(brand_right + 4.0, header_rect.top()),
+                    header_rect.max,
+                );
+                let drag_resp = ui.interact(
+                    drag_rect,
+                    ui.make_persistent_id("bong_sidebar_header_drag"),
+                    Sense::click_and_drag(),
+                );
+                handle_drag_response(&drag_resp, win_actions);
+            }
+
+            ui.add_space(6.0);
+
+            for (dest, label) in NAV_MAIN_ITEMS {
+                if let Some(d) =
+                    render_nav_item_row(ui, theme, dest, label, active, label_alpha, show_tooltip)
+                {
+                    switched = Some(d);
                 }
                 ui.add_space(4.0);
             }
+
+            // Pin `Cài đặt` cleanly to the bottom of the Sidebar (1:1 `ytm-rs`).
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                if theme.classic.player_bar_floating {
+                    ui.add_space(theme.classic.bar_height + theme.classic.bar_margin[1] + 4.0);
+                }
+                if let Some(d) = render_nav_item_row(
+                    ui,
+                    theme,
+                    NavDestination::Settings,
+                    "Cài đặt",
+                    active,
+                    label_alpha,
+                    show_tooltip,
+                ) {
+                    switched = Some(d);
+                }
+                ui.add_space(8.0);
+                let sep_w = ui.available_width();
+                let (sep_rect, _) = ui.allocate_exact_size(vec2(sep_w, 1.0), Sense::empty());
+                let sep_col = if theme.is_light {
+                    Color32::from_black_alpha(18)
+                } else {
+                    Color32::from_white_alpha(18)
+                };
+                ui.painter().line_segment(
+                    [sep_rect.left_center(), sep_rect.right_center()],
+                    Stroke::new(1.0_f32, sep_col),
+                );
+            });
         });
 
-    switched
+    (switched, go_home)
+}
+
+fn render_nav_item_row(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    dest: NavDestination,
+    label: &str,
+    active: &mut NavDestination,
+    label_alpha: f32,
+    show_tooltip: bool,
+) -> Option<NavDestination> {
+    let is_active = *active == dest;
+    let row_w = ui.available_width();
+    let (row_rect, resp) = ui.allocate_exact_size(vec2(row_w, 42.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let neutral_active = if theme.is_light {
+        Color32::from_black_alpha(20)
+    } else {
+        Color32::from_white_alpha(26)
+    };
+    let neutral_hover = if theme.is_light {
+        Color32::from_black_alpha(13)
+    } else {
+        Color32::from_white_alpha(15)
+    };
+
+    if is_active {
+        match theme.classic.nav_indicator {
+            NavIndicatorStyle::Pill => {
+                let fill = if theme.accent_controls {
+                    theme.primary_container
+                } else {
+                    neutral_active
+                };
+                ui.painter().rect_filled(row_rect, CornerRadius::same(21), fill);
+            }
+            NavIndicatorStyle::LeftBar => {
+                ui.painter().rect_filled(
+                    row_rect,
+                    CornerRadius::same(8),
+                    if theme.is_light {
+                        Color32::from_black_alpha(15)
+                    } else {
+                        Color32::from_white_alpha(20)
+                    },
+                );
+                let bar = Rect::from_center_size(
+                    pos2(row_rect.left() + 2.5, row_rect.center().y),
+                    vec2(3.0, 18.0),
+                );
+                ui.painter()
+                    .rect_filled(bar, CornerRadius::same(2), theme.primary);
+            }
+        }
+    } else if resp.hovered() {
+        let r = match theme.classic.nav_indicator {
+            NavIndicatorStyle::Pill => 21,
+            NavIndicatorStyle::LeftBar => 8,
+        };
+        ui.painter()
+            .rect_filled(row_rect, CornerRadius::same(r), neutral_hover);
+    }
+
+    let fg = if is_active {
+        if theme.accent_controls && theme.classic.nav_indicator == NavIndicatorStyle::Pill {
+            theme.on_primary_container
+        } else {
+            theme.on_surface
+        }
+    } else if resp.hovered() {
+        theme.on_surface
+    } else {
+        theme.on_surface_variant
+    };
+    let icon_center = pos2(row_rect.left() + 22.0, row_rect.center().y);
+    draw_nav_icon(ui.painter(), dest, icon_center, fg);
+
+    if label_alpha > 0.02 {
+        let text_color = fg.gamma_multiply(label_alpha);
+        let font = if is_active {
+            medium(14.0)
+        } else {
+            regular(14.0)
+        };
+        ui.painter().text(
+            pos2(row_rect.left() + 44.0, row_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font,
+            text_color,
+        );
+    }
+    if show_tooltip {
+        resp.clone().on_hover_text(label);
+    }
+
+    if resp.clicked() && *active != dest {
+        *active = dest;
+        Some(dest)
+    } else {
+        None
+    }
 }
 
 fn draw_nav_icon(
@@ -973,14 +1188,18 @@ fn draw_nav_icon(
     }
 }
 
-/// Computes the `[0.0, 1.0]` opacity factor for the top scroll fade band from the active
-/// tab's vertical scroll offset (`0.0` at rest so headers stay 100% uncropped).
+/// Computes the `[0.0, 1.0]` opacity factor for the top scroll fade scrim from the active
+/// tab's vertical scroll offset (`0.0` until `page_scrolled > 8.0`).
 pub fn top_fade_alpha(page_scrolled: f32) -> f32 {
-    (page_scrolled / 40.0).clamp(0.0, 1.0)
+    if page_scrolled <= 8.0 {
+        0.0
+    } else {
+        ((page_scrolled - 8.0) / 36.0).clamp(0.0, 1.0)
+    }
 }
 
 /// Builds a vertical top-to-bottom fade gradient mesh so scrolled page content glides
-/// smoothly beneath the Search Bar header (`ytm-rs/src/ui/shell.rs` parity).
+/// smoothly beneath the floating Search Bar header (`ytm-rs/src/ui/shell.rs` parity).
 pub fn top_fade_band_mesh(rect: Rect, color: Color32) -> Mesh {
     let mut mesh = Mesh::default();
     mesh.colored_vertex(rect.left_top(), color);
@@ -992,21 +1211,36 @@ pub fn top_fade_band_mesh(rect: Rect, color: Color32) -> Mesh {
     mesh
 }
 
-/// Sidebar fill: `black(0.28)` glass over ambient wash, or solid surface when glass is off.
+/// Sidebar fill honoring `Glass`, `Transparent`, and `Solid`.
 pub fn sidebar_fill(theme: &BongTheme) -> Color32 {
     if theme.preset == crate::ui::theme::ThemePreset::LinuxRice {
         return theme.panel_fill(theme.surface_container_low);
     }
-    if theme.flat_bg {
-        return theme.flat_color.unwrap_or(theme.surface_container_low);
-    }
-    if !theme.glass_on || theme.classic.sidebar == SidebarStyle::Solid {
-        return theme.surface_container_low;
-    }
-    if theme.is_light {
-        Color32::from_black_alpha(14)
-    } else {
-        Color32::from_black_alpha(71)
+    match theme.classic.sidebar {
+        SidebarStyle::Transparent => Color32::TRANSPARENT,
+        SidebarStyle::Solid => {
+            if theme.flat_bg {
+                theme.flat_color.unwrap_or(theme.surface_container_low)
+            } else if theme.is_light {
+                theme.surface_container_low
+            } else {
+                theme
+                    .classic
+                    .bar_color
+                    .unwrap_or(Color32::from_rgb(0x05, 0x05, 0x05))
+            }
+        }
+        SidebarStyle::Glass => {
+            if theme.flat_bg {
+                theme.flat_color.unwrap_or(theme.surface_container_low)
+            } else if !theme.glass_on {
+                theme.surface_container_low
+            } else if theme.is_light {
+                Color32::from_white_alpha(140)
+            } else {
+                Color32::from_black_alpha(71)
+            }
+        }
     }
 }
 
@@ -1029,7 +1263,7 @@ pub fn top_fade_color(theme: &BongTheme) -> Color32 {
         let base = theme.flat_color.unwrap_or(theme.surface);
         Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 220)
     } else {
-        Color32::from_black_alpha(200)
+        Color32::from_rgba_unmultiplied(theme.surface.r(), theme.surface.g(), theme.surface.b(), 215)
     }
 }
 
@@ -1069,8 +1303,8 @@ fn paint_radial_drift_lobe(
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Paints either the flat background color or the cover-accent ambient wash + optional
-/// pure-`egui::Mesh` Mesh Drift lobes on `Order::Background`.
+/// Paints either the flat/neutral preset surface or, when `theme.sync_page_bg` is enabled,
+/// the cover-accent ambient wash + optional pure-`egui::Mesh` Mesh Drift lobes on `Order::Background`.
 pub fn paint_ambient_backdrop_ex(
     ctx: &egui::Context,
     theme: &BongTheme,
@@ -1090,7 +1324,8 @@ pub fn paint_ambient_backdrop_ex(
         );
         return;
     }
-    if !theme.classic.ambient_cover_sync {
+    painter.rect_filled(screen, CornerRadius::ZERO, theme.surface);
+    if !theme.sync_page_bg || !theme.classic.ambient_cover_sync {
         return;
     }
     let Some(raw_accent) = cover_accent else {
@@ -1196,7 +1431,10 @@ mod tests {
         let mut rail_expanded = false;
         let mut mascot_slots = MascotSlots::default();
 
-        // Frame 1: lay out top bar + foreground resize areas with pointer hovering NE corner.
+        let mut active = NavDestination::Home;
+        let mut central_rect = screen;
+
+        // Frame 1: lay out nav rail + floating search header + foreground resize areas with pointer hovering NE corner.
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -1205,16 +1443,27 @@ mod tests {
             },
             |ctx| {
                 let mut actions = WindowActions::default();
-                let _ = render_top_bar(
+                let _ = render_nav_rail(
                     ctx,
                     &theme,
+                    200.0,
                     &mut rail_expanded,
-                    &mut search_state,
-                    false,
-                    false,
+                    &mut active,
                     &mut mascot_slots,
                     &mut actions,
                 );
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    central_rect = ui.max_rect();
+                });
+                let _ = render_floating_search_header(
+                    ctx,
+                    &theme,
+                    central_rect,
+                    &mut search_state,
+                    false,
+                    &mut actions,
+                );
+                render_window_controls(ctx, &theme, false, &mut actions);
                 handle_edge_resize_hit_targets(ctx, false, &mut actions);
             },
         );
@@ -1236,16 +1485,27 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                let _ = render_top_bar(
+                let _ = render_nav_rail(
                     ctx,
                     &theme,
+                    200.0,
                     &mut rail_expanded,
-                    &mut search_state,
-                    false,
-                    false,
+                    &mut active,
                     &mut mascot_slots,
                     &mut actions,
                 );
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    central_rect = ui.max_rect();
+                });
+                let _ = render_floating_search_header(
+                    ctx,
+                    &theme,
+                    central_rect,
+                    &mut search_state,
+                    false,
+                    &mut actions,
+                );
+                render_window_controls(ctx, &theme, false, &mut actions);
                 handle_edge_resize_hit_targets(ctx, false, &mut actions);
             },
         );
@@ -1262,8 +1522,8 @@ mod tests {
         let theme = BongTheme::from_preset(ThemePreset::BongWarm);
         theme.apply(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
-        let mut search_state = SearchBarState::default();
         let mut rail_expanded = false;
+        let mut active = NavDestination::Home;
         let mut mascot_slots = MascotSlots::default();
         let mut actions = WindowActions::default();
 
@@ -1273,13 +1533,12 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                let _ = render_top_bar(
+                let _ = render_nav_rail(
                     ctx,
                     &theme,
+                    68.0,
                     &mut rail_expanded,
-                    &mut search_state,
-                    false,
-                    false,
+                    &mut active,
                     &mut mascot_slots,
                     &mut actions,
                 );
@@ -1296,17 +1555,17 @@ mod tests {
     #[test]
     fn nav_rail_items_contains_explore_and_excludes_search() {
         assert!(
-            NAV_RAIL_ITEMS
+            NAV_MAIN_ITEMS
                 .iter()
                 .any(|(dest, label)| *dest == NavDestination::Explore && *label == "Khám phá")
         );
         assert!(
-            !NAV_RAIL_ITEMS
+            !NAV_MAIN_ITEMS
                 .iter()
                 .any(|(dest, _)| *dest == NavDestination::Search)
         );
         assert!(
-            !NAV_RAIL_ITEMS
+            !NAV_MAIN_ITEMS
                 .iter()
                 .any(|(dest, _)| *dest == NavDestination::Artist)
         );
@@ -1322,28 +1581,43 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let mut search_state = SearchBarState::default();
         let mut rail_expanded = true;
+        let mut active = NavDestination::Home;
         let mut mascot_slots = MascotSlots::default();
         let mut actions = WindowActions::default();
 
-        let out = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            },
-            |ctx| {
-                let (_, _, _, hamburger_animating) = render_top_bar(
-                    ctx,
-                    &theme,
-                    &mut rail_expanded,
-                    &mut search_state,
-                    false,
-                    true,
-                    &mut mascot_slots,
-                    &mut actions,
-                );
-                assert!(!hamburger_animating);
-            },
-        );
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = render_nav_rail(
+                        ctx,
+                        &theme,
+                        200.0,
+                        &mut rail_expanded,
+                        &mut active,
+                        &mut mascot_slots,
+                        &mut actions,
+                    );
+                    let mut central_rect = screen;
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        central_rect = ui.max_rect();
+                    });
+                    let _ = render_floating_search_header(
+                        ctx,
+                        &theme,
+                        central_rect,
+                        &mut search_state,
+                        false,
+                        &mut actions,
+                    );
+                    render_window_controls(ctx, &theme, true, &mut actions);
+                },
+            );
+        }
 
         let notch_shape = out
             .shapes
@@ -1362,7 +1636,8 @@ mod tests {
             .iter()
             .find_map(|cs| match &cs.shape {
                 egui::Shape::Rect(r)
-                    if r.corner_radius == CornerRadius::same(theme.classic.search_radius) =>
+                    if r.corner_radius == CornerRadius::same(theme.classic.search_radius)
+                        && r.rect.width() >= SEARCH_PILL_MIN_WIDTH - 1.0 =>
                 {
                     Some(r.rect)
                 }
@@ -1392,6 +1667,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let mut search_state = SearchBarState::default();
         let mut rail_expanded = true;
+        let mut active = NavDestination::Home;
         let mut mascot_slots = MascotSlots::default();
         let mut actions = WindowActions::default();
 
@@ -1403,24 +1679,39 @@ mod tests {
         }
         assert!((classic_rects[2].right() - screen.right()).abs() < 0.01);
 
-        let out = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            },
-            |ctx| {
-                let _ = render_top_bar(
-                    ctx,
-                    &theme,
-                    &mut rail_expanded,
-                    &mut search_state,
-                    false,
-                    false,
-                    &mut mascot_slots,
-                    &mut actions,
-                );
-            },
-        );
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = render_nav_rail(
+                        ctx,
+                        &theme,
+                        200.0,
+                        &mut rail_expanded,
+                        &mut active,
+                        &mut mascot_slots,
+                        &mut actions,
+                    );
+                    let mut central_rect = screen;
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        central_rect = ui.max_rect();
+                    });
+                    let _ = render_floating_search_header(
+                        ctx,
+                        &theme,
+                        central_rect,
+                        &mut search_state,
+                        false,
+                        &mut actions,
+                    );
+                    render_window_controls(ctx, &theme, false, &mut actions);
+                },
+            );
+        }
 
         let has_notch = out.shapes.iter().any(|cs| match &cs.shape {
             egui::Shape::Rect(r) => r.corner_radius.sw == NOTCH_CURVE,
@@ -1433,7 +1724,8 @@ mod tests {
             .iter()
             .find_map(|cs| match &cs.shape {
                 egui::Shape::Rect(r)
-                    if r.corner_radius == CornerRadius::same(theme.classic.search_radius) =>
+                    if r.corner_radius == CornerRadius::same(theme.classic.search_radius)
+                        && r.rect.width() >= SEARCH_PILL_MIN_WIDTH - 1.0 =>
                 {
                     Some(r.rect)
                 }
@@ -1448,11 +1740,12 @@ mod tests {
     }
 
     #[test]
-    fn top_fade_band_fades_opaque_to_transparent() {
+    fn top_fade_band_fades_opaque_to_transparent_and_requires_8px_scroll() {
         assert_eq!(top_fade_alpha(0.0), 0.0);
         assert_eq!(top_fade_alpha(-5.0), 0.0);
-        assert!((top_fade_alpha(20.0) - 0.5).abs() < 1e-5);
-        assert_eq!(top_fade_alpha(40.0), 1.0);
+        assert_eq!(top_fade_alpha(8.0), 0.0);
+        assert!((top_fade_alpha(26.0) - 0.5).abs() < 1e-5);
+        assert_eq!(top_fade_alpha(44.0), 1.0);
         assert_eq!(top_fade_alpha(120.0), 1.0);
 
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, TOP_FADE_BAND_H));
@@ -1462,5 +1755,124 @@ mod tests {
         assert_eq!(mesh.vertices[1].color.a(), 255);
         assert_eq!(mesh.vertices[2].color.a(), 0);
         assert_eq!(mesh.vertices[3].color.a(), 0);
+    }
+
+    #[test]
+    fn sidebar_fill_honors_glass_transparent_and_solid_modes() {
+        use crate::ui::preset::{AppearanceConfig, PresetId, ThemeMode};
+        let glass_cfg = AppearanceConfig {
+            preset: PresetId::YtmRs,
+            theme_mode: ThemeMode::Dark,
+            ..Default::default()
+        };
+        let glass_dark = BongTheme::from_appearance(&glass_cfg, None, Color32::WHITE, false);
+        assert_eq!(sidebar_fill(&glass_dark), Color32::from_black_alpha(71));
+
+        let glass_light_cfg = AppearanceConfig {
+            preset: PresetId::YtmRs,
+            theme_mode: ThemeMode::Light,
+            ..Default::default()
+        };
+        let glass_light = BongTheme::from_appearance(&glass_light_cfg, None, Color32::WHITE, false);
+        assert_eq!(sidebar_fill(&glass_light), Color32::from_white_alpha(140));
+
+        let trans_cfg = AppearanceConfig {
+            preset: PresetId::AppleTify,
+            ..Default::default()
+        };
+        let trans_theme = BongTheme::from_appearance(&trans_cfg, None, Color32::WHITE, false);
+        assert_eq!(sidebar_fill(&trans_theme), Color32::TRANSPARENT);
+
+        let solid_cfg = AppearanceConfig {
+            preset: PresetId::BetterYtm,
+            ..Default::default()
+        };
+        let solid_theme = BongTheme::from_appearance(&solid_cfg, None, Color32::WHITE, false);
+        assert_eq!(sidebar_fill(&solid_theme).a(), 255);
+    }
+
+    #[test]
+    fn full_bleed_sidebar_starts_at_y0_and_pins_settings_to_bottom() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        theme.apply(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 720.0));
+        let mut rail_expanded = true;
+        let mut active = NavDestination::Home;
+        let mut mascot_slots = MascotSlots::default();
+        let mut actions = WindowActions::default();
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_nav_rail(
+                    ctx,
+                    &theme,
+                    200.0,
+                    &mut rail_expanded,
+                    &mut active,
+                    &mut mascot_slots,
+                    &mut actions,
+                );
+                egui::CentralPanel::default().show(ctx, |_| {});
+            },
+        );
+
+        let find_label_y = |needle: &str| {
+            out.shapes.iter().find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.job.text == needle => Some(t.pos.y),
+                _ => None,
+            })
+        };
+        let brand_y = find_label_y("Bông").expect("brand header in sidebar");
+        let home_y = find_label_y("Trang chủ").expect("home item");
+        let settings_y = find_label_y("Cài đặt").expect("pinned settings item");
+        assert!(brand_y < 40.0, "brand header must sit at top y=0 band, got {brand_y}");
+        assert!(home_y < 140.0);
+        assert!(settings_y > 600.0, "Cài đặt must be pinned to bottom, got {settings_y}");
+    }
+
+    #[test]
+    fn theme_ripple_expands_monotonically_from_origin_and_stops_after_duration() {
+        let origin = pos2(320.0, 410.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        assert!(
+            ThemeRipple::start(
+                origin,
+                Color32::from_rgb(0xFA, 0x24, 0x3C),
+                Color32::BLACK,
+                Color32::WHITE,
+                1.0,
+                0.0,
+            )
+            .is_none()
+        );
+
+        let ripple = ThemeRipple::start(
+            origin,
+            Color32::from_rgb(0xFA, 0x24, 0x3C),
+            Color32::from_rgb(0x10, 0x10, 0x10),
+            Color32::from_rgb(0xF5, 0xF4, 0xF8),
+            10.0,
+            1.0,
+        )
+        .expect("active ripple");
+        assert_eq!(ripple.origin, origin);
+        assert!(ripple.is_active(10.0));
+        assert!(ripple.is_active(10.41));
+        assert!(!ripple.is_active(10.42));
+        assert!(!ripple.is_active(10.50));
+
+        let r0 = ripple.radius(screen, 10.0);
+        let r1 = ripple.radius(screen, 10.10);
+        let r2 = ripple.radius(screen, 10.25);
+        let r3 = ripple.radius(screen, 10.42);
+        assert_eq!(r0, 0.0);
+        assert!(r1 > r0 && r2 > r1 && r3 >= r2);
+        assert!((ripple.alpha(10.42) - 0.0).abs() < 1e-5);
     }
 }

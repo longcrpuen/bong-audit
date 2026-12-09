@@ -23,7 +23,9 @@ use crate::ui::overlays::{
     NowPlayingTransition, ToastState, ToastUndoAction, render_now_playing_overlay_with_vinyl,
     render_queue_drawer, render_toast,
 };
-use crate::ui::player_bar::{PlayerBarActions, SeekLatchState, render_player_bar};
+use crate::ui::player_bar::{
+    PlayerBarActions, SeekLatchState, compute_floating_bar_rect, render_player_bar,
+};
 use crate::ui::preset::{
     AppearanceConfig, BgAnimGuardInput, CoverShape, read_windows_accent_color,
     read_windows_apps_use_light_theme, should_animate_bg,
@@ -33,8 +35,9 @@ use crate::ui::search_bar::{
 };
 use crate::ui::settings_view::render_settings_view;
 use crate::ui::shell::{
-    TOP_FADE_BAND_H, handle_edge_resize_hit_targets, render_nav_rail, render_top_bar,
-    top_fade_alpha, top_fade_band_mesh,
+    TOP_BAR_HEIGHT, TOP_FADE_BAND_H, ThemeRipple, handle_edge_resize_hit_targets,
+    render_floating_search_header, render_nav_rail, render_window_controls, top_fade_alpha,
+    top_fade_band_mesh,
 };
 use crate::ui::theme::{BongTheme, ThemePreset, WallpaperBackdrop, install_fonts};
 use crate::ui::views::{
@@ -180,6 +183,7 @@ pub struct BongApp {
     now_playing_animating: bool,
     np_queue_open: bool,
     np_transition: NowPlayingTransition,
+    theme_ripple: Option<ThemeRipple>,
     toast: ToastState,
     library_subtab: LibrarySubTab,
     search_bar: SearchBarState,
@@ -311,6 +315,7 @@ impl BongApp {
             now_playing_animating: false,
             np_queue_open: true,
             np_transition: NowPlayingTransition::default(),
+            theme_ripple: None,
             toast: ToastState::default(),
             library_subtab: LibrarySubTab::History,
             search_bar: SearchBarState::default(),
@@ -429,6 +434,7 @@ impl BongApp {
             || self.rail_anim_start.is_some()
             || self.queue_drawer_animating
             || self.now_playing_animating
+            || self.theme_ripple.is_some()
     }
 
     fn refresh_liked(&mut self) {
@@ -1777,11 +1783,18 @@ impl BongApp {
             .flatten();
         self.sync_appearance(ctx, ambient_accent, false);
 
+        let now_secs = ctx.input(|i| i.time);
+        if let Some(ripple) = self.theme_ripple {
+            if !ripple.is_active(now_secs) {
+                self.theme_ripple = None;
+            }
+        }
+
         let bg_drift_active = self.theme_preset != ThemePreset::LinuxRice
             && should_animate_bg(BgAnimGuardInput {
                 anim_bg: self.theme.anim_bg,
                 flat_bg: self.theme.flat_bg,
-                ambient_cover_sync: self.theme.classic.ambient_cover_sync,
+                ambient_cover_sync: self.theme.classic.ambient_cover_sync && self.theme.sync_page_bg,
                 bg_speed: self.theme.bg_speed,
                 is_playing: state.is_playing,
                 has_track: state.active_track.is_some(),
@@ -1805,57 +1818,98 @@ impl BongApp {
         }
 
         if self.theme_preset != ThemePreset::LinuxRice {
-            crate::ui::shell::paint_ambient_backdrop_ex(
-                ctx,
-                &self.theme,
-                ambient_accent,
-                self.bg_drift_phase,
-            );
+            if let Some(ref ripple) = self.theme_ripple {
+                let bg_painter = ctx.layer_painter(egui::LayerId::background());
+                bg_painter.rect_filled(
+                    ctx.screen_rect(),
+                    egui::CornerRadius::ZERO,
+                    ripple.blended_surface(now_secs),
+                );
+            } else {
+                crate::ui::shell::paint_ambient_backdrop_ex(
+                    ctx,
+                    &self.theme,
+                    ambient_accent,
+                    self.bg_drift_phase,
+                );
+            }
         }
 
         let mut win_actions = WindowActions::default();
         self.mascot_slots = MascotSlots::default();
 
-        // 1) Render Bottom Player Bar FIRST so it spans 100% of `ctx.screen_rect().width()` edge-to-edge.
+        // 1) Render Player Bar FIRST: floating pill uses ONLY `Order::Foreground` `Area` (zero
+        // docked `TopBottomPanel`), while docked bars reserve a bottom panel.
         let bar_reserve_h = self.theme.player_bar_reserve_height();
         let queue_btn_active = if self.now_playing_open {
             self.np_queue_open
         } else {
             self.queue_drawer_open
         };
-        // Panel only reserves the space; the bar paints on a Foreground Area so Now Playing
-        // (extended behind it) never covers the bar.
-        let bar_panel_rect = egui::TopBottomPanel::bottom("bong_player_bar")
-            .exact_height(bar_reserve_h)
-            .show_separator_line(false)
-            .frame(egui::Frame::NONE)
-            .show(ctx, |_| {})
-            .response
-            .rect;
-        let player_actions = egui::Area::new(egui::Id::new("bong_player_bar_layer"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(bar_panel_rect.min)
-            .constrain(false)
-            .show(ctx, |ui| {
-                ui.set_max_size(egui::vec2(ctx.screen_rect().width(), bar_reserve_h));
-                render_player_bar(
-                    ui,
-                    &self.theme,
-                    &state,
-                    &self.liked_ids,
-                    &mut self.artwork,
-                    queue_btn_active,
-                    self.now_playing_open,
-                    self.rail_width,
-                    &mut self.mascot_slots,
-                    &mut self.seek_latch,
-                )
-            })
-            .inner;
+        let player_actions = if self.theme.classic.player_bar_floating {
+            let float_rect = compute_floating_bar_rect(ctx.screen_rect(), &self.theme.classic);
+            egui::Area::new(egui::Id::new("bong_player_bar_layer"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(float_rect.min)
+                .default_size(float_rect.size())
+                .constrain(false)
+                .fade_in(false)
+                .show(ctx, |ui| {
+                    ui.set_min_size(float_rect.size());
+                    ui.set_max_size(float_rect.size());
+                    render_player_bar(
+                        ui,
+                        &self.theme,
+                        &state,
+                        &self.liked_ids,
+                        &mut self.artwork,
+                        queue_btn_active,
+                        self.now_playing_open,
+                        self.rail_width,
+                        &mut self.mascot_slots,
+                        &mut self.seek_latch,
+                    )
+                })
+                .inner
+        } else {
+            let bar_panel_rect = egui::TopBottomPanel::bottom("bong_player_bar")
+                .exact_height(bar_reserve_h)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE)
+                .show(ctx, |_| {})
+                .response
+                .rect;
+            egui::Area::new(egui::Id::new("bong_player_bar_layer"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(bar_panel_rect.min)
+                .constrain(false)
+                .fade_in(false)
+                .show(ctx, |ui| {
+                    ui.set_max_size(egui::vec2(ctx.screen_rect().width(), bar_reserve_h));
+                    render_player_bar(
+                        ui,
+                        &self.theme,
+                        &state,
+                        &self.liked_ids,
+                        &mut self.artwork,
+                        queue_btn_active,
+                        self.now_playing_open,
+                        self.rail_width,
+                        &mut self.mascot_slots,
+                        &mut self.seek_latch,
+                    )
+                })
+                .inner
+        };
         self.apply_player_actions(ctx, &state, player_actions);
 
-        // 2) Render full-height Side Queue Drawer BEFORE Top Bar, Nav Rail, and CentralPanel so it
-        // spans continuously from `y = 0.0` (`screen.top()`) down to the top edge of the Player Bar.
+        // 2) Render full-height Side Queue Drawer BEFORE Nav Rail and CentralPanel so it
+        // spans continuously from `y = 0.0` (`screen.top()`) down to the bottom/docked bar.
+        let drawer_bottom_reserve = if self.theme.classic.player_bar_floating {
+            0.0
+        } else {
+            bar_reserve_h
+        };
         let side_queue_open = self.queue_drawer_open && !self.now_playing_open;
         let (queue_actions, queue_close, queue_anim) = render_queue_drawer(
             ctx,
@@ -1863,7 +1917,7 @@ impl BongApp {
             &state,
             &mut self.artwork,
             side_queue_open,
-            bar_reserve_h,
+            drawer_bottom_reserve,
             &mut win_actions,
         );
         self.queue_drawer_animating = queue_anim;
@@ -1873,15 +1927,14 @@ impl BongApp {
         }
         self.apply_views_actions(ctx, &state, queue_actions);
 
-        // 3) Render Top Bar (Search Bar + `Order::Foreground` top-right `— □ ×` notch).
+        // 3) Full-bleed Sidebar (`y = 0.0`) with `≡ Bông` header and bottom-pinned `Cài đặt`.
         let prev_rail_expanded = self.rail_expanded;
-        let (search_action, debounce_repaint, go_home, _hamburger_animating) = render_top_bar(
+        let (nav_switched, go_home) = render_nav_rail(
             ctx,
             &self.theme,
+            self.rail_width,
             &mut self.rail_expanded,
-            &mut self.search_bar,
-            self.is_searching,
-            window_maximized,
+            &mut self.nav,
             &mut self.mascot_slots,
             &mut win_actions,
         );
@@ -1912,11 +1965,8 @@ impl BongApp {
             self.now_playing_open = false;
             self.pending_scroll_reset = true;
         }
-        if let SearchBarAction::SubmitQuery(q) = search_action {
-            self.submit_query(ctx, &q, false);
-        }
 
-        if let Some(dest) = render_nav_rail(ctx, &self.theme, self.rail_width, &mut self.nav) {
+        if let Some(dest) = nav_switched {
             self.now_playing_open = false;
             self.pending_scroll_reset = true;
             match dest {
@@ -1951,6 +2001,8 @@ impl BongApp {
         }
 
         let mut appearance_changed = false;
+        let mut ripple_origin: Option<egui::Pos2> = None;
+        let mut central_panel_rect = ctx.screen_rect();
         let reset_scroll = std::mem::take(&mut self.pending_scroll_reset);
         let view_actions = egui::CentralPanel::default()
             .frame(
@@ -1961,6 +2013,7 @@ impl BongApp {
             )
             .show(ctx, |ui| {
                 let panel_rect = ui.max_rect();
+                central_panel_rect = panel_rect;
                 let (out, page_scrolled) = match self.nav {
                     NavDestination::Home => render_home_view(
                         ui,
@@ -2012,7 +2065,7 @@ impl BongApp {
                         &mut self.artwork,
                     ),
                     NavDestination::Settings => {
-                        let (out, scrolled, changed) = render_settings_view(
+                        let (out, scrolled, changed, r_origin) = render_settings_view(
                             ui,
                             &self.theme,
                             &state,
@@ -2022,6 +2075,7 @@ impl BongApp {
                             reset_scroll,
                         );
                         appearance_changed = changed;
+                        ripple_origin = r_origin;
                         (out, scrolled)
                     }
                     NavDestination::Artist => {
@@ -2053,23 +2107,65 @@ impl BongApp {
                 };
                 let scrolled = top_fade_alpha(page_scrolled);
                 if scrolled > 0.0 {
-                    let band = egui::Rect::from_min_max(
+                    let fade_col = crate::ui::shell::top_fade_color(&self.theme).gamma_multiply(scrolled);
+                    let top_band = egui::Rect::from_min_max(
                         panel_rect.left_top(),
-                        egui::pos2(panel_rect.right(), panel_rect.top() + TOP_FADE_BAND_H),
+                        egui::pos2(panel_rect.right(), panel_rect.top() + TOP_BAR_HEIGHT),
                     );
-                    ui.painter().add(egui::Shape::mesh(top_fade_band_mesh(
-                        band,
-                        crate::ui::shell::top_fade_color(&self.theme).gamma_multiply(scrolled),
-                    )));
+                    ui.painter()
+                        .rect_filled(top_band, egui::CornerRadius::ZERO, fade_col);
+                    let grad_band = egui::Rect::from_min_max(
+                        egui::pos2(panel_rect.left(), panel_rect.top() + TOP_BAR_HEIGHT),
+                        egui::pos2(
+                            panel_rect.right(),
+                            panel_rect.top() + TOP_BAR_HEIGHT + TOP_FADE_BAND_H,
+                        ),
+                    );
+                    ui.painter()
+                        .add(egui::Shape::mesh(top_fade_band_mesh(grad_band, fade_col)));
                 }
                 out
             })
             .inner;
+
+        let debounce_repaint = if !self.now_playing_open && !self.now_playing_animating {
+            let (search_action, debounce_repaint) = render_floating_search_header(
+                ctx,
+                &self.theme,
+                central_panel_rect,
+                &mut self.search_bar,
+                self.is_searching,
+                &mut win_actions,
+            );
+            if let SearchBarAction::SubmitQuery(q) = search_action {
+                self.submit_query(ctx, &q, false);
+            }
+            debounce_repaint
+        } else {
+            None
+        };
+
         if appearance_changed {
+            let prev_surface = self.theme.surface;
             self.sync_appearance(ctx, ambient_accent, true);
+            if let Some(origin) = ripple_origin {
+                self.theme_ripple = ThemeRipple::start(
+                    origin,
+                    self.theme.primary,
+                    prev_surface,
+                    self.theme.surface,
+                    now_secs,
+                    self.theme.anim_speed,
+                );
+            }
         }
         self.apply_views_actions(ctx, &state, view_actions);
 
+        let np_bottom_reserve = if self.theme.classic.player_bar_floating {
+            self.theme.classic.bar_height + self.theme.classic.bar_margin[1]
+        } else {
+            bar_reserve_h
+        };
         let (np_actions, np_close, np_anim) = render_now_playing_overlay_with_vinyl(
             ctx,
             &self.theme,
@@ -2078,7 +2174,7 @@ impl BongApp {
             &mut self.artwork,
             self.now_playing_open,
             self.np_queue_open,
-            bar_reserve_h,
+            np_bottom_reserve,
             &mut self.np_transition,
             &mut win_actions,
             self.vinyl_angle_rad,
@@ -2091,12 +2187,17 @@ impl BongApp {
         self.apply_views_actions(ctx, &state, np_actions);
 
         if let Some(ToastUndoAction::RestoreLike { track, was_liked }) =
-            render_toast(ctx, &self.theme, &mut self.toast, bar_reserve_h, now)
+            render_toast(ctx, &self.theme, &mut self.toast, np_bottom_reserve, now)
         {
             if self.liked_ids.contains(&track.id) != was_liked {
                 self.toggle_like_track_with_toast(&track, false);
             }
             ctx.request_repaint();
+        }
+
+        render_window_controls(ctx, &self.theme, window_maximized, &mut win_actions);
+        if let Some(ref ripple) = self.theme_ripple {
+            ripple.paint(ctx, now_secs);
         }
 
         crate::ui::icons::render_unlike_hold_hint(ctx, &self.theme);

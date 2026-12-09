@@ -11,7 +11,7 @@ use egui::{
 
 use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb};
 use crate::ui::icons::{self, HeartAction};
-use crate::ui::preset::{BarLayout, PlayButtonStyle, ProgressPlacement};
+use crate::ui::preset::{BarLayout, ClassicPreset, PlayButtonStyle, ProgressPlacement};
 use crate::ui::theme::{BongTheme, medium, regular};
 use crate::ui::{MascotSlots, format_duration_ms};
 
@@ -120,18 +120,32 @@ pub fn paint_slim_slider(
     resp
 }
 
-/// Evaluates the zero-jump `pending_seek` latch and renders the `ytm-rs` full-width slim
-/// seekbar flush along the very top edge of the Player Bar (`3px` idle -> `5px` on hover with
-/// grab knob, interactive scrubbing across 100% viewport width).
-/// Returns `(display_ms, committed_seek_ms, held_preview_ms, hit_rect)`.
-pub fn step_top_edge_seek_bar(
+/// Computes the centered/inset floating player bar rect for `player_bar_floating == true`.
+pub fn compute_floating_bar_rect(screen: Rect, classic: &ClassicPreset) -> Rect {
+    let mx = classic.bar_margin[0];
+    let my = classic.bar_margin[1];
+    let bar_h = classic.bar_height;
+    let avail_w = (screen.width() - mx * 2.0).max(280.0);
+    let pill_w = classic.bar_max_px.map_or(avail_w, |m| avail_w.min(m));
+    let left = (screen.center().x - pill_w * 0.5).max(screen.left() + mx);
+    let bottom = (screen.bottom() - my).max(screen.top() + bar_h);
+    Rect::from_min_size(pos2(left, bottom - bar_h), vec2(pill_w, bar_h))
+}
+
+/// Shared zero-jump `SeekLatchState` evaluation + pointer scrubbing + hover tooltip renderer.
+#[allow(clippy::too_many_arguments)]
+fn step_seek_interaction(
     ui: &mut egui::Ui,
-    bar_rect: Rect,
+    seek_id: egui::Id,
+    hit_rect: Rect,
+    left: f32,
+    right: f32,
     has_track: bool,
     state: &AudioState,
     latch: &mut SeekLatchState,
     theme: &BongTheme,
     now: Instant,
+    calc_track_rect: impl FnOnce(f32) -> (Rect, CornerRadius),
 ) -> (u64, Option<u64>, Option<u64>, Rect) {
     if !has_track {
         latch.seek_drag_ms = None;
@@ -164,21 +178,6 @@ pub fn step_top_edge_seek_bar(
             .min(duration_ms)
     };
 
-    let left = bar_rect.left();
-    let right = bar_rect.right().max(left + 1.0);
-    let at_bottom = theme.classic.progress_placement == ProgressPlacement::BottomEdge;
-    let hit_rect = if at_bottom {
-        Rect::from_min_max(
-            pos2(left, (bar_rect.bottom() - SEEK_HIT_HEIGHT).max(bar_rect.top())),
-            pos2(right, bar_rect.bottom()),
-        )
-    } else {
-        Rect::from_min_max(
-            pos2(left, bar_rect.top()),
-            pos2(right, (bar_rect.top() + SEEK_HIT_HEIGHT).min(bar_rect.bottom())),
-        )
-    };
-    let seek_id = ui.make_persistent_id("bong_top_edge_seekbar");
     let seek_resp = ui.interact(
         hit_rect,
         seek_id,
@@ -241,25 +240,7 @@ pub fn step_top_edge_seek_bar(
         hovered_or_down,
         theme.scaled_anim_secs(0.12),
     );
-    let idle_h = theme.classic.progress_px.max(2.0);
-    let hover_h = (idle_h + 2.0).max(5.0);
-    let track_h = idle_h + (hover_h - idle_h) * hover_t;
-    let track_rounding = if idle_h >= 6.0 {
-        CornerRadius::same((track_h * 0.5).round() as u8)
-    } else {
-        CornerRadius::ZERO
-    };
-    let track_rect = if at_bottom {
-        Rect::from_min_max(
-            pos2(left, (bar_rect.bottom() - track_h).max(bar_rect.top())),
-            pos2(right, bar_rect.bottom()),
-        )
-    } else {
-        Rect::from_min_max(
-            pos2(left, bar_rect.top()),
-            pos2(right, bar_rect.top() + track_h),
-        )
-    };
+    let (track_rect, track_rounding) = calc_track_rect(hover_t);
 
     let base_prog = theme.classic.progress_color.unwrap_or(theme.primary);
     let active_color = base_prog.gamma_multiply(theme.classic.progress_alpha);
@@ -326,6 +307,113 @@ pub fn step_top_edge_seek_bar(
     (active_ms, committed, preview_out, hit_rect)
 }
 
+/// Evaluates the zero-jump `pending_seek` latch and renders the `ytm-rs` full-width slim
+/// seekbar flush along the top or bottom edge of the Player Bar.
+/// Returns `(display_ms, committed_seek_ms, held_preview_ms, hit_rect)`.
+pub fn step_top_edge_seek_bar(
+    ui: &mut egui::Ui,
+    bar_rect: Rect,
+    has_track: bool,
+    state: &AudioState,
+    latch: &mut SeekLatchState,
+    theme: &BongTheme,
+    now: Instant,
+) -> (u64, Option<u64>, Option<u64>, Rect) {
+    let left = bar_rect.left();
+    let right = bar_rect.right().max(left + 1.0);
+    let at_bottom = theme.classic.progress_placement == ProgressPlacement::BottomEdge;
+    let hit_rect = if at_bottom {
+        Rect::from_min_max(
+            pos2(left, (bar_rect.bottom() - SEEK_HIT_HEIGHT).max(bar_rect.top())),
+            pos2(right, bar_rect.bottom()),
+        )
+    } else {
+        Rect::from_min_max(
+            pos2(left, bar_rect.top()),
+            pos2(right, (bar_rect.top() + SEEK_HIT_HEIGHT).min(bar_rect.bottom())),
+        )
+    };
+    let seek_id = ui.make_persistent_id("bong_top_edge_seekbar");
+    step_seek_interaction(
+        ui,
+        seek_id,
+        hit_rect,
+        left,
+        right,
+        has_track,
+        state,
+        latch,
+        theme,
+        now,
+        |hover_t| {
+            let idle_h = theme.classic.progress_px.max(2.0);
+            let hover_h = (idle_h + 2.0).max(5.0);
+            let track_h = idle_h + (hover_h - idle_h) * hover_t;
+            let track_rounding = if idle_h >= 6.0 || theme.classic.player_bar_floating {
+                CornerRadius::same((track_h * 0.5).round() as u8)
+            } else {
+                CornerRadius::ZERO
+            };
+            let track_rect = if at_bottom {
+                Rect::from_min_max(
+                    pos2(left, (bar_rect.bottom() - track_h).max(bar_rect.top())),
+                    pos2(right, bar_rect.bottom()),
+                )
+            } else {
+                Rect::from_min_max(
+                    pos2(left, bar_rect.top()),
+                    pos2(right, bar_rect.top() + track_h),
+                )
+            };
+            (track_rect, track_rounding)
+        },
+    )
+}
+
+/// Renders an inline rounded-pill seekbar (used by `Better-YTM` `ProgressPlacement::AboveTransport`).
+fn step_inline_pill_seek_bar(
+    ui: &mut egui::Ui,
+    slot_rect: Rect,
+    has_track: bool,
+    state: &AudioState,
+    latch: &mut SeekLatchState,
+    theme: &BongTheme,
+    now: Instant,
+) -> (u64, Option<u64>, Option<u64>) {
+    let left = slot_rect.left();
+    let right = slot_rect.right().max(left + 1.0);
+    let cy = slot_rect.center().y;
+    let hit_rect = Rect::from_min_max(
+        pos2(left, cy - SEEK_HIT_HEIGHT * 0.5),
+        pos2(right, cy + SEEK_HIT_HEIGHT * 0.5),
+    );
+    let seek_id = ui.make_persistent_id("bong_inline_pill_seekbar");
+    let (ms, commit, preview, _) = step_seek_interaction(
+        ui,
+        seek_id,
+        hit_rect,
+        left,
+        right,
+        has_track,
+        state,
+        latch,
+        theme,
+        now,
+        |hover_t| {
+            let idle_h = theme.classic.progress_px.max(4.0);
+            let hover_h = (idle_h + 1.5).max(6.0);
+            let track_h = idle_h + (hover_h - idle_h) * hover_t;
+            let track_rect = Rect::from_min_max(
+                pos2(left, cy - track_h * 0.5),
+                pos2(right, cy + track_h * 0.5),
+            );
+            let rounding = CornerRadius::same((track_h * 0.5).ceil() as u8);
+            (track_rect, rounding)
+        },
+    );
+    (ms, commit, preview)
+}
+
 /// Translucent or solid bar shading driven by active preset, `glass_on`, and `is_light`.
 pub fn player_bar_fill(theme: &BongTheme, np_t: f32) -> Color32 {
     if theme.preset == crate::ui::theme::ThemePreset::LinuxRice {
@@ -372,23 +460,23 @@ pub fn render_player_bar(
     }
 
     let screen = ui.ctx().screen_rect();
-    let panel_top = ui.max_rect().top();
-    let bar_h = ui.max_rect().height().max(theme.player_bar_reserve_height().min(PLAYER_BAR_HEIGHT));
-    let full_rect = Rect::from_min_max(
-        pos2(screen.left(), panel_top),
-        pos2(screen.right(), panel_top + bar_h),
-    );
-    ui.set_min_width(screen.width());
-    ui.expand_to_include_rect(full_rect);
-
     let (bar_rect, bar_rounding) = if theme.classic.player_bar_floating {
-        let mx = theme.classic.bar_margin[0];
-        let my = theme.classic.bar_margin[1];
-        (
-            full_rect.shrink2(vec2(mx, my)),
-            CornerRadius::same(theme.classic.bar_radius),
-        )
+        let r = compute_floating_bar_rect(screen, &theme.classic);
+        ui.expand_to_include_rect(r);
+        ui.set_clip_rect(r.expand(24.0));
+        (r, CornerRadius::same(theme.classic.bar_radius))
     } else {
+        let panel_top = ui.max_rect().top();
+        let bar_h = ui
+            .max_rect()
+            .height()
+            .max(theme.player_bar_reserve_height().min(PLAYER_BAR_HEIGHT));
+        let full_rect = Rect::from_min_max(
+            pos2(screen.left(), panel_top),
+            pos2(screen.right(), panel_top + bar_h),
+        );
+        ui.set_min_width(screen.width());
+        ui.expand_to_include_rect(full_rect);
         (full_rect, CornerRadius::ZERO)
     };
 
@@ -397,57 +485,79 @@ pub fn render_player_bar(
         now_playing_open,
         theme.scaled_anim_secs(0.28),
     );
+    if theme.classic.player_bar_floating {
+        ui.painter().add(
+            egui::epaint::Shadow {
+                offset: [0, 6],
+                blur: 20,
+                spread: 0,
+                color: Color32::from_black_alpha(if theme.is_light { 32 } else { 92 }),
+            }
+            .as_shape(bar_rect, bar_rounding),
+        );
+    }
     ui.painter()
         .rect_filled(bar_rect, bar_rounding, player_bar_fill(theme, np_t));
-    if theme.classic.bar_border {
-        let border_col = theme.on_surface.gamma_multiply(0.10);
-        if theme.classic.player_bar_floating {
-            ui.painter().rect_stroke(
-                bar_rect,
-                bar_rounding,
-                Stroke::new(1.0_f32, border_col),
-                egui::StrokeKind::Inside,
-            );
+    if theme.classic.player_bar_floating {
+        let border_col = if theme.is_light {
+            Color32::from_black_alpha(22)
         } else {
-            ui.painter().line_segment(
-                [bar_rect.left_top(), bar_rect.right_top()],
-                Stroke::new(1.0_f32, border_col),
-            );
-        }
+            Color32::from_white_alpha(20)
+        };
+        ui.painter().rect_stroke(
+            bar_rect,
+            bar_rounding,
+            Stroke::new(1.0_f32, border_col),
+            egui::StrokeKind::Inside,
+        );
+    } else if theme.classic.bar_border {
+        let border_col = theme.on_surface.gamma_multiply(0.10);
+        ui.painter().line_segment(
+            [bar_rect.left_top(), bar_rect.right_top()],
+            Stroke::new(1.0_f32, border_col),
+        );
     }
 
     let has_track = state.active_track.is_some();
     let now = Instant::now();
-    let seek_bar_bounds = if theme.classic.player_bar_floating {
-        let inset = f32::from(theme.classic.bar_radius) * 0.55;
-        Rect::from_min_max(
-            pos2(bar_rect.left() + inset, bar_rect.top()),
-            pos2(bar_rect.right() - inset, bar_rect.bottom()),
-        )
+    let uses_edge_seek = theme.classic.progress_placement != ProgressPlacement::AboveTransport;
+    let display_ms = if uses_edge_seek {
+        let inset = theme.classic.progress_inset.max(if theme.classic.player_bar_floating {
+            f32::from(theme.classic.bar_radius) * 0.55
+        } else {
+            0.0
+        });
+        let max_inset = ((bar_rect.width() - 80.0) * 0.5).max(0.0);
+        let clamped_inset = inset.min(max_inset);
+        let seek_bar_bounds = Rect::from_min_max(
+            pos2(bar_rect.left() + clamped_inset, bar_rect.top()),
+            pos2(bar_rect.right() - clamped_inset, bar_rect.bottom()),
+        );
+        let (ms, seek_commit, seek_preview, _) =
+            step_top_edge_seek_bar(ui, seek_bar_bounds, has_track, state, latch, theme, now);
+        actions.seek_commit_ms = seek_commit;
+        actions.seek_preview_ms = seek_preview;
+        ms
     } else {
-        bar_rect
+        0
     };
-    let (display_ms, seek_commit, seek_preview, _) =
-        step_top_edge_seek_bar(ui, seek_bar_bounds, has_track, state, latch, theme, now);
-    actions.seek_commit_ms = seek_commit;
-    actions.seek_preview_ms = seek_preview;
 
-    let body_click_rect = if theme.classic.progress_placement == ProgressPlacement::BottomEdge {
-        Rect::from_min_max(
+    let body_click_rect = match theme.classic.progress_placement {
+        ProgressPlacement::BottomEdge => Rect::from_min_max(
             bar_rect.min,
             pos2(
                 bar_rect.right(),
                 (bar_rect.bottom() - SEEK_HIT_HEIGHT).max(bar_rect.top()),
             ),
-        )
-    } else {
-        Rect::from_min_max(
+        ),
+        ProgressPlacement::TopEdge => Rect::from_min_max(
             pos2(
                 bar_rect.left(),
                 (bar_rect.top() + SEEK_HIT_HEIGHT).min(bar_rect.bottom()),
             ),
             bar_rect.max,
-        )
+        ),
+        ProgressPlacement::AboveTransport => bar_rect,
     };
     let bg_toggle_resp = ui.interact(
         body_click_rect,
@@ -465,9 +575,14 @@ pub fn render_player_bar(
     } else {
         2.0
     };
+    let pad_x = if theme.classic.player_bar_floating && theme.classic.bar_radius >= 30 {
+        26.0
+    } else {
+        22.0
+    };
     let row_rect = Rect::from_min_max(
-        pos2(bar_rect.left() + 24.0, bar_rect.top() + top_pad),
-        pos2(bar_rect.right() - 24.0, bar_rect.bottom() - bot_pad),
+        pos2(bar_rect.left() + pad_x, bar_rect.top() + top_pad),
+        pos2(bar_rect.right() - pad_x, bar_rect.bottom() - bot_pad),
     );
     let row_w = row_rect.width().max(320.0);
 
@@ -505,6 +620,7 @@ pub fn render_player_bar(
                 left_rect,
                 now_playing_open,
                 false,
+                false,
                 &mut actions,
             );
             render_transport_zone(ui, theme, state, has_track, center_rect, &mut actions);
@@ -514,6 +630,7 @@ pub fn render_player_bar(
                 state,
                 has_track,
                 display_ms,
+                true,
                 right_rect,
                 queue_drawer_open,
                 now_playing_open,
@@ -549,6 +666,7 @@ pub fn render_player_bar(
                 center_rect,
                 now_playing_open,
                 true,
+                false,
                 &mut actions,
             );
             render_right_controls_zone(
@@ -557,6 +675,95 @@ pub fn render_player_bar(
                 state,
                 has_track,
                 display_ms,
+                true,
+                right_rect,
+                queue_drawer_open,
+                now_playing_open,
+                &mut actions,
+            );
+        }
+        BarLayout::SongLeft => {
+            let center_w = (row_w * 0.42).clamp(240.0, 460.0);
+            let center_left = (bar_rect.center().x - center_w * 0.5).clamp(
+                row_rect.left() + 200.0,
+                (row_rect.right() - center_w - 190.0).max(row_rect.left()),
+            );
+            let center_rect = Rect::from_min_max(
+                pos2(center_left, row_rect.top()),
+                pos2(center_left + center_w, row_rect.bottom()),
+            );
+            let left_rect = Rect::from_min_max(
+                row_rect.min,
+                pos2(
+                    (center_rect.left() - 16.0).max(row_rect.left() + 100.0),
+                    row_rect.bottom(),
+                ),
+            );
+            let right_rect = Rect::from_min_max(
+                pos2(
+                    (center_rect.right() + 16.0).min(row_rect.right() - 80.0),
+                    row_rect.top(),
+                ),
+                row_rect.max,
+            );
+
+            render_track_info_zone(
+                ui,
+                theme,
+                state,
+                liked_ids,
+                artwork,
+                left_rect,
+                now_playing_open,
+                false,
+                true,
+                &mut actions,
+            );
+
+            let prog_row_h = 20.0_f32;
+            let prog_rect = Rect::from_min_size(
+                pos2(center_rect.left(), center_rect.top() + 4.0),
+                vec2(center_rect.width(), prog_row_h),
+            );
+            let time_w = 42.0_f32;
+            let seek_slot = Rect::from_min_max(
+                pos2(prog_rect.left() + time_w + 6.0, prog_rect.top()),
+                pos2((prog_rect.right() - time_w - 6.0).max(prog_rect.left() + time_w + 48.0), prog_rect.bottom()),
+            );
+            let (inline_ms, seek_commit, seek_preview) =
+                step_inline_pill_seek_bar(ui, seek_slot, has_track, state, latch, theme, now);
+            actions.seek_commit_ms = seek_commit;
+            actions.seek_preview_ms = seek_preview;
+
+            let cur_ms = if has_track { inline_ms } else { 0 };
+            let time_font = egui::FontId::monospace(10.5);
+            ui.painter().text(
+                pos2(prog_rect.left() + time_w, prog_rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                format_duration_ms(cur_ms),
+                time_font.clone(),
+                theme.on_surface_variant,
+            );
+            ui.painter().text(
+                pos2(seek_slot.right() + 6.0, prog_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                format_duration_ms(state.duration_ms),
+                time_font,
+                theme.on_surface_variant,
+            );
+
+            let transport_rect = Rect::from_min_max(
+                pos2(center_rect.left(), prog_rect.bottom() + 2.0),
+                center_rect.max,
+            );
+            render_transport_zone(ui, theme, state, has_track, transport_rect, &mut actions);
+            render_right_controls_zone(
+                ui,
+                theme,
+                state,
+                has_track,
+                inline_ms,
+                false,
                 right_rect,
                 queue_drawer_open,
                 now_playing_open,
@@ -590,11 +797,20 @@ fn render_track_info_zone(
     zone_rect: Rect,
     now_playing_open: bool,
     song_middle: bool,
+    large_art: bool,
     actions: &mut PlayerBarActions,
 ) {
     let mid_y = zone_rect.center().y;
-    let art_dim = (zone_rect.height() - 14.0).clamp(36.0, 44.0);
-    let art_corner = CornerRadius::same(theme.classic.thumb_radius.max(5));
+    let art_dim = if large_art {
+        (zone_rect.height() - 12.0).clamp(44.0, 60.0)
+    } else {
+        (zone_rect.height() - 14.0).clamp(36.0, 44.0)
+    };
+    let art_corner = CornerRadius::same(if large_art {
+        theme.classic.cover_radius
+    } else {
+        theme.classic.thumb_radius.max(5)
+    });
 
     if song_middle {
         ui.painter().rect_filled(
@@ -805,7 +1021,7 @@ fn render_transport_zone(
         |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let controls_w = 28.0 + 30.0 + 40.0 + 30.0 + 28.0 + 4.0 * 6.0;
-            let lead = if theme.classic.bar_layout == BarLayout::SongMiddle {
+            let lead = if matches!(theme.classic.bar_layout, BarLayout::SongMiddle) {
                 0.0
             } else {
                 ((zone_rect.width() - controls_w) * 0.5).max(0.0)
@@ -902,6 +1118,16 @@ fn render_transport_zone(
                         }
                     }
                 }
+                PlayButtonStyle::Bare => {
+                    if play_hovered {
+                        ui.painter().circle_filled(c, 18.0, hover_pill);
+                    }
+                    if has_track || buffering {
+                        active_fg
+                    } else {
+                        theme.on_surface_variant
+                    }
+                }
             };
 
             if buffering {
@@ -992,6 +1218,7 @@ fn render_right_controls_zone(
     state: &AudioState,
     has_track: bool,
     display_ms: u64,
+    show_time: bool,
     right_rect: Rect,
     queue_drawer_open: bool,
     now_playing_open: bool,
@@ -1144,17 +1371,19 @@ fn render_right_controls_zone(
                 }
             }
 
-            let cur_ms = if has_track { display_ms } else { 0 };
-            ui.label(
-                RichText::new(format!(
-                    "{} / {}",
-                    format_duration_ms(cur_ms),
-                    format_duration_ms(state.duration_ms)
-                ))
-                .monospace()
-                .size(11.5)
-                .color(theme.on_surface_variant),
-            );
+            if show_time {
+                let cur_ms = if has_track { display_ms } else { 0 };
+                ui.label(
+                    RichText::new(format!(
+                        "{} / {}",
+                        format_duration_ms(cur_ms),
+                        format_duration_ms(state.duration_ms)
+                    ))
+                    .monospace()
+                    .size(11.5)
+                    .color(theme.on_surface_variant),
+                );
+            }
         },
     );
 }
@@ -1729,5 +1958,87 @@ mod tests {
             std::time::Duration::MAX,
             "paused non-buffering Player Bar must settle to 0 Hz idle"
         );
+    }
+
+    #[test]
+    fn floating_bar_rect_centers_max_width_and_better_ytm_renders_headlessly() {
+        use super::compute_floating_bar_rect;
+        use crate::ui::preset::{AppearanceConfig, PresetId};
+        use egui::{Color32, CornerRadius};
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let at_rect = compute_floating_bar_rect(screen, &PresetId::AppleTify.spec());
+        assert!((at_rect.width() - 1200.0).abs() < 0.5);
+        assert!((at_rect.center().x - 960.0).abs() < 0.5);
+        assert!((at_rect.bottom() - (1080.0 - 14.0)).abs() < 0.5);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        let cfg = AppearanceConfig {
+            preset: PresetId::BetterYtm,
+            ..Default::default()
+        };
+        let theme = BongTheme::from_appearance(&cfg, None, Color32::WHITE, false);
+        theme.apply(&ctx);
+        let mut state = sample_audio_state();
+        state.active_track = Some(bong::models::Track {
+            id: 42,
+            title: "Better-YTM Track".into(),
+            artist: "Nghệ sĩ Test".into(),
+            duration_ms: 195_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: "https://soundcloud.com/test/bytm".into(),
+            transcodings: Vec::new(),
+        });
+        let liked = HashSet::new();
+        let mut mascot_slots = MascotSlots::default();
+        let mut latch = SeekLatchState::default();
+        let float_rect = compute_floating_bar_rect(screen, &theme.classic);
+
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::Area::new(egui::Id::new("test_floating_bar"))
+                        .fixed_pos(float_rect.min)
+                        .default_size(float_rect.size())
+                        .constrain(false)
+                        .fade_in(false)
+                        .show(ctx, |ui| {
+                            ui.set_min_size(float_rect.size());
+                            ui.set_max_size(float_rect.size());
+                            render_player_bar(
+                                ui,
+                                &theme,
+                                &state,
+                                &liked,
+                                &mut artwork,
+                                false,
+                                false,
+                                200.0,
+                                &mut mascot_slots,
+                                &mut latch,
+                            );
+                        });
+                },
+            );
+        }
+        let has_pill = out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Rect(r) => {
+                (r.rect.width() - float_rect.width()).abs() < 1.0
+                    && r.corner_radius == CornerRadius::same(theme.classic.bar_radius)
+            }
+            _ => false,
+        });
+        assert!(has_pill, "floating player bar must render floating pill rect");
     }
 }

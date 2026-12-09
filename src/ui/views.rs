@@ -16,7 +16,7 @@ use crate::ui::track_row::{
     TRACK_ROW_GAP, TRACK_ROW_HEIGHT, empty_box, render_clickable_track_row,
     render_track_rows_slice, visible_rows_range,
 };
-use crate::ui::{LibrarySubTab, NavDestination, PAGE_CONTENT_MARGIN};
+use crate::ui::{LibrarySubTab, NavDestination};
 
 pub use crate::ui::home_explore::{
     ArtistPageState, ExploreState, render_artist_view, render_explore_view, render_home_view,
@@ -48,7 +48,7 @@ pub fn render_library_view(
 
     let scroll_out = scroll.show(ui, |ui| {
         Frame::NONE
-            .inner_margin(PAGE_CONTENT_MARGIN)
+            .inner_margin(theme.content_margin())
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -295,6 +295,10 @@ pub fn render_library_view(
                 }
             }
         }
+                let bottom_sp = theme.page_bottom_spacer();
+                if bottom_sp > 0.0 {
+                    ui.add_space(bottom_sp);
+                }
             });
     });
 

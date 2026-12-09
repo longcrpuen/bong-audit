@@ -17,10 +17,6 @@ pub mod wheel;
 
 use winit::window::ResizeDirection;
 
-/// Uniform inner padding placed inside each tab's `ScrollArea` so the floating vertical
-/// scrollbar sits flush against the window right edge without overlapping page controls.
-pub const PAGE_CONTENT_MARGIN: egui::Margin = egui::Margin::symmetric(24, 20);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavDestination {
     Home,

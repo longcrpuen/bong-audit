@@ -216,19 +216,21 @@ pub fn render_search_bar(
         },
     );
 
-    let pill_fill = if pill_focused || pill_resp.hovered() {
-        theme.panel_fill(theme.surface_container_highest)
+    let pill_fill = if theme.glass_on {
+        if theme.is_light {
+            egui::Color32::from_black_alpha(if pill_focused || pill_resp.hovered() { 26 } else { 15 })
+        } else {
+            egui::Color32::from_white_alpha(if pill_focused || pill_resp.hovered() { 31 } else { 20 })
+        }
+    } else if pill_focused || pill_resp.hovered() {
+        theme.surface_container_highest
     } else {
-        theme.panel_fill(theme.surface_container_high)
+        theme.surface_container_high
     };
     let search_r = CornerRadius::same(theme.classic.search_radius);
-    let border_stroke = if theme.classic.search_border_alpha > 0.0 {
-        Stroke::new(
-            1.0_f32,
-            theme
-                .on_surface
-                .gamma_multiply(theme.classic.search_border_alpha),
-        )
+    let border_alpha = theme.classic.search_border_alpha.max(if theme.glass_on { 0.09 } else { 0.0 });
+    let border_stroke = if border_alpha > 0.0 {
+        Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(border_alpha))
     } else {
         Stroke::NONE
     };
@@ -336,36 +338,58 @@ mod tests {
         theme.apply(&ctx);
         let mut state = SearchBarState::default();
         let mut rail_expanded = true;
+        let mut active = crate::ui::NavDestination::Home;
         let mut mascot_slots = crate::ui::MascotSlots::default();
         let mut win_actions = crate::ui::WindowActions::default();
 
         for win_w in [860.0_f32, 1160.0_f32] {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(win_w, 600.0));
-            let out = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    ..Default::default()
-                },
-                |ctx| {
-                    let _ = crate::ui::shell::render_top_bar(
-                        ctx,
-                        &theme,
-                        &mut rail_expanded,
-                        &mut state,
-                        false,
-                        false,
-                        &mut mascot_slots,
-                        &mut win_actions,
-                    );
-                },
-            );
+            let mut out = egui::FullOutput::default();
+            for _ in 0..2 {
+                out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = crate::ui::shell::render_nav_rail(
+                            ctx,
+                            &theme,
+                            200.0,
+                            &mut rail_expanded,
+                            &mut active,
+                            &mut mascot_slots,
+                            &mut win_actions,
+                        );
+                        let mut central_rect = screen;
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            central_rect = ui.max_rect();
+                        });
+                        let _ = crate::ui::shell::render_floating_search_header(
+                            ctx,
+                            &theme,
+                            central_rect,
+                            &mut state,
+                            false,
+                            &mut win_actions,
+                        );
+                        crate::ui::shell::render_window_controls(
+                            ctx,
+                            &theme,
+                            false,
+                            &mut win_actions,
+                        );
+                    },
+                );
+            }
 
             let pill_rect = out
                 .shapes
                 .iter()
                 .find_map(|cs| match &cs.shape {
                     egui::Shape::Rect(r)
-                        if r.corner_radius == CornerRadius::same(theme.classic.search_radius) =>
+                        if r.corner_radius == CornerRadius::same(theme.classic.search_radius)
+                            && r.rect.width() >= SEARCH_PILL_MIN_WIDTH - 1.0 =>
                     {
                         Some(r.rect)
                     }

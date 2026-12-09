@@ -7,7 +7,7 @@ use egui::{
     UiBuilder, pos2, vec2,
 };
 
-use crate::ui::{NavDestination, PAGE_CONTENT_MARGIN};
+use crate::ui::NavDestination;
 use crate::ui::arrive;
 use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb, paint_avatar};
 use crate::ui::format_duration_ms;
@@ -118,7 +118,7 @@ pub fn render_search_view(
 
     let scroll_out = scroll.show(ui, |ui| {
         Frame::NONE
-            .inner_margin(PAGE_CONTENT_MARGIN)
+            .inner_margin(theme.content_margin())
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -308,6 +308,10 @@ pub fn render_search_view(
                     &mut actions,
                 );
             }
+            let bottom_sp = theme.page_bottom_spacer();
+            if bottom_sp > 0.0 {
+                ui.add_space(bottom_sp);
+            }
             });
         });
 
@@ -340,15 +344,25 @@ fn render_top_result_section(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let bg = if is_active {
-        theme.primary_container.gamma_multiply(0.55)
-    } else if pointer_in {
-        theme.panel_fill(theme.surface_container_high)
+    let bg = if is_active || pointer_in {
+        if theme.is_light {
+            egui::Color32::from_black_alpha(15)
+        } else {
+            egui::Color32::from_white_alpha(20)
+        }
     } else {
         theme.panel_fill(theme.surface_container)
     };
     ui.painter()
         .rect_filled(card_rect, CornerRadius::same(18), bg);
+    if is_active {
+        ui.painter().rect_stroke(
+            card_rect,
+            CornerRadius::same(18),
+            Stroke::new(1.0_f32, theme.primary.gamma_multiply(0.55)),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     let mut secondary_interacted = false;
 
@@ -382,11 +396,7 @@ fn render_top_result_section(
                 egui::Label::new(
                     RichText::new(&top.title)
                         .font(display_font_id(18.0))
-                        .color(if is_active {
-                            theme.primary
-                        } else {
-                            theme.on_surface
-                        }),
+                        .color(theme.on_surface),
                 )
                 .truncate()
                 .selectable(false),
@@ -712,7 +722,7 @@ fn render_search_detail(
 
     let scroll_out = scroll.show(ui, |ui| {
         Frame::NONE
-            .inner_margin(PAGE_CONTENT_MARGIN)
+            .inner_margin(theme.content_margin())
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -877,6 +887,10 @@ fn render_search_detail(
                         group_key,
                         actions,
                     );
+                }
+                let bottom_sp = theme.page_bottom_spacer();
+                if bottom_sp > 0.0 {
+                    ui.add_space(bottom_sp);
                 }
             });
     });

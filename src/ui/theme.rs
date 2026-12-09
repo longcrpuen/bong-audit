@@ -70,6 +70,7 @@ pub struct BongTheme {
     pub bg_brightness: f32,
     pub flat_bg: bool,
     pub flat_color: Option<Color32>,
+    pub sync_page_bg: bool,
     pub glass_on: bool,
     pub dim_bright: bool,
     pub anim_speed: f32,
@@ -110,6 +111,7 @@ impl BongTheme {
                 bg_brightness: 1.0,
                 flat_bg: false,
                 flat_color: None,
+                sync_page_bg: false,
                 glass_on: true,
                 dim_bright: true,
                 anim_speed: 1.0,
@@ -144,6 +146,7 @@ impl BongTheme {
                 bg_brightness: 1.0,
                 flat_bg: false,
                 flat_color: None,
+                sync_page_bg: false,
                 glass_on: true,
                 dim_bright: true,
                 anim_speed: 1.0,
@@ -322,6 +325,7 @@ impl BongTheme {
             bg_brightness: cfg.bg_brightness,
             flat_bg: cfg.flat_bg,
             flat_color: cfg.flat_color32(),
+            sync_page_bg: cfg.sync_page_bg,
             glass_on: cfg.glass_on,
             dim_bright: cfg.dim_bright,
             anim_speed: cfg.anim_speed,
@@ -350,6 +354,27 @@ impl BongTheme {
             self.classic.bar_height + self.classic.bar_margin[1] * 2.0
         } else {
             self.classic.bar_height
+        }
+    }
+
+    pub fn surface_elevated(&self) -> Color32 {
+        self.surface_container_high
+    }
+
+    pub fn page_bottom_spacer(&self) -> f32 {
+        if self.classic.player_bar_floating {
+            self.classic.bar_height + self.classic.bar_margin[1] + 12.0
+        } else {
+            0.0
+        }
+    }
+
+    pub fn content_margin(&self) -> egui::Margin {
+        egui::Margin {
+            left: 24,
+            right: 24,
+            top: 68,
+            bottom: 20,
         }
     }
 
@@ -382,6 +407,7 @@ impl BongTheme {
             bg_brightness: 1.0,
             flat_bg: false,
             flat_color: None,
+            sync_page_bg: false,
             glass_on: true,
             dim_bright: true,
             anim_speed: 1.0,
@@ -1276,7 +1302,7 @@ mod tests {
     }
 
     #[test]
-    fn all_ten_presets_pass_wcag_aa_in_light_and_dark_modes() {
+    fn all_twelve_presets_pass_wcag_aa_in_light_and_dark_modes() {
         for preset_id in PresetId::ALL {
             for mode in [ThemeMode::Dark, ThemeMode::Light] {
                 let cfg = AppearanceConfig {
