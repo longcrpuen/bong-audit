@@ -840,6 +840,12 @@ pub fn render_track_list(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hover_pill_never_milky() {
+        assert!(row_pill_fill(false, 1.0).unwrap().a() <= 18);
+        assert!(row_pill_fill(true, 1.0).unwrap().a() <= 30);
+    }
+
     use super::*;
     use crate::ui::theme::ThemePreset;
 

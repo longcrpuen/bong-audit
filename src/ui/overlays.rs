@@ -74,16 +74,6 @@ pub struct NowPlayingTransition {
 }
 
 impl NowPlayingTransition {
-    pub fn sync_idle(&mut self, cur_id: Option<u64>, cur_url: Option<&str>, accent: Color32) {
-        self.current_track_id = cur_id;
-        self.current_cover_url = cur_url.map(str::to_owned);
-        self.last_accent = Some(accent);
-        self.prev_track_id = None;
-        self.prev_accent = None;
-        self.prev_cover_url = None;
-        self.art_changed_time = None;
-    }
-
     pub fn step(
         &mut self,
         cur_id: Option<u64>,
@@ -871,8 +861,12 @@ pub fn render_now_playing_overlay(
         let idle_accent = cur_url
             .and_then(|u| artwork.accent_color(u))
             .unwrap_or(theme.primary);
-        transition.sync_idle(cur_id, cur_url, idle_accent);
-        return (ViewsActions::default(), false, slide_animating);
+        // Keep stepping while closed so the app-wide ambient wash crossfades in lockstep.
+        let (_, blend) = transition.step(cur_id, cur_url, idle_accent, ctx.input(|i| i.time));
+        if blend < 1.0 {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        return (ViewsActions::default(), false, slide_animating || blend < 1.0);
     }
 
     let p = ctx
@@ -918,7 +912,8 @@ pub fn render_now_playing_overlay(
     let avail_w = screen.width().max(320.0);
     let y_offset = (1.0 - t) * avail_h;
     let overlay_rect = Rect::from_min_size(pos2(screen.left(), top + y_offset), vec2(avail_w, avail_h));
-    let visible_clip = Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), bottom));
+    // Backdrop sheet runs behind the translucent Player Bar down to `screen.bottom()`.
+    let visible_clip = Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), screen.bottom()));
 
     let wide = avail_w >= 900.0;
 
@@ -944,8 +939,9 @@ pub fn render_now_playing_overlay(
                 theme.surface
             };
             let painter = ui.painter();
-            painter.rect_filled(panel_rect, CornerRadius::ZERO, base_fill);
-            painter.add(Shape::mesh(now_playing_wash_mesh(panel_rect, accent)));
+            let backdrop = np_backdrop_rect(panel_rect, player_bar_h);
+            painter.rect_filled(backdrop, CornerRadius::ZERO, base_fill);
+            painter.add(Shape::mesh(now_playing_wash_mesh(backdrop, accent)));
 
             // Top-left compact `v` close pill (`ytm-rs` parity) + empty top window-drag strip.
             let notch_painter = ctx.layer_painter(egui::LayerId::new(
@@ -1583,7 +1579,15 @@ fn render_up_next_panel(
     }
 }
 
-fn now_playing_wash_mesh(rect: Rect, accent: Color32) -> Mesh {
+/// Now Playing backdrop: the content panel extended down behind the Player Bar.
+pub(crate) fn np_backdrop_rect(panel_rect: Rect, player_bar_h: f32) -> Rect {
+    Rect::from_min_size(
+        panel_rect.min,
+        vec2(panel_rect.width(), panel_rect.height() + player_bar_h),
+    )
+}
+
+pub(crate) fn now_playing_wash_mesh(rect: Rect, accent: Color32) -> Mesh {
     let mut mesh = Mesh::default();
     let lt = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44);
     let rt = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26);
@@ -1633,6 +1637,13 @@ mod tests {
         assert_eq!(np_art_side(420.0, 700.0), 420.0 * 0.82);
         assert_eq!(np_art_side(420.0, 250.0), 180.0);
         assert_eq!(np_art_side(900.0, 900.0), 440.0);
+    }
+
+    #[test]
+    fn np_backdrop_reaches_screen_bottom() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
+        let panel = Rect::from_min_max(screen.min, pos2(1000.0, 700.0 - 84.0));
+        assert_eq!(np_backdrop_rect(panel, 84.0).bottom(), screen.bottom());
     }
 
     #[test]

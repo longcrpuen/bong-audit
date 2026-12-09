@@ -1669,6 +1669,15 @@ impl BongApp {
             }
         }
 
+        let ambient_accent = (state.active_track.is_some() || state.loading_track.is_some())
+            .then_some(self.np_transition.last_accent)
+            .flatten();
+        if self.theme_preset != ThemePreset::LinuxRice {
+            if let Some(acc) = ambient_accent {
+                crate::ui::shell::paint_ambient_backdrop(ctx, acc);
+            }
+        }
+
         let mut win_actions = WindowActions::default();
         self.mascot_slots = MascotSlots::default();
 
@@ -1678,11 +1687,21 @@ impl BongApp {
         } else {
             self.queue_drawer_open
         };
-        let player_actions = egui::TopBottomPanel::bottom("bong_player_bar")
+        // Panel only reserves the space; the bar paints on a Foreground Area so Now Playing
+        // (extended behind it) never covers the bar.
+        let bar_panel_rect = egui::TopBottomPanel::bottom("bong_player_bar")
             .exact_height(PLAYER_BAR_HEIGHT)
             .show_separator_line(false)
             .frame(egui::Frame::NONE)
+            .show(ctx, |_| {})
+            .response
+            .rect;
+        let player_actions = egui::Area::new(egui::Id::new("bong_player_bar_layer"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(bar_panel_rect.min)
+            .constrain(false)
             .show(ctx, |ui| {
+                ui.set_max_size(egui::vec2(ctx.screen_rect().width(), PLAYER_BAR_HEIGHT));
                 render_player_bar(
                     ui,
                     &self.theme,
@@ -1795,7 +1814,7 @@ impl BongApp {
         let view_actions = egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(self.theme.central_panel_fill())
+                    .fill(crate::ui::shell::central_fill(&self.theme))
                     .stroke(egui::Stroke::NONE)
                     .inner_margin(egui::Margin::ZERO),
             )
@@ -1894,7 +1913,7 @@ impl BongApp {
                     );
                     ui.painter().add(egui::Shape::mesh(top_fade_band_mesh(
                         band,
-                        self.theme.central_panel_fill().gamma_multiply(scrolled),
+                        crate::ui::shell::top_fade_color(&self.theme).gamma_multiply(scrolled),
                     )));
                 }
                 out

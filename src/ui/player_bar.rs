@@ -300,6 +300,14 @@ pub fn step_top_edge_seek_bar(
     (active_ms, committed, preview_out, hit_rect)
 }
 
+/// Translucent bar shading: `black(0.55)` (140) idle -> `black(0.45)` (115) with Now Playing open.
+pub fn player_bar_fill(theme: &BongTheme, np_t: f32) -> Color32 {
+    if theme.preset == crate::ui::theme::ThemePreset::LinuxRice {
+        return theme.panel_fill(theme.surface_container_low);
+    }
+    Color32::from_black_alpha((140.0 - 25.0 * np_t.clamp(0.0, 1.0)).round() as u8)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_player_bar(
     ui: &mut egui::Ui,
@@ -332,11 +340,11 @@ pub fn render_player_bar(
     );
     ui.set_min_width(screen.width());
     ui.expand_to_include_rect(bar_rect);
-    ui.painter().rect_filled(
-        bar_rect,
-        CornerRadius::ZERO,
-        theme.panel_fill(theme.surface_container_low),
-    );
+    let np_t = ui
+        .ctx()
+        .animate_bool_with_time(egui::Id::new("now-playing-overlay"), now_playing_open, 0.28);
+    ui.painter()
+        .rect_filled(bar_rect, CornerRadius::ZERO, player_bar_fill(theme, np_t));
 
     let has_track = state.active_track.is_some();
     let now = Instant::now();
@@ -928,6 +936,13 @@ fn draw_circle_transport_btn(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn player_bar_fill_is_translucent() {
+        let t = crate::ui::theme::BongTheme::from_preset(crate::ui::theme::ThemePreset::BongWarm);
+        assert_eq!(super::player_bar_fill(&t, 1.0).a(), 115);
+        assert_eq!(super::player_bar_fill(&t, 0.0).a(), 140);
+    }
+
     use std::collections::HashSet;
 
     use bong::audio::AudioState;

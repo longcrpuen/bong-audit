@@ -700,7 +700,7 @@ pub fn render_nav_rail(
         .show_separator_line(false)
         .frame(
             Frame::new()
-                .fill(theme.panel_fill(theme.surface_container_low))
+                .fill(sidebar_fill(theme))
                 .stroke(Stroke::NONE)
                 .inner_margin(Margin::symmetric(10, 12)),
         )
@@ -829,10 +829,65 @@ pub fn top_fade_band_mesh(rect: Rect, color: Color32) -> Mesh {
     mesh
 }
 
+/// Sidebar fill: `black(0.28)` over the ambient wash (`LinuxRice` keeps its wallpaper-tuned alpha).
+pub fn sidebar_fill(theme: &BongTheme) -> Color32 {
+    if theme.preset == crate::ui::theme::ThemePreset::LinuxRice {
+        theme.panel_fill(theme.surface_container_low)
+    } else {
+        Color32::from_black_alpha(71)
+    }
+}
+
+/// `CentralPanel` fill: transparent so the ambient wash shows through.
+pub fn central_fill(theme: &BongTheme) -> Color32 {
+    if theme.preset == crate::ui::theme::ThemePreset::LinuxRice {
+        theme.central_panel_fill()
+    } else {
+        Color32::TRANSPARENT
+    }
+}
+
+/// Scrolled-content fade color under the top bar.
+pub fn top_fade_color(theme: &BongTheme) -> Color32 {
+    if theme.preset == crate::ui::theme::ThemePreset::LinuxRice {
+        theme.central_panel_fill()
+    } else {
+        Color32::from_black_alpha(200)
+    }
+}
+
+/// Low-intensity (`<= 0.14` alpha) full-window cover-accent wash.
+pub fn ambient_wash_mesh(rect: Rect, accent: Color32) -> Mesh {
+    let c = |a| Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), a);
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.left_top(), c(35));
+    mesh.colored_vertex(rect.right_top(), c(20));
+    mesh.colored_vertex(rect.right_bottom(), c(6));
+    mesh.colored_vertex(rect.left_bottom(), c(14));
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    mesh
+}
+
+/// Paints the ambient wash on `Order::Background` (call before any panel).
+pub fn paint_ambient_backdrop(ctx: &egui::Context, accent: Color32) {
+    ctx.layer_painter(egui::LayerId::background())
+        .add(egui::Shape::mesh(ambient_wash_mesh(ctx.screen_rect(), accent)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::theme::ThemePreset;
+
+    #[test]
+    fn ambient_fills_are_translucent_and_subtle() {
+        let t = BongTheme::from_preset(ThemePreset::BongWarm);
+        assert_eq!(sidebar_fill(&t), Color32::from_black_alpha(71));
+        assert_eq!(central_fill(&t), Color32::TRANSPARENT);
+        let m = ambient_wash_mesh(Rect::from_min_size(Pos2::ZERO, vec2(10.0, 10.0)), Color32::RED);
+        assert!(m.vertices.iter().all(|v| v.color.a() as f32 / 255.0 <= 0.14));
+    }
 
     #[test]
     fn hit_test_resize_prioritizes_all_four_corners_over_edges() {
