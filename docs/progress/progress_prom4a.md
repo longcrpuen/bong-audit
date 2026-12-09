@@ -14,6 +14,7 @@
 - [x] 7. Automated tests (`142/142` PASS), `cargo clippy --all-targets -- -D warnings` (`0` warnings), `cargo build --release` (`11.37 MiB <= 12 MiB`), and clean commit
 
 ## Verification Log
+- **Implementation Commit**: `1aec01b` (`feat/wave4a-preset-engine-fonts`)
 - **Tests**: `cargo test --quiet` — `61 + 81 = 142 passed, 0 failed`
 - **Clippy**: `cargo clippy --all-targets -- -D warnings` — `PASS (0 warnings)`
 - **Release binary**: `target\release\bong.exe` = `11,924,992` bytes (`11.37 MiB`)
