@@ -213,8 +213,8 @@ pub fn render_explore_view(
                                 theme.primary_container,
                                 theme.primary_container.linear_multiply(1.1),
                                 theme.on_primary_container,
-                                12.0,
-                                |p, c, fg| icons::paint_play_icon(p, c, 12.0, fg),
+                                14.0,
+                                |p, c, fg| icons::paint_play_icon(p, c, 14.0, fg),
                             )
                             .clicked()
                             {

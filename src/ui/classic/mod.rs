@@ -24,9 +24,8 @@ use egui::{Color32, Id};
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::backdrop::CoverBackdrop;
 use crate::ui::classic::chrome::{
-    RAIL_COLLAPSED_W, RAIL_EXPANDED_W, TOP_BAR_HEIGHT, TOP_FADE_BAND_H, central_fill,
-    paint_ambient_backdrop_ex, render_floating_search_header, render_nav_rail,
-    render_window_controls, top_fade_alpha, top_fade_band_mesh, top_fade_color,
+    RAIL_COLLAPSED_W, RAIL_EXPANDED_W, central_fill, paint_ambient_backdrop_ex,
+    paint_page_top_fade, render_floating_search_header, render_nav_rail, render_window_controls,
 };
 use crate::ui::classic::now_playing::{
     NowPlayingTransition, render_now_playing_sheet, step_now_playing_state,
@@ -471,7 +470,7 @@ impl ClassicShell {
         let drawer_bottom_reserve = if self.theme.classic.player_bar_floating {
             0.0
         } else {
-            bar_reserve_h
+            self.theme.bar_height()
         };
         let side_queue_open = self.queue_drawer_open && !self.now_playing_open;
         let (queue_actions, queue_close, queue_anim, queue_width_changed) = render_queue_drawer(
@@ -649,25 +648,7 @@ impl ClassicShell {
                     }
                 };
 
-                let scrolled = top_fade_alpha(page_scrolled);
-                if scrolled > 0.0 {
-                    let fade_col = top_fade_color(&self.theme).gamma_multiply(scrolled);
-                    let top_band = egui::Rect::from_min_max(
-                        panel_rect.left_top(),
-                        egui::pos2(panel_rect.right(), panel_rect.top() + TOP_BAR_HEIGHT),
-                    );
-                    ui.painter()
-                        .rect_filled(top_band, egui::CornerRadius::ZERO, fade_col);
-                    let grad_band = egui::Rect::from_min_max(
-                        egui::pos2(panel_rect.left(), panel_rect.top() + TOP_BAR_HEIGHT),
-                        egui::pos2(
-                            panel_rect.right(),
-                            panel_rect.top() + TOP_BAR_HEIGHT + TOP_FADE_BAND_H,
-                        ),
-                    );
-                    ui.painter()
-                        .add(egui::Shape::mesh(top_fade_band_mesh(grad_band, fade_col)));
-                }
+                paint_page_top_fade(ui.painter(), panel_rect, &self.theme, page_scrolled);
                 (actions, scroll_id)
             })
             .inner;
@@ -675,8 +656,9 @@ impl ClassicShell {
 
         // Bug 1 fix: ONLY gate Search Header on `!np_step.sheet_visible` — NEVER on `accent_blend < 1.0`.
         self.last_search_header_visible = !np_step.sheet_visible;
+        let mut header_reload_clicked = false;
         let debounce_repaint = if !np_step.sheet_visible {
-            let (search_action, debounce_repaint) = render_floating_search_header(
+            let (search_action, reload_clicked, debounce_repaint) = render_floating_search_header(
                 ctx,
                 &self.theme,
                 central_panel_rect,
@@ -684,6 +666,7 @@ impl ClassicShell {
                 input.is_searching,
                 &mut out.win_actions,
             );
+            header_reload_clicked = reload_clicked;
             if let SearchBarAction::SubmitQuery(q) = search_action {
                 out.submit_search_query = Some(q);
             }
@@ -696,11 +679,7 @@ impl ClassicShell {
             self.sync_appearance(ctx, raw_cover_accent, input.theme_preset, true);
         }
 
-        let np_bottom_reserve = if self.theme.classic.player_bar_floating {
-            self.theme.classic.bar_height + self.theme.classic.bar_margin[1]
-        } else {
-            bar_reserve_h
-        };
+        let np_bottom_reserve = self.theme.bar_height();
         let (np_actions, np_close, np_extra_anim) = render_now_playing_sheet(
             ctx,
             &self.theme,
@@ -730,6 +709,7 @@ impl ClassicShell {
 
         // Merge actions cleanly (queue -> page -> now playing; at most one set per frame).
         out.view_actions = merge_views_actions(queue_actions, view_actions, np_actions);
+        out.view_actions.reload_page |= header_reload_clicked;
         out.debounce_repaint = debounce_repaint;
         self.arrive_active = arrive::is_active(ctx);
         out
@@ -797,6 +777,7 @@ fn merge_views_actions(a: ViewsActions, b: ViewsActions, c: ViewsActions) -> Vie
             .or(a.open_playlist_detail),
         close_search_detail: a.close_search_detail || b.close_search_detail || c.close_search_detail,
         close_artist_page: a.close_artist_page || b.close_artist_page || c.close_artist_page,
+        reload_page: a.reload_page || b.reload_page || c.reload_page,
         toggle_pause: a.toggle_pause || b.toggle_pause || c.toggle_pause,
         prev: a.prev || b.prev || c.prev,
         next: a.next || b.next || c.next,

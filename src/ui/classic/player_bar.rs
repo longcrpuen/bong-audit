@@ -592,7 +592,7 @@ pub fn render_player_bar(
 
     match theme.classic.bar_layout {
         BarLayout::Standard => {
-            let center_w = 196.0_f32.min((row_w * 0.34).max(168.0));
+            let center_w = 220.0_f32.min((row_w * 0.34).max(214.0));
             let center_left = (bar_rect.center().x - center_w * 0.5).clamp(
                 row_rect.left() + 170.0,
                 (row_rect.right() - center_w - 220.0).max(row_rect.left()),
@@ -642,7 +642,7 @@ pub fn render_player_bar(
             );
         }
         BarLayout::SongMiddle => {
-            let transport_w = 190.0_f32.min((row_w * 0.28).max(168.0));
+            let transport_w = 220.0_f32.min((row_w * 0.30).max(214.0));
             let left_rect = Rect::from_min_max(
                 row_rect.min,
                 pos2((row_rect.left() + transport_w).min(row_rect.right()), row_rect.bottom()),
@@ -807,7 +807,7 @@ fn render_track_info_zone(
         theme.classic.thumb_radius.max(5)
     });
 
-    let actions_reserve = if state.active_track.is_some() { 68.0 } else { 0.0 };
+    let actions_reserve = if state.active_track.is_some() { 76.0 } else { 0.0 };
     let left_pad = if song_middle {
         let (t, s) = match state.active_track.as_ref().or(state.loading_track.as_ref()) {
             Some(tr) => (tr.title.as_str(), tr.artist.as_str()),
@@ -991,8 +991,8 @@ fn render_track_info_zone(
     if let Some(ref track) = state.active_track {
         let liked = liked_ids.contains(&track.id);
         let actions_x = (text_left + stack_w + 6.0)
-            .min((zone_rect.right() - 62.0 - left_pad).max(text_left));
-        let actions_slot = Rect::from_min_size(pos2(actions_x, mid_y - 15.0), vec2(62.0, 30.0));
+            .min((zone_rect.right() - 70.0 - left_pad).max(text_left));
+        let actions_slot = Rect::from_min_size(pos2(actions_x, mid_y - 17.0), vec2(70.0, 34.0));
         let hover_pill = unorm_ink(theme.is_light, 0.09);
         let mut more_rect = Rect::NOTHING;
 
@@ -1006,8 +1006,8 @@ fn render_track_info_zone(
                     ui,
                     ("player_bar_like", track.id),
                     liked,
-                    vec2(30.0, 30.0),
-                    19.0,
+                    vec2(34.0, 34.0),
+                    18.0,
                     theme,
                 );
                 if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {
@@ -1018,8 +1018,8 @@ fn render_track_info_zone(
                 let menu_open = ui.ctx().data(|d| d.get_temp::<bool>(menu_id)).unwrap_or(false);
                 let more_resp = icons::icon_only_button(
                     ui,
-                    vec2(28.0, 28.0),
-                    CornerRadius::same(14),
+                    vec2(34.0, 34.0),
+                    CornerRadius::same(17),
                     if menu_open { hover_pill } else { Color32::TRANSPARENT },
                     hover_pill,
                     Some("Tùy chọn bài hát"),
@@ -1029,7 +1029,7 @@ fn render_track_info_zone(
                         } else {
                             theme.on_surface_variant
                         };
-                        icons::paint_more_vert_icon(p, c, 15.0, fg);
+                        icons::paint_more_vert_icon(p, c, 18.0, fg);
                     },
                 );
                 more_rect = more_resp.rect;
@@ -1170,7 +1170,7 @@ fn render_transport_zone(
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let controls_w = 28.0 + 30.0 + 40.0 + 30.0 + 28.0 + 4.0 * 6.0;
+            let controls_w = 34.0 + 38.0 + 46.0 + 38.0 + 34.0 + 4.0 * 6.0;
             let lead = if matches!(theme.classic.bar_layout, BarLayout::SongMiddle) {
                 0.0
             } else {
@@ -1187,8 +1187,8 @@ fn render_transport_zone(
             };
             if icons::icon_only_button(
                 ui,
-                vec2(28.0, 28.0),
-                CornerRadius::same(14),
+                vec2(34.0, 34.0),
+                CornerRadius::same(17),
                 Color32::TRANSPARENT,
                 hover_pill,
                 Some(shuf_tip),
@@ -1200,9 +1200,10 @@ fn render_transport_zone(
                     } else {
                         theme.on_surface_variant
                     };
-                    icons::paint_shuffle_icon(painter, center, 15.0, fg);
+                    icons::paint_shuffle_icon(painter, center, 18.0, fg);
                     if state.shuffle_enabled {
-                        painter.circle_filled(center + vec2(0.0, 11.0), 1.5, active_fg);
+                        let dot_y = (center.y + 19.0).min(zone_rect.bottom() - 2.5);
+                        painter.circle_filled(pos2(center.x, dot_y), 2.0, active_fg);
                     }
                 },
             )
@@ -1219,63 +1220,73 @@ fn render_transport_zone(
             }
 
             let buffering = state.is_buffering || state.loading_track.is_some();
-            let play_size = vec2(40.0, 40.0);
+            let active = has_track || buffering;
             let (play_rect, play_resp) = ui.allocate_exact_size(
-                play_size,
+                vec2(46.0, 46.0),
                 if has_track {
                     Sense::click()
                 } else {
                     Sense::hover()
                 },
             );
-            let play_hovered = has_track && play_resp.hovered();
+            let play_hovered = active && play_resp.hovered();
             if play_hovered {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
+            let ph = anim_bool_timed(
+                ui.ctx(),
+                play_resp.id.with("h"),
+                play_hovered,
+                theme.scaled_anim_secs(0.15),
+            );
+            let scale = if active && play_resp.is_pointer_button_down_on() {
+                0.92
+            } else {
+                1.0 + 0.05 * ph
+            };
+            let r = 23.0 * scale;
 
             let c = play_rect.center();
-            let fg = match theme.classic.play_button {
-                PlayButtonStyle::Ghost => {
-                    let outline = if theme.accent_controls && (has_track || buffering) {
-                        theme.primary.gamma_multiply(if play_hovered { 0.70 } else { 0.45 })
-                    } else {
-                        theme.on_surface.gamma_multiply(if play_hovered { 0.24 } else { 0.12 })
-                    };
-                    ui.painter().circle_stroke(c, 18.0, Stroke::new(1.2_f32, outline));
-                    if has_track || buffering {
-                        active_fg
-                    } else {
-                        theme.on_surface_variant
-                    }
-                }
-                PlayButtonStyle::Filled => {
-                    if theme.accent_controls && (has_track || buffering) {
-                        let fill = if play_hovered {
-                            theme.primary.linear_multiply(1.08)
-                        } else {
-                            theme.primary
-                        };
-                        ui.painter().circle_filled(c, 18.5, fill);
-                        theme.on_primary
-                    } else {
-                        if play_hovered {
-                            ui.painter().circle_filled(c, 19.0, hover_pill);
-                        }
-                        if has_track || buffering {
+            let dim = if active { 1.0 } else { 0.5 };
+            let fg = if theme.accent_controls {
+                ui.painter()
+                    .circle_filled(c, r, theme.primary.gamma_multiply(dim));
+                theme.on_primary.gamma_multiply(dim)
+            } else {
+                match theme.classic.play_button {
+                    PlayButtonStyle::Filled => {
+                        let fill = if theme.is_light {
                             theme.on_surface
                         } else {
-                            theme.on_surface_variant
+                            Color32::WHITE
+                        };
+                        let glyph = if theme.is_light {
+                            theme.surface
+                        } else {
+                            Color32::from_rgb(0x0C, 0x0A, 0x0E)
+                        };
+                        ui.painter().circle_filled(c, r, fill.gamma_multiply(dim));
+                        glyph.gamma_multiply(dim)
+                    }
+                    PlayButtonStyle::Bare => {
+                        if ph > 0.001 && active {
+                            ui.painter()
+                                .circle_filled(c, r, unorm_ink(theme.is_light, 0.10 * ph));
                         }
+                        theme.on_surface.gamma_multiply(dim)
                     }
-                }
-                PlayButtonStyle::Bare => {
-                    if play_hovered {
-                        ui.painter().circle_filled(c, 18.0, hover_pill);
-                    }
-                    if has_track || buffering {
-                        active_fg
-                    } else {
-                        theme.on_surface_variant
+                    PlayButtonStyle::Ghost => {
+                        ui.painter().circle_filled(
+                            c,
+                            r,
+                            unorm_ink(theme.is_light, (0.10 + 0.05 * ph) * dim),
+                        );
+                        ui.painter().circle_stroke(
+                            c,
+                            r,
+                            Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.20 * dim)),
+                        );
+                        theme.on_surface.gamma_multiply(dim)
                     }
                 }
             };
@@ -1295,9 +1306,9 @@ fn render_transport_zone(
                 ));
                 ui.ctx().request_repaint_after(Duration::from_millis(33));
             } else if state.is_playing {
-                icons::paint_pause_icon(ui.painter(), c, 20.0, fg);
+                icons::paint_pause_icon(ui.painter(), c, 17.0, fg);
             } else {
-                icons::paint_play_icon(ui.painter(), c, 20.0, fg);
+                icons::paint_play_icon(ui.painter(), c, 17.0, fg);
             }
             let play_clicked = if has_track {
                 let tip = if state.is_playing {
@@ -1328,8 +1339,8 @@ fn render_transport_zone(
             };
             if icons::icon_only_button(
                 ui,
-                vec2(28.0, 28.0),
-                CornerRadius::same(14),
+                vec2(34.0, 34.0),
+                CornerRadius::same(17),
                 Color32::TRANSPARENT,
                 hover_pill,
                 Some(rep_tip),
@@ -1344,12 +1355,13 @@ fn render_transport_zone(
                     icons::paint_repeat_icon(
                         painter,
                         center,
-                        15.0,
+                        18.0,
                         state.repeat_mode,
                         fg,
                     );
                     if repeat_active {
-                        painter.circle_filled(center + vec2(0.0, 11.0), 1.5, active_fg);
+                        let dot_y = (center.y + 19.0).min(zone_rect.bottom() - 2.5);
+                        painter.circle_filled(pos2(center.x, dot_y), 2.0, active_fg);
                     }
                 },
             )
@@ -1395,8 +1407,8 @@ fn render_right_controls_zone(
             };
             if icons::icon_only_button(
                 ui,
-                vec2(30.0, 30.0),
-                CornerRadius::same(15),
+                vec2(34.0, 34.0),
+                CornerRadius::same(17),
                 Color32::TRANSPARENT,
                 hover_pill,
                 Some(np_tip),
@@ -1411,7 +1423,7 @@ fn render_right_controls_zone(
                     icons::paint_chevron_up_down_icon(
                         painter,
                         center,
-                        15.0,
+                        18.0,
                         now_playing_open,
                         fg,
                     );
@@ -1443,8 +1455,8 @@ fn render_right_controls_zone(
                 }
                 if icons::icon_only_button(
                     ui,
-                    vec2(30.0, 30.0),
-                    CornerRadius::same(15),
+                    vec2(34.0, 34.0),
+                    CornerRadius::same(17),
                     Color32::TRANSPARENT,
                     hover_pill,
                     Some("Hàng đợi"),
@@ -1459,7 +1471,7 @@ fn render_right_controls_zone(
                         icons::paint_queue_icon_for_preset(
                             painter,
                             center,
-                            15.0,
+                            18.0,
                             theme.classic.id,
                             fg,
                         );
@@ -1494,8 +1506,8 @@ fn render_right_controls_zone(
             };
             if icons::icon_only_button(
                 ui,
-                vec2(26.0, 26.0),
-                CornerRadius::same(13),
+                vec2(34.0, 34.0),
+                CornerRadius::same(17),
                 Color32::TRANSPARENT,
                 hover_pill,
                 Some(mute_tip),
@@ -1505,7 +1517,7 @@ fn render_right_controls_zone(
                     } else {
                         theme.on_surface_variant
                     };
-                    icons::paint_volume_icon_level(painter, center, 15.0, vol_level, fg);
+                    icons::paint_volume_icon_level(painter, center, 18.0, vol_level, fg);
                 },
             )
             .clicked()
@@ -1549,19 +1561,19 @@ fn draw_circle_transport_btn(
     hover_pill: Color32,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(
-        vec2(30.0, 30.0),
+        vec2(38.0, 38.0),
         if enabled { Sense::click() } else { Sense::hover() },
     );
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        ui.painter().circle_filled(rect.center(), 14.0, hover_pill);
+        ui.painter().circle_filled(rect.center(), 19.0, hover_pill);
     }
     let fg = theme.on_surface;
     let c = rect.center();
     if is_next {
-        icons::paint_next_icon(ui.painter(), c, 15.0, fg);
+        icons::paint_next_icon(ui.painter(), c, 22.0, fg);
     } else {
-        icons::paint_prev_icon(ui.painter(), c, 15.0, fg);
+        icons::paint_prev_icon(ui.painter(), c, 22.0, fg);
     }
     resp
 }
@@ -1716,5 +1728,160 @@ mod tests {
                 "player bar 3-dot menu must render '{expected}'"
             );
         }
+    }
+
+    #[test]
+    fn floating_bar_rect_centers_max_width_and_slim_slider_updates_value() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let amr = PresetId::AppleMusicRefine.spec();
+        let rect = compute_floating_bar_rect(screen, &amr);
+        assert_eq!(rect.width(), 1200.0);
+        assert_eq!(rect.height(), 60.0);
+        assert!((rect.center().x - screen.center().x).abs() < 0.5);
+        assert!((rect.bottom() - (screen.bottom() - 20.0)).abs() < 0.5);
+
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        let mut val = 50.0_f32;
+        let slider_screen = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 40.0));
+        let mut slider_rect = Rect::NOTHING;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(slider_screen),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        slider_rect =
+                            paint_slim_slider(ui, Id::new("test_slider"), &mut val, 0.0..=100.0, 100.0, &theme)
+                                .rect;
+                    });
+            },
+        );
+        let click_pos = pos2(slider_rect.left() + 85.0, slider_rect.center().y);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(slider_screen),
+                time: Some(0.016),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let _ = paint_slim_slider(ui, Id::new("test_slider"), &mut val, 0.0..=100.0, 100.0, &theme);
+                    });
+            },
+        );
+        assert!(val > 70.0 && val <= 100.0, "expected updated slider value near 85, got {val}");
+    }
+
+    #[test]
+    fn player_bar_empty_body_click_toggles_now_playing() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        let state = sample_audio_state();
+        let liked = HashSet::new();
+        let mut mascot_slots = MascotSlots::default();
+        let mut latch = SeekLatchState::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let empty_body_pt = pos2(920.0, 800.0 - 30.0);
+        let mut toggled = false;
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::bottom("test_body_click")
+                    .exact_height(theme.player_bar_reserve_height())
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let _ = render_player_bar(
+                            ui,
+                            &theme,
+                            &state,
+                            &liked,
+                            &mut artwork,
+                            false,
+                            false,
+                            200.0,
+                            &mut mascot_slots,
+                            &mut latch,
+                        );
+                    });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.016),
+                events: vec![
+                    egui::Event::PointerMoved(empty_body_pt),
+                    egui::Event::PointerButton {
+                        pos: empty_body_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                    egui::Event::PointerButton {
+                        pos: empty_body_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::bottom("test_body_click")
+                    .exact_height(theme.player_bar_reserve_height())
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let act = render_player_bar(
+                            ui,
+                            &theme,
+                            &state,
+                            &liked,
+                            &mut artwork,
+                            false,
+                            false,
+                            200.0,
+                            &mut mascot_slots,
+                            &mut latch,
+                        );
+                        toggled = act.toggle_now_playing;
+                    });
+            },
+        );
+        assert!(toggled);
+        assert!(mascot_slots.above_player_rect.is_some());
     }
 }

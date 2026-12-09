@@ -118,7 +118,7 @@ pub fn paint_equalizer_bars(ui: &Ui, id: Id, rect: Rect, is_playing: bool) {
 }
 
 pub fn paint_shuffle_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    vector::paint_icon(painter, IconKey::Shuffle, center, size * 1.2, color);
+    vector::paint_icon(painter, IconKey::Shuffle, center, size, color);
 }
 
 pub fn paint_repeat_icon(
@@ -132,11 +132,11 @@ pub fn paint_repeat_icon(
         RepeatMode::One => IconKey::RepeatOne,
         RepeatMode::Off | RepeatMode::All => IconKey::Repeat,
     };
-    vector::paint_icon(painter, key, center, size * 1.2, color);
+    vector::paint_icon(painter, key, center, size, color);
 }
 
 pub fn paint_more_vert_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    vector::paint_icon(painter, IconKey::MoreVert, center, size * 1.2, color);
+    vector::paint_icon(painter, IconKey::MoreVert, center, size, color);
 }
 
 pub fn paint_chevron_up_down_icon(
@@ -151,7 +151,7 @@ pub fn paint_chevron_up_down_icon(
     } else {
         IconKey::ChevronUp
     };
-    vector::paint_icon(painter, key, center, size * 1.15, color);
+    vector::paint_icon(painter, key, center, size, color);
 }
 
 pub fn paint_chevron_left_right_icon(
@@ -166,7 +166,7 @@ pub fn paint_chevron_left_right_icon(
     } else {
         IconKey::ChevronLeft
     };
-    vector::paint_icon(painter, key, center, size * 1.2, color);
+    vector::paint_icon(painter, key, center, size, color);
 }
 
 pub fn paint_heart_icon(
@@ -185,7 +185,7 @@ pub fn paint_heart_icon(
 }
 
 pub fn paint_music_note_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    vector::paint_icon(painter, IconKey::MusicNote, center, size * 1.15, color);
+    vector::paint_icon(painter, IconKey::MusicNote, center, size, color);
 }
 
 pub fn paint_queue_icon_for_preset(
@@ -195,25 +195,29 @@ pub fn paint_queue_icon_for_preset(
     preset: PresetId,
     color: Color32,
 ) {
-    vector::paint_icon(
-        painter,
-        vector::queue_icon_for_preset(preset),
-        center,
-        size * 1.2,
-        color,
-    );
+    let key = vector::queue_icon_for_preset(preset);
+    let draw_size = if key == IconKey::QueueDefault {
+        size
+    } else {
+        size * 1.2
+    };
+    vector::paint_icon(painter, key, center, draw_size, color);
 }
 
 pub fn paint_back_arrow_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     vector::paint_icon(painter, IconKey::BackArrow, center, size * 1.25, color);
 }
 
+pub fn paint_reload_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    vector::paint_icon(painter, IconKey::Reload, center, size * 1.1, color);
+}
+
 pub fn paint_sparkle_radio_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    vector::paint_icon(painter, IconKey::SparkleRadio, center, size * 1.2, color);
+    vector::paint_icon(painter, IconKey::SparkleRadio, center, size, color);
 }
 
 pub fn paint_close_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    vector::paint_icon(painter, IconKey::Close, center, size * 1.3, color);
+    vector::paint_icon(painter, IconKey::Close, center, size, color);
 }
 
 pub fn paint_volume_icon_level(
@@ -228,11 +232,11 @@ pub fn paint_volume_icon_level(
         VolumeIconLevel::Low => IconKey::SpeakerLow,
         VolumeIconLevel::High => IconKey::SpeakerHigh,
     };
-    vector::paint_icon(painter, key, center, size * 1.25, color);
+    vector::paint_icon(painter, key, center, size, color);
 }
 
 pub fn paint_user_silhouette_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    vector::paint_icon(painter, IconKey::UserSilhouette, center, size * 0.72, color);
+    vector::paint_icon(painter, IconKey::UserSilhouette, center, size, color);
 }
 
 /// Allocates and renders an icon-only clickable button with pointer cursor and optional tooltip.
@@ -654,6 +658,7 @@ mod tests {
     #[test]
     fn circular_icon_only_button_uses_circle_shape_with_unorm_fill() {
         let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 200.0));
         let hover_pos = pos2(24.0, 24.0);
         let hover_col = unorm_white(0.095);
@@ -696,5 +701,53 @@ mod tests {
             .shapes
             .iter()
             .any(|cs| matches!(&cs.shape, egui::Shape::Rect(r) if r.fill == hover_col)));
+    }
+
+    #[test]
+    fn equalizer_bars_animate_while_playing_and_settle_when_paused() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0));
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(32.0, 32.0));
+
+        let play_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.5),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paint_equalizer_bars(ui, Id::new("eq_test"), rect, true);
+                });
+            },
+        );
+        assert!(
+            play_out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|v| v.repaint_delay <= Duration::from_millis(100)),
+            "playing equalizer must request periodic animation repaints"
+        );
+
+        let pause_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(2.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paint_equalizer_bars(ui, Id::new("eq_test"), rect, false);
+                });
+            },
+        );
+        assert!(
+            pause_out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|v| v.repaint_delay > Duration::from_secs(1)
+                    || v.repaint_delay == Duration::ZERO),
+            "paused equalizer must settle without active animation repaints"
+        );
     }
 }

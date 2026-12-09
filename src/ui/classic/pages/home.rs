@@ -14,7 +14,7 @@ use crate::ui::classic::widgets::{
     render_skeleton_square_card_shelf, render_skeleton_track_grid, render_square_track_card,
     reset_vertical_scroll_state,
 };
-use crate::ui::fonts::{bold, semibold};
+use crate::ui::fonts::{bold, display_font_id};
 use crate::ui::state::{NavDestination, ViewsActions};
 
 #[allow(clippy::too_many_arguments)]
@@ -105,8 +105,8 @@ pub fn render_home_view(
                                     theme.primary_container,
                                     theme.primary_container.linear_multiply(1.1),
                                     theme.on_primary_container,
-                                    12.0,
-                                    |p, c, fg| icons::paint_play_icon(p, c, 12.0, fg),
+                                    14.0,
+                                    |p, c, fg| icons::paint_play_icon(p, c, 14.0, fg),
                                 )
                                 .clicked()
                                 {
@@ -158,7 +158,7 @@ pub fn render_home_view(
                 // Section 2: Gợi ý theo vibe
                 ui.label(
                     RichText::new("Gợi ý theo vibe")
-                        .font(semibold(18.0))
+                        .font(display_font_id(18.0))
                         .color(theme.on_surface),
                 );
                 ui.add_space(8.0);

@@ -52,7 +52,7 @@ pub fn render_toast(
             (g.size().y.ceil() + 10.0).max(24.0),
         )
     });
-    let close_btn_w = 24.0_f32;
+    let close_btn_w = 28.0_f32;
     let pad_x = 14.0_f32;
     let pad_y = 8.0_f32;
     let gap = 10.0_f32;
@@ -71,7 +71,7 @@ pub fn render_toast(
     };
     let msg_galley = ctx.fonts(|f| f.layout_job(msg_job));
     let msg_w = msg_galley.size().x.ceil().min(max_msg_w);
-    let inner_h = msg_galley.size().y.ceil().max(24.0).max(undo_btn_size.y);
+    let inner_h = msg_galley.size().y.ceil().max(28.0).max(undo_btn_size.y);
     let toast_size = vec2(
         (msg_w + chrome_w).min(max_toast_w),
         inner_h + pad_y * 2.0,
@@ -135,13 +135,13 @@ pub fn render_toast(
                     }
 
                     let (close_rect, close_resp) =
-                        ui.allocate_exact_size(vec2(close_btn_w, 24.0), Sense::click());
+                        ui.allocate_exact_size(vec2(close_btn_w, 28.0), Sense::click());
                     let close_hovered = close_resp.hovered();
                     if close_hovered {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         toast_painter.circle_filled(
                             close_rect.center(),
-                            12.0,
+                            14.0,
                             unorm_ink(theme.is_light, 0.10),
                         );
                     }
@@ -150,7 +150,7 @@ pub fn render_toast(
                     } else {
                         theme.on_surface_variant
                     };
-                    icons::paint_close_icon(&toast_painter, close_rect.center(), 10.0, close_fg);
+                    icons::paint_close_icon(&toast_painter, close_rect.center(), 14.0, close_fg);
                     if close_resp.clicked() {
                         dismiss = true;
                     }
@@ -165,4 +165,48 @@ pub fn render_toast(
         toast.clear();
     }
     triggered_undo
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::ui::classic::theme::ThemePreset;
+    use crate::ui::fonts::configure_vietnamese_fonts;
+    use crate::ui::state::TOAST_DURATION;
+
+    #[test]
+    fn toast_state_show_remaining_and_center_width_cap() {
+        let now = Instant::now();
+        let mut toast = ToastState::default();
+        toast.show("Đã thêm vào hàng đợi với tên bài hát rất dài để kiểm tra cắt gọn", None, now);
+        assert!(toast.is_visible(now));
+        assert!(toast.remaining(now).is_some_and(|d| d <= TOAST_DURATION));
+        assert!(!toast.is_visible(now + TOAST_DURATION + Duration::from_millis(1)));
+
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                assert!(render_toast(ctx, &theme, &mut toast, 86.0, now).is_none());
+            },
+        );
+        let pill = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r) if r.corner_radius == CornerRadius::same(14) => Some(r.rect),
+                _ => None,
+            })
+            .expect("toast rect");
+        assert!(pill.width() <= 520.0);
+        assert!((pill.center().x - screen.center().x).abs() < 1.0);
+    }
 }

@@ -52,8 +52,8 @@ pub fn render_artist_view(
                         theme.surface_container_high,
                         theme.secondary_container,
                         theme.on_surface,
-                        13.0,
-                        |p, c, fg| icons::paint_back_arrow_icon(p, c, 13.0, fg),
+                        14.0,
+                        |p, c, fg| icons::paint_back_arrow_icon(p, c, 14.0, fg),
                     )
                     .clicked()
                     {
@@ -164,8 +164,8 @@ pub fn render_artist_view(
                                             theme.primary,
                                             theme.primary.linear_multiply(1.08),
                                             theme.on_primary,
-                                            12.0,
-                                            |p, c, fg| icons::paint_play_icon(p, c, 12.0, fg),
+                                            14.0,
+                                            |p, c, fg| icons::paint_play_icon(p, c, 14.0, fg),
                                         )
                                         .clicked()
                                         {

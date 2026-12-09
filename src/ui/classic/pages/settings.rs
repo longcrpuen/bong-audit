@@ -1359,8 +1359,8 @@ fn render_audio_column(
                         vibe_bg,
                         vibe_hover,
                         vibe_fg,
-                        12.0,
-                        |p, c, fg| icons::paint_sparkle_radio_icon(p, c, 12.0, fg),
+                        14.0,
+                        |p, c, fg| icons::paint_sparkle_radio_icon(p, c, 14.0, fg),
                     )
                     .clicked()
                     {

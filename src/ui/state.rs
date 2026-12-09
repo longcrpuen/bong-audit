@@ -290,6 +290,7 @@ pub struct ViewsActions {
     pub open_playlist_detail: Option<PlaylistSummary>,
     pub close_search_detail: bool,
     pub close_artist_page: bool,
+    pub reload_page: bool,
     pub toggle_pause: bool,
     pub prev: bool,
     pub next: bool,
@@ -310,7 +311,7 @@ pub fn format_duration_ms(ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_duration_ms;
+    use super::{ExploreState, SearchState, format_duration_ms};
 
     #[test]
     fn format_duration_ms_handles_minutes_and_hours() {
@@ -323,5 +324,19 @@ mod tests {
         assert_eq!(format_duration_ms(5_825_000), "1:37:05");
         assert_eq!(format_duration_ms(11_888_000), "3:18:08");
         assert_eq!(format_duration_ms(36_000_000), "10:00:00");
+    }
+
+    #[test]
+    fn search_state_and_explore_state_lifecycles_work() {
+        let mut search = SearchState::default();
+        let g1 = search.start_new_query("sơn tùng");
+        assert_eq!(search.last_query, "sơn tùng");
+        let g2 = search.start_new_query("đen vâu");
+        assert!(g2 > g1);
+        assert!(search.results.tracks.is_empty());
+
+        let explore = ExploreState::default();
+        assert_eq!(explore.selected_vibe().id, bong::models::EXPLORE_VIBES[0].id);
+        assert!(explore.current_tracks().is_empty());
     }
 }

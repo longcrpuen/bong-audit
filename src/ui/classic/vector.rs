@@ -39,6 +39,7 @@ pub enum IconKey {
     ChevronLeft,
     ChevronRight,
     BackArrow,
+    Reload,
     MusicNote,
     UserSilhouette,
     SparkleRadio,
@@ -62,6 +63,44 @@ pub fn queue_icon_for_preset(preset: PresetId) -> IconKey {
         PresetId::Spicy => IconKey::QueueSpicy,
         PresetId::Clarity => IconKey::QueueClarity,
         _ => IconKey::QueueDefault,
+    }
+}
+
+fn lucide_glyph(key: IconKey) -> Option<char> {
+    match key {
+        IconKey::Gear => Some('\u{e154}'),
+        IconKey::SpeakerMuted => Some('\u{e1ac}'),
+        IconKey::SpeakerLow => Some('\u{e1aa}'),
+        IconKey::SpeakerHigh => Some('\u{e1ab}'),
+        IconKey::HeartOutline => Some('\u{e0f2}'),
+        IconKey::MoreVert => Some('\u{e0b7}'),
+        IconKey::Home => Some('\u{e0f5}'),
+        IconKey::Explore => Some('\u{e09b}'),
+        IconKey::Library => Some('\u{e100}'),
+        IconKey::Search => Some('\u{e151}'),
+        IconKey::Artist | IconKey::UserSilhouette => Some('\u{e19f}'),
+        IconKey::Prev => Some('\u{e15f}'),
+        IconKey::Next => Some('\u{e160}'),
+        IconKey::Shuffle => Some('\u{e15e}'),
+        IconKey::Repeat => Some('\u{e146}'),
+        IconKey::RepeatOne => Some('\u{e1fd}'),
+        IconKey::QueueDefault => Some('\u{e2e0}'),
+        IconKey::Close => Some('\u{e1b2}'),
+        IconKey::ChevronUp => Some('\u{e070}'),
+        IconKey::ChevronDown => Some('\u{e06d}'),
+        IconKey::ChevronLeft => Some('\u{e06e}'),
+        IconKey::ChevronRight => Some('\u{e06f}'),
+        IconKey::MusicNote => Some('\u{e122}'),
+        IconKey::SparkleRadio => Some('\u{e412}'),
+        IconKey::Play
+        | IconKey::Pause
+        | IconKey::HeartFilled
+        | IconKey::Hamburger
+        | IconKey::BackArrow
+        | IconKey::Reload
+        | IconKey::QueueBetterYtm
+        | IconKey::QueueSpicy
+        | IconKey::QueueClarity => None,
     }
 }
 
@@ -295,6 +334,16 @@ fn layers_for(key: IconKey) -> &'static [SvgLayer] {
             path: "M 19.5 12 L 5 12 M 11 6 L 5 12 L 11 18",
             mode: PaintMode::Stroke(2.0),
         }],
+        IconKey::Reload => &[
+            SvgLayer {
+                path: "M 21 12 A 9 9 0 1 1 12 3 C 14.52 3 16.93 4 18.74 5.74 L 21 8",
+                mode: PaintMode::Stroke(2.0),
+            },
+            SvgLayer {
+                path: "M 21 3 L 21 8 L 16 8",
+                mode: PaintMode::Stroke(2.0),
+            },
+        ],
         IconKey::MusicNote => &[
             SvgLayer {
                 path: "M 8.5 14.5 A 3 3 0 1 1 8.5 20.5 A 3 3 0 1 1 8.5 14.5 Z",
@@ -816,7 +865,7 @@ pub fn rasterize_icon(key: IconKey, px_size: u32) -> ColorImage {
     out
 }
 
-/// Paints a crisp cached SVG icon texture centered at `center` with logical side `size`.
+/// Paints a crisp Lucide glyph or cached SVG icon texture centered at `center` with logical side `size`.
 pub fn paint_icon(
     painter: &Painter,
     key: IconKey,
@@ -824,6 +873,18 @@ pub fn paint_icon(
     size: f32,
     color: Color32,
 ) {
+    if let Some(ch) = lucide_glyph(key) {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        painter.text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            s,
+            crate::ui::fonts::icon_font(size),
+            color,
+        );
+        return;
+    }
     let ctx = painter.ctx();
     let ppp = ctx.pixels_per_point().max(1.0);
     let px_size = (size * ppp).round().clamp(12.0, 96.0) as u32;
@@ -873,6 +934,7 @@ mod tests {
             IconKey::Home,
             IconKey::Explore,
             IconKey::Library,
+            IconKey::Reload,
         ] {
             let img = rasterize_icon(key, 24);
             assert_eq!(img.size, [24, 24]);

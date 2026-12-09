@@ -158,6 +158,14 @@ impl PresetId {
                 page_drift_glows: false,
                 page_dim: 0.55,
                 np_dim: 0.60,
+                under_top: true,
+                page_top_inset: 72.0,
+                search_capsule: Some([0.88, 27.0]),
+                search_capsule_px: 1400.0,
+                search_max_px: 720.0,
+                search_alpha: Some(0.0),
+                search_border_alpha: 0.0,
+                search_radius: 100,
                 title_px: 25.0,
                 artist_alpha: Some(0.75),
                 all_bold: true,
@@ -204,6 +212,9 @@ impl PresetId {
                 cover_radius: 6,
                 thumb_radius: 6,
                 row_radius: 6,
+                cover_controls: true,
+                cover_buttons: [42.0, 0.5, 1.2],
+                cover_play_bare: true,
                 row_look: RowLook {
                     height: 64.0,
                     radius: 6,
@@ -274,6 +285,12 @@ impl PresetId {
                 bar_height: 84.0,
                 bar_alpha: 0.35,
                 bar_border: true,
+                top_bar_band: Some([0.35, 64.0]),
+                cover_controls: true,
+                cover_progress: true,
+                cover_buttons: [46.0, 0.0, 1.1],
+                cover_play_px: 90.0,
+                cover_play_bare: true,
                 progress_color: Some(Color32::WHITE),
                 sidebar: SidebarStyle::Glass,
                 sidebar_alpha: Some(0.35),
@@ -499,6 +516,19 @@ pub struct ClassicPreset {
     pub page_drift_glows: bool,
     pub page_dim: f32,
     pub np_dim: f32,
+    pub under_top: bool,
+    pub page_top_inset: f32,
+    pub top_bar_band: Option<[f32; 2]>,
+    pub search_capsule: Option<[f32; 2]>,
+    pub search_capsule_px: f32,
+    pub search_max_px: f32,
+    pub search_alpha: Option<f32>,
+    pub cover_controls: bool,
+    pub cover_progress: bool,
+    pub cover_buttons: [f32; 3],
+    pub cover_play_px: f32,
+    pub cover_play_bare: bool,
+    pub cover_hover_dim: f32,
     pub crossfade_secs: f32,
     pub show_title: bool,
     pub title_align: TitleAlign,
@@ -586,6 +616,19 @@ impl ClassicPreset {
             page_drift_glows: true,
             page_dim: 0.72,
             np_dim: 0.62,
+            under_top: false,
+            page_top_inset: 68.0,
+            top_bar_band: None,
+            search_capsule: None,
+            search_capsule_px: 0.0,
+            search_max_px: 520.0,
+            search_alpha: None,
+            cover_controls: false,
+            cover_progress: false,
+            cover_buttons: [42.0, 0.5, 1.2],
+            cover_play_px: 84.0,
+            cover_play_bare: false,
+            cover_hover_dim: 0.42,
             crossfade_secs: 0.95,
             show_title: true,
             title_align: TitleAlign::Left,
@@ -621,7 +664,7 @@ impl ClassicPreset {
             chip_style: ChipStyle::Filled,
             chip_radius: 16,
             chip_height: 32.0,
-            scrollbar_width: 9.0,
+            scrollbar_width: 6.0,
             font: UiFontFamily::Inter,
         }
     }
@@ -907,6 +950,14 @@ mod tests {
 
         let amr = PresetId::AppleMusicRefine.spec();
         assert!(amr.player_bar_floating);
+        assert!(amr.under_top);
+        assert_eq!(amr.page_top_inset, 72.0);
+        assert_eq!(amr.search_capsule, Some([0.88, 27.0]));
+        assert_eq!(amr.search_capsule_px, 1400.0);
+        assert_eq!(amr.search_max_px, 720.0);
+        assert_eq!(amr.search_alpha, Some(0.0));
+        assert_eq!(amr.search_border_alpha, 0.0);
+        assert_eq!(amr.search_radius, 100);
         assert_eq!(amr.bar_height, 60.0);
         assert_eq!(amr.bar_layout, BarLayout::SongMiddle);
         assert_eq!(amr.progress_placement, ProgressPlacement::BottomEdge);
@@ -921,17 +972,27 @@ mod tests {
         assert_eq!(amr.preset_idle_accent(FLUENT_FALLBACK_ACCENT), YTM_IDLE_ACCENT);
 
         let bytm = PresetId::BetterYtm.spec();
+        assert!(bytm.player_bar_floating);
+        assert_eq!(bytm.bar_height, 90.0);
+        assert_eq!(bytm.bar_margin, [16.0, 8.0]);
         assert_eq!(bytm.bar_layout, BarLayout::SongLeft);
         assert_eq!(bytm.progress_placement, ProgressPlacement::AboveTransport);
         assert_eq!(bytm.nav_style, NavStyle::Inverse);
         assert_eq!(bytm.bar_alpha, 0.94);
         assert_eq!(bytm.bar_alpha_np, Some(0.25));
+        assert!(bytm.cover_controls);
+        assert_eq!(bytm.cover_buttons, [42.0, 0.5, 1.2]);
+        assert!(bytm.cover_play_bare);
         assert_eq!(bytm.row_look.height, 64.0);
         assert_eq!(bytm.row_look.current_bar_px, 4.0);
         assert_eq!(bytm.queue_look.side_pad, 12.0);
         assert_eq!(bytm.accent, AccentMode::Fixed(Color32::WHITE));
 
         let clarity = PresetId::Clarity.spec();
+        assert!(clarity.player_bar_floating);
+        assert_eq!(clarity.play_button, PlayButtonStyle::Bare);
+        assert_eq!(clarity.bar_height, 92.0);
+        assert_eq!(clarity.bar_margin, [16.0, 5.0]);
         assert_eq!(clarity.progress_color, Some(Color32::WHITE));
         assert_eq!(
             clarity.accent,
@@ -941,6 +1002,12 @@ mod tests {
 
         let spicy = PresetId::Spicy.spec();
         assert!(spicy.bar_border);
+        assert_eq!(spicy.top_bar_band, Some([0.35, 64.0]));
+        assert!(spicy.cover_controls);
+        assert!(spicy.cover_progress);
+        assert_eq!(spicy.cover_buttons, [46.0, 0.0, 1.1]);
+        assert_eq!(spicy.cover_play_px, 90.0);
+        assert!(spicy.cover_play_bare);
         assert_eq!(spicy.bar_alpha, 0.35);
         assert_eq!(spicy.sidebar_alpha, Some(0.35));
         assert_eq!(spicy.page_dim, 0.65);
@@ -998,5 +1065,39 @@ mod tests {
         let reloaded = AppearanceConfig::load(&path);
         assert_eq!(reloaded.queue_drawer_width, 412.0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bg_anim_and_disc_spin_power_guards_block_idle_and_hidden_states() {
+        let active = BgAnimGuardInput {
+            anim_bg: true,
+            flat_bg: false,
+            ambient_cover_sync: true,
+            bg_speed: 1.0,
+            is_playing: true,
+            has_track: true,
+            window_visible: true,
+            window_minimized: false,
+        };
+        assert!(should_animate_bg(active));
+        assert!(!should_animate_bg(BgAnimGuardInput { is_playing: false, ..active }));
+        assert!(!should_animate_bg(BgAnimGuardInput { flat_bg: true, ..active }));
+        assert!(!should_animate_bg(BgAnimGuardInput { window_visible: false, ..active }));
+        assert!(!should_animate_bg(BgAnimGuardInput { window_minimized: true, ..active }));
+        assert!(should_spin_disc(Some(10.0), true, true, true, false));
+        assert!(!should_spin_disc(Some(10.0), false, true, true, false));
+        assert!(!should_spin_disc(None, true, true, true, false));
+    }
+
+    #[test]
+    fn appearance_config_deserializes_empty_and_partial_json_to_defaults() {
+        let empty: AppearanceConfig = serde_json::from_str("{}").expect("empty");
+        assert_eq!(empty.preset, PresetId::YtmRs);
+        let partial: AppearanceConfig =
+            serde_json::from_str(r#"{"ui_zoom": 9.0, "bg_speed": -3.0}"#).expect("partial");
+        let mut s = partial;
+        s.sanitize();
+        assert_eq!(s.ui_zoom, 1.5);
+        assert_eq!(s.bg_speed, 0.0);
     }
 }

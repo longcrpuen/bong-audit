@@ -380,6 +380,14 @@ impl BongTheme {
         }
     }
 
+    pub fn bar_height(&self) -> f32 {
+        if self.classic.player_bar_floating {
+            self.classic.bar_height + self.classic.bar_margin[1]
+        } else {
+            self.classic.bar_height
+        }
+    }
+
     pub fn player_bar_reserve_height(&self) -> f32 {
         if self.classic.player_bar_floating {
             self.classic.bar_height + self.classic.bar_margin[1] * 2.0
@@ -403,8 +411,8 @@ impl BongTheme {
     pub fn content_margin(&self) -> egui::Margin {
         egui::Margin {
             left: 24,
-            right: 24,
-            top: 68,
+            right: 16,
+            top: self.classic.page_top_inset.round().clamp(0.0, 127.0) as i8,
             bottom: 20,
         }
     }
@@ -598,11 +606,7 @@ impl BongTheme {
 
         let mut scroll = egui::style::ScrollStyle::floating();
         scroll.bar_width = self.classic.scrollbar_width;
-        scroll.floating_width = if (self.classic.scrollbar_width - 9.0).abs() < 0.1 {
-            2.5
-        } else {
-            (self.classic.scrollbar_width * 0.28).clamp(2.0, 4.0)
-        };
+        scroll.floating_width = (self.classic.scrollbar_width * 0.45).clamp(2.5, 4.0);
         scroll.floating_allocated_width = 0.0;
         scroll.handle_min_length = 36.0;
         scroll.bar_inner_margin = 4.0;
@@ -655,7 +659,7 @@ mod tests {
             assert_eq!(style.visuals.widgets.hovered.bg_stroke, Stroke::NONE);
             assert_eq!(style.visuals.widgets.active.bg_stroke, Stroke::NONE);
             assert!(style.spacing.scroll.floating);
-            assert!((style.spacing.scroll.bar_width - 9.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.bar_width - 6.0).abs() < 1e-4);
 
             let white_pill = unorm_white(0.07);
             let base_bg = Color32::from_rgb(0x0F, 0x0E, 0x0D);

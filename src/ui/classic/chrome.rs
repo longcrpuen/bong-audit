@@ -9,9 +9,7 @@ use winit::window::ResizeDirection;
 use crate::ui::classic::backdrop::{BackdropFrame, CoverBackdrop, drift_uv, paint_backdrop_frame};
 use crate::ui::classic::icons;
 use crate::ui::classic::preset::{NavStyle, SidebarStyle};
-use crate::ui::classic::search_bar::{
-    SEARCH_PILL_MAX_WIDTH, SEARCH_PILL_MIN_WIDTH, render_search_bar,
-};
+use crate::ui::classic::search_bar::{SEARCH_PILL_MIN_WIDTH, render_search_bar};
 use crate::ui::classic::theme::{BongTheme, ThemePreset};
 use crate::ui::classic::vector::{self, IconKey};
 use crate::ui::color::{
@@ -25,6 +23,7 @@ use crate::ui::window_frame::handle_drag_response;
 pub const TOP_BAR_HEIGHT: f32 = 58.0;
 pub const TOP_FADE_BAND_H: f32 = 18.0;
 pub const CLASSIC_BTN_W: f32 = 46.0;
+pub const CLASSIC_BTN_H: f32 = 32.0;
 pub const RAIL_COLLAPSED_W: f32 = 64.0;
 pub const RAIL_EXPANDED_W: f32 = 200.0;
 pub const NOTCH_FILL: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 107);
@@ -54,10 +53,12 @@ pub fn search_box_layout_aligned(
     left_edge: f32,
     right_edge: f32,
     centered: bool,
+    max_px: f32,
 ) -> (f32, f32) {
     let avail = (right_edge - left_edge).max(160.0);
+    let cap = max_px.max(SEARCH_PILL_MIN_WIDTH);
     let width = (screen.width() * 0.44)
-        .clamp(SEARCH_PILL_MIN_WIDTH, SEARCH_PILL_MAX_WIDTH)
+        .clamp(SEARCH_PILL_MIN_WIDTH.min(avail), cap)
         .min(avail);
     let x = if centered {
         let ideal_x = screen.center().x - width * 0.5;
@@ -73,16 +74,54 @@ pub fn classic_titlebar_button_rects(screen: Rect) -> [Rect; 3] {
     let total_w = CLASSIC_BTN_W * 3.0;
     let start_x = screen.right() - total_w;
     [
-        Rect::from_min_size(pos2(start_x, screen.top()), vec2(CLASSIC_BTN_W, TOP_BAR_HEIGHT)),
+        Rect::from_min_size(pos2(start_x, screen.top()), vec2(CLASSIC_BTN_W, CLASSIC_BTN_H)),
         Rect::from_min_size(
             pos2(start_x + CLASSIC_BTN_W, screen.top()),
-            vec2(CLASSIC_BTN_W, TOP_BAR_HEIGHT),
+            vec2(CLASSIC_BTN_W, CLASSIC_BTN_H),
         ),
         Rect::from_min_size(
             pos2(start_x + CLASSIC_BTN_W * 2.0, screen.top()),
-            vec2(CLASSIC_BTN_W, TOP_BAR_HEIGHT),
+            vec2(CLASSIC_BTN_W, CLASSIC_BTN_H),
         ),
     ]
+}
+
+pub fn titlebar_buttons_rect(screen: Rect, classic_titlebar: bool) -> Rect {
+    if classic_titlebar {
+        let rects = classic_titlebar_button_rects(screen);
+        rects[0].union(rects[2])
+    } else {
+        Rect::from_min_max(
+            pos2(screen.right() - NOTCH_W - NOTCH_FLARE, screen.top()),
+            pos2(screen.right(), screen.top() + NOTCH_H),
+        )
+    }
+}
+
+pub fn titlebar_right_gap(screen: Rect, classic_titlebar: bool) -> f32 {
+    (screen.right() - titlebar_buttons_rect(screen, classic_titlebar).left()) + 12.0
+}
+
+const RELOAD_BTN_SIZE: f32 = 34.0;
+
+fn render_reload_button(ui: &mut egui::Ui, theme: &BongTheme, hover_pill: Color32) -> bool {
+    icons::icon_only_button(
+        ui,
+        vec2(RELOAD_BTN_SIZE, RELOAD_BTN_SIZE),
+        CornerRadius::same(17),
+        Color32::TRANSPARENT,
+        hover_pill,
+        Some("Tải lại trang"),
+        |p, c, hov| {
+            let fg = if hov {
+                theme.on_surface
+            } else {
+                theme.on_surface_variant
+            };
+            icons::paint_reload_icon(p, c, 16.5, fg);
+        },
+    )
+    .clicked()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -93,27 +132,25 @@ pub fn render_floating_search_header(
     search_state: &mut SearchBarState,
     is_searching: bool,
     actions: &mut WindowActions,
-) -> (SearchBarAction, Option<Duration>) {
+) -> (SearchBarAction, bool, Option<Duration>) {
     let mut search_action = SearchBarAction::None;
+    let mut reload_clicked = false;
     let mut debounce_repaint: Option<Duration> = None;
 
     let screen = ctx.screen_rect();
     let px = 1.0 / ctx.pixels_per_point().max(1.0);
     let snap_scalar = |v: f32| (v / px).round() * px;
-    let notch_left = snap_scalar(screen.right() - NOTCH_W);
-    let classic_rects = classic_titlebar_button_rects(screen);
+    let right_gap = titlebar_right_gap(screen, theme.classic_titlebar);
 
-    let controls_clearance_right = if theme.classic_titlebar {
-        classic_rects[0].left() - 12.0
-    } else {
-        notch_left - NOTCH_FLARE - 16.0
-    };
     let header_left = content_rect.left().max(screen.left());
-    let header_right = screen.right().max(header_left + 1.0);
+    let header_right = content_rect.right().max(header_left + 1.0);
+    let has_capsule = theme.classic.search_capsule.is_some();
+    let header_h = if has_capsule { 64.0 } else { TOP_BAR_HEIGHT };
     let header_rect = Rect::from_min_max(
         pos2(header_left, screen.top()),
-        pos2(header_right, screen.top() + TOP_BAR_HEIGHT),
+        pos2(header_right, screen.top() + header_h),
     );
+    let controls_clearance_right = (content_rect.right() - 16.0).min(screen.right() - right_gap);
     let left_edge = (header_left + 24.0).min(controls_clearance_right.max(header_left));
     let right_edge = controls_clearance_right.max(left_edge);
 
@@ -127,61 +164,187 @@ pub fn render_floating_search_header(
         .show(ctx, |ui| {
             ui.set_clip_rect(header_rect);
             let _ = ui.allocate_exact_size(header_rect.size(), Sense::empty());
+            let hover_pill = unorm_ink(theme.is_light, 0.09);
 
-            let (search_x, search_w) = search_box_layout_aligned(
-                screen,
-                left_edge,
-                right_edge,
-                theme.centered_search_bar,
-            );
+            if let Some([cap_alpha, cap_radius]) = theme.classic.search_capsule {
+                let avail = (right_edge - left_edge).max(200.0);
+                let pad_l = 10.0_f32;
+                let reload_w = 34.0_f32;
+                let gap = 6.0_f32;
+                let pad_r = 10.0_f32;
+                let chrome_w = pad_l + reload_w + gap + pad_r;
+                let search_max = theme.classic.search_max_px.max(SEARCH_PILL_MIN_WIDTH);
+                let max_search_avail = (avail - chrome_w).max(160.0);
+                let desired_search_w = (screen.width() * 0.48)
+                    .clamp(SEARCH_PILL_MIN_WIDTH.min(max_search_avail), search_max)
+                    .min(max_search_avail);
+                let max_cap = if theme.classic.search_capsule_px > 0.0 {
+                    avail.min(theme.classic.search_capsule_px)
+                } else {
+                    avail
+                };
+                let cap_w = (chrome_w + desired_search_w).min(max_cap).max(chrome_w + 120.0);
+                let search_w = (cap_w - chrome_w).max(120.0);
+                let cap_x = if theme.centered_search_bar {
+                    let ideal_x = screen.center().x - cap_w * 0.5;
+                    ideal_x.clamp(left_edge, (right_edge - cap_w).max(left_edge))
+                } else {
+                    left_edge
+                };
+                let cap_rect = Rect::from_min_size(pos2(cap_x, screen.top() + 8.0), vec2(cap_w, 54.0));
 
-            if search_x > header_left + 4.0 {
-                let drag_left_rect = Rect::from_min_max(
-                    pos2(header_left, header_rect.top()),
-                    pos2(search_x - 4.0, header_rect.bottom()),
-                );
-                let drag_left = ui.interact(
-                    drag_left_rect,
-                    ui.make_persistent_id("bong_top_bar_drag_left"),
-                    Sense::click_and_drag(),
-                );
-                handle_drag_response(&drag_left, actions);
-            }
-
-            let search_rect = Rect::from_min_size(
-                pos2(search_x, header_rect.top()),
-                vec2(search_w, TOP_BAR_HEIGHT),
-            );
-            ui.scope_builder(
-                UiBuilder::new()
-                    .max_rect(search_rect)
-                    .layout(Layout::left_to_right(Align::Center)),
-                |ui| {
-                    let (act, deb) = render_search_bar(
-                        ui,
-                        ctx,
-                        theme,
-                        search_state,
-                        is_searching,
-                        search_w,
+                if cap_rect.top() > header_rect.top() + 1.0 {
+                    let drag_above = Rect::from_min_max(
+                        pos2(header_left, header_rect.top()),
+                        pos2(right_edge, cap_rect.top()),
                     );
-                    search_action = act;
-                    debounce_repaint = deb;
-                },
-            );
+                    let resp_above = ui.interact(
+                        drag_above,
+                        ui.make_persistent_id("bong_top_bar_drag_over_search"),
+                        Sense::click_and_drag(),
+                    );
+                    handle_drag_response(&resp_above, actions);
+                }
+                if cap_rect.left() > header_left + 4.0 {
+                    let drag_left_rect = Rect::from_min_max(
+                        pos2(header_left, cap_rect.top()),
+                        pos2(cap_rect.left() - 4.0, header_rect.bottom()),
+                    );
+                    let drag_left = ui.interact(
+                        drag_left_rect,
+                        ui.make_persistent_id("bong_top_bar_drag_left"),
+                        Sense::click_and_drag(),
+                    );
+                    handle_drag_response(&drag_left, actions);
+                }
 
-            let search_right = search_x + search_w;
-            if right_edge > search_right + 4.0 {
-                let drag_right_rect = Rect::from_min_max(
-                    pos2(search_right + 4.0, header_rect.top()),
-                    pos2(right_edge, header_rect.bottom()),
+                let cap_fill = if theme.is_light {
+                    unorm_white(cap_alpha)
+                } else {
+                    unorm_black(cap_alpha)
+                };
+                ui.painter().rect(
+                    cap_rect,
+                    CornerRadius::same(cap_radius.round().clamp(0.0, 255.0) as u8),
+                    cap_fill,
+                    Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)),
+                    StrokeKind::Inside,
                 );
-                let drag_right = ui.interact(
-                    drag_right_rect,
-                    ui.make_persistent_id("bong_top_bar_drag_right"),
-                    Sense::click_and_drag(),
+
+                let inner_rect = Rect::from_min_max(
+                    pos2(cap_rect.left() + pad_l, cap_rect.top()),
+                    pos2((cap_rect.right() - pad_r).max(cap_rect.left() + pad_l), cap_rect.bottom()),
                 );
-                handle_drag_response(&drag_right, actions);
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(inner_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        if render_reload_button(ui, theme, hover_pill) {
+                            reload_clicked = true;
+                        }
+                        let (act, deb) = render_search_bar(
+                            ui,
+                            ctx,
+                            theme,
+                            search_state,
+                            is_searching,
+                            search_w,
+                        );
+                        search_action = act;
+                        debounce_repaint = deb;
+                    },
+                );
+
+                if right_edge > cap_rect.right() + 4.0 {
+                    let drag_right_rect = Rect::from_min_max(
+                        pos2(cap_rect.right() + 4.0, header_rect.top()),
+                        pos2(right_edge, header_rect.bottom()),
+                    );
+                    let drag_right = ui.interact(
+                        drag_right_rect,
+                        ui.make_persistent_id("bong_top_bar_drag_right"),
+                        Sense::click_and_drag(),
+                    );
+                    handle_drag_response(&drag_right, actions);
+                }
+            } else {
+                let reload_w = 34.0_f32;
+                let reload_gap = 8.0_f32;
+                let reload_span = reload_w + reload_gap;
+                let (search_x, search_w) = search_box_layout_aligned(
+                    screen,
+                    left_edge + reload_span,
+                    right_edge,
+                    theme.centered_search_bar,
+                    theme.classic.search_max_px,
+                );
+                let reload_x = (search_x - reload_span).max(left_edge);
+
+                if reload_x > header_left + 4.0 {
+                    let drag_left_rect = Rect::from_min_max(
+                        pos2(header_left, header_rect.top()),
+                        pos2(reload_x - 4.0, header_rect.bottom()),
+                    );
+                    let drag_left = ui.interact(
+                        drag_left_rect,
+                        ui.make_persistent_id("bong_top_bar_drag_left"),
+                        Sense::click_and_drag(),
+                    );
+                    handle_drag_response(&drag_left, actions);
+                }
+
+                let reload_rect = Rect::from_min_size(
+                    pos2(reload_x, header_rect.top()),
+                    vec2(reload_w, TOP_BAR_HEIGHT),
+                );
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(reload_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        if render_reload_button(ui, theme, hover_pill) {
+                            reload_clicked = true;
+                        }
+                    },
+                );
+
+                let search_rect = Rect::from_min_size(
+                    pos2(search_x, header_rect.top()),
+                    vec2(search_w, TOP_BAR_HEIGHT),
+                );
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(search_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        let (act, deb) = render_search_bar(
+                            ui,
+                            ctx,
+                            theme,
+                            search_state,
+                            is_searching,
+                            search_w,
+                        );
+                        search_action = act;
+                        debounce_repaint = deb;
+                    },
+                );
+
+                let search_right = search_x + search_w;
+                if right_edge > search_right + 4.0 {
+                    let drag_right_rect = Rect::from_min_max(
+                        pos2(search_right + 4.0, header_rect.top()),
+                        pos2(right_edge, header_rect.bottom()),
+                    );
+                    let drag_right = ui.interact(
+                        drag_right_rect,
+                        ui.make_persistent_id("bong_top_bar_drag_right"),
+                        Sense::click_and_drag(),
+                    );
+                    handle_drag_response(&drag_right, actions);
+                }
             }
 
             if !theme.classic_titlebar {
@@ -203,7 +366,7 @@ pub fn render_floating_search_header(
             }
         });
 
-    (search_action, debounce_repaint)
+    (search_action, reload_clicked, debounce_repaint)
 }
 
 pub fn render_window_controls(
@@ -890,15 +1053,82 @@ pub fn top_fade_alpha(page_scrolled: f32) -> f32 {
     }
 }
 
-pub fn top_fade_band_mesh(rect: Rect, color: Color32) -> Mesh {
+pub fn smooth_vgradient(rect: Rect, top_col: Color32, bot_col: Color32) -> Mesh {
+    const STEPS: usize = 8;
     let mut mesh = Mesh::default();
-    mesh.colored_vertex(rect.left_top(), color);
-    mesh.colored_vertex(rect.right_top(), color);
-    mesh.colored_vertex(rect.right_bottom(), Color32::TRANSPARENT);
-    mesh.colored_vertex(rect.left_bottom(), Color32::TRANSPARENT);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
+    let lerp_premul = |a: Color32, b: Color32, t: f32| {
+        let inv = 1.0 - t;
+        Color32::from_rgba_premultiplied(
+            (f32::from(a.r()) * inv + f32::from(b.r()) * t).round() as u8,
+            (f32::from(a.g()) * inv + f32::from(b.g()) * t).round() as u8,
+            (f32::from(a.b()) * inv + f32::from(b.b()) * t).round() as u8,
+            (f32::from(a.a()) * inv + f32::from(b.a()) * t).round() as u8,
+        )
+    };
+    for i in 0..=STEPS {
+        let t = i as f32 / STEPS as f32;
+        let s = t * t * (3.0 - 2.0 * t);
+        let y = rect.top() + rect.height() * t;
+        let c = lerp_premul(top_col, bot_col, s);
+        mesh.colored_vertex(pos2(rect.left(), y), c);
+        mesh.colored_vertex(pos2(rect.right(), y), c);
+    }
+    for i in 0..STEPS as u32 {
+        let b = i * 2;
+        mesh.add_triangle(b, b + 1, b + 2);
+        mesh.add_triangle(b + 1, b + 3, b + 2);
+    }
     mesh
+}
+
+pub fn paint_page_top_fade(
+    painter: &egui::Painter,
+    panel_rect: Rect,
+    theme: &BongTheme,
+    page_scrolled: f32,
+) {
+    if theme.classic.under_top {
+        return;
+    }
+    let on = top_fade_alpha(page_scrolled);
+    if on <= 0.0 {
+        return;
+    }
+    if let Some([band_alpha, band_h]) = theme.classic.top_bar_band {
+        let top_col = if theme.is_light {
+            unorm_white(band_alpha * on)
+        } else {
+            unorm_black(band_alpha * on)
+        };
+        let grad_rect = Rect::from_min_max(
+            panel_rect.left_top(),
+            pos2(panel_rect.right(), panel_rect.top() + band_h),
+        );
+        painter.add(egui::Shape::mesh(smooth_vgradient(
+            grad_rect,
+            top_col,
+            Color32::TRANSPARENT,
+        )));
+    } else {
+        let fade_col = top_fade_color(theme).gamma_multiply(on);
+        let top_band = Rect::from_min_max(
+            panel_rect.left_top(),
+            pos2(panel_rect.right(), panel_rect.top() + TOP_BAR_HEIGHT),
+        );
+        painter.rect_filled(top_band, CornerRadius::ZERO, fade_col);
+        let grad_band = Rect::from_min_max(
+            pos2(panel_rect.left(), panel_rect.top() + TOP_BAR_HEIGHT),
+            pos2(
+                panel_rect.right(),
+                panel_rect.top() + TOP_BAR_HEIGHT + TOP_FADE_BAND_H,
+            ),
+        );
+        painter.add(egui::Shape::mesh(smooth_vgradient(
+            grad_band,
+            fade_col,
+            Color32::TRANSPARENT,
+        )));
+    }
 }
 
 pub fn sidebar_fill(theme: &BongTheme) -> Color32 {
@@ -1278,5 +1508,168 @@ mod tests {
 
         assert_eq!(actions.start_resize, Some(ResizeDirection::NorthEast));
         assert!(!actions.close);
+    }
+
+    #[test]
+    fn apple_music_refine_under_top_capsule_and_top_bar_reload_without_back_forward() {
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_appearance(
+            &crate::ui::classic::preset::AppearanceConfig {
+                preset: crate::ui::classic::preset::PresetId::AppleMusicRefine,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        theme.apply(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let content_rect = Rect::from_min_max(pos2(200.0, 0.0), pos2(1280.0, 800.0));
+        let mut search_state = SearchBarState::default();
+        let mut actions = WindowActions::default();
+
+        let mut out = egui::FullOutput::default();
+        for f in 0..2 {
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(f as f64 * 0.016),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let (_, reload, _) = render_floating_search_header(
+                        ctx,
+                        &theme,
+                        content_rect,
+                        &mut search_state,
+                        false,
+                        &mut actions,
+                    );
+                    assert!(!reload);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        paint_page_top_fade(ui.painter(), content_rect, &theme, 120.0);
+                    });
+                },
+            );
+        }
+
+        let capsule = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if (r.rect.height() - 54.0).abs() < 0.5 && r.fill == unorm_black(0.88) =>
+                {
+                    Some(r)
+                }
+                _ => None,
+            })
+            .expect("Apple Music Refine dark translucent search capsule");
+        assert_eq!(capsule.stroke, Stroke::new(1.0_f32, unorm_white(0.08)));
+
+        let reload_center = pos2(capsule.rect.left() + 27.0, capsule.rect.center().y);
+        let mut clicked_reload = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(reload_center),
+                    egui::Event::PointerButton {
+                        pos: reload_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                    egui::Event::PointerButton {
+                        pos: reload_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let (_, reload, _) = render_floating_search_header(
+                    ctx,
+                    &theme,
+                    content_rect,
+                    &mut search_state,
+                    false,
+                    &mut actions,
+                );
+                clicked_reload = reload;
+            },
+        );
+        assert!(clicked_reload, "clicking Top Bar Reload button must trigger reload");
+    }
+
+    #[test]
+    fn spicy_top_fade_band_uses_translucent_smooth_gradient_without_opaque_rect() {
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_appearance(
+            &crate::ui::classic::preset::AppearanceConfig {
+                preset: crate::ui::classic::preset::PresetId::Spicy,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let panel_rect = Rect::from_min_max(pos2(200.0, 0.0), pos2(1280.0, 800.0));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        paint_page_top_fade(ui.painter(), panel_rect, &theme, 120.0);
+                    });
+            },
+        );
+
+        let has_opaque_band = out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Rect(r) => (r.rect.top() - 0.0).abs() < 1.0 && r.fill.a() > 150,
+            _ => false,
+        });
+        assert!(!has_opaque_band, "Spicy top_fade_band must not paint an opaque bar");
+
+        let mesh = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Mesh(m) if m.vertices.len() >= 18 => Some(m),
+                _ => None,
+            })
+            .expect("Spicy top_fade_band smooth_vgradient mesh");
+        assert_eq!(mesh.vertices.first().map(|v| v.color), Some(unorm_black(0.35)));
+        assert_eq!(mesh.vertices.last().map(|v| v.color), Some(Color32::TRANSPARENT));
+        assert!((mesh.vertices.last().map_or(0.0, |v| v.pos.y) - 64.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn sidebar_fill_honors_glass_transparent_and_solid_modes() {
+        let mut glass = BongTheme::from_preset(ThemePreset::BongWarm);
+        glass.classic.sidebar = SidebarStyle::Glass;
+        glass.classic.sidebar_alpha = Some(0.35);
+        assert_eq!(sidebar_fill(&glass), unorm_black(0.35));
+
+        let mut trans = glass;
+        trans.classic.sidebar = SidebarStyle::Transparent;
+        assert_eq!(sidebar_fill(&trans), Color32::TRANSPARENT);
+
+        let mut solid = glass;
+        solid.classic.sidebar = SidebarStyle::Solid;
+        solid.classic.bar_color = Some(Color32::from_rgb(0x05, 0x05, 0x05));
+        assert_eq!(sidebar_fill(&solid), Color32::from_rgb(0x05, 0x05, 0x05));
+
+        assert!(NAV_MAIN_ITEMS.iter().any(|(d, _)| *d == NavDestination::Explore));
+        assert!(!NAV_MAIN_ITEMS.iter().any(|(d, _)| *d == NavDestination::Search));
     }
 }

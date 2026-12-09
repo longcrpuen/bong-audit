@@ -1111,7 +1111,7 @@ fn stepper_circle_button(
     tooltip: &str,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(
-        vec2(28.0, 28.0),
+        vec2(30.0, 30.0),
         if enabled {
             Sense::click()
         } else {
@@ -1121,28 +1121,18 @@ fn stepper_circle_button(
     let hovered = enabled && resp.hovered();
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter()
+            .circle_filled(rect.center(), 15.0, unorm_ink(theme.is_light, 0.10));
     }
 
-    let bg = if !enabled {
-        theme
-            .panel_fill(theme.surface_container_low)
-            .gamma_multiply(0.55)
-    } else if hovered {
-        theme.secondary_container
-    } else {
-        theme.panel_fill(theme.surface_container_high)
-    };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(14), bg);
-
     let fg = if !enabled {
-        theme.on_surface_variant.gamma_multiply(0.36)
+        theme.on_surface_variant.gamma_multiply(0.32)
     } else if hovered {
-        theme.on_secondary_container
+        theme.on_surface
     } else {
         theme.on_surface_variant
     };
-    icons::paint_chevron_left_right_icon(ui.painter(), rect.center(), 14.0, pointing_right, fg);
+    icons::paint_chevron_left_right_icon(ui.painter(), rect.center(), 18.0, pointing_right, fg);
 
     if enabled {
         resp.on_hover_text(tooltip).clicked()
@@ -1183,17 +1173,18 @@ pub fn whole_card_shelf_viewport(full_width: f32, card_width: f32, gap: f32) -> 
 pub fn render_card_shelf(
     ui: &mut Ui,
     shelf_id: &str,
-    card_width: f32,
-    gap: f32,
+    _card_width: f32,
+    _gap: f32,
     reset_scroll: bool,
     add_contents: impl FnOnce(&mut Ui),
 ) {
-    let (_, viewport_w) = whole_card_shelf_viewport(ui.available_width(), card_width, gap);
+    let full_w = ui.available_width().max(1.0);
     ui.allocate_ui_with_layout(
-        vec2(viewport_w, 0.0),
+        vec2(full_w, 0.0),
         Layout::top_down(Align::Min),
         |ui| {
-            ui.set_max_width(viewport_w);
+            ui.set_min_width(full_w);
+            ui.set_max_width(full_w);
             render_horizontal_shelf(ui, shelf_id, reset_scroll, add_contents);
         },
     );
@@ -1800,5 +1791,78 @@ mod tests {
         assert_eq!(actions.play_next.as_ref().map(|t| t.id), Some(2));
         assert_eq!(actions.enqueue.as_ref().map(|t| t.id), Some(2));
         assert_eq!(actions.toggle_like.as_ref().map(|t| t.id), Some(2));
+    }
+
+    #[test]
+    fn card_shelf_spans_full_width_and_chevrons_are_bare_at_rest_with_hover_fill() {
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        theme.apply(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 400.0));
+        let mut shelf_w = 0.0_f32;
+        let mut btn_rect = Rect::NOTHING;
+
+        let rest_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        render_shelf_header(ui, &theme, "Nghe gần đây", "test_full_shelf", true);
+                        render_card_shelf(ui, "test_full_shelf", 142.0, 12.0, false, |ui| {
+                            shelf_w = ui.max_rect().width();
+                            ui.allocate_exact_size(vec2(1800.0, 120.0), Sense::hover());
+                        });
+                        btn_rect = Rect::from_min_size(pos2(760.0, 4.0), vec2(30.0, 30.0));
+                    });
+            },
+        );
+        assert!(
+            (shelf_w - 800.0).abs() <= 1.0,
+            "shelf must span full available width without right-edge crop, got {shelf_w}"
+        );
+        assert!(
+            !rest_out
+                .shapes
+                .iter()
+                .any(|cs| matches!(&cs.shape, egui::Shape::Circle(c) if (c.radius - 15.0).abs() < 1.0)),
+            "resting shelf chevrons must have zero circular background fill"
+        );
+
+        let chevron_hit = rest_out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.pos.y < 40.0 && t.pos.x > 700.0 => Some(t.pos),
+                _ => None,
+            })
+            .unwrap_or(btn_rect.center());
+        let hover_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(chevron_hit)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        render_shelf_header(ui, &theme, "Nghe gần đây", "test_full_shelf", true);
+                    });
+            },
+        );
+        assert!(
+            hover_out.shapes.iter().any(|cs| matches!(
+                &cs.shape,
+                egui::Shape::Circle(c) if (c.radius - 15.0).abs() < 0.2 && c.fill == unorm_white(0.10)
+            )),
+            "hovered shelf chevron must paint circular unorm_white(0.10) fill"
+        );
+        assert_eq!(format_compact_count(1_500), "1.5K");
+        assert_eq!(format_compact_count(2_300_000), "2.3M");
     }
 }

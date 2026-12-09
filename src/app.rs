@@ -1481,6 +1481,41 @@ impl BongApp {
             classic.tab_changed_this_frame = true;
             ctx.request_repaint();
         }
+        if actions.reload_page {
+            match self.shell.classic().nav {
+                NavDestination::Home => {
+                    self.refresh_history();
+                    self.home_recs_started = false;
+                    self.home_recs_loading = false;
+                    self.maybe_start_home_recommendations(ctx);
+                }
+                NavDestination::Explore => {
+                    let vibe_id = self.explore_state.selected_vibe_id;
+                    self.explore_state.tracks_by_vibe.remove(vibe_id);
+                    self.select_explore_vibe(ctx, vibe_id);
+                }
+                NavDestination::Library => {
+                    self.refresh_history();
+                    self.refresh_liked();
+                }
+                NavDestination::Search => {
+                    let q = self.search_state.last_query.clone();
+                    if !q.is_empty() {
+                        self.submit_query(ctx, &q, false);
+                    }
+                }
+                NavDestination::Artist => {
+                    if let Some(artist) = self.artist_page.as_ref().map(|p| p.artist.clone()) {
+                        self.open_artist_page_by_summary(ctx, artist);
+                    }
+                }
+                NavDestination::Settings => {
+                    self.refresh_history();
+                    self.refresh_liked();
+                }
+            }
+            ctx.request_repaint();
+        }
 
         if queue_mutated {
             ctx.request_repaint();
@@ -2122,10 +2157,14 @@ mod tests {
     }
 
     #[test]
-    fn loads_bundled_4_weight_fonts_for_inter_and_plus_jakarta_sans() {
+    fn loads_bundled_5_weight_fonts_for_inter_and_plus_jakarta_sans() {
         for family in [UiFontFamily::Inter, UiFontFamily::PlusJakartaSans] {
             let fonts = build_font_definitions(family);
-            assert_eq!(fonts.font_data.len(), 5);
+            let expected_data_count = match family {
+                UiFontFamily::Inter => 7,
+                UiFontFamily::PlusJakartaSans => 11,
+            };
+            assert_eq!(fonts.font_data.len(), expected_data_count);
             assert!(!fonts.font_data.contains_key("Ubuntu-Light"));
             assert!(
                 fonts
@@ -2134,24 +2173,24 @@ mod tests {
                     .all(|data| matches!(data.font, std::borrow::Cow::Borrowed(_))),
                 "Fonts must use zero-copy Cow::Borrowed static data"
             );
-            for key in ["medium", "semibold", "bold"] {
+            for key in ["light", "regular", "medium", "semibold", "bold", "extrabold", "icons"] {
                 assert!(
                     fonts
                         .families
                         .contains_key(&egui::FontFamily::Name(key.into())),
-                    "missing weight family {key}"
+                    "missing weight/icon family {key}"
                 );
             }
             let prop = fonts
                 .families
                 .get(&egui::FontFamily::Proportional)
                 .expect("proportional family");
-            assert_eq!(prop.as_slice(), &["bong_regular"]);
+            assert!(prop.iter().any(|k| k == "inter_regular"));
             let mono = fonts
                 .families
                 .get(&egui::FontFamily::Monospace)
                 .expect("monospace family");
-            assert!(mono.contains(&"bong_regular".to_string()));
+            assert!(mono.contains(&"inter_regular".to_string()));
         }
     }
 
@@ -3080,5 +3119,40 @@ mod tests {
         }
         assert!(!app.shell.classic().now_playing_open, "opening an artist must close Now Playing");
         assert_eq!(app.shell.classic().nav, NavDestination::Artist);
+    }
+
+    #[test]
+    fn engine_play_queue_index_preserves_prior_tracks_and_allows_jumping_back_to_zero() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc, db, rt.handle().clone());
+
+        let tracks: Vec<Track> = (0..6_u64)
+            .map(|i| sample_track(1000 + i, &format!("Track {i}")))
+            .collect();
+        engine.set_queue_and_play(tracks.clone(), 0);
+        let init_snap = engine.snapshot();
+        assert_eq!(init_snap.queue.len(), 6);
+        assert_eq!(init_snap.queue_index, Some(0));
+
+        // Jump forward to index 3: all prior tracks 0..3 must remain intact.
+        engine.play_queue_index(3);
+        let mid_snap = engine.snapshot();
+        assert_eq!(mid_snap.queue.len(), 6, "play_queue_index must never drop prior tracks");
+        assert_eq!(mid_snap.queue_index, Some(3));
+        for (i, orig) in tracks.iter().enumerate() {
+            assert_eq!(mid_snap.queue[i].id, orig.id);
+        }
+
+        // Jump back to index 0: queue stays intact and index moves cleanly to 0.
+        engine.play_queue_index(0);
+        let back_snap = engine.snapshot();
+        assert_eq!(back_snap.queue.len(), 6);
+        assert_eq!(back_snap.queue_index, Some(0));
     }
 }

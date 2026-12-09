@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, RichText, Sense, Shape, Stroke,
-    UiBuilder, vec2,
+    Align, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, RichText, Sense, Shape,
+    Stroke, UiBuilder, vec2,
 };
 
 use crate::ui::classic::theme::BongTheme;
@@ -28,7 +28,8 @@ pub fn render_search_bar(
     let mut action = SearchBarAction::None;
     let mut next_debounce_repaint: Option<Duration> = None;
 
-    let pill_w = width.clamp(160.0, SEARCH_PILL_MAX_WIDTH);
+    let max_w = theme.classic.search_max_px.max(SEARCH_PILL_MAX_WIDTH);
+    let pill_w = width.clamp(160.0, max_w);
     let where_bg = ui.painter().add(Shape::Noop);
     let (bar_rect, pill_resp) =
         ui.allocate_exact_size(vec2(pill_w, SEARCH_PILL_HEIGHT), Sense::click());
@@ -155,13 +156,13 @@ pub fn render_search_bar(
                         .circle_filled(dot_rect.center(), 4.5, theme.primary);
                 } else if !state.query_input.is_empty() {
                     let (clr_rect, clr_resp) =
-                        ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                        ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
                     let hovered = clr_resp.hovered();
                     if hovered {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         ui.painter().circle_filled(
                             clr_rect.center(),
-                            12.0,
+                            14.0,
                             theme.secondary_container,
                         );
                     }
@@ -173,7 +174,7 @@ pub fn render_search_bar(
                     crate::ui::classic::icons::paint_close_icon(
                         ui.painter(),
                         clr_rect.center(),
-                        10.0,
+                        14.0,
                         fg,
                     );
                     if clr_resp.clicked() {
@@ -193,7 +194,18 @@ pub fn render_search_bar(
         },
     );
 
-    let pill_fill = if theme.glass_on {
+    let pill_fill = if let Some(a) = theme.classic.search_alpha {
+        if a <= 0.001 {
+            Color32::TRANSPARENT
+        } else {
+            let eff = if pill_focused || pill_resp.hovered() {
+                (a + 0.04).min(1.0)
+            } else {
+                a
+            };
+            unorm_ink(theme.is_light, eff)
+        }
+    } else if theme.glass_on {
         if theme.is_light {
             unorm_black(if pill_focused || pill_resp.hovered() { 0.10 } else { 0.06 })
         } else {
