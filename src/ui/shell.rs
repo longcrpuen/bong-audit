@@ -1,25 +1,58 @@
 use std::time::Duration;
 
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Order, PointerButton, Pos2,
-    Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, Vec2, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Mesh, Order, PointerButton,
+    Pos2, Rect, Sense, Stroke, StrokeKind, UiBuilder, Vec2, pos2, vec2,
 };
 use winit::window::ResizeDirection;
 
-use crate::ui::search_bar::{SearchBarAction, SearchBarState, render_search_bar};
+use crate::ui::icons;
+use crate::ui::search_bar::{
+    SEARCH_PILL_MAX_WIDTH, SEARCH_PILL_MIN_WIDTH, SearchBarAction, SearchBarState,
+    render_search_bar,
+};
 use crate::ui::theme::{BongTheme, display_font_id};
-use crate::ui::{NavDestination, WindowActions};
+use crate::ui::{MascotSlots, NavDestination, WindowActions};
 
-const TOP_BAR_HEIGHT: f32 = 38.0;
-const NOTCH_BTN_W: f32 = 34.0;
-const NOTCH_H: f32 = 30.0;
-const NOTCH_PAD_LEFT: f32 = 6.0;
-const NOTCH_W: f32 = NOTCH_PAD_LEFT + NOTCH_BTN_W * 3.0;
-const NOTCH_SW_RADIUS: u8 = 14;
-const NOTCH_BTN_RADIUS: u8 = 7;
+pub const TOP_BAR_HEIGHT: f32 = 58.0;
+pub const TOP_FADE_BAND_H: f32 = 18.0;
+pub const NOTCH_FILL: Color32 = Color32::from_black_alpha(107);
+const NOTCH_H: f32 = 32.0;
+pub const NOTCH_HEIGHT: f32 = NOTCH_H;
+const NOTCH_BTN_W: f32 = 30.0;
+const NOTCH_BTN_H: f32 = 24.0;
+const NOTCH_TOP: f32 = 3.0;
+const NOTCH_GAP: f32 = 2.0;
+const NOTCH_PAD_EDGE: f32 = 3.0;
+const NOTCH_PAD_IN: f32 = 8.0;
+const NOTCH_FLARE: f32 = 8.0;
+const NOTCH_W: f32 = NOTCH_PAD_IN + NOTCH_BTN_W * 3.0 + NOTCH_GAP * 2.0 + NOTCH_PAD_EDGE;
+pub const NOTCH_TOTAL_W: f32 = NOTCH_W + NOTCH_FLARE;
+const NOTCH_CURVE: u8 = 14;
+const NOTCH_BUTTON_RADIUS: u8 = 7;
 const WINDOW_CORNER_RADIUS: u8 = 8;
 const RESIZE_EDGE_PX: f32 = 6.0;
 const RESIZE_CORNER_PX: f32 = 8.0;
+
+/// Computes `(search_left_x, search_width)` centered against the full window midline
+/// (`screen.center().x`) and clamped cleanly between `left_edge` and `right_edge` (`ytm-rs` parity).
+pub fn search_box_layout(screen: Rect, left_edge: f32, right_edge: f32) -> (f32, f32) {
+    let avail = (right_edge - left_edge).max(160.0);
+    let width = (screen.width() * 0.44)
+        .clamp(SEARCH_PILL_MIN_WIDTH, SEARCH_PILL_MAX_WIDTH)
+        .min(avail);
+    let ideal_x = screen.center().x - width * 0.5;
+    let max_x = (right_edge - width).max(left_edge);
+    let x = ideal_x.clamp(left_edge, max_x);
+    (x, width)
+}
+
+pub const NAV_RAIL_ITEMS: [(NavDestination, &str); 4] = [
+    (NavDestination::Home, "Trang chủ"),
+    (NavDestination::Explore, "Khám phá"),
+    (NavDestination::Library, "Thư viện"),
+    (NavDestination::Settings, "Cài đặt"),
+];
 
 pub fn hit_test_resize_direction(screen: Rect, pos: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
     if !screen.contains(pos) {
@@ -200,23 +233,39 @@ pub fn render_top_bar(
     rail_expanded: &mut bool,
     search_state: &mut SearchBarState,
     is_searching: bool,
-    ram_private_mb: f64,
     window_maximized: bool,
+    mascot_slots: &mut MascotSlots,
     actions: &mut WindowActions,
-) -> (SearchBarAction, Option<Duration>, bool) {
+) -> (SearchBarAction, Option<Duration>, bool, bool) {
     let mut search_action = SearchBarAction::None;
     let mut debounce_repaint: Option<Duration> = None;
     let mut go_home = false;
+    let hamburger_animating = false;
+
+    let screen = ctx.screen_rect();
+    let px = 1.0 / ctx.pixels_per_point().max(1.0);
+    let snap_scalar = |v: f32| (v / px).round() * px;
+    let snap_pt = |p: Pos2| {
+        pos2(
+            (p.x / px).round() * px + px * 0.5,
+            (p.y / px).round() * px + px * 0.5,
+        )
+    };
+    let notch_left = snap_scalar(screen.right() - NOTCH_W);
+    let notch_body = Rect::from_min_max(
+        pos2(notch_left, screen.top()),
+        pos2(screen.right(), snap_scalar(screen.top() + NOTCH_H)),
+    );
 
     egui::TopBottomPanel::top("bong_top_bar")
         .exact_height(TOP_BAR_HEIGHT)
         .show_separator_line(false)
         .frame(
             Frame::new()
-                .fill(theme.surface)
+                .fill(theme.panel_fill(theme.surface))
                 .stroke(Stroke::NONE)
                 .inner_margin(Margin {
-                    left: 12,
+                    left: 14,
                     right: 0,
                     top: 0,
                     bottom: 0,
@@ -224,58 +273,50 @@ pub fn render_top_bar(
         )
         .show(ctx, |ui| {
             let panel_rect = ui.max_rect();
-            let screen = ctx.screen_rect();
-            let px = 1.0 / ui.ctx().pixels_per_point().max(1.0);
-            let snap_scalar = |v: f32| (v / px).round() * px;
-            let snap_pt = |p: Pos2| pos2((p.x / px).round() * px + px * 0.5, (p.y / px).round() * px + px * 0.5);
-
-            let notch_left = snap_scalar(screen.right() - NOTCH_W);
-            let notch_rect = Rect::from_min_max(
-                pos2(notch_left, screen.top()),
-                pos2(screen.right(), snap_scalar(screen.top() + NOTCH_H)),
-            );
+            let notch_clearance_right = notch_body.left() - NOTCH_FLARE - 16.0;
+            let docked_right_limit = if panel_rect.right() < screen.right() - 1.0 {
+                panel_rect.right() - 12.0
+            } else {
+                notch_clearance_right
+            };
+            let content_right = docked_right_limit
+                .min(notch_clearance_right)
+                .max(panel_rect.left());
             let content_rect = Rect::from_min_max(
                 panel_rect.min,
-                pos2(
-                    (notch_rect.left() - 8.0).max(panel_rect.left()),
-                    panel_rect.bottom(),
-                ),
+                pos2(content_right, panel_rect.bottom()),
             );
-            let search_w = (panel_rect.width() * 0.40).clamp(220.0, 440.0);
 
             ui.scope_builder(
                 UiBuilder::new()
                     .max_rect(content_rect)
                     .layout(Layout::left_to_right(Align::Center)),
                 |ui| {
-                    // Hamburger toggle for 64px <-> 200px nav rail
+                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                    // Hamburger toggle for 64px <-> 200px nav rail (3 symmetric rounded bars)
                     let (menu_rect, menu_resp) =
-                        ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+                        ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
                     if menu_resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         ui.painter().circle_filled(
                             menu_rect.center(),
-                            14.0,
+                            17.0,
                             theme.secondary_container,
                         );
                     }
-                    let mc = menu_rect.center();
-                    let m_fg = theme.on_surface;
-                    for dy in [-4.0_f32, 0.0, 4.0] {
-                        ui.painter().line_segment(
-                            [mc + vec2(-6.5, dy), mc + vec2(6.5, dy)],
-                            Stroke::new(1.6_f32, m_fg),
-                        );
-                    }
+                    icons::paint_hamburger_icon(ui.painter(), menu_rect.center(), theme.on_surface);
                     if menu_resp.clicked() {
                         *rail_expanded = !*rail_expanded;
+                        ctx.request_repaint();
                     }
 
-                    // Brand emblem + title aligned with 30px menu button centerline
-                    let (dot_rect, _) = ui.allocate_exact_size(vec2(12.0, 30.0), Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 5.0, theme.primary);
-                    let title_font = display_font_id(17.0);
+                    // Mascot Slot #1 (reserved transparent anchor beside "Bông")
+                    let (slot_rect, _) =
+                        ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                    mascot_slots.top_left_rect = Some(slot_rect);
+
+                    let title_font = display_font_id(18.0);
                     let title_w = ui
                         .painter()
                         .layout_no_wrap("Bông".to_owned(), title_font.clone(), theme.on_surface)
@@ -283,12 +324,12 @@ pub fn render_top_bar(
                         .x
                         .ceil();
                     let (title_rect, title_resp) =
-                        ui.allocate_exact_size(vec2(title_w, 30.0), Sense::click());
+                        ui.allocate_exact_size(vec2(title_w, 34.0), Sense::click());
                     if title_resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
                     ui.painter().text(
-                        pos2(title_rect.left(), title_rect.center().y - 1.25),
+                        pos2(title_rect.left(), title_rect.center().y - 1.0),
                         egui::Align2::LEFT_CENTER,
                         "Bông",
                         title_font,
@@ -298,47 +339,108 @@ pub fn render_top_bar(
                         go_home = true;
                     }
 
-                    // Flexible left drag spacer
-                    let side_drag_w = ((panel_rect.width() - search_w - 300.0) * 0.45).max(8.0);
-                    let (_, drag_left) = ui.allocate_exact_size(
-                        vec2(side_drag_w, TOP_BAR_HEIGHT),
-                        Sense::click_and_drag(),
+                    // Center the search pill against `screen.center().x`, clamped between
+                    // the left Nav Rail / wordmark and the right notch flare margin.
+                    let brand_right = title_rect.right();
+                    let left_edge = (screen.left() + 216.0).max(brand_right + 16.0);
+                    let right_edge = content_rect.right();
+                    let search_domain = Rect::from_min_max(
+                        pos2(screen.left(), screen.top()),
+                        pos2(panel_rect.right(), screen.bottom()),
                     );
-                    handle_drag_response(&drag_left, actions);
+                    let (search_x, search_w) =
+                        search_box_layout(search_domain, left_edge, right_edge);
 
-                    // Search pill bar + dropdown
-                    let (act, deb) =
-                        render_search_bar(ui, ctx, theme, search_state, is_searching, search_w);
-                    search_action = act;
-                    debounce_repaint = deb;
+                    if search_x > brand_right + 4.0 {
+                        let drag_left_rect = Rect::from_min_max(
+                            pos2(brand_right + 4.0, panel_rect.top()),
+                            pos2(search_x, panel_rect.bottom()),
+                        );
+                        let drag_left = ui.interact(
+                            drag_left_rect,
+                            ui.make_persistent_id("bong_top_bar_drag_left"),
+                            Sense::click_and_drag(),
+                        );
+                        handle_drag_response(&drag_left, actions);
+                    }
 
-                    // Right-aligned subtle RAM pill + drag spacer left of concave flare
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        Frame::new()
-                            .fill(theme.surface_container_low)
-                            .corner_radius(CornerRadius::same(10))
-                            .stroke(Stroke::NONE)
-                            .inner_margin(Margin::symmetric(7, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("{ram_private_mb:.1} MB"))
-                                        .monospace()
-                                        .size(10.5)
-                                        .color(theme.on_surface_variant.gamma_multiply(0.72)),
-                                );
-                            });
+                    let search_rect = Rect::from_min_size(
+                        pos2(search_x, panel_rect.top()),
+                        vec2(search_w, TOP_BAR_HEIGHT),
+                    );
+                    ui.scope_builder(
+                        UiBuilder::new()
+                            .max_rect(search_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                        |ui| {
+                            let (act, deb) = render_search_bar(
+                                ui,
+                                ctx,
+                                theme,
+                                search_state,
+                                is_searching,
+                                search_w,
+                            );
+                            search_action = act;
+                            debounce_repaint = deb;
+                        },
+                    );
 
-                        let rem_w = ui.available_width().max(8.0);
-                        let (_, drag_right) = ui.allocate_exact_size(
-                            vec2(rem_w, TOP_BAR_HEIGHT),
+                    let search_right = search_x + search_w;
+                    if content_rect.right() > search_right + 4.0 {
+                        let drag_right_rect = Rect::from_min_max(
+                            pos2(search_right + 4.0, panel_rect.top()),
+                            pos2(content_rect.right(), panel_rect.bottom()),
+                        );
+                        let drag_right = ui.interact(
+                            drag_right_rect,
+                            ui.make_persistent_id("bong_top_bar_drag_right"),
                             Sense::click_and_drag(),
                         );
                         handle_drag_response(&drag_right, actions);
-                    });
+                    }
                 },
             );
 
-            // Flush top-right window control notch (0px top/right, outer NE radius + inward SW curve).
+            // Window-drag strip directly beneath the 32px top-right notch inside the 58px header.
+            let under_right = panel_rect.right();
+            let under_left = content_right.min(under_right);
+            if panel_rect.bottom() > notch_body.bottom() + 1.0 && under_right > under_left + 1.0 {
+                let under_notch = Rect::from_min_max(
+                    pos2(under_left, notch_body.bottom()),
+                    pos2(under_right, panel_rect.bottom()),
+                );
+                let drag_under = ui.interact(
+                    under_notch,
+                    ui.make_persistent_id("bong_top_bar_under_notch_drag"),
+                    Sense::click_and_drag(),
+                );
+                handle_drag_response(&drag_under, actions);
+            }
+        });
+
+    // Render top-right window control notch on `Order::Foreground` so its `0.42` black cutout fill
+    // floats and blends naturally over full-bleed Now Playing (`y = 0.0`) as well as the Top Bar.
+    let notch_area_left = (notch_body.left() - NOTCH_FLARE - 2.0).max(screen.left());
+    let notch_area_rect = Rect::from_min_max(
+        pos2(notch_area_left, screen.top()),
+        pos2(screen.right(), notch_body.bottom()),
+    );
+    let notch_gfx_painter = ctx.layer_painter(egui::LayerId::new(
+        Order::Foreground,
+        egui::Id::new("bong_window_control_notch_gfx"),
+    ));
+    egui::Area::new(egui::Id::new("bong_window_control_notch"))
+        .order(Order::Foreground)
+        .movable(false)
+        .constrain(false)
+        .default_size(notch_area_rect.size())
+        .fixed_pos(notch_area_rect.min)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(notch_area_rect);
+            let _ = ui.allocate_exact_size(notch_area_rect.size(), Sense::empty());
+
+            let notch_fill = NOTCH_FILL;
             let outer_ne_radius = if window_maximized {
                 0
             } else {
@@ -347,33 +449,45 @@ pub fn render_top_bar(
             let notch_radius = CornerRadius {
                 nw: 0,
                 ne: outer_ne_radius,
-                sw: NOTCH_SW_RADIUS,
+                sw: NOTCH_CURVE,
                 se: 0,
             };
-            ui.painter()
-                .rect_filled(notch_rect, notch_radius, theme.surface_container);
+            paint_notch_top_left_fillet(&notch_gfx_painter, notch_body, screen.top(), notch_fill, px);
+            notch_gfx_painter.rect_filled(notch_body, notch_radius, notch_fill);
 
-            let buttons_left = notch_rect.left() + NOTCH_PAD_LEFT;
+            let buttons_left = notch_body.left() + NOTCH_PAD_IN;
+            let btn_top = snap_scalar(screen.top() + NOTCH_TOP);
             for idx in 0..3usize {
-                let x0 = buttons_left + idx as f32 * NOTCH_BTN_W;
-                let x1 = if idx == 2 {
-                    screen.right()
-                } else {
-                    x0 + NOTCH_BTN_W
-                };
-                let r = Rect::from_min_max(pos2(x0, screen.top()), pos2(x1, notch_rect.bottom()));
-                let pill_rect = r.shrink2(vec2(2.0, 3.0));
+                let x0 = snap_scalar(buttons_left + idx as f32 * (NOTCH_BTN_W + NOTCH_GAP));
+                let pill_rect = Rect::from_min_size(
+                    pos2(x0, btn_top),
+                    vec2(NOTCH_BTN_W, NOTCH_BTN_H),
+                );
+                let hit_rect = Rect::from_min_max(
+                    pos2(pill_rect.left(), screen.top()),
+                    pos2(
+                        if idx == 2 {
+                            screen.right()
+                        } else {
+                            pill_rect.right()
+                        },
+                        notch_body.bottom(),
+                    ),
+                );
                 let id = ui.make_persistent_id(("bong_win_ctrl", idx));
-                let resp = ui.interact(r, id, Sense::click());
+                let resp = ui.interact(hit_rect, id, Sense::click());
                 let hovered = resp.hovered();
                 let down = resp.is_pointer_button_down_on();
                 if hovered {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
 
-                let h = ui
-                    .ctx()
-                    .animate_bool_with_time(id.with("h"), hovered || down, 0.10);
+                let h = crate::ui::theme::anim_bool_timed(
+                    ui.ctx(),
+                    id.with("h"),
+                    hovered || down,
+                    0.10,
+                );
                 if h > 0.001 {
                     let btn_fill = if idx == 2 {
                         let base = if down {
@@ -384,15 +498,15 @@ pub fn render_top_bar(
                         base.gamma_multiply(h)
                     } else {
                         let base = if down {
-                            theme.surface_container_highest
+                            Color32::from_white_alpha(44)
                         } else {
-                            theme.surface_container_high
+                            Color32::from_white_alpha(26)
                         };
                         base.gamma_multiply(h)
                     };
-                    ui.painter().rect_filled(
+                    notch_gfx_painter.rect_filled(
                         pill_rect,
-                        CornerRadius::same(NOTCH_BTN_RADIUS),
+                        CornerRadius::same(NOTCH_BUTTON_RADIUS),
                         btn_fill,
                     );
                 }
@@ -407,7 +521,7 @@ pub fn render_top_bar(
 
                 match idx {
                     0 => {
-                        ui.painter().line_segment(
+                        notch_gfx_painter.line_segment(
                             [snap_pt(c + vec2(-4.5, 0.0)), snap_pt(c + vec2(4.5, 0.0))],
                             stroke,
                         );
@@ -421,7 +535,7 @@ pub fn render_top_bar(
                                 snap_pt(c + vec2(-4.5, -2.5)),
                                 snap_pt(c + vec2(2.5, 4.5)),
                             );
-                            ui.painter().rect_stroke(
+                            notch_gfx_painter.rect_stroke(
                                 front,
                                 CornerRadius::same(1),
                                 stroke,
@@ -430,14 +544,14 @@ pub fn render_top_bar(
                             let back_tl = snap_pt(c + vec2(-2.5, -4.5));
                             let back_tr = snap_pt(c + vec2(4.5, -4.5));
                             let back_br = snap_pt(c + vec2(4.5, 2.5));
-                            ui.painter().line_segment([back_tl, back_tr], stroke);
-                            ui.painter().line_segment([back_tr, back_br], stroke);
+                            notch_gfx_painter.line_segment([back_tl, back_tr], stroke);
+                            notch_gfx_painter.line_segment([back_tr, back_br], stroke);
                         } else {
                             let sq = Rect::from_min_max(
                                 snap_pt(c + vec2(-4.5, -4.5)),
                                 snap_pt(c + vec2(4.5, 4.5)),
                             );
-                            ui.painter().rect_stroke(
+                            notch_gfx_painter.rect_stroke(
                                 sq,
                                 CornerRadius::same(2),
                                 stroke,
@@ -449,11 +563,11 @@ pub fn render_top_bar(
                         }
                     }
                     _ => {
-                        ui.painter().line_segment(
+                        notch_gfx_painter.line_segment(
                             [snap_pt(c + vec2(-4.5, -4.5)), snap_pt(c + vec2(4.5, 4.5))],
                             stroke,
                         );
-                        ui.painter().line_segment(
+                        notch_gfx_painter.line_segment(
                             [snap_pt(c + vec2(4.5, -4.5)), snap_pt(c + vec2(-4.5, 4.5))],
                             stroke,
                         );
@@ -465,10 +579,93 @@ pub fn render_top_bar(
             }
         });
 
-    (search_action, debounce_repaint, go_home)
+    (
+        search_action,
+        debounce_repaint,
+        go_home,
+        hamburger_animating,
+    )
 }
 
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+fn paint_notch_top_left_fillet(
+    painter: &egui::Painter,
+    notch_body: Rect,
+    screen_top: f32,
+    fill: Color32,
+    aa_px: f32,
+) {
+    const SEGMENTS: usize = 12;
+    let body_left = notch_body.left();
+    let arc_center = pos2(body_left - NOTCH_FLARE, screen_top + NOTCH_FLARE);
+    let apex = pos2(body_left, screen_top);
+    let aa = aa_px.max(0.75);
+
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(apex, fill);
+
+    for i in 0..=SEGMENTS {
+        let t = i as f32 / SEGMENTS as f32;
+        let theta = -std::f32::consts::FRAC_PI_2 * (1.0 - t);
+        let radial = vec2(theta.cos(), theta.sin());
+        let inner = arc_center + radial * NOTCH_FLARE;
+        let outer = inner - radial * aa;
+        mesh.colored_vertex(inner, fill);
+        mesh.colored_vertex(outer, Color32::TRANSPARENT);
+    }
+
+    for i in 0..SEGMENTS {
+        let inner_curr = 1 + (i * 2) as u32;
+        let outer_curr = inner_curr + 1;
+        let inner_next = inner_curr + 2;
+        let outer_next = inner_curr + 3;
+
+        mesh.add_triangle(0, inner_curr, inner_next);
+        mesh.add_triangle(inner_curr, outer_curr, outer_next);
+        mesh.add_triangle(inner_curr, outer_next, inner_next);
+    }
+
+    painter.add(mesh);
+}
+
+/// Top-left `Side::Start` notch width (`3 + 30 + 8`), mirroring the top-right window notch.
+pub(crate) const START_NOTCH_W: f32 = NOTCH_PAD_EDGE + NOTCH_BTN_W + NOTCH_PAD_IN;
+
+/// Paints the top-left notch flush at `origin` (`se = 14` + concave right flare) and returns its body.
+pub(crate) fn paint_start_notch(painter: &egui::Painter, origin: Pos2, aa_px: f32) -> Rect {
+    const SEGMENTS: usize = 12;
+    let body = Rect::from_min_size(origin, vec2(START_NOTCH_W, NOTCH_H));
+    let fill = NOTCH_FILL;
+    let center = pos2(body.right() + NOTCH_FLARE, body.top() + NOTCH_FLARE);
+    let aa = aa_px.max(0.75);
+
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(body.right_top(), fill);
+    for i in 0..=SEGMENTS {
+        let theta = -std::f32::consts::FRAC_PI_2 * (1.0 + i as f32 / SEGMENTS as f32);
+        let radial = vec2(theta.cos(), theta.sin());
+        let inner = center + radial * NOTCH_FLARE;
+        mesh.colored_vertex(inner, fill);
+        mesh.colored_vertex(inner - radial * aa, Color32::TRANSPARENT);
+    }
+    for i in 0..SEGMENTS {
+        let c = 1 + (i * 2) as u32;
+        mesh.add_triangle(0, c, c + 2);
+        mesh.add_triangle(c, c + 1, c + 3);
+        mesh.add_triangle(c, c + 3, c + 2);
+    }
+    painter.add(mesh);
+    painter.rect_filled(
+        body,
+        CornerRadius {
+            se: NOTCH_CURVE,
+            ..Default::default()
+        },
+        fill,
+    );
+    body
+}
+
+pub(crate) fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let inv = 1.0 - t;
     Color32::from_rgba_unmultiplied(
@@ -479,7 +676,7 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-fn handle_drag_response(resp: &egui::Response, actions: &mut WindowActions) {
+pub(crate) fn handle_drag_response(resp: &egui::Response, actions: &mut WindowActions) {
     if resp.double_clicked() {
         actions.toggle_maximize = true;
     } else if resp.drag_started_by(PointerButton::Primary) {
@@ -503,23 +700,19 @@ pub fn render_nav_rail(
         .show_separator_line(false)
         .frame(
             Frame::new()
-                .fill(theme.surface_container_low)
+                .fill(sidebar_fill(theme))
                 .stroke(Stroke::NONE)
                 .inner_margin(Margin::symmetric(10, 12)),
         )
         .show(ctx, |ui| {
-            let items = [
-                (NavDestination::Home, "Trang chủ"),
-                (NavDestination::Search, "Tìm kiếm"),
-                (NavDestination::Library, "Thư viện"),
-                (NavDestination::Settings, "Cài đặt"),
-            ];
-
-            for (dest, label) in items {
+            for (dest, label) in NAV_RAIL_ITEMS {
                 let is_active = *active == dest;
                 let row_w = ui.available_width();
                 let (row_rect, resp) =
                     ui.allocate_exact_size(vec2(row_w, 42.0), Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
 
                 if is_active {
                     ui.painter().rect_filled(
@@ -593,6 +786,9 @@ fn draw_nav_icon(
                 egui::StrokeKind::Inside,
             );
         }
+        NavDestination::Explore => {
+            icons::paint_explore_icon(painter, c, 16.0, fg);
+        }
         NavDestination::Search => {
             painter.circle_stroke(c + vec2(-1.5, -1.5), 5.0, stroke);
             painter.line_segment([c + vec2(2.2, 2.2), c + vec2(6.5, 6.5)], stroke);
@@ -607,13 +803,91 @@ fn draw_nav_icon(
             painter.circle_stroke(c, 5.2, stroke);
             painter.circle_filled(c, 1.8, fg);
         }
+        NavDestination::Artist => {
+            painter.circle_stroke(c + vec2(0.0, -2.5), 3.2, stroke);
+            painter.line_segment([c + vec2(-5.5, 5.5), c + vec2(5.5, 5.5)], stroke);
+        }
     }
+}
+
+/// Computes the `[0.0, 1.0]` opacity factor for the top scroll fade band from the active
+/// tab's vertical scroll offset (`0.0` at rest so headers stay 100% uncropped).
+pub fn top_fade_alpha(page_scrolled: f32) -> f32 {
+    (page_scrolled / 40.0).clamp(0.0, 1.0)
+}
+
+/// Builds a vertical top-to-bottom fade gradient mesh so scrolled page content glides
+/// smoothly beneath the Search Bar header (`ytm-rs/src/ui/shell.rs` parity).
+pub fn top_fade_band_mesh(rect: Rect, color: Color32) -> Mesh {
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.left_top(), color);
+    mesh.colored_vertex(rect.right_top(), color);
+    mesh.colored_vertex(rect.right_bottom(), Color32::TRANSPARENT);
+    mesh.colored_vertex(rect.left_bottom(), Color32::TRANSPARENT);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    mesh
+}
+
+/// Sidebar fill: `black(0.28)` over the ambient wash (`LinuxRice` keeps its wallpaper-tuned alpha).
+pub fn sidebar_fill(theme: &BongTheme) -> Color32 {
+    if theme.preset == crate::ui::theme::ThemePreset::LinuxRice {
+        theme.panel_fill(theme.surface_container_low)
+    } else {
+        Color32::from_black_alpha(71)
+    }
+}
+
+/// `CentralPanel` fill: transparent so the ambient wash shows through.
+pub fn central_fill(theme: &BongTheme) -> Color32 {
+    if theme.preset == crate::ui::theme::ThemePreset::LinuxRice {
+        theme.central_panel_fill()
+    } else {
+        Color32::TRANSPARENT
+    }
+}
+
+/// Scrolled-content fade color under the top bar.
+pub fn top_fade_color(theme: &BongTheme) -> Color32 {
+    if theme.preset == crate::ui::theme::ThemePreset::LinuxRice {
+        theme.central_panel_fill()
+    } else {
+        Color32::from_black_alpha(200)
+    }
+}
+
+/// Low-intensity (`<= 0.14` alpha) full-window cover-accent wash.
+pub fn ambient_wash_mesh(rect: Rect, accent: Color32) -> Mesh {
+    let c = |a| Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), a);
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.left_top(), c(35));
+    mesh.colored_vertex(rect.right_top(), c(20));
+    mesh.colored_vertex(rect.right_bottom(), c(6));
+    mesh.colored_vertex(rect.left_bottom(), c(14));
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    mesh
+}
+
+/// Paints the ambient wash on `Order::Background` (call before any panel).
+pub fn paint_ambient_backdrop(ctx: &egui::Context, accent: Color32) {
+    ctx.layer_painter(egui::LayerId::background())
+        .add(egui::Shape::mesh(ambient_wash_mesh(ctx.screen_rect(), accent)));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::theme::ThemePreset;
+
+    #[test]
+    fn ambient_fills_are_translucent_and_subtle() {
+        let t = BongTheme::from_preset(ThemePreset::BongWarm);
+        assert_eq!(sidebar_fill(&t), Color32::from_black_alpha(71));
+        assert_eq!(central_fill(&t), Color32::TRANSPARENT);
+        let m = ambient_wash_mesh(Rect::from_min_size(Pos2::ZERO, vec2(10.0, 10.0)), Color32::RED);
+        assert!(m.vertices.iter().all(|v| v.color.a() as f32 / 255.0 <= 0.14));
+    }
 
     #[test]
     fn hit_test_resize_prioritizes_all_four_corners_over_edges() {
@@ -665,6 +939,7 @@ mod tests {
         let ne_pos = pos2(screen.right() - 2.0, screen.top() + 2.0);
         let mut search_state = SearchBarState::default();
         let mut rail_expanded = false;
+        let mut mascot_slots = MascotSlots::default();
 
         // Frame 1: lay out top bar + foreground resize areas with pointer hovering NE corner.
         let _ = ctx.run(
@@ -681,8 +956,8 @@ mod tests {
                     &mut rail_expanded,
                     &mut search_state,
                     false,
-                    30.0,
                     false,
+                    &mut mascot_slots,
                     &mut actions,
                 );
                 handle_edge_resize_hit_targets(ctx, false, &mut actions);
@@ -712,8 +987,8 @@ mod tests {
                     &mut rail_expanded,
                     &mut search_state,
                     false,
-                    30.0,
                     false,
+                    &mut mascot_slots,
                     &mut actions,
                 );
                 handle_edge_resize_hit_targets(ctx, false, &mut actions);
@@ -723,5 +998,147 @@ mod tests {
         assert_eq!(actions.start_resize, Some(ResizeDirection::NorthEast));
         assert!(!actions.close);
         assert_eq!(output.platform_output.cursor_icon, CursorIcon::ResizeNeSw);
+    }
+
+    #[test]
+    fn top_bar_assigns_mascot_slot_top_left_within_expected_dimensions() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        theme.apply(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
+        let mut search_state = SearchBarState::default();
+        let mut rail_expanded = false;
+        let mut mascot_slots = MascotSlots::default();
+        let mut actions = WindowActions::default();
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_top_bar(
+                    ctx,
+                    &theme,
+                    &mut rail_expanded,
+                    &mut search_state,
+                    false,
+                    false,
+                    &mut mascot_slots,
+                    &mut actions,
+                );
+            },
+        );
+
+        let slot_rect = mascot_slots
+            .top_left_rect
+            .expect("top_left_rect mascot slot should be populated");
+        assert!((32.0..=36.0).contains(&slot_rect.width()));
+        assert!((32.0..=36.0).contains(&slot_rect.height()));
+    }
+
+    #[test]
+    fn nav_rail_items_contains_explore_and_excludes_search() {
+        assert!(
+            NAV_RAIL_ITEMS
+                .iter()
+                .any(|(dest, label)| *dest == NavDestination::Explore && *label == "Khám phá")
+        );
+        assert!(
+            !NAV_RAIL_ITEMS
+                .iter()
+                .any(|(dest, _)| *dest == NavDestination::Search)
+        );
+        assert!(
+            !NAV_RAIL_ITEMS
+                .iter()
+                .any(|(dest, _)| *dest == NavDestination::Artist)
+        );
+    }
+
+    #[test]
+    fn notch_uses_black_42_alpha_cutout_fill_and_centers_search_at_1920px() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        theme.apply(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut search_state = SearchBarState::default();
+        let mut rail_expanded = true;
+        let mut mascot_slots = MascotSlots::default();
+        let mut actions = WindowActions::default();
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let (_, _, _, hamburger_animating) = render_top_bar(
+                    ctx,
+                    &theme,
+                    &mut rail_expanded,
+                    &mut search_state,
+                    false,
+                    true,
+                    &mut mascot_slots,
+                    &mut actions,
+                );
+                assert!(!hamburger_animating);
+            },
+        );
+
+        let notch_shape = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r) if r.corner_radius.sw == NOTCH_CURVE => Some(r),
+                _ => None,
+            })
+            .expect("top-right notch rect must be emitted");
+        assert_eq!(notch_shape.fill, Color32::from_black_alpha(107));
+        assert!((notch_shape.rect.height() - NOTCH_H).abs() < 1.0);
+        assert!((notch_shape.rect.right() - 1920.0).abs() < 1.0);
+
+        let pill_rect = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if r.corner_radius == CornerRadius::same(crate::ui::search_bar::SEARCH_PILL_RADIUS) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("search pill must be emitted");
+        assert!(
+            (pill_rect.center().x - screen.center().x).abs() <= 1.0,
+            "search bar must be centered on 1920px window midline (960.0), got {}",
+            pill_rect.center().x
+        );
+        assert!(
+            (pill_rect.width() - SEARCH_PILL_MAX_WIDTH).abs() <= 0.5,
+            "expected max width 520px at 1920px, got {}",
+            pill_rect.width()
+        );
+    }
+
+    #[test]
+    fn top_fade_band_fades_opaque_to_transparent() {
+        assert_eq!(top_fade_alpha(0.0), 0.0);
+        assert_eq!(top_fade_alpha(-5.0), 0.0);
+        assert!((top_fade_alpha(20.0) - 0.5).abs() < 1e-5);
+        assert_eq!(top_fade_alpha(40.0), 1.0);
+        assert_eq!(top_fade_alpha(120.0), 1.0);
+
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, TOP_FADE_BAND_H));
+        let mesh = top_fade_band_mesh(rect, Color32::from_rgb(0x12, 0x10, 0x0E));
+        assert_eq!(mesh.vertices.len(), 4);
+        assert_eq!(mesh.vertices[0].color.a(), 255);
+        assert_eq!(mesh.vertices[1].color.a(), 255);
+        assert_eq!(mesh.vertices[2].color.a(), 0);
+        assert_eq!(mesh.vertices[3].color.a(), 0);
     }
 }

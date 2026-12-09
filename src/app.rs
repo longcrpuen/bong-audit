@@ -1,10 +1,13 @@
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, mpsc};
+use std::collections::HashSet;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use bong::audio::{AudioEngine, AudioState, ProcessMemoryMb, read_process_memory_mb};
 use bong::db::Db;
-use bong::models::{ArtistSummary, PlayHistoryEntry, PlaylistSummary, ResolvedResource, Track};
+use bong::models::{
+    ArtistSummary, EXPLORE_VIBES, PlayHistoryEntry, PlaylistSummary, RepeatMode, ResolvedResource,
+    Track, UnifiedSearchResults,
+};
 use bong::sc_api::{ScClient, ScError};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use souvlaki::{
@@ -15,25 +18,33 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ui::arrive;
 use crate::ui::artwork::ArtworkCache;
-use crate::ui::player_bar::{PlayerBarActions, SeekLatchState, render_player_bar};
+use crate::ui::overlays::{
+    NowPlayingTransition, ToastState, ToastUndoAction, render_now_playing_overlay,
+    render_queue_drawer, render_toast,
+};
+use crate::ui::player_bar::{
+    PLAYER_BAR_HEIGHT, PlayerBarActions, SeekLatchState, render_player_bar,
+};
 use crate::ui::search_bar::{
     SEARCH_DEBOUNCE_MS, SearchBarAction, SearchBarState, looks_like_soundcloud_url,
 };
-use crate::ui::shell::{handle_edge_resize_hit_targets, render_nav_rail, render_top_bar};
-use crate::ui::theme::{BongTheme, ThemePreset};
-use crate::ui::views::{
-    SearchDetailView, SearchState, ViewsActions, render_home_view, render_library_view,
-    render_queue_drawer, render_search_view, render_settings_view,
+use crate::ui::settings_view::render_settings_view;
+use crate::ui::shell::{
+    TOP_FADE_BAND_H, handle_edge_resize_hit_targets, render_nav_rail, render_top_bar,
+    top_fade_alpha, top_fade_band_mesh,
 };
-use crate::ui::{LibrarySubTab, NavDestination, SearchTab, WindowActions};
+use crate::ui::theme::{BongTheme, ThemePreset, WallpaperBackdrop};
+use crate::ui::views::{
+    ArtistPageState, ExploreState, SearchDetailView, SearchState, ViewsActions,
+    render_artist_view, render_explore_view, render_home_view, render_library_view,
+    render_search_view,
+};
+use crate::ui::{LibrarySubTab, MascotSlots, NavDestination, WindowActions};
 
 const SHORTCUT_SEEK_STEP_MS: u64 = 5_000;
 const SHORTCUT_VOLUME_STEP: f32 = 0.05;
 const KEY_SEEK_COALESCE_WINDOW: Duration = Duration::from_millis(80);
 const AUTOCOMPLETE_LIMIT: usize = 7;
-const WAVEFORM_BARS: usize = 128;
-const MAX_WAVEFORM_CACHE: usize = 32;
-const MAX_WAVEFORM_FAILED: usize = 64;
 const RAIL_ANIM_SECS: f32 = 0.18;
 const RAIL_COLLAPSED_W: f32 = 64.0;
 const RAIL_EXPANDED_W: f32 = 200.0;
@@ -49,8 +60,9 @@ enum DetailKindKey {
 struct ViewKey {
     nav: NavDestination,
     library_subtab: LibrarySubTab,
-    search_tab: SearchTab,
+    explore_vibe: &'static str,
     detail: DetailKindKey,
+    search_gen: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,34 +85,46 @@ pub enum ShortcutAction {
 }
 
 enum SearchOutcome {
-    Tracks {
+    UnifiedSearch {
         gen_id: u64,
         query: String,
-        tracks: Vec<Track>,
+        results: UnifiedSearchResults,
         status: String,
         auto_play_first: bool,
     },
-    Artists {
+    ArtistPageLoaded {
         gen_id: u64,
-        query: String,
-        artists: Vec<ArtistSummary>,
-        status: String,
-    },
-    Playlists {
-        gen_id: u64,
-        query: String,
-        playlists: Vec<PlaylistSummary>,
-        status: String,
-    },
-    ArtistTracks {
-        gen_id: u64,
-        artist_id: u64,
+        artist: ArtistSummary,
         tracks: Vec<Track>,
+    },
+    ArtistPageError {
+        gen_id: u64,
+        message: String,
     },
     PlaylistTracks {
         gen_id: u64,
         playlist_id: u64,
         tracks: Vec<Track>,
+    },
+    HomeRecommendations {
+        tracks: Vec<Track>,
+    },
+    HomeRecommendationsError(String),
+    ExploreVibeTracks {
+        vibe_id: &'static str,
+        tracks: Vec<Track>,
+    },
+    ExploreVibeError {
+        vibe_id: &'static str,
+        message: String,
+    },
+    AutoVibeRefill {
+        gen_id: u64,
+        seed_id: u64,
+        tracks: Vec<Track>,
+    },
+    AutoVibeError {
+        gen_id: u64,
     },
     BackgroundPlayTrack(Track),
     Cancelled(u64),
@@ -115,30 +139,43 @@ struct SuggestOutcome {
     suggestions: Vec<String>,
 }
 
-struct WaveformOutcome {
-    track_id: u64,
-    bars: Option<Vec<f32>>,
-    cancelled: bool,
-}
-
 pub struct BongApp {
     rt: tokio::runtime::Runtime,
     db: Db,
     sc: ScClient,
     engine: AudioEngine,
     pub theme: BongTheme,
+    theme_preset: ThemePreset,
+    wallpaper_path: Option<String>,
+    wallpaper_backdrop: WallpaperBackdrop,
+    pub mascot_slots: MascotSlots,
     artwork: ArtworkCache,
     nav: NavDestination,
+    pending_scroll_reset: bool,
     rail_expanded: bool,
     rail_width: f32,
     rail_anim_start: Option<(f32, f32, Instant)>,
     last_view_key: ViewKey,
     arrive_active: bool,
-    play_morph_active: bool,
     queue_drawer_open: bool,
+    queue_drawer_animating: bool,
+    now_playing_open: bool,
+    now_playing_animating: bool,
+    np_queue_open: bool,
+    np_transition: NowPlayingTransition,
+    toast: ToastState,
     library_subtab: LibrarySubTab,
     search_bar: SearchBarState,
     search_state: SearchState,
+    artist_page: Option<ArtistPageState>,
+    artist_cancel: Option<CancellationToken>,
+    artist_req_gen: u64,
+    explore_state: ExploreState,
+    explore_cancel: Option<CancellationToken>,
+    home_recommendations: Vec<Track>,
+    home_recs_loading: bool,
+    home_recs_started: bool,
+    home_recs_cancel: Option<CancellationToken>,
     liked_tracks: Vec<Track>,
     liked_ids: HashSet<u64>,
     history: Vec<PlayHistoryEntry>,
@@ -151,19 +188,17 @@ pub struct BongApp {
     suggest_cancel: Option<CancellationToken>,
     suggest_tx: mpsc::Sender<SuggestOutcome>,
     suggest_rx: mpsc::Receiver<SuggestOutcome>,
-    waveform_cache: HashMap<u64, Arc<[f32]>>,
-    waveform_lru: VecDeque<u64>,
-    waveform_failed: HashSet<u64>,
-    waveform_inflight: Option<(u64, CancellationToken)>,
-    waveform_tx: mpsc::Sender<WaveformOutcome>,
-    waveform_rx: mpsc::Receiver<WaveformOutcome>,
     history_backfill_started: bool,
     history_backfill_tx: mpsc::Sender<usize>,
     history_backfill_rx: mpsc::Receiver<usize>,
+    auto_vibe_cancel: Option<CancellationToken>,
+    auto_vibe_req_gen: u64,
+    auto_vibe_seed_id: Option<u64>,
+    auto_vibe_loading: bool,
+    auto_vibe_play_on_arrival: bool,
+    was_playing_last_frame: bool,
+    last_playing_track_id: Option<u64>,
     seek_latch: SeekLatchState,
-    play_morph_t: f32,
-    wave_phase: f32,
-    last_frame_at: Instant,
     ram: ProcessMemoryMb,
     last_ram_sample: Instant,
     last_history_gen: u64,
@@ -187,36 +222,60 @@ impl BongApp {
         let liked_tracks = db.list_liked_tracks().unwrap_or_default();
         let liked_ids = liked_tracks.iter().map(|t| t.id).collect();
         let history = db.list_play_history(50).unwrap_or_default();
+        // Wave 3B focuses strictly on polished Classic (`BongWarm`) appearance.
+        let theme_preset = ThemePreset::BongWarm;
+        let wallpaper_path = None;
+
         let artwork = ArtworkCache::new(sc.http_client().clone(), rt.handle().clone());
         let (search_tx, search_rx) = mpsc::channel();
         let (suggest_tx, suggest_rx) = mpsc::channel();
-        let (waveform_tx, waveform_rx) = mpsc::channel();
         let (history_backfill_tx, history_backfill_rx) = mpsc::channel();
         let now = Instant::now();
+        let explore_state = ExploreState::default();
 
         Self {
             rt,
             db,
             sc,
             engine,
-            theme: BongTheme::from_preset(ThemePreset::BongWarm),
+            theme: BongTheme::from_preset(theme_preset),
+            theme_preset,
+            wallpaper_path,
+            wallpaper_backdrop: WallpaperBackdrop::default(),
+            mascot_slots: MascotSlots::default(),
             artwork,
             nav: NavDestination::Home,
+            pending_scroll_reset: false,
             rail_expanded: true,
             rail_width: RAIL_EXPANDED_W,
             rail_anim_start: None,
             last_view_key: ViewKey {
                 nav: NavDestination::Home,
                 library_subtab: LibrarySubTab::History,
-                search_tab: SearchTab::Tracks,
+                explore_vibe: explore_state.selected_vibe_id,
                 detail: DetailKindKey::None,
+                search_gen: 0,
             },
             arrive_active: false,
-            play_morph_active: false,
             queue_drawer_open: false,
+            queue_drawer_animating: false,
+            now_playing_open: false,
+            now_playing_animating: false,
+            np_queue_open: true,
+            np_transition: NowPlayingTransition::default(),
+            toast: ToastState::default(),
             library_subtab: LibrarySubTab::History,
             search_bar: SearchBarState::default(),
             search_state: SearchState::default(),
+            artist_page: None,
+            artist_cancel: None,
+            artist_req_gen: 0,
+            explore_state,
+            explore_cancel: None,
+            home_recommendations: Vec::new(),
+            home_recs_loading: false,
+            home_recs_started: false,
+            home_recs_cancel: None,
             liked_tracks,
             liked_ids,
             history,
@@ -229,19 +288,17 @@ impl BongApp {
             suggest_cancel: None,
             suggest_tx,
             suggest_rx,
-            waveform_cache: HashMap::new(),
-            waveform_lru: VecDeque::new(),
-            waveform_failed: HashSet::new(),
-            waveform_inflight: None,
-            waveform_tx,
-            waveform_rx,
             history_backfill_started: false,
             history_backfill_tx,
             history_backfill_rx,
+            auto_vibe_cancel: None,
+            auto_vibe_req_gen: 0,
+            auto_vibe_seed_id: None,
+            auto_vibe_loading: false,
+            auto_vibe_play_on_arrival: false,
+            was_playing_last_frame: false,
+            last_playing_track_id: None,
             seek_latch: SeekLatchState::default(),
-            play_morph_t: 0.0,
-            wave_phase: 0.0,
-            last_frame_at: now,
             ram: read_process_memory_mb(),
             last_ram_sample: now,
             last_history_gen: 0,
@@ -255,94 +312,37 @@ impl BongApp {
     }
 
     fn current_view_key(&self) -> ViewKey {
-        let detail = match &self.search_state.detail {
-            None => DetailKindKey::None,
-            Some(SearchDetailView::Artist { artist, .. }) => DetailKindKey::Artist(artist.id),
-            Some(SearchDetailView::Playlist { playlist, .. }) => {
-                DetailKindKey::Playlist(playlist.id)
+        let detail = if self.nav == NavDestination::Artist {
+            self.artist_page
+                .as_ref()
+                .map_or(DetailKindKey::None, |p| DetailKindKey::Artist(p.artist.id))
+        } else {
+            match &self.search_state.detail {
+                None => DetailKindKey::None,
+                Some(SearchDetailView::Playlist { playlist, .. }) => {
+                    DetailKindKey::Playlist(playlist.id)
+                }
             }
+        };
+        let search_gen = if self.nav == NavDestination::Search {
+            self.search_state.request_gen
+        } else {
+            0
         };
         ViewKey {
             nav: self.nav,
             library_subtab: self.library_subtab,
-            search_tab: self.search_state.active_tab,
+            explore_vibe: self.explore_state.selected_vibe_id,
             detail,
+            search_gen,
         }
     }
 
     pub fn has_active_animation(&self) -> bool {
-        self.arrive_active || self.rail_anim_start.is_some() || self.play_morph_active
-    }
-
-    fn ensure_active_waveform(&mut self, ctx: &egui::Context, active_track: Option<&Track>) {
-        let Some(track) = active_track else {
-            return;
-        };
-        let track_id = track.id;
-        if let Some(pos) = self.waveform_lru.iter().position(|&id| id == track_id) {
-            self.waveform_lru.remove(pos);
-            self.waveform_lru.push_back(track_id);
-            return;
-        }
-        if self.waveform_cache.contains_key(&track_id) || self.waveform_failed.contains(&track_id) {
-            return;
-        }
-        if self
-            .waveform_inflight
-            .as_ref()
-            .is_some_and(|(id, _)| *id == track_id)
-        {
-            return;
-        }
-        let Some(url) = track
-            .waveform_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-        else {
-            return;
-        };
-
-        if let Some((_, prev_cancel)) = self.waveform_inflight.take() {
-            prev_cancel.cancel();
-        }
-        let cancel = CancellationToken::new();
-        self.waveform_inflight = Some((track_id, cancel.clone()));
-
-        let sc = self.sc.clone();
-        let tx = self.waveform_tx.clone();
-        let url_owned = url.to_string();
-        let ctx = ctx.clone();
-
-        self.rt.spawn(async move {
-            let outcome = match sc.fetch_waveform(&url_owned, WAVEFORM_BARS, &cancel).await {
-                Ok(bars) if !bars.is_empty() => WaveformOutcome {
-                    track_id,
-                    bars: Some(bars),
-                    cancelled: false,
-                },
-                Ok(_) => WaveformOutcome {
-                    track_id,
-                    bars: None,
-                    cancelled: false,
-                },
-                Err(ScError::Cancelled) => WaveformOutcome {
-                    track_id,
-                    bars: None,
-                    cancelled: true,
-                },
-                Err(err) => {
-                    tracing::debug!("Waveform fetch failed for track {track_id}: {err}");
-                    WaveformOutcome {
-                        track_id,
-                        bars: None,
-                        cancelled: false,
-                    }
-                }
-            };
-            let _ = tx.send(outcome);
-            ctx.request_repaint();
-        });
+        self.arrive_active
+            || self.rail_anim_start.is_some()
+            || self.queue_drawer_animating
+            || self.now_playing_animating
     }
 
     fn refresh_liked(&mut self) {
@@ -379,10 +379,9 @@ impl BongApp {
         self.rt.spawn(async move {
             match sc.fetch_tracks_by_ids(&missing_ids, &cancel).await {
                 Ok(tracks) if !tracks.is_empty() => {
-                    let db_res = tokio::task::spawn_blocking(move || {
-                        db.backfill_history_metadata(&tracks)
-                    })
-                    .await;
+                    let db_res =
+                        tokio::task::spawn_blocking(move || db.backfill_history_metadata(&tracks))
+                            .await;
                     match db_res {
                         Ok(Ok(updated)) if updated > 0 => {
                             let _ = tx.send(updated);
@@ -405,7 +404,91 @@ impl BongApp {
         });
     }
 
-    fn toggle_like_track(&mut self, track: &Track) {
+    fn maybe_start_home_recommendations(&mut self, ctx: &egui::Context) {
+        if self.home_recs_started || self.home_recs_loading || self.history.is_empty() {
+            return;
+        }
+        self.home_recs_started = true;
+        self.home_recs_loading = true;
+
+        let mut seeds = Vec::with_capacity(2);
+        let mut seen = HashSet::new();
+        for entry in &self.history {
+            if seen.insert(entry.track_id) {
+                seeds.push(entry.track_id);
+                if seeds.len() == 2 {
+                    break;
+                }
+            }
+        }
+
+        if let Some(prev) = self.home_recs_cancel.take() {
+            prev.cancel();
+        }
+        let cancel = CancellationToken::new();
+        self.home_recs_cancel = Some(cancel.clone());
+
+        let sc = self.sc.clone();
+        let tx = self.search_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        self.rt.spawn(async move {
+            let outcome = match sc.fetch_home_recommendations(&seeds, 18, &cancel).await {
+                Ok(tracks) => SearchOutcome::HomeRecommendations { tracks },
+                Err(ScError::Cancelled) => return,
+                Err(err) => SearchOutcome::HomeRecommendationsError(err.to_string()),
+            };
+            let _ = tx.send(outcome);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn select_explore_vibe(&mut self, ctx: &egui::Context, vibe_id: &'static str) {
+        self.explore_state.selected_vibe_id = vibe_id;
+        self.explore_state.error_msg = None;
+
+        if self.explore_state.tracks_by_vibe.contains_key(vibe_id) {
+            self.explore_state.loading_vibe = None;
+            return;
+        }
+
+        let vibe = EXPLORE_VIBES
+            .iter()
+            .find(|v| v.id == vibe_id)
+            .unwrap_or(&EXPLORE_VIBES[0]);
+        let target_id = vibe.id;
+        let query = vibe.query;
+
+        if let Some(prev) = self.explore_cancel.take() {
+            prev.cancel();
+        }
+        let cancel = CancellationToken::new();
+        self.explore_cancel = Some(cancel.clone());
+        self.explore_state.loading_vibe = Some(target_id);
+
+        let sc = self.sc.clone();
+        let tx = self.search_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        self.rt.spawn(async move {
+            let outcome = match sc.fetch_vibe_tracks(query, 24, &cancel).await {
+                Ok(tracks) => SearchOutcome::ExploreVibeTracks {
+                    vibe_id: target_id,
+                    tracks,
+                },
+                Err(ScError::Cancelled) => return,
+                Err(err) => SearchOutcome::ExploreVibeError {
+                    vibe_id: target_id,
+                    message: err.to_string(),
+                },
+            };
+            let _ = tx.send(outcome);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn toggle_like_track_with_toast(&mut self, track: &Track, show_toast: bool) {
+        let was_liked = self.liked_ids.contains(&track.id);
         match self.db.toggle_like(track) {
             Ok(now_liked) => {
                 if now_liked {
@@ -414,9 +497,182 @@ impl BongApp {
                     self.liked_ids.remove(&track.id);
                 }
                 self.refresh_liked();
+                if show_toast {
+                    let msg = if now_liked {
+                        format!("Đã thích \"{}\"", track.title)
+                    } else {
+                        "Đã bỏ khỏi bài hát đã thích".to_string()
+                    };
+                    self.toast.show(
+                        msg,
+                        Some(ToastUndoAction::RestoreLike {
+                            track: track.clone(),
+                            was_liked,
+                        }),
+                        Instant::now(),
+                    );
+                }
             }
             Err(err) => self.error_msg = Some(format!("Không cập nhật được thích: {err}")),
         }
+    }
+
+    #[cfg(test)]
+    fn apply_theme_preset(&mut self, ctx: &egui::Context, preset: ThemePreset) {
+        self.theme_preset = preset;
+        let _ = self.db.set_setting("theme_preset", preset.as_str());
+        if preset == ThemePreset::LinuxRice {
+            let seed = self
+                .wallpaper_backdrop
+                .ensure_loaded(ctx, self.wallpaper_path.as_deref());
+            self.theme = BongTheme::linux_rice_from_seed(seed);
+        } else {
+            self.wallpaper_backdrop.clear();
+            self.theme = BongTheme::from_preset(preset);
+        }
+        self.theme.apply(ctx);
+        ctx.request_repaint();
+    }
+
+    fn open_artist_page_by_summary(&mut self, ctx: &egui::Context, artist: ArtistSummary) {
+        let previous_nav = if self.nav == NavDestination::Artist {
+            self.artist_page
+                .as_ref()
+                .map_or(NavDestination::Home, |p| p.previous_nav)
+        } else {
+            self.nav
+        };
+        self.artist_req_gen = self.artist_req_gen.wrapping_add(1);
+        let gen_id = self.artist_req_gen;
+
+        if let Some(prev) = self.artist_cancel.take() {
+            prev.cancel();
+        }
+        let cancel = CancellationToken::new();
+        self.artist_cancel = Some(cancel.clone());
+
+        self.artist_page = Some(ArtistPageState {
+            previous_nav,
+            artist: artist.clone(),
+            tracks: Vec::new(),
+            is_loading: true,
+            error_msg: None,
+            request_gen: gen_id,
+        });
+        self.nav = NavDestination::Artist;
+        self.now_playing_open = false;
+        self.pending_scroll_reset = true;
+
+        let sc = self.sc.clone();
+        let tx = self.search_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        self.rt.spawn(async move {
+            let outcome = match sc.fetch_user_tracks(artist.id, 50, &cancel).await {
+                Ok(tracks) => SearchOutcome::ArtistPageLoaded {
+                    gen_id,
+                    artist,
+                    tracks,
+                },
+                Err(ScError::Cancelled) => return,
+                Err(err) => SearchOutcome::ArtistPageError {
+                    gen_id,
+                    message: err.to_string(),
+                },
+            };
+            let _ = tx.send(outcome);
+            repaint_ctx.request_repaint();
+        });
+        ctx.request_repaint();
+    }
+
+    fn open_artist_page_by_name(
+        &mut self,
+        ctx: &egui::Context,
+        artist_name: String,
+        track_permalink_url: String,
+    ) {
+        let trimmed = artist_name.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(existing) = self
+            .search_state
+            .results
+            .artists
+            .iter()
+            .find(|a| a.username.eq_ignore_ascii_case(&trimmed))
+            .cloned()
+        {
+            self.open_artist_page_by_summary(ctx, existing);
+            return;
+        }
+
+        let previous_nav = if self.nav == NavDestination::Artist {
+            self.artist_page
+                .as_ref()
+                .map_or(NavDestination::Home, |p| p.previous_nav)
+        } else {
+            self.nav
+        };
+        self.artist_req_gen = self.artist_req_gen.wrapping_add(1);
+        let gen_id = self.artist_req_gen;
+
+        if let Some(prev) = self.artist_cancel.take() {
+            prev.cancel();
+        }
+        let cancel = CancellationToken::new();
+        self.artist_cancel = Some(cancel.clone());
+
+        let profile_url = extract_sc_user_profile_url(&track_permalink_url);
+        let placeholder = ArtistSummary {
+            id: 0,
+            username: trimmed.clone(),
+            avatar_url: None,
+            permalink_url: profile_url.clone().unwrap_or_default(),
+            followers_count: 0,
+            track_count: 0,
+        };
+        self.artist_page = Some(ArtistPageState {
+            previous_nav,
+            artist: placeholder,
+            tracks: Vec::new(),
+            is_loading: true,
+            error_msg: None,
+            request_gen: gen_id,
+        });
+        self.nav = NavDestination::Artist;
+        self.now_playing_open = false;
+        self.pending_scroll_reset = true;
+
+        let sc = self.sc.clone();
+        let tx = self.search_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        self.rt.spawn(async move {
+            let outcome = resolve_artist_and_tracks(&sc, &trimmed, profile_url.as_deref(), &cancel)
+                .await
+                .map(|(artist, tracks)| SearchOutcome::ArtistPageLoaded {
+                    gen_id,
+                    artist,
+                    tracks,
+                });
+            match outcome {
+                Ok(msg) => {
+                    let _ = tx.send(msg);
+                    repaint_ctx.request_repaint();
+                }
+                Err(ScError::Cancelled) => {}
+                Err(err) => {
+                    let _ = tx.send(SearchOutcome::ArtistPageError {
+                        gen_id,
+                        message: err.to_string(),
+                    });
+                    repaint_ctx.request_repaint();
+                }
+            }
+        });
+        ctx.request_repaint();
     }
 
     fn submit_query(&mut self, ctx: &egui::Context, raw_query: &str, auto_play_first: bool) {
@@ -438,51 +694,92 @@ impl BongApp {
         let gen_id = self.search_state.start_new_query(&query);
         self.error_msg = None;
         self.nav = NavDestination::Search;
+        self.now_playing_open = false;
+        self.pending_scroll_reset = true;
+
+        let cancel = CancellationToken::new();
+        self.search_cancel = Some(cancel.clone());
+        self.is_searching = true;
+
+        let sc = self.sc.clone();
+        let tx = self.search_tx.clone();
+        let repaint_ctx = ctx.clone();
 
         if looks_like_soundcloud_url(&query) {
-            self.search_state.active_tab = SearchTab::Tracks;
-            let cancel = CancellationToken::new();
-            self.search_cancel = Some(cancel.clone());
-            self.is_searching = true;
             self.status_msg = "Đang giải mã link SoundCloud...".to_string();
-
-            let sc = self.sc.clone();
-            let tx = self.search_tx.clone();
-            let repaint_ctx = ctx.clone();
-
             self.rt.spawn(async move {
                 let outcome = match sc.resolve_url(&query, &cancel).await {
-                    Ok(ResolvedResource::Track(track)) => SearchOutcome::Tracks {
+                    Ok(ResolvedResource::Track(track)) => SearchOutcome::UnifiedSearch {
                         gen_id,
                         query,
                         status: format!("Đã tải bài: {} — {}", track.artist, track.title),
-                        tracks: vec![track],
+                        results: UnifiedSearchResults {
+                            top_track: Some(track.clone()),
+                            tracks: vec![track],
+                            artists: Vec::new(),
+                            playlists: Vec::new(),
+                        },
                         auto_play_first,
                     },
                     Ok(ResolvedResource::Playlist {
+                        id,
                         title,
                         creator,
                         tracks,
-                        ..
-                    }) => SearchOutcome::Tracks {
-                        gen_id,
-                        query,
-                        status: format!(
-                            "Playlist \"{title}\" • {creator} ({} bài)",
-                            tracks.len()
-                        ),
-                        tracks,
-                        auto_play_first,
-                    },
+                    }) => {
+                        let top_track = tracks.first().cloned();
+                        let playlists = vec![PlaylistSummary {
+                            id,
+                            title: title.clone(),
+                            creator: creator.clone(),
+                            artwork_url: top_track.as_ref().and_then(|t| t.artwork_url.clone()),
+                            permalink_url: query.clone(),
+                            track_count: tracks.len() as u64,
+                            is_album: false,
+                        }];
+                        SearchOutcome::UnifiedSearch {
+                            gen_id,
+                            query,
+                            status: format!(
+                                "Playlist \"{title}\" • {creator} ({} bài)",
+                                tracks.len()
+                            ),
+                            results: UnifiedSearchResults {
+                                top_track,
+                                tracks,
+                                artists: Vec::new(),
+                                playlists,
+                            },
+                            auto_play_first,
+                        }
+                    }
                     Ok(ResolvedResource::User {
-                        username, tracks, ..
-                    }) => SearchOutcome::Tracks {
-                        gen_id,
-                        query,
-                        status: format!("Nghệ sĩ \"{username}\" ({} bài)", tracks.len()),
+                        id,
+                        username,
                         tracks,
-                        auto_play_first,
-                    },
+                    }) => {
+                        let top_track = tracks.first().cloned();
+                        let artists = vec![ArtistSummary {
+                            id,
+                            username: username.clone(),
+                            avatar_url: top_track.as_ref().and_then(|t| t.artwork_url.clone()),
+                            permalink_url: query.clone(),
+                            followers_count: 0,
+                            track_count: tracks.len() as u64,
+                        }];
+                        SearchOutcome::UnifiedSearch {
+                            gen_id,
+                            query,
+                            status: format!("Nghệ sĩ \"{username}\" ({} bài)", tracks.len()),
+                            results: UnifiedSearchResults {
+                                top_track,
+                                tracks,
+                                artists,
+                                playlists: Vec::new(),
+                            },
+                            auto_play_first,
+                        }
+                    }
                     Err(ScError::Cancelled) => SearchOutcome::Cancelled(gen_id),
                     Err(err) => SearchOutcome::Error {
                         gen_id,
@@ -494,111 +791,34 @@ impl BongApp {
                 repaint_ctx.request_repaint();
             });
         } else {
-            let tab = self.search_state.active_tab;
-            self.spawn_search_tab_fetch(ctx, tab, query, gen_id);
-        }
-    }
-
-    fn spawn_search_tab_fetch(
-        &mut self,
-        ctx: &egui::Context,
-        tab: SearchTab,
-        query: String,
-        gen_id: u64,
-    ) {
-        if let Some(prev) = self.search_cancel.take() {
-            prev.cancel();
-        }
-        let cancel = CancellationToken::new();
-        self.search_cancel = Some(cancel.clone());
-        self.is_searching = true;
-        self.error_msg = None;
-        self.status_msg = format!("Đang tìm \"{query}\"...");
-
-        let sc = self.sc.clone();
-        let tx = self.search_tx.clone();
-        let repaint_ctx = ctx.clone();
-
-        self.rt.spawn(async move {
-            let outcome = match tab {
-                SearchTab::Tracks => match sc.search_tracks(&query, 25, &cancel).await {
-                    Ok(tracks) => SearchOutcome::Tracks {
-                        gen_id,
-                        query: query.clone(),
-                        status: format!("Tìm thấy {} bài hát cho \"{query}\"", tracks.len()),
-                        tracks,
-                        auto_play_first: false,
-                    },
+            self.status_msg = format!("Đang tìm \"{query}\"...");
+            self.rt.spawn(async move {
+                let outcome = match sc.search_all(&query, &cancel).await {
+                    Ok(results) => {
+                        let status = format!(
+                            "\"{query}\": {} bài hát • {} nghệ sĩ • {} playlist",
+                            results.tracks.len(),
+                            results.artists.len(),
+                            results.playlists.len()
+                        );
+                        SearchOutcome::UnifiedSearch {
+                            gen_id,
+                            query,
+                            results,
+                            status,
+                            auto_play_first,
+                        }
+                    }
                     Err(ScError::Cancelled) => SearchOutcome::Cancelled(gen_id),
                     Err(err) => SearchOutcome::Error {
                         gen_id,
                         message: err.to_string(),
                     },
-                },
-                SearchTab::Artists => match sc.search_users(&query, 20, &cancel).await {
-                    Ok(artists) => SearchOutcome::Artists {
-                        gen_id,
-                        query: query.clone(),
-                        status: format!("Tìm thấy {} nghệ sĩ cho \"{query}\"", artists.len()),
-                        artists,
-                    },
-                    Err(ScError::Cancelled) => SearchOutcome::Cancelled(gen_id),
-                    Err(err) => SearchOutcome::Error {
-                        gen_id,
-                        message: err.to_string(),
-                    },
-                },
-                SearchTab::Playlists => match sc.search_playlists(&query, 20, &cancel).await {
-                    Ok(playlists) => SearchOutcome::Playlists {
-                        gen_id,
-                        query: query.clone(),
-                        status: format!(
-                            "Tìm thấy {} playlist/album cho \"{query}\"",
-                            playlists.len()
-                        ),
-                        playlists,
-                    },
-                    Err(ScError::Cancelled) => SearchOutcome::Cancelled(gen_id),
-                    Err(err) => SearchOutcome::Error {
-                        gen_id,
-                        message: err.to_string(),
-                    },
-                },
-            };
-            let _ = tx.send(outcome);
-            repaint_ctx.request_repaint();
-        });
-    }
-
-    fn spawn_artist_tracks_fetch(&mut self, ctx: &egui::Context, artist_id: u64, gen_id: u64) {
-        if let Some(prev) = self.search_cancel.take() {
-            prev.cancel();
+                };
+                let _ = tx.send(outcome);
+                repaint_ctx.request_repaint();
+            });
         }
-        let cancel = CancellationToken::new();
-        self.search_cancel = Some(cancel.clone());
-        self.is_searching = true;
-        self.error_msg = None;
-
-        let sc = self.sc.clone();
-        let tx = self.search_tx.clone();
-        let repaint_ctx = ctx.clone();
-
-        self.rt.spawn(async move {
-            let outcome = match sc.fetch_user_tracks(artist_id, 50, &cancel).await {
-                Ok(tracks) => SearchOutcome::ArtistTracks {
-                    gen_id,
-                    artist_id,
-                    tracks,
-                },
-                Err(ScError::Cancelled) => SearchOutcome::Cancelled(gen_id),
-                Err(err) => SearchOutcome::Error {
-                    gen_id,
-                    message: err.to_string(),
-                },
-            };
-            let _ = tx.send(outcome);
-            repaint_ctx.request_repaint();
-        });
     }
 
     fn spawn_playlist_tracks_fetch(&mut self, ctx: &egui::Context, playlist_id: u64, gen_id: u64) {
@@ -645,6 +865,90 @@ impl BongApp {
                 repaint_ctx.request_repaint();
             }
         });
+    }
+
+    fn has_queued_next_track(state: &AudioState) -> bool {
+        let Some(idx) = state.queue_index else {
+            return false;
+        };
+        if state.queue.is_empty() || idx >= state.queue.len() {
+            return false;
+        }
+        idx + 1 < state.queue.len() || state.repeat_mode != RepeatMode::Off
+    }
+
+    fn cancel_auto_vibe_refill(&mut self) {
+        if let Some(prev) = self.auto_vibe_cancel.take() {
+            prev.cancel();
+        }
+        self.auto_vibe_loading = false;
+        self.auto_vibe_play_on_arrival = false;
+        self.auto_vibe_seed_id = None;
+    }
+
+    fn spawn_auto_vibe_refill(
+        &mut self,
+        ctx: &egui::Context,
+        seed_track: &Track,
+        play_on_arrival: bool,
+    ) {
+        let seed_id = seed_track.id;
+        if self.auto_vibe_loading && self.auto_vibe_seed_id == Some(seed_id) {
+            if play_on_arrival {
+                self.auto_vibe_play_on_arrival = true;
+            }
+            return;
+        }
+        if let Some(prev) = self.auto_vibe_cancel.take() {
+            prev.cancel();
+        }
+        self.auto_vibe_req_gen = self.auto_vibe_req_gen.wrapping_add(1);
+        let gen_id = self.auto_vibe_req_gen;
+        let cancel = CancellationToken::new();
+        self.auto_vibe_cancel = Some(cancel.clone());
+        self.auto_vibe_seed_id = Some(seed_id);
+        self.auto_vibe_loading = true;
+        self.auto_vibe_play_on_arrival = play_on_arrival;
+
+        let sc = self.sc.clone();
+        let tx = self.search_tx.clone();
+        let ctx_clone = ctx.clone();
+        self.rt.spawn(async move {
+            match sc.fetch_related_tracks(seed_id, 15, &cancel).await {
+                Ok(tracks) if !cancel.is_cancelled() => {
+                    let _ = tx.send(SearchOutcome::AutoVibeRefill {
+                        gen_id,
+                        seed_id,
+                        tracks,
+                    });
+                    ctx_clone.request_repaint();
+                }
+                _ => {
+                    if !cancel.is_cancelled() {
+                        let _ = tx.send(SearchOutcome::AutoVibeError { gen_id });
+                        ctx_clone.request_repaint();
+                    }
+                }
+            }
+        });
+    }
+
+    fn advance_next_or_auto_vibe(&mut self, ctx: &egui::Context, state: &AudioState) {
+        self.seek_latch.clear();
+        if Self::has_queued_next_track(state) {
+            self.engine.next();
+        } else if state.queue_index.is_none() && !state.queue.is_empty() {
+            self.engine.play_queue_index(0);
+        } else if state.auto_radio_enabled {
+            if let Some(seed) = state.loading_track.as_ref().or(state.active_track.as_ref()) {
+                self.spawn_auto_vibe_refill(ctx, seed, true);
+                ctx.request_repaint();
+            } else {
+                self.engine.next();
+            }
+        } else {
+            self.engine.next();
+        }
     }
 
     fn maybe_spawn_autocomplete(&mut self, ctx: &egui::Context) {
@@ -703,10 +1007,10 @@ impl BongApp {
                         self.is_searching = false;
                     }
                 }
-                SearchOutcome::Tracks {
+                SearchOutcome::UnifiedSearch {
                     gen_id,
                     query,
-                    tracks,
+                    results,
                     status,
                     auto_play_first,
                 } => {
@@ -715,58 +1019,31 @@ impl BongApp {
                     }
                     self.is_searching = false;
                     self.status_msg = status;
-                    if auto_play_first && !tracks.is_empty() {
-                        self.engine.set_queue_and_play(tracks.clone(), 0);
+                    self.search_state.last_query = query;
+                    if auto_play_first && !results.tracks.is_empty() {
+                        self.engine.set_queue_and_play(results.tracks.clone(), 0);
                     }
-                    self.search_state.tracks_loaded_for = Some(query);
-                    self.search_state.tracks = tracks;
+                    self.search_state.results = results;
                 }
-                SearchOutcome::Artists {
+                SearchOutcome::ArtistPageLoaded {
                     gen_id,
-                    query,
-                    artists,
-                    status,
-                } => {
-                    if gen_id != self.search_state.request_gen {
-                        continue;
-                    }
-                    self.is_searching = false;
-                    self.status_msg = status;
-                    self.search_state.artists_loaded_for = Some(query);
-                    self.search_state.artists = artists;
-                }
-                SearchOutcome::Playlists {
-                    gen_id,
-                    query,
-                    playlists,
-                    status,
-                } => {
-                    if gen_id != self.search_state.request_gen {
-                        continue;
-                    }
-                    self.is_searching = false;
-                    self.status_msg = status;
-                    self.search_state.playlists_loaded_for = Some(query);
-                    self.search_state.playlists = playlists;
-                }
-                SearchOutcome::ArtistTracks {
-                    gen_id,
-                    artist_id,
+                    artist,
                     tracks,
                 } => {
-                    if gen_id != self.search_state.request_gen {
-                        continue;
+                    if let Some(page) = self.artist_page.as_mut() {
+                        if page.request_gen == gen_id {
+                            page.artist = artist;
+                            page.tracks = tracks;
+                            page.is_loading = false;
+                            page.error_msg = None;
+                        }
                     }
-                    self.is_searching = false;
-                    if let Some(SearchDetailView::Artist {
-                        artist,
-                        tracks: dst,
-                        is_loading,
-                    }) = self.search_state.detail.as_mut()
-                    {
-                        if artist.id == artist_id {
-                            *dst = tracks;
-                            *is_loading = false;
+                }
+                SearchOutcome::ArtistPageError { gen_id, message } => {
+                    if let Some(page) = self.artist_page.as_mut() {
+                        if page.request_gen == gen_id {
+                            page.is_loading = false;
+                            page.error_msg = Some(message);
                         }
                     }
                 }
@@ -791,6 +1068,109 @@ impl BongApp {
                         }
                     }
                 }
+                SearchOutcome::HomeRecommendations { tracks } => {
+                    self.home_recs_loading = false;
+                    self.home_recommendations = tracks;
+                }
+                SearchOutcome::HomeRecommendationsError(err) => {
+                    self.home_recs_loading = false;
+                    tracing::debug!("Home recommendations unavailable: {err}");
+                }
+                SearchOutcome::ExploreVibeTracks { vibe_id, tracks } => {
+                    if self.explore_state.loading_vibe == Some(vibe_id) {
+                        self.explore_state.loading_vibe = None;
+                    }
+                    self.explore_state.tracks_by_vibe.insert(vibe_id, tracks);
+                }
+                SearchOutcome::ExploreVibeError { vibe_id, message } => {
+                    if self.explore_state.loading_vibe == Some(vibe_id) {
+                        self.explore_state.loading_vibe = None;
+                    }
+                    if self.explore_state.selected_vibe_id == vibe_id {
+                        self.explore_state.error_msg = Some(message);
+                    }
+                }
+                SearchOutcome::AutoVibeRefill {
+                    gen_id,
+                    seed_id,
+                    tracks,
+                } => {
+                    if gen_id != self.auto_vibe_req_gen {
+                        continue;
+                    }
+                    let play_now = self.auto_vibe_play_on_arrival;
+                    self.auto_vibe_loading = false;
+                    self.auto_vibe_play_on_arrival = false;
+                    self.auto_vibe_cancel = None;
+
+                    let snap = self.engine.snapshot();
+                    if !snap.auto_radio_enabled {
+                        continue;
+                    }
+                    let cur_track = snap.loading_track.clone().or(snap.active_track.clone());
+                    if cur_track.as_ref().is_some_and(|t| t.id != seed_id) {
+                        continue;
+                    }
+
+                    let existing_ids: HashSet<u64> = snap
+                        .queue
+                        .iter()
+                        .map(|t| t.id)
+                        .chain(std::iter::once(seed_id))
+                        .collect();
+                    let recent_ids: HashSet<u64> =
+                        self.history.iter().take(50).map(|e| e.track_id).collect();
+
+                    let mut seen = existing_ids.clone();
+                    let mut fresh_tracks: Vec<Track> = tracks
+                        .iter()
+                        .filter(|t| !recent_ids.contains(&t.id) && seen.insert(t.id))
+                        .cloned()
+                        .collect();
+                    if fresh_tracks.is_empty() {
+                        let mut fallback_seen = existing_ids;
+                        fresh_tracks = tracks
+                            .into_iter()
+                            .filter(|t| fallback_seen.insert(t.id))
+                            .collect();
+                    }
+
+                    if fresh_tracks.is_empty() {
+                        continue;
+                    }
+
+                    let track_ended = !snap.is_playing
+                        && !snap.is_buffering
+                        && snap.loading_track.is_none()
+                        && snap.duration_ms > 0
+                        && snap.position_ms + 1_500 >= snap.duration_ms;
+
+                    if play_now || track_ended {
+                        self.engine.set_queue_and_play(fresh_tracks, 0);
+                    } else if snap.queue_index.is_none() {
+                        if let Some(seed) = cur_track {
+                            let mut rebuilt = Vec::with_capacity(1 + fresh_tracks.len());
+                            rebuilt.push(seed);
+                            rebuilt.extend(fresh_tracks);
+                            self.engine.set_queue_and_play(rebuilt, 0);
+                        } else {
+                            for t in fresh_tracks {
+                                self.engine.enqueue(t);
+                            }
+                        }
+                    } else {
+                        for t in fresh_tracks {
+                            self.engine.enqueue(t);
+                        }
+                    }
+                }
+                SearchOutcome::AutoVibeError { gen_id } => {
+                    if gen_id == self.auto_vibe_req_gen {
+                        self.auto_vibe_loading = false;
+                        self.auto_vibe_play_on_arrival = false;
+                        self.auto_vibe_cancel = None;
+                    }
+                }
                 SearchOutcome::Error { gen_id, message } => {
                     if gen_id != self.search_state.request_gen {
                         continue;
@@ -798,10 +1178,8 @@ impl BongApp {
                     self.is_searching = false;
                     self.error_msg = Some(message);
                     self.status_msg = "Yêu cầu thất bại.".to_string();
-                    if let Some(
-                        SearchDetailView::Artist { is_loading, .. }
-                        | SearchDetailView::Playlist { is_loading, .. },
-                    ) = self.search_state.detail.as_mut()
+                    if let Some(SearchDetailView::Playlist { is_loading, .. }) =
+                        self.search_state.detail.as_mut()
                     {
                         *is_loading = false;
                     }
@@ -819,32 +1197,6 @@ impl BongApp {
             self.search_bar.suggestion_selected = None;
         }
 
-        while let Ok(wf) = self.waveform_rx.try_recv() {
-            if self
-                .waveform_inflight
-                .as_ref()
-                .is_some_and(|(id, _)| *id == wf.track_id)
-            {
-                self.waveform_inflight = None;
-            }
-            if let Some(bars) = wf.bars.filter(|b| !b.is_empty()) {
-                let arc: Arc<[f32]> = Arc::from(bars);
-                self.waveform_cache.insert(wf.track_id, arc);
-                self.waveform_lru.retain(|&id| id != wf.track_id);
-                self.waveform_lru.push_back(wf.track_id);
-                while self.waveform_lru.len() > MAX_WAVEFORM_CACHE {
-                    if let Some(evict_id) = self.waveform_lru.pop_front() {
-                        self.waveform_cache.remove(&evict_id);
-                    }
-                }
-            } else if !wf.cancelled {
-                if self.waveform_failed.len() >= MAX_WAVEFORM_FAILED {
-                    self.waveform_failed.clear();
-                }
-                self.waveform_failed.insert(wf.track_id);
-            }
-        }
-
         while let Ok(updated) = self.history_backfill_rx.try_recv() {
             if updated > 0 {
                 self.refresh_history();
@@ -852,8 +1204,14 @@ impl BongApp {
         }
     }
 
-    fn apply_player_actions(&mut self, ctx: &egui::Context, actions: PlayerBarActions) {
+    fn apply_player_actions(
+        &mut self,
+        ctx: &egui::Context,
+        state: &AudioState,
+        actions: PlayerBarActions,
+    ) {
         if actions.toggle_pause {
+            self.was_playing_last_frame = false;
             self.engine.toggle_pause();
         }
         if actions.prev {
@@ -861,8 +1219,15 @@ impl BongApp {
             self.engine.prev();
         }
         if actions.next {
-            self.seek_latch.clear();
-            self.engine.next();
+            self.advance_next_or_auto_vibe(ctx, state);
+        }
+        if actions.toggle_shuffle {
+            self.engine.set_shuffle_enabled(!state.shuffle_enabled);
+            ctx.request_repaint();
+        }
+        if actions.cycle_repeat {
+            let _ = self.engine.toggle_repeat_mode();
+            ctx.request_repaint();
         }
         if let Some(target_ms) = actions.seek_commit_ms {
             self.seek_latch.last_seek_prefetch = None;
@@ -885,14 +1250,32 @@ impl BongApp {
         if let Some(vol) = actions.set_volume {
             self.engine.set_volume(vol);
         }
-        if let Some(xfade) = actions.set_crossfade_ms {
-            self.engine.set_crossfade_ms(xfade);
-        }
         if let Some(track) = actions.toggle_like_track {
-            self.toggle_like_track(&track);
+            self.toggle_like_track_with_toast(&track, true);
+        }
+        if let Some((artist_name, permalink)) = actions.open_artist {
+            self.open_artist_page_by_name(ctx, artist_name, permalink);
         }
         if actions.toggle_queue_drawer {
-            self.queue_drawer_open = !self.queue_drawer_open;
+            if self.now_playing_open {
+                self.np_queue_open = !self.np_queue_open;
+            } else {
+                self.queue_drawer_open = !self.queue_drawer_open;
+            }
+            ctx.request_repaint();
+        }
+        if actions.toggle_now_playing {
+            self.now_playing_open = !self.now_playing_open;
+            if self.now_playing_open {
+                self.queue_drawer_open = false;
+                self.search_bar.suggestions_open = false;
+                crate::ui::track_row::close_active_row_menu(ctx);
+                ctx.memory_mut(|m| {
+                    if let Some(focused) = m.focused() {
+                        m.surrender_focus(focused);
+                    }
+                });
+            }
             ctx.request_repaint();
         }
     }
@@ -906,15 +1289,41 @@ impl BongApp {
         let mut queue_mutated = false;
 
         if let Some((tracks, idx)) = actions.set_queue_and_play {
+            self.cancel_auto_vibe_refill();
             self.engine.set_queue_and_play(tracks, idx);
             queue_mutated = true;
         }
-        if let Some(track) = actions.enqueue {
-            self.engine.enqueue(track);
+        if let Some(track) = actions.play_next {
+            let title = track.title.clone();
+            let can_update_live = (state.is_playing
+                || state.is_buffering
+                || state.loading_track.is_some())
+                && (state.active_track.is_some() || state.loading_track.is_some());
+            if can_update_live && !state.queue.is_empty() {
+                let (updated, cur_idx) =
+                    build_play_next_queue(&state.queue, state.queue_index, track);
+                self.engine.set_queue_and_play(updated, cur_idx);
+            } else {
+                self.engine.enqueue(track);
+            }
+            self.toast
+                .show(format!("Sẽ phát tiếp theo: \"{title}\""), None, Instant::now());
             queue_mutated = true;
         }
+        if let Some(track) = actions.enqueue {
+            let title = track.title.clone();
+            self.engine.enqueue(track);
+            self.toast
+                .show(format!("Đã thêm vào hàng đợi: \"{title}\""), None, Instant::now());
+            queue_mutated = true;
+        }
+        if let Some(url) = actions.copy_url {
+            ctx.copy_text(url);
+            self.toast
+                .show("Đã sao chép liên kết SoundCloud", None, Instant::now());
+        }
         if let Some(track) = actions.toggle_like {
-            self.toggle_like_track(&track);
+            self.toggle_like_track_with_toast(&track, true);
             queue_mutated = true;
         }
         if let Some(idx) = actions.play_queue_index {
@@ -927,10 +1336,13 @@ impl BongApp {
         }
         if actions.clear_queue {
             self.engine.clear_queue();
-            queue_mutated = true;
-        }
-        if actions.resume_playback {
-            self.engine.set_paused(false);
+            if state.auto_radio_enabled {
+                if let Some(seed) = state.loading_track.as_ref().or(state.active_track.as_ref()) {
+                    if state.is_playing || state.is_buffering || state.loading_track.is_some() {
+                        self.spawn_auto_vibe_refill(ctx, seed, false);
+                    }
+                }
+            }
             queue_mutated = true;
         }
         if let Some(entry) = actions.play_history_entry {
@@ -943,7 +1355,8 @@ impl BongApp {
             } else if let Some(track) = self
                 .liked_tracks
                 .iter()
-                .chain(self.search_state.tracks.iter())
+                .chain(self.search_state.results.tracks.iter())
+                .chain(self.home_recommendations.iter())
                 .find(|t| t.id == entry.track_id)
                 .cloned()
             {
@@ -958,10 +1371,18 @@ impl BongApp {
         }
         if let Some(sub) = actions.switch_library_subtab {
             self.library_subtab = sub;
+            self.now_playing_open = false;
+            self.pending_scroll_reset = true;
             match sub {
                 LibrarySubTab::Liked => self.refresh_liked(),
                 LibrarySubTab::History => self.refresh_history(),
             }
+        }
+        if let Some(vibe_id) = actions.select_explore_vibe {
+            self.select_explore_vibe(ctx, vibe_id);
+            self.now_playing_open = false;
+            self.pending_scroll_reset = true;
+            ctx.request_repaint();
         }
         if actions.clear_error {
             self.error_msg = None;
@@ -969,51 +1390,41 @@ impl BongApp {
         if let Some(xfade) = actions.set_crossfade_ms {
             self.engine.set_crossfade_ms(xfade);
         }
+        if let Some(style) = actions.set_crossfade_style {
+            self.engine.set_crossfade_style(style);
+        }
         if let Some(vol) = actions.set_volume {
             self.engine.set_volume(vol);
         }
         if let Some(enabled) = actions.set_auto_radio_enabled {
             self.engine.set_auto_radio_enabled(enabled);
+            if enabled {
+                if !Self::has_queued_next_track(state)
+                    && (state.is_playing || state.is_buffering || state.loading_track.is_some())
+                {
+                    if let Some(seed) = state.loading_track.as_ref().or(state.active_track.as_ref())
+                    {
+                        self.spawn_auto_vibe_refill(ctx, seed, false);
+                    }
+                }
+            } else {
+                self.cancel_auto_vibe_refill();
+            }
             queue_mutated = true;
         }
         if actions.go_search {
-            self.nav = NavDestination::Search;
+            self.now_playing_open = false;
             self.search_bar.focus_requested = true;
-        }
-        if let Some(tab) = actions.switch_search_tab {
-            if self.search_state.switch_tab(tab) {
-                let query = self.search_state.last_query.clone();
-                self.search_state.request_gen = self.search_state.request_gen.wrapping_add(1);
-                let gen_id = self.search_state.request_gen;
-                self.spawn_search_tab_fetch(ctx, tab, query, gen_id);
-            } else {
-                let query = self.search_state.last_query.clone();
-                if !query.is_empty() {
-                    self.status_msg = match tab {
-                        SearchTab::Tracks => format!(
-                            "Tìm thấy {} bài hát cho \"{query}\"",
-                            self.search_state.tracks.len()
-                        ),
-                        SearchTab::Artists => format!(
-                            "Tìm thấy {} nghệ sĩ cho \"{query}\"",
-                            self.search_state.artists.len()
-                        ),
-                        SearchTab::Playlists => format!(
-                            "Tìm thấy {} playlist/album cho \"{query}\"",
-                            self.search_state.playlists.len()
-                        ),
-                    };
-                }
-            }
             ctx.request_repaint();
         }
         if let Some(artist) = actions.open_artist_detail {
-            let artist_id = artist.id;
-            let gen_id = self.search_state.open_artist(artist);
-            self.spawn_artist_tracks_fetch(ctx, artist_id, gen_id);
-            ctx.request_repaint();
+            self.open_artist_page_by_summary(ctx, artist);
+        }
+        if let Some((artist_name, permalink)) = actions.open_artist_by_name {
+            self.open_artist_page_by_name(ctx, artist_name, permalink);
         }
         if let Some(playlist) = actions.open_playlist_detail {
+            self.now_playing_open = false;
             let playlist_id = playlist.id;
             let gen_id = self.search_state.open_playlist(playlist);
             self.spawn_playlist_tracks_fetch(ctx, playlist_id, gen_id);
@@ -1025,6 +1436,19 @@ impl BongApp {
                 prev.cancel();
             }
             self.is_searching = false;
+            self.pending_scroll_reset = true;
+            ctx.request_repaint();
+        }
+        if actions.close_artist_page {
+            if let Some(prev) = self.artist_cancel.take() {
+                prev.cancel();
+            }
+            let target = self
+                .artist_page
+                .as_ref()
+                .map_or(NavDestination::Home, |p| p.previous_nav);
+            self.nav = target;
+            self.pending_scroll_reset = true;
             ctx.request_repaint();
         }
 
@@ -1034,12 +1458,27 @@ impl BongApp {
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, state: &AudioState) {
+        if !ctx.wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            if self.queue_drawer_open && !self.now_playing_open {
+                self.queue_drawer_open = false;
+                ctx.request_repaint();
+            } else if self.now_playing_open {
+                self.now_playing_open = false;
+                ctx.request_repaint();
+            }
+        }
+
         for action in consume_shortcut_actions(ctx) {
             match action {
                 ShortcutAction::FocusSearch => {
+                    self.now_playing_open = false;
                     self.search_bar.focus_requested = true;
+                    ctx.request_repaint();
                 }
                 ShortcutAction::TogglePause => {
+                    self.was_playing_last_frame = false;
                     self.engine.toggle_pause();
                 }
                 ShortcutAction::SeekBackward => {
@@ -1086,8 +1525,7 @@ impl BongApp {
                     self.engine.prev();
                 }
                 ShortcutAction::NextTrack => {
-                    self.seek_latch.clear();
-                    self.engine.next();
+                    self.advance_next_or_auto_vibe(ctx, state);
                 }
                 ShortcutAction::VolumeUp => {
                     self.engine
@@ -1162,21 +1600,33 @@ impl BongApp {
         window_maximized: bool,
     ) -> (WindowActions, Option<Duration>) {
         let now = Instant::now();
-        let dt = now
-            .saturating_duration_since(self.last_frame_at)
-            .as_secs_f32()
-            .clamp(0.0, 0.1);
-        self.last_frame_at = now;
 
         arrive::begin_frame(ctx);
         self.maybe_start_history_backfill(ctx);
+        self.maybe_start_home_recommendations(ctx);
         self.poll_async_results();
         self.artwork.poll(ctx);
         self.maybe_spawn_autocomplete(ctx);
 
-        if self.last_ram_sample.elapsed() >= Duration::from_secs(1) {
+        if self.nav == NavDestination::Settings
+            && self.last_ram_sample.elapsed() >= Duration::from_secs(2)
+        {
             self.ram = read_process_memory_mb();
             self.last_ram_sample = now;
+        }
+
+        if self.theme_preset == ThemePreset::LinuxRice {
+            let had_tex = self.wallpaper_backdrop.has_texture();
+            let seed = self
+                .wallpaper_backdrop
+                .ensure_loaded(ctx, self.wallpaper_path.as_deref());
+            if !had_tex {
+                self.theme = BongTheme::linux_rice_from_seed(seed);
+                self.theme.apply(ctx);
+            }
+            self.wallpaper_backdrop.paint(ctx);
+        } else if self.wallpaper_backdrop.has_texture() {
+            self.wallpaper_backdrop.clear();
         }
 
         let mut state = self.engine.snapshot();
@@ -1188,35 +1638,115 @@ impl BongApp {
             }
         }
         state = self.engine.snapshot();
-        self.ensure_active_waveform(ctx, state.active_track.as_ref());
+        if self.was_playing_last_frame
+            && !state.is_playing
+            && !state.is_buffering
+            && state.loading_track.is_none()
+            && state.auto_radio_enabled
+            && !Self::has_queued_next_track(&state)
+        {
+            if let Some(ref seed) = state.active_track {
+                if Some(seed.id) == self.last_playing_track_id
+                    && state.duration_ms > 0
+                    && state.position_ms + 1_500 >= state.duration_ms
+                {
+                    let seed_cloned = seed.clone();
+                    self.spawn_auto_vibe_refill(ctx, &seed_cloned, true);
+                }
+            }
+        }
+        self.was_playing_last_frame = state.is_playing;
+        if state.is_playing {
+            self.last_playing_track_id = state.active_track.as_ref().map(|t| t.id);
+        }
         self.sync_smtc(&state);
 
         if state.generation_id != self.last_history_gen && state.active_track.is_some() {
             self.last_history_gen = state.generation_id;
             self.refresh_history();
+            if self.home_recommendations.is_empty() {
+                self.home_recs_started = false;
+            }
         }
 
-        let morph_target = if state.is_playing { 1.0_f32 } else { 0.0_f32 };
-        let morph_step = (dt * 9.0).min(1.0);
-        self.play_morph_t += (morph_target - self.play_morph_t) * morph_step;
-        if (morph_target - self.play_morph_t).abs() <= 0.01 {
-            self.play_morph_t = morph_target;
-        }
-        if state.is_playing {
-            self.wave_phase = (self.wave_phase + dt * 0.65) % 1.0;
+        let ambient_accent = (state.active_track.is_some() || state.loading_track.is_some())
+            .then_some(self.np_transition.last_accent)
+            .flatten();
+        if self.theme_preset != ThemePreset::LinuxRice {
+            if let Some(acc) = ambient_accent {
+                crate::ui::shell::paint_ambient_backdrop(ctx, acc);
+            }
         }
 
         let mut win_actions = WindowActions::default();
+        self.mascot_slots = MascotSlots::default();
 
+        // 1) Render Bottom Player Bar FIRST so it spans 100% of `ctx.screen_rect().width()` edge-to-edge.
+        let queue_btn_active = if self.now_playing_open {
+            self.np_queue_open
+        } else {
+            self.queue_drawer_open
+        };
+        // Panel only reserves the space; the bar paints on a Foreground Area so Now Playing
+        // (extended behind it) never covers the bar.
+        let bar_panel_rect = egui::TopBottomPanel::bottom("bong_player_bar")
+            .exact_height(PLAYER_BAR_HEIGHT)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
+            .show(ctx, |_| {})
+            .response
+            .rect;
+        let player_actions = egui::Area::new(egui::Id::new("bong_player_bar_layer"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(bar_panel_rect.min)
+            .constrain(false)
+            .show(ctx, |ui| {
+                ui.set_max_size(egui::vec2(ctx.screen_rect().width(), PLAYER_BAR_HEIGHT));
+                render_player_bar(
+                    ui,
+                    &self.theme,
+                    &state,
+                    &self.liked_ids,
+                    &mut self.artwork,
+                    queue_btn_active,
+                    self.now_playing_open,
+                    self.rail_width,
+                    &mut self.mascot_slots,
+                    &mut self.seek_latch,
+                )
+            })
+            .inner;
+        self.apply_player_actions(ctx, &state, player_actions);
+
+        // 2) Render full-height Side Queue Drawer BEFORE Top Bar, Nav Rail, and CentralPanel so it
+        // spans continuously from `y = 0.0` (`screen.top()`) down to the top edge of the Player Bar.
+        let side_queue_open = self.queue_drawer_open && !self.now_playing_open;
+        let (queue_actions, queue_close, queue_anim) = render_queue_drawer(
+            ctx,
+            &self.theme,
+            &state,
+            &mut self.artwork,
+            side_queue_open,
+            PLAYER_BAR_HEIGHT,
+            &mut win_actions,
+        );
+        self.queue_drawer_animating = queue_anim;
+        if queue_close {
+            self.queue_drawer_open = false;
+            ctx.request_repaint();
+        }
+        self.apply_views_actions(ctx, &state, queue_actions);
+
+        // 3) Render Top Bar (Search Bar + `Order::Foreground` top-right `— □ ×` notch).
         let prev_rail_expanded = self.rail_expanded;
-        let (search_action, debounce_repaint, go_home) = render_top_bar(
+        let (search_action, debounce_repaint, go_home, _hamburger_animating) = render_top_bar(
             ctx,
             &self.theme,
             &mut self.rail_expanded,
             &mut self.search_bar,
             self.is_searching,
-            self.ram.private_working_set_mb,
             window_maximized,
+            &mut self.mascot_slots,
             &mut win_actions,
         );
         if self.rail_expanded != prev_rail_expanded {
@@ -1239,129 +1769,200 @@ impl BongApp {
         }
         if go_home {
             self.nav = NavDestination::Home;
+            self.now_playing_open = false;
+            self.pending_scroll_reset = true;
         }
         if let SearchBarAction::SubmitQuery(q) = search_action {
             self.submit_query(ctx, &q, false);
         }
 
-        let active_waveform = state
-            .active_track
-            .as_ref()
-            .and_then(|t| self.waveform_cache.get(&t.id))
-            .map(|a| a.as_ref());
-
-        let player_actions = egui::TopBottomPanel::bottom("bong_player_bar")
-            .exact_height(74.0)
-            .show_separator_line(false)
-            .frame(egui::Frame::NONE)
-            .show(ctx, |ui| {
-                render_player_bar(
-                    ui,
-                    &self.theme,
-                    &state,
-                    &self.liked_ids,
-                    &mut self.artwork,
-                    active_waveform,
-                    self.queue_drawer_open,
-                    &mut self.seek_latch,
-                    self.play_morph_t,
-                    self.wave_phase,
-                )
-            })
-            .inner;
-        self.apply_player_actions(ctx, player_actions);
-
         if let Some(dest) = render_nav_rail(ctx, &self.theme, self.rail_width, &mut self.nav) {
+            self.now_playing_open = false;
+            self.pending_scroll_reset = true;
             match dest {
                 NavDestination::Home | NavDestination::Library => {
                     self.refresh_history();
                     self.refresh_liked();
                 }
+                NavDestination::Explore => {
+                    let vibe_id = self.explore_state.selected_vibe_id;
+                    self.select_explore_vibe(ctx, vibe_id);
+                }
                 NavDestination::Settings => {
                     self.ram = read_process_memory_mb();
                 }
-                NavDestination::Search => {}
+                NavDestination::Search | NavDestination::Artist => {}
             }
-        }
-
-        if self.queue_drawer_open {
-            let queue_actions =
-                render_queue_drawer(ctx, &self.theme, &state, &mut self.artwork);
-            self.apply_views_actions(ctx, &state, queue_actions);
+        } else if self.nav == NavDestination::Explore
+            && self.explore_state.current_tracks().is_empty()
+            && self.explore_state.loading_vibe.is_none()
+            && self.explore_state.error_msg.is_none()
+        {
+            let vibe_id = self.explore_state.selected_vibe_id;
+            self.select_explore_vibe(ctx, vibe_id);
         }
 
         let cur_view_key = self.current_view_key();
         if cur_view_key != self.last_view_key {
             self.last_view_key = cur_view_key;
+            self.pending_scroll_reset = true;
             let changed_at = ctx.input(|i| i.time);
             arrive::page(ctx, changed_at);
         }
 
+        let reset_scroll = std::mem::take(&mut self.pending_scroll_reset);
         let view_actions = egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(self.theme.surface)
+                    .fill(crate::ui::shell::central_fill(&self.theme))
                     .stroke(egui::Stroke::NONE)
-                    .inner_margin(egui::Margin::symmetric(20, 14)),
+                    .inner_margin(egui::Margin::ZERO),
             )
-            .show(ctx, |ui| match self.nav {
-                NavDestination::Home => render_home_view(
-                    ui,
-                    &self.theme,
-                    &state,
-                    &self.liked_tracks,
-                    &self.liked_ids,
-                    &self.history,
-                    &mut self.artwork,
-                ),
-                NavDestination::Search => {
-                    let combined_err =
-                        self.error_msg.clone().or_else(|| state.last_error.clone());
-                    render_search_view(
+            .show(ctx, |ui| {
+                let panel_rect = ui.max_rect();
+                let (out, page_scrolled) = match self.nav {
+                    NavDestination::Home => render_home_view(
                         ui,
                         &self.theme,
                         &state,
-                        &self.search_state,
                         &self.liked_ids,
+                        &self.history,
+                        false,
+                        &self.home_recommendations,
+                        self.home_recs_loading,
+                        reset_scroll,
                         &mut self.artwork,
-                        &self.status_msg,
-                        combined_err.as_deref(),
-                        self.error_msg.is_some(),
-                    )
+                    ),
+                    NavDestination::Explore => render_explore_view(
+                        ui,
+                        &self.theme,
+                        &state,
+                        &self.explore_state,
+                        &self.liked_ids,
+                        reset_scroll,
+                        &mut self.artwork,
+                    ),
+                    NavDestination::Search => {
+                        let combined_err =
+                            self.error_msg.clone().or_else(|| state.last_error.clone());
+                        render_search_view(
+                            ui,
+                            &self.theme,
+                            &state,
+                            &self.search_state,
+                            self.is_searching,
+                            &self.liked_ids,
+                            &mut self.artwork,
+                            &self.status_msg,
+                            combined_err.as_deref(),
+                            self.error_msg.is_some(),
+                            reset_scroll,
+                        )
+                    }
+                    NavDestination::Library => render_library_view(
+                        ui,
+                        &self.theme,
+                        &state,
+                        self.library_subtab,
+                        &self.liked_tracks,
+                        &self.liked_ids,
+                        &self.history,
+                        reset_scroll,
+                        &mut self.artwork,
+                    ),
+                    NavDestination::Settings => render_settings_view(
+                        ui,
+                        &self.theme,
+                        &state,
+                        self.ram,
+                        &self.gpu_adapter_name,
+                        reset_scroll,
+                    ),
+                    NavDestination::Artist => {
+                        if let Some(ref artist_page) = self.artist_page {
+                            render_artist_view(
+                                ui,
+                                &self.theme,
+                                &state,
+                                artist_page,
+                                &self.liked_ids,
+                                reset_scroll,
+                                &mut self.artwork,
+                            )
+                        } else {
+                            render_home_view(
+                                ui,
+                                &self.theme,
+                                &state,
+                                &self.liked_ids,
+                                &self.history,
+                                false,
+                                &self.home_recommendations,
+                                self.home_recs_loading,
+                                reset_scroll,
+                                &mut self.artwork,
+                            )
+                        }
+                    }
+                };
+                let scrolled = top_fade_alpha(page_scrolled);
+                if scrolled > 0.0 {
+                    let band = egui::Rect::from_min_max(
+                        panel_rect.left_top(),
+                        egui::pos2(panel_rect.right(), panel_rect.top() + TOP_FADE_BAND_H),
+                    );
+                    ui.painter().add(egui::Shape::mesh(top_fade_band_mesh(
+                        band,
+                        crate::ui::shell::top_fade_color(&self.theme).gamma_multiply(scrolled),
+                    )));
                 }
-                NavDestination::Library => render_library_view(
-                    ui,
-                    &self.theme,
-                    &state,
-                    self.library_subtab,
-                    &self.liked_tracks,
-                    &self.liked_ids,
-                    &self.history,
-                    &mut self.artwork,
-                ),
-                NavDestination::Settings => render_settings_view(
-                    ui,
-                    &self.theme,
-                    &state,
-                    self.ram,
-                    &self.gpu_adapter_name,
-                ),
+                out
             })
             .inner;
         self.apply_views_actions(ctx, &state, view_actions);
 
+        let (np_actions, np_close, np_anim) = render_now_playing_overlay(
+            ctx,
+            &self.theme,
+            &state,
+            &self.liked_ids,
+            &mut self.artwork,
+            self.now_playing_open,
+            self.np_queue_open,
+            PLAYER_BAR_HEIGHT,
+            &mut self.np_transition,
+            &mut win_actions,
+        );
+        self.now_playing_animating = np_anim;
+        if np_close {
+            self.now_playing_open = false;
+            ctx.request_repaint();
+        }
+        self.apply_views_actions(ctx, &state, np_actions);
+
+        if let Some(ToastUndoAction::RestoreLike { track, was_liked }) =
+            render_toast(ctx, &self.theme, &mut self.toast, PLAYER_BAR_HEIGHT, now)
+        {
+            if self.liked_ids.contains(&track.id) != was_liked {
+                self.toggle_like_track_with_toast(&track, false);
+            }
+            ctx.request_repaint();
+        }
+
+        crate::ui::icons::render_unlike_hold_hint(ctx, &self.theme);
         handle_edge_resize_hit_targets(ctx, window_maximized, &mut win_actions);
 
         let post_view_key = self.current_view_key();
         if post_view_key != self.last_view_key {
             self.last_view_key = post_view_key;
+            self.pending_scroll_reset = true;
             let changed_at = ctx.input(|i| i.time);
             arrive::page(ctx, changed_at);
             ctx.request_repaint();
         }
         self.arrive_active = arrive::is_active(ctx);
 
-        self.play_morph_active = (morph_target - self.play_morph_t).abs() > 0.01;
+        let artist_loading = self.artist_page.as_ref().is_some_and(|p| p.is_loading);
         let next_repaint = if self.has_active_animation() {
             Some(Duration::from_millis(16))
         } else if self.seek_latch.pending_key_seek.is_some() {
@@ -1373,15 +1974,126 @@ impl BongApp {
             || state.is_crossfading
             || state.active_voices > 0
             || self.is_searching
+            || artist_loading
+            || self.home_recs_loading
+            || self.explore_state.loading_vibe.is_some()
+            || self.auto_vibe_loading
             || self.seek_latch.pending_seek.is_some()
         {
             Some(Duration::from_millis(55))
         } else {
-            None
+            self.toast
+                .remaining(now)
+                .map(|rem| rem.min(Duration::from_secs(5)))
         };
 
         (win_actions, next_repaint)
     }
+}
+
+/// Extracts `https://soundcloud.com/<user_slug>` from a SoundCloud track permalink URL.
+fn extract_sc_user_profile_url(permalink_url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(permalink_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !host.ends_with("soundcloud.com") {
+        return None;
+    }
+    let user_slug = parsed.path_segments()?.find(|s| !s.is_empty())?;
+    Some(format!("https://soundcloud.com/{user_slug}"))
+}
+
+async fn resolve_artist_and_tracks(
+    sc: &ScClient,
+    artist_name: &str,
+    profile_url: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<(ArtistSummary, Vec<Track>), ScError> {
+    let slug_hint = profile_url
+        .and_then(|u| u.rsplit('/').next())
+        .map(str::to_ascii_lowercase);
+
+    if let Ok(users) = sc.search_users(artist_name, 6, cancel).await {
+        let best = users
+            .iter()
+            .find(|u| {
+                slug_hint
+                    .as_deref()
+                    .is_some_and(|slug| u.permalink_url.to_ascii_lowercase().ends_with(slug))
+            })
+            .or_else(|| {
+                users
+                    .iter()
+                    .find(|u| u.username.eq_ignore_ascii_case(artist_name))
+            })
+            .or_else(|| users.first())
+            .cloned();
+
+        if let Some(artist) = best {
+            let tracks = sc.fetch_user_tracks(artist.id, 50, cancel).await?;
+            return Ok((artist, tracks));
+        }
+    }
+
+    if let Some(url) = profile_url {
+        if let Ok(ResolvedResource::User {
+            id,
+            username,
+            tracks,
+        }) = sc.resolve_url(url, cancel).await
+        {
+            let summary = ArtistSummary {
+                id,
+                username,
+                avatar_url: tracks.first().and_then(|t| t.artwork_url.clone()),
+                permalink_url: url.to_string(),
+                followers_count: 0,
+                track_count: tracks.len() as u64,
+            };
+            return Ok((summary, tracks));
+        }
+    }
+
+    Err(ScError::ApiStatus(
+        404,
+        format!("Không tìm thấy nghệ sĩ \"{artist_name}\""),
+    ))
+}
+
+/// Inserts `track` immediately after `queue_index` without restarting the active track.
+pub fn build_play_next_queue(
+    queue: &[Track],
+    queue_index: Option<usize>,
+    track: Track,
+) -> (Vec<Track>, usize) {
+    if queue.is_empty() {
+        return (vec![track], 0);
+    }
+
+    let Some(mut cur) = queue_index.map(|i| i.min(queue.len() - 1)) else {
+        let mut out = Vec::with_capacity(queue.len() + 1);
+        out.push(track);
+        out.extend(queue.iter().cloned());
+        return (out, 0);
+    };
+
+    if queue[cur].id == track.id {
+        return (queue.to_vec(), cur);
+    }
+
+    let mut out = Vec::with_capacity(queue.len() + 1);
+    for (idx, item) in queue.iter().enumerate() {
+        if item.id == track.id {
+            if idx < cur {
+                cur = cur.saturating_sub(1);
+            }
+            continue;
+        }
+        out.push(item.clone());
+    }
+
+    let insert_at = (cur + 1).min(out.len());
+    out.insert(insert_at, track);
+    (out, cur)
 }
 
 /// Consumes in-app transport & search keyboard shortcuts (`Ctrl+K` always available;
@@ -1520,27 +2232,44 @@ pub fn init_media_controls(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::player_bar::step_wavy_seek_bar;
+    use crate::ui::player_bar::step_top_edge_seek_bar;
     use crate::ui::theme::build_vietnamese_font_definitions;
 
+    fn sample_track(id: u64, title: &str) -> Track {
+        Track {
+            id,
+            title: title.into(),
+            artist: "Bông".into(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: format!("https://soundcloud.com/bong/{id}"),
+            transcodings: Vec::new(),
+        }
+    }
+
     #[test]
-    fn loads_windows_system_font_for_vietnamese_glyphs() {
+    fn loads_bundled_3_font_hierarchy_for_vietnamese_glyphs() {
         let (fonts, loaded) = build_vietnamese_font_definitions();
         if cfg!(windows) {
-            assert!(
-                !loaded.is_empty(),
-                "expected segoeui.ttf / SegUIVar.ttf or arial.ttf to load on Windows"
+            assert_eq!(
+                loaded.len(),
+                3,
+                "expected BeVietnamPro + BricolageGrotesque + JetBrainsMono, got {loaded:?}"
             );
+            assert!(loaded[0].ends_with("BeVietnamPro-Regular.ttf"));
+            assert!(loaded[1].ends_with("BricolageGrotesque-SemiBold.ttf"));
+            assert!(loaded[2].ends_with("JetBrainsMono-Regular.ttf"));
             assert!(
                 fonts.font_data.len() <= 3 && !fonts.font_data.contains_key("Ubuntu-Light"),
-                "bundled eframe default fonts must be stripped when Windows system fonts load"
+                "bundled eframe default fonts must be stripped"
             );
             assert!(
                 fonts
                     .font_data
                     .values()
                     .all(|data| matches!(data.font, std::borrow::Cow::Borrowed(_))),
-                "Windows system fonts must be zero-copy Cow::Borrowed static file mappings"
+                "Fonts must use zero-copy Cow::Borrowed static file mappings"
             );
             let prop = fonts
                 .families
@@ -1559,7 +2288,6 @@ mod tests {
     fn keyboard_shortcuts_fire_only_when_text_edit_unfocused() {
         let ctx = egui::Context::default();
 
-        // 1. Unfocused: Space, Arrows, Ctrl+Arrows, and Ctrl+K dispatch expected ShortcutActions.
         let raw = egui::RawInput {
             events: vec![
                 egui::Event::Key {
@@ -1615,7 +2343,6 @@ mod tests {
             ]
         );
 
-        // 2. When search TextEdit has focus, Space and Arrow shortcuts MUST NOT fire.
         let mut search_text = String::new();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -1651,16 +2378,7 @@ mod tests {
     fn seek_slider_click_and_drag_latch_prevents_jump_back_until_confirmed_or_timeout() {
         let ctx = egui::Context::default();
         let theme = BongTheme::from_preset(ThemePreset::BongWarm);
-        let dummy_track = Track {
-            id: 42,
-            title: "Seek Latch Test".into(),
-            artist: "Bông".into(),
-            duration_ms: 100_000,
-            artwork_url: None,
-            waveform_url: None,
-            permalink_url: "https://soundcloud.com/bong/seek-latch".into(),
-            transcodings: Vec::new(),
-        };
+        let dummy_track = sample_track(42, "Seek Latch Test");
 
         let mut state = AudioState {
             is_playing: true,
@@ -1688,11 +2406,12 @@ mod tests {
         let mut latch = SeekLatchState::default();
         let t0 = Instant::now();
 
+        let bar_rect = egui::Rect::from_min_size(egui::pos2(0.0, 500.0), egui::vec2(800.0, 72.0));
         let mut slider_rect = egui::Rect::NOTHING;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let (disp, commit, _preview, rect) =
-                    step_wavy_seek_bar(ui, true, &state, &mut latch, 0.0, &theme, t0);
+                    step_top_edge_seek_bar(ui, bar_rect, true, &state, &mut latch, &theme, t0);
                 assert_eq!(disp, 10_000);
                 assert_eq!(commit, None);
                 slider_rect = rect;
@@ -1721,12 +2440,12 @@ mod tests {
         let mut pressed_preview = None;
         let _ = ctx.run(press_input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                (pressed_disp, pressed_commit, pressed_preview, _) = step_wavy_seek_bar(
+                (pressed_disp, pressed_commit, pressed_preview, _) = step_top_edge_seek_bar(
                     ui,
+                    bar_rect,
                     true,
                     &state,
                     &mut latch,
-                    0.0,
                     &theme,
                     t0 + Duration::from_millis(16),
                 );
@@ -1753,12 +2472,12 @@ mod tests {
         let mut release_commit = None;
         let _ = ctx.run(release_input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                (release_disp, release_commit, _, _) = step_wavy_seek_bar(
+                (release_disp, release_commit, _, _) = step_top_edge_seek_bar(
                     ui,
+                    bar_rect,
                     true,
                     &state,
                     &mut latch,
-                    0.0,
                     &theme,
                     t0 + Duration::from_millis(32),
                 );
@@ -1779,12 +2498,12 @@ mod tests {
             let mut disp = 0;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    (disp, _, _, _) = step_wavy_seek_bar(
+                    (disp, _, _, _) = step_top_edge_seek_bar(
                         ui,
+                        bar_rect,
                         true,
                         &state,
                         &mut latch,
-                        0.0,
                         &theme,
                         t0 + Duration::from_millis(100 + f * 100),
                     );
@@ -1800,12 +2519,12 @@ mod tests {
         let mut confirmed_disp = 0;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                (confirmed_disp, _, _, _) = step_wavy_seek_bar(
+                (confirmed_disp, _, _, _) = step_top_edge_seek_bar(
                     ui,
+                    bar_rect,
                     true,
                     &state,
                     &mut latch,
-                    0.0,
                     &theme,
                     t0 + Duration::from_millis(550),
                 );
@@ -1820,12 +2539,12 @@ mod tests {
         let mut timeout_disp = 0;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                (timeout_disp, _, _, _) = step_wavy_seek_bar(
+                (timeout_disp, _, _, _) = step_top_edge_seek_bar(
                     ui,
+                    bar_rect,
                     true,
                     &state,
                     &mut latch,
-                    0.0,
                     &theme,
                     t0 + Duration::from_millis(1505),
                 );
@@ -1836,39 +2555,29 @@ mod tests {
     }
 
     #[test]
-    fn queue_drawer_toggle_and_search_tab_state_transitions() {
-        let mut search = SearchState::default();
-        assert_eq!(search.active_tab, SearchTab::Tracks);
-        assert!(!search.switch_tab(SearchTab::Artists));
+    fn build_play_next_queue_inserts_after_current_and_dedups_safely() {
+        let q = vec![
+            sample_track(1, "A"),
+            sample_track(2, "B"),
+            sample_track(3, "C"),
+        ];
+        let (updated, cur) = build_play_next_queue(&q, Some(0), sample_track(3, "C"));
+        assert_eq!(cur, 0);
+        assert_eq!(
+            updated.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![1, 3, 2]
+        );
 
-        let g1 = search.start_new_query("lofi");
-        assert_eq!(search.last_query, "lofi");
-        assert!(search.switch_tab(SearchTab::Artists));
-        assert!(search.switch_tab(SearchTab::Playlists));
-        search.playlists_loaded_for = Some("lofi".to_string());
-        assert!(!search.switch_tab(SearchTab::Playlists));
+        let (updated2, cur2) = build_play_next_queue(&q, Some(2), sample_track(1, "A"));
+        assert_eq!(cur2, 1);
+        assert_eq!(
+            updated2.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![2, 3, 1]
+        );
+    }
 
-        let g2 = search.open_artist(ArtistSummary {
-            id: 7,
-            username: "Bông Artist".into(),
-            avatar_url: None,
-            permalink_url: "https://soundcloud.com/bong-artist".into(),
-            followers_count: 1500,
-            track_count: 12,
-        });
-        assert!(g2 > g1);
-        assert!(matches!(search.detail, Some(SearchDetailView::Artist { .. })));
-
-        let g3 = search.close_detail();
-        assert!(g3 > g2);
-        assert!(search.detail.is_none());
-
-        let g4 = search.start_new_query("chill");
-        assert!(g4 > g3);
-        assert!(search.playlists_loaded_for.is_none());
-        assert!(search.switch_tab(SearchTab::Playlists));
-
-        // Verify Player Bar + Queue Drawer render cleanly at 860x560 without panicking.
+    #[test]
+    fn player_bar_and_queue_drawer_render_cleanly_at_860x560() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1885,27 +2594,9 @@ mod tests {
             next_ready: false,
             position_ms: 0,
             duration_ms: 180_000,
-            active_track: Some(Track {
-                id: 10,
-                title: "Track One".into(),
-                artist: "Artist".into(),
-                duration_ms: 180_000,
-                artwork_url: None,
-                waveform_url: None,
-                permalink_url: "https://soundcloud.com/a/b".into(),
-                transcodings: Vec::new(),
-            }),
+            active_track: Some(sample_track(10, "Track One")),
             loading_track: None,
-            queue: vec![Track {
-                id: 11,
-                title: "Queued Track".into(),
-                artist: "Artist 2".into(),
-                duration_ms: 120_000,
-                artwork_url: None,
-                waveform_url: None,
-                permalink_url: "https://soundcloud.com/a/c".into(),
-                transcodings: Vec::new(),
-            }],
+            queue: vec![sample_track(11, "Queued Track")],
             queue_index: Some(0),
             crossfade_ms: 3_500,
             crossfade_style: bong::audio::CrossfadeStyle::Smooth,
@@ -1920,6 +2611,7 @@ mod tests {
         };
         let liked = HashSet::new();
         let mut latch = SeekLatchState::default();
+        let mut slots = MascotSlots::default();
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -1929,6 +2621,8 @@ mod tests {
         };
         let _ = ctx.run(raw, |ctx| {
             let p_actions = egui::TopBottomPanel::bottom("test_player_bar")
+                .exact_height(PLAYER_BAR_HEIGHT)
+                .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
                     render_player_bar(
                         ui,
@@ -1936,17 +2630,478 @@ mod tests {
                         &state,
                         &liked,
                         &mut artwork,
-                        None,
                         true,
+                        false,
+                        200.0,
+                        &mut slots,
                         &mut latch,
-                        0.0,
-                        0.0,
                     )
                 })
                 .inner;
             assert!(!p_actions.toggle_queue_drawer);
-            let q_actions = render_queue_drawer(ctx, &theme, &state, &mut artwork);
+            let mut test_win = WindowActions::default();
+            let (q_actions, _, _) = render_queue_drawer(
+                ctx,
+                &theme,
+                &state,
+                &mut artwork,
+                true,
+                PLAYER_BAR_HEIGHT,
+                &mut test_win,
+            );
             assert!(!q_actions.clear_queue);
         });
+        assert!(slots.above_player_rect.is_some());
+    }
+
+    #[test]
+    fn idle_paused_frame_requests_zero_repaints() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        app.theme.apply(&ctx);
+
+        let mut next_repaint = Some(Duration::from_secs(1));
+        let mut out = egui::FullOutput::default();
+        for f in 0..8 {
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 680.0),
+                    )),
+                    time: Some(f as f64 * 0.5),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let (_, rep) = app.update(ctx, false);
+                    next_repaint = rep;
+                },
+            );
+        }
+
+        assert_eq!(next_repaint, None, "idle paused frame must return None repaint delay");
+        assert_eq!(
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX,
+            "idle egui context must stay at 0 Hz (Duration::MAX)"
+        );
+    }
+
+    #[test]
+    fn per_tab_scroll_isolation_resets_home_to_top_on_tab_switch() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        app.home_recommendations = (1..=30)
+            .map(|id| sample_track(id, &format!("Rec Track {id}")))
+            .collect();
+
+        // Distinct scroll salts across all 6 destinations.
+        let all_salts: HashSet<&str> = [
+            NavDestination::Home,
+            NavDestination::Explore,
+            NavDestination::Search,
+            NavDestination::Library,
+            NavDestination::Settings,
+            NavDestination::Artist,
+        ]
+        .iter()
+        .map(|d| d.scroll_id_salt())
+        .collect();
+        assert_eq!(all_salts.len(), 6);
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        app.theme.apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 560.0));
+
+        // Frame 1: render Home
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.update(ctx, false);
+            },
+        );
+
+        // Scroll Home down via wheel event inside CentralPanel.
+        let center_pos = egui::pos2(600.0, 300.0);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.2),
+                events: vec![
+                    egui::Event::PointerMoved(center_pos),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -320.0),
+                        modifiers: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.update(ctx, false);
+            },
+        );
+
+        // Switch away to Settings, then back to Home -> must trigger pending_scroll_reset -> 0.0!
+        app.nav = NavDestination::Settings;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.4),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.update(ctx, false);
+            },
+        );
+        app.nav = NavDestination::Home;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.6),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.update(ctx, false);
+            },
+        );
+        // Verify Home scroll offset was reset cleanly to 0.0 on tab switch.
+        let home_scroll_id = egui::Id::new(NavDestination::Home.scroll_id_salt());
+        let saved_offset = egui::scroll_area::State::load(&ctx, home_scroll_id)
+            .map(|s| s.offset.y)
+            .unwrap_or(0.0);
+        assert!(
+            saved_offset.abs() <= 0.5,
+            "returning to Trang chủ must reset vertical scroll offset to 0.0, got {saved_offset}"
+        );
+    }
+
+    #[test]
+    fn linux_rice_theme_renders_all_panels_above_backdrop_and_stays_zero_hz_idle() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        app.nav = NavDestination::Settings;
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        app.apply_theme_preset(&ctx, ThemePreset::LinuxRice);
+
+        let mut next_repaint = Some(Duration::from_secs(1));
+        let mut out = egui::FullOutput::default();
+        for f in 0..8 {
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1160.0, 740.0),
+                    )),
+                    time: Some(f as f64 * 0.5),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let (_, rep) = app.update(ctx, false);
+                    next_repaint = rep;
+                },
+            );
+        }
+
+        assert_eq!(app.theme.preset, ThemePreset::LinuxRice);
+        let tex_id = app
+            .wallpaper_backdrop
+            .texture_id()
+            .expect("LinuxRice backdrop texture must be loaded");
+        let backdrop_idx = out
+            .shapes
+            .iter()
+            .position(|cs| matches!(&cs.shape, egui::Shape::Mesh(m) if m.texture_id == tex_id))
+            .expect("LinuxRice backdrop mesh must be emitted");
+        assert_eq!(
+            backdrop_idx, 0,
+            "LinuxRice backdrop must be shape 0 on Order::Background underneath TopBar/NavRail/CentralPanel"
+        );
+        assert!(
+            out.shapes.len() > 30,
+            "full Settings UI must render on top of LinuxRice backdrop without occlusion"
+        );
+        assert_eq!(next_repaint, None);
+        assert_eq!(
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+
+        // Switching back to BongWarm from Settings drops the backdrop texture cleanly.
+        app.apply_theme_preset(&ctx, ThemePreset::BongWarm);
+        assert_eq!(app.theme.preset, ThemePreset::BongWarm);
+        assert!(!app.wallpaper_backdrop.has_texture());
+    }
+
+    #[test]
+    fn clear_queue_with_auto_vibe_triggers_refill_and_advances_to_next_track() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        engine.set_auto_radio_enabled(true);
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        let ctx = egui::Context::default();
+
+        let seed = sample_track(101, "Seed Playing Track");
+        let old_queued = sample_track(102, "Old Queued Track");
+        app.engine
+            .set_queue_and_play(vec![seed.clone(), old_queued], 0);
+
+        let playing_state = AudioState {
+            is_playing: true,
+            is_buffering: false,
+            is_crossfading: false,
+            next_ready: false,
+            position_ms: 42_000,
+            duration_ms: 180_000,
+            active_track: Some(seed.clone()),
+            loading_track: None,
+            queue: vec![seed.clone()],
+            queue_index: Some(0),
+            crossfade_ms: 0,
+            crossfade_style: bong::models::CrossfadeStyle::Smooth,
+            repeat_mode: RepeatMode::Off,
+            shuffle_enabled: false,
+            volume: 1.0,
+            auto_radio_enabled: true,
+            generation_id: 1,
+            confirmed_generation_id: 1,
+            active_voices: 1,
+            last_error: None,
+        };
+
+        // 1) Clearing queue while Auto-Vibe is enabled and a track is playing must immediately trigger refill.
+        app.apply_views_actions(
+            &ctx,
+            &playing_state,
+            ViewsActions {
+                clear_queue: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            app.engine.snapshot().queue.is_empty(),
+            "clear_queue must immediately empty the engine queue"
+        );
+        assert!(
+            app.auto_vibe_loading,
+            "clear_queue with auto_vibe=true must immediately spawn related-tracks refill"
+        );
+        assert_eq!(app.auto_vibe_seed_id, Some(seed.id));
+        assert!(!app.auto_vibe_play_on_arrival);
+
+        // Cancel the background network task before injecting deterministic refill outcome on `search_tx`.
+        if let Some(cancel) = app.auto_vibe_cancel.take() {
+            cancel.cancel();
+        }
+        let gen_id = app.auto_vibe_req_gen;
+        let rel_a = sample_track(201, "Related Vibe A");
+        let rel_b = sample_track(202, "Related Vibe B");
+        app.search_tx
+            .send(SearchOutcome::AutoVibeRefill {
+                gen_id,
+                seed_id: seed.id,
+                tracks: vec![seed.clone(), rel_a.clone(), rel_b.clone()],
+            })
+            .expect("send refill");
+        app.poll_async_results();
+
+        let refilled = app.engine.snapshot();
+        assert!(!app.auto_vibe_loading);
+        assert_eq!(
+            refilled.queue.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![101, 201, 202],
+            "refilled queue must anchor active seed at index 0 and append deduplicated related tracks"
+        );
+        assert_eq!(refilled.queue_index, Some(0));
+
+        // 2) Pressing Next now advances smoothly to the first refilled Auto-Vibe track (201).
+        app.apply_player_actions(
+            &ctx,
+            &refilled,
+            PlayerBarActions {
+                next: true,
+                ..Default::default()
+            },
+        );
+        let after_next = app.engine.snapshot();
+        assert_eq!(after_next.queue_index, Some(1));
+        assert_eq!(
+            after_next.active_track.as_ref().map(|t| t.id),
+            Some(rel_a.id)
+        );
+
+        // 3) On-demand Next when queue was cleared and refill hasn't arrived yet auto-plays first track on arrival.
+        app.engine.clear_queue();
+        let cleared_state = AudioState {
+            queue: Vec::new(),
+            queue_index: None,
+            active_track: Some(rel_a.clone()),
+            ..playing_state
+        };
+        app.apply_player_actions(
+            &ctx,
+            &cleared_state,
+            PlayerBarActions {
+                next: true,
+                ..Default::default()
+            },
+        );
+        assert!(app.auto_vibe_loading);
+        assert!(
+            app.auto_vibe_play_on_arrival,
+            "pressing Next with empty queue and Auto-Vibe enabled must arm play-on-arrival"
+        );
+        if let Some(cancel) = app.auto_vibe_cancel.take() {
+            cancel.cancel();
+        }
+        let next_gen = app.auto_vibe_req_gen;
+        let rel_c = sample_track(301, "On-Demand Vibe C");
+        app.search_tx
+            .send(SearchOutcome::AutoVibeRefill {
+                gen_id: next_gen,
+                seed_id: rel_a.id,
+                tracks: vec![rel_c.clone()],
+            })
+            .expect("send on-demand refill");
+        app.poll_async_results();
+        let on_demand_snap = app.engine.snapshot();
+        assert_eq!(on_demand_snap.queue_index, Some(0));
+        assert_eq!(
+            on_demand_snap.active_track.as_ref().map(|t| t.id),
+            Some(rel_c.id),
+            "on-demand Auto-Vibe Next must auto-play the first returned track upon arrival"
+        );
+    }
+
+    #[test]
+    fn two_mode_queue_and_now_playing_auto_close_on_ctrl_k_search_and_navigation() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        let state = app.engine.snapshot();
+
+        assert!(!app.queue_drawer_open);
+        assert!(!app.now_playing_open);
+        assert!(app.np_queue_open, "integrated Now Playing queue defaults to open");
+
+        // 1) Outside Now Playing: Queue button toggles side Queue Drawer.
+        app.apply_player_actions(
+            &ctx,
+            &state,
+            PlayerBarActions {
+                toggle_queue_drawer: true,
+                ..Default::default()
+            },
+        );
+        assert!(app.queue_drawer_open);
+        assert!(app.np_queue_open);
+
+        // 2) Opening Now Playing hides side Queue Drawer; Queue button now toggles `np_queue_open`.
+        app.apply_player_actions(
+            &ctx,
+            &state,
+            PlayerBarActions {
+                toggle_now_playing: true,
+                ..Default::default()
+            },
+        );
+        assert!(app.now_playing_open);
+        assert!(!app.queue_drawer_open, "side Queue Drawer must never coexist with Now Playing");
+
+        app.apply_player_actions(
+            &ctx,
+            &state,
+            PlayerBarActions {
+                toggle_queue_drawer: true,
+                ..Default::default()
+            },
+        );
+        assert!(!app.np_queue_open, "Queue button inside Now Playing must toggle np_queue_open");
+        assert!(!app.queue_drawer_open);
+
+        // 3) Ctrl+K immediately closes Now Playing and requests Search input focus.
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::K,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::CTRL,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_keyboard_shortcuts(ctx, &state);
+            },
+        );
+        assert!(!app.now_playing_open, "Ctrl+K must immediately close Now Playing");
+        assert!(app.search_bar.focus_requested, "Ctrl+K must focus Search input");
+
+        // 4) Submitting a search query closes Now Playing.
+        app.now_playing_open = true;
+        app.submit_query(&ctx, "lofi chill", false);
+        if let Some(cancel) = app.search_cancel.take() {
+            cancel.cancel();
+        }
+        assert!(!app.now_playing_open, "submitting a search must close Now Playing");
+        assert_eq!(app.nav, NavDestination::Search);
+
+        // 5) Opening an artist page closes Now Playing.
+        app.now_playing_open = true;
+        app.open_artist_page_by_name(
+            &ctx,
+            "Chill Artist".to_string(),
+            "https://soundcloud.com/chill-artist/track".to_string(),
+        );
+        if let Some(cancel) = app.artist_cancel.take() {
+            cancel.cancel();
+        }
+        assert!(!app.now_playing_open, "opening an artist must close Now Playing");
+        assert_eq!(app.nav, NavDestination::Artist);
     }
 }

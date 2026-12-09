@@ -1,21 +1,48 @@
 pub mod arrive;
 pub mod artwork;
+pub mod home_explore;
 pub mod icons;
+pub mod overlays;
 pub mod player_bar;
 pub mod search_bar;
+pub mod search_view;
+pub mod settings_view;
 pub mod shell;
+pub mod skeleton;
 pub mod theme;
+pub mod track_row;
 pub mod views;
 pub mod wheel;
 
 use winit::window::ResizeDirection;
 
+/// Uniform inner padding placed inside each tab's `ScrollArea` so the floating vertical
+/// scrollbar sits flush against the window right edge without overlapping page controls.
+pub const PAGE_CONTENT_MARGIN: egui::Margin = egui::Margin::symmetric(24, 20);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavDestination {
     Home,
+    Explore,
     Search,
     Library,
     Settings,
+    Artist,
+}
+
+impl NavDestination {
+    /// Returns a distinct vertical `ScrollArea` salt per tab so scrolling in one tab
+    /// never leaks into or shifts another tab.
+    pub fn scroll_id_salt(self) -> &'static str {
+        match self {
+            Self::Home => "bong_tab_home_scroll",
+            Self::Explore => "bong_tab_explore_scroll",
+            Self::Search => "bong_tab_search_scroll",
+            Self::Library => "bong_tab_library_scroll",
+            Self::Settings => "bong_tab_settings_scroll",
+            Self::Artist => "bong_tab_artist_scroll",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,12 +51,11 @@ pub enum LibrarySubTab {
     Liked,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SearchTab {
-    #[default]
-    Tracks,
-    Artists,
-    Playlists,
+/// Reserved empty slot anchors for the next mini-wave Living Cloud Mascot Engine.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MascotSlots {
+    pub top_left_rect: Option<egui::Rect>,
+    pub above_player_rect: Option<egui::Rect>,
 }
 
 #[derive(Debug, Default)]

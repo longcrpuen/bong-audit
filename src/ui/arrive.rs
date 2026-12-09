@@ -1,15 +1,17 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use egui::{Id, Rect, Shape, emath::TSTransform, vec2};
 
-pub const FADE: f64 = 0.56;
-pub const STEP: f64 = 0.045;
+pub const FADE: f64 = 0.48;
+pub const STEP: f64 = 0.04;
 pub const MAX_SEQ: usize = 14;
+pub const RISE: f32 = 14.0;
 
 #[derive(Clone, Default)]
 struct ArriveState {
     page_at: f64,
     groups: HashMap<Id, f64>,
+    settled: HashSet<Id>,
     active: bool,
 }
 
@@ -17,12 +19,13 @@ fn state_id() -> Id {
     Id::new("bong_arrive_state")
 }
 
-/// Resets per-group arrival timestamps when the active view changes.
+/// Resets active arrival and settled timestamps when the active view changes so every tab replays once.
 pub fn page(ctx: &egui::Context, changed_time: f64) {
     ctx.data_mut(|d| {
         let state = d.get_temp_mut_or_default::<ArriveState>(state_id());
         state.page_at = changed_time;
         state.groups.clear();
+        state.settled.clear();
         state.active = false;
     });
 }
@@ -43,21 +46,47 @@ pub fn is_active(ctx: &egui::Context) -> bool {
 }
 
 /// Records and returns the first-visible timestamp for a logical stagger group.
+/// Items that have already settled once or are already scrolled above the viewport
+/// stay permanently visible (`p == 1.0`) so scrolling back up never fades them out.
 pub fn group(ui: &egui::Ui, key: impl std::hash::Hash) -> Option<f64> {
     let id = Id::new(key);
-    if let Some(since) = ui.ctx().data(|d| {
-        d.get_temp::<ArriveState>(state_id())
-            .and_then(|s| s.groups.get(&id).copied())
-    }) {
+    let now = ui.input(|i| i.time);
+    let already_settled_since = now - (FADE + MAX_SEQ as f64 * STEP + 1.0);
+
+    let existing = ui.ctx().data(|d| {
+        d.get_temp::<ArriveState>(state_id()).and_then(|s| {
+            if s.settled.contains(&id) {
+                Some(already_settled_since)
+            } else {
+                s.groups.get(&id).copied()
+            }
+        })
+    });
+    if let Some(since) = existing {
+        if now - since >= FADE + MAX_SEQ as f64 * STEP {
+            ui.ctx().data_mut(|d| {
+                d.get_temp_mut_or_default::<ArriveState>(state_id())
+                    .settled
+                    .insert(id);
+            });
+        }
         return Some(since);
     }
 
     let top = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width().max(1.0), 24.0));
+    // Already scrolled above the viewport: mark settled immediately so scrolling up never fades it.
+    if top.bottom() < ui.clip_rect().top() {
+        ui.ctx().data_mut(|d| {
+            let state = d.get_temp_mut_or_default::<ArriveState>(state_id());
+            state.settled.insert(id);
+            state.groups.insert(id, already_settled_since);
+        });
+        return Some(already_settled_since);
+    }
     if !ui.is_rect_visible(top) {
         return None;
     }
 
-    let now = ui.input(|i| i.time);
     ui.ctx().data_mut(|d| {
         let state = d.get_temp_mut_or_default::<ArriveState>(state_id());
         *state.groups.entry(id).or_insert(now)
@@ -199,6 +228,39 @@ mod tests {
                 });
             });
             assert!(!is_active(ctx));
+        });
+    }
+
+    #[test]
+    fn page_reset_replays_settled_groups_on_tab_switch() {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput {
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw.clone(), |ctx| {
+            begin_frame(ctx);
+            page(ctx, 0.0);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert_eq!(group(ui, "replay_group"), Some(0.0));
+            });
+        });
+
+        raw.time = Some(2.0);
+        let _ = ctx.run(raw.clone(), |ctx| {
+            begin_frame(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let since = group(ui, "replay_group").expect("settled group timestamp");
+                assert!(since < 2.0, "expected settled timestamp before 2.0, got {since}");
+            });
+        });
+
+        page(&ctx, 2.0);
+        let _ = ctx.run(raw, |ctx| {
+            begin_frame(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert_eq!(group(ui, "replay_group"), Some(2.0));
+            });
         });
     }
 }

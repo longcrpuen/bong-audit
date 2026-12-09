@@ -274,7 +274,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         }
 
         let resp = rt.egui_state.on_window_event(&rt.window, &event);
-        if resp.repaint {
+        if resp.repaint && !matches!(event, WindowEvent::RedrawRequested) {
             rt.window.request_redraw();
         }
 
@@ -294,6 +294,10 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             }
             WindowEvent::RedrawRequested => {
                 self.next_repaint_at = None;
+                let size = rt.window.inner_size();
+                if rt.window.is_minimized().unwrap_or(false) || size.width == 0 || size.height == 0 {
+                    return;
+                }
                 self.trimmed_for_idle = false;
                 let mut raw_input = rt.egui_state.take_egui_input(&rt.window);
                 let glide_active = rt.wheel_glide.filter(&mut raw_input.events, Instant::now());
