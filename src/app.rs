@@ -1796,7 +1796,10 @@ impl BongApp {
             && should_animate_bg(BgAnimGuardInput {
                 anim_bg: self.theme.anim_bg,
                 flat_bg: self.theme.flat_bg,
-                ambient_cover_sync: self.theme.classic.ambient_cover_sync && self.theme.sync_page_bg,
+                ambient_cover_sync: self.theme.classic.ambient_cover_sync
+                    && (self.theme.sync_page_bg
+                        || self.now_playing_open
+                        || self.theme.classic.cover_on_pages(self.theme.flat_bg)),
                 bg_speed: self.theme.bg_speed,
                 is_playing: state.is_playing,
                 has_track: state.active_track.is_some(),
@@ -1805,7 +1808,7 @@ impl BongApp {
             });
         if bg_drift_active {
             self.bg_drift_phase =
-                (self.bg_drift_phase + dt * 0.28 * self.theme.bg_speed) % std::f32::consts::TAU;
+                (self.bg_drift_phase + dt * 0.45 * self.theme.bg_speed) % std::f32::consts::TAU;
         }
 
         let vinyl_spin_active = self.now_playing_open
@@ -1835,11 +1838,29 @@ impl BongApp {
         }
 
         if self.theme_preset != ThemePreset::LinuxRice {
+            let cover_url = state
+                .active_track
+                .as_ref()
+                .or(state.loading_track.as_ref())
+                .and_then(|t| t.artwork_url.clone());
+            let backdrop = if self.theme.classic.cover_on_pages(self.theme.flat_bg) {
+                if let Some(u) = cover_url.as_deref() {
+                    let _ = self.artwork.get_or_request(ctx, u);
+                }
+                self.artwork.backdrop_texture(
+                    ctx,
+                    cover_url.as_deref(),
+                    self.theme.classic.bg_saturation,
+                )
+            } else {
+                None
+            };
             crate::ui::shell::paint_ambient_backdrop_ex(
                 ctx,
                 &self.theme,
                 ambient_accent,
                 self.bg_drift_phase,
+                backdrop,
             );
         }
 
@@ -2173,6 +2194,7 @@ impl BongApp {
             &mut self.np_transition,
             &mut win_actions,
             self.vinyl_angle_rad,
+            self.bg_drift_phase,
         );
         self.now_playing_animating = np_anim;
         if np_close {

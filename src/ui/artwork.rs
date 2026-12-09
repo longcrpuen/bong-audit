@@ -5,6 +5,7 @@ use std::time::Duration;
 use egui::{Color32, ColorImage, CornerRadius, Sense, TextureHandle, TextureOptions, Vec2};
 use tokio::sync::Semaphore;
 
+use crate::ui::backdrop::{CoverBackdrop, downscale_32};
 use crate::ui::icons;
 use crate::ui::theme::{BongTheme, display_font_id};
 
@@ -27,6 +28,8 @@ pub fn is_default_avatar_url(url: &str) -> bool {
 struct CachedArtwork {
     texture: TextureHandle,
     accent: Color32,
+    /// `32x32` box downscale (4 KB) feeding the blurred page/Now Playing backdrop.
+    small: ColorImage,
     last_used: u64,
 }
 
@@ -47,6 +50,7 @@ pub struct ArtworkCache {
     rt: tokio::runtime::Handle,
     tx: mpsc::Sender<ArtworkLoadResult>,
     rx: mpsc::Receiver<ArtworkLoadResult>,
+    backdrop: CoverBackdrop,
 }
 
 impl ArtworkCache {
@@ -76,6 +80,7 @@ impl ArtworkCache {
             rt,
             tx,
             rx,
+            backdrop: CoverBackdrop::default(),
         }
     }
 
@@ -92,6 +97,17 @@ impl ArtworkCache {
     /// Returns the pre-computed ambient accent color for a cached artwork URL (O(1) lookup).
     pub fn accent_color(&self, url: &str) -> Option<Color32> {
         self.entries.get(url.trim()).map(|entry| entry.accent)
+    }
+
+    /// Shared `32x32` blurred cover texture for `url` (rebuilt only on cover/saturation change).
+    pub fn backdrop_texture(
+        &mut self,
+        ctx: &egui::Context,
+        url: Option<&str>,
+        saturation: f32,
+    ) -> Option<egui::TextureId> {
+        let small = url.and_then(|u| self.entries.get(u.trim())).map(|e| &e.small);
+        self.backdrop.update(ctx, url.map(str::trim), small, saturation)
     }
 
     /// Uploads any finished background-decoded thumbnails into `egui` textures.
@@ -116,6 +132,7 @@ impl ArtworkCache {
         self.access_clock = self.access_clock.wrapping_add(1);
         let clock = self.access_clock;
         let accent = extract_image_accent(&image);
+        let small = downscale_32(&image);
         let tex_name = format!("art:{url}");
         let texture = ctx.load_texture(tex_name, image, TextureOptions::LINEAR);
         self.entries.insert(
@@ -123,6 +140,7 @@ impl ArtworkCache {
             CachedArtwork {
                 texture,
                 accent,
+                small,
                 last_used: clock,
             },
         );

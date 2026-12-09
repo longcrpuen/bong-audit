@@ -1,5 +1,6 @@
 pub mod arrive;
 pub mod artwork;
+pub mod backdrop;
 pub mod home_explore;
 pub mod icons;
 pub mod overlays;

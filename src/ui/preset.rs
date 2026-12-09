@@ -62,11 +62,11 @@ impl PresetId {
 
     pub const fn blurb(self) -> &'static str {
         match self {
-            Self::AppleMusicRefine => "Viên thuốc nổi 60px, bài hát ở giữa, thẻ kính Đang phát.",
+            Self::AppleMusicRefine => "Viên thuốc nổi 60px có bóng, bài hát ở giữa, Đang phát gọn với tiêu đề không viền.",
             Self::BetterYtm => "Thanh nổi 90px bo nhẹ, bìa trái 60px, tiến trình ngắn đặt giữa.",
             Self::Clarity => "Kính tối đơn sắc trắng, đĩa than nhỏ xoay cạnh bìa.",
             Self::YtmRs => "Màu nhấn theo bìa nhạc, thanh phát kính mờ mặc định.",
-            Self::Spicy => "Kính mờ 84px, Đang phát với tiêu đề lớn và nút ngay dưới bìa.",
+            Self::Spicy => "Kính mờ 84px, nền bìa bão hòa, Đang phát tiêu đề lớn ở giữa.",
             Self::Fluent => "Lấy màu hệ thống Windows, chỉ báo thanh bên dạng vạch.",
             Self::SpinningRecord => "Đĩa than xoay tròn liên tục khi phát trong Đang phát.",
             Self::Minimal => "Nút phát viền mảnh, thanh dưới trong suốt thanh thoát.",
@@ -83,10 +83,11 @@ impl PresetId {
                 bar_height: 60.0,
                 bar_radius: 50,
                 bar_max_px: Some(1200.0),
-                bar_margin: [20.0, 14.0],
+                bar_margin: [14.0, 20.0],
+                bar_shadow: Some([10.0, 40.0, 0.50]),
                 bar_color: Some(Color32::from_rgb(0x1E, 0x1E, 0x1E)),
-                bar_alpha: 0.88,
-                bar_alpha_np: Some(0.88),
+                bar_alpha: 0.85,
+                bar_alpha_np: Some(0.85),
                 bar_layout: BarLayout::SongMiddle,
                 progress_placement: ProgressPlacement::BottomEdge,
                 progress_px: 3.0,
@@ -96,7 +97,12 @@ impl PresetId {
                 sidebar: SidebarStyle::Glass,
                 nav_radius: 6,
                 cover_radius: 20,
-                np_title_glass_card: true,
+                page_bg: PageBg::Static,
+                bg_saturation: 1.6,
+                page_dim: 0.74,
+                np_dim: 0.60,
+                title_px: 25.0,
+                artist_alpha: Some(0.75),
                 font: UiFontFamily::Inter,
                 ..ClassicPreset::base(Self::AppleMusicRefine)
             },
@@ -111,6 +117,9 @@ impl PresetId {
                 bar_color: Some(Color32::from_rgb(0x05, 0x05, 0x05)),
                 bar_alpha: 0.86,
                 bar_alpha_np: Some(0.35),
+                bar_np_no_edge: true,
+                page_bg: PageBg::Solid,
+                title_align: TitleAlign::Center,
                 bar_layout: BarLayout::SongLeft,
                 progress_placement: ProgressPlacement::AboveTransport,
                 progress_px: 5.0,
@@ -130,7 +139,12 @@ impl PresetId {
                 player_bar_floating: true,
                 bar_height: 92.0,
                 bar_radius: 20,
-                bar_margin: [16.0, 8.0],
+                bar_margin: [16.0, 5.0],
+                bar_shadow: Some([12.0, 40.0, 0.45]),
+                page_bg: PageBg::Same,
+                bg_saturation: 1.4,
+                page_dim: 0.76,
+                np_dim: 0.64,
                 bar_color: Some(Color32::from_rgb(0x0E, 0x0E, 0x12)),
                 bar_alpha: 0.86,
                 bar_layout: BarLayout::Standard,
@@ -154,6 +168,8 @@ impl PresetId {
                 progress_px: 3.0,
                 sidebar: SidebarStyle::Glass,
                 cover_radius: 12,
+                title_px: 28.0,
+                artist_px: 17.0,
                 font: UiFontFamily::Inter,
                 ..ClassicPreset::base(Self::YtmRs)
             },
@@ -161,11 +177,18 @@ impl PresetId {
                 id: Self::Spicy,
                 accent: AccentMode::Fixed(Color32::WHITE),
                 bar_height: 84.0,
-                bar_alpha: 0.50,
+                bar_alpha: 0.35,
                 bar_border: true,
                 progress_color: Some(Color32::WHITE),
                 sidebar: SidebarStyle::Glass,
-                cover_controls: true,
+                sidebar_alpha: Some(0.35),
+                bg_saturation: 2.6,
+                page_dim: 0.65,
+                np_dim: 0.65,
+                title_align: TitleAlign::Center,
+                title_px: 33.0,
+                title_bold: true,
+                artist_px: 23.0,
                 card_radius: 10,
                 cover_radius: 12,
                 font: UiFontFamily::Inter,
@@ -176,6 +199,9 @@ impl PresetId {
                 accent: AccentMode::System,
                 solid_dark: Color32::from_rgb(0x20, 0x20, 0x20),
                 solid_light: Color32::from_rgb(0xF3, 0xF3, 0xF3),
+                page_bg: PageBg::Solid,
+                title_px: 28.0,
+                artist_px: 14.0,
                 bar_height: 80.0,
                 bar_border: true,
                 sidebar: SidebarStyle::Transparent,
@@ -196,6 +222,7 @@ impl PresetId {
                 sidebar: SidebarStyle::Glass,
                 cover_shape: CoverShape::SpinningRecord,
                 cover_brightness: 0.72,
+                show_title: false,
                 progress_color: Some(Color32::from_rgb(0xC4, 0xC4, 0xC4)),
                 font: UiFontFamily::Inter,
                 ..ClassicPreset::base(Self::SpinningRecord)
@@ -203,6 +230,7 @@ impl PresetId {
             Self::Minimal => ClassicPreset {
                 id: Self::Minimal,
                 accent: AccentMode::Fixed(Color32::WHITE),
+                page_bg: PageBg::Solid,
                 bar_height: 78.0,
                 play_button: PlayButtonStyle::Ghost,
                 chip_style: ChipStyle::Ghost,
@@ -225,6 +253,22 @@ pub enum AccentMode {
     Cover,
     Fixed(Color32),
     System,
+}
+
+/// Main-page backdrop policy (`ytm-rs` `page_bg`): `Same`/`Static` paint the blurred cover, `Solid` a flat surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PageBg {
+    #[default]
+    Same,
+    Static,
+    Solid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TitleAlign {
+    #[default]
+    Left,
+    Center,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -343,7 +387,23 @@ pub struct ClassicPreset {
     pub bar_border: bool,
     pub player_bar_floating: bool,
     pub bar_max_px: Option<f32>,
+    /// `[sides, bottom]` inset of the floating bar from the window edges.
     pub bar_margin: [f32; 2],
+    /// Floating-bar drop shadow `[dy, blur, alpha]`.
+    pub bar_shadow: Option<[f32; 3]>,
+    /// Drop the bar border while Now Playing is open.
+    pub bar_np_no_edge: bool,
+    pub sidebar_alpha: Option<f32>,
+    pub page_bg: PageBg,
+    pub bg_saturation: f32,
+    pub page_dim: f32,
+    pub np_dim: f32,
+    pub show_title: bool,
+    pub title_align: TitleAlign,
+    pub title_px: f32,
+    pub title_bold: bool,
+    pub artist_px: f32,
+    pub artist_alpha: Option<f32>,
     pub progress_placement: ProgressPlacement,
     pub progress_px: f32,
     pub progress_inset: f32,
@@ -361,10 +421,7 @@ pub struct ClassicPreset {
     pub cover_brightness: f32,
     /// Seconds per revolution of the mini vinyl disc peeking out of the bar thumbnail.
     pub disc_secs: Option<f32>,
-    /// Now Playing: large title + bare transport/progress right under the cover.
-    pub cover_controls: bool,
     pub cover_radius: u8,
-    pub np_title_glass_card: bool,
     pub card_radius: u8,
     pub thumb_radius: u8,
     pub chrome_radius: u8,
@@ -379,6 +436,11 @@ pub struct ClassicPreset {
 }
 
 impl ClassicPreset {
+    /// Whether main pages paint the blurred cover backdrop (`flat_bg` always wins).
+    pub const fn cover_on_pages(&self, flat_bg: bool) -> bool {
+        !flat_bg && !matches!(self.page_bg, PageBg::Solid)
+    }
+
     const fn base(id: PresetId) -> Self {
         Self {
             id,
@@ -396,6 +458,19 @@ impl ClassicPreset {
             player_bar_floating: false,
             bar_max_px: None,
             bar_margin: [0.0, 0.0],
+            bar_shadow: None,
+            bar_np_no_edge: false,
+            sidebar_alpha: None,
+            page_bg: PageBg::Same,
+            bg_saturation: 1.5,
+            page_dim: 0.72,
+            np_dim: 0.62,
+            show_title: true,
+            title_align: TitleAlign::Left,
+            title_px: 26.0,
+            title_bold: false,
+            artist_px: 16.0,
+            artist_alpha: None,
             progress_placement: ProgressPlacement::TopEdge,
             progress_px: 3.0,
             progress_inset: 0.0,
@@ -411,9 +486,7 @@ impl ClassicPreset {
             cover_shape: CoverShape::Rounded,
             cover_brightness: 1.0,
             disc_secs: None,
-            cover_controls: false,
             cover_radius: 12,
-            np_title_glass_card: false,
             card_radius: 8,
             thumb_radius: 5,
             chrome_radius: 12,
@@ -700,8 +773,12 @@ mod tests {
         assert_eq!(clarity.disc_secs, Some(10.0));
 
         let spicy = PresetId::Spicy.spec();
-        assert!(spicy.cover_controls && spicy.bar_border);
-        assert_eq!(spicy.bar_alpha, 0.50);
+        assert!(spicy.bar_border);
+        assert_eq!(spicy.bar_alpha, 0.35);
+        assert_eq!(spicy.title_px, 33.0);
+        assert_eq!(spicy.title_align, TitleAlign::Center);
+        assert!(spicy.show_title);
+        assert!(!PresetId::SpinningRecord.spec().show_title);
         assert_eq!(spicy.card_radius, 10);
 
         let fluent = PresetId::Fluent.spec();
@@ -818,5 +895,28 @@ mod tests {
             has_track: false,
             ..base
         }));
+    }
+
+    #[test]
+    fn page_bg_policy_and_floating_bar_geometry_match_ytm_rs_json() {
+        for id in [PresetId::YtmRs, PresetId::Spicy, PresetId::AppleMusicRefine, PresetId::Clarity, PresetId::SpinningRecord] {
+            assert!(id.spec().cover_on_pages(false), "{id:?}");
+            assert!(!id.spec().cover_on_pages(true), "{id:?} flat_bg");
+        }
+        for id in [PresetId::BetterYtm, PresetId::Fluent, PresetId::Minimal] {
+            assert!(!id.spec().cover_on_pages(false), "{id:?}");
+        }
+        assert_eq!(PresetId::Spicy.spec().bg_saturation, 2.6);
+        assert_eq!(PresetId::AppleMusicRefine.spec().page_bg, PageBg::Static);
+        let amr = PresetId::AppleMusicRefine.spec();
+        assert_eq!(amr.bar_margin, [14.0, 20.0]);
+        assert!(amr.bar_shadow.is_some());
+        assert_eq!(amr.title_px, 25.0);
+        assert_eq!(amr.artist_alpha, Some(0.75));
+        assert_eq!(PresetId::BetterYtm.spec().bar_margin, [16.0, 8.0]);
+        assert_eq!(PresetId::Clarity.spec().bar_margin, [16.0, 5.0]);
+        assert!(PresetId::BetterYtm.spec().bar_np_no_edge);
+        assert_eq!(PresetId::YtmRs.spec().title_px, 28.0);
+        assert_eq!(PresetId::Fluent.spec().artist_px, 14.0);
     }
 }

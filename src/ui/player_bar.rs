@@ -434,6 +434,17 @@ pub fn inline_center_stack(bar_w: f32, center_rect: Rect, frac: f32) -> (Rect, R
     (time_rect, seek_slot)
 }
 
+/// Subtle bar edge `(color, suppressed)`: `white(0.06)` Dark / `black(0.06)` Light, and no edge
+/// at all over Now Playing for presets with `bar_np_no_edge`.
+pub fn bar_edge(theme: &BongTheme, now_playing_open: bool) -> (Color32, bool) {
+    let col = if theme.is_light {
+        Color32::from_black_alpha(15)
+    } else {
+        Color32::from_white_alpha(15)
+    };
+    (col, theme.classic.bar_np_no_edge && now_playing_open)
+}
+
 /// Translucent or solid bar shading driven by active preset, `glass_on`, and `is_light`.
 pub fn player_bar_fill(theme: &BongTheme, np_t: f32) -> Color32 {
     if theme.preset == crate::ui::theme::ThemePreset::LinuxRice {
@@ -515,35 +526,37 @@ pub fn render_player_bar(
         theme.scaled_anim_secs(0.28),
     );
     if theme.classic.player_bar_floating {
-        ui.painter().add(
-            egui::epaint::Shadow {
-                offset: [0, 6],
-                blur: 20,
-                spread: 0,
-                color: Color32::from_black_alpha(if theme.is_light { 32 } else { 92 }),
-            }
-            .as_shape(bar_rect, bar_rounding),
-        );
+        // Multi-layer soft drop shadow; presets with `bar_shadow` get the stronger lift.
+        let [dy, blur, alpha] = theme.classic.bar_shadow.unwrap_or([6.0, 20.0, 0.36]);
+        let k = if theme.is_light { 0.35 } else { 1.0 };
+        for (f, a) in [(1.0_f32, 0.55_f32), (0.45, 0.45)] {
+            ui.painter().add(
+                egui::epaint::Shadow {
+                    offset: [0, (dy * f).round() as i8],
+                    blur: (blur * f).round().min(255.0) as u8,
+                    spread: 0,
+                    color: Color32::from_black_alpha((alpha * a * k * 255.0).round() as u8),
+                }
+                .as_shape(bar_rect, bar_rounding),
+            );
+        }
     }
     ui.painter()
         .rect_filled(bar_rect, bar_rounding, player_bar_fill(theme, np_t));
-    if theme.classic.player_bar_floating {
-        let border_col = if theme.is_light {
-            Color32::from_black_alpha(22)
-        } else {
-            Color32::from_white_alpha(20)
-        };
+    let (edge_col, no_edge) = bar_edge(theme, now_playing_open);
+    if no_edge {
+        // `bar_np_no_edge` over Now Playing: no outline.
+    } else if theme.classic.player_bar_floating {
         ui.painter().rect_stroke(
             bar_rect,
             bar_rounding,
-            Stroke::new(1.0_f32, border_col),
+            Stroke::new(1.0_f32, edge_col),
             egui::StrokeKind::Inside,
         );
     } else if theme.classic.bar_border {
-        let border_col = theme.on_surface.gamma_multiply(0.10);
         ui.painter().line_segment(
             [bar_rect.left_top(), bar_rect.right_top()],
-            Stroke::new(1.0_f32, border_col),
+            Stroke::new(1.0_f32, edge_col),
         );
     }
 
@@ -2027,7 +2040,7 @@ mod tests {
         let at_rect = compute_floating_bar_rect(screen, &PresetId::AppleMusicRefine.spec());
         assert!((at_rect.width() - 1200.0).abs() < 0.5);
         assert!((at_rect.center().x - 960.0).abs() < 0.5);
-        assert!((at_rect.bottom() - (1080.0 - 14.0)).abs() < 0.5);
+        assert!((at_rect.bottom() - (1080.0 - 20.0)).abs() < 0.5);
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

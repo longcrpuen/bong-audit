@@ -374,13 +374,14 @@ pub fn render_square_track_card(
                             art_corner,
                             Color32::from_rgba_unmultiplied(0, 0, 0, 92),
                         );
-                        let fab_center = if theme.classic.cover_controls {
-                            // Spicy: bare centered Play glyph, no accent FAB.
+                        // Spicy: bare centered Play glyph, no accent FAB.
+                        let bare_play = theme.classic.id == crate::ui::preset::PresetId::Spicy;
+                        let fab_center = if bare_play {
                             art_rect.center()
                         } else {
                             pos2(art_rect.right() - 22.0, art_rect.bottom() - 22.0)
                         };
-                        if theme.classic.cover_controls {
+                        if bare_play {
                             icons::paint_play_icon(ui.painter(), fab_center, 26.0, Color32::WHITE);
                         } else {
                             ui.painter().circle_filled(fab_center, 16.0, theme.primary);

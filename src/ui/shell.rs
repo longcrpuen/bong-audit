@@ -777,8 +777,8 @@ pub fn render_nav_rail(
                 .fill(sidebar_fill(theme))
                 .stroke(Stroke::NONE)
                 .inner_margin(Margin {
-                    left: 10,
-                    right: 10,
+                    left: 12,
+                    right: 12,
                     top: 0,
                     bottom: 12,
                 }),
@@ -790,7 +790,7 @@ pub fn render_nav_rail(
                 } else {
                     Color32::from_white_alpha(14)
                 };
-                let edge_x = (ui.max_rect().right() + 10.0).min(ctx.screen_rect().right());
+                let edge_x = (ui.max_rect().right() + 12.0).min(ctx.screen_rect().right());
                 ui.painter().line_segment(
                     [pos2(edge_x, ui.max_rect().top()), pos2(edge_x, ui.max_rect().bottom())],
                     Stroke::new(1.0_f32, hairline),
@@ -1114,7 +1114,8 @@ pub fn sidebar_fill(theme: &BongTheme) -> Color32 {
             } else if theme.is_light {
                 Color32::from_white_alpha(140)
             } else {
-                Color32::from_black_alpha(71)
+                let a = theme.classic.sidebar_alpha.map_or(71, |a| (a * 255.0).round() as u8);
+                Color32::from_black_alpha(a)
             }
         }
     }
@@ -1179,13 +1180,58 @@ fn paint_radial_drift_lobe(
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Paints either the flat/neutral preset surface or, when `theme.sync_page_bg` is enabled,
-/// the cover-accent ambient wash + optional pure-`egui::Mesh` Mesh Drift lobes on `Order::Background`.
+/// Readability scrim over the blurred cover: theme surface at `dim` alpha (modulated by `bg_brightness`).
+pub(crate) fn backdrop_scrim(theme: &BongTheme, dim: f32) -> Color32 {
+    let a = crate::ui::backdrop::scrim_alpha(dim, theme.bg_brightness);
+    let s = theme.surface;
+    Color32::from_rgba_unmultiplied(s.r(), s.g(), s.b(), (a * 255.0).round() as u8)
+}
+
+/// 3 soft cover-derived radial glows travelling `±16%` of the viewport (Mesh Drift).
+pub(crate) fn paint_drift_glows(
+    painter: &egui::Painter,
+    screen: Rect,
+    theme: &BongTheme,
+    wash: Color32,
+    drift_phase: f32,
+) {
+    let (hue, chroma, tone) = rgb_to_hct(wash.r(), wash.g(), wash.b());
+    let lobe_chroma = chroma.clamp(24.0, 66.0);
+    let lobe_tone = if theme.is_light {
+        tone.clamp(55.0, 74.0)
+    } else {
+        tone.clamp(42.0, 68.0)
+    };
+    let peak_alpha = if theme.is_light { 40 } else { 52 };
+    let lobes = [
+        (0.28_f32, 0.30_f32, 0.0_f32, 0.0_f32, 0.42_f32),
+        (0.74_f32, 0.26_f32, 2.1_f32, 26.0_f32, 0.38_f32),
+        (0.54_f32, 0.72_f32, 4.2_f32, -28.0_f32, 0.44_f32),
+    ];
+    for (bx, by, offset, hue_shift, radius_frac) in lobes {
+        let cx = screen.left() + screen.width() * (bx + 0.16 * (drift_phase + offset).sin());
+        let cy = screen.top()
+            + screen.height() * (by + 0.16 * (drift_phase * 0.78 + offset * 1.3).cos());
+        let c = hct_tone_color(hue + hue_shift, lobe_chroma, lobe_tone);
+        let lobe_col = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), peak_alpha);
+        paint_radial_drift_lobe(
+            painter,
+            pos2(cx, cy),
+            screen.width() * radius_frac,
+            screen.height() * radius_frac,
+            lobe_col,
+        );
+    }
+}
+
+/// Paints the flat preset surface, or the cached `32x32` blurred cover backdrop (`page_bg` policy)
+/// with optional Mesh Drift, on `Order::Background`.
 pub fn paint_ambient_backdrop_ex(
     ctx: &egui::Context,
     theme: &BongTheme,
     cover_accent: Option<Color32>,
     drift_phase: f32,
+    backdrop: Option<egui::TextureId>,
 ) {
     let screen = ctx.screen_rect();
     if screen.width() <= 1.0 || screen.height() <= 1.0 {
@@ -1201,6 +1247,18 @@ pub fn paint_ambient_backdrop_ex(
         return;
     }
     painter.rect_filled(screen, CornerRadius::ZERO, theme.surface);
+    let drifting = theme.anim_bg && theme.bg_speed > 0.0;
+    if let (true, Some(tex)) = (theme.classic.cover_on_pages(theme.flat_bg), backdrop) {
+        let uv = crate::ui::backdrop::drift_uv(drift_phase, theme.bg_speed, drifting);
+        let scrim = backdrop_scrim(theme, theme.classic.page_dim);
+        crate::ui::backdrop::paint_cover_backdrop(&painter, screen, tex, uv, scrim);
+        if drifting {
+            let raw = cover_accent.unwrap_or(theme.primary);
+            let wash = attenuate_wash_color(raw, theme.dim_bright, theme.bg_brightness, theme.is_light);
+            paint_drift_glows(&painter, screen, theme, wash, drift_phase);
+        }
+        return;
+    }
     if !theme.sync_page_bg || !theme.classic.ambient_cover_sync {
         return;
     }
@@ -1209,35 +1267,8 @@ pub fn paint_ambient_backdrop_ex(
     };
     let wash = attenuate_wash_color(raw_accent, theme.dim_bright, theme.bg_brightness, theme.is_light);
     painter.add(egui::Shape::mesh(ambient_wash_mesh(screen, wash)));
-
-    if theme.anim_bg && theme.bg_speed > 0.0 {
-        let (hue, chroma, tone) = rgb_to_hct(wash.r(), wash.g(), wash.b());
-        let lobe_chroma = chroma.clamp(24.0, 66.0);
-        let lobe_tone = if theme.is_light {
-            tone.clamp(55.0, 74.0)
-        } else {
-            tone.clamp(42.0, 68.0)
-        };
-        let peak_alpha = if theme.is_light { 20 } else { 26 };
-        let lobes = [
-            (0.28_f32, 0.30_f32, 0.0_f32, 0.0_f32, 0.42_f32),
-            (0.74_f32, 0.26_f32, 2.1_f32, 26.0_f32, 0.38_f32),
-            (0.54_f32, 0.72_f32, 4.2_f32, -28.0_f32, 0.44_f32),
-        ];
-        for (bx, by, offset, hue_shift, radius_frac) in lobes {
-            let cx = screen.left() + screen.width() * (bx + 0.09 * (drift_phase + offset).sin());
-            let cy = screen.top()
-                + screen.height() * (by + 0.08 * (drift_phase * 0.78 + offset * 1.3).cos());
-            let c = hct_tone_color(hue + hue_shift, lobe_chroma, lobe_tone);
-            let lobe_col = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), peak_alpha);
-            paint_radial_drift_lobe(
-                &painter,
-                pos2(cx, cy),
-                screen.width() * radius_frac,
-                screen.height() * radius_frac,
-                lobe_col,
-            );
-        }
+    if drifting {
+        paint_drift_glows(&painter, screen, theme, wash, drift_phase);
     }
 }
 
@@ -1791,6 +1822,43 @@ mod tests {
                     if t.galley.job.text == "Trang chủ" && t.galley.job.sections.iter().all(|s| s.format.color == ink))
             });
             assert!(ink_ok, "inverse ink missing (light={light})");
+        }
+    }
+
+    #[test]
+    fn nav_rows_span_full_inner_sidebar_width_in_every_preset() {
+        use crate::ui::preset::{AppearanceConfig, PresetId};
+        for preset in PresetId::ALL {
+            for dest in [NavDestination::Home, NavDestination::Settings] {
+                let theme = BongTheme::from_appearance(
+                    &AppearanceConfig { preset, ..Default::default() },
+                    None,
+                    Color32::WHITE,
+                    false,
+                );
+                let ctx = egui::Context::default();
+                crate::ui::theme::configure_vietnamese_fonts(&ctx);
+                theme.apply(&ctx);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 720.0));
+                let mut rail_expanded = true;
+                let mut active = dest;
+                let mut mascot_slots = MascotSlots::default();
+                let mut actions = WindowActions::default();
+                let out = ctx.run(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ctx| {
+                        let _ = render_nav_rail(ctx, &theme, 200.0, &mut rail_expanded, &mut active, &mut mascot_slots, &mut actions);
+                        egui::CentralPanel::default().show(ctx, |_| {});
+                    },
+                );
+                let row = out.shapes.iter().find_map(|cs| match &cs.shape {
+                    egui::Shape::Rect(r) if (r.rect.height() - NAV_ITEM_H).abs() < 0.5 => Some(r.rect),
+                    _ => None,
+                });
+                let row = row.unwrap_or_else(|| panic!("{preset:?} {dest:?} active row"));
+                assert!((row.width() - 176.0).abs() <= 1.0, "{preset:?} {dest:?}: {}", row.width());
+                assert!((row.left() - 12.0).abs() <= 1.0, "{preset:?} {dest:?} left {}", row.left());
+            }
         }
     }
 }

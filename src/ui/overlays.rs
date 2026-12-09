@@ -5,14 +5,14 @@ use bong::audio::AudioState;
 use bong::models::Track;
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Mesh, Order, Pos2,
-    Rect, RichText, Sense, Shape, Stroke, StrokeKind, UiBuilder, Vec2, pos2, vec2,
+    Rect, RichText, Sense, Shape, Stroke, UiBuilder, Vec2, pos2, vec2,
 };
 
 use crate::ui::WindowActions;
 use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb};
 use crate::ui::format_duration_ms;
 use crate::ui::icons::{self, HeartAction};
-use crate::ui::preset::CoverShape;
+use crate::ui::preset::{CoverShape, TitleAlign};
 use crate::ui::shell::{
     CLASSIC_BTN_W, NOTCH_HEIGHT, NOTCH_TOTAL_W, TOP_BAR_HEIGHT, handle_drag_response, lerp_color,
     paint_start_notch,
@@ -343,8 +343,9 @@ pub fn queue_drawer_ease(raw_t: f32, opening: bool) -> f32 {
     }
 }
 
-/// Theme-derived `(fill, left_border)` for the Queue Drawer in both Dark and Light modes.
-pub fn queue_drawer_surface(theme: &BongTheme, is_floating: bool) -> (Color32, Color32) {
+/// Theme-derived `(fill, border)` for the Queue Drawer. The border is always `Stroke::NONE`:
+/// the drawer is separated by tonal contrast and a soft left drop shadow only.
+pub fn queue_drawer_surface(theme: &BongTheme, is_floating: bool) -> (Color32, Stroke) {
     let base = theme.surface_elevated();
     if theme.is_light {
         let fill = if is_floating && theme.glass_on {
@@ -352,7 +353,7 @@ pub fn queue_drawer_surface(theme: &BongTheme, is_floating: bool) -> (Color32, C
         } else {
             base
         };
-        (fill, Color32::from_black_alpha(20))
+        (fill, Stroke::NONE)
     } else {
         let fill = if theme.glass_on {
             let a = if is_floating { 232 } else { 219 }; // ~0.86 in docked Dark + glass
@@ -360,8 +361,32 @@ pub fn queue_drawer_surface(theme: &BongTheme, is_floating: bool) -> (Color32, C
         } else {
             base
         };
-        (fill, Color32::from_white_alpha(20))
+        (fill, Stroke::NONE)
     }
+}
+
+/// Soft multi-stop drop shadow cast to the left of the drawer (`rect.left()`), no hard edge.
+fn paint_queue_left_shadow(ctx: &egui::Context, theme: &BongTheme, rect: Rect) {
+    const W: f32 = 28.0;
+    let peak = if theme.is_light { 0.10 } else { 0.38 };
+    let stops = [(0.0_f32, 0.0_f32), (0.45, 0.16), (0.78, 0.50), (1.0, 1.0)];
+    let mut mesh = Mesh::default();
+    for (t, k) in stops {
+        let x = rect.left() - W + W * t;
+        let c = Color32::from_black_alpha((peak * k * 255.0).round() as u8);
+        mesh.colored_vertex(pos2(x, rect.top()), c);
+        mesh.colored_vertex(pos2(x, rect.bottom()), c);
+    }
+    for i in 0..(stops.len() as u32 - 1) {
+        let b = i * 2;
+        mesh.add_triangle(b, b + 1, b + 2);
+        mesh.add_triangle(b + 1, b + 3, b + 2);
+    }
+    ctx.layer_painter(egui::LayerId::new(
+        Order::Foreground,
+        egui::Id::new("bong_queue_left_shadow"),
+    ))
+    .add(Shape::mesh(mesh));
 }
 
 /// Renders the `0.30s` ease-out animated full-height (`y = 0.0`) right Side Queue Drawer (`ytm-rs` parity):
@@ -399,7 +424,7 @@ pub fn render_queue_drawer(
     let docked = screen.width() >= QUEUE_DRAWER_DOCK_MIN_W;
 
     if docked {
-        let (base_drawer, border_col) = queue_drawer_surface(theme, false);
+        let (base_drawer, _) = queue_drawer_surface(theme, false);
         let docked_fill = if theme.preset == ThemePreset::LinuxRice {
             theme.panel_fill(base_drawer)
         } else {
@@ -418,10 +443,7 @@ pub fn render_queue_drawer(
             .show(ctx, |ui| {
                 let clip_rect = ui.max_rect();
                 ui.set_clip_rect(clip_rect);
-                ui.painter().line_segment(
-                    [clip_rect.left_top(), clip_rect.left_bottom()],
-                    Stroke::new(1.0_f32, border_col),
-                );
+                paint_queue_left_shadow(ctx, theme, clip_rect);
                 let full_rect =
                     Rect::from_min_size(clip_rect.min, vec2(drawer_w, clip_rect.height()));
                 render_queue_drawer_contents(
@@ -463,7 +485,7 @@ pub fn render_queue_drawer(
                 });
         }
 
-        let (floating_fill, border_col) = queue_drawer_surface(theme, true);
+        let (floating_fill, _) = queue_drawer_surface(theme, true);
         egui::Area::new(egui::Id::new("bong_queue_drawer_overlay"))
             .order(Order::Foreground)
             .movable(false)
@@ -476,10 +498,7 @@ pub fn render_queue_drawer(
                     ui.allocate_exact_size(vec2(drawer_w, drawer_h), Sense::click());
                 ui.painter()
                     .rect_filled(panel_rect, CornerRadius::ZERO, floating_fill);
-                ui.painter().line_segment(
-                    [panel_rect.left_top(), panel_rect.left_bottom()],
-                    Stroke::new(1.0_f32, border_col),
-                );
+                paint_queue_left_shadow(ctx, theme, panel_rect);
                 render_queue_drawer_contents(
                     ui,
                     theme,
@@ -913,6 +932,7 @@ pub fn render_now_playing_overlay(
         transition,
         win_actions,
         0.0,
+        0.0,
     )
 }
 
@@ -929,6 +949,7 @@ pub fn render_now_playing_overlay_with_vinyl(
     transition: &mut NowPlayingTransition,
     win_actions: &mut WindowActions,
     vinyl_angle_rad: f32,
+    bg_phase: f32,
 ) -> (ViewsActions, bool, bool) {
     let display_track = state
         .active_track
@@ -983,6 +1004,11 @@ pub fn render_now_playing_overlay_with_vinyl(
 
     let now_secs = ctx.input(|i| i.time);
     let cur_tex = cur_url.and_then(|u| artwork.get_or_request(ctx, u));
+    let backdrop_tex = if theme.flat_bg {
+        None
+    } else {
+        artwork.backdrop_texture(ctx, cur_url, theme.classic.bg_saturation)
+    };
     let target_accent = cur_url
         .and_then(|u| artwork.accent_color(u))
         .unwrap_or(theme.primary);
@@ -1050,7 +1076,22 @@ pub fn render_now_playing_overlay_with_vinyl(
             let painter = ui.painter();
             let backdrop = np_backdrop_rect(panel_rect, player_bar_h);
             painter.rect_filled(backdrop, CornerRadius::ZERO, base_fill);
-            if !theme.flat_bg && theme.classic.ambient_cover_sync {
+            if let (false, Some(tex)) = (theme.flat_bg, backdrop_tex) {
+                let drifting = theme.anim_bg && theme.bg_speed > 0.0;
+                let uv = crate::ui::backdrop::drift_uv(bg_phase, theme.bg_speed, drifting);
+                let scrim = crate::ui::shell::backdrop_scrim(theme, theme.classic.np_dim);
+                crate::ui::backdrop::paint_cover_backdrop(painter, backdrop, tex, uv, scrim);
+                if drifting {
+                    let wash = attenuate_wash_color(
+                        accent,
+                        theme.dim_bright,
+                        theme.bg_brightness,
+                        theme.is_light,
+                    );
+                    let glows = painter.with_clip_rect(backdrop);
+                    crate::ui::shell::paint_drift_glows(&glows, backdrop, theme, wash, bg_phase);
+                }
+            } else if !theme.flat_bg && theme.classic.ambient_cover_sync {
                 let wash = attenuate_wash_color(
                     accent,
                     theme.dim_bright,
@@ -1366,21 +1407,23 @@ fn render_now_playing_stage(
     ui.add_space(18.0);
 
     if let Some(track) = state.active_track.as_ref() {
-        let max_text_w = (art_dim + 48.0).min((stage_w - 24.0).max(200.0));
-        render_now_playing_title_and_artist(
-            ui,
-            theme,
-            &track.title,
-            &track.artist,
-            &track.permalink_url,
-            max_text_w,
-            actions,
-            close_requested,
-        );
-
-        if theme.classic.cover_controls {
-            ui.add_space(12.0);
-            render_cover_controls(ui, theme, state, max_text_w, actions);
+        let left_title = theme.classic.title_align == TitleAlign::Left;
+        let max_text_w = if left_title {
+            art_dim
+        } else {
+            (art_dim + 48.0).min((stage_w - 24.0).max(200.0))
+        };
+        if theme.classic.show_title {
+            render_now_playing_title_and_artist(
+                ui,
+                theme,
+                &track.title,
+                &track.artist,
+                &track.permalink_url,
+                max_text_w,
+                actions,
+                close_requested,
+            );
         }
 
         ui.add_space(16.0);
@@ -1473,17 +1516,23 @@ fn render_now_playing_stage(
             },
         );
     } else if let Some(loading) = state.loading_track.as_ref() {
-        let max_text_w = (art_dim + 48.0).min((stage_w - 24.0).max(200.0));
-        render_now_playing_title_and_artist(
-            ui,
-            theme,
-            &loading.title,
-            &loading.artist,
-            &loading.permalink_url,
-            max_text_w,
-            actions,
-            close_requested,
-        );
+        let max_text_w = if theme.classic.title_align == TitleAlign::Left {
+            art_dim
+        } else {
+            (art_dim + 48.0).min((stage_w - 24.0).max(200.0))
+        };
+        if theme.classic.show_title {
+            render_now_playing_title_and_artist(
+                ui,
+                theme,
+                &loading.title,
+                &loading.artist,
+                &loading.permalink_url,
+                max_text_w,
+                actions,
+                close_requested,
+            );
+        }
     } else {
         ui.label(
             RichText::new("Chưa có bài hát đang phát")
@@ -1507,15 +1556,16 @@ fn render_now_playing_title_and_artist(
     actions: &mut ViewsActions,
     close_requested: &mut bool,
 ) {
-    let title_px = if theme.classic.cover_controls { 33.0_f32 } else { 22.0_f32 };
-    let artist_px = if theme.classic.cover_controls { 23.0_f32 } else { 14.5_f32 };
-    let title_font = if theme.classic.cover_controls {
+    let center = theme.classic.title_align == TitleAlign::Center;
+    let title_px = theme.classic.title_px;
+    let artist_px = theme.classic.artist_px;
+    let title_font = if theme.classic.title_bold {
         bold(title_px)
     } else {
         semibold(title_px)
     };
     let mut title_job = egui::text::LayoutJob {
-        halign: Align::Center,
+        halign: if center { Align::Center } else { Align::LEFT },
         wrap: egui::text::TextWrapping {
             max_width: max_text_w,
             max_rows: 2,
@@ -1535,10 +1585,14 @@ fn render_now_playing_title_and_artist(
     );
     let title_galley = ui.painter().layout_job(title_job);
 
+    let artist_base = theme
+        .classic
+        .artist_alpha
+        .map_or(theme.on_surface_variant, |a| theme.on_surface.gamma_multiply(a));
     let mut artist_job = egui::text::LayoutJob::simple_singleline(
         artist.to_owned(),
         regular(artist_px),
-        theme.on_surface_variant,
+        artist_base,
     );
     artist_job.wrap = egui::text::TextWrapping {
         max_width: max_text_w,
@@ -1555,41 +1609,21 @@ fn render_now_playing_title_and_artist(
     };
     let artist_h = artist_galley.size().y.max(artist_px + 2.5);
     let block_h = artist_offset_y + artist_h;
-    let pad_x = if theme.classic.np_title_glass_card { 16.0 } else { 0.0 };
-    let pad_y = if theme.classic.np_title_glass_card { 12.0 } else { 0.0 };
-    let (outer_rect, _) = ui.allocate_exact_size(
-        vec2(max_text_w + pad_x * 2.0, block_h + pad_y * 2.0),
-        Sense::empty(),
-    );
-    if theme.classic.np_title_glass_card {
-        let (card_fill, card_stroke) = if theme.is_light {
-            (Color32::from_black_alpha(13), Color32::from_black_alpha(31))
-        } else {
-            (Color32::from_white_alpha(13), Color32::from_white_alpha(31))
-        };
-        ui.painter().rect(
-            outer_rect,
-            CornerRadius::same(20),
-            card_fill,
-            Stroke::new(1.0_f32, card_stroke),
-            StrokeKind::Inside,
-        );
-    }
-    let block_rect = outer_rect.shrink2(vec2(pad_x, pad_y));
+    let (block_rect, _) = ui.allocate_exact_size(vec2(max_text_w, block_h), Sense::empty());
 
-    // `halign = Align::Center` anchors centered rows around `pos.x = block_rect.center().x`.
-    ui.painter().galley(
-        pos2(block_rect.center().x, block_rect.top()),
-        title_galley,
-        theme.on_surface,
-    );
+    // `halign = Center` anchors rows around `pos.x`; `Left` anchors at the block's left edge.
+    let title_x = if center { block_rect.center().x } else { block_rect.left() };
+    ui.painter()
+        .galley(pos2(title_x, block_rect.top()), title_galley, theme.on_surface);
 
     let artist_w = artist_galley.size().x.min(max_text_w).max(1.0);
+    let artist_left = if center {
+        block_rect.center().x - artist_w * 0.5
+    } else {
+        block_rect.left()
+    };
     let artist_rect = Rect::from_min_size(
-        pos2(
-            block_rect.center().x - artist_w * 0.5,
-            block_rect.top() + artist_offset_y,
-        ),
+        pos2(artist_left, block_rect.top() + artist_offset_y),
         vec2(artist_w, artist_h),
     );
     let artist_resp = ui.interact(
@@ -1604,7 +1638,7 @@ fn render_now_playing_title_and_artist(
     let artist_fg = if artist_hovered {
         theme.on_surface
     } else {
-        theme.on_surface_variant
+        artist_base
     };
     ui.painter().galley(
         pos2(
@@ -1625,73 +1659,6 @@ fn render_now_playing_title_and_artist(
         actions.open_artist_by_name = Some((artist.to_owned(), permalink_url.to_owned()));
         *close_requested = true;
     }
-}
-
-/// Spicy-style bare Prev/Play/Next + inline progress bar placed right under the cover column.
-fn render_cover_controls(
-    ui: &mut egui::Ui,
-    theme: &BongTheme,
-    state: &AudioState,
-    width: f32,
-    actions: &mut ViewsActions,
-) {
-    let btn = 40.0_f32;
-    let (row, _) = ui.allocate_exact_size(vec2(width, btn), Sense::empty());
-    let cx = row.center().x;
-    for (i, kind) in [-1_i32, 0, 1].into_iter().enumerate() {
-        let rect = Rect::from_center_size(pos2(cx + kind as f32 * 56.0, row.center().y), vec2(btn, btn));
-        let resp = ui.interact(rect, ui.id().with(("np_cover_ctl", i)), Sense::click());
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        let fg = if resp.hovered() {
-            theme.on_surface
-        } else {
-            theme.on_surface.gamma_multiply(0.85)
-        };
-        let c = rect.center();
-        let p = ui.painter();
-        match kind {
-            0 if state.is_playing => icons::paint_pause_icon(p, c, 26.0, fg),
-            0 => icons::paint_play_icon(p, c, 26.0, fg),
-            _ => {
-                let s = kind as f32;
-                let tri = vec![
-                    c + vec2(s * 8.0, 0.0),
-                    c + vec2(-s * 4.0, -8.0),
-                    c + vec2(-s * 4.0, 8.0),
-                ];
-                p.add(Shape::convex_polygon(tri, fg, Stroke::NONE));
-                p.line_segment(
-                    [c + vec2(s * 9.0, -8.0), c + vec2(s * 9.0, 8.0)],
-                    Stroke::new(2.0_f32, fg),
-                );
-            }
-        }
-        if resp.clicked() {
-            match kind {
-                -1 => actions.prev = true,
-                0 => actions.toggle_pause = true,
-                _ => actions.next = true,
-            }
-        }
-    }
-
-    ui.add_space(6.0);
-    let (bar, _) = ui.allocate_exact_size(vec2(width, 4.0), Sense::empty());
-    let frac = if state.duration_ms > 0 {
-        (state.position_ms as f32 / state.duration_ms as f32).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let r = CornerRadius::same(2);
-    ui.painter().rect_filled(bar, r, Color32::from_white_alpha(38));
-    let fill = Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height()));
-    ui.painter().rect_filled(
-        fill,
-        r,
-        theme.classic.progress_color.unwrap_or(theme.primary),
-    );
 }
 
 fn paint_vinyl_disc(
@@ -2934,7 +2901,7 @@ mod tests {
         );
         let (dark_fill, dark_border) = queue_drawer_surface(&dark, false);
         assert_eq!(dark_fill.a(), 219);
-        assert_eq!(dark_border, Color32::from_white_alpha(20));
+        assert_eq!(dark_border, Stroke::NONE);
 
         let light = BongTheme::from_appearance(
             &AppearanceConfig {
@@ -2948,6 +2915,82 @@ mod tests {
         );
         let (light_fill, light_border) = queue_drawer_surface(&light, false);
         assert_eq!(light_fill, light.surface_elevated());
-        assert_eq!(light_border, Color32::from_black_alpha(20));
+        assert_eq!(light_border, Stroke::NONE);
+    }
+
+    #[test]
+    fn np_titles_follow_preset_spec_without_card_or_cover_controls() {
+        use crate::ui::preset::{AppearanceConfig, PresetId};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        for preset in PresetId::ALL {
+            let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+            let ctx = egui::Context::default();
+            crate::ui::theme::configure_vietnamese_fonts(&ctx);
+            let theme = BongTheme::from_appearance(
+                &AppearanceConfig { preset, ..Default::default() },
+                None,
+                Color32::WHITE,
+                false,
+            );
+            theme.apply(&ctx);
+            let url = "https://i1.sndcdn.com/artworks-np-title-test-large.jpg";
+            artwork.insert_image(&ctx, url.into(), egui::ColorImage::new([8, 8], Color32::from_rgb(180, 90, 60)));
+            let mut track = sample_track(77);
+            track.artwork_url = Some(url.into());
+            let state = AudioState {
+                is_playing: false,
+                is_buffering: false,
+                is_crossfading: false,
+                next_ready: false,
+                position_ms: 0,
+                duration_ms: 180_000,
+                active_track: Some(track),
+                loading_track: None,
+                queue: vec![sample_track(77)],
+                queue_index: Some(0),
+                crossfade_ms: 0,
+                crossfade_style: bong::models::CrossfadeStyle::Smooth,
+                repeat_mode: bong::models::RepeatMode::Off,
+                shuffle_enabled: false,
+                volume: 1.0,
+                auto_radio_enabled: true,
+                generation_id: 1,
+                confirmed_generation_id: 1,
+                active_voices: 0,
+                last_error: None,
+            };
+            let liked = HashSet::new();
+            let mut transition = NowPlayingTransition::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+            let mut out = egui::FullOutput::default();
+            for step in [0.0, 0.60, 0.65] {
+                out = ctx.run(
+                    egui::RawInput { screen_rect: Some(screen), time: Some(step), ..Default::default() },
+                    |ctx| {
+                        let mut win = WindowActions::default();
+                        let _ = render_now_playing_overlay(
+                            ctx, &theme, &state, &liked, &mut artwork, true, false, 72.0,
+                            &mut transition, &mut win,
+                        );
+                    },
+                );
+            }
+            let has_title = out.shapes.iter().any(|cs| {
+                matches!(&cs.shape, Shape::Text(t) if t.galley.job.text == "Track 77")
+            });
+            assert_eq!(has_title, theme.classic.show_title, "{preset:?} title visibility");
+            for cs in &out.shapes {
+                if let Shape::Rect(r) = &cs.shape {
+                    let card = r.corner_radius == CornerRadius::same(20)
+                        && r.fill == Color32::from_white_alpha(13);
+                    assert!(!card, "{preset:?} gray title card");
+                    let inline_bar = r.rect.height() == 4.0 && r.rect.width() > 100.0;
+                    assert!(!inline_bar, "{preset:?} inline cover progress bar");
+                }
+            }
+        }
     }
 }

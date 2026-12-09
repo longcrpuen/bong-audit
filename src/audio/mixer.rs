@@ -913,7 +913,7 @@ impl MultiVoiceMixer {
         initial_volume: f32,
     ) -> Self {
         let rate = sample_rate.max(1);
-        let vol = initial_volume.clamp(0.0, 1.0);
+        let vol = volume_to_gain(initial_volume);
         // 5 ms full-scale volume slew avoids zipper noise when dragging volume sliders.
         let slew_frames = ((rate as f32) * 0.005).max(1.0);
         let pause_fade_ms = PAUSE_FADE_MS.max(PAUSE_FADE_FLOOR_MS);
@@ -1087,7 +1087,7 @@ impl MultiVoiceMixer {
                     self.paused_target = paused;
                 }
                 MixerCmd::SetVolume(vol) => {
-                    self.target_volume = vol.clamp(0.0, 1.0);
+                    self.target_volume = volume_to_gain(vol);
                 }
                 MixerCmd::StopAll { fade_out_ms } => {
                     let fade_frames = self.ms_to_frames(fade_out_ms);
@@ -1195,8 +1195,24 @@ impl MultiVoiceMixer {
     }
 }
 
+/// Perceptual cubic volume curve (`ytm-rs` parity): UI slider stays linear, gain is `v³`.
+pub fn volume_to_gain(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.005 { 0.0 } else { v.powi(3) }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn volume_curve_is_perceptual_cubic() {
+        use super::volume_to_gain;
+        assert_eq!(volume_to_gain(0.0), 0.0);
+        assert_eq!(volume_to_gain(0.005), 0.0);
+        assert!((volume_to_gain(0.5) - 0.125).abs() < 1e-6);
+        assert_eq!(volume_to_gain(1.0), 1.0);
+        assert_eq!(volume_to_gain(2.0), 1.0);
+    }
+
     use super::*;
     use ringbuf::HeapRb;
     use ringbuf::traits::{Producer, Split};
