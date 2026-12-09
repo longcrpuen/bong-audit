@@ -1,0 +1,168 @@
+use std::time::Instant;
+
+use egui::{
+    Align, Align2, CornerRadius, CursorIcon, Frame, Layout, Order, Sense, Stroke, UiBuilder, Vec2,
+    pos2, vec2,
+};
+
+use crate::ui::classic::icons;
+use crate::ui::classic::theme::BongTheme;
+use crate::ui::color::unorm_ink;
+use crate::ui::fonts::{medium, semibold};
+use crate::ui::state::{ToastState, ToastUndoAction};
+
+/// Renders the bottom floating snackbar toast with optional `"Hoàn tác"` undo button.
+pub fn render_toast(
+    ctx: &egui::Context,
+    theme: &BongTheme,
+    toast: &mut ToastState,
+    player_bar_h: f32,
+    now: Instant,
+) -> Option<ToastUndoAction> {
+    if !toast.is_visible(now) {
+        toast.clear();
+        return None;
+    }
+
+    let Some(msg) = toast.message.clone() else {
+        toast.clear();
+        return None;
+    };
+    let has_undo = toast.undo.is_some();
+    let mut triggered_undo: Option<ToastUndoAction> = None;
+    let mut dismiss = false;
+
+    let screen = ctx.screen_rect();
+    let max_toast_w = (screen.width() * 0.55)
+        .clamp(280.0, 520.0)
+        .min((screen.width() - 24.0).max(160.0));
+
+    let undo_galley = has_undo.then(|| {
+        ctx.fonts(|f| {
+            f.layout_no_wrap(
+                "Hoàn tác".to_string(),
+                semibold(12.5),
+                theme.on_primary_container,
+            )
+        })
+    });
+    let undo_btn_size = undo_galley.as_ref().map_or(Vec2::ZERO, |g| {
+        vec2(
+            g.size().x.ceil() + 18.0,
+            (g.size().y.ceil() + 10.0).max(24.0),
+        )
+    });
+    let close_btn_w = 24.0_f32;
+    let pad_x = 14.0_f32;
+    let pad_y = 8.0_f32;
+    let gap = 10.0_f32;
+    let chrome_w = pad_x * 2.0
+        + gap
+        + close_btn_w
+        + if has_undo { gap + undo_btn_size.x } else { 0.0 };
+    let max_msg_w = (max_toast_w - chrome_w).max(48.0);
+
+    let mut msg_job = egui::text::LayoutJob::simple_singleline(msg, medium(13.0), theme.on_surface);
+    msg_job.wrap = egui::text::TextWrapping {
+        max_width: max_msg_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let msg_galley = ctx.fonts(|f| f.layout_job(msg_job));
+    let msg_w = msg_galley.size().x.ceil().min(max_msg_w);
+    let inner_h = msg_galley.size().y.ceil().max(24.0).max(undo_btn_size.y);
+    let toast_size = vec2(
+        (msg_w + chrome_w).min(max_toast_w),
+        inner_h + pad_y * 2.0,
+    );
+    let anchor_pos = pos2(screen.center().x, screen.bottom() - player_bar_h - 16.0);
+    let toast_rect = Align2::CENTER_BOTTOM.anchor_size(anchor_pos, toast_size);
+
+    let toast_painter = ctx.layer_painter(egui::LayerId::new(
+        Order::Foreground,
+        egui::Id::new("bong_toast_snackbar_gfx"),
+    ));
+    egui::Area::new(egui::Id::new("bong_toast_snackbar"))
+        .order(Order::Foreground)
+        .movable(false)
+        .constrain(false)
+        .fixed_pos(toast_rect.min)
+        .default_size(toast_size)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(toast_size, Sense::hover());
+            let rounding = CornerRadius::same(14);
+            toast_painter.rect_filled(rect, rounding, theme.menu_fill());
+
+            let content_rect = rect.shrink2(vec2(pad_x, pad_y));
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(content_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    let text_pos = pos2(
+                        content_rect.left(),
+                        content_rect.center().y - msg_galley.size().y * 0.5,
+                    );
+                    let (msg_slot, _) =
+                        ui.allocate_exact_size(vec2(msg_w, inner_h), Sense::empty());
+                    let _ = msg_slot;
+                    toast_painter.galley(text_pos, msg_galley, theme.on_surface);
+
+                    if let Some(galley) = undo_galley {
+                        let (btn_rect, btn_resp) =
+                            ui.allocate_exact_size(undo_btn_size, Sense::click());
+                        let hovered = btn_resp.hovered();
+                        if hovered {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        let bg = if hovered {
+                            theme.primary_container.linear_multiply(1.12)
+                        } else {
+                            theme.primary_container
+                        };
+                        toast_painter.rect_filled(btn_rect, CornerRadius::same(12), bg);
+                        toast_painter.galley(
+                            btn_rect.center() - galley.size() * 0.5,
+                            galley,
+                            theme.on_primary_container,
+                        );
+                        if btn_resp.clicked() {
+                            triggered_undo = toast.undo.clone();
+                            dismiss = true;
+                        }
+                    }
+
+                    let (close_rect, close_resp) =
+                        ui.allocate_exact_size(vec2(close_btn_w, 24.0), Sense::click());
+                    let close_hovered = close_resp.hovered();
+                    if close_hovered {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        toast_painter.circle_filled(
+                            close_rect.center(),
+                            12.0,
+                            unorm_ink(theme.is_light, 0.10),
+                        );
+                    }
+                    let close_fg = if close_hovered {
+                        theme.on_surface
+                    } else {
+                        theme.on_surface_variant
+                    };
+                    icons::paint_close_icon(&toast_painter, close_rect.center(), 10.0, close_fg);
+                    if close_resp.clicked() {
+                        dismiss = true;
+                    }
+                },
+            );
+        });
+
+    let _ = Frame::NONE;
+    let _ = Stroke::NONE;
+
+    if dismiss {
+        toast.clear();
+    }
+    triggered_undo
+}

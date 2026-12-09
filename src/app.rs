@@ -17,59 +17,24 @@ use souvlaki::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::ui::arrive;
 use crate::ui::artwork::ArtworkCache;
-use crate::ui::overlays::{
-    NowPlayingTransition, ToastState, ToastUndoAction, render_now_playing_overlay_with_vinyl,
-    render_queue_drawer, render_toast,
+#[cfg(test)]
+use crate::ui::classic::theme::BongTheme;
+use crate::ui::classic::theme::ThemePreset;
+use crate::ui::classic::widgets::close_active_row_menu;
+use crate::ui::classic::{ClassicFrameInput, ClassicShell, arrive};
+use crate::ui::state::{
+    ArtistPageState, ExploreState, LibrarySubTab, NavDestination, PlayerBarActions,
+    SEARCH_DEBOUNCE_MS, SearchDetailView, SearchState, ToastUndoAction, ViewsActions,
+    WindowActions, looks_like_soundcloud_url,
 };
-use crate::ui::player_bar::{
-    PlayerBarActions, SeekLatchState, compute_floating_bar_rect, render_player_bar,
-};
-use crate::ui::preset::{
-    AppearanceConfig, BgAnimGuardInput, CoverShape, read_windows_accent_color,
-    read_windows_apps_use_light_theme, should_animate_bg,
-};
-use crate::ui::search_bar::{
-    SEARCH_DEBOUNCE_MS, SearchBarAction, SearchBarState, looks_like_soundcloud_url,
-};
-use crate::ui::settings_view::render_settings_view;
-use crate::ui::shell::{
-    TOP_BAR_HEIGHT, TOP_FADE_BAND_H, handle_edge_resize_hit_targets,
-    render_floating_search_header, render_nav_rail, render_window_controls, top_fade_alpha,
-    top_fade_band_mesh,
-};
-use crate::ui::theme::{BongTheme, ThemePreset, WallpaperBackdrop, install_fonts};
-use crate::ui::views::{
-    ArtistPageState, ExploreState, SearchDetailView, SearchState, ViewsActions,
-    render_artist_view, render_explore_view, render_home_view, render_library_view,
-    render_search_view,
-};
-use crate::ui::{LibrarySubTab, MascotSlots, NavDestination, WindowActions};
+use crate::ui::wallpaper::WallpaperBackdrop;
+use crate::ui::UiShell;
 
 const SHORTCUT_SEEK_STEP_MS: u64 = 5_000;
 const SHORTCUT_VOLUME_STEP: f32 = 0.05;
 const KEY_SEEK_COALESCE_WINDOW: Duration = Duration::from_millis(80);
 const AUTOCOMPLETE_LIMIT: usize = 7;
-const RAIL_ANIM_SECS: f32 = 0.18;
-const RAIL_COLLAPSED_W: f32 = 64.0;
-const RAIL_EXPANDED_W: f32 = 200.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DetailKindKey {
-    None,
-    Artist(u64),
-    Playlist(u64),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ViewKey {
-    nav: NavDestination,
-    library_subtab: LibrarySubTab,
-    explore_vibe: &'static str,
-    detail: DetailKindKey,
-    search_gen: u64,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SmtcPlaybackStatus {
@@ -153,39 +118,13 @@ pub struct BongApp {
     db: Db,
     sc: ScClient,
     engine: AudioEngine,
-    pub theme: BongTheme,
-    pub appearance: AppearanceConfig,
-    config_path: Option<PathBuf>,
-    sys_accent: egui::Color32,
-    sys_light: bool,
+    pub shell: UiShell,
     window_visible: bool,
     window_minimized: bool,
-    bg_drift_phase: f32,
-    vinyl_angle_rad: f32,
-    last_frame_at: Instant,
-    applied_zoom: f32,
-    last_theme_accent: Option<egui::Color32>,
     theme_preset: ThemePreset,
     wallpaper_path: Option<String>,
     wallpaper_backdrop: WallpaperBackdrop,
-    pub mascot_slots: MascotSlots,
     artwork: ArtworkCache,
-    nav: NavDestination,
-    pending_scroll_reset: bool,
-    rail_expanded: bool,
-    rail_width: f32,
-    rail_anim_start: Option<(f32, f32, Instant)>,
-    last_view_key: ViewKey,
-    arrive_active: bool,
-    queue_drawer_open: bool,
-    queue_drawer_animating: bool,
-    now_playing_open: bool,
-    now_playing_animating: bool,
-    np_queue_open: bool,
-    np_transition: NowPlayingTransition,
-    toast: ToastState,
-    library_subtab: LibrarySubTab,
-    search_bar: SearchBarState,
     search_state: SearchState,
     artist_page: Option<ArtistPageState>,
     artist_cancel: Option<CancellationToken>,
@@ -218,7 +157,6 @@ pub struct BongApp {
     auto_vibe_play_on_arrival: bool,
     was_playing_last_frame: bool,
     last_playing_track_id: Option<u64>,
-    seek_latch: SeekLatchState,
     ram: ProcessMemoryMb,
     last_ram_sample: Instant,
     last_history_gen: u64,
@@ -255,16 +193,9 @@ impl BongApp {
         let liked_tracks = db.list_liked_tracks().unwrap_or_default();
         let liked_ids = liked_tracks.iter().map(|t| t.id).collect();
         let history = db.list_play_history(50).unwrap_or_default();
-        let appearance = config_path
-            .as_deref()
-            .map(AppearanceConfig::load)
-            .unwrap_or_default();
-        let sys_accent = read_windows_accent_color();
-        let sys_light = read_windows_apps_use_light_theme();
+        let shell = UiShell::Classic(ClassicShell::new(config_path));
         let theme_preset = ThemePreset::BongWarm;
         let wallpaper_path = None;
-        let theme = BongTheme::from_appearance(&appearance, None, sys_accent, sys_light);
-        let applied_zoom = appearance.ui_zoom;
 
         let artwork = ArtworkCache::new(sc.http_client().clone(), rt.handle().clone());
         let (search_tx, search_rx) = mpsc::channel();
@@ -278,45 +209,13 @@ impl BongApp {
             db,
             sc,
             engine,
-            theme,
-            appearance,
-            config_path,
-            sys_accent,
-            sys_light,
+            shell,
             window_visible: true,
             window_minimized: false,
-            bg_drift_phase: 0.0,
-            vinyl_angle_rad: 0.0,
-            last_frame_at: now,
-            applied_zoom,
-            last_theme_accent: None,
             theme_preset,
             wallpaper_path,
             wallpaper_backdrop: WallpaperBackdrop::default(),
-            mascot_slots: MascotSlots::default(),
             artwork,
-            nav: NavDestination::Home,
-            pending_scroll_reset: false,
-            rail_expanded: true,
-            rail_width: RAIL_EXPANDED_W,
-            rail_anim_start: None,
-            last_view_key: ViewKey {
-                nav: NavDestination::Home,
-                library_subtab: LibrarySubTab::History,
-                explore_vibe: explore_state.selected_vibe_id,
-                detail: DetailKindKey::None,
-                search_gen: 0,
-            },
-            arrive_active: false,
-            queue_drawer_open: false,
-            queue_drawer_animating: false,
-            now_playing_open: false,
-            now_playing_animating: false,
-            np_queue_open: true,
-            np_transition: NowPlayingTransition::default(),
-            toast: ToastState::default(),
-            library_subtab: LibrarySubTab::History,
-            search_bar: SearchBarState::default(),
             search_state: SearchState::default(),
             artist_page: None,
             artist_cancel: None,
@@ -349,7 +248,6 @@ impl BongApp {
             auto_vibe_play_on_arrival: false,
             was_playing_last_frame: false,
             last_playing_track_id: None,
-            seek_latch: SeekLatchState::default(),
             ram: read_process_memory_mb(),
             last_ram_sample: now,
             last_history_gen: 0,
@@ -362,76 +260,29 @@ impl BongApp {
         }
     }
 
-    fn current_view_key(&self) -> ViewKey {
-        let detail = if self.nav == NavDestination::Artist {
-            self.artist_page
-                .as_ref()
-                .map_or(DetailKindKey::None, |p| DetailKindKey::Artist(p.artist.id))
-        } else {
-            match &self.search_state.detail {
-                None => DetailKindKey::None,
-                Some(SearchDetailView::Playlist { playlist, .. }) => {
-                    DetailKindKey::Playlist(playlist.id)
-                }
-            }
-        };
-        let search_gen = if self.nav == NavDestination::Search {
-            self.search_state.request_gen
-        } else {
-            0
-        };
-        ViewKey {
-            nav: self.nav,
-            library_subtab: self.library_subtab,
-            explore_vibe: self.explore_state.selected_vibe_id,
-            detail,
-            search_gen,
-        }
-    }
-
     pub fn set_window_visibility(&mut self, visible: bool, minimized: bool) {
         self.window_visible = visible;
         self.window_minimized = minimized;
     }
 
-    pub fn sync_appearance(
-        &mut self,
-        ctx: &egui::Context,
-        cover_accent: Option<egui::Color32>,
-        force_update: bool,
-    ) {
-        if self.theme_preset == ThemePreset::LinuxRice {
-            return;
-        }
-        if force_update || cover_accent != self.last_theme_accent {
-            self.appearance.sanitize();
-            self.last_theme_accent = cover_accent;
-            self.theme = BongTheme::from_appearance(
-                &self.appearance,
-                cover_accent,
-                self.sys_accent,
-                self.sys_light,
-            );
-            self.theme.apply(ctx);
-        }
-        install_fonts(ctx, self.appearance.resolved_font());
-        if (self.appearance.ui_zoom - self.applied_zoom).abs() > 0.001 {
-            ctx.set_zoom_factor(self.appearance.ui_zoom);
-            self.applied_zoom = self.appearance.ui_zoom;
-        }
-        if force_update {
-            if let Some(ref path) = self.config_path {
-                self.appearance.save(path);
-            }
-            ctx.request_repaint();
-        }
+    pub fn apply_initial_ui(&self, ctx: &egui::Context) {
+        self.shell.apply_initial(ctx);
+    }
+
+    pub fn clear_rgba(&self) -> [f32; 4] {
+        self.shell.clear_rgba()
+    }
+
+    pub fn smooth_scroll(&self) -> bool {
+        self.shell.smooth_scroll()
     }
 
     pub fn has_active_animation(&self) -> bool {
-        self.arrive_active
-            || self.rail_anim_start.is_some()
-            || self.queue_drawer_animating
-            || self.now_playing_animating
+        self.shell.has_active_animation()
+    }
+
+    pub fn take_tab_changed(&mut self) -> bool {
+        self.shell.take_tab_changed()
     }
 
     fn refresh_liked(&mut self) {
@@ -592,7 +443,7 @@ impl BongApp {
                     } else {
                         "Đã bỏ khỏi bài hát đã thích".to_string()
                     };
-                    self.toast.show(
+                    self.shell.classic_mut().toast.show(
                         msg,
                         Some(ToastUndoAction::RestoreLike {
                             track: track.clone(),
@@ -614,22 +465,23 @@ impl BongApp {
             let seed = self
                 .wallpaper_backdrop
                 .ensure_loaded(ctx, self.wallpaper_path.as_deref());
-            self.theme = BongTheme::linux_rice_from_seed(seed);
+            self.shell.classic_mut().theme = BongTheme::linux_rice_from_seed(seed);
         } else {
             self.wallpaper_backdrop.clear();
-            self.theme = BongTheme::from_preset(preset);
+            self.shell.classic_mut().theme = BongTheme::from_preset(preset);
         }
-        self.theme.apply(ctx);
+        self.shell.classic().theme.apply(ctx);
         ctx.request_repaint();
     }
 
     fn open_artist_page_by_summary(&mut self, ctx: &egui::Context, artist: ArtistSummary) {
-        let previous_nav = if self.nav == NavDestination::Artist {
+        let classic = self.shell.classic();
+        let previous_nav = if classic.nav == NavDestination::Artist {
             self.artist_page
                 .as_ref()
                 .map_or(NavDestination::Home, |p| p.previous_nav)
         } else {
-            self.nav
+            classic.nav
         };
         self.artist_req_gen = self.artist_req_gen.wrapping_add(1);
         let gen_id = self.artist_req_gen;
@@ -648,9 +500,13 @@ impl BongApp {
             error_msg: None,
             request_gen: gen_id,
         });
-        self.nav = NavDestination::Artist;
-        self.now_playing_open = false;
-        self.pending_scroll_reset = true;
+        {
+            let classic = self.shell.classic_mut();
+            classic.nav = NavDestination::Artist;
+            classic.now_playing_open = false;
+            classic.pending_scroll_reset = true;
+            classic.tab_changed_this_frame = true;
+        }
 
         let sc = self.sc.clone();
         let tx = self.search_tx.clone();
@@ -697,12 +553,15 @@ impl BongApp {
             return;
         }
 
-        let previous_nav = if self.nav == NavDestination::Artist {
-            self.artist_page
-                .as_ref()
-                .map_or(NavDestination::Home, |p| p.previous_nav)
-        } else {
-            self.nav
+        let previous_nav = {
+            let classic = self.shell.classic();
+            if classic.nav == NavDestination::Artist {
+                self.artist_page
+                    .as_ref()
+                    .map_or(NavDestination::Home, |p| p.previous_nav)
+            } else {
+                classic.nav
+            }
         };
         self.artist_req_gen = self.artist_req_gen.wrapping_add(1);
         let gen_id = self.artist_req_gen;
@@ -730,9 +589,13 @@ impl BongApp {
             error_msg: None,
             request_gen: gen_id,
         });
-        self.nav = NavDestination::Artist;
-        self.now_playing_open = false;
-        self.pending_scroll_reset = true;
+        {
+            let classic = self.shell.classic_mut();
+            classic.nav = NavDestination::Artist;
+            classic.now_playing_open = false;
+            classic.pending_scroll_reset = true;
+            classic.tab_changed_this_frame = true;
+        }
 
         let sc = self.sc.clone();
         let tx = self.search_tx.clone();
@@ -769,10 +632,13 @@ impl BongApp {
         if query.is_empty() {
             return;
         }
-        self.search_bar.query_input = query.clone();
-        self.search_bar.suggestions_open = false;
-        self.search_bar.suggestion_selected = None;
-        self.search_bar.pending_suggest_query = None;
+        {
+            let classic = self.shell.classic_mut();
+            classic.search_bar.query_input = query.clone();
+            classic.search_bar.suggestions_open = false;
+            classic.search_bar.suggestion_selected = None;
+            classic.search_bar.pending_suggest_query = None;
+        }
         if let Some(prev_sug) = self.suggest_cancel.take() {
             prev_sug.cancel();
         }
@@ -782,9 +648,13 @@ impl BongApp {
         }
         let gen_id = self.search_state.start_new_query(&query);
         self.error_msg = None;
-        self.nav = NavDestination::Search;
-        self.now_playing_open = false;
-        self.pending_scroll_reset = true;
+        {
+            let classic = self.shell.classic_mut();
+            classic.nav = NavDestination::Search;
+            classic.now_playing_open = false;
+            classic.pending_scroll_reset = true;
+            classic.tab_changed_this_frame = true;
+        }
 
         let cancel = CancellationToken::new();
         self.search_cancel = Some(cancel.clone());
@@ -1023,7 +893,7 @@ impl BongApp {
     }
 
     fn advance_next_or_auto_vibe(&mut self, ctx: &egui::Context, state: &AudioState) {
-        self.seek_latch.clear();
+        self.shell.classic_mut().seek_latch.clear();
         if Self::has_queued_next_track(state) {
             self.engine.next();
         } else if state.queue_index.is_none() && !state.queue.is_empty() {
@@ -1041,26 +911,30 @@ impl BongApp {
     }
 
     fn maybe_spawn_autocomplete(&mut self, ctx: &egui::Context) {
-        let Some(ref typed_at) = self.search_bar.last_typed_at else {
-            return;
-        };
-        if typed_at.elapsed() < Duration::from_millis(SEARCH_DEBOUNCE_MS) {
-            return;
-        }
-        let Some(query) = self.search_bar.pending_suggest_query.take() else {
-            return;
-        };
-        self.search_bar.last_typed_at = None;
+        let (gen_id, query) = {
+            let search_bar = &mut self.shell.classic_mut().search_bar;
+            let Some(ref typed_at) = search_bar.last_typed_at else {
+                return;
+            };
+            if typed_at.elapsed() < Duration::from_millis(SEARCH_DEBOUNCE_MS) {
+                return;
+            }
+            let Some(query) = search_bar.pending_suggest_query.take() else {
+                return;
+            };
+            search_bar.last_typed_at = None;
 
-        if query.trim().len() < 2 || looks_like_soundcloud_url(&query) {
-            return;
-        }
+            if query.trim().len() < 2 || looks_like_soundcloud_url(&query) {
+                return;
+            }
+
+            search_bar.suggest_gen = search_bar.suggest_gen.wrapping_add(1);
+            (search_bar.suggest_gen, query)
+        };
 
         if let Some(prev) = self.suggest_cancel.take() {
             prev.cancel();
         }
-        self.search_bar.suggest_gen = self.search_bar.suggest_gen.wrapping_add(1);
-        let gen_id = self.search_bar.suggest_gen;
         let cancel = CancellationToken::new();
         self.suggest_cancel = Some(cancel.clone());
 
@@ -1277,13 +1151,14 @@ impl BongApp {
         }
 
         while let Ok(sug) = self.suggest_rx.try_recv() {
-            if sug.gen_id != self.search_bar.suggest_gen {
+            let search_bar = &mut self.shell.classic_mut().search_bar;
+            if sug.gen_id != search_bar.suggest_gen {
                 continue;
             }
-            let query_ready = self.search_bar.query_input.trim().len() >= 2;
-            self.search_bar.suggestions_open = query_ready && !sug.suggestions.is_empty();
-            self.search_bar.suggestions = sug.suggestions;
-            self.search_bar.suggestion_selected = None;
+            let query_ready = search_bar.query_input.trim().len() >= 2;
+            search_bar.suggestions_open = query_ready && !sug.suggestions.is_empty();
+            search_bar.suggestions = sug.suggestions;
+            search_bar.suggestion_selected = None;
         }
 
         while let Ok(updated) = self.history_backfill_rx.try_recv() {
@@ -1304,7 +1179,7 @@ impl BongApp {
             self.engine.toggle_pause();
         }
         if actions.prev {
-            self.seek_latch.clear();
+            self.shell.classic_mut().seek_latch.clear();
             self.engine.prev();
         }
         if actions.next {
@@ -1319,20 +1194,27 @@ impl BongApp {
             ctx.request_repaint();
         }
         if let Some(target_ms) = actions.seek_commit_ms {
-            self.seek_latch.last_seek_prefetch = None;
-            self.seek_latch.pending_key_seek = None;
+            let latch = &mut self.shell.classic_mut().seek_latch;
+            latch.last_seek_prefetch = None;
+            latch.pending_key_seek = None;
             self.engine.seek(target_ms);
         } else if let Some(preview) = actions.seek_preview_ms {
             let now = Instant::now();
-            let should_prefetch = match self.seek_latch.last_seek_prefetch {
-                None => true,
-                Some((last_ms, last_at)) => {
-                    now.saturating_duration_since(last_at) >= Duration::from_millis(60)
-                        && last_ms.abs_diff(preview) >= 250
+            let should_prefetch = {
+                let latch = &mut self.shell.classic_mut().seek_latch;
+                let ok = match latch.last_seek_prefetch {
+                    None => true,
+                    Some((last_ms, last_at)) => {
+                        now.saturating_duration_since(last_at) >= Duration::from_millis(60)
+                            && last_ms.abs_diff(preview) >= 250
+                    }
+                };
+                if ok {
+                    latch.last_seek_prefetch = Some((preview, now));
                 }
+                ok
             };
             if should_prefetch {
-                self.seek_latch.last_seek_prefetch = Some((preview, now));
                 self.engine.prefetch_seek_target(preview);
             }
         }
@@ -1345,20 +1227,49 @@ impl BongApp {
         if let Some((artist_name, permalink)) = actions.open_artist {
             self.open_artist_page_by_name(ctx, artist_name, permalink);
         }
+        if let Some(url) = actions.copy_url {
+            ctx.copy_text(url);
+            self.shell
+                .classic_mut()
+                .toast
+                .show("Đã sao chép liên kết SoundCloud", None, Instant::now());
+        }
+        if let Some(url) = actions.open_external_url {
+            if let Ok(parsed) = reqwest::Url::parse(url.trim()) {
+                if matches!(parsed.scheme(), "https" | "http") && parsed.host_str().is_some() {
+                    let safe_url = parsed.as_str();
+                    #[cfg(windows)]
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(safe_url)
+                        .spawn();
+                    #[cfg(not(windows))]
+                    let _ = std::process::Command::new("xdg-open")
+                        .arg(safe_url)
+                        .spawn();
+                }
+            }
+        }
         if actions.toggle_queue_drawer {
-            if self.now_playing_open {
-                self.np_queue_open = !self.np_queue_open;
+            let classic = self.shell.classic_mut();
+            if classic.now_playing_open {
+                classic.np_queue_open = !classic.np_queue_open;
             } else {
-                self.queue_drawer_open = !self.queue_drawer_open;
+                classic.queue_drawer_open = !classic.queue_drawer_open;
             }
             ctx.request_repaint();
         }
         if actions.toggle_now_playing {
-            self.now_playing_open = !self.now_playing_open;
-            if self.now_playing_open {
-                self.queue_drawer_open = false;
-                self.search_bar.suggestions_open = false;
-                crate::ui::track_row::close_active_row_menu(ctx);
+            let opened = {
+                let classic = self.shell.classic_mut();
+                classic.now_playing_open = !classic.now_playing_open;
+                if classic.now_playing_open {
+                    classic.queue_drawer_open = false;
+                    classic.search_bar.suggestions_open = false;
+                }
+                classic.now_playing_open
+            };
+            if opened {
+                close_active_row_menu(ctx);
                 ctx.memory_mut(|m| {
                     if let Some(focused) = m.focused() {
                         m.surrender_focus(focused);
@@ -1380,7 +1291,7 @@ impl BongApp {
             self.engine.toggle_pause();
         }
         if actions.prev {
-            self.seek_latch.clear();
+            self.shell.classic_mut().seek_latch.clear();
             self.engine.prev();
         }
         if actions.next {
@@ -1406,20 +1317,26 @@ impl BongApp {
             } else {
                 self.engine.enqueue(track);
             }
-            self.toast
+            self.shell
+                .classic_mut()
+                .toast
                 .show(format!("Sẽ phát tiếp theo: \"{title}\""), None, Instant::now());
             queue_mutated = true;
         }
         if let Some(track) = actions.enqueue {
             let title = track.title.clone();
             self.engine.enqueue(track);
-            self.toast
+            self.shell
+                .classic_mut()
+                .toast
                 .show(format!("Đã thêm vào hàng đợi: \"{title}\""), None, Instant::now());
             queue_mutated = true;
         }
         if let Some(url) = actions.copy_url {
             ctx.copy_text(url);
-            self.toast
+            self.shell
+                .classic_mut()
+                .toast
                 .show("Đã sao chép liên kết SoundCloud", None, Instant::now());
         }
         if let Some(track) = actions.toggle_like {
@@ -1470,9 +1387,13 @@ impl BongApp {
             self.refresh_history();
         }
         if let Some(sub) = actions.switch_library_subtab {
-            self.library_subtab = sub;
-            self.now_playing_open = false;
-            self.pending_scroll_reset = true;
+            {
+                let classic = self.shell.classic_mut();
+                classic.library_subtab = sub;
+                classic.now_playing_open = false;
+                classic.pending_scroll_reset = true;
+                classic.tab_changed_this_frame = true;
+            }
             match sub {
                 LibrarySubTab::Liked => self.refresh_liked(),
                 LibrarySubTab::History => self.refresh_history(),
@@ -1480,8 +1401,12 @@ impl BongApp {
         }
         if let Some(vibe_id) = actions.select_explore_vibe {
             self.select_explore_vibe(ctx, vibe_id);
-            self.now_playing_open = false;
-            self.pending_scroll_reset = true;
+            {
+                let classic = self.shell.classic_mut();
+                classic.now_playing_open = false;
+                classic.pending_scroll_reset = true;
+                classic.tab_changed_this_frame = true;
+            }
             ctx.request_repaint();
         }
         if actions.clear_error {
@@ -1513,8 +1438,9 @@ impl BongApp {
             queue_mutated = true;
         }
         if actions.go_search {
-            self.now_playing_open = false;
-            self.search_bar.focus_requested = true;
+            let classic = self.shell.classic_mut();
+            classic.now_playing_open = false;
+            classic.search_bar.focus_requested = true;
             ctx.request_repaint();
         }
         if let Some(artist) = actions.open_artist_detail {
@@ -1524,7 +1450,7 @@ impl BongApp {
             self.open_artist_page_by_name(ctx, artist_name, permalink);
         }
         if let Some(playlist) = actions.open_playlist_detail {
-            self.now_playing_open = false;
+            self.shell.classic_mut().now_playing_open = false;
             let playlist_id = playlist.id;
             let gen_id = self.search_state.open_playlist(playlist);
             self.spawn_playlist_tracks_fetch(ctx, playlist_id, gen_id);
@@ -1536,7 +1462,9 @@ impl BongApp {
                 prev.cancel();
             }
             self.is_searching = false;
-            self.pending_scroll_reset = true;
+            let classic = self.shell.classic_mut();
+            classic.pending_scroll_reset = true;
+            classic.tab_changed_this_frame = true;
             ctx.request_repaint();
         }
         if actions.close_artist_page {
@@ -1547,8 +1475,10 @@ impl BongApp {
                 .artist_page
                 .as_ref()
                 .map_or(NavDestination::Home, |p| p.previous_nav);
-            self.nav = target;
-            self.pending_scroll_reset = true;
+            let classic = self.shell.classic_mut();
+            classic.nav = target;
+            classic.pending_scroll_reset = true;
+            classic.tab_changed_this_frame = true;
             ctx.request_repaint();
         }
 
@@ -1561,11 +1491,12 @@ impl BongApp {
         if !ctx.wants_keyboard_input()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            if self.queue_drawer_open && !self.now_playing_open {
-                self.queue_drawer_open = false;
+            let classic = self.shell.classic_mut();
+            if classic.queue_drawer_open && !classic.now_playing_open {
+                classic.queue_drawer_open = false;
                 ctx.request_repaint();
-            } else if self.now_playing_open {
-                self.now_playing_open = false;
+            } else if classic.now_playing_open {
+                classic.now_playing_open = false;
                 ctx.request_repaint();
             }
         }
@@ -1573,8 +1504,9 @@ impl BongApp {
         for action in consume_shortcut_actions(ctx) {
             match action {
                 ShortcutAction::FocusSearch => {
-                    self.now_playing_open = false;
-                    self.search_bar.focus_requested = true;
+                    let classic = self.shell.classic_mut();
+                    classic.now_playing_open = false;
+                    classic.search_bar.focus_requested = true;
                     ctx.request_repaint();
                 }
                 ShortcutAction::TogglePause => {
@@ -1583,45 +1515,51 @@ impl BongApp {
                 }
                 ShortcutAction::SeekBackward => {
                     if state.active_track.is_some() {
-                        let base_ms = self
-                            .seek_latch
-                            .seek_drag_ms
-                            .or_else(|| self.seek_latch.pending_key_seek.map(|(ms, _)| ms))
-                            .or_else(|| self.seek_latch.pending_seek.map(|(ms, _)| ms))
-                            .unwrap_or(state.position_ms);
-                        let target = base_ms.saturating_sub(SHORTCUT_SEEK_STEP_MS);
-                        let now = Instant::now();
-                        self.seek_latch.seek_drag_ms = None;
-                        self.seek_latch.pending_seek = Some((target, now));
-                        self.seek_latch.pending_seek_gen = state.generation_id.saturating_add(1);
-                        self.seek_latch.pending_key_seek = Some((target, now));
+                        let target = {
+                            let latch = &mut self.shell.classic_mut().seek_latch;
+                            let base_ms = latch
+                                .seek_drag_ms
+                                .or_else(|| latch.pending_key_seek.map(|(ms, _)| ms))
+                                .or_else(|| latch.pending_seek.map(|(ms, _)| ms))
+                                .unwrap_or(state.position_ms);
+                            let target = base_ms.saturating_sub(SHORTCUT_SEEK_STEP_MS);
+                            let now = Instant::now();
+                            latch.seek_drag_ms = None;
+                            latch.pending_seek = Some((target, now));
+                            latch.pending_seek_gen = state.generation_id.saturating_add(1);
+                            latch.pending_key_seek = Some((target, now));
+                            target
+                        };
                         self.engine.prefetch_seek_target(target);
                     }
                 }
                 ShortcutAction::SeekForward => {
                     if state.active_track.is_some() {
-                        let base_ms = self
-                            .seek_latch
-                            .seek_drag_ms
-                            .or_else(|| self.seek_latch.pending_key_seek.map(|(ms, _)| ms))
-                            .or_else(|| self.seek_latch.pending_seek.map(|(ms, _)| ms))
-                            .unwrap_or(state.position_ms);
-                        let next_ms = base_ms.saturating_add(SHORTCUT_SEEK_STEP_MS);
-                        let clamped = if state.duration_ms > 0 {
-                            next_ms.min(state.duration_ms)
-                        } else {
-                            next_ms
+                        let clamped = {
+                            let latch = &mut self.shell.classic_mut().seek_latch;
+                            let base_ms = latch
+                                .seek_drag_ms
+                                .or_else(|| latch.pending_key_seek.map(|(ms, _)| ms))
+                                .or_else(|| latch.pending_seek.map(|(ms, _)| ms))
+                                .unwrap_or(state.position_ms);
+                            let next_ms = base_ms.saturating_add(SHORTCUT_SEEK_STEP_MS);
+                            let clamped = if state.duration_ms > 0 {
+                                next_ms.min(state.duration_ms)
+                            } else {
+                                next_ms
+                            };
+                            let now = Instant::now();
+                            latch.seek_drag_ms = None;
+                            latch.pending_seek = Some((clamped, now));
+                            latch.pending_seek_gen = state.generation_id.saturating_add(1);
+                            latch.pending_key_seek = Some((clamped, now));
+                            clamped
                         };
-                        let now = Instant::now();
-                        self.seek_latch.seek_drag_ms = None;
-                        self.seek_latch.pending_seek = Some((clamped, now));
-                        self.seek_latch.pending_seek_gen = state.generation_id.saturating_add(1);
-                        self.seek_latch.pending_key_seek = Some((clamped, now));
                         self.engine.prefetch_seek_target(clamped);
                     }
                 }
                 ShortcutAction::PreviousTrack => {
-                    self.seek_latch.clear();
+                    self.shell.classic_mut().seek_latch.clear();
                     self.engine.prev();
                 }
                 ShortcutAction::NextTrack => {
@@ -1636,16 +1574,25 @@ impl BongApp {
                         .set_volume((state.volume - SHORTCUT_VOLUME_STEP).clamp(0.0, 1.0));
                 }
                 ShortcutAction::ZoomIn => {
-                    self.appearance.ui_zoom = (self.appearance.ui_zoom + 0.05).clamp(0.8, 1.5);
-                    self.sync_appearance(ctx, self.last_theme_accent, true);
+                    let theme_preset = self.theme_preset;
+                    let classic = self.shell.classic_mut();
+                    classic.appearance.ui_zoom = (classic.appearance.ui_zoom + 0.05).clamp(0.8, 1.5);
+                    let accent = classic.last_theme_accent;
+                    classic.sync_appearance(ctx, accent, theme_preset, true);
                 }
                 ShortcutAction::ZoomOut => {
-                    self.appearance.ui_zoom = (self.appearance.ui_zoom - 0.05).clamp(0.8, 1.5);
-                    self.sync_appearance(ctx, self.last_theme_accent, true);
+                    let theme_preset = self.theme_preset;
+                    let classic = self.shell.classic_mut();
+                    classic.appearance.ui_zoom = (classic.appearance.ui_zoom - 0.05).clamp(0.8, 1.5);
+                    let accent = classic.last_theme_accent;
+                    classic.sync_appearance(ctx, accent, theme_preset, true);
                 }
                 ShortcutAction::ZoomReset => {
-                    self.appearance.ui_zoom = 1.0;
-                    self.sync_appearance(ctx, self.last_theme_accent, true);
+                    let theme_preset = self.theme_preset;
+                    let classic = self.shell.classic_mut();
+                    classic.appearance.ui_zoom = 1.0;
+                    let accent = classic.last_theme_accent;
+                    classic.sync_appearance(ctx, accent, theme_preset, true);
                 }
             }
         }
@@ -1712,47 +1659,37 @@ impl BongApp {
         window_maximized: bool,
     ) -> (WindowActions, Option<Duration>) {
         let now = Instant::now();
-        let dt = now
-            .saturating_duration_since(self.last_frame_at)
-            .as_secs_f32()
-            .clamp(0.0, 0.1);
-        self.last_frame_at = now;
 
-        arrive::begin_frame(ctx);
         self.maybe_start_history_backfill(ctx);
         self.maybe_start_home_recommendations(ctx);
         self.poll_async_results();
         self.artwork.poll(ctx);
         self.maybe_spawn_autocomplete(ctx);
 
-        if self.nav == NavDestination::Settings
+        if self.shell.classic().nav == NavDestination::Settings
             && self.last_ram_sample.elapsed() >= Duration::from_secs(2)
         {
             self.ram = read_process_memory_mb();
             self.last_ram_sample = now;
         }
 
-        if self.theme_preset == ThemePreset::LinuxRice {
-            let had_tex = self.wallpaper_backdrop.has_texture();
-            let seed = self
-                .wallpaper_backdrop
-                .ensure_loaded(ctx, self.wallpaper_path.as_deref());
-            if !had_tex {
-                self.theme = BongTheme::linux_rice_from_seed(seed);
-                self.theme.apply(ctx);
-            }
-            self.wallpaper_backdrop.paint(ctx);
-        } else if self.wallpaper_backdrop.has_texture() {
-            self.wallpaper_backdrop.clear();
-        }
-
         let mut state = self.engine.snapshot();
         self.handle_keyboard_shortcuts(ctx, &state);
-        if let Some((target_ms, last_key_at)) = self.seek_latch.pending_key_seek {
-            if last_key_at.elapsed() >= KEY_SEEK_COALESCE_WINDOW {
-                self.seek_latch.pending_key_seek = None;
-                self.engine.seek(target_ms);
+        let key_seek_commit = {
+            let latch = &mut self.shell.classic_mut().seek_latch;
+            if let Some((target_ms, last_key_at)) = latch.pending_key_seek {
+                if last_key_at.elapsed() >= KEY_SEEK_COALESCE_WINDOW {
+                    latch.pending_key_seek = None;
+                    Some(target_ms)
+                } else {
+                    None
+                }
+            } else {
+                None
             }
+        };
+        if let Some(target_ms) = key_seek_commit {
+            self.engine.seek(target_ms);
         }
         state = self.engine.snapshot();
         if self.was_playing_last_frame
@@ -1786,218 +1723,47 @@ impl BongApp {
             }
         }
 
-        let ambient_accent = (state.active_track.is_some() || state.loading_track.is_some())
-            .then_some(self.np_transition.last_accent)
-            .flatten();
-        self.sync_appearance(ctx, ambient_accent, false);
 
 
-        let bg_drift_active = self.theme_preset != ThemePreset::LinuxRice
-            && should_animate_bg(BgAnimGuardInput {
-                anim_bg: self.theme.anim_bg,
-                flat_bg: self.theme.flat_bg,
-                ambient_cover_sync: self.theme.classic.ambient_cover_sync
-                    && (self.theme.sync_page_bg
-                        || self.now_playing_open
-                        || self.theme.classic.cover_on_pages(self.theme.flat_bg)),
-                bg_speed: self.theme.bg_speed,
-                is_playing: state.is_playing,
-                has_track: state.active_track.is_some(),
-                window_visible: self.window_visible,
-                window_minimized: self.window_minimized,
-            });
-        if bg_drift_active {
-            self.bg_drift_phase =
-                (self.bg_drift_phase + dt * 0.45 * self.theme.bg_speed) % std::f32::consts::TAU;
-        }
-
-        let vinyl_spin_active = self.now_playing_open
-            && self.theme.classic.cover_shape == CoverShape::SpinningRecord
-            && state.is_playing
-            && state.active_track.is_some()
-            && self.window_visible
-            && !self.window_minimized;
-        if vinyl_spin_active {
-            self.vinyl_angle_rad =
-                (self.vinyl_angle_rad + dt * (std::f32::consts::TAU / 60.0)) % std::f32::consts::TAU;
-        }
-
-        // Clarity mini vinyl disc: angle lives in egui memory, advanced only while playing and visible.
-        let disc_spin_active = crate::ui::preset::should_spin_disc(
-            self.theme.classic.disc_secs,
-            state.is_playing,
-            state.active_track.is_some(),
-            self.window_visible,
-            self.window_minimized,
-        );
-        if let (true, Some(secs)) = (disc_spin_active, self.theme.classic.disc_secs) {
-            let id = egui::Id::new(crate::ui::player_bar::DISC_ANGLE_KEY);
-            let a: f32 = ctx.data(|d| d.get_temp(id)).unwrap_or(0.0);
-            let next = (a + dt * (std::f32::consts::TAU / secs.max(1.0))) % std::f32::consts::TAU;
-            ctx.data_mut(|d| d.insert_temp(id, next));
-        }
-
-        if self.theme_preset != ThemePreset::LinuxRice {
-            let cover_url = state
-                .active_track
-                .as_ref()
-                .or(state.loading_track.as_ref())
-                .and_then(|t| t.artwork_url.clone());
-            let backdrop = if self.theme.classic.cover_on_pages(self.theme.flat_bg) {
-                if let Some(u) = cover_url.as_deref() {
-                    let _ = self.artwork.get_or_request(ctx, u);
-                }
-                self.artwork.backdrop_texture(
-                    ctx,
-                    cover_url.as_deref(),
-                    self.theme.classic.bg_saturation,
-                )
+        let combined_search_err = self.error_msg.clone().or_else(|| state.last_error.clone());
+        let frame_out = {
+            let is_search = self.shell.classic().nav == NavDestination::Search;
+            let err_ref = if is_search {
+                combined_search_err.as_deref()
             } else {
-                None
+                self.error_msg.as_deref()
             };
-            crate::ui::shell::paint_ambient_backdrop_ex(
+            let UiShell::Classic(ref mut classic) = self.shell;
+            classic.render_frame(
                 ctx,
-                &self.theme,
-                ambient_accent,
-                self.bg_drift_phase,
-                backdrop,
-            );
-        }
-
-        let mut win_actions = WindowActions::default();
-        self.mascot_slots = MascotSlots::default();
-
-        // 1) Render Player Bar FIRST: floating pill uses ONLY `Order::Foreground` `Area` (zero
-        // docked `TopBottomPanel`), while docked bars reserve a bottom panel.
-        let bar_reserve_h = self.theme.player_bar_reserve_height();
-        let queue_btn_active = if self.now_playing_open {
-            self.np_queue_open
-        } else {
-            self.queue_drawer_open
+                ClassicFrameInput {
+                    state: &state,
+                    liked_ids: &self.liked_ids,
+                    liked_tracks: &self.liked_tracks,
+                    history: &self.history,
+                    home_recommendations: &self.home_recommendations,
+                    home_recs_loading: self.home_recs_loading,
+                    explore_state: &self.explore_state,
+                    search_state: &self.search_state,
+                    artist_page: self.artist_page.as_ref(),
+                    is_searching: self.is_searching,
+                    status_msg: &self.status_msg,
+                    error_msg: err_ref,
+                    has_dismissable_error: self.error_msg.is_some(),
+                    ram: self.ram,
+                    gpu_adapter_name: &self.gpu_adapter_name,
+                    window_maximized,
+                    window_visible: self.window_visible,
+                    window_minimized: self.window_minimized,
+                    theme_preset: self.theme_preset,
+                    wallpaper_path: self.wallpaper_path.as_deref(),
+                    wallpaper_backdrop: &mut self.wallpaper_backdrop,
+                    artwork: &mut self.artwork,
+                },
+            )
         };
-        let player_actions = if self.theme.classic.player_bar_floating {
-            let float_rect = compute_floating_bar_rect(ctx.screen_rect(), &self.theme.classic);
-            egui::Area::new(egui::Id::new("bong_player_bar_layer"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(float_rect.min)
-                .default_size(float_rect.size())
-                .constrain(false)
-                .fade_in(false)
-                .show(ctx, |ui| {
-                    ui.set_min_size(float_rect.size());
-                    ui.set_max_size(float_rect.size());
-                    render_player_bar(
-                        ui,
-                        &self.theme,
-                        &state,
-                        &self.liked_ids,
-                        &mut self.artwork,
-                        queue_btn_active,
-                        self.now_playing_open,
-                        self.rail_width,
-                        &mut self.mascot_slots,
-                        &mut self.seek_latch,
-                    )
-                })
-                .inner
-        } else {
-            let bar_panel_rect = egui::TopBottomPanel::bottom("bong_player_bar")
-                .exact_height(bar_reserve_h)
-                .show_separator_line(false)
-                .frame(egui::Frame::NONE)
-                .show(ctx, |_| {})
-                .response
-                .rect;
-            egui::Area::new(egui::Id::new("bong_player_bar_layer"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(bar_panel_rect.min)
-                .constrain(false)
-                .fade_in(false)
-                .show(ctx, |ui| {
-                    ui.set_max_size(egui::vec2(ctx.screen_rect().width(), bar_reserve_h));
-                    render_player_bar(
-                        ui,
-                        &self.theme,
-                        &state,
-                        &self.liked_ids,
-                        &mut self.artwork,
-                        queue_btn_active,
-                        self.now_playing_open,
-                        self.rail_width,
-                        &mut self.mascot_slots,
-                        &mut self.seek_latch,
-                    )
-                })
-                .inner
-        };
-        self.apply_player_actions(ctx, &state, player_actions);
 
-        // 2) Render full-height Side Queue Drawer BEFORE Nav Rail and CentralPanel so it
-        // spans continuously from `y = 0.0` (`screen.top()`) down to the bottom/docked bar.
-        let drawer_bottom_reserve = if self.theme.classic.player_bar_floating {
-            0.0
-        } else {
-            bar_reserve_h
-        };
-        let side_queue_open = self.queue_drawer_open && !self.now_playing_open;
-        let (queue_actions, queue_close, queue_anim) = render_queue_drawer(
-            ctx,
-            &self.theme,
-            &state,
-            &mut self.artwork,
-            side_queue_open,
-            drawer_bottom_reserve,
-            &mut win_actions,
-        );
-        self.queue_drawer_animating = queue_anim;
-        if queue_close {
-            self.queue_drawer_open = false;
-            ctx.request_repaint();
-        }
-        self.apply_views_actions(ctx, &state, queue_actions);
-
-        // 3) Full-bleed Sidebar (`y = 0.0`) with `≡ Bông` header and bottom-pinned `Cài đặt`.
-        let prev_rail_expanded = self.rail_expanded;
-        let (nav_switched, go_home) = render_nav_rail(
-            ctx,
-            &self.theme,
-            self.rail_width,
-            &mut self.rail_expanded,
-            &mut self.nav,
-            &mut self.mascot_slots,
-            &mut win_actions,
-        );
-        if self.rail_expanded != prev_rail_expanded {
-            let target_w = if self.rail_expanded {
-                RAIL_EXPANDED_W
-            } else {
-                RAIL_COLLAPSED_W
-            };
-            self.rail_anim_start = Some((self.rail_width, target_w, now));
-        }
-        if let Some((from_w, to_w, started_at)) = self.rail_anim_start {
-            let rail_secs = self.theme.scaled_anim_secs(RAIL_ANIM_SECS);
-            let t = if rail_secs <= 0.001 {
-                1.0
-            } else {
-                (now.saturating_duration_since(started_at).as_secs_f32() / rail_secs).clamp(0.0, 1.0)
-            };
-            let ease = 1.0 - (1.0 - t).powi(3);
-            self.rail_width = from_w + (to_w - from_w) * ease;
-            if t >= 1.0 {
-                self.rail_width = to_w;
-                self.rail_anim_start = None;
-            }
-        }
-        if go_home {
-            self.nav = NavDestination::Home;
-            self.now_playing_open = false;
-            self.pending_scroll_reset = true;
-        }
-
-        if let Some(dest) = nav_switched {
-            self.now_playing_open = false;
-            self.pending_scroll_reset = true;
+        if let Some(dest) = frame_out.nav_switched {
             match dest {
                 NavDestination::Home | NavDestination::Library => {
                     self.refresh_history();
@@ -2012,7 +1778,7 @@ impl BongApp {
                 }
                 NavDestination::Search | NavDestination::Artist => {}
             }
-        } else if self.nav == NavDestination::Explore
+        } else if self.shell.classic().nav == NavDestination::Explore
             && self.explore_state.current_tracks().is_empty()
             && self.explore_state.loading_vibe.is_none()
             && self.explore_state.error_msg.is_none()
@@ -2021,221 +1787,45 @@ impl BongApp {
             self.select_explore_vibe(ctx, vibe_id);
         }
 
-        let cur_view_key = self.current_view_key();
-        if cur_view_key != self.last_view_key {
-            self.last_view_key = cur_view_key;
-            self.pending_scroll_reset = true;
-            let changed_at = ctx.input(|i| i.time);
-            arrive::page(ctx, changed_at);
+        self.apply_player_actions(ctx, &state, frame_out.player_actions);
+        self.apply_views_actions(ctx, &state, frame_out.view_actions);
+        if let Some(q) = frame_out.submit_search_query {
+            self.submit_query(ctx, &q, false);
         }
 
-        let mut appearance_changed = false;
-        let mut central_panel_rect = ctx.screen_rect();
-        let reset_scroll = std::mem::take(&mut self.pending_scroll_reset);
-        let view_actions = egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(crate::ui::shell::central_fill(&self.theme))
-                    .stroke(egui::Stroke::NONE)
-                    .inner_margin(egui::Margin::ZERO),
-            )
-            .show(ctx, |ui| {
-                let panel_rect = ui.max_rect();
-                central_panel_rect = panel_rect;
-                let (out, page_scrolled) = match self.nav {
-                    NavDestination::Home => render_home_view(
-                        ui,
-                        &self.theme,
-                        &state,
-                        &self.liked_ids,
-                        &self.history,
-                        false,
-                        &self.home_recommendations,
-                        self.home_recs_loading,
-                        reset_scroll,
-                        &mut self.artwork,
-                    ),
-                    NavDestination::Explore => render_explore_view(
-                        ui,
-                        &self.theme,
-                        &state,
-                        &self.explore_state,
-                        &self.liked_ids,
-                        reset_scroll,
-                        &mut self.artwork,
-                    ),
-                    NavDestination::Search => {
-                        let combined_err =
-                            self.error_msg.clone().or_else(|| state.last_error.clone());
-                        render_search_view(
-                            ui,
-                            &self.theme,
-                            &state,
-                            &self.search_state,
-                            self.is_searching,
-                            &self.liked_ids,
-                            &mut self.artwork,
-                            &self.status_msg,
-                            combined_err.as_deref(),
-                            self.error_msg.is_some(),
-                            reset_scroll,
-                        )
-                    }
-                    NavDestination::Library => render_library_view(
-                        ui,
-                        &self.theme,
-                        &state,
-                        self.library_subtab,
-                        &self.liked_tracks,
-                        &self.liked_ids,
-                        &self.history,
-                        reset_scroll,
-                        &mut self.artwork,
-                    ),
-                    NavDestination::Settings => {
-                        let (out, scrolled, changed) = render_settings_view(
-                            ui,
-                            &self.theme,
-                            &state,
-                            &mut self.appearance,
-                            self.ram,
-                            &self.gpu_adapter_name,
-                            reset_scroll,
-                        );
-                        appearance_changed = changed;
-                        (out, scrolled)
-                    }
-                    NavDestination::Artist => {
-                        if let Some(ref artist_page) = self.artist_page {
-                            render_artist_view(
-                                ui,
-                                &self.theme,
-                                &state,
-                                artist_page,
-                                &self.liked_ids,
-                                reset_scroll,
-                                &mut self.artwork,
-                            )
-                        } else {
-                            render_home_view(
-                                ui,
-                                &self.theme,
-                                &state,
-                                &self.liked_ids,
-                                &self.history,
-                               false,
-                                &self.home_recommendations,
-                                self.home_recs_loading,
-                                reset_scroll,
-                                &mut self.artwork,
-                            )
-                        }
-                    }
-                };
-                let scrolled = top_fade_alpha(page_scrolled);
-                if scrolled > 0.0 {
-                    let fade_col = crate::ui::shell::top_fade_color(&self.theme).gamma_multiply(scrolled);
-                    let top_band = egui::Rect::from_min_max(
-                        panel_rect.left_top(),
-                        egui::pos2(panel_rect.right(), panel_rect.top() + TOP_BAR_HEIGHT),
-                    );
-                    ui.painter()
-                        .rect_filled(top_band, egui::CornerRadius::ZERO, fade_col);
-                    let grad_band = egui::Rect::from_min_max(
-                        egui::pos2(panel_rect.left(), panel_rect.top() + TOP_BAR_HEIGHT),
-                        egui::pos2(
-                            panel_rect.right(),
-                            panel_rect.top() + TOP_BAR_HEIGHT + TOP_FADE_BAND_H,
-                        ),
-                    );
-                    ui.painter()
-                        .add(egui::Shape::mesh(top_fade_band_mesh(grad_band, fade_col)));
-                }
-                out
-            })
-            .inner;
-
-        let debounce_repaint = if !self.now_playing_open && !self.now_playing_animating {
-            let (search_action, debounce_repaint) = render_floating_search_header(
-                ctx,
-                &self.theme,
-                central_panel_rect,
-                &mut self.search_bar,
-                self.is_searching,
-                &mut win_actions,
-            );
-            if let SearchBarAction::SubmitQuery(q) = search_action {
-                self.submit_query(ctx, &q, false);
-            }
-            debounce_repaint
-        } else {
-            None
-        };
-
-        if appearance_changed {
-            self.sync_appearance(ctx, ambient_accent, true);
-        }
-        self.apply_views_actions(ctx, &state, view_actions);
-
-        let np_bottom_reserve = if self.theme.classic.player_bar_floating {
-            self.theme.classic.bar_height + self.theme.classic.bar_margin[1]
-        } else {
-            bar_reserve_h
-        };
-        let (np_actions, np_close, np_anim) = render_now_playing_overlay_with_vinyl(
-            ctx,
-            &self.theme,
-            &state,
-            &self.liked_ids,
-            &mut self.artwork,
-            self.now_playing_open,
-            self.np_queue_open,
-            np_bottom_reserve,
-            &mut self.np_transition,
-            &mut win_actions,
-            self.vinyl_angle_rad,
-            self.bg_drift_phase,
-        );
-        self.now_playing_animating = np_anim;
-        if np_close {
-            self.now_playing_open = false;
-            ctx.request_repaint();
-        }
-        self.apply_views_actions(ctx, &state, np_actions);
-
-        if let Some(ToastUndoAction::RestoreLike { track, was_liked }) =
-            render_toast(ctx, &self.theme, &mut self.toast, np_bottom_reserve, now)
-        {
+        if let Some(ToastUndoAction::RestoreLike { track, was_liked }) = frame_out.toast_undo {
             if self.liked_ids.contains(&track.id) != was_liked {
                 self.toggle_like_track_with_toast(&track, false);
             }
             ctx.request_repaint();
         }
 
-        render_window_controls(ctx, &self.theme, window_maximized, &mut win_actions);
-
-        crate::ui::icons::render_unlike_hold_hint(ctx, &self.theme);
-        handle_edge_resize_hit_targets(ctx, window_maximized, &mut win_actions);
-
-        let post_view_key = self.current_view_key();
-        if post_view_key != self.last_view_key {
-            self.last_view_key = post_view_key;
-            self.pending_scroll_reset = true;
-            let changed_at = ctx.input(|i| i.time);
-            arrive::page(ctx, changed_at);
-            ctx.request_repaint();
+        let post_view_key = self.shell.classic().current_view_key(
+            &self.explore_state,
+            &self.search_state,
+            self.artist_page.as_ref(),
+        );
+        {
+            let classic = self.shell.classic_mut();
+            if post_view_key != classic.last_view_key {
+                classic.last_view_key = post_view_key;
+                classic.pending_scroll_reset = true;
+                classic.tab_changed_this_frame = true;
+                let changed_at = ctx.input(|i| i.time);
+                arrive::page(ctx, changed_at);
+                classic.arrive_active = true;
+                ctx.request_repaint();
+            }
         }
-        self.arrive_active = arrive::is_active(ctx);
 
         let artist_loading = self.artist_page.as_ref().is_some_and(|p| p.is_loading);
-        let next_repaint = if self.has_active_animation() {
+        let classic = self.shell.classic();
+        let next_repaint = if classic.has_active_animation() {
             Some(Duration::from_millis(16))
-        } else if self.seek_latch.pending_key_seek.is_some() {
+        } else if classic.seek_latch.pending_key_seek.is_some() {
             Some(Duration::from_millis(40))
-        } else if let Some(deb) = debounce_repaint {
+        } else if let Some(deb) = frame_out.debounce_repaint {
             Some(deb.max(Duration::from_millis(20)))
-        } else if bg_drift_active || vinyl_spin_active || disc_spin_active {
-            Some(Duration::from_millis(34))
         } else if state.is_playing
             || state.is_buffering
             || state.is_crossfading
@@ -2245,16 +1835,17 @@ impl BongApp {
             || self.home_recs_loading
             || self.explore_state.loading_vibe.is_some()
             || self.auto_vibe_loading
-            || self.seek_latch.pending_seek.is_some()
+            || classic.seek_latch.pending_seek.is_some()
         {
             Some(Duration::from_millis(55))
         } else {
-            self.toast
+            classic
+                .toast
                 .remaining(now)
                 .map(|rem| rem.min(Duration::from_secs(5)))
         };
 
-        (win_actions, next_repaint)
+        (frame_out.win_actions, next_repaint)
     }
 }
 
@@ -2510,9 +2101,12 @@ pub fn init_media_controls(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::player_bar::{PLAYER_BAR_HEIGHT, step_top_edge_seek_bar};
-    use crate::ui::preset::UiFontFamily;
-    use crate::ui::theme::build_font_definitions;
+    use crate::ui::classic::player_bar::{PLAYER_BAR_HEIGHT, render_player_bar, step_top_edge_seek_bar};
+    use crate::ui::classic::queue::render_queue_drawer;
+    use crate::ui::classic::theme::BongTheme;
+    use crate::ui::classic::widgets::shelf_scroll_offset_and_id;
+    use crate::ui::fonts::{UiFontFamily, build_font_definitions, configure_vietnamese_fonts};
+    use crate::ui::state::{MascotSlots, SeekLatchState};
 
     fn sample_track(id: u64, title: &str) -> Track {
         Track {
@@ -2862,7 +2456,7 @@ mod tests {
         let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
         let theme = BongTheme::from_preset(ThemePreset::BongWarm);
         let ctx = egui::Context::default();
-        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        configure_vietnamese_fonts(&ctx);
         theme.apply(&ctx);
         let state = AudioState {
             is_playing: false,
@@ -2917,13 +2511,15 @@ mod tests {
                 .inner;
             assert!(!p_actions.toggle_queue_drawer);
             let mut test_win = WindowActions::default();
-            let (q_actions, _, _) = render_queue_drawer(
+            let mut drawer_w = 340.0;
+            let (q_actions, _, _, _) = render_queue_drawer(
                 ctx,
                 &theme,
                 &state,
                 &mut artwork,
                 true,
                 PLAYER_BAR_HEIGHT,
+                &mut drawer_w,
                 &mut test_win,
             );
             assert!(!q_actions.clear_queue);
@@ -2943,8 +2539,8 @@ mod tests {
         let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
         let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
         let ctx = egui::Context::default();
-        crate::ui::theme::configure_vietnamese_fonts(&ctx);
-        app.theme.apply(&ctx);
+        configure_vietnamese_fonts(&ctx);
+        app.shell.classic().theme.apply(&ctx);
 
         let mut next_repaint = Some(Duration::from_secs(1));
         let mut out = egui::FullOutput::default();
@@ -2974,7 +2570,7 @@ mod tests {
     }
 
     #[test]
-    fn per_tab_scroll_isolation_resets_home_to_top_on_tab_switch() {
+    fn per_tab_scroll_isolation_resets_home_vertical_and_shelf_scroll_on_tab_switch() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -2986,6 +2582,20 @@ mod tests {
         let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
         app.home_recommendations = (1..=30)
             .map(|id| sample_track(id, &format!("Rec Track {id}")))
+            .collect();
+        app.history = (1..=8)
+            .map(|id| PlayHistoryEntry {
+                id: id as i64,
+                track_id: id,
+                title: format!("Hist Track {id}"),
+                artist: "Artist".into(),
+                duration_ms: 180_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: format!("https://soundcloud.com/bong/{id}"),
+                played_at: 1_700_000_000 + id as i64,
+                transcodings: Vec::new(),
+            })
             .collect();
 
         // Distinct scroll salts across all 6 destinations.
@@ -3003,11 +2613,11 @@ mod tests {
         assert_eq!(all_salts.len(), 6);
 
         let ctx = egui::Context::default();
-        crate::ui::theme::configure_vietnamese_fonts(&ctx);
-        app.theme.apply(&ctx);
+        configure_vietnamese_fonts(&ctx);
+        app.shell.classic().theme.apply(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 560.0));
 
-        // Frame 1: render Home
+        // Frame 1: render Home and locate the real scoped vertical ScrollArea id.
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -3018,9 +2628,14 @@ mod tests {
                 let _ = app.update(ctx, false);
             },
         );
+        let home_scroll_id = app
+            .shell
+            .classic()
+            .last_vertical_scroll_id
+            .expect("Home vertical scroll id must be recorded");
 
-        // Scroll Home down via wheel event inside CentralPanel.
-        let center_pos = egui::pos2(600.0, 300.0);
+        // Scroll Home down vertically inside CentralPanel.
+        let center_pos = egui::pos2(600.0, 400.0);
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -3039,9 +2654,24 @@ mod tests {
                 let _ = app.update(ctx, false);
             },
         );
+        let scrolled_y = egui::scroll_area::State::load(&ctx, home_scroll_id)
+            .map(|s| s.offset.y)
+            .unwrap_or(0.0);
+        assert!(
+            scrolled_y > 50.0,
+            "Home vertical scroll offset must actually be > 50px before testing reset, got {scrolled_y}"
+        );
 
-        // Switch away to Settings, then back to Home -> must trigger pending_scroll_reset -> 0.0!
-        app.nav = NavDestination::Settings;
+        // Also seed a non-zero horizontal scroll offset on the real scoped `home_recent_shelf` child ScrollArea ID.
+        let (_, shelf_scroll_id_opt) = shelf_scroll_offset_and_id(&ctx, "home_recent_shelf");
+        let shelf_id = shelf_scroll_id_opt.expect("home_recent_shelf child ScrollArea id must be recorded");
+        if let Some(mut st) = egui::scroll_area::State::load(&ctx, shelf_id) {
+            st.offset.x = 240.0;
+            st.store(&ctx, shelf_id);
+        }
+
+        // Switch away to Settings, then back to Home -> must reset vertical + shelf scroll to 0.0!
+        app.shell.classic_mut().nav = NavDestination::Settings;
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -3052,7 +2682,7 @@ mod tests {
                 let _ = app.update(ctx, false);
             },
         );
-        app.nav = NavDestination::Home;
+        app.shell.classic_mut().nav = NavDestination::Home;
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -3063,15 +2693,85 @@ mod tests {
                 let _ = app.update(ctx, false);
             },
         );
-        // Verify Home scroll offset was reset cleanly to 0.0 on tab switch.
-        let home_scroll_id = egui::Id::new(NavDestination::Home.scroll_id_salt());
         let saved_offset = egui::scroll_area::State::load(&ctx, home_scroll_id)
             .map(|s| s.offset.y)
             .unwrap_or(0.0);
         assert!(
             saved_offset.abs() <= 0.5,
-            "returning to Trang chủ must reset vertical scroll offset to 0.0, got {saved_offset}"
+            "returning to Trang chủ must reset real vertical scroll offset to 0.0, got {saved_offset}"
         );
+        let shelf_offset_x = egui::scroll_area::State::load(&ctx, shelf_id)
+            .map(|s| s.offset.x)
+            .unwrap_or(0.0);
+        assert!(
+            shelf_offset_x.abs() <= 0.5,
+            "returning to Trang chủ must reset home_recent_shelf horizontal offset to 0.0, got {shelf_offset_x}"
+        );
+        let (meta_offset_x, _) = shelf_scroll_offset_and_id(&ctx, "home_recent_shelf");
+        assert!(
+            meta_offset_x.abs() <= 0.5,
+            "home_recent_shelf meta offset must reset to 0.0, got {meta_offset_x}"
+        );
+    }
+
+    #[test]
+    fn switching_tracks_with_now_playing_closed_keeps_search_header_visible() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        app.shell.classic().theme.apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 680.0));
+
+        let t1 = sample_track(101, "First Song");
+        let t2 = sample_track(202, "Second Song");
+        app.engine.play_track_now(t1);
+        for f in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(f as f64 * 0.1),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = app.update(ctx, false);
+                },
+            );
+            assert!(
+                app.shell.classic().last_search_header_visible,
+                "search header must remain visible during initial track load (frame {f})"
+            );
+        }
+
+        // Switch tracks while Now Playing stays closed; step past the 0.55s accent crossfade settle frame.
+        app.engine.play_track_now(t2);
+        for f in 0..16 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(0.5 + f as f64 * 0.06),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = app.update(ctx, false);
+                },
+            );
+            assert!(
+                !app.shell.classic().now_playing_open,
+                "Now Playing must remain closed on track switch"
+            );
+            assert!(
+                app.shell.classic().last_search_header_visible,
+                "Bug 1 regression: search header disappeared during track switch / settle frame {f}"
+            );
+        }
     }
 
     #[test]
@@ -3085,10 +2785,10 @@ mod tests {
         let sc = ScClient::new(db.clone()).expect("sc client");
         let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
         let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
-        app.nav = NavDestination::Settings;
+        app.shell.classic_mut().nav = NavDestination::Settings;
 
         let ctx = egui::Context::default();
-        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        configure_vietnamese_fonts(&ctx);
         app.apply_theme_preset(&ctx, ThemePreset::LinuxRice);
 
         let mut next_repaint = Some(Duration::from_secs(1));
@@ -3110,7 +2810,7 @@ mod tests {
             );
         }
 
-        assert_eq!(app.theme.preset, ThemePreset::LinuxRice);
+        assert_eq!(app.shell.classic().theme.preset, ThemePreset::LinuxRice);
         let tex_id = app
             .wallpaper_backdrop
             .texture_id()
@@ -3136,7 +2836,7 @@ mod tests {
 
         // Switching back to BongWarm from Settings drops the backdrop texture cleanly.
         app.apply_theme_preset(&ctx, ThemePreset::BongWarm);
-        assert_eq!(app.theme.preset, ThemePreset::BongWarm);
+        assert_eq!(app.shell.classic().theme.preset, ThemePreset::BongWarm);
         assert!(!app.wallpaper_backdrop.has_texture());
     }
 
@@ -3298,12 +2998,12 @@ mod tests {
         let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
         let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
         let ctx = egui::Context::default();
-        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        configure_vietnamese_fonts(&ctx);
         let state = app.engine.snapshot();
 
-        assert!(!app.queue_drawer_open);
-        assert!(!app.now_playing_open);
-        assert!(app.np_queue_open, "integrated Now Playing queue defaults to open");
+        assert!(!app.shell.classic().queue_drawer_open);
+        assert!(!app.shell.classic().now_playing_open);
+        assert!(app.shell.classic().np_queue_open, "integrated Now Playing queue defaults to open");
 
         // 1) Outside Now Playing: Queue button toggles side Queue Drawer.
         app.apply_player_actions(
@@ -3314,8 +3014,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(app.queue_drawer_open);
-        assert!(app.np_queue_open);
+        assert!(app.shell.classic().queue_drawer_open);
+        assert!(app.shell.classic().np_queue_open);
 
         // 2) Opening Now Playing hides side Queue Drawer; Queue button now toggles `np_queue_open`.
         app.apply_player_actions(
@@ -3326,8 +3026,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(app.now_playing_open);
-        assert!(!app.queue_drawer_open, "side Queue Drawer must never coexist with Now Playing");
+        assert!(app.shell.classic().now_playing_open);
+        assert!(!app.shell.classic().queue_drawer_open, "side Queue Drawer must never coexist with Now Playing");
 
         app.apply_player_actions(
             &ctx,
@@ -3337,8 +3037,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(!app.np_queue_open, "Queue button inside Now Playing must toggle np_queue_open");
-        assert!(!app.queue_drawer_open);
+        assert!(!app.shell.classic().np_queue_open, "Queue button inside Now Playing must toggle np_queue_open");
+        assert!(!app.shell.classic().queue_drawer_open);
 
         // 3) Ctrl+K immediately closes Now Playing and requests Search input focus.
         let _ = ctx.run(
@@ -3356,20 +3056,20 @@ mod tests {
                 app.handle_keyboard_shortcuts(ctx, &state);
             },
         );
-        assert!(!app.now_playing_open, "Ctrl+K must immediately close Now Playing");
-        assert!(app.search_bar.focus_requested, "Ctrl+K must focus Search input");
+        assert!(!app.shell.classic().now_playing_open, "Ctrl+K must immediately close Now Playing");
+        assert!(app.shell.classic().search_bar.focus_requested, "Ctrl+K must focus Search input");
 
         // 4) Submitting a search query closes Now Playing.
-        app.now_playing_open = true;
+        app.shell.classic_mut().now_playing_open = true;
         app.submit_query(&ctx, "lofi chill", false);
         if let Some(cancel) = app.search_cancel.take() {
             cancel.cancel();
         }
-        assert!(!app.now_playing_open, "submitting a search must close Now Playing");
-        assert_eq!(app.nav, NavDestination::Search);
+        assert!(!app.shell.classic().now_playing_open, "submitting a search must close Now Playing");
+        assert_eq!(app.shell.classic().nav, NavDestination::Search);
 
         // 5) Opening an artist page closes Now Playing.
-        app.now_playing_open = true;
+        app.shell.classic_mut().now_playing_open = true;
         app.open_artist_page_by_name(
             &ctx,
             "Chill Artist".to_string(),
@@ -3378,7 +3078,7 @@ mod tests {
         if let Some(cancel) = app.artist_cancel.take() {
             cancel.cancel();
         }
-        assert!(!app.now_playing_open, "opening an artist must close Now Playing");
-        assert_eq!(app.nav, NavDestination::Artist);
+        assert!(!app.shell.classic().now_playing_open, "opening an artist must close Now Playing");
+        assert_eq!(app.shell.classic().nav, NavDestination::Artist);
     }
 }

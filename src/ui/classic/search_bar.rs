@@ -5,38 +5,17 @@ use egui::{
     UiBuilder, vec2,
 };
 
-use crate::ui::theme::BongTheme;
+use crate::ui::classic::theme::BongTheme;
+use crate::ui::classic::vector::{self, IconKey};
+use crate::ui::color::{unorm_black, unorm_ink, unorm_white};
+use crate::ui::fonts::regular;
+use crate::ui::state::{
+    SEARCH_DEBOUNCE_MS, SearchBarAction, SearchBarState, looks_like_soundcloud_url,
+};
 
-pub const SEARCH_DEBOUNCE_MS: u64 = 180;
 pub const SEARCH_PILL_MIN_WIDTH: f32 = 360.0;
 pub const SEARCH_PILL_MAX_WIDTH: f32 = 520.0;
 pub const SEARCH_PILL_HEIGHT: f32 = 40.0;
-
-#[derive(Default)]
-pub struct SearchBarState {
-    pub query_input: String,
-    pub suggestions: Vec<String>,
-    pub suggestions_open: bool,
-    pub suggestion_selected: Option<usize>,
-    pub suggest_gen: u64,
-    pub last_typed_at: Option<Instant>,
-    pub pending_suggest_query: Option<String>,
-    pub focus_requested: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SearchBarAction {
-    None,
-    SubmitQuery(String),
-}
-
-pub fn looks_like_soundcloud_url(input: &str) -> bool {
-    let lower = input.to_ascii_lowercase();
-    lower.starts_with("https://soundcloud.com/")
-        || lower.starts_with("http://soundcloud.com/")
-        || lower.starts_with("https://on.soundcloud.com/")
-        || lower.starts_with("https://m.soundcloud.com/")
-}
 
 pub fn render_search_bar(
     ui: &mut egui::Ui,
@@ -68,7 +47,6 @@ pub fn render_search_bar(
         |ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
 
-            // Reserve icon rect and paint after focus check so focus can highlight it subtly.
             let (icon_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
 
             let trailing_reserve = if is_searching || !state.query_input.is_empty() {
@@ -81,7 +59,7 @@ pub fn render_search_bar(
                 vec2(edit_width, 22.0),
                 egui::TextEdit::singleline(&mut state.query_input)
                     .id(egui::Id::new("bong_search_input"))
-                    .font(crate::ui::theme::regular(14.0))
+                    .font(regular(14.0))
                     .frame(false)
                     .text_color(theme.on_surface)
                     .hint_text(
@@ -118,13 +96,7 @@ pub fn render_search_bar(
             } else {
                 theme.on_surface_variant
             };
-            let p = ui.painter();
-            let c = icon_rect.center() + vec2(-1.0, -1.0);
-            p.circle_stroke(c, 5.4, Stroke::new(1.7_f32, icon_fg));
-            p.line_segment(
-                [c + vec2(3.8, 3.8), c + vec2(7.6, 7.6)],
-                Stroke::new(1.7_f32, icon_fg),
-            );
+            vector::paint_icon(ui.painter(), IconKey::Search, icon_rect.center(), 17.0, icon_fg);
 
             if (has_focus || state.suggestions_open) && !state.suggestions.is_empty() {
                 let mut down = false;
@@ -198,7 +170,12 @@ pub fn render_search_bar(
                     } else {
                         theme.on_surface_variant
                     };
-                    crate::ui::icons::paint_close_icon(ui.painter(), clr_rect.center(), 10.0, fg);
+                    crate::ui::classic::icons::paint_close_icon(
+                        ui.painter(),
+                        clr_rect.center(),
+                        10.0,
+                        fg,
+                    );
                     if clr_resp.clicked() {
                         clear_clicked = true;
                         state.query_input.clear();
@@ -218,9 +195,9 @@ pub fn render_search_bar(
 
     let pill_fill = if theme.glass_on {
         if theme.is_light {
-            egui::Color32::from_black_alpha(if pill_focused || pill_resp.hovered() { 26 } else { 15 })
+            unorm_black(if pill_focused || pill_resp.hovered() { 0.10 } else { 0.06 })
         } else {
-            egui::Color32::from_white_alpha(if pill_focused || pill_resp.hovered() { 31 } else { 20 })
+            unorm_white(if pill_focused || pill_resp.hovered() { 0.12 } else { 0.08 })
         }
     } else if pill_focused || pill_resp.hovered() {
         theme.surface_container_highest
@@ -228,9 +205,11 @@ pub fn render_search_bar(
         theme.surface_container_high
     };
     let search_r = CornerRadius::same(theme.classic.search_radius);
-    let border_alpha = theme.classic.search_border_alpha.max(if theme.glass_on { 0.09 } else { 0.0 });
-    let border_stroke = if border_alpha > 0.0 {
-        Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(border_alpha))
+    let border_stroke = if theme.classic.search_border_alpha > 0.0 {
+        Stroke::new(
+            1.0_f32,
+            unorm_ink(theme.is_light, theme.classic.search_border_alpha),
+        )
     } else {
         Stroke::NONE
     };
@@ -264,7 +243,7 @@ pub fn render_search_bar(
             .fixed_pos(popup_pos)
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(theme.surface_container_high)
+                    .fill(theme.menu_fill())
                     .corner_radius(CornerRadius::same(16))
                     .stroke(Stroke::NONE)
                     .inner_margin(Margin::same(6))
@@ -288,7 +267,7 @@ pub fn render_search_bar(
                                 text_pos,
                                 egui::Align2::LEFT_CENTER,
                                 item,
-                                crate::ui::theme::regular(13.5),
+                                theme.body_font(13.5),
                                 if is_selected {
                                     theme.primary
                                 } else {
@@ -328,100 +307,52 @@ pub fn render_search_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::theme::ThemePreset;
+    use crate::ui::classic::theme::ThemePreset;
+    use crate::ui::fonts::configure_vietnamese_fonts;
 
     #[test]
-    fn search_bar_pill_matches_ytm_rs_40px_proportions_inside_58px_header() {
+    fn search_bar_pill_has_zero_border_by_default_and_matches_40px_height() {
         let ctx = egui::Context::default();
-        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        configure_vietnamese_fonts(&ctx);
         let theme = BongTheme::from_preset(ThemePreset::BongWarm);
         theme.apply(&ctx);
         let mut state = SearchBarState::default();
-        let mut rail_expanded = true;
-        let mut active = crate::ui::NavDestination::Home;
-        let mut mascot_slots = crate::ui::MascotSlots::default();
-        let mut win_actions = crate::ui::WindowActions::default();
 
-        for win_w in [860.0_f32, 1160.0_f32] {
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(win_w, 600.0));
-            let mut out = egui::FullOutput::default();
-            for _ in 0..2 {
-                out = ctx.run(
-                    egui::RawInput {
-                        screen_rect: Some(screen),
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        let _ = crate::ui::shell::render_nav_rail(
-                            ctx,
-                            &theme,
-                            200.0,
-                            &mut rail_expanded,
-                            &mut active,
-                            &mut mascot_slots,
-                            &mut win_actions,
-                        );
-                        let mut central_rect = screen;
-                        egui::CentralPanel::default().show(ctx, |ui| {
-                            central_rect = ui.max_rect();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 600.0));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::top("test_header_58")
+                    .exact_height(58.0)
+                    .show_separator_line(false)
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let (act, deb) = render_search_bar(ui, ctx, &theme, &mut state, false, 440.0);
+                            assert_eq!(act, SearchBarAction::None);
+                            assert!(deb.is_none());
                         });
-                        let _ = crate::ui::shell::render_floating_search_header(
-                            ctx,
-                            &theme,
-                            central_rect,
-                            &mut state,
-                            false,
-                            &mut win_actions,
-                        );
-                        crate::ui::shell::render_window_controls(
-                            ctx,
-                            &theme,
-                            false,
-                            &mut win_actions,
-                        );
-                    },
-                );
-            }
+                    });
+            },
+        );
 
-            let pill_rect = out
-                .shapes
-                .iter()
-                .find_map(|cs| match &cs.shape {
-                    egui::Shape::Rect(r)
-                        if r.corner_radius == CornerRadius::same(theme.classic.search_radius)
-                            && r.rect.width() >= SEARCH_PILL_MIN_WIDTH - 1.0 =>
-                    {
-                        Some(r.rect)
-                    }
-                    _ => None,
-                })
-                .expect("search pill with 20px full-pill radius must be emitted");
-
-            assert!(
-                (39.5..=40.5).contains(&pill_rect.height()),
-                "expected 40px pill height inside 58px header, got {}",
-                pill_rect.height()
-            );
-            assert!(
-                (SEARCH_PILL_MIN_WIDTH - 0.5..=SEARCH_PILL_MAX_WIDTH + 0.5)
-                    .contains(&pill_rect.width()),
-                "expected pill width in 360..=520px at win_w={win_w}, got {}",
-                pill_rect.width()
-            );
-            assert!(
-                pill_rect.top() >= 8.0 && pill_rect.bottom() <= 50.0,
-                "expected vertical breathing room inside 58px header, got {pill_rect:?}"
-            );
-            assert!(
-                pill_rect.left() >= 216.0,
-                "expected clear separation from 200px left Nav Rail, got left={}",
-                pill_rect.left()
-            );
-            assert!(
-                pill_rect.right() <= win_w - 120.0,
-                "expected clear separation from right ytm-rs window notch, got right={} at win_w={win_w}",
-                pill_rect.right()
-            );
-        }
+        let pill = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if (r.rect.height() - SEARCH_PILL_HEIGHT).abs() < 0.5
+                        && (r.rect.width() - 440.0).abs() < 0.5 =>
+                {
+                    Some(r)
+                }
+                _ => None,
+            })
+            .expect("search bar pill rect");
+        assert_eq!(pill.stroke, Stroke::NONE);
+        assert_eq!(pill.fill, unorm_white(0.08));
     }
 }

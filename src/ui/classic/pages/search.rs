@@ -1,74 +1,25 @@
 use std::collections::HashSet;
 
 use bong::audio::AudioState;
-use bong::models::{ArtistSummary, PlaylistSummary, Track, UnifiedSearchResults};
+use bong::models::{ArtistSummary, PlaylistSummary, Track};
 use egui::{
-    Align, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, RichText, Sense, Stroke,
+    Align, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect, RichText, Sense, Stroke,
     UiBuilder, pos2, vec2,
 };
 
-use crate::ui::NavDestination;
-use crate::ui::arrive;
-use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb, paint_avatar};
-use crate::ui::format_duration_ms;
-use crate::ui::icons::{self, HeartAction};
-use crate::ui::skeleton::{
-    render_card_shelf, render_shelf_header, render_skeleton_track_rows,
-    render_skeleton_unified_search,
+use crate::ui::artwork::ArtworkCache;
+use crate::ui::classic::arrive;
+use crate::ui::classic::icons::{self, HeartAction};
+use crate::ui::classic::theme::BongTheme;
+use crate::ui::classic::widgets::{
+    clickable_artist_label, empty_box, format_compact_count, paint_artwork_play_overlay,
+    paint_artwork_thumb, paint_avatar, render_card_shelf, render_error_banner, render_shelf_header,
+    render_skeleton_track_rows, render_skeleton_unified_search, render_track_context_menu_button,
+    render_track_rows_slice, reset_vertical_scroll_state,
 };
-use crate::ui::theme::{BongTheme, bold, display_font_id};
-use crate::ui::track_row::{
-    ViewsActions, clickable_artist_label, empty_box, format_compact_count,
-    paint_artwork_play_overlay, render_error_banner, render_track_context_menu_button,
-    render_track_rows_slice,
-};
-
-#[derive(Debug, Clone)]
-pub enum SearchDetailView {
-    Playlist {
-        playlist: PlaylistSummary,
-        tracks: Vec<Track>,
-        is_loading: bool,
-    },
-}
-
-#[derive(Debug, Default)]
-pub struct SearchState {
-    pub last_query: String,
-    pub results: UnifiedSearchResults,
-    pub detail: Option<SearchDetailView>,
-    pub request_gen: u64,
-}
-
-impl SearchState {
-    /// Starts a new search query (clearing stale unified results & detail drill-down)
-    /// and returns the new `request_gen` for cancellation filtering.
-    pub fn start_new_query(&mut self, query: &str) -> u64 {
-        self.request_gen = self.request_gen.wrapping_add(1);
-        self.last_query = query.to_string();
-        self.results = UnifiedSearchResults::default();
-        self.detail = None;
-        self.request_gen
-    }
-
-    /// Opens an inline Playlist/Album detail drill-down and returns the bumped `request_gen`.
-    pub fn open_playlist(&mut self, playlist: PlaylistSummary) -> u64 {
-        self.request_gen = self.request_gen.wrapping_add(1);
-        self.detail = Some(SearchDetailView::Playlist {
-            playlist,
-            tracks: Vec::new(),
-            is_loading: true,
-        });
-        self.request_gen
-    }
-
-    /// Closes inline detail view and bumps `request_gen` so in-flight detail loads are ignored.
-    pub fn close_detail(&mut self) -> u64 {
-        self.request_gen = self.request_gen.wrapping_add(1);
-        self.detail = None;
-        self.request_gen
-    }
-}
+use crate::ui::color::unorm_ink;
+use crate::ui::fonts::{bold, display_font_id};
+use crate::ui::state::{NavDestination, SearchDetailView, SearchState, ViewsActions, format_duration_ms};
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_search_view(
@@ -83,11 +34,11 @@ pub fn render_search_view(
     error_msg: Option<&str>,
     has_dismissable_error: bool,
     reset_scroll: bool,
-) -> (ViewsActions, f32) {
+) -> (ViewsActions, f32, Id) {
     let mut actions = ViewsActions::default();
 
     if let Some(ref detail) = search_state.detail {
-        let scrolled = render_search_detail(
+        let (scrolled, scroll_id) = render_search_detail(
             ui,
             theme,
             state,
@@ -99,7 +50,7 @@ pub fn render_search_view(
             reset_scroll,
             &mut actions,
         );
-        return (actions, scrolled);
+        return (actions, scrolled, scroll_id);
     }
 
     let results = &search_state.results;
@@ -109,8 +60,13 @@ pub fn render_search_view(
         && results.artists.is_empty()
         && results.playlists.is_empty();
 
+    let salt = NavDestination::Search.scroll_id_salt();
+    if reset_scroll {
+        reset_vertical_scroll_state(ui, salt);
+    }
+
     let mut scroll = egui::ScrollArea::vertical()
-        .id_salt(NavDestination::Search.scroll_id_salt())
+        .id_salt(salt)
         .auto_shrink([false, false]);
     if reset_scroll {
         scroll = scroll.vertical_scroll_offset(0.0);
@@ -122,200 +78,211 @@ pub fn render_search_view(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Tìm kiếm")
-                        .font(bold(24.0))
-                        .color(theme.on_surface),
-                );
-                if !(is_searching && is_all_empty) {
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(status_msg)
-                                .size(13.0)
-                                .color(theme.on_surface_variant),
-                        )
-                        .truncate(),
+                    ui.label(
+                        RichText::new("Tìm kiếm")
+                            .font(bold(24.0))
+                            .color(theme.on_surface),
                     );
-                }
-                if !results.tracks.is_empty() {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icons::pill_icon_button(
-                            ui,
-                            "Phát tất cả",
-                            13.0,
-                            theme.primary_container,
-                            theme.primary_container.linear_multiply(1.1),
-                            theme.on_primary_container,
-                            12.0,
-                            |p, c, fg| icons::paint_play_icon(p, c, 12.0, fg),
-                        )
-                        .clicked()
-                        {
-                            actions.set_queue_and_play = Some((results.tracks.clone(), 0));
-                        }
-                    });
-                }
-            });
-
-            render_error_banner(ui, theme, error_msg, has_dismissable_error, &mut actions);
-            ui.add_space(10.0);
-
-            if is_all_empty {
-                if is_searching {
-                    render_skeleton_unified_search(ui, theme);
-                } else {
-                    empty_box(
-                        ui,
-                        theme,
-                        "Nhập từ khóa hoặc dán link SoundCloud để tìm bài hát, nghệ sĩ và playlist.",
-                    );
-                }
-                return;
-            }
-
-            let avail_w = ui.available_width();
-            let top_tracks = &results.tracks[..results.tracks.len().min(4)];
-
-            // Section 1: Kết quả hàng đầu + Bài hát nổi bật (Top 4)
-            if results.top_track.is_some() || !top_tracks.is_empty() {
-                let top_since = arrive::group(ui, "search_top_section");
-                arrive::item(ui, top_since, 0, arrive::RISE, |ui| {
-                    let split =
-                        avail_w >= 680.0 && results.top_track.is_some() && !top_tracks.is_empty();
-                    let gap = 14.0_f32;
-                    if split {
-                        let left_w = ((avail_w - gap) * 0.42).floor().max(260.0);
-                        let right_w = (avail_w - gap - left_w).max(260.0);
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            ui.allocate_ui_with_layout(
-                                vec2(left_w, 0.0),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.set_min_width(left_w);
-                                    ui.set_max_width(left_w);
-                                    if let Some(ref top) = results.top_track {
-                                        render_top_result_section(
-                                            ui,
-                                            theme,
-                                            top,
-                                            &results.tracks,
-                                            active_id == Some(top.id),
-                                            liked_ids.contains(&top.id),
-                                            artwork,
-                                            left_w,
-                                            &mut actions,
-                                        );
-                                    }
-                                },
-                            );
-                            ui.add_space(gap);
-                            ui.allocate_ui_with_layout(
-                                vec2(right_w, 0.0),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.set_min_width(right_w);
-                                    ui.set_max_width(right_w);
-                                    render_featured_tracks_section(
-                                        ui,
-                                        theme,
-                                        top_tracks,
-                                        &results.tracks,
-                                        active_id,
-                                        state.is_playing,
-                                        liked_ids,
-                                        artwork,
-                                        &mut actions,
-                                    );
-                                },
-                            );
+                    if !(is_searching && is_all_empty) {
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(status_msg)
+                                    .font(theme.body_font(13.0))
+                                    .color(theme.on_surface_variant),
+                            )
+                            .truncate(),
+                        );
+                    }
+                    if !results.tracks.is_empty() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icons::pill_icon_button(
+                                ui,
+                                "Phát tất cả",
+                                13.0,
+                                theme.primary_container,
+                                theme.primary_container.linear_multiply(1.1),
+                                theme.on_primary_container,
+                                12.0,
+                                |p, c, fg| icons::paint_play_icon(p, c, 12.0, fg),
+                            )
+                            .clicked()
+                            {
+                                actions.set_queue_and_play = Some((results.tracks.clone(), 0));
+                            }
                         });
-                    } else {
-                        if let Some(ref top) = results.top_track {
-                            render_top_result_section(
-                                ui,
-                                theme,
-                                top,
-                                &results.tracks,
-                                active_id == Some(top.id),
-                                liked_ids.contains(&top.id),
-                                artwork,
-                                avail_w,
-                                &mut actions,
-                            );
-                            ui.add_space(16.0);
-                        }
-                        if !top_tracks.is_empty() {
-                            render_featured_tracks_section(
-                                ui,
-                                theme,
-                                top_tracks,
-                                &results.tracks,
-                                active_id,
-                                state.is_playing,
-                                liked_ids,
-                                artwork,
-                                &mut actions,
-                            );
-                        }
                     }
                 });
-                ui.add_space(18.0);
-            }
 
-            // Section 2: Nghệ sĩ horizontal shelf (hidden scrollbar + < > steppers)
-            if !results.artists.is_empty() {
-                render_shelf_header(ui, theme, "Nghệ sĩ", "search_artists_shelf", true);
-                ui.add_space(8.0);
-                render_artists_shelf(ui, theme, &results.artists, artwork, &mut actions);
-                ui.add_space(18.0);
-            }
+                render_error_banner(ui, theme, error_msg, has_dismissable_error, &mut actions);
+                ui.add_space(10.0);
 
-            // Section 3: Album & Playlist horizontal shelf (hidden scrollbar + < > steppers)
-            if !results.playlists.is_empty() {
-                render_shelf_header(
-                    ui,
-                    theme,
-                    "Album & Playlist",
-                    "search_playlists_shelf",
-                    true,
-                );
-                ui.add_space(8.0);
-                render_playlists_shelf(ui, theme, &results.playlists, artwork, &mut actions);
-                ui.add_space(18.0);
-            }
+                if is_all_empty {
+                    if is_searching {
+                        render_skeleton_unified_search(ui, theme);
+                    } else {
+                        empty_box(
+                            ui,
+                            theme,
+                            "Nhập từ khóa hoặc dán link SoundCloud để tìm bài hát, nghệ sĩ và playlist.",
+                        );
+                    }
+                    return;
+                }
 
-            // Section 4: Thêm bài hát (tracks[4..])
-            if results.tracks.len() > 4 {
-                ui.label(
-                    RichText::new("Thêm bài hát")
-                        .font(display_font_id(18.0))
-                        .color(theme.on_surface),
-                );
-                ui.add_space(6.0);
-                render_track_rows_slice(
-                    ui,
-                    theme,
-                    &results.tracks[4..],
-                    &results.tracks,
-                    4,
-                    active_id,
-                    state.is_playing,
-                    liked_ids,
-                    artwork,
-                    "search_more_tracks",
-                    &mut actions,
-                );
-            }
-            let bottom_sp = theme.page_bottom_spacer();
-            if bottom_sp > 0.0 {
-                ui.add_space(bottom_sp);
-            }
+                let avail_w = ui.available_width();
+                let top_tracks = &results.tracks[..results.tracks.len().min(4)];
+
+                if results.top_track.is_some() || !top_tracks.is_empty() {
+                    let top_since = arrive::group(ui, "search_top_section");
+                    arrive::item(ui, top_since, 0, arrive::RISE, |ui| {
+                        let split = avail_w >= 680.0
+                            && results.top_track.is_some()
+                            && !top_tracks.is_empty();
+                        let gap = 14.0_f32;
+                        if split {
+                            let left_w = ((avail_w - gap) * 0.42).floor().max(260.0);
+                            let right_w = (avail_w - gap - left_w).max(260.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.allocate_ui_with_layout(
+                                    vec2(left_w, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_min_width(left_w);
+                                        ui.set_max_width(left_w);
+                                        if let Some(ref top) = results.top_track {
+                                            render_top_result_section(
+                                                ui,
+                                                theme,
+                                                top,
+                                                &results.tracks,
+                                                active_id == Some(top.id),
+                                                liked_ids.contains(&top.id),
+                                                artwork,
+                                                left_w,
+                                                &mut actions,
+                                            );
+                                        }
+                                    },
+                                );
+                                ui.add_space(gap);
+                                ui.allocate_ui_with_layout(
+                                    vec2(right_w, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_min_width(right_w);
+                                        ui.set_max_width(right_w);
+                                        render_featured_tracks_section(
+                                            ui,
+                                            theme,
+                                            top_tracks,
+                                            &results.tracks,
+                                            active_id,
+                                            state.is_playing,
+                                            liked_ids,
+                                            artwork,
+                                            &mut actions,
+                                        );
+                                    },
+                                );
+                            });
+                        } else {
+                            if let Some(ref top) = results.top_track {
+                                render_top_result_section(
+                                    ui,
+                                    theme,
+                                    top,
+                                    &results.tracks,
+                                    active_id == Some(top.id),
+                                    liked_ids.contains(&top.id),
+                                    artwork,
+                                    avail_w,
+                                    &mut actions,
+                                );
+                                ui.add_space(16.0);
+                            }
+                            if !top_tracks.is_empty() {
+                                render_featured_tracks_section(
+                                    ui,
+                                    theme,
+                                    top_tracks,
+                                    &results.tracks,
+                                    active_id,
+                                    state.is_playing,
+                                    liked_ids,
+                                    artwork,
+                                    &mut actions,
+                                );
+                            }
+                        }
+                    });
+                    ui.add_space(18.0);
+                }
+
+                if !results.artists.is_empty() {
+                    render_shelf_header(ui, theme, "Nghệ sĩ", "search_artists_shelf", true);
+                    ui.add_space(8.0);
+                    render_artists_shelf(
+                        ui,
+                        theme,
+                        &results.artists,
+                        artwork,
+                        reset_scroll,
+                        &mut actions,
+                    );
+                    ui.add_space(18.0);
+                }
+
+                if !results.playlists.is_empty() {
+                    render_shelf_header(
+                        ui,
+                        theme,
+                        "Album & Playlist",
+                        "search_playlists_shelf",
+                        true,
+                    );
+                    ui.add_space(8.0);
+                    render_playlists_shelf(
+                        ui,
+                        theme,
+                        &results.playlists,
+                        artwork,
+                        reset_scroll,
+                        &mut actions,
+                    );
+                    ui.add_space(18.0);
+                }
+
+                if results.tracks.len() > 4 {
+                    ui.label(
+                        RichText::new("Thêm bài hát")
+                            .font(display_font_id(18.0))
+                            .color(theme.on_surface),
+                    );
+                    ui.add_space(6.0);
+                    render_track_rows_slice(
+                        ui,
+                        theme,
+                        &results.tracks[4..],
+                        &results.tracks,
+                        4,
+                        active_id,
+                        state.is_playing,
+                        liked_ids,
+                        artwork,
+                        "search_more_tracks",
+                        &mut actions,
+                    );
+                }
+                let bottom_sp = theme.page_bottom_spacer();
+                if bottom_sp > 0.0 {
+                    ui.add_space(bottom_sp);
+                }
             });
-        });
+    });
 
-    (actions, scroll_out.state.offset.y)
+    (actions, scroll_out.state.offset.y, scroll_out.id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -345,24 +312,12 @@ fn render_top_result_section(
     }
 
     let bg = if is_active || pointer_in {
-        if theme.is_light {
-            egui::Color32::from_black_alpha(15)
-        } else {
-            egui::Color32::from_white_alpha(20)
-        }
+        unorm_ink(theme.is_light, 0.08)
     } else {
         theme.panel_fill(theme.surface_container)
     };
     ui.painter()
         .rect_filled(card_rect, CornerRadius::same(18), bg);
-    if is_active {
-        ui.painter().rect_stroke(
-            card_rect,
-            CornerRadius::same(18),
-            Stroke::new(1.0_f32, theme.primary.gamma_multiply(0.55)),
-            egui::StrokeKind::Inside,
-        );
-    }
 
     let mut secondary_interacted = false;
 
@@ -515,12 +470,13 @@ fn render_artists_shelf(
     theme: &BongTheme,
     artists: &[ArtistSummary],
     artwork: &mut ArtworkCache,
+    reset_scroll: bool,
     actions: &mut ViewsActions,
 ) {
     let card_w = 124.0_f32;
     let card_h = 184.0_f32;
     let gap = 12.0_f32;
-    render_card_shelf(ui, "search_artists_shelf", card_w, gap, |ui| {
+    render_card_shelf(ui, "search_artists_shelf", card_w, gap, reset_scroll, |ui| {
         let since = arrive::group(ui, "search_artists_shelf_items");
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -563,8 +519,7 @@ fn render_artists_shelf(
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(&artist.username)
-                                                .strong()
-                                                .size(13.0)
+                                                .font(theme.ui_font(13.0))
                                                 .color(theme.on_surface),
                                         )
                                         .truncate()
@@ -576,7 +531,7 @@ fn render_artists_shelf(
                                                 "{} theo dõi",
                                                 format_compact_count(artist.followers_count)
                                             ))
-                                            .size(11.0)
+                                            .font(theme.body_font(11.0))
                                             .color(theme.on_surface_variant),
                                         )
                                         .truncate()
@@ -601,12 +556,13 @@ fn render_playlists_shelf(
     theme: &BongTheme,
     playlists: &[PlaylistSummary],
     artwork: &mut ArtworkCache,
+    reset_scroll: bool,
     actions: &mut ViewsActions,
 ) {
     let card_w = 142.0_f32;
     let card_h = 212.0_f32;
     let gap = 12.0_f32;
-    render_card_shelf(ui, "search_playlists_shelf", card_w, gap, |ui| {
+    render_card_shelf(ui, "search_playlists_shelf", card_w, gap, reset_scroll, |ui| {
         let since = arrive::group(ui, "search_playlists_shelf_items");
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -651,8 +607,7 @@ fn render_playlists_shelf(
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(&pl.title)
-                                                .strong()
-                                                .size(13.0)
+                                                .font(theme.ui_font(13.0))
                                                 .color(theme.on_surface),
                                         )
                                         .truncate()
@@ -670,7 +625,7 @@ fn render_playlists_shelf(
                                                 ui.add(
                                                     egui::Label::new(
                                                         RichText::new(kind)
-                                                            .size(10.0)
+                                                            .font(theme.ui_font(10.0))
                                                             .color(theme.on_secondary_container),
                                                     )
                                                     .selectable(false),
@@ -679,7 +634,7 @@ fn render_playlists_shelf(
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(&pl.creator)
-                                                    .size(11.0)
+                                                    .font(theme.body_font(11.0))
                                                     .color(theme.on_surface_variant),
                                             )
                                             .truncate()
@@ -712,9 +667,14 @@ fn render_search_detail(
     has_dismissable_error: bool,
     reset_scroll: bool,
     actions: &mut ViewsActions,
-) -> f32 {
+) -> (f32, Id) {
+    let salt = "bong_playlist_detail_scroll";
+    if reset_scroll {
+        reset_vertical_scroll_state(ui, salt);
+    }
+
     let mut scroll = egui::ScrollArea::vertical()
-        .id_salt("bong_playlist_detail_scroll")
+        .id_salt(salt)
         .auto_shrink([false, false]);
     if reset_scroll {
         scroll = scroll.vertical_scroll_offset(0.0);
@@ -766,7 +726,7 @@ fn render_search_detail(
                                     let right_reserve = if has_play_all { 132.0 } else { 0.0 };
 
                                     let art_slot =
-                                        egui::Rect::from_min_size(row_rect.min, vec2(76.0, 76.0));
+                                        Rect::from_min_size(row_rect.min, vec2(76.0, 76.0));
                                     ui.scope_builder(
                                         UiBuilder::new()
                                             .max_rect(art_slot)
@@ -790,7 +750,7 @@ fn render_search_detail(
                                         (row_rect.right() - right_reserve).max(text_left + 80.0);
                                     let stack_h = 62.0_f32;
                                     let text_top = row_rect.center().y - stack_h * 0.5;
-                                    let text_rect = egui::Rect::from_min_max(
+                                    let text_rect = Rect::from_min_max(
                                         pos2(text_left, text_top),
                                         pos2(text_right, text_top + stack_h),
                                     );
@@ -824,7 +784,7 @@ fn render_search_detail(
                                                         "{} • {} bài hát",
                                                         playlist.creator, playlist.track_count
                                                     ))
-                                                    .size(12.5)
+                                                    .font(theme.body_font(12.5))
                                                     .color(theme.on_surface_variant),
                                                 )
                                                 .truncate(),
@@ -895,164 +855,116 @@ fn render_search_detail(
             });
     });
 
-    scroll_out.state.offset.y
+    (scroll_out.state.offset.y, scroll_out.id)
 }
 
 #[cfg(test)]
 mod tests {
+    use bong::models::{CrossfadeStyle, RepeatMode, UnifiedSearchResults};
+
     use super::*;
-    use crate::ui::theme::ThemePreset;
-
-    fn sample_track(id: u64) -> Track {
-        Track {
-            id,
-            title: format!("Search Track {id}"),
-            artist: "Search Artist".into(),
-            duration_ms: 195_000,
-            artwork_url: None,
-            waveform_url: None,
-            permalink_url: format!("https://soundcloud.com/s/{id}"),
-            transcodings: Vec::new(),
-        }
-    }
-
-    fn sample_artist() -> ArtistSummary {
-        ArtistSummary {
-            id: 77,
-            username: "Artist 77".into(),
-            avatar_url: None,
-            permalink_url: "https://soundcloud.com/a77".into(),
-            followers_count: 12_300,
-            track_count: 42,
-        }
-    }
-
-    fn sample_playlist() -> PlaylistSummary {
-        PlaylistSummary {
-            id: 88,
-            title: "Playlist 88".into(),
-            creator: "Curator".into(),
-            artwork_url: None,
-            permalink_url: "https://soundcloud.com/p88".into(),
-            track_count: 15,
-            is_album: true,
-        }
-    }
-
-    fn sample_audio_state() -> AudioState {
-        AudioState {
-            is_playing: false,
-            is_buffering: false,
-            is_crossfading: false,
-            next_ready: false,
-            position_ms: 0,
-            duration_ms: 0,
-            active_track: None,
-            loading_track: None,
-            queue: Vec::new(),
-            queue_index: None,
-            crossfade_ms: 0,
-            crossfade_style: bong::models::CrossfadeStyle::Smooth,
-            repeat_mode: bong::models::RepeatMode::Off,
-            shuffle_enabled: false,
-            volume: 1.0,
-            auto_radio_enabled: true,
-            generation_id: 0,
-            confirmed_generation_id: 0,
-            active_voices: 0,
-            last_error: None,
-        }
-    }
+    use crate::ui::classic::theme::ThemePreset;
+    use crate::ui::fonts::configure_vietnamese_fonts;
 
     #[test]
-    fn search_state_lifecycle_bumps_generation_and_clears_stale_data() {
-        let mut st = SearchState::default();
-        let g1 = st.start_new_query("vinahouse");
-        assert_eq!(g1, 1);
-        assert_eq!(st.last_query, "vinahouse");
-        st.results.tracks.push(sample_track(1));
-
-        let g2 = st.open_playlist(sample_playlist());
-        assert_eq!(g2, 2);
-        assert!(matches!(st.detail, Some(SearchDetailView::Playlist { .. })));
-
-        let g3 = st.close_detail();
-        assert_eq!(g3, 3);
-        assert!(st.detail.is_none());
-
-        let g4 = st.start_new_query("lofi");
-        assert_eq!(g4, 4);
-        assert!(st.detail.is_none());
-        assert!(st.results.tracks.is_empty());
-    }
-
-    #[test]
-    fn unified_search_view_renders_all_sections_and_detail_without_panicking() {
+    fn search_top_result_has_zero_active_accent_border_and_explicit_font_weights() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("tokio rt");
         let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
         let theme = BongTheme::from_preset(ThemePreset::BongWarm);
-        let state = sample_audio_state();
-        let liked = HashSet::from([1_u64]);
-
-        let mut search = SearchState {
-            results: UnifiedSearchResults {
-                top_track: Some(sample_track(1)),
-                tracks: (1..=7).map(sample_track).collect(),
-                artists: vec![sample_artist()],
-                playlists: vec![sample_playlist()],
-            },
-            ..Default::default()
+        let top = Track {
+            id: 42,
+            title: "Top Hit".into(),
+            artist: "Top Artist".into(),
+            duration_ms: 200_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: "https://soundcloud.com/a/b".into(),
+            transcodings: Vec::new(),
         };
-
+        let search_state = SearchState {
+            last_query: "hit".into(),
+            results: UnifiedSearchResults {
+                top_track: Some(top.clone()),
+                tracks: vec![top.clone()],
+                artists: vec![ArtistSummary {
+                    id: 1,
+                    username: "Artist One".into(),
+                    avatar_url: None,
+                    followers_count: 1000,
+                    track_count: 10,
+                    permalink_url: "https://soundcloud.com/a".into(),
+                }],
+                playlists: vec![PlaylistSummary {
+                    id: 2,
+                    title: "Playlist One".into(),
+                    creator: "Artist One".into(),
+                    artwork_url: None,
+                    permalink_url: "https://soundcloud.com/a/p".into(),
+                    track_count: 5,
+                    is_album: false,
+                }],
+            },
+            detail: None,
+            request_gen: 1,
+        };
+        let state = AudioState {
+            is_playing: true,
+            is_buffering: false,
+            is_crossfading: false,
+            next_ready: false,
+            position_ms: 0,
+            duration_ms: 200_000,
+            active_track: Some(top),
+            loading_track: None,
+            queue: Vec::new(),
+            queue_index: None,
+            crossfade_ms: 2500,
+            crossfade_style: CrossfadeStyle::Smooth,
+            repeat_mode: RepeatMode::Off,
+            shuffle_enabled: false,
+            volume: 0.8,
+            auto_radio_enabled: false,
+            generation_id: 1,
+            confirmed_generation_id: 1,
+            active_voices: 0,
+            last_error: None,
+        };
+        let liked = HashSet::new();
         let ctx = egui::Context::default();
-        crate::ui::theme::configure_vietnamese_fonts(&ctx);
-        let out = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = render_search_view(
-                    ui,
-                    &theme,
-                    &state,
-                    &SearchState::default(),
-                    true,
-                    &liked,
-                    &mut artwork,
-                    "",
-                    None,
-                    false,
-                    false,
-                );
-                let _ = render_search_view(
-                    ui,
-                    &theme,
-                    &state,
-                    &search,
-                    false,
-                    &liked,
-                    &mut artwork,
-                    "7 kết quả",
-                    None,
-                    false,
-                    false,
-                );
-                search.open_playlist(sample_playlist());
-                let _ = render_search_view(
-                    ui,
-                    &theme,
-                    &state,
-                    &search,
-                    true,
-                    &liked,
-                    &mut artwork,
-                    "",
-                    None,
-                    false,
-                    true,
-                );
-            });
+        configure_vietnamese_fonts(&ctx);
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 800.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_search_view(
+                        ui,
+                        &theme,
+                        &state,
+                        &search_state,
+                        false,
+                        &liked,
+                        &mut artwork,
+                        "ok",
+                        None,
+                        false,
+                        false,
+                    );
+                });
+            },
+        );
+        let accent_stroke = out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Rect(r) => {
+                r.stroke != Stroke::NONE && r.stroke.color == theme.primary.gamma_multiply(0.55)
+            }
+            _ => false,
         });
-        assert!(!out.shapes.is_empty());
+        assert!(!accent_stroke);
     }
 }

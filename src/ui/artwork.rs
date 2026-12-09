@@ -2,15 +2,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use egui::{Color32, ColorImage, CornerRadius, Sense, TextureHandle, TextureOptions, Vec2};
+use egui::{Color32, ColorImage, TextureHandle, TextureOptions};
 use tokio::sync::Semaphore;
-
-use crate::ui::backdrop::{CoverBackdrop, downscale_32};
-use crate::ui::icons;
-use crate::ui::theme::{BongTheme, display_font_id};
 
 pub const MAX_ARTWORK_TEXTURES: usize = 120;
 pub const ARTWORK_DIM: u32 = 128;
+pub const BACKDROP_DIM: usize = 32;
 const MAX_CONCURRENT_FETCHES: usize = 4;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FAILED_CACHE: usize = 256;
@@ -25,10 +22,40 @@ pub fn is_default_avatar_url(url: &str) -> bool {
     url.contains("default_avatar")
 }
 
+/// Box-averages any cover image down to `32x32` (nearest-cell fallback for tiny inputs).
+pub fn downscale_32(src: &ColorImage) -> ColorImage {
+    let [w, h] = src.size;
+    let mut out = ColorImage::new([BACKDROP_DIM; 2], Color32::BLACK);
+    if w == 0 || h == 0 {
+        return out;
+    }
+    for cy in 0..BACKDROP_DIM {
+        let y0 = cy * h / BACKDROP_DIM;
+        let y1 = ((cy + 1) * h / BACKDROP_DIM).max(y0 + 1).min(h);
+        for cx in 0..BACKDROP_DIM {
+            let x0 = cx * w / BACKDROP_DIM;
+            let x1 = ((cx + 1) * w / BACKDROP_DIM).max(x0 + 1).min(w);
+            let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = src.pixels[y * w + x];
+                    r += u32::from(p.r());
+                    g += u32::from(p.g());
+                    b += u32::from(p.b());
+                    n += 1;
+                }
+            }
+            out.pixels[cy * BACKDROP_DIM + cx] =
+                Color32::from_rgb((r / n) as u8, (g / n) as u8, (b / n) as u8);
+        }
+    }
+    out
+}
+
 struct CachedArtwork {
     texture: TextureHandle,
     accent: Color32,
-    /// `32x32` box downscale (4 KB) feeding the blurred page/Now Playing backdrop.
+    /// `32x32` box downscale (4 KB) feeding blurred page/Now Playing backdrops.
     small: ColorImage,
     last_used: u64,
 }
@@ -38,7 +65,7 @@ struct ArtworkLoadResult {
     image: Option<ColorImage>,
 }
 
-/// Bounded `128x128` RGBA8 LRU texture cache with deduplicated async HTTP fetching.
+/// Pure `128x128` RGBA8 LRU texture cache with deduplicated async HTTP fetching.
 pub struct ArtworkCache {
     entries: HashMap<String, CachedArtwork>,
     max_entries: usize,
@@ -50,7 +77,6 @@ pub struct ArtworkCache {
     rt: tokio::runtime::Handle,
     tx: mpsc::Sender<ArtworkLoadResult>,
     rx: mpsc::Receiver<ArtworkLoadResult>,
-    backdrop: CoverBackdrop,
 }
 
 impl ArtworkCache {
@@ -80,7 +106,6 @@ impl ArtworkCache {
             rt,
             tx,
             rx,
-            backdrop: CoverBackdrop::default(),
         }
     }
 
@@ -99,15 +124,9 @@ impl ArtworkCache {
         self.entries.get(url.trim()).map(|entry| entry.accent)
     }
 
-    /// Shared `32x32` blurred cover texture for `url` (rebuilt only on cover/saturation change).
-    pub fn backdrop_texture(
-        &mut self,
-        ctx: &egui::Context,
-        url: Option<&str>,
-        saturation: f32,
-    ) -> Option<egui::TextureId> {
-        let small = url.and_then(|u| self.entries.get(u.trim())).map(|e| &e.small);
-        self.backdrop.update(ctx, url.map(str::trim), small, saturation)
+    /// Returns the cached `32x32` box-averaged image for `url` if already decoded.
+    pub fn small_image(&self, url: &str) -> Option<&ColorImage> {
+        self.entries.get(url.trim()).map(|entry| &entry.small)
     }
 
     /// Uploads any finished background-decoded thumbnails into `egui` textures.
@@ -209,7 +228,7 @@ impl ArtworkCache {
 
 fn extract_image_accent(image: &ColorImage) -> Color32 {
     let mut best_score = -1.0_f32;
-    let mut best = Color32::from_rgb(0x88, 0x6A, 0x58);
+    let mut best = Color32::from_rgb(0xFF, 0x30, 0x48);
     let mut sum_r = 0u64;
     let mut sum_g = 0u64;
     let mut sum_b = 0u64;
@@ -291,76 +310,6 @@ fn decode_square_128(bytes: &[u8]) -> Option<ColorImage> {
     ))
 }
 
-/// Renders rounded artwork (or a tonal monogram / vector music note placeholder while loading).
-/// Uses `Sense::empty()` so clicks pass through cleanly to parent full-row/card targets.
-pub fn paint_artwork_thumb(
-    ui: &mut egui::Ui,
-    cache: &mut ArtworkCache,
-    url: Option<&str>,
-    fallback_char: Option<char>,
-    size: Vec2,
-    rounding: CornerRadius,
-    theme: &BongTheme,
-) -> egui::Rect {
-    let (rect, _) = ui.allocate_exact_size(size, Sense::empty());
-    let tex_id = url.and_then(|u| cache.get_or_request(ui.ctx(), u));
-    if let Some(id) = tex_id {
-        egui::Image::from_texture(egui::load::SizedTexture::new(id, size))
-            .corner_radius(rounding)
-            .paint_at(ui, rect);
-    } else {
-        ui.painter()
-            .rect_filled(rect, rounding, theme.surface_container_high);
-        if let Some(ch) = fallback_char.filter(|c| !c.is_whitespace()) {
-            let glyph: String = ch.to_uppercase().collect();
-            let font_sz = (size.y * 0.40).clamp(13.0, 26.0);
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                glyph,
-                display_font_id(font_sz),
-                theme.on_surface_variant,
-            );
-        } else {
-            icons::paint_music_note_icon(
-                ui.painter(),
-                rect.center(),
-                size.y * 0.44,
-                theme.on_surface_variant,
-            );
-        }
-    }
-    rect
-}
-
-/// Renders a circular artist avatar, falling back to a dark tonal circle and vector user
-/// silhouette when `url` is absent or points to SoundCloud's `default_avatar` placeholder.
-pub fn paint_avatar(
-    ui: &mut egui::Ui,
-    cache: &mut ArtworkCache,
-    url: Option<&str>,
-    size: f32,
-    theme: &BongTheme,
-) -> egui::Rect {
-    let real_url = url
-        .map(str::trim)
-        .filter(|u| !u.is_empty() && !is_default_avatar_url(u));
-    if let Some(u) = real_url {
-        if let Some(id) = cache.get_or_request(ui.ctx(), u) {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::empty());
-            egui::Image::from_texture(egui::load::SizedTexture::new(id, egui::vec2(size, size)))
-                .corner_radius(CornerRadius::same((size * 0.5).round() as u8))
-                .paint_at(ui, rect);
-            return rect;
-        }
-    }
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::empty());
-    ui.painter()
-        .circle_filled(rect.center(), size * 0.5, theme.surface_container_high);
-    icons::paint_user_silhouette_icon(ui.painter(), rect.center(), size, theme.on_surface_variant);
-    rect
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,7 +342,6 @@ mod tests {
         cache.insert_image(&ctx, "https://example.com/3.jpg".into(), img.clone());
         assert_eq!(cache.len(), 3);
 
-        // Touch item 1 so item 2 becomes the least recently used entry.
         assert!(cache.get_or_request(&ctx, "https://example.com/1.jpg").is_some());
 
         cache.insert_image(&ctx, "https://example.com/4.jpg".into(), img);
@@ -412,5 +360,11 @@ mod tests {
         assert!(!is_default_avatar_url(
             "https://i1.sndcdn.com/avatars-000123-abc-large.jpg"
         ));
+    }
+
+    #[test]
+    fn extract_image_accent_never_falls_back_to_brown() {
+        let empty = ColorImage::new([4, 4], Color32::TRANSPARENT);
+        assert_eq!(extract_image_accent(&empty), Color32::from_rgb(0xFF, 0x30, 0x48));
     }
 }

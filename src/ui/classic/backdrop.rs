@@ -1,0 +1,486 @@
+//! Dual-texture `32x32` ping-pong cover backdrop (~8 KB VRAM total) with smooth ease-out-cubic
+//! crossfading across first track start, track switches, and preset switches — 0% idle CPU.
+
+use egui::{Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, TextureWrapMode, pos2};
+
+use crate::ui::artwork::BACKDROP_DIM;
+use crate::ui::classic::preset::PresetId;
+use crate::ui::color::{ease_out_cubic, unorm_white};
+
+const BLUR_RADIUS: usize = 3;
+const DRIFT_ZOOM: f32 = 1.18;
+const DRIFT_UV: f32 = 0.07;
+
+/// 2-pass separable box blur (edge-clamped) + saturation + bright-luma cap on a `32x32` image.
+pub fn blur_saturate_32(small: &ColorImage, saturation: f32, dim_bright: bool) -> ColorImage {
+    const N: usize = BACKDROP_DIM;
+    let mut a = [[0.0_f32; 3]; N * N];
+    for (dst, p) in a.iter_mut().zip(&small.pixels) {
+        *dst = [f32::from(p.r()), f32::from(p.g()), f32::from(p.b())];
+    }
+    let win = (2 * BLUR_RADIUS + 1) as f32;
+    let mut b = a;
+    for y in 0..N {
+        for x in 0..N {
+            let mut s = [0.0_f32; 3];
+            for k in 0..=2 * BLUR_RADIUS {
+                let xx = (x + k).saturating_sub(BLUR_RADIUS).min(N - 1);
+                for (c, v) in s.iter_mut().enumerate() {
+                    *v += a[y * N + xx][c];
+                }
+            }
+            b[y * N + x] = s.map(|v| v / win);
+        }
+    }
+    let mut out = ColorImage::new([N, N], Color32::BLACK);
+    let sat = saturation.clamp(0.0, 4.0);
+    for y in 0..N {
+        for x in 0..N {
+            let mut s = [0.0_f32; 3];
+            for k in 0..=2 * BLUR_RADIUS {
+                let yy = (y + k).saturating_sub(BLUR_RADIUS).min(N - 1);
+                for (c, v) in s.iter_mut().enumerate() {
+                    *v += b[yy * N + x][c];
+                }
+            }
+            let [mut r, mut g, mut bl] = s.map(|v| v / win);
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+            if dim_bright && luma > 128.0 {
+                let cap = (128.0 / luma).clamp(0.45, 1.0);
+                r *= cap;
+                g *= cap;
+                bl *= cap;
+            }
+            let luma2 = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+            let f = |v: f32| (luma2 + (v - luma2) * sat).clamp(0.0, 255.0).round() as u8;
+            out.pixels[y * N + x] = Color32::from_rgb(f(r), f(g), f(bl));
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct BackdropVisualKey {
+    preset: PresetId,
+    surface: Color32,
+    scrim: Color32,
+    cover_alpha: f32,
+    cover_url: Option<String>,
+    sat_bucket: u32,
+    dim_bright: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BackdropLayer {
+    pub tex: Option<egui::TextureId>,
+    pub surface: Color32,
+    pub scrim: Color32,
+    pub cover_alpha: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BackdropFrame {
+    pub prev: Option<BackdropLayer>,
+    pub cur: BackdropLayer,
+    pub blend: f32,
+    pub animating: bool,
+}
+
+/// Dual-texture ping-pong `32x32` backdrop crossfader.
+/// Stops requesting repaints as soon as `blend >= 1.0`.
+pub struct CoverBackdrop {
+    name: &'static str,
+    tex_slots: [Option<TextureHandle>; 2],
+    active_slot: usize,
+    tex_key: Option<(String, u32, bool)>,
+    has_cur_cover: bool,
+    cur_visual: Option<BackdropVisualKey>,
+    prev_layer: Option<BackdropLayer>,
+    started_at: Option<f64>,
+    duration_secs: f32,
+    pub builds: u32,
+}
+
+impl CoverBackdrop {
+    pub fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            tex_slots: [None, None],
+            active_slot: 0,
+            tex_key: None,
+            has_cur_cover: false,
+            cur_visual: None,
+            prev_layer: None,
+            started_at: None,
+            duration_secs: 0.95,
+            builds: 0,
+        }
+    }
+
+    pub fn active_id(&self) -> Option<egui::TextureId> {
+        if self.has_cur_cover {
+            self.tex_slots[self.active_slot].as_ref().map(TextureHandle::id)
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        ctx: &egui::Context,
+        preset: PresetId,
+        wants_cover: bool,
+        cover_url: Option<&str>,
+        small: Option<&ColorImage>,
+        saturation: f32,
+        dim_bright: bool,
+        surface: Color32,
+        scrim: Color32,
+        cover_alpha: f32,
+        now_secs: f64,
+        crossfade_secs: f32,
+    ) -> BackdropFrame {
+        let trimmed_url = if wants_cover {
+            cover_url.map(str::trim).filter(|u| !u.is_empty())
+        } else {
+            None
+        };
+        let sat_bucket = (saturation * 10.0).round() as u32;
+
+        // While a new cover is still loading over an already-loaded cover, keep the previous
+        // cover texture key alive so switching tracks never flashes solid -> cover.
+        let (next_tex_key, next_has_cover) = if !wants_cover || trimmed_url.is_none() {
+            (None, false)
+        } else if let (Some(u), Some(_)) = (trimmed_url, small) {
+            (Some((u.to_owned(), sat_bucket, dim_bright)), true)
+        } else if self.has_cur_cover {
+            (self.tex_key.clone(), true)
+        } else {
+            (None, false)
+        };
+
+        let next_visual = BackdropVisualKey {
+            preset,
+            surface,
+            scrim,
+            cover_alpha: cover_alpha.clamp(0.0, 1.0),
+            cover_url: next_tex_key.as_ref().map(|(u, _, _)| u.clone()),
+            sat_bucket,
+            dim_bright,
+        };
+
+        let visual_changed = self
+            .cur_visual
+            .as_ref()
+            .is_some_and(|prev| prev != &next_visual);
+
+        if visual_changed {
+            let prev_v = self.cur_visual.as_ref().expect("checked");
+            self.prev_layer = Some(BackdropLayer {
+                tex: if self.has_cur_cover {
+                    self.tex_slots[self.active_slot].as_ref().map(TextureHandle::id)
+                } else {
+                    None
+                },
+                surface: prev_v.surface,
+                scrim: prev_v.scrim,
+                cover_alpha: prev_v.cover_alpha,
+            });
+            if crossfade_secs > 0.001 {
+                self.started_at = Some(now_secs);
+                self.duration_secs = crossfade_secs;
+            } else {
+                self.started_at = None;
+                self.prev_layer = None;
+            }
+        }
+
+        if next_tex_key != self.tex_key {
+            if let (Some((u, _, _)), Some(img_small)) = (&next_tex_key, small) {
+                if self.has_cur_cover {
+                    self.active_slot = 1 - self.active_slot;
+                }
+                let img = blur_saturate_32(img_small, saturation, dim_bright);
+                let opts = TextureOptions {
+                    wrap_mode: TextureWrapMode::ClampToEdge,
+                    ..TextureOptions::LINEAR
+                };
+                let slot = &mut self.tex_slots[self.active_slot];
+                match slot.as_mut() {
+                    Some(t) => t.set(img, opts),
+                    None => {
+                        let slot_name = format!("bong:{}:{}", self.name, self.active_slot);
+                        *slot = Some(ctx.load_texture(slot_name, img, opts));
+                    }
+                }
+                self.builds += 1;
+                let _ = u;
+            }
+            self.tex_key = next_tex_key;
+        }
+        self.has_cur_cover = next_has_cover;
+        self.cur_visual = Some(next_visual);
+
+        let (blend, animating) = if let Some(started_at) = self.started_at {
+            if self.duration_secs <= 0.001 {
+                self.started_at = None;
+                self.prev_layer = None;
+                (1.0, false)
+            } else {
+                let raw_t = ((now_secs - started_at) as f32 / self.duration_secs).clamp(0.0, 1.0);
+                if raw_t >= 1.0 {
+                    self.started_at = None;
+                    self.prev_layer = None;
+                    (1.0, false)
+                } else {
+                    (ease_out_cubic(raw_t), true)
+                }
+            }
+        } else {
+            (1.0, false)
+        };
+
+        BackdropFrame {
+            prev: if blend < 1.0 { self.prev_layer } else { None },
+            cur: BackdropLayer {
+                tex: self.active_id(),
+                surface,
+                scrim,
+                cover_alpha: cover_alpha.clamp(0.0, 1.0),
+            },
+            blend,
+            animating,
+        }
+    }
+}
+
+/// Readability scrim alpha (`page_dim` / `np_dim`) modulated by `bg_brightness`.
+pub fn scrim_alpha(dim: f32, bg_brightness: f32) -> f32 {
+    (dim - (bg_brightness - 1.0) * 0.5).clamp(0.25, 0.95)
+}
+
+/// UV rect for the backdrop: full image when still, `1.18x` zoom + Lissajous pan when drifting.
+pub fn drift_uv(phase: f32, speed: f32, drifting: bool) -> Rect {
+    if !drifting {
+        return Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    }
+    let half = 0.5 / DRIFT_ZOOM;
+    let amp = (DRIFT_UV * speed).min(0.5 - half);
+    let c = pos2(
+        0.5 + amp * phase.sin(),
+        0.5 + amp * (phase * 0.8 + 1.0).cos(),
+    );
+    Rect::from_min_max(
+        Pos2::new(c.x - half, c.y - half),
+        Pos2::new(c.x + half, c.y + half),
+    )
+}
+
+fn paint_layer(painter: &egui::Painter, rect: Rect, layer: BackdropLayer, uv: Rect, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.001 {
+        return;
+    }
+    let surf = Color32::from_rgba_unmultiplied(
+        layer.surface.r(),
+        layer.surface.g(),
+        layer.surface.b(),
+        (a * 255.0).round() as u8,
+    );
+    painter.rect_filled(rect, egui::CornerRadius::ZERO, surf);
+    if let Some(tex) = layer.tex {
+        let img_alpha = (layer.cover_alpha * a).clamp(0.0, 1.0);
+        if img_alpha > 0.001 {
+            painter.image(tex, rect, uv, unorm_white(img_alpha));
+        }
+        let scrim = Color32::from_rgba_unmultiplied(
+            layer.scrim.r(),
+            layer.scrim.g(),
+            layer.scrim.b(),
+            (f32::from(layer.scrim.a()) * a).round().clamp(0.0, 255.0) as u8,
+        );
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, scrim);
+    }
+}
+
+/// Paints the dual-texture crossfading backdrop + readability scrims over `rect`.
+pub fn paint_backdrop_frame(painter: &egui::Painter, rect: Rect, frame: BackdropFrame, uv: Rect) {
+    if let Some(prev) = frame.prev {
+        paint_layer(painter, rect, prev, uv, 1.0);
+        paint_layer(painter, rect, frame.cur, uv, frame.blend);
+    } else {
+        paint_layer(painter, rect, frame.cur, uv, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::artwork::downscale_32;
+
+    fn cover(rgb: [u8; 3]) -> ColorImage {
+        let mut img = ColorImage::new([128, 128], Color32::BLACK);
+        for (i, p) in img.pixels.iter_mut().enumerate() {
+            *p = Color32::from_rgb(
+                rgb[0].saturating_sub((i % 32) as u8),
+                rgb[1],
+                rgb[2],
+            );
+        }
+        img
+    }
+
+    #[test]
+    fn blur_is_32x32_deterministic_and_dims_overly_bright_covers() {
+        let small = downscale_32(&cover([250, 250, 250]));
+        assert_eq!(small.size, [32, 32]);
+        let dimmed = blur_saturate_32(&small, 1.0, true);
+        let raw = blur_saturate_32(&small, 1.0, false);
+        assert!(dimmed.pixels[0].r() < raw.pixels[0].r());
+        assert_eq!(dimmed.pixels, blur_saturate_32(&small, 1.0, true).pixels);
+    }
+
+    #[test]
+    fn dual_texture_backdrop_crossfades_on_first_track_track_switch_and_preset_switch_and_stops_idle() {
+        let ctx = egui::Context::default();
+        let small_a = downscale_32(&cover([220, 60, 80]));
+        let small_b = downscale_32(&cover([40, 140, 240]));
+        let mut bd = CoverBackdrop::new("test");
+        let scrim = Color32::from_black_alpha(180);
+
+        // Idle start (no cover yet): not animating.
+        let f0 = bd.step(
+            &ctx,
+            PresetId::YtmRs,
+            true,
+            None,
+            None,
+            1.5,
+            true,
+            Color32::BLACK,
+            scrim,
+            1.0,
+            0.0,
+            1.0,
+        );
+        assert!(!f0.animating);
+        assert_eq!(f0.blend, 1.0);
+
+        // First track loads: starts 0.0 -> 1.0 fade!
+        let f1 = bd.step(
+            &ctx,
+            PresetId::YtmRs,
+            true,
+            Some("a"),
+            Some(&small_a),
+            1.5,
+            true,
+            Color32::BLACK,
+            scrim,
+            1.0,
+            1.0,
+            1.0,
+        );
+        assert!(f1.animating);
+        assert!(f1.prev.is_some());
+        assert_eq!(f1.blend, 0.0);
+
+        // Settles at t >= 1.0 -> stops animating (0% idle CPU).
+        let f2 = bd.step(
+            &ctx,
+            PresetId::YtmRs,
+            true,
+            Some("a"),
+            Some(&small_a),
+            1.5,
+            true,
+            Color32::BLACK,
+            scrim,
+            1.0,
+            2.05,
+            1.0,
+        );
+        assert!(!f2.animating);
+        assert_eq!(f2.blend, 1.0);
+        assert!(f2.prev.is_none());
+
+        // Track switch: ping-pongs to second texture so prev_tex != cur_tex during fade.
+        let f3 = bd.step(
+            &ctx,
+            PresetId::YtmRs,
+            true,
+            Some("b"),
+            Some(&small_b),
+            1.5,
+            true,
+            Color32::BLACK,
+            scrim,
+            1.0,
+            3.0,
+            1.0,
+        );
+        assert!(f3.animating);
+        let prev_tex = f3.prev.expect("prev layer").tex.expect("prev tex");
+        let cur_tex = f3.cur.tex.expect("cur tex");
+        assert_ne!(prev_tex, cur_tex, "dual ping-pong textures must stay distinct during crossfade");
+
+        // Preset switch while track is settled: triggers crossfade too.
+        let _ = bd.step(
+            &ctx,
+            PresetId::YtmRs,
+            true,
+            Some("b"),
+            Some(&small_b),
+            1.5,
+            true,
+            Color32::BLACK,
+            scrim,
+            1.0,
+            4.5,
+            1.0,
+        );
+        let f4 = bd.step(
+            &ctx,
+            PresetId::AppleMusicRefine,
+            true,
+            Some("b"),
+            Some(&small_b),
+            0.5,
+            true,
+            Color32::BLACK,
+            scrim,
+            0.14,
+            5.0,
+            1.0,
+        );
+        assert!(f4.animating);
+        let f5 = bd.step(
+            &ctx,
+            PresetId::AppleMusicRefine,
+            true,
+            Some("b"),
+            Some(&small_b),
+            0.5,
+            true,
+            Color32::BLACK,
+            scrim,
+            0.14,
+            6.1,
+            1.0,
+        );
+        assert!(!f5.animating);
+    }
+
+    #[test]
+    fn drift_uv_stays_inside_image_and_moves() {
+        let a = drift_uv(0.0, 1.0, true);
+        let b = drift_uv(1.5, 1.0, true);
+        assert_ne!(a, b);
+        for p in [0.0, 1.0, 2.0, 3.0, 4.0, 5.0] {
+            let r = drift_uv(p, 2.0, true);
+            assert!(r.min.x >= 0.0 && r.min.y >= 0.0 && r.max.x <= 1.0 && r.max.y <= 1.0);
+        }
+        assert_eq!(drift_uv(1.0, 1.0, false).size(), egui::vec2(1.0, 1.0));
+    }
+}

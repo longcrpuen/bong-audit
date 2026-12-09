@@ -213,11 +213,9 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             deps.engine,
             media_controls,
             adapter_name,
-            Some(ui::preset::resolve_config_path()),
+            Some(ui::classic::preset::resolve_config_path()),
         );
-        ui::theme::install_fonts(&egui_ctx, app.appearance.resolved_font());
-        egui_ctx.set_zoom_factor(app.appearance.ui_zoom);
-        app.theme.apply(&egui_ctx);
+        app.apply_initial_ui(&egui_ctx);
 
         let mem_c = read_process_memory_mb();
         tracing::info!(
@@ -318,7 +316,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                 let glide_active = rt.wheel_glide.filter_with_mode(
                     &mut raw_input.events,
                     Instant::now(),
-                    rt.app.appearance.smooth_scroll,
+                    rt.app.smooth_scroll(),
                 );
                 let is_maximized = rt.window.is_maximized();
                 let mut win_actions = ui::WindowActions::default();
@@ -327,6 +325,10 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                 let full_output = rt.egui_ctx.run(raw_input, |ctx| {
                     (win_actions, app_repaint) = rt.app.update(ctx, is_maximized);
                 });
+                let tab_changed = rt.app.take_tab_changed();
+                if tab_changed {
+                    rt.wheel_glide.clear();
+                }
 
                 rt.egui_state
                     .handle_platform_output(&rt.window, full_output.platform_output);
@@ -352,7 +354,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                 let clipped = rt.egui_ctx.tessellate(full_output.shapes, ppp);
                 #[cfg(windows)]
                 if let Err(err) = rt.renderer.render(
-                    rt.app.theme.clear_rgba(),
+                    rt.app.clear_rgba(),
                     ppp,
                     &clipped,
                     &full_output.textures_delta,
@@ -360,7 +362,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     tracing::warn!("D3D11 render failed: {err}");
                 }
 
-                if glide_active || rt.app.has_active_animation() {
+                if (glide_active && !tab_changed) || rt.app.has_active_animation() {
                     self.schedule_repaint(Duration::from_millis(16));
                 } else if let Some(delay) = app_repaint {
                     self.schedule_repaint(delay);

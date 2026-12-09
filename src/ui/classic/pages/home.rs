@@ -1,0 +1,229 @@
+use std::collections::HashSet;
+
+use bong::audio::AudioState;
+use bong::models::{PlayHistoryEntry, Track};
+use egui::{CornerRadius, Frame, Id, Margin, RichText, Stroke};
+
+use crate::ui::artwork::ArtworkCache;
+use crate::ui::classic::arrive;
+use crate::ui::classic::icons;
+use crate::ui::classic::theme::BongTheme;
+use crate::ui::classic::widgets::{
+    SQUARE_CARD_ART, SQUARE_CARD_GAP, SQUARE_CARD_H, SQUARE_CARD_W, apply_track_row_outcome,
+    empty_box, render_card_shelf, render_compact_track_tile, render_shelf_header,
+    render_skeleton_square_card_shelf, render_skeleton_track_grid, render_square_track_card,
+    reset_vertical_scroll_state,
+};
+use crate::ui::fonts::{bold, semibold};
+use crate::ui::state::{NavDestination, ViewsActions};
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_home_view(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    state: &AudioState,
+    liked_ids: &HashSet<u64>,
+    history: &[PlayHistoryEntry],
+    recent_loading: bool,
+    home_recommendations: &[Track],
+    home_recs_loading: bool,
+    reset_scroll: bool,
+    artwork: &mut ArtworkCache,
+) -> (ViewsActions, f32, Id) {
+    let mut actions = ViewsActions::default();
+    let active_id = state.active_track.as_ref().map(|t| t.id);
+
+    let salt = NavDestination::Home.scroll_id_salt();
+    if reset_scroll {
+        reset_vertical_scroll_state(ui, salt);
+    }
+
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt(salt)
+        .auto_shrink([false, false]);
+    if reset_scroll {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+
+    let scroll_out = scroll.show(ui, |ui| {
+        Frame::NONE
+            .inner_margin(theme.content_margin())
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Trang chủ")
+                        .font(bold(24.0))
+                        .color(theme.on_surface),
+                );
+                ui.add_space(12.0);
+
+                let mut seen_ids = HashSet::new();
+                let deduped_recent: Vec<&PlayHistoryEntry> = history
+                    .iter()
+                    .filter(|entry| seen_ids.insert(entry.track_id))
+                    .take(14)
+                    .collect();
+
+                // Section 1: Nghe gần đây
+                render_shelf_header(
+                    ui,
+                    theme,
+                    "Nghe gần đây",
+                    "home_recent_shelf",
+                    !deduped_recent.is_empty(),
+                );
+                ui.add_space(8.0);
+
+                if recent_loading && deduped_recent.is_empty() {
+                    render_skeleton_square_card_shelf(
+                        ui,
+                        theme,
+                        SQUARE_CARD_W,
+                        SQUARE_CARD_H,
+                        SQUARE_CARD_ART,
+                        6,
+                    );
+                } else if deduped_recent.is_empty() {
+                    Frame::new()
+                        .fill(theme.panel_fill(theme.surface_container_low))
+                        .corner_radius(CornerRadius::same(16))
+                        .stroke(Stroke::NONE)
+                        .inner_margin(Margin::same(18))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("Chưa có lịch sử nghe gần đây.")
+                                        .font(theme.body_font(13.5))
+                                        .color(theme.on_surface_variant),
+                                );
+                                ui.add_space(10.0);
+                                if icons::pill_icon_button(
+                                    ui,
+                                    "Khám phá tìm kiếm",
+                                    13.0,
+                                    theme.primary_container,
+                                    theme.primary_container.linear_multiply(1.1),
+                                    theme.on_primary_container,
+                                    12.0,
+                                    |p, c, fg| icons::paint_play_icon(p, c, 12.0, fg),
+                                )
+                                .clicked()
+                                {
+                                    actions.go_search = true;
+                                }
+                            });
+                        });
+                } else {
+                    render_card_shelf(
+                        ui,
+                        "home_recent_shelf",
+                        SQUARE_CARD_W,
+                        SQUARE_CARD_GAP,
+                        reset_scroll,
+                        |ui| {
+                            let recent_since = arrive::group(ui, "home_recent_shelf_items");
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
+                                for (idx, entry) in deduped_recent.iter().enumerate() {
+                                    arrive::item(ui, recent_since, idx, arrive::RISE, |ui| {
+                                        let (clicked, artist_clicked) = render_square_track_card(
+                                            ui,
+                                            theme,
+                                            artwork,
+                                            ("home_recent_card", entry.track_id),
+                                            &entry.title,
+                                            &entry.artist,
+                                            entry.artwork_url.as_deref(),
+                                            active_id == Some(entry.track_id),
+                                            state.is_playing,
+                                        );
+                                        if artist_clicked {
+                                            actions.open_artist_by_name = Some((
+                                                entry.artist.clone(),
+                                                entry.permalink_url.clone(),
+                                            ));
+                                        } else if clicked {
+                                            actions.play_history_entry = Some((*entry).clone());
+                                        }
+                                    });
+                                }
+                            });
+                        },
+                    );
+                }
+
+                ui.add_space(20.0);
+
+                // Section 2: Gợi ý theo vibe
+                ui.label(
+                    RichText::new("Gợi ý theo vibe")
+                        .font(semibold(18.0))
+                        .color(theme.on_surface),
+                );
+                ui.add_space(8.0);
+
+                if home_recs_loading && home_recommendations.is_empty() {
+                    render_skeleton_track_grid(ui, theme, 3);
+                } else if home_recommendations.is_empty() {
+                    empty_box(
+                        ui,
+                        theme,
+                        "Nghe một bài hát hoặc vào Khám phá để nhận gợi ý.",
+                    );
+                } else {
+                    let avail_w = ui.available_width();
+                    let gap = 10.0_f32;
+                    let cols = if avail_w >= 820.0 {
+                        3
+                    } else if avail_w >= 540.0 {
+                        2
+                    } else {
+                        1
+                    };
+                    let tile_w = ((avail_w - gap * (cols - 1) as f32) / cols as f32)
+                        .floor()
+                        .max(180.0);
+                    let recs_since = arrive::group(ui, "home_vibe_recs");
+
+                    for (row_idx, row) in home_recommendations.chunks(cols).enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for (col_idx, track) in row.iter().enumerate() {
+                                let idx = row_idx * cols + col_idx;
+                                arrive::item(ui, recs_since, idx, arrive::RISE, |ui| {
+                                    let is_active = active_id == Some(track.id);
+                                    let is_liked = liked_ids.contains(&track.id);
+                                    let outcome = render_compact_track_tile(
+                                        ui,
+                                        theme,
+                                        artwork,
+                                        ("home_vibe_rec", idx, track.id),
+                                        track,
+                                        tile_w,
+                                        is_active,
+                                        state.is_playing,
+                                        is_liked,
+                                    );
+                                    apply_track_row_outcome(
+                                        outcome,
+                                        track,
+                                        home_recommendations,
+                                        idx,
+                                        &mut actions,
+                                    );
+                                });
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
+                let bottom_sp = theme.page_bottom_spacer();
+                if bottom_sp > 0.0 {
+                    ui.add_space(bottom_sp);
+                }
+            });
+    });
+
+    (actions, scroll_out.state.offset.y, scroll_out.id)
+}

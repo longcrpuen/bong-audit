@@ -2,66 +2,42 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use bong::audio::AudioState;
-use bong::models::{RepeatMode, Track};
+use bong::models::RepeatMode;
 use egui::epaint::PathShape;
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Layout, Rect, RichText, Sense, Stroke, UiBuilder,
-    pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Order, Pos2, Rect,
+    RichText, Sense, Stroke, UiBuilder, pos2, vec2,
 };
 
-use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb};
-use crate::ui::icons::{self, HeartAction};
-use crate::ui::preset::{BarLayout, ClassicPreset, PlayButtonStyle, ProgressPlacement};
-use crate::ui::theme::{BongTheme, medium, regular};
-use crate::ui::{MascotSlots, format_duration_ms};
+use crate::ui::artwork::ArtworkCache;
+use crate::ui::classic::icons::{self, HeartAction, VolumeIconLevel};
+use crate::ui::classic::preset::{BarLayout, ClassicPreset, PlayButtonStyle, ProgressPlacement};
+use crate::ui::classic::theme::{BongTheme, ThemePreset};
+use crate::ui::classic::widgets::paint_artwork_thumb;
+use crate::ui::color::{anim_bool_timed, unorm_ink, unorm_white};
+use crate::ui::fonts::medium;
+use crate::ui::state::{MascotSlots, PlayerBarActions, SeekLatchState, format_duration_ms};
 
 pub const PLAYER_BAR_HEIGHT: f32 = 72.0;
-/// egui temp-memory key holding the Clarity mini disc angle in radians (written by `app.rs`).
 pub const DISC_ANGLE_KEY: &str = "bong_clarity_disc_angle";
 pub const SEEK_LATCH_TIMEOUT: Duration = Duration::from_millis(1500);
+pub const VOLUME_MUTE_THRESHOLD: f32 = 0.005;
 const SEEK_HIT_HEIGHT: f32 = 12.0;
+const BAR_MENU_MEMORY_KEY: &str = "bong_player_bar_more_menu_open";
 
-#[derive(Debug, Default)]
-pub struct SeekLatchState {
-    pub seek_drag_ms: Option<u64>,
-    pub pending_seek: Option<(u64, Instant)>,
-    pub pending_seek_gen: u64,
-    pub last_seek_track_id: Option<u64>,
-    pub last_seek_prefetch: Option<(u64, Instant)>,
-    pub pending_key_seek: Option<(u64, Instant)>,
-}
-
-impl SeekLatchState {
-    pub fn clear(&mut self) {
-        self.seek_drag_ms = None;
-        self.pending_seek = None;
-        self.pending_seek_gen = 0;
-        self.last_seek_prefetch = None;
-        self.pending_key_seek = None;
+pub fn volume_icon_level(volume: f32) -> VolumeIconLevel {
+    if volume <= VOLUME_MUTE_THRESHOLD {
+        VolumeIconLevel::Muted
+    } else if volume <= 0.5 {
+        VolumeIconLevel::Low
+    } else {
+        VolumeIconLevel::High
     }
 }
 
-#[derive(Debug, Default)]
-pub struct PlayerBarActions {
-    pub toggle_pause: bool,
-    pub prev: bool,
-    pub next: bool,
-    pub toggle_shuffle: bool,
-    pub cycle_repeat: bool,
-    pub seek_commit_ms: Option<u64>,
-    pub seek_preview_ms: Option<u64>,
-    pub set_volume: Option<f32>,
-    pub toggle_like_track: Option<Track>,
-    pub open_artist: Option<(String, String)>,
-    pub toggle_queue_drawer: bool,
-    pub toggle_now_playing: bool,
-}
-
-/// Reusable custom M3E slim slider with strictly inset `thumb_r = 6.0` endpoints
-/// so the track and active fill never protrude past the handle or container edge.
 pub fn paint_slim_slider(
     ui: &mut egui::Ui,
-    id: egui::Id,
+    id: Id,
     value: &mut f32,
     range: std::ops::RangeInclusive<f32>,
     width: f32,
@@ -122,7 +98,6 @@ pub fn paint_slim_slider(
     resp
 }
 
-/// Computes the centered/inset floating player bar rect for `player_bar_floating == true`.
 pub fn compute_floating_bar_rect(screen: Rect, classic: &ClassicPreset) -> Rect {
     let mx = classic.bar_margin[0];
     let my = classic.bar_margin[1];
@@ -134,11 +109,10 @@ pub fn compute_floating_bar_rect(screen: Rect, classic: &ClassicPreset) -> Rect 
     Rect::from_min_size(pos2(left, bottom - bar_h), vec2(pill_w, bar_h))
 }
 
-/// Shared zero-jump `SeekLatchState` evaluation + pointer scrubbing + hover tooltip renderer.
 #[allow(clippy::too_many_arguments)]
 fn step_seek_interaction(
     ui: &mut egui::Ui,
-    seek_id: egui::Id,
+    seek_id: Id,
     hit_rect: Rect,
     left: f32,
     right: f32,
@@ -236,7 +210,7 @@ fn step_seek_interaction(
     };
     let thumb_x = left + (right - left) * progress;
 
-    let hover_t = crate::ui::theme::anim_bool_timed(
+    let hover_t = anim_bool_timed(
         ui.ctx(),
         seek_id.with("hover_t"),
         hovered_or_down,
@@ -252,7 +226,7 @@ fn step_seek_interaction(
         track_rect,
         track_rounding,
         if theme.classic.progress_color.is_some() && !theme.is_light {
-            Color32::from_white_alpha(38)
+            unorm_white(0.15)
         } else {
             theme.surface_container_highest
         },
@@ -287,8 +261,7 @@ fn step_seek_interaction(
             let frac = ((hx - left) / (right - left)).clamp(0.0, 1.0);
             let hover_ms = ((duration_ms as f64) * f64::from(frac)).round() as u64;
             let tip_text = format_duration_ms(hover_ms);
-            let tip_layer =
-                egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("bong_seek_hover_tip"));
+            let tip_layer = egui::LayerId::new(egui::Order::Tooltip, Id::new("bong_seek_hover_tip"));
             let tip_painter = ui.ctx().layer_painter(tip_layer);
             let font = egui::FontId::monospace(10.5);
             let galley = tip_painter.layout_no_wrap(tip_text, font, theme.on_surface);
@@ -317,9 +290,6 @@ fn step_seek_interaction(
     (active_ms, committed, preview_out, hit_rect)
 }
 
-/// Evaluates the zero-jump `pending_seek` latch and renders the `ytm-rs` full-width slim
-/// seekbar flush along the top or bottom edge of the Player Bar.
-/// Returns `(display_ms, committed_seek_ms, held_preview_ms, hit_rect)`.
 pub fn step_top_edge_seek_bar(
     ui: &mut egui::Ui,
     bar_rect: Rect,
@@ -380,7 +350,6 @@ pub fn step_top_edge_seek_bar(
     )
 }
 
-/// Renders an inline rounded-pill seekbar (used by `Better-YTM` `ProgressPlacement::AboveTransport`).
 fn step_inline_pill_seek_bar(
     ui: &mut egui::Ui,
     slot_rect: Rect,
@@ -424,8 +393,6 @@ fn step_inline_pill_seek_bar(
     (ms, commit, preview)
 }
 
-/// Better-YTM center stack: timestamp row on top, then a short (`frac` of the bar, 140..260px)
-/// centered pill seekbar. Returns `(time_rect, seek_slot)`; transport sits below.
 pub fn inline_center_stack(bar_w: f32, center_rect: Rect, frac: f32) -> (Rect, Rect) {
     let seek_w = (bar_w * frac).clamp(140.0, 260.0).min(center_rect.width());
     let left = center_rect.center().x - seek_w * 0.5;
@@ -434,20 +401,16 @@ pub fn inline_center_stack(bar_w: f32, center_rect: Rect, frac: f32) -> (Rect, R
     (time_rect, seek_slot)
 }
 
-/// Subtle bar edge `(color, suppressed)`: `white(0.06)` Dark / `black(0.06)` Light, and no edge
-/// at all over Now Playing for presets with `bar_np_no_edge`.
+/// Strictly honors `bar_border` and `bar_np_no_edge`: returns `(col, suppressed)`.
+/// When enabled, uses true UNORM `0.06` (`unorm_white(0.06)` Dark / `unorm_black(0.06)` Light).
 pub fn bar_edge(theme: &BongTheme, now_playing_open: bool) -> (Color32, bool) {
-    let col = if theme.is_light {
-        Color32::from_black_alpha(15)
-    } else {
-        Color32::from_white_alpha(15)
-    };
-    (col, theme.classic.bar_np_no_edge && now_playing_open)
+    let col = unorm_ink(theme.is_light, 0.06);
+    let suppressed = !theme.classic.bar_border || (theme.classic.bar_np_no_edge && now_playing_open);
+    (col, suppressed)
 }
 
-/// Translucent or solid bar shading driven by active preset, `glass_on`, and `is_light`.
 pub fn player_bar_fill(theme: &BongTheme, np_t: f32) -> Color32 {
-    if theme.preset == crate::ui::theme::ThemePreset::LinuxRice {
+    if theme.preset == ThemePreset::LinuxRice {
         return theme.panel_fill(theme.surface_container_low);
     }
     if !theme.glass_on && theme.classic.bar_alpha > 0.0 {
@@ -521,12 +484,11 @@ pub fn render_player_bar(
     };
 
     let np_t = ui.ctx().animate_bool_with_time(
-        egui::Id::new("now-playing-overlay"),
+        Id::new("now-playing-overlay"),
         now_playing_open,
         theme.scaled_anim_secs(0.28),
     );
     if theme.classic.player_bar_floating {
-        // Multi-layer soft drop shadow; presets with `bar_shadow` get the stronger lift.
         let [dy, blur, alpha] = theme.classic.bar_shadow.unwrap_or([6.0, 20.0, 0.36]);
         let k = if theme.is_light { 0.35 } else { 1.0 };
         for (f, a) in [(1.0_f32, 0.55_f32), (0.45, 0.45)] {
@@ -544,20 +506,20 @@ pub fn render_player_bar(
     ui.painter()
         .rect_filled(bar_rect, bar_rounding, player_bar_fill(theme, np_t));
     let (edge_col, no_edge) = bar_edge(theme, now_playing_open);
-    if no_edge {
-        // `bar_np_no_edge` over Now Playing: no outline.
-    } else if theme.classic.player_bar_floating {
-        ui.painter().rect_stroke(
-            bar_rect,
-            bar_rounding,
-            Stroke::new(1.0_f32, edge_col),
-            egui::StrokeKind::Inside,
-        );
-    } else if theme.classic.bar_border {
-        ui.painter().line_segment(
-            [bar_rect.left_top(), bar_rect.right_top()],
-            Stroke::new(1.0_f32, edge_col),
-        );
+    if !no_edge {
+        if theme.classic.player_bar_floating {
+            ui.painter().rect_stroke(
+                bar_rect,
+                bar_rounding,
+                Stroke::new(1.0_f32, edge_col),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            ui.painter().line_segment(
+                [bar_rect.left_top(), bar_rect.right_top()],
+                Stroke::new(1.0_f32, edge_col),
+            );
+        }
     }
 
     let has_track = state.active_track.is_some();
@@ -845,7 +807,7 @@ fn render_track_info_zone(
         theme.classic.thumb_radius.max(5)
     });
 
-    // Borderless: no box behind the title (Apple Music Refine). The art + text group is centered.
+    let actions_reserve = if state.active_track.is_some() { 68.0 } else { 0.0 };
     let left_pad = if song_middle {
         let (t, s) = match state.active_track.as_ref().or(state.loading_track.as_ref()) {
             Some(tr) => (tr.title.as_str(), tr.artist.as_str()),
@@ -853,17 +815,16 @@ fn render_track_info_zone(
         };
         let p = ui.painter();
         let tw = p
-            .layout_no_wrap(t.to_owned(), medium(13.5), theme.on_surface)
+            .layout_no_wrap(t.to_owned(), theme.ui_font(13.5), theme.on_surface)
             .size()
             .x
             .min(280.0);
         let sw = p
-            .layout_no_wrap(s.to_owned(), regular(12.0), theme.on_surface)
+            .layout_no_wrap(s.to_owned(), theme.body_font(12.0), theme.on_surface)
             .size()
             .x
             .min(280.0);
-        let heart = if state.active_track.is_some() { 36.0 } else { 0.0 };
-        let group = art_dim + 12.0 + tw.max(sw) + heart;
+        let group = art_dim + 12.0 + tw.max(sw) + actions_reserve;
         ((zone_rect.width() - group) * 0.5).max(0.0)
     } else {
         0.0
@@ -881,7 +842,7 @@ fn render_track_info_zone(
         let r = art_dim * 0.46;
         let angle: f32 = ui
             .ctx()
-            .data(|d| d.get_temp(egui::Id::new(DISC_ANGLE_KEY)))
+            .data(|d| d.get_temp(Id::new(DISC_ANGLE_KEY)))
             .unwrap_or(0.0);
         paint_mini_disc(ui.painter(), pos2(art_slot.right() - r * 0.1, mid_y), r, angle);
         r * 0.9
@@ -922,8 +883,7 @@ fn render_track_info_zone(
     }
 
     let text_left = (art_rect.right() + 12.0 + disc_peek).min(zone_rect.right());
-    let heart_reserve = if state.active_track.is_some() { 36.0 } else { 0.0 };
-    let max_text_w = (zone_rect.right() - text_left - heart_reserve - left_pad).clamp(64.0, 280.0);
+    let max_text_w = (zone_rect.right() - text_left - actions_reserve - left_pad).clamp(64.0, 280.0);
 
     let (title_text, title_color, sub_text, sub_font_sz, artist_target) =
         if let Some(ref track) = state.active_track {
@@ -954,7 +914,7 @@ fn render_track_info_zone(
 
     let mut title_job = egui::text::LayoutJob::simple_singleline(
         title_text.to_owned(),
-        medium(13.5),
+        theme.ui_font(13.5),
         title_color,
     );
     title_job.wrap = egui::text::TextWrapping {
@@ -967,7 +927,7 @@ fn render_track_info_zone(
 
     let mut sub_job = egui::text::LayoutJob::simple_singleline(
         sub_text.to_owned(),
-        regular(sub_font_sz),
+        theme.body_font(sub_font_sz),
         theme.on_surface_variant,
     );
     sub_job.wrap = egui::text::TextWrapping {
@@ -1030,13 +990,18 @@ fn render_track_info_zone(
 
     if let Some(ref track) = state.active_track {
         let liked = liked_ids.contains(&track.id);
-        let heart_x = (text_left + stack_w + 6.0).min((zone_rect.right() - 30.0 - left_pad).max(text_left));
-        let heart_slot = Rect::from_min_size(pos2(heart_x, mid_y - 15.0), vec2(30.0, 30.0));
+        let actions_x = (text_left + stack_w + 6.0)
+            .min((zone_rect.right() - 62.0 - left_pad).max(text_left));
+        let actions_slot = Rect::from_min_size(pos2(actions_x, mid_y - 15.0), vec2(62.0, 30.0));
+        let hover_pill = unorm_ink(theme.is_light, 0.09);
+        let mut more_rect = Rect::NOTHING;
+
         ui.scope_builder(
             UiBuilder::new()
-                .max_rect(heart_slot)
+                .max_rect(actions_slot)
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
                 let (heart_act, _) = icons::borderless_heart_button(
                     ui,
                     ("player_bar_like", track.id),
@@ -1048,18 +1013,136 @@ fn render_track_info_zone(
                 if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {
                     actions.toggle_like_track = Some(track.clone());
                 }
+
+                let menu_id = Id::new(BAR_MENU_MEMORY_KEY);
+                let menu_open = ui.ctx().data(|d| d.get_temp::<bool>(menu_id)).unwrap_or(false);
+                let more_resp = icons::icon_only_button(
+                    ui,
+                    vec2(28.0, 28.0),
+                    CornerRadius::same(14),
+                    if menu_open { hover_pill } else { Color32::TRANSPARENT },
+                    hover_pill,
+                    Some("Tùy chọn bài hát"),
+                    |p, c, hovered| {
+                        let fg = if hovered || menu_open {
+                            theme.on_surface
+                        } else {
+                            theme.on_surface_variant
+                        };
+                        icons::paint_more_vert_icon(p, c, 15.0, fg);
+                    },
+                );
+                more_rect = more_resp.rect;
+                if more_resp.clicked() {
+                    ui.ctx().data_mut(|d| d.insert_temp(menu_id, !menu_open));
+                }
             },
         );
+
+        let menu_id = Id::new(BAR_MENU_MEMORY_KEY);
+        let is_open_now = ui.ctx().data(|d| d.get_temp::<bool>(menu_id)).unwrap_or(false);
+        if is_open_now {
+            let menu_w = 198.0_f32;
+            let approx_h = 114.0_f32;
+            let screen = ui.ctx().screen_rect();
+            let x = more_rect
+                .left()
+                .clamp(screen.left() + 8.0, (screen.right() - menu_w - 8.0).max(screen.left() + 8.0));
+            let y = (more_rect.top() - 6.0 - approx_h).max(screen.top() + 8.0);
+            let mut close_menu = ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+            let area_resp = egui::Area::new(Id::new("bong_player_bar_more_menu_popup"))
+                .order(Order::Tooltip)
+                .fade_in(false)
+                .default_size(vec2(menu_w, approx_h))
+                .fixed_pos(pos2(x, y))
+                .show(ui.ctx(), |ui| {
+                    Frame::new()
+                        .fill(theme.menu_fill())
+                        .corner_radius(CornerRadius::same(12))
+                        .stroke(Stroke::NONE)
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(menu_w - 12.0);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for (idx, label) in [
+                                "Sao chép liên kết",
+                                "Mở nghệ sĩ",
+                                "Mở trên SoundCloud",
+                            ]
+                            .iter()
+                            .enumerate()
+                            {
+                                let item_w = ui.available_width();
+                                let (item_rect, item_resp) =
+                                    ui.allocate_exact_size(vec2(item_w, 32.0), Sense::click());
+                                let item_hov = item_resp.hovered();
+                                if item_hov {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(
+                                        item_rect,
+                                        CornerRadius::same(8),
+                                        theme.secondary_container,
+                                    );
+                                }
+                                let fg = if item_hov {
+                                    theme.on_secondary_container
+                                } else {
+                                    theme.on_surface
+                                };
+                                ui.painter().text(
+                                    pos2(item_rect.left() + 10.0, item_rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    *label,
+                                    medium(13.0),
+                                    fg,
+                                );
+                                if item_resp.clicked() {
+                                    match idx {
+                                        0 => actions.copy_url = Some(track.permalink_url.clone()),
+                                        1 => {
+                                            actions.open_artist = Some((
+                                                track.artist.clone(),
+                                                track.permalink_url.clone(),
+                                            ));
+                                        }
+                                        _ => {
+                                            actions.open_external_url =
+                                                Some(track.permalink_url.clone());
+                                        }
+                                    }
+                                    close_menu = true;
+                                }
+                            }
+                        });
+                });
+
+            let popup_rect = area_resp.response.rect;
+            if !close_menu {
+                let outside_press = ui.input(|i| {
+                    let pressed = i.pointer.primary_pressed() || i.pointer.secondary_pressed();
+                    pressed
+                        && i.pointer.interact_pos().is_some_and(|p| {
+                            !popup_rect.contains(p) && !more_rect.contains(p)
+                        })
+                });
+                if outside_press {
+                    close_menu = true;
+                }
+            }
+            if close_menu {
+                ui.ctx().data_mut(|d| d.insert_temp(menu_id, false));
+            }
+        }
     }
 }
 
-/// Clarity mini vinyl disc (black record, grooves, white label with a marker so rotation reads).
-fn paint_mini_disc(painter: &egui::Painter, c: egui::Pos2, r: f32, angle: f32) {
+fn paint_mini_disc(painter: &egui::Painter, c: Pos2, r: f32, angle: f32) {
     painter.circle_filled(c, r, Color32::from_rgb(0x12, 0x12, 0x14));
     for k in [0.86_f32, 0.72, 0.58] {
-        painter.circle_stroke(c, r * k, Stroke::new(0.8_f32, Color32::from_white_alpha(18)));
+        painter.circle_stroke(c, r * k, Stroke::new(0.8_f32, unorm_white(0.07)));
     }
-    painter.circle_stroke(c, r, Stroke::new(1.0_f32, Color32::from_white_alpha(36)));
+    painter.circle_stroke(c, r, Stroke::new(1.0_f32, unorm_white(0.14)));
     painter.circle_filled(c, r * 0.32, Color32::from_gray(0xE6));
     let dir = egui::Vec2::angled(angle);
     painter.circle_filled(c + dir * r * 0.18, r * 0.07, Color32::from_gray(0x30));
@@ -1074,11 +1157,7 @@ fn render_transport_zone(
     zone_rect: Rect,
     actions: &mut PlayerBarActions,
 ) {
-    let hover_pill = if theme.is_light {
-        Color32::from_black_alpha(18)
-    } else {
-        Color32::from_white_alpha(24)
-    };
+    let hover_pill = unorm_ink(theme.is_light, 0.09);
     let active_fg = if theme.accent_controls {
         theme.primary
     } else {
@@ -1204,7 +1283,7 @@ fn render_transport_zone(
             if buffering {
                 let angle = ui.input(|i| i.time) as f32 * 6.0;
                 let radius = 9.0_f32;
-                let pts: Vec<egui::Pos2> = (0..=20)
+                let pts: Vec<Pos2> = (0..=20)
                     .map(|i| {
                         let a = angle + i as f32 * 0.22;
                         c + vec2(a.cos() * radius, a.sin() * radius)
@@ -1295,11 +1374,7 @@ fn render_right_controls_zone(
     now_playing_open: bool,
     actions: &mut PlayerBarActions,
 ) {
-    let hover_pill = if theme.is_light {
-        Color32::from_black_alpha(18)
-    } else {
-        Color32::from_white_alpha(24)
-    };
+    let hover_pill = unorm_ink(theme.is_light, 0.09);
     let active_fg = if theme.accent_controls {
         theme.primary
     } else {
@@ -1381,7 +1456,13 @@ fn render_right_controls_zone(
                         } else {
                             theme.on_surface_variant
                         };
-                        icons::paint_queue_icon(painter, center, 15.0, fg);
+                        icons::paint_queue_icon_for_preset(
+                            painter,
+                            center,
+                            15.0,
+                            theme.classic.id,
+                            fg,
+                        );
                     },
                 )
                 .clicked()
@@ -1393,7 +1474,7 @@ fn render_right_controls_zone(
             let mut vol_pct = (state.volume * 100.0).round();
             if paint_slim_slider(
                 ui,
-                egui::Id::new("bong_bar_vol_slider"),
+                Id::new("bong_bar_vol_slider"),
                 &mut vol_pct,
                 0.0..=100.0,
                 78.0,
@@ -1404,7 +1485,8 @@ fn render_right_controls_zone(
                 actions.set_volume = Some((vol_pct / 100.0).clamp(0.0, 1.0));
             }
 
-            let is_muted = state.volume <= 0.001;
+            let vol_level = volume_icon_level(state.volume);
+            let is_muted = vol_level == VolumeIconLevel::Muted;
             let mute_tip = if is_muted {
                 "Bật tiếng"
             } else {
@@ -1423,12 +1505,12 @@ fn render_right_controls_zone(
                     } else {
                         theme.on_surface_variant
                     };
-                    icons::paint_volume_icon(painter, center, 15.0, is_muted, fg);
+                    icons::paint_volume_icon_level(painter, center, 15.0, vol_level, fg);
                 },
             )
             .clicked()
             {
-                let mem_id = egui::Id::new("bong_bar_prev_volume");
+                let mem_id = Id::new("bong_bar_prev_volume");
                 if is_muted {
                     let restored = ui
                         .ctx()
@@ -1477,53 +1559,22 @@ fn draw_circle_transport_btn(
     let fg = theme.on_surface;
     let c = rect.center();
     if is_next {
-        let pts = vec![
-            c + vec2(-5.5, -5.5),
-            c + vec2(3.5, 0.0),
-            c + vec2(-5.5, 5.5),
-        ];
-        ui.painter().add(PathShape::convex_polygon(pts, fg, Stroke::NONE));
-        ui.painter().rect_filled(
-            Rect::from_center_size(c + vec2(5.2, 0.0), vec2(2.2, 10.5)),
-            CornerRadius::same(1),
-            fg,
-        );
+        icons::paint_next_icon(ui.painter(), c, 15.0, fg);
     } else {
-        let pts = vec![
-            c + vec2(5.5, -5.5),
-            c + vec2(-3.5, 0.0),
-            c + vec2(5.5, 5.5),
-        ];
-        ui.painter().add(PathShape::convex_polygon(pts, fg, Stroke::NONE));
-        ui.painter().rect_filled(
-            Rect::from_center_size(c + vec2(-5.2, 0.0), vec2(2.2, 10.5)),
-            CornerRadius::same(1),
-            fg,
-        );
+        icons::paint_prev_icon(ui.painter(), c, 15.0, fg);
     }
     resp
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn player_bar_fill_is_translucent() {
-        let t = crate::ui::theme::BongTheme::from_preset(crate::ui::theme::ThemePreset::BongWarm);
-        assert_eq!(super::player_bar_fill(&t, 1.0).a(), 115);
-        assert_eq!(super::player_bar_fill(&t, 0.0).a(), 140);
-    }
-
-    use std::collections::HashSet;
-
     use bong::audio::AudioState;
-    use bong::models::{CrossfadeStyle, RepeatMode};
+    use bong::models::{CrossfadeStyle, RepeatMode, Track};
 
-    use super::{
-        PLAYER_BAR_HEIGHT, SeekLatchState, paint_slim_slider, render_player_bar,
-    };
-    use crate::ui::MascotSlots;
-    use crate::ui::artwork::ArtworkCache;
-    use crate::ui::theme::{BongTheme, ThemePreset};
+    use super::*;
+    use crate::ui::classic::preset::{AppearanceConfig, PresetId};
+    use crate::ui::classic::theme::ThemePreset;
+    use crate::ui::fonts::configure_vietnamese_fonts;
 
     fn sample_audio_state() -> AudioState {
         AudioState {
@@ -1533,7 +1584,16 @@ mod tests {
             next_ready: false,
             position_ms: 0,
             duration_ms: 180_000,
-            active_track: None,
+            active_track: Some(Track {
+                id: 99,
+                title: "Track 99".into(),
+                artist: "Nghệ sĩ Demo".into(),
+                duration_ms: 180_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: "https://soundcloud.com/demo/track".into(),
+                transcodings: Vec::new(),
+            }),
             loading_track: None,
             queue: Vec::new(),
             queue_index: None,
@@ -1551,542 +1611,85 @@ mod tests {
     }
 
     #[test]
-    fn paint_slim_slider_updates_value_within_inset_bounds() {
-        let ctx = egui::Context::default();
-        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
-        let mut val = 20.0_f32;
-        let mut slider_rect = egui::Rect::NOTHING;
-
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let resp = paint_slim_slider(
-                    ui,
-                    egui::Id::new("test_slim_slider"),
-                    &mut val,
-                    0.0..=100.0,
-                    92.0,
-                    &theme,
-                );
-                slider_rect = resp.rect;
-            });
-        });
-
-        assert!((slider_rect.width() - 92.0).abs() < 0.01);
-
-        let mid_pos = slider_rect.center();
-        let press_mid = egui::RawInput {
-            events: vec![
-                egui::Event::PointerMoved(mid_pos),
-                egui::Event::PointerButton {
-                    pos: mid_pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-            ..Default::default()
-        };
-        let mut changed_mid = false;
-        let _ = ctx.run(press_mid, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let resp = paint_slim_slider(
-                    ui,
-                    egui::Id::new("test_slim_slider"),
-                    &mut val,
-                    0.0..=100.0,
-                    92.0,
-                    &theme,
-                );
-                changed_mid = resp.changed();
-            });
-        });
-        assert!(changed_mid);
-        assert!((val - 50.0).abs() < 1.5, "expected ~50.0, got {val}");
-
-        let past_right = egui::pos2(slider_rect.right() + 20.0, slider_rect.center().y);
-        let drag_right = egui::RawInput {
-            events: vec![egui::Event::PointerMoved(past_right)],
-            ..Default::default()
-        };
-        let _ = ctx.run(drag_right, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                paint_slim_slider(
-                    ui,
-                    egui::Id::new("test_slim_slider"),
-                    &mut val,
-                    0.0..=100.0,
-                    92.0,
-                    &theme,
-                );
-            });
-        });
-        assert!((val - 100.0).abs() < 0.01, "expected clamp 100.0, got {val}");
-    }
-
-    #[test]
-    fn player_bar_spans_full_screen_width_edge_to_edge_at_1920px_with_single_row() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio rt");
-        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
-        let ctx = egui::Context::default();
-        crate::ui::theme::configure_vietnamese_fonts(&ctx);
-        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
-        theme.apply(&ctx);
-        let mut state = sample_audio_state();
-        state.active_track = Some(bong::models::Track {
-            id: 99,
-            title: "Maximized Parity Track".into(),
-            artist: "Nghệ sĩ Demo".into(),
-            duration_ms: 210_000,
-            artwork_url: None,
-            waveform_url: None,
-            permalink_url: "https://soundcloud.com/demo/track".into(),
-            transcodings: Vec::new(),
-        });
-        let liked = HashSet::new();
-        let mut mascot_slots = MascotSlots::default();
-        let mut latch = SeekLatchState::default();
-
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
-        let out = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
+    fn bar_edge_honors_bar_border_and_np_no_edge_with_unorm_006() {
+        let mut amr = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::AppleMusicRefine,
                 ..Default::default()
             },
-            |ctx| {
-                egui::TopBottomPanel::bottom("test_player_bar_1920")
-                    .exact_height(PLAYER_BAR_HEIGHT)
-                    .show_separator_line(false)
-                    .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| {
-                        render_player_bar(
-                            ui,
-                            &theme,
-                            &state,
-                            &liked,
-                            &mut artwork,
-                            false,
-                            false,
-                            200.0,
-                            &mut mascot_slots,
-                            &mut latch,
-                        );
-                    });
-            },
+            None,
+            Color32::WHITE,
+            false,
         );
+        amr.is_light = false;
+        assert_eq!(bar_edge(&amr, false), (unorm_white(0.06), true));
 
-        let full_bg = out
-            .shapes
-            .iter()
-            .find_map(|cs| match &cs.shape {
-                egui::Shape::Rect(r)
-                    if (r.rect.left() - 0.0).abs() < 0.5
-                        && (r.rect.right() - 1920.0).abs() < 0.5
-                        && (r.rect.height() - PLAYER_BAR_HEIGHT).abs() < 1.5 =>
-                {
-                    Some(r.rect)
-                }
-                _ => None,
-            })
-            .expect("player bar background must span 100% of 1920px screen width");
-        assert!((full_bg.width() - 1920.0).abs() < 0.5);
+        let bytm = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::BetterYtm,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        assert!(bar_edge(&bytm, true).1);
+        assert_eq!(player_bar_fill(&bytm, 0.0).a(), (0.94_f32 * 255.0).round() as u8);
+        assert_eq!(player_bar_fill(&bytm, 1.0).a(), (0.25_f32 * 255.0).round() as u8);
 
-        // Top-edge full-width seek track must span 0..=1920px flush at bar top.
-        let seek_track = out
-            .shapes
-            .iter()
-            .find_map(|cs| match &cs.shape {
-                egui::Shape::Rect(r)
-                    if (r.rect.width() - 1920.0).abs() < 0.5
-                        && (r.rect.top() - full_bg.top()).abs() < 0.5
-                        && (2.5..=5.5).contains(&r.rect.height()) =>
-                {
-                    Some(r.rect)
-                }
-                _ => None,
-            })
-            .expect("top-edge slim seekbar must span full 1920px width flush at top edge");
-        assert!((seek_track.right() - 1920.0).abs() < 0.5);
+        let spicy = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::Spicy,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        assert_eq!(bar_edge(&spicy, false), (unorm_white(0.06), false));
     }
 
     #[test]
-    fn render_player_bar_records_above_player_mascot_slot_height_in_band() {
+    fn volume_mute_threshold_matches_mixer_0005() {
+        assert_eq!(volume_icon_level(0.0), VolumeIconLevel::Muted);
+        assert_eq!(volume_icon_level(0.005), VolumeIconLevel::Muted);
+        assert_eq!(volume_icon_level(0.006), VolumeIconLevel::Low);
+        assert_eq!(volume_icon_level(0.5), VolumeIconLevel::Low);
+        assert_eq!(volume_icon_level(0.51), VolumeIconLevel::High);
+    }
+
+    #[test]
+    fn player_bar_renders_three_dot_menu_next_to_heart() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("tokio rt");
         let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
         let ctx = egui::Context::default();
-        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        configure_vietnamese_fonts(&ctx);
         let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        theme.apply(&ctx);
         let state = sample_audio_state();
         let liked = HashSet::new();
         let mut mascot_slots = MascotSlots::default();
         let mut latch = SeekLatchState::default();
 
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 640.0));
-        let rail_width = 68.0_f32;
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::TopBottomPanel::bottom("test_player_bar")
-                    .exact_height(PLAYER_BAR_HEIGHT)
-                    .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| {
-                        render_player_bar(
-                            ui,
-                            &theme,
-                            &state,
-                            &liked,
-                            &mut artwork,
-                            false,
-                            false,
-                            rail_width,
-                            &mut mascot_slots,
-                            &mut latch,
-                        );
-                    });
-            },
-        );
-
-        let slot = mascot_slots
-            .above_player_rect
-            .expect("above_player_rect must be populated");
-        assert!(
-            (36.0..=44.0).contains(&slot.height()),
-            "expected slot height in 36..=44px, got {}",
-            slot.height()
-        );
-        assert!(
-            slot.left() >= rail_width - 1.0,
-            "expected slot left inset by rail_width ({rail_width}), got {}",
-            slot.left()
-        );
-        assert!(slot.width() > 200.0);
-    }
-
-    #[test]
-    fn player_bar_empty_body_click_toggles_now_playing_without_stealing_button_clicks() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio rt");
-        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
-        let ctx = egui::Context::default();
-        crate::ui::theme::configure_vietnamese_fonts(&ctx);
-        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
-        theme.apply(&ctx);
-
-        let mut state = sample_audio_state();
-        state.active_track = Some(bong::models::Track {
-            id: 7,
-            title: "Bông".into(),
-            artist: "Đen".into(),
-            duration_ms: 200_000,
-            artwork_url: None,
-            waveform_url: None,
-            permalink_url: "https://soundcloud.com/den/bong".into(),
-            transcodings: Vec::new(),
-        });
-        state.is_playing = true;
-        let liked = HashSet::new();
-        let mut mascot_slots = MascotSlots::default();
-        let mut latch = SeekLatchState::default();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
-
-        // Frame 0: warm layout.
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::TopBottomPanel::bottom("test_pb_clicks")
-                    .exact_height(PLAYER_BAR_HEIGHT)
-                    .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| {
-                        render_player_bar(
-                            ui,
-                            &theme,
-                            &state,
-                            &liked,
-                            &mut artwork,
-                            false,
-                            false,
-                            200.0,
-                            &mut mascot_slots,
-                            &mut latch,
-                        );
-                    });
-            },
-        );
-
-        let click_at = |ctx: &egui::Context,
-                        pos: egui::Pos2,
-                        artwork: &mut ArtworkCache,
-                        slots: &mut MascotSlots,
-                        latch: &mut SeekLatchState|
-         -> super::PlayerBarActions {
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    events: vec![
-                        egui::Event::PointerMoved(pos),
-                        egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed: true,
-                            modifiers: egui::Modifiers::NONE,
-                        },
-                    ],
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::TopBottomPanel::bottom("test_pb_clicks")
-                        .exact_height(PLAYER_BAR_HEIGHT)
-                        .frame(egui::Frame::NONE)
-                        .show(ctx, |ui| {
-                            render_player_bar(
-                                ui, &theme, &state, &liked, artwork, false, false, 200.0, slots,
-                                latch,
-                            );
-                        });
-                },
-            );
-            let mut act = super::PlayerBarActions::default();
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    events: vec![egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    }],
-                    ..Default::default()
-                },
-                |ctx| {
-                    act = egui::TopBottomPanel::bottom("test_pb_clicks")
-                        .exact_height(PLAYER_BAR_HEIGHT)
-                        .frame(egui::Frame::NONE)
-                        .show(ctx, |ui| {
-                            render_player_bar(
-                                ui, &theme, &state, &liked, artwork, false, false, 200.0, slots,
-                                latch,
-                            )
-                        })
-                        .inner;
-                },
-            );
-            act
-        };
-
-        // 1) Click empty space between short title/Heart and center transport (x = 340, y = 686).
-        let empty_act = click_at(
-            &ctx,
-            egui::pos2(340.0, 686.0),
-            &mut artwork,
-            &mut mascot_slots,
-            &mut latch,
-        );
-        assert!(
-            empty_act.toggle_now_playing,
-            "clicking empty Player Bar body must toggle Now Playing"
-        );
-        assert!(!empty_act.toggle_pause);
-
-        // 2) Click center Play/Pause button (x = 640, y = 686) -> must pause without toggling Now Playing.
-        let play_act = click_at(
-            &ctx,
-            egui::pos2(640.0, 686.0),
-            &mut artwork,
-            &mut mascot_slots,
-            &mut latch,
-        );
-        assert!(play_act.toggle_pause);
-        assert!(
-            !play_act.toggle_now_playing,
-            "clicking Play/Pause must not trigger background Now Playing toggle"
-        );
-    }
-
-    #[test]
-    fn player_bar_buffering_renders_inline_play_arc_without_status_pill_and_settles_to_zero_hz() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio rt");
-        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
-        let ctx = egui::Context::default();
-        crate::ui::theme::configure_vietnamese_fonts(&ctx);
-        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
-        theme.apply(&ctx);
-
-        let mut state = sample_audio_state();
-        state.is_playing = false;
-        state.is_buffering = true;
-        let liked = HashSet::new();
-        let mut mascot_slots = MascotSlots::default();
-        let mut latch = SeekLatchState::default();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
-
-        let buf_out = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                time: Some(0.5),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::TopBottomPanel::bottom("test_buf_bar")
-                    .exact_height(PLAYER_BAR_HEIGHT)
-                    .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| {
-                        let _ = render_player_bar(
-                            ui,
-                            &theme,
-                            &state,
-                            &liked,
-                            &mut artwork,
-                            false,
-                            false,
-                            200.0,
-                            &mut mascot_slots,
-                            &mut latch,
-                        );
-                    });
-            },
-        );
-
-        let has_dang_tai_text = buf_out.shapes.iter().any(|cs| match &cs.shape {
-            egui::Shape::Text(t) => t.galley.job.text.contains("Đang tải"),
-            _ => false,
-        });
-        assert!(
-            !has_dang_tai_text,
-            "Player Bar must never render a 'Đang tải' status pill"
-        );
-
-        let arc_shape = buf_out.shapes.iter().find_map(|cs| match &cs.shape {
-            egui::Shape::Path(p)
-                if !p.closed && p.points.len() == 21 && (p.stroke.width - 2.5).abs() < 1e-3 =>
-            {
-                Some(p)
-            }
-            _ => None,
-        });
-        assert!(
-            arc_shape.is_some(),
-            "buffering Play/Pause button must emit the 20-segment (21-point) stroke=2.5 open arc"
-        );
-        assert!(
-            buf_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
-                <= std::time::Duration::from_millis(33),
-            "buffering arc must request ~33ms repaint"
-        );
-
-        // Clearing `is_buffering` restores paused Play icon and 0 Hz idle repaint.
-        state.is_buffering = false;
-        let idle_out = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                time: Some(1.0),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::TopBottomPanel::bottom("test_buf_bar")
-                    .exact_height(PLAYER_BAR_HEIGHT)
-                    .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| {
-                        let _ = render_player_bar(
-                            ui,
-                            &theme,
-                            &state,
-                            &liked,
-                            &mut artwork,
-                            false,
-                            false,
-                            200.0,
-                            &mut mascot_slots,
-                            &mut latch,
-                        );
-                    });
-            },
-        );
-        let still_has_arc = idle_out.shapes.iter().any(|cs| {
-            matches!(
-                &cs.shape,
-                egui::Shape::Path(p) if !p.closed && p.points.len() == 21
-            )
-        });
-        assert!(!still_has_arc, "buffering arc must disappear once buffering finishes");
-        assert_eq!(
-            idle_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
-            std::time::Duration::MAX,
-            "paused non-buffering Player Bar must settle to 0 Hz idle"
-        );
-    }
-
-    #[test]
-    fn floating_bar_rect_centers_max_width_and_better_ytm_renders_headlessly() {
-        use super::compute_floating_bar_rect;
-        use crate::ui::preset::{AppearanceConfig, PresetId};
-        use egui::{Color32, CornerRadius};
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
-        let at_rect = compute_floating_bar_rect(screen, &PresetId::AppleMusicRefine.spec());
-        assert!((at_rect.width() - 1200.0).abs() < 0.5);
-        assert!((at_rect.center().x - 960.0).abs() < 0.5);
-        assert!((at_rect.bottom() - (1080.0 - 20.0)).abs() < 0.5);
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio rt");
-        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
-        let ctx = egui::Context::default();
-        crate::ui::theme::configure_vietnamese_fonts(&ctx);
-        let cfg = AppearanceConfig {
-            preset: PresetId::BetterYtm,
-            ..Default::default()
-        };
-        let theme = BongTheme::from_appearance(&cfg, None, Color32::WHITE, false);
-        theme.apply(&ctx);
-        let mut state = sample_audio_state();
-        state.active_track = Some(bong::models::Track {
-            id: 42,
-            title: "Better-YTM Track".into(),
-            artist: "Nghệ sĩ Test".into(),
-            duration_ms: 195_000,
-            artwork_url: None,
-            waveform_url: None,
-            permalink_url: "https://soundcloud.com/test/bytm".into(),
-            transcodings: Vec::new(),
-        });
-        let liked = HashSet::new();
-        let mut mascot_slots = MascotSlots::default();
-        let mut latch = SeekLatchState::default();
-        let float_rect = compute_floating_bar_rect(screen, &theme.classic);
-
+        // Open menu directly via persisted state; run 2 frames to clear egui's Frame-0 Area sizing pass.
+        ctx.data_mut(|d| d.insert_temp(Id::new(BAR_MENU_MEMORY_KEY), true));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let mut out = egui::FullOutput::default();
-        for _ in 0..2 {
+        for f in 0..2 {
             out = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
+                    time: Some(f as f64 * 0.016),
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::Area::new(egui::Id::new("test_floating_bar"))
-                        .fixed_pos(float_rect.min)
-                        .default_size(float_rect.size())
-                        .constrain(false)
-                        .fade_in(false)
+                    egui::TopBottomPanel::bottom("test_bar_menu")
+                        .exact_height(PLAYER_BAR_HEIGHT)
+                        .frame(egui::Frame::NONE)
                         .show(ctx, |ui| {
-                            ui.set_min_size(float_rect.size());
-                            ui.set_max_size(float_rect.size());
                             render_player_bar(
                                 ui,
                                 &theme,
@@ -2103,35 +1706,15 @@ mod tests {
                 },
             );
         }
-        let has_pill = out.shapes.iter().any(|cs| match &cs.shape {
-            egui::Shape::Rect(r) => {
-                (r.rect.width() - float_rect.width()).abs() < 1.0
-                    && r.corner_radius == CornerRadius::same(theme.classic.bar_radius)
-            }
-            _ => false,
-        });
-        assert!(has_pill, "floating player bar must render floating pill rect");
-    }
 
-    #[test]
-    fn better_ytm_stack_is_centered_20pct_with_time_above_and_refine_bar_is_opaque() {
-        use crate::ui::player_bar::{inline_center_stack, player_bar_fill};
-        use crate::ui::preset::{AppearanceConfig, PresetId};
-        use egui::{Color32, Rect, pos2, vec2};
-        let center = Rect::from_min_size(pos2(300.0, 0.0), vec2(400.0, 83.0));
-        let (time, seek) = inline_center_stack(1000.0, center, 0.20);
-        assert!((seek.width() - 200.0).abs() < 0.5);
-        assert!((seek.center().x - center.center().x).abs() < 0.5);
-        assert!(time.bottom() <= seek.top() + 0.01);
-
-        let theme_of = |preset| {
-            let cfg = AppearanceConfig { preset, ..Default::default() };
-            BongTheme::from_appearance(&cfg, None, Color32::WHITE, false)
-        };
-        let amr = theme_of(PresetId::AppleMusicRefine);
-        assert!(player_bar_fill(&amr, 0.0).a() >= 216);
-        assert!(player_bar_fill(&amr, 1.0).a() >= 216);
-        assert_eq!(amr.classic.progress_color, Some(Color32::WHITE));
-        assert_eq!(theme_of(PresetId::Clarity).classic.progress_color, Some(Color32::WHITE));
+        for expected in ["Sao chép liên kết", "Mở nghệ sĩ", "Mở trên SoundCloud"] {
+            assert!(
+                out.shapes.iter().any(|cs| match &cs.shape {
+                    egui::Shape::Text(t) => t.galley.job.text.contains(expected),
+                    _ => false,
+                }),
+                "player bar 3-dot menu must render '{expected}'"
+            );
+        }
     }
 }

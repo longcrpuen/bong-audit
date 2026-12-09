@@ -1,0 +1,782 @@
+use egui::epaint::Shadow;
+use egui::{Color32, CornerRadius, FontId, Stroke, TextStyle};
+
+use crate::ui::classic::preset::{
+    AccentMode, AccentSource, AppearanceConfig, ClassicPreset, PresetId, ThemeMode,
+    YTM_IDLE_ACCENT,
+};
+use crate::ui::color::{
+    hct_tone_color, mix_rgb, relative_luminance, rgb_to_hct, unorm_tint, wcag_contrast,
+};
+use crate::ui::fonts::{bold, medium, regular, semibold};
+
+/// Theme preset identifier (`Bông Warm` Classic; `M3eTonal` and `LinuxRice` reserved for
+/// dedicated future theme waves).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub enum ThemePreset {
+    #[default]
+    BongWarm,
+    M3eTonal,
+    LinuxRice,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ThemePreset {
+    pub const ALL: [ThemePreset; 3] = [
+        ThemePreset::BongWarm,
+        ThemePreset::M3eTonal,
+        ThemePreset::LinuxRice,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BongWarm => "bong_warm",
+            Self::M3eTonal => "m3e_tonal",
+            Self::LinuxRice => "linux_rice",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bong_warm" | "bongwarm" | "warm" => Some(Self::BongWarm),
+            "m3e_tonal" | "m3etonal" | "tonal" => Some(Self::M3eTonal),
+            "linux_rice" | "linuxrice" | "rice" => Some(Self::LinuxRice),
+            _ => None,
+        }
+    }
+}
+
+pub const TEXT: Color32 = Color32::from_rgb(242, 240, 245);
+#[cfg_attr(not(test), allow(dead_code))]
+pub const TEXT_DIM: Color32 = Color32::from_rgb(184, 179, 192);
+#[cfg_attr(not(test), allow(dead_code))]
+pub const TEXT_FAINT: Color32 = Color32::from_rgb(180, 176, 188);
+
+/// Theme palette + resolved Classic preset appearance tokens.
+#[derive(Debug, Clone, Copy)]
+pub struct BongTheme {
+    pub preset: ThemePreset,
+    pub classic: ClassicPreset,
+    pub is_light: bool,
+    pub accent_controls: bool,
+    pub classic_titlebar: bool,
+    pub centered_search_bar: bool,
+    pub seek_knob_always: bool,
+    pub anim_bg: bool,
+    pub bg_speed: f32,
+    pub bg_brightness: f32,
+    pub flat_bg: bool,
+    pub flat_color: Option<Color32>,
+    pub sync_page_bg: bool,
+    pub glass_on: bool,
+    pub dim_bright: bool,
+    pub anim_speed: f32,
+    pub surface: Color32,
+    pub surface_container_low: Color32,
+    pub surface_container: Color32,
+    pub surface_container_high: Color32,
+    pub surface_container_highest: Color32,
+    pub primary: Color32,
+    pub on_primary: Color32,
+    pub primary_container: Color32,
+    pub on_primary_container: Color32,
+    pub secondary_container: Color32,
+    pub on_secondary_container: Color32,
+    pub on_surface: Color32,
+    pub on_surface_variant: Color32,
+    pub text_faint: Color32,
+    pub active_title: Color32,
+    pub error: Color32,
+    pub error_container: Color32,
+}
+
+impl BongTheme {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn from_preset(preset: ThemePreset) -> Self {
+        let classic = PresetId::YtmRs.spec();
+        match preset {
+            ThemePreset::BongWarm => Self {
+                preset,
+                classic,
+                is_light: false,
+                accent_controls: false,
+                classic_titlebar: false,
+                centered_search_bar: false,
+                seek_knob_always: false,
+                anim_bg: true,
+                bg_speed: 1.0,
+                bg_brightness: 1.0,
+                flat_bg: false,
+                flat_color: None,
+                sync_page_bg: false,
+                glass_on: true,
+                dim_bright: true,
+                anim_speed: 1.0,
+                surface: Color32::from_rgb(0x0C, 0x0A, 0x0E),
+                surface_container_low: Color32::from_rgb(0x16, 0x13, 0x18),
+                surface_container: Color32::from_rgb(0x1D, 0x1A, 0x20),
+                surface_container_high: Color32::from_rgb(0x27, 0x23, 0x2B),
+                surface_container_highest: Color32::from_rgb(0x33, 0x2E, 0x37),
+                primary: YTM_IDLE_ACCENT,
+                on_primary: Color32::WHITE,
+                primary_container: Color32::from_rgb(0x4D, 0x14, 0x1C),
+                on_primary_container: Color32::from_rgb(0xFF, 0xD9, 0xDD),
+                secondary_container: Color32::from_rgb(0x32, 0x2D, 0x36),
+                on_secondary_container: TEXT,
+                on_surface: TEXT,
+                on_surface_variant: TEXT_DIM,
+                text_faint: TEXT_FAINT,
+                active_title: Color32::from_rgb(0xFF, 0x8A, 0x97),
+                error: Color32::from_rgb(0xF2, 0xB8, 0xB5),
+                error_container: Color32::from_rgb(0x5E, 0x1F, 0x1D),
+            },
+            ThemePreset::M3eTonal => Self {
+                preset,
+                classic,
+                is_light: false,
+                accent_controls: false,
+                classic_titlebar: false,
+                centered_search_bar: false,
+                seek_knob_always: false,
+                anim_bg: true,
+                bg_speed: 1.0,
+                bg_brightness: 1.0,
+                flat_bg: false,
+                flat_color: None,
+                sync_page_bg: false,
+                glass_on: true,
+                dim_bright: true,
+                anim_speed: 1.0,
+                surface: Color32::from_rgb(0x11, 0x13, 0x18),
+                surface_container_low: Color32::from_rgb(0x19, 0x1B, 0x21),
+                surface_container: Color32::from_rgb(0x1E, 0x20, 0x27),
+                surface_container_high: Color32::from_rgb(0x28, 0x2B, 0x33),
+                surface_container_highest: Color32::from_rgb(0x33, 0x36, 0x40),
+                primary: Color32::from_rgb(0xAD, 0xC6, 0xFF),
+                on_primary: Color32::from_rgb(0x10, 0x2F, 0x60),
+                primary_container: Color32::from_rgb(0x29, 0x46, 0x77),
+                on_primary_container: Color32::from_rgb(0xD8, 0xE2, 0xFF),
+                secondary_container: Color32::from_rgb(0x3C, 0x46, 0x59),
+                on_secondary_container: TEXT,
+                on_surface: TEXT,
+                on_surface_variant: TEXT_DIM,
+                text_faint: TEXT_FAINT,
+                active_title: Color32::from_rgb(0xC4, 0xD7, 0xFF),
+                error: Color32::from_rgb(0xFF, 0xB4, 0xAB),
+                error_container: Color32::from_rgb(0x93, 0x00, 0x0A),
+            },
+            ThemePreset::LinuxRice => Self::linux_rice_from_seed([0x5E, 0xA8, 0xD8]),
+        }
+    }
+
+    /// Resolves a complete WCAG AA Light or Dark theme from `AppearanceConfig` and active preset.
+    pub fn from_appearance(
+        cfg: &AppearanceConfig,
+        cover_accent: Option<Color32>,
+        sys_accent: Color32,
+        sys_light: bool,
+    ) -> Self {
+        let classic = cfg.preset.spec();
+        let is_light = match cfg.theme_mode {
+            ThemeMode::System => sys_light,
+            ThemeMode::Light => true,
+            ThemeMode::Dark => false,
+        };
+
+        let preset_accent = match classic.accent {
+            AccentMode::Cover => cover_accent.unwrap_or(YTM_IDLE_ACCENT),
+            AccentMode::Fixed(c) => c,
+            AccentMode::System => sys_accent,
+        };
+        let raw_accent = match cfg.accent_source {
+            AccentSource::Cover => cover_accent.unwrap_or(preset_accent),
+            AccentSource::Preset => preset_accent,
+            AccentSource::Custom => cfg.custom_accent_color(),
+        };
+
+        let (
+            surface,
+            surface_container_low,
+            surface_container,
+            surface_container_high,
+            surface_container_highest,
+            on_surface,
+            on_surface_variant,
+            text_faint,
+            error,
+            error_container,
+        ) = if is_light {
+            let base = classic.solid_light;
+            (
+                base,
+                mix_rgb(base, Color32::BLACK, 0.03),
+                mix_rgb(base, Color32::BLACK, 0.06),
+                mix_rgb(base, Color32::BLACK, 0.10),
+                mix_rgb(base, Color32::BLACK, 0.14),
+                Color32::from_rgb(22, 21, 26),
+                Color32::from_rgb(68, 65, 76),
+                Color32::from_rgb(78, 74, 86),
+                Color32::from_rgb(0xB3, 0x26, 0x1E),
+                Color32::from_rgb(0xF9, 0xDE, 0xDC),
+            )
+        } else {
+            let base = classic.solid_dark;
+            let lift = Color32::from_rgb(248, 245, 252);
+            (
+                base,
+                mix_rgb(base, lift, 0.04),
+                mix_rgb(base, lift, 0.07),
+                mix_rgb(base, lift, 0.11),
+                mix_rgb(base, lift, 0.16),
+                TEXT,
+                TEXT_DIM,
+                TEXT_FAINT,
+                Color32::from_rgb(0xF2, 0xB8, 0xB5),
+                Color32::from_rgb(0x5E, 0x1F, 0x1D),
+            )
+        };
+
+        let (hue, chroma, _) = rgb_to_hct(raw_accent.r(), raw_accent.g(), raw_accent.b());
+        let is_achromatic_white = chroma < 8.0 && relative_luminance(raw_accent) > 0.72;
+
+        let (
+            primary,
+            on_primary,
+            primary_container,
+            on_primary_container,
+            secondary_container,
+            on_secondary_container,
+            active_title,
+        ) = if is_light {
+            let primary = if is_achromatic_white {
+                Color32::from_rgb(28, 28, 34)
+            } else if wcag_contrast(raw_accent, surface_container_high) >= 4.5 {
+                raw_accent
+            } else {
+                hct_tone_color(hue, chroma.clamp(38.0, 78.0), 36.0)
+            };
+            let on_primary = if relative_luminance(primary) > 0.42 {
+                Color32::from_rgb(20, 20, 24)
+            } else {
+                Color32::WHITE
+            };
+            let primary_container = mix_rgb(surface, primary, 0.16);
+            let on_primary_container = if wcag_contrast(primary, primary_container) >= 4.5 {
+                primary
+            } else {
+                on_surface
+            };
+            let secondary_container = mix_rgb(surface_container_high, primary, 0.08);
+            (
+                primary,
+                on_primary,
+                primary_container,
+                on_primary_container,
+                secondary_container,
+                on_surface,
+                primary,
+            )
+        } else if is_achromatic_white {
+            (
+                Color32::WHITE,
+                Color32::from_rgb(18, 18, 22),
+                Color32::from_rgb(56, 56, 64),
+                Color32::WHITE,
+                Color32::from_rgb(42, 42, 48),
+                Color32::WHITE,
+                Color32::WHITE,
+            )
+        } else {
+            let primary = if wcag_contrast(raw_accent, surface_container_high) >= 4.5 {
+                raw_accent
+            } else {
+                hct_tone_color(hue, chroma.clamp(40.0, 80.0), 74.0)
+            };
+            let on_primary = if relative_luminance(primary) > 0.38 {
+                Color32::from_rgb(18, 18, 22)
+            } else {
+                Color32::WHITE
+            };
+            let primary_container = mix_rgb(surface, primary, 0.28);
+            let on_primary_container = mix_rgb(primary, Color32::WHITE, 0.78);
+            let secondary_container = mix_rgb(surface_container_high, primary, 0.10);
+            let active_title = if chroma >= 12.0 {
+                hct_tone_color(hue, chroma.clamp(32.0, 68.0), 82.0)
+            } else {
+                Color32::WHITE
+            };
+            (
+                primary,
+                on_primary,
+                primary_container,
+                on_primary_container,
+                secondary_container,
+                TEXT,
+                active_title,
+            )
+        };
+
+        Self {
+            preset: ThemePreset::BongWarm,
+            classic,
+            is_light,
+            accent_controls: cfg.accent_controls,
+            classic_titlebar: cfg.classic_titlebar,
+            centered_search_bar: cfg.centered_search_bar,
+            seek_knob_always: cfg.seek_knob_always,
+            anim_bg: cfg.anim_bg,
+            bg_speed: cfg.bg_speed,
+            bg_brightness: cfg.bg_brightness,
+            flat_bg: cfg.flat_bg,
+            flat_color: cfg.flat_color32(),
+            sync_page_bg: cfg.sync_page_bg,
+            glass_on: cfg.glass_on,
+            dim_bright: cfg.dim_bright,
+            anim_speed: cfg.anim_speed,
+            surface,
+            surface_container_low,
+            surface_container,
+            surface_container_high,
+            surface_container_highest,
+            primary,
+            on_primary,
+            primary_container,
+            on_primary_container,
+            secondary_container,
+            on_secondary_container,
+            on_surface,
+            on_surface_variant,
+            text_faint,
+            active_title,
+            error,
+            error_container,
+        }
+    }
+
+    pub fn body_font(&self, size: f32) -> FontId {
+        if self.classic.all_bold {
+            semibold(size)
+        } else {
+            regular(size)
+        }
+    }
+
+    pub fn ui_font(&self, size: f32) -> FontId {
+        if self.classic.all_bold {
+            bold(size)
+        } else {
+            medium(size)
+        }
+    }
+
+    pub fn menu_fill(&self) -> Color32 {
+        if self.is_light {
+            self.surface_container_highest
+        } else {
+            self.classic
+                .menu_color
+                .unwrap_or(self.surface_container_highest)
+        }
+    }
+
+    pub fn player_bar_reserve_height(&self) -> f32 {
+        if self.classic.player_bar_floating {
+            self.classic.bar_height + self.classic.bar_margin[1] * 2.0
+        } else {
+            self.classic.bar_height
+        }
+    }
+
+    pub fn surface_elevated(&self) -> Color32 {
+        self.surface_container_high
+    }
+
+    pub fn page_bottom_spacer(&self) -> f32 {
+        if self.classic.player_bar_floating {
+            self.classic.bar_height + self.classic.bar_margin[1] + 12.0
+        } else {
+            0.0
+        }
+    }
+
+    pub fn content_margin(&self) -> egui::Margin {
+        egui::Margin {
+            left: 24,
+            right: 24,
+            top: 68,
+            bottom: 20,
+        }
+    }
+
+    pub fn scaled_anim_secs(&self, base_secs: f32) -> f32 {
+        if self.anim_speed <= 0.01 {
+            0.0
+        } else {
+            (base_secs / self.anim_speed).clamp(0.01, 2.0)
+        }
+    }
+
+    pub fn linux_rice_from_seed(seed_rgb: [u8; 3]) -> Self {
+        let (hue, raw_chroma, _) = rgb_to_hct(seed_rgb[0], seed_rgb[1], seed_rgb[2]);
+        let accent_chroma = raw_chroma.clamp(38.0, 72.0);
+        let neutral_chroma = (raw_chroma * 0.14).clamp(6.0, 14.0);
+        let secondary_chroma = (raw_chroma * 0.34).clamp(16.0, 30.0);
+
+        Self {
+            preset: ThemePreset::LinuxRice,
+            classic: PresetId::YtmRs.spec(),
+            is_light: false,
+            accent_controls: false,
+            classic_titlebar: false,
+            centered_search_bar: false,
+            seek_knob_always: false,
+            anim_bg: true,
+            bg_speed: 1.0,
+            bg_brightness: 1.0,
+            flat_bg: false,
+            flat_color: None,
+            sync_page_bg: false,
+            glass_on: true,
+            dim_bright: true,
+            anim_speed: 1.0,
+            surface: hct_tone_color(hue, neutral_chroma, 7.0),
+            surface_container_low: hct_tone_color(hue, neutral_chroma, 10.5),
+            surface_container: hct_tone_color(hue, neutral_chroma, 14.0),
+            surface_container_high: hct_tone_color(hue, neutral_chroma, 18.5),
+            surface_container_highest: hct_tone_color(hue, neutral_chroma, 23.5),
+            primary: hct_tone_color(hue, accent_chroma, 78.0),
+            on_primary: hct_tone_color(hue, accent_chroma, 18.0),
+            primary_container: hct_tone_color(hue, accent_chroma * 0.85, 30.0),
+            on_primary_container: hct_tone_color(hue, accent_chroma * 0.90, 90.0),
+            secondary_container: hct_tone_color(hue, secondary_chroma, 26.0),
+            on_secondary_container: hct_tone_color(hue, secondary_chroma * 0.85, 89.0),
+            on_surface: hct_tone_color(hue, neutral_chroma * 0.6, 92.0),
+            on_surface_variant: hct_tone_color(hue, neutral_chroma * 0.85, 80.0),
+            text_faint: hct_tone_color(hue, neutral_chroma * 0.75, 68.0),
+            active_title: hct_tone_color(hue, accent_chroma, 83.0),
+            error: Color32::from_rgb(0xFF, 0xB4, 0xAB),
+            error_container: Color32::from_rgb(0x78, 0x1D, 0x1D),
+        }
+    }
+
+    pub fn active_row_title_color(&self, cover_accent: Option<Color32>) -> Color32 {
+        if self.classic.row_look.accent_playing_title {
+            return self.primary;
+        }
+        if let Some(acc) = cover_accent {
+            let (hue, chroma, _) = rgb_to_hct(acc.r(), acc.g(), acc.b());
+            if chroma >= 12.0 {
+                return if self.is_light {
+                    hct_tone_color(hue, chroma.clamp(38.0, 78.0), 36.0)
+                } else {
+                    hct_tone_color(hue, chroma.clamp(32.0, 68.0), 82.0)
+                };
+            }
+        }
+        self.active_title
+    }
+
+    pub fn surface_fill_alpha(&self) -> u8 {
+        match self.preset {
+            ThemePreset::LinuxRice => 176,
+            ThemePreset::BongWarm | ThemePreset::M3eTonal => 255,
+        }
+    }
+
+    pub fn central_fill_alpha(&self) -> u8 {
+        match self.preset {
+            ThemePreset::LinuxRice => 146,
+            ThemePreset::BongWarm | ThemePreset::M3eTonal => 255,
+        }
+    }
+
+    pub fn panel_fill(&self, base: Color32) -> Color32 {
+        let a = self.surface_fill_alpha();
+        if a == 255 {
+            base
+        } else {
+            Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a)
+        }
+    }
+
+    pub fn central_panel_fill(&self) -> Color32 {
+        let a = self.central_fill_alpha();
+        if a == 255 {
+            self.surface
+        } else {
+            Color32::from_rgba_unmultiplied(
+                self.surface.r(),
+                self.surface.g(),
+                self.surface.b(),
+                a,
+            )
+        }
+    }
+
+    pub fn clear_rgba(&self) -> [f32; 4] {
+        let base = if self.flat_bg {
+            self.flat_color.unwrap_or(self.surface)
+        } else {
+            self.surface
+        };
+        [
+            f32::from(base.r()) / 255.0,
+            f32::from(base.g()) / 255.0,
+            f32::from(base.b()) / 255.0,
+            1.0,
+        ]
+    }
+
+    pub fn apply(&self, ctx: &egui::Context) {
+        let mut style = (*ctx.style()).clone();
+        style.visuals = if self.is_light {
+            egui::Visuals::light()
+        } else {
+            egui::Visuals::dark()
+        };
+        style.visuals.dark_mode = !self.is_light;
+        style.visuals.panel_fill = self.panel_fill(self.surface);
+        style.visuals.window_fill = self.surface_container;
+        style.visuals.extreme_bg_color = self.surface_container_low;
+        style.visuals.faint_bg_color = self.surface_container_high;
+        style.visuals.code_bg_color = self.surface_container_high;
+        style.visuals.override_text_color = Some(self.on_surface);
+        style.visuals.error_fg_color = self.error;
+        style.visuals.warn_fg_color = self.primary;
+
+        style.visuals.window_shadow = Shadow::NONE;
+        style.visuals.popup_shadow = Shadow::NONE;
+        style.visuals.window_stroke = Stroke::NONE;
+        style.visuals.window_corner_radius = CornerRadius::same(16);
+        style.visuals.menu_corner_radius = CornerRadius::same(14);
+        style.visuals.slider_trailing_fill = true;
+
+        style.visuals.selection.bg_fill = unorm_tint(self.primary, 0.28);
+        style.visuals.selection.stroke = Stroke::NONE;
+
+        let scroll_handle = if self.is_light {
+            Color32::from_rgb(48, 46, 54)
+        } else {
+            Color32::from_rgb(245, 245, 245)
+        };
+        let w = &mut style.visuals.widgets;
+        w.noninteractive.bg_fill = self.surface_container;
+        w.noninteractive.weak_bg_fill = self.surface_container_low;
+        w.noninteractive.bg_stroke = Stroke::NONE;
+        w.noninteractive.fg_stroke = Stroke::new(1.0_f32, scroll_handle);
+        w.noninteractive.corner_radius = CornerRadius::same(12);
+
+        w.inactive.bg_fill = self.surface_container_high;
+        w.inactive.weak_bg_fill = self.surface_container;
+        w.inactive.bg_stroke = Stroke::NONE;
+        w.inactive.fg_stroke = Stroke::new(1.0_f32, scroll_handle);
+        w.inactive.corner_radius = CornerRadius::same(14);
+
+        w.hovered.bg_fill = self.secondary_container;
+        w.hovered.weak_bg_fill = self.secondary_container;
+        w.hovered.bg_stroke = Stroke::NONE;
+        w.hovered.fg_stroke = Stroke::new(1.0_f32, scroll_handle);
+        w.hovered.corner_radius = CornerRadius::same(14);
+        w.hovered.expansion = 0.0;
+
+        w.active.bg_fill = self.primary_container;
+        w.active.weak_bg_fill = self.primary_container;
+        w.active.bg_stroke = Stroke::NONE;
+        w.active.fg_stroke = Stroke::new(1.0_f32, scroll_handle);
+        w.active.corner_radius = CornerRadius::same(14);
+        w.active.expansion = 0.0;
+
+        w.open.bg_fill = self.secondary_container;
+        w.open.weak_bg_fill = self.secondary_container;
+        w.open.bg_stroke = Stroke::NONE;
+        w.open.fg_stroke = Stroke::new(1.0_f32, scroll_handle);
+
+        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 7.0);
+        style.spacing.slider_rail_height = 4.0;
+
+        let mut scroll = egui::style::ScrollStyle::floating();
+        scroll.bar_width = self.classic.scrollbar_width;
+        scroll.floating_width = if (self.classic.scrollbar_width - 9.0).abs() < 0.1 {
+            2.5
+        } else {
+            (self.classic.scrollbar_width * 0.28).clamp(2.0, 4.0)
+        };
+        scroll.floating_allocated_width = 0.0;
+        scroll.handle_min_length = 36.0;
+        scroll.bar_inner_margin = 4.0;
+        scroll.bar_outer_margin = 4.0;
+        scroll.dormant_handle_opacity = 0.0;
+        scroll.active_handle_opacity = 0.40;
+        scroll.interact_handle_opacity = 0.72;
+        scroll.dormant_background_opacity = 0.0;
+        scroll.active_background_opacity = 0.0;
+        scroll.interact_background_opacity = 0.0;
+        scroll.foreground_color = true;
+        style.spacing.scroll = scroll;
+
+        style.text_styles.insert(TextStyle::Heading, bold(20.0));
+        style.text_styles.insert(TextStyle::Body, self.body_font(14.0));
+        style.text_styles.insert(TextStyle::Button, self.ui_font(13.5));
+        style.text_styles.insert(TextStyle::Small, self.body_font(12.0));
+        style.text_styles.insert(
+            TextStyle::Monospace,
+            FontId::new(12.5, egui::FontFamily::Monospace),
+        );
+
+        ctx.set_style(style);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::color::{blend_over, unorm_ink, unorm_white};
+    use crate::ui::fonts::configure_vietnamese_fonts;
+    use crate::ui::wallpaper::WallpaperBackdrop;
+
+    #[test]
+    fn theme_presets_roundtrip_and_maintain_tonal_hierarchy_without_hard_borders() {
+        for preset in ThemePreset::ALL {
+            assert_eq!(ThemePreset::parse(preset.as_str()), Some(preset));
+            let theme = BongTheme::from_preset(preset);
+            assert_eq!(theme.preset, preset);
+            assert_ne!(theme.surface, theme.surface_container);
+            assert_ne!(theme.surface_container, theme.surface_container_highest);
+
+            let ctx = egui::Context::default();
+            theme.apply(&ctx);
+            let style = ctx.style();
+            assert_eq!(style.visuals.window_stroke, Stroke::NONE);
+            assert_eq!(style.visuals.selection.stroke, Stroke::NONE);
+            assert_eq!(style.visuals.widgets.noninteractive.bg_stroke, Stroke::NONE);
+            assert_eq!(style.visuals.widgets.inactive.bg_stroke, Stroke::NONE);
+            assert_eq!(style.visuals.widgets.hovered.bg_stroke, Stroke::NONE);
+            assert_eq!(style.visuals.widgets.active.bg_stroke, Stroke::NONE);
+            assert!(style.spacing.scroll.floating);
+            assert!((style.spacing.scroll.bar_width - 9.0).abs() < 1e-4);
+
+            let white_pill = unorm_white(0.07);
+            let base_bg = Color32::from_rgb(0x0F, 0x0E, 0x0D);
+            let blended = blend_over(white_pill, base_bg);
+            assert!(
+                wcag_contrast(theme.active_row_title_color(None), blended) >= 4.5,
+                "active row title accent must have >= 4.5:1 contrast"
+            );
+            assert!(
+                wcag_contrast(
+                    theme.active_row_title_color(Some(Color32::from_rgb(40, 20, 10))),
+                    blended
+                ) >= 4.5
+            );
+        }
+        let warm = BongTheme::from_preset(ThemePreset::BongWarm);
+        assert_eq!(warm.primary, YTM_IDLE_ACCENT);
+        assert_ne!(warm.primary, Color32::from_rgb(0xF2, 0x8B, 0x50));
+    }
+
+    #[test]
+    fn all_eight_presets_pass_wcag_aa_including_queue_row_duration_in_light_and_dark() {
+        for preset_id in PresetId::ALL {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                let cfg = AppearanceConfig {
+                    preset: preset_id,
+                    theme_mode: mode,
+                    ..Default::default()
+                };
+                let theme = BongTheme::from_appearance(
+                    &cfg,
+                    Some(Color32::from_rgb(0x40, 0x90, 0xE0)),
+                    Color32::from_rgb(0x60, 0xCD, 0xFF),
+                    false,
+                );
+                assert!(wcag_contrast(theme.on_surface, theme.surface) >= 4.5);
+                assert!(wcag_contrast(theme.on_surface_variant, theme.surface) >= 4.5);
+
+                let drawer_bg = theme.surface_elevated();
+                let row_fill = unorm_ink(theme.is_light, theme.classic.row_look.current_alpha);
+                let row_bg = blend_over(row_fill, drawer_bg);
+                let dur_contrast = wcag_contrast(theme.text_faint, row_bg);
+                assert!(
+                    dur_contrast >= 4.5,
+                    "{preset_id:?} {mode:?}: duration contrast {dur_contrast:.2} < 4.5"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn linux_rice_backdrop_paints_on_background_layer_underneath_all_panels_with_wcag_contrast() {
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let mut backdrop = WallpaperBackdrop::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let mut theme = BongTheme::from_preset(ThemePreset::LinuxRice);
+        let mut switch_back_clicked = false;
+        let mut btn_rect = egui::Rect::NOTHING;
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let seed = backdrop.ensure_loaded(ctx, None);
+                theme = BongTheme::linux_rice_from_seed(seed);
+                theme.apply(ctx);
+                backdrop.paint(ctx);
+
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(theme.central_panel_fill()))
+                    .show(ctx, |ui| {
+                        let resp = ui.button("Bông");
+                        btn_rect = resp.rect;
+                        if resp.clicked() {
+                            switch_back_clicked = true;
+                        }
+                    });
+            },
+        );
+        let tex_id = backdrop.texture_id().expect("backdrop texture loaded");
+        assert!(out.shapes.iter().any(|cs| matches!(&cs.shape, egui::Shape::Mesh(m) if m.texture_id == tex_id)));
+
+        let brightest_prebaked_bg = Color32::from_rgb(143, 143, 143);
+        let scrimmed_bg = blend_over(WallpaperBackdrop::SCRIM_COLOR, brightest_prebaked_bg);
+        assert!(wcag_contrast(theme.on_surface, scrimmed_bg) >= 4.5);
+
+        let click_pos = btn_rect.center();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                backdrop.paint(ctx);
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(theme.central_panel_fill()))
+                    .show(ctx, |ui| {
+                        if ui.button("Bông").clicked() {
+                            switch_back_clicked = true;
+                        }
+                    });
+            },
+        );
+        assert!(switch_back_clicked);
+    }
+}

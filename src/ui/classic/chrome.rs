@@ -1,0 +1,1282 @@
+use std::time::Duration;
+
+use egui::{
+    Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Mesh, Order, Pos2, Rect,
+    Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2,
+};
+use winit::window::ResizeDirection;
+
+use crate::ui::classic::backdrop::{BackdropFrame, CoverBackdrop, drift_uv, paint_backdrop_frame};
+use crate::ui::classic::icons;
+use crate::ui::classic::preset::{NavStyle, SidebarStyle};
+use crate::ui::classic::search_bar::{
+    SEARCH_PILL_MAX_WIDTH, SEARCH_PILL_MIN_WIDTH, render_search_bar,
+};
+use crate::ui::classic::theme::{BongTheme, ThemePreset};
+use crate::ui::classic::vector::{self, IconKey};
+use crate::ui::color::{
+    anim_bool_timed, attenuate_wash_color, hct_tone_color, lerp_color, rgb_to_hct, unorm_black,
+    unorm_ink, unorm_white,
+};
+use crate::ui::fonts::{display_font_id, medium, regular};
+use crate::ui::state::{MascotSlots, NavDestination, SearchBarAction, SearchBarState, WindowActions};
+use crate::ui::window_frame::handle_drag_response;
+
+pub const TOP_BAR_HEIGHT: f32 = 58.0;
+pub const TOP_FADE_BAND_H: f32 = 18.0;
+pub const CLASSIC_BTN_W: f32 = 46.0;
+pub const RAIL_COLLAPSED_W: f32 = 64.0;
+pub const RAIL_EXPANDED_W: f32 = 200.0;
+pub const NOTCH_FILL: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 107);
+const NAV_ITEM_H: f32 = 40.0;
+const NOTCH_H: f32 = 32.0;
+const NOTCH_BTN_W: f32 = 30.0;
+const NOTCH_BTN_H: f32 = 24.0;
+const NOTCH_TOP: f32 = 3.0;
+const NOTCH_GAP: f32 = 2.0;
+const NOTCH_PAD_EDGE: f32 = 3.0;
+const NOTCH_PAD_IN: f32 = 8.0;
+const NOTCH_FLARE: f32 = 8.0;
+const NOTCH_W: f32 = NOTCH_PAD_IN + NOTCH_BTN_W * 3.0 + NOTCH_GAP * 2.0 + NOTCH_PAD_EDGE;
+pub const NOTCH_TOTAL_W: f32 = NOTCH_W + NOTCH_FLARE;
+const NOTCH_CURVE: u8 = 14;
+const NOTCH_BUTTON_RADIUS: u8 = 7;
+const WINDOW_CORNER_RADIUS: u8 = 8;
+
+pub const NAV_MAIN_ITEMS: [(NavDestination, &str); 3] = [
+    (NavDestination::Home, "Trang chủ"),
+    (NavDestination::Explore, "Khám phá"),
+    (NavDestination::Library, "Thư viện"),
+];
+
+pub fn search_box_layout_aligned(
+    screen: Rect,
+    left_edge: f32,
+    right_edge: f32,
+    centered: bool,
+) -> (f32, f32) {
+    let avail = (right_edge - left_edge).max(160.0);
+    let width = (screen.width() * 0.44)
+        .clamp(SEARCH_PILL_MIN_WIDTH, SEARCH_PILL_MAX_WIDTH)
+        .min(avail);
+    let x = if centered {
+        let ideal_x = screen.center().x - width * 0.5;
+        let max_x = (right_edge - width).max(left_edge);
+        ideal_x.clamp(left_edge, max_x)
+    } else {
+        left_edge
+    };
+    (x, width)
+}
+
+pub fn classic_titlebar_button_rects(screen: Rect) -> [Rect; 3] {
+    let total_w = CLASSIC_BTN_W * 3.0;
+    let start_x = screen.right() - total_w;
+    [
+        Rect::from_min_size(pos2(start_x, screen.top()), vec2(CLASSIC_BTN_W, TOP_BAR_HEIGHT)),
+        Rect::from_min_size(
+            pos2(start_x + CLASSIC_BTN_W, screen.top()),
+            vec2(CLASSIC_BTN_W, TOP_BAR_HEIGHT),
+        ),
+        Rect::from_min_size(
+            pos2(start_x + CLASSIC_BTN_W * 2.0, screen.top()),
+            vec2(CLASSIC_BTN_W, TOP_BAR_HEIGHT),
+        ),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_floating_search_header(
+    ctx: &egui::Context,
+    theme: &BongTheme,
+    content_rect: Rect,
+    search_state: &mut SearchBarState,
+    is_searching: bool,
+    actions: &mut WindowActions,
+) -> (SearchBarAction, Option<Duration>) {
+    let mut search_action = SearchBarAction::None;
+    let mut debounce_repaint: Option<Duration> = None;
+
+    let screen = ctx.screen_rect();
+    let px = 1.0 / ctx.pixels_per_point().max(1.0);
+    let snap_scalar = |v: f32| (v / px).round() * px;
+    let notch_left = snap_scalar(screen.right() - NOTCH_W);
+    let classic_rects = classic_titlebar_button_rects(screen);
+
+    let controls_clearance_right = if theme.classic_titlebar {
+        classic_rects[0].left() - 12.0
+    } else {
+        notch_left - NOTCH_FLARE - 16.0
+    };
+    let header_left = content_rect.left().max(screen.left());
+    let header_right = screen.right().max(header_left + 1.0);
+    let header_rect = Rect::from_min_max(
+        pos2(header_left, screen.top()),
+        pos2(header_right, screen.top() + TOP_BAR_HEIGHT),
+    );
+    let left_edge = (header_left + 24.0).min(controls_clearance_right.max(header_left));
+    let right_edge = controls_clearance_right.max(left_edge);
+
+    egui::Area::new(egui::Id::new("bong_floating_search_header"))
+        .order(Order::Middle)
+        .movable(false)
+        .constrain(false)
+        .fade_in(false)
+        .fixed_pos(header_rect.min)
+        .default_size(header_rect.size())
+        .show(ctx, |ui| {
+            ui.set_clip_rect(header_rect);
+            let _ = ui.allocate_exact_size(header_rect.size(), Sense::empty());
+
+            let (search_x, search_w) = search_box_layout_aligned(
+                screen,
+                left_edge,
+                right_edge,
+                theme.centered_search_bar,
+            );
+
+            if search_x > header_left + 4.0 {
+                let drag_left_rect = Rect::from_min_max(
+                    pos2(header_left, header_rect.top()),
+                    pos2(search_x - 4.0, header_rect.bottom()),
+                );
+                let drag_left = ui.interact(
+                    drag_left_rect,
+                    ui.make_persistent_id("bong_top_bar_drag_left"),
+                    Sense::click_and_drag(),
+                );
+                handle_drag_response(&drag_left, actions);
+            }
+
+            let search_rect = Rect::from_min_size(
+                pos2(search_x, header_rect.top()),
+                vec2(search_w, TOP_BAR_HEIGHT),
+            );
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(search_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    let (act, deb) = render_search_bar(
+                        ui,
+                        ctx,
+                        theme,
+                        search_state,
+                        is_searching,
+                        search_w,
+                    );
+                    search_action = act;
+                    debounce_repaint = deb;
+                },
+            );
+
+            let search_right = search_x + search_w;
+            if right_edge > search_right + 4.0 {
+                let drag_right_rect = Rect::from_min_max(
+                    pos2(search_right + 4.0, header_rect.top()),
+                    pos2(right_edge, header_rect.bottom()),
+                );
+                let drag_right = ui.interact(
+                    drag_right_rect,
+                    ui.make_persistent_id("bong_top_bar_drag_right"),
+                    Sense::click_and_drag(),
+                );
+                handle_drag_response(&drag_right, actions);
+            }
+
+            if !theme.classic_titlebar {
+                let notch_bottom = snap_scalar(screen.top() + NOTCH_H);
+                let under_left = right_edge.min(header_rect.right());
+                if header_rect.bottom() > notch_bottom + 1.0 && header_rect.right() > under_left + 1.0
+                {
+                    let under_notch = Rect::from_min_max(
+                        pos2(under_left, notch_bottom),
+                        pos2(header_rect.right(), header_rect.bottom()),
+                    );
+                    let drag_under = ui.interact(
+                        under_notch,
+                        ui.make_persistent_id("bong_top_bar_under_notch_drag"),
+                        Sense::click_and_drag(),
+                    );
+                    handle_drag_response(&drag_under, actions);
+                }
+            }
+        });
+
+    (search_action, debounce_repaint)
+}
+
+pub fn render_window_controls(
+    ctx: &egui::Context,
+    theme: &BongTheme,
+    window_maximized: bool,
+    actions: &mut WindowActions,
+) {
+    let screen = ctx.screen_rect();
+    let px = 1.0 / ctx.pixels_per_point().max(1.0);
+    let snap_scalar = |v: f32| (v / px).round() * px;
+    let snap_pt = |p: Pos2| {
+        pos2(
+            (p.x / px).round() * px + px * 0.5,
+            (p.y / px).round() * px + px * 0.5,
+        )
+    };
+    let notch_left = snap_scalar(screen.right() - NOTCH_W);
+    let notch_body = Rect::from_min_max(
+        pos2(notch_left, screen.top()),
+        pos2(screen.right(), snap_scalar(screen.top() + NOTCH_H)),
+    );
+    let classic_rects = classic_titlebar_button_rects(screen);
+
+    if theme.classic_titlebar {
+        render_classic_window_buttons(
+            ctx,
+            theme,
+            screen,
+            classic_rects,
+            window_maximized,
+            snap_pt,
+            actions,
+        );
+    } else {
+        let notch_area_left = (notch_body.left() - NOTCH_FLARE - 2.0).max(screen.left());
+        let notch_area_rect = Rect::from_min_max(
+            pos2(notch_area_left, screen.top()),
+            pos2(screen.right(), notch_body.bottom()),
+        );
+        let notch_gfx_painter = ctx.layer_painter(egui::LayerId::new(
+            Order::Foreground,
+            egui::Id::new("bong_window_control_notch_gfx"),
+        ));
+        egui::Area::new(egui::Id::new("bong_window_control_notch"))
+            .order(Order::Foreground)
+            .movable(false)
+            .constrain(false)
+            .default_size(notch_area_rect.size())
+            .fixed_pos(notch_area_rect.min)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(notch_area_rect);
+                let _ = ui.allocate_exact_size(notch_area_rect.size(), Sense::empty());
+
+                let notch_fill = if theme.is_light {
+                    unorm_black(0.10)
+                } else {
+                    NOTCH_FILL
+                };
+                let outer_ne_radius = if window_maximized {
+                    0
+                } else {
+                    WINDOW_CORNER_RADIUS
+                };
+                let notch_radius = CornerRadius {
+                    nw: 0,
+                    ne: outer_ne_radius,
+                    sw: NOTCH_CURVE,
+                    se: 0,
+                };
+                paint_notch_top_left_fillet(
+                    &notch_gfx_painter,
+                    notch_body,
+                    screen.top(),
+                    notch_fill,
+                    px,
+                );
+                notch_gfx_painter.rect_filled(notch_body, notch_radius, notch_fill);
+
+                let buttons_left = notch_body.left() + NOTCH_PAD_IN;
+                let btn_top = snap_scalar(screen.top() + NOTCH_TOP);
+                for idx in 0..3usize {
+                    let x0 = snap_scalar(buttons_left + idx as f32 * (NOTCH_BTN_W + NOTCH_GAP));
+                    let pill_rect = Rect::from_min_size(
+                        pos2(x0, btn_top),
+                        vec2(NOTCH_BTN_W, NOTCH_BTN_H),
+                    );
+                    let hit_rect = Rect::from_min_max(
+                        pos2(pill_rect.left(), screen.top()),
+                        pos2(
+                            if idx == 2 {
+                                screen.right()
+                            } else {
+                                pill_rect.right()
+                            },
+                            notch_body.bottom(),
+                        ),
+                    );
+                    let id = ui.make_persistent_id(("bong_win_ctrl", idx));
+                    let resp = ui.interact(hit_rect, id, Sense::click());
+                    let hovered = resp.hovered();
+                    let down = resp.is_pointer_button_down_on();
+                    if hovered {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+
+                    let h = anim_bool_timed(
+                        ui.ctx(),
+                        id.with("h"),
+                        hovered || down,
+                        theme.scaled_anim_secs(0.10),
+                    );
+                    if h > 0.001 {
+                        let btn_fill = if idx == 2 {
+                            let base = if down {
+                                Color32::from_rgb(0xB8, 0x0F, 0x1D)
+                            } else {
+                                Color32::from_rgb(0xE8, 0x11, 0x23)
+                            };
+                            base.gamma_multiply(h)
+                        } else {
+                            let alpha = if theme.is_light {
+                                if down { 0.14 } else { 0.08 }
+                            } else if down {
+                                0.17
+                            } else {
+                                0.10
+                            };
+                            unorm_ink(theme.is_light, alpha * h)
+                        };
+                        notch_gfx_painter.rect_filled(
+                            pill_rect,
+                            CornerRadius::same(NOTCH_BUTTON_RADIUS),
+                            btn_fill,
+                        );
+                    }
+
+                    let fg = if idx == 2 {
+                        lerp_color(theme.on_surface_variant, Color32::WHITE, h)
+                    } else {
+                        lerp_color(theme.on_surface_variant, theme.on_surface, h)
+                    };
+                    paint_window_ctrl_glyph(
+                        &notch_gfx_painter,
+                        idx,
+                        pill_rect.center(),
+                        fg,
+                        window_maximized,
+                        &snap_pt,
+                    );
+                    match idx {
+                        0 if resp.clicked() => actions.minimize = true,
+                        1 if resp.clicked() => actions.toggle_maximize = true,
+                        2 if resp.clicked() => actions.close = true,
+                        _ => {}
+                    }
+                }
+            });
+    }
+}
+
+fn render_classic_window_buttons(
+    ctx: &egui::Context,
+    theme: &BongTheme,
+    screen: Rect,
+    rects: [Rect; 3],
+    window_maximized: bool,
+    snap_pt: impl Fn(Pos2) -> Pos2,
+    actions: &mut WindowActions,
+) {
+    let area_rect = Rect::from_min_max(rects[0].min, pos2(screen.right(), rects[2].bottom()));
+    let gfx = ctx.layer_painter(egui::LayerId::new(
+        Order::Foreground,
+        egui::Id::new("bong_classic_titlebar_gfx"),
+    ));
+    egui::Area::new(egui::Id::new("bong_classic_titlebar_area"))
+        .order(Order::Foreground)
+        .movable(false)
+        .constrain(false)
+        .default_size(area_rect.size())
+        .fixed_pos(area_rect.min)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(area_rect);
+            let _ = ui.allocate_exact_size(area_rect.size(), Sense::empty());
+            for (idx, rect) in rects.into_iter().enumerate() {
+                let id = ui.make_persistent_id(("bong_classic_win_ctrl", idx));
+                let resp = ui.interact(rect, id, Sense::click());
+                let hovered = resp.hovered();
+                let down = resp.is_pointer_button_down_on();
+                if hovered {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let h = anim_bool_timed(
+                    ui.ctx(),
+                    id.with("h"),
+                    hovered || down,
+                    theme.scaled_anim_secs(0.08),
+                );
+                if h > 0.001 {
+                    let bg = if idx == 2 {
+                        let base = if down {
+                            Color32::from_rgb(0xB8, 0x0F, 0x1D)
+                        } else {
+                            Color32::from_rgb(0xE8, 0x11, 0x23)
+                        };
+                        base.gamma_multiply(h)
+                    } else {
+                        let alpha = if down { 0.13 } else { 0.08 };
+                        unorm_ink(theme.is_light, alpha * h)
+                    };
+                    gfx.rect_filled(rect, CornerRadius::ZERO, bg);
+                }
+                let fg = if idx == 2 {
+                    lerp_color(theme.on_surface_variant, Color32::WHITE, h)
+                } else {
+                    lerp_color(theme.on_surface_variant, theme.on_surface, h)
+                };
+                paint_window_ctrl_glyph(&gfx, idx, rect.center(), fg, window_maximized, &snap_pt);
+                match idx {
+                    0 if resp.clicked() => actions.minimize = true,
+                    1 if resp.clicked() => actions.toggle_maximize = true,
+                    2 if resp.clicked() => actions.close = true,
+                    _ => {}
+                }
+            }
+        });
+}
+
+fn paint_window_ctrl_glyph(
+    painter: &egui::Painter,
+    idx: usize,
+    c: Pos2,
+    fg: Color32,
+    window_maximized: bool,
+    snap_pt: &impl Fn(Pos2) -> Pos2,
+) {
+    let stroke = Stroke::new(1.0_f32, fg);
+    match idx {
+        0 => {
+            painter.line_segment(
+                [snap_pt(c + vec2(-4.5, 0.0)), snap_pt(c + vec2(4.5, 0.0))],
+                stroke,
+            );
+        }
+        1 => {
+            if window_maximized {
+                let front = Rect::from_min_max(
+                    snap_pt(c + vec2(-4.5, -2.5)),
+                    snap_pt(c + vec2(2.5, 4.5)),
+                );
+                painter.rect_stroke(front, CornerRadius::same(1), stroke, StrokeKind::Middle);
+                let back_tl = snap_pt(c + vec2(-2.5, -4.5));
+                let back_tr = snap_pt(c + vec2(4.5, -4.5));
+                let back_br = snap_pt(c + vec2(4.5, 2.5));
+                painter.line_segment([back_tl, back_tr], stroke);
+                painter.line_segment([back_tr, back_br], stroke);
+            } else {
+                let sq = Rect::from_min_max(
+                    snap_pt(c + vec2(-4.5, -4.5)),
+                    snap_pt(c + vec2(4.5, 4.5)),
+                );
+                painter.rect_stroke(sq, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            }
+        }
+        _ => {
+            painter.line_segment(
+                [snap_pt(c + vec2(-4.5, -4.5)), snap_pt(c + vec2(4.5, 4.5))],
+                stroke,
+            );
+            painter.line_segment(
+                [snap_pt(c + vec2(4.5, -4.5)), snap_pt(c + vec2(-4.5, 4.5))],
+                stroke,
+            );
+        }
+    }
+}
+
+fn paint_notch_top_left_fillet(
+    painter: &egui::Painter,
+    notch_body: Rect,
+    screen_top: f32,
+    fill: Color32,
+    aa_px: f32,
+) {
+    const SEGMENTS: usize = 12;
+    let body_left = notch_body.left();
+    let arc_center = pos2(body_left - NOTCH_FLARE, screen_top + NOTCH_FLARE);
+    let apex = pos2(body_left, screen_top);
+    let aa = aa_px.max(0.75);
+
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(apex, fill);
+
+    for i in 0..=SEGMENTS {
+        let t = i as f32 / SEGMENTS as f32;
+        let theta = -std::f32::consts::FRAC_PI_2 * (1.0 - t);
+        let radial = vec2(theta.cos(), theta.sin());
+        let inner = arc_center + radial * NOTCH_FLARE;
+        let outer = inner - radial * aa;
+        mesh.colored_vertex(inner, fill);
+        mesh.colored_vertex(outer, Color32::TRANSPARENT);
+    }
+
+    for i in 0..SEGMENTS {
+        let inner_curr = 1 + (i * 2) as u32;
+        let outer_curr = inner_curr + 1;
+        let inner_next = inner_curr + 2;
+        let outer_next = inner_curr + 3;
+
+        mesh.add_triangle(0, inner_curr, inner_next);
+        mesh.add_triangle(inner_curr, outer_curr, outer_next);
+        mesh.add_triangle(inner_curr, outer_next, inner_next);
+    }
+
+    painter.add(mesh);
+}
+
+pub(crate) const START_NOTCH_W: f32 = NOTCH_PAD_EDGE + NOTCH_BTN_W + NOTCH_PAD_IN;
+
+pub(crate) fn paint_start_notch(painter: &egui::Painter, origin: Pos2, aa_px: f32) -> Rect {
+    const SEGMENTS: usize = 12;
+    let body = Rect::from_min_size(origin, vec2(START_NOTCH_W, NOTCH_H));
+    let fill = NOTCH_FILL;
+    let center = pos2(body.right() + NOTCH_FLARE, body.top() + NOTCH_FLARE);
+    let aa = aa_px.max(0.75);
+
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(body.right_top(), fill);
+    for i in 0..=SEGMENTS {
+        let theta = -std::f32::consts::FRAC_PI_2 * (1.0 + i as f32 / SEGMENTS as f32);
+        let radial = vec2(theta.cos(), theta.sin());
+        let inner = center + radial * NOTCH_FLARE;
+        mesh.colored_vertex(inner, fill);
+        mesh.colored_vertex(inner - radial * aa, Color32::TRANSPARENT);
+    }
+    for i in 0..SEGMENTS {
+        let c = 1 + (i * 2) as u32;
+        mesh.add_triangle(0, c, c + 2);
+        mesh.add_triangle(c, c + 1, c + 3);
+        mesh.add_triangle(c, c + 3, c + 2);
+    }
+    painter.add(mesh);
+    painter.rect_filled(
+        body,
+        CornerRadius {
+            se: NOTCH_CURVE,
+            ..Default::default()
+        },
+        fill,
+    );
+    body
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct NavRailGeometry {
+    pub rail_rect: Rect,
+    pub hamburger_center: Pos2,
+    pub item_icon_centers: Vec<(NavDestination, Pos2)>,
+}
+
+impl Default for NavRailGeometry {
+    fn default() -> Self {
+        Self {
+            rail_rect: Rect::NOTHING,
+            hamburger_center: Pos2::ZERO,
+            item_icon_centers: Vec::new(),
+        }
+    }
+}
+
+pub fn render_nav_rail(
+    ctx: &egui::Context,
+    theme: &BongTheme,
+    rail_width: f32,
+    rail_expanded: &mut bool,
+    active: &mut NavDestination,
+    mascot_slots: &mut MascotSlots,
+    win_actions: &mut WindowActions,
+) -> (Option<NavDestination>, bool) {
+    let (switched, go_home, _geom) = render_nav_rail_measured(
+        ctx,
+        theme,
+        rail_width,
+        rail_expanded,
+        active,
+        mascot_slots,
+        win_actions,
+    );
+    (switched, go_home)
+}
+
+pub(crate) fn render_nav_rail_measured(
+    ctx: &egui::Context,
+    theme: &BongTheme,
+    rail_width: f32,
+    rail_expanded: &mut bool,
+    active: &mut NavDestination,
+    mascot_slots: &mut MascotSlots,
+    win_actions: &mut WindowActions,
+) -> (Option<NavDestination>, bool, NavRailGeometry) {
+    let mut switched = None;
+    let mut go_home = false;
+    let mut geom = NavRailGeometry {
+        rail_rect: Rect::NOTHING,
+        hamburger_center: Pos2::ZERO,
+        item_icon_centers: Vec::with_capacity(4),
+    };
+    let label_alpha = ((rail_width - 96.0) / 60.0).clamp(0.0, 1.0);
+    let show_tooltip = rail_width < 120.0;
+
+    let panel_resp = egui::SidePanel::left("bong_nav_rail")
+        .resizable(false)
+        .exact_width(rail_width)
+        .show_separator_line(false)
+        .frame(
+            Frame::new()
+                .fill(sidebar_fill(theme))
+                .stroke(Stroke::NONE)
+                .inner_margin(Margin {
+                    left: 12,
+                    right: 12,
+                    top: 0,
+                    bottom: 12,
+                }),
+        )
+        .show(ctx, |ui| {
+            let panel_full_rect = Rect::from_min_max(
+                pos2(ui.max_rect().left() - 12.0, ui.max_rect().top()),
+                pos2(ui.max_rect().right() + 12.0, ui.max_rect().bottom() + 12.0),
+            );
+            geom.rail_rect = panel_full_rect;
+
+            if theme.classic.sidebar == SidebarStyle::Transparent {
+                let hairline = if theme.is_light {
+                    unorm_black(0.06)
+                } else {
+                    unorm_white(0.05)
+                };
+                let edge_x = panel_full_rect.right().min(ctx.screen_rect().right());
+                ui.painter().line_segment(
+                    [pos2(edge_x, ui.max_rect().top()), pos2(edge_x, ui.max_rect().bottom())],
+                    Stroke::new(1.0_f32, hairline),
+                );
+            }
+
+            // Full-bleed brand header at y = 0 (`≡ Bông` + Mascot Slot #1 + window drag strip).
+            // Center hamburger strictly on `panel_full_rect.left() + 32.0` (= collapsed `rail_rect.center().x`).
+            let header_rect = Rect::from_min_size(
+                ui.max_rect().min,
+                vec2(ui.available_width(), TOP_BAR_HEIGHT),
+            );
+            let mut brand_right = header_rect.left();
+            ui.allocate_ui_with_layout(
+                header_rect.size(),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    // inner_margin.left is 12.0; adding 2.0 puts 36x36 button center at 12 + 2 + 18 = 32.0!
+                    ui.add_space(2.0);
+                    let (menu_rect, menu_resp) =
+                        ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+                    geom.hamburger_center = menu_rect.center();
+                    if menu_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        ui.painter()
+                            .circle_filled(menu_rect.center(), 17.0, unorm_ink(theme.is_light, 0.08));
+                    }
+                    icons::paint_hamburger_icon(ui.painter(), menu_rect.center(), theme.on_surface);
+                    if menu_resp.clicked() {
+                        *rail_expanded = !*rail_expanded;
+                        ctx.request_repaint();
+                    }
+                    brand_right = menu_rect.right();
+
+                    if label_alpha > 0.02 {
+                        let (slot_rect, _) =
+                            ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                        mascot_slots.top_left_rect = Some(slot_rect);
+
+                        let title_font = display_font_id(18.0);
+                        let title_col = theme.on_surface.gamma_multiply(label_alpha);
+                        let title_w = ui
+                            .painter()
+                            .layout_no_wrap("Bông".to_owned(), title_font.clone(), title_col)
+                            .size()
+                            .x
+                            .ceil();
+                        let (title_rect, title_resp) =
+                            ui.allocate_exact_size(vec2(title_w, 34.0), Sense::click());
+                        if title_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        ui.painter().text(
+                            pos2(title_rect.left(), title_rect.center().y - 1.0),
+                            egui::Align2::LEFT_CENTER,
+                            "Bông",
+                            title_font,
+                            title_col,
+                        );
+                        if title_resp.clicked() {
+                            go_home = true;
+                        }
+                        brand_right = title_rect.right();
+                    } else {
+                        mascot_slots.top_left_rect = Some(Rect::from_min_size(
+                            pos2(menu_rect.right() + 4.0, menu_rect.top() + 1.0),
+                            vec2(34.0, 34.0),
+                        ));
+                    }
+                },
+            );
+            if header_rect.right() > brand_right + 6.0 {
+                let drag_rect = Rect::from_min_max(
+                    pos2(brand_right + 4.0, header_rect.top()),
+                    header_rect.max,
+                );
+                let drag_resp = ui.interact(
+                    drag_rect,
+                    ui.make_persistent_id("bong_sidebar_header_drag"),
+                    Sense::click_and_drag(),
+                );
+                handle_drag_response(&drag_resp, win_actions);
+            }
+
+            ui.add_space(6.0);
+
+            for (dest, label) in NAV_MAIN_ITEMS {
+                let (d, icon_center) =
+                    render_nav_item_row(ui, theme, dest, label, active, label_alpha, show_tooltip);
+                geom.item_icon_centers.push((dest, icon_center));
+                if d.is_some() {
+                    switched = d;
+                }
+                ui.add_space(3.0);
+            }
+
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                if theme.classic.player_bar_floating {
+                    ui.add_space(theme.page_bottom_spacer());
+                }
+                let (d, icon_center) = render_nav_item_row(
+                    ui,
+                    theme,
+                    NavDestination::Settings,
+                    "Cài đặt",
+                    active,
+                    label_alpha,
+                    show_tooltip,
+                );
+                geom.item_icon_centers
+                    .push((NavDestination::Settings, icon_center));
+                if d.is_some() {
+                    switched = d;
+                }
+            });
+        });
+
+    let _ = panel_resp;
+    (switched, go_home, geom)
+}
+
+fn render_nav_item_row(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    dest: NavDestination,
+    label: &str,
+    active: &mut NavDestination,
+    label_alpha: f32,
+    show_tooltip: bool,
+) -> (Option<NavDestination>, Pos2) {
+    let is_active = *active == dest;
+    let row_w = ui.available_width();
+    let (row_rect, resp) = ui.allocate_exact_size(vec2(row_w, NAV_ITEM_H), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let neutral_active = unorm_ink(theme.is_light, 0.09);
+    let neutral_hover = unorm_ink(theme.is_light, 0.06);
+
+    let radius = CornerRadius::same(theme.classic.nav_radius.min(10));
+    let (ink, ink_fill) = if theme.is_light {
+        (Color32::WHITE, Color32::BLACK)
+    } else {
+        (Color32::BLACK, Color32::WHITE)
+    };
+    let inverse_active = is_active && theme.classic.nav_style == NavStyle::Inverse;
+
+    if is_active {
+        match theme.classic.nav_style {
+            NavStyle::Pill => {
+                let fill = if theme.accent_controls {
+                    theme.primary_container
+                } else {
+                    neutral_active
+                };
+                ui.painter().rect_filled(row_rect, radius, fill);
+            }
+            NavStyle::Inverse => {
+                ui.painter().rect_filled(row_rect, radius, ink_fill);
+            }
+            NavStyle::LeftBar => {
+                ui.painter()
+                    .rect_filled(row_rect, radius, unorm_ink(theme.is_light, 0.075));
+                let bar = Rect::from_center_size(
+                    pos2(row_rect.left() + 2.5, row_rect.center().y),
+                    vec2(3.0, 18.0),
+                );
+                ui.painter()
+                    .rect_filled(bar, CornerRadius::same(2), theme.primary);
+            }
+        }
+    } else if resp.hovered() {
+        ui.painter().rect_filled(row_rect, radius, neutral_hover);
+    }
+
+    let fg = if inverse_active {
+        ink
+    } else if is_active {
+        if theme.accent_controls && theme.classic.nav_style == NavStyle::Pill {
+            theme.on_primary_container
+        } else {
+            theme.on_surface
+        }
+    } else if resp.hovered() {
+        theme.on_surface
+    } else {
+        theme.on_surface_variant
+    };
+    // inner_margin.left == 12.0, collapsed row_w == 40.0 -> row_rect.left() + 20.0 == 32.0 == rail_rect.center().x!
+    let icon_center = pos2(row_rect.left() + 20.0, row_rect.center().y);
+    draw_nav_icon(ui.painter(), dest, icon_center, fg);
+
+    if label_alpha > 0.02 {
+        let text_color = fg.gamma_multiply(label_alpha);
+        let font = if is_active || theme.classic.all_bold {
+            medium(14.0)
+        } else {
+            regular(14.0)
+        };
+        ui.painter().text(
+            pos2(row_rect.left() + 42.0, row_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font,
+            text_color,
+        );
+    }
+    if show_tooltip {
+        resp.clone().on_hover_text(label);
+    }
+
+    let switched = if resp.clicked() && *active != dest {
+        *active = dest;
+        Some(dest)
+    } else {
+        None
+    };
+    (switched, icon_center)
+}
+
+fn draw_nav_icon(
+    painter: &egui::Painter,
+    dest: NavDestination,
+    c: Pos2,
+    fg: Color32,
+) {
+    let key = match dest {
+        NavDestination::Home => IconKey::Home,
+        NavDestination::Explore => IconKey::Explore,
+        NavDestination::Search => IconKey::Search,
+        NavDestination::Library => IconKey::Library,
+        NavDestination::Settings => IconKey::Gear,
+        NavDestination::Artist => IconKey::Artist,
+    };
+    vector::paint_icon(painter, key, c, 20.0, fg);
+}
+
+pub fn top_fade_alpha(page_scrolled: f32) -> f32 {
+    if page_scrolled <= 8.0 {
+        0.0
+    } else {
+        ((page_scrolled - 8.0) / 36.0).clamp(0.0, 1.0)
+    }
+}
+
+pub fn top_fade_band_mesh(rect: Rect, color: Color32) -> Mesh {
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.left_top(), color);
+    mesh.colored_vertex(rect.right_top(), color);
+    mesh.colored_vertex(rect.right_bottom(), Color32::TRANSPARENT);
+    mesh.colored_vertex(rect.left_bottom(), Color32::TRANSPARENT);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    mesh
+}
+
+pub fn sidebar_fill(theme: &BongTheme) -> Color32 {
+    if theme.preset == ThemePreset::LinuxRice {
+        return theme.panel_fill(theme.surface_container_low);
+    }
+    match theme.classic.sidebar {
+        SidebarStyle::Transparent => Color32::TRANSPARENT,
+        SidebarStyle::Solid => {
+            if theme.flat_bg {
+                theme.flat_color.unwrap_or(theme.surface_container_low)
+            } else if theme.is_light {
+                theme.surface_container_low
+            } else {
+                theme
+                    .classic
+                    .bar_color
+                    .unwrap_or(Color32::from_rgb(0x05, 0x05, 0x05))
+            }
+        }
+        SidebarStyle::Glass => {
+            if theme.flat_bg {
+                theme.flat_color.unwrap_or(theme.surface_container_low)
+            } else if !theme.glass_on {
+                theme.surface_container_low
+            } else if theme.is_light {
+                unorm_white(0.55)
+            } else {
+                let a = theme.classic.sidebar_alpha.unwrap_or(0.28);
+                unorm_black(a)
+            }
+        }
+    }
+}
+
+pub fn central_fill(theme: &BongTheme) -> Color32 {
+    if theme.preset == ThemePreset::LinuxRice {
+        theme.central_panel_fill()
+    } else {
+        Color32::TRANSPARENT
+    }
+}
+
+pub fn top_fade_color(theme: &BongTheme) -> Color32 {
+    if theme.preset == ThemePreset::LinuxRice {
+        theme.central_panel_fill()
+    } else if theme.is_light {
+        Color32::from_rgba_unmultiplied(theme.surface.r(), theme.surface.g(), theme.surface.b(), 220)
+    } else if theme.flat_bg {
+        let base = theme.flat_color.unwrap_or(theme.surface);
+        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 220)
+    } else {
+        Color32::from_rgba_unmultiplied(theme.surface.r(), theme.surface.g(), theme.surface.b(), 215)
+    }
+}
+
+pub fn ambient_wash_mesh(rect: Rect, accent: Color32) -> Mesh {
+    let c = |a| Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), a);
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.left_top(), c(35));
+    mesh.colored_vertex(rect.right_top(), c(20));
+    mesh.colored_vertex(rect.right_bottom(), c(6));
+    mesh.colored_vertex(rect.left_bottom(), c(14));
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    mesh
+}
+
+fn paint_radial_drift_lobe(
+    painter: &egui::Painter,
+    center: Pos2,
+    rx: f32,
+    ry: f32,
+    color: Color32,
+) {
+    const SEGS: usize = 16;
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(center, color);
+    for i in 0..=SEGS {
+        let a = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+        mesh.colored_vertex(
+            pos2(center.x + a.cos() * rx, center.y + a.sin() * ry),
+            Color32::TRANSPARENT,
+        );
+    }
+    for i in 0..SEGS {
+        mesh.add_triangle(0, 1 + i as u32, 2 + i as u32);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+pub(crate) fn backdrop_scrim(theme: &BongTheme, dim: f32) -> Color32 {
+    let a = crate::ui::classic::backdrop::scrim_alpha(dim, theme.bg_brightness);
+    let s = theme.surface;
+    Color32::from_rgba_unmultiplied(s.r(), s.g(), s.b(), (a * 255.0).round() as u8)
+}
+
+pub(crate) fn paint_drift_glows(
+    painter: &egui::Painter,
+    screen: Rect,
+    theme: &BongTheme,
+    wash: Color32,
+    drift_phase: f32,
+) {
+    let (hue, chroma, tone) = rgb_to_hct(wash.r(), wash.g(), wash.b());
+    let lobe_chroma = chroma.clamp(24.0, 66.0);
+    let lobe_tone = if theme.is_light {
+        tone.clamp(55.0, 74.0)
+    } else {
+        tone.clamp(42.0, 68.0)
+    };
+    let peak_alpha = if theme.is_light { 40 } else { 52 };
+    let lobes = [
+        (0.28_f32, 0.30_f32, 0.0_f32, 0.0_f32, 0.42_f32),
+        (0.74_f32, 0.26_f32, 2.1_f32, 26.0_f32, 0.38_f32),
+        (0.54_f32, 0.72_f32, 4.2_f32, -28.0_f32, 0.44_f32),
+    ];
+    for (bx, by, offset, hue_shift, radius_frac) in lobes {
+        let cx = screen.left() + screen.width() * (bx + 0.16 * (drift_phase + offset).sin());
+        let cy = screen.top()
+            + screen.height() * (by + 0.16 * (drift_phase * 0.78 + offset * 1.3).cos());
+        let c = hct_tone_color(hue + hue_shift, lobe_chroma, lobe_tone);
+        let lobe_col = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), peak_alpha);
+        paint_radial_drift_lobe(
+            painter,
+            pos2(cx, cy),
+            screen.width() * radius_frac,
+            screen.height() * radius_frac,
+            lobe_col,
+        );
+    }
+}
+
+/// Paints the flat preset surface, or the dual-texture `32x32` blurred cover backdrop (`page_bg` policy)
+/// with optional Mesh Drift on `Order::Background`. Returns `true` while crossfade is active.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_ambient_backdrop_ex(
+    ctx: &egui::Context,
+    theme: &BongTheme,
+    cover_accent: Option<Color32>,
+    drift_phase: f32,
+    cover_url: Option<&str>,
+    small: Option<&egui::ColorImage>,
+    page_backdrop: &mut CoverBackdrop,
+    now_secs: f64,
+) -> bool {
+    let screen = ctx.screen_rect();
+    if screen.width() <= 1.0 || screen.height() <= 1.0 {
+        return false;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let base_surface = if theme.flat_bg {
+        theme.flat_color.unwrap_or(theme.surface)
+    } else {
+        theme.surface
+    };
+    let wants_cover = theme.classic.cover_on_pages(theme.flat_bg);
+    let scrim = backdrop_scrim(theme, theme.classic.page_dim);
+    let crossfade_secs = theme.scaled_anim_secs(theme.classic.crossfade_secs);
+    let frame: BackdropFrame = page_backdrop.step(
+        ctx,
+        theme.classic.id,
+        wants_cover,
+        cover_url,
+        small,
+        theme.classic.resolved_page_saturation(),
+        theme.dim_bright,
+        base_surface,
+        scrim,
+        theme.classic.page_cover_alpha,
+        now_secs,
+        crossfade_secs,
+    );
+
+    if theme.flat_bg {
+        paint_backdrop_frame(&painter, screen, frame, drift_uv(0.0, 0.0, false));
+        return frame.animating;
+    }
+
+    let drifting = theme.anim_bg && theme.bg_speed > 0.0;
+    let uv = drift_uv(drift_phase, theme.bg_speed, drifting && wants_cover);
+    paint_backdrop_frame(&painter, screen, frame, uv);
+
+    if wants_cover && frame.cur.tex.is_some() {
+        if drifting && theme.classic.page_drift_glows {
+            let raw = cover_accent.unwrap_or(theme.primary);
+            let wash = attenuate_wash_color(raw, theme.dim_bright, theme.bg_brightness, theme.is_light);
+            paint_drift_glows(&painter, screen, theme, wash, drift_phase);
+        }
+        return frame.animating;
+    }
+
+    if theme.sync_page_bg && theme.classic.ambient_cover_sync {
+        if let Some(raw_accent) = cover_accent {
+            let wash = attenuate_wash_color(
+                raw_accent,
+                theme.dim_bright,
+                theme.bg_brightness,
+                theme.is_light,
+            );
+            painter.add(egui::Shape::mesh(ambient_wash_mesh(screen, wash)));
+            if drifting {
+                paint_drift_glows(&painter, screen, theme, wash, drift_phase);
+            }
+        }
+    }
+    frame.animating
+}
+
+#[allow(dead_code)]
+pub fn handle_edge_resize_hit_targets_reexport(
+    ctx: &egui::Context,
+    window_maximized: bool,
+    actions: &mut WindowActions,
+) {
+    crate::ui::window_frame::handle_edge_resize_hit_targets(ctx, window_maximized, actions);
+}
+
+#[allow(dead_code)]
+pub fn resize_dir_smoke(_dir: ResizeDirection) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::fonts::configure_vietnamese_fonts;
+    use crate::ui::window_frame::handle_edge_resize_hit_targets;
+
+    #[test]
+    fn collapsed_sidebar_hamburger_and_nav_icons_align_to_rail_center_within_half_px() {
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        theme.apply(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
+        let mut rail_expanded = false;
+        let mut active = NavDestination::Home;
+        let mut mascot_slots = MascotSlots::default();
+        let mut actions = WindowActions::default();
+        let mut geom = NavRailGeometry::default();
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let (_, _, g) = render_nav_rail_measured(
+                    ctx,
+                    &theme,
+                    RAIL_COLLAPSED_W,
+                    &mut rail_expanded,
+                    &mut active,
+                    &mut mascot_slots,
+                    &mut actions,
+                );
+                geom = g;
+            },
+        );
+
+        let rail_cx = geom.rail_rect.center().x;
+        assert!(
+            (geom.rail_rect.width() - RAIL_COLLAPSED_W).abs() <= 0.5,
+            "expected 64px collapsed rail, got {}",
+            geom.rail_rect.width()
+        );
+        assert!(
+            (geom.hamburger_center.x - rail_cx).abs() <= 0.5,
+            "hamburger x={} vs rail center x={rail_cx}",
+            geom.hamburger_center.x
+        );
+        assert_eq!(geom.item_icon_centers.len(), 4);
+        for (dest, pos) in &geom.item_icon_centers {
+            assert!(
+                (pos.x - rail_cx).abs() <= 0.5,
+                "{dest:?} icon x={} drifted from rail center x={rail_cx}",
+                pos.x
+            );
+        }
+    }
+
+    #[test]
+    fn ambient_fills_are_translucent_and_subtle() {
+        let t = BongTheme::from_preset(ThemePreset::BongWarm);
+        assert_eq!(sidebar_fill(&t), unorm_black(0.28));
+        assert_eq!(central_fill(&t), Color32::TRANSPARENT);
+        let m = ambient_wash_mesh(Rect::from_min_size(Pos2::ZERO, vec2(10.0, 10.0)), Color32::RED);
+        assert!(m.vertices.iter().all(|v| v.color.a() as f32 / 255.0 <= 0.14));
+    }
+
+    #[test]
+    fn foreground_ne_corner_wins_over_top_right_close_button() {
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        theme.apply(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
+        let ne_pos = pos2(screen.right() - 2.0, screen.top() + 2.0);
+        let mut search_state = SearchBarState::default();
+        let mut rail_expanded = false;
+        let mut mascot_slots = MascotSlots::default();
+        let mut active = NavDestination::Home;
+        let mut central_rect = screen;
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(ne_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                let mut actions = WindowActions::default();
+                let _ = render_nav_rail(
+                    ctx,
+                    &theme,
+                    200.0,
+                    &mut rail_expanded,
+                    &mut active,
+                    &mut mascot_slots,
+                    &mut actions,
+                );
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    central_rect = ui.max_rect();
+                });
+                let _ = render_floating_search_header(
+                    ctx,
+                    &theme,
+                    central_rect,
+                    &mut search_state,
+                    false,
+                    &mut actions,
+                );
+                render_window_controls(ctx, &theme, false, &mut actions);
+                handle_edge_resize_hit_targets(ctx, false, &mut actions);
+            },
+        );
+
+        let mut actions = WindowActions::default();
+        let _output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(ne_pos),
+                    egui::Event::PointerButton {
+                        pos: ne_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_nav_rail(
+                    ctx,
+                    &theme,
+                    200.0,
+                    &mut rail_expanded,
+                    &mut active,
+                    &mut mascot_slots,
+                    &mut actions,
+                );
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    central_rect = ui.max_rect();
+                });
+                let _ = render_floating_search_header(
+                    ctx,
+                    &theme,
+                    central_rect,
+                    &mut search_state,
+                    false,
+                    &mut actions,
+                );
+                render_window_controls(ctx, &theme, false, &mut actions);
+                handle_edge_resize_hit_targets(ctx, false, &mut actions);
+            },
+        );
+
+        assert_eq!(actions.start_resize, Some(ResizeDirection::NorthEast));
+        assert!(!actions.close);
+    }
+}

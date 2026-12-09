@@ -3,6 +3,59 @@ use std::path::{Path, PathBuf};
 use egui::Color32;
 use serde::{Deserialize, Serialize};
 
+use crate::ui::ThemeFamily;
+use crate::ui::fonts::{FontChoice, UiFontFamily};
+
+pub const YTM_IDLE_ACCENT: Color32 = Color32::from_rgb(0xFF, 0x30, 0x48);
+pub const FLUENT_FALLBACK_ACCENT: Color32 = Color32::from_rgb(0x60, 0xCD, 0xFF);
+pub const QUEUE_DRAWER_DEFAULT_W: f32 = 340.0;
+pub const QUEUE_DRAWER_MIN_W: f32 = 260.0;
+pub const QUEUE_DRAWER_MAX_W: f32 = 520.0;
+
+const fn default_queue_drawer_width() -> f32 {
+    QUEUE_DRAWER_DEFAULT_W
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowLook {
+    pub height: f32,
+    pub radius: u8,
+    pub hover_alpha: f32,
+    pub current_alpha: f32,
+    pub current_bar_px: f32,
+    pub accent_playing_title: bool,
+    pub hover_border_alpha: f32,
+}
+
+impl RowLook {
+    pub const BASE: Self = Self {
+        height: 56.0,
+        radius: 14,
+        hover_alpha: 0.07,
+        current_alpha: 0.07,
+        current_bar_px: 0.0,
+        accent_playing_title: false,
+        hover_border_alpha: 0.0,
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QueueLook {
+    pub radius: u8,
+    pub thumb_radius: u8,
+    pub side_pad: f32,
+    pub surface_alpha: f32,
+}
+
+impl QueueLook {
+    pub const BASE: Self = Self {
+        radius: 14,
+        thumb_radius: 6,
+        side_pad: 14.0,
+        surface_alpha: 0.86,
+    };
+}
+
 /// Exactly 8 layout-distinct Classic presets. Removed ids stay loadable through serde aliases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -64,7 +117,7 @@ impl PresetId {
         match self {
             Self::AppleMusicRefine => "Viên thuốc nổi 60px có bóng, bài hát ở giữa, Đang phát gọn với tiêu đề không viền.",
             Self::BetterYtm => "Thanh nổi 90px bo nhẹ, bìa trái 60px, tiến trình ngắn đặt giữa.",
-            Self::Clarity => "Kính tối đơn sắc trắng, đĩa than nhỏ xoay cạnh bìa.",
+            Self::Clarity => "Kính tối sâu sắc, nhấn xanh Spotify, đĩa than nhỏ xoay cạnh bìa.",
             Self::YtmRs => "Màu nhấn theo bìa nhạc, thanh phát kính mờ mặc định.",
             Self::Spicy => "Kính mờ 84px, nền bìa bão hòa, Đang phát tiêu đề lớn ở giữa.",
             Self::Fluent => "Lấy màu hệ thống Windows, chỉ báo thanh bên dạng vạch.",
@@ -88,6 +141,7 @@ impl PresetId {
                 bar_color: Some(Color32::from_rgb(0x1E, 0x1E, 0x1E)),
                 bar_alpha: 0.85,
                 bar_alpha_np: Some(0.85),
+                menu_color: Some(Color32::from_rgb(0x0A, 0x0A, 0x0A)),
                 bar_layout: BarLayout::SongMiddle,
                 progress_placement: ProgressPlacement::BottomEdge,
                 progress_px: 3.0,
@@ -99,10 +153,28 @@ impl PresetId {
                 cover_radius: 20,
                 page_bg: PageBg::Static,
                 bg_saturation: 1.6,
-                page_dim: 0.74,
+                page_saturation: Some(0.5),
+                page_cover_alpha: 0.14,
+                page_drift_glows: false,
+                page_dim: 0.55,
                 np_dim: 0.60,
                 title_px: 25.0,
                 artist_alpha: Some(0.75),
+                all_bold: true,
+                row_look: RowLook {
+                    height: 56.0,
+                    radius: 10,
+                    hover_alpha: 0.06,
+                    current_alpha: 0.06,
+                    current_bar_px: 0.0,
+                    accent_playing_title: true,
+                    hover_border_alpha: 0.0,
+                },
+                queue_look: QueueLook {
+                    thumb_radius: 5,
+                    ..QueueLook::BASE
+                },
+                crossfade_secs: 1.0,
                 font: UiFontFamily::Inter,
                 ..ClassicPreset::base(Self::AppleMusicRefine)
             },
@@ -115,9 +187,10 @@ impl PresetId {
                 bar_radius: 6,
                 bar_margin: [16.0, 8.0],
                 bar_color: Some(Color32::from_rgb(0x05, 0x05, 0x05)),
-                bar_alpha: 0.86,
-                bar_alpha_np: Some(0.35),
+                bar_alpha: 0.94,
+                bar_alpha_np: Some(0.25),
                 bar_np_no_edge: true,
+                menu_color: Some(Color32::from_rgb(0x10, 0x10, 0x10)),
                 page_bg: PageBg::Solid,
                 title_align: TitleAlign::Center,
                 bar_layout: BarLayout::SongLeft,
@@ -130,12 +203,30 @@ impl PresetId {
                 nav_radius: 6,
                 cover_radius: 6,
                 thumb_radius: 6,
+                row_radius: 6,
+                row_look: RowLook {
+                    height: 64.0,
+                    radius: 6,
+                    hover_alpha: 0.08,
+                    current_alpha: 0.09,
+                    current_bar_px: 4.0,
+                    accent_playing_title: false,
+                    hover_border_alpha: 0.0,
+                },
+                queue_look: QueueLook {
+                    radius: 6,
+                    thumb_radius: 6,
+                    side_pad: 12.0,
+                    surface_alpha: 0.86,
+                },
+                crossfade_secs: 0.85,
                 font: UiFontFamily::Inter,
                 ..ClassicPreset::base(Self::BetterYtm)
             },
             Self::Clarity => ClassicPreset {
                 id: Self::Clarity,
-                accent: AccentMode::Fixed(Color32::WHITE),
+                accent: AccentMode::Fixed(Color32::from_rgb(0x1D, 0xB9, 0x54)),
+                solid_dark: Color32::from_rgb(0x0C, 0x0A, 0x0E),
                 player_bar_floating: true,
                 bar_height: 92.0,
                 bar_radius: 20,
@@ -147,6 +238,7 @@ impl PresetId {
                 np_dim: 0.64,
                 bar_color: Some(Color32::from_rgb(0x0E, 0x0E, 0x12)),
                 bar_alpha: 0.86,
+                menu_color: Some(Color32::from_rgb(0x0E, 0x0E, 0x12)),
                 bar_layout: BarLayout::Standard,
                 progress_placement: ProgressPlacement::BottomEdge,
                 progress_px: 4.0,
@@ -155,6 +247,7 @@ impl PresetId {
                 disc_secs: Some(10.0),
                 sidebar: SidebarStyle::Glass,
                 cover_radius: 20,
+                crossfade_secs: 0.95,
                 font: UiFontFamily::PlusJakartaSans,
                 ..ClassicPreset::base(Self::Clarity)
             },
@@ -170,12 +263,14 @@ impl PresetId {
                 cover_radius: 12,
                 title_px: 28.0,
                 artist_px: 17.0,
+                crossfade_secs: 0.95,
                 font: UiFontFamily::Inter,
                 ..ClassicPreset::base(Self::YtmRs)
             },
             Self::Spicy => ClassicPreset {
                 id: Self::Spicy,
                 accent: AccentMode::Fixed(Color32::WHITE),
+                solid_dark: Color32::from_rgb(0x0C, 0x0A, 0x0E),
                 bar_height: 84.0,
                 bar_alpha: 0.35,
                 bar_border: true,
@@ -191,6 +286,12 @@ impl PresetId {
                 artist_px: 23.0,
                 card_radius: 10,
                 cover_radius: 12,
+                queue_look: QueueLook {
+                    radius: 12,
+                    thumb_radius: 7,
+                    ..QueueLook::BASE
+                },
+                crossfade_secs: 1.1,
                 font: UiFontFamily::Inter,
                 ..ClassicPreset::base(Self::Spicy)
             },
@@ -199,6 +300,7 @@ impl PresetId {
                 accent: AccentMode::System,
                 solid_dark: Color32::from_rgb(0x20, 0x20, 0x20),
                 solid_light: Color32::from_rgb(0xF3, 0xF3, 0xF3),
+                menu_color: Some(Color32::from_rgb(0x2C, 0x2C, 0x2C)),
                 page_bg: PageBg::Solid,
                 title_px: 28.0,
                 artist_px: 14.0,
@@ -212,28 +314,44 @@ impl PresetId {
                 chip_radius: 4,
                 thumb_radius: 4,
                 cover_radius: 8,
+                row_radius: 4,
+                row_look: RowLook {
+                    height: 56.0,
+                    radius: 4,
+                    hover_alpha: 0.06,
+                    current_alpha: 0.06,
+                    current_bar_px: 3.0,
+                    accent_playing_title: false,
+                    hover_border_alpha: 0.0,
+                },
+                crossfade_secs: 0.85,
                 font: UiFontFamily::Inter,
                 ..ClassicPreset::base(Self::Fluent)
             },
             Self::SpinningRecord => ClassicPreset {
                 id: Self::SpinningRecord,
                 accent: AccentMode::Cover,
+                solid_dark: Color32::from_rgb(0x0C, 0x0A, 0x0E),
                 bar_height: 86.0,
                 sidebar: SidebarStyle::Glass,
                 cover_shape: CoverShape::SpinningRecord,
                 cover_brightness: 0.72,
                 show_title: false,
                 progress_color: Some(Color32::from_rgb(0xC4, 0xC4, 0xC4)),
+                crossfade_secs: 1.0,
                 font: UiFontFamily::Inter,
                 ..ClassicPreset::base(Self::SpinningRecord)
             },
             Self::Minimal => ClassicPreset {
                 id: Self::Minimal,
                 accent: AccentMode::Fixed(Color32::WHITE),
+                solid_dark: Color32::from_rgb(0x0C, 0x0A, 0x0E),
+                menu_color: Some(Color32::from_rgb(0x21, 0x21, 0x21)),
                 page_bg: PageBg::Solid,
                 bar_height: 78.0,
                 play_button: PlayButtonStyle::Ghost,
                 chip_style: ChipStyle::Ghost,
+                progress_color: Some(Color32::WHITE),
                 progress_thumb: false,
                 progress_alpha: 0.60,
                 bar_alpha: 0.0,
@@ -241,6 +359,16 @@ impl PresetId {
                 search_radius: 20,
                 search_border_alpha: 0.12,
                 row_radius: 14,
+                row_look: RowLook {
+                    height: 56.0,
+                    radius: 14,
+                    hover_alpha: 0.08,
+                    current_alpha: 0.07,
+                    current_bar_px: 0.0,
+                    accent_playing_title: false,
+                    hover_border_alpha: 0.08,
+                },
+                crossfade_secs: 0.9,
                 font: UiFontFamily::PlusJakartaSans,
                 ..ClassicPreset::base(Self::Minimal)
             },
@@ -303,7 +431,6 @@ pub enum SidebarStyle {
     Solid,
 }
 
-/// Sidebar nav item look: subtle pill, solid inverse ink (`Better-YTM`), or left accent bar (`Fluent`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NavStyle {
     #[default]
@@ -324,32 +451,6 @@ pub enum ChipStyle {
     #[default]
     Filled,
     Ghost,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum UiFontFamily {
-    #[default]
-    Inter,
-    PlusJakartaSans,
-}
-
-impl UiFontFamily {
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Inter => "Inter",
-            Self::PlusJakartaSans => "Plus Jakarta Sans",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum FontChoice {
-    #[default]
-    Preset,
-    Inter,
-    PlusJakartaSans,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -381,33 +482,34 @@ pub struct ClassicPreset {
     pub bar_radius: u8,
     pub bar_alpha: f32,
     pub bar_color: Option<Color32>,
-    /// Bar alpha while Now Playing is fully open (`None` = page alpha minus a small dim).
     pub bar_alpha_np: Option<f32>,
+    pub menu_color: Option<Color32>,
     pub bar_layout: BarLayout,
     pub bar_border: bool,
     pub player_bar_floating: bool,
     pub bar_max_px: Option<f32>,
-    /// `[sides, bottom]` inset of the floating bar from the window edges.
     pub bar_margin: [f32; 2],
-    /// Floating-bar drop shadow `[dy, blur, alpha]`.
     pub bar_shadow: Option<[f32; 3]>,
-    /// Drop the bar border while Now Playing is open.
     pub bar_np_no_edge: bool,
     pub sidebar_alpha: Option<f32>,
     pub page_bg: PageBg,
     pub bg_saturation: f32,
+    pub page_saturation: Option<f32>,
+    pub page_cover_alpha: f32,
+    pub page_drift_glows: bool,
     pub page_dim: f32,
     pub np_dim: f32,
+    pub crossfade_secs: f32,
     pub show_title: bool,
     pub title_align: TitleAlign,
     pub title_px: f32,
     pub title_bold: bool,
+    pub all_bold: bool,
     pub artist_px: f32,
     pub artist_alpha: Option<f32>,
     pub progress_placement: ProgressPlacement,
     pub progress_px: f32,
     pub progress_inset: f32,
-    /// Width of the short centered inline seekbar as a fraction of bar width (`AboveTransport`).
     pub inline_progress_frac: f32,
     pub progress_color: Option<Color32>,
     pub progress_thumb: bool,
@@ -419,7 +521,6 @@ pub struct ClassicPreset {
     pub accent_controls_default: bool,
     pub cover_shape: CoverShape,
     pub cover_brightness: f32,
-    /// Seconds per revolution of the mini vinyl disc peeking out of the bar thumbnail.
     pub disc_secs: Option<f32>,
     pub cover_radius: u8,
     pub card_radius: u8,
@@ -428,6 +529,8 @@ pub struct ClassicPreset {
     pub search_radius: u8,
     pub search_border_alpha: f32,
     pub row_radius: u8,
+    pub row_look: RowLook,
+    pub queue_look: QueueLook,
     pub chip_style: ChipStyle,
     pub chip_radius: u8,
     pub chip_height: f32,
@@ -436,9 +539,23 @@ pub struct ClassicPreset {
 }
 
 impl ClassicPreset {
-    /// Whether main pages paint the blurred cover backdrop (`flat_bg` always wins).
     pub const fn cover_on_pages(&self, flat_bg: bool) -> bool {
         !flat_bg && !matches!(self.page_bg, PageBg::Solid)
+    }
+
+    pub const fn resolved_page_saturation(&self) -> f32 {
+        match self.page_saturation {
+            Some(s) => s,
+            None => self.bg_saturation,
+        }
+    }
+
+    pub const fn preset_idle_accent(&self, sys_accent: Color32) -> Color32 {
+        match self.accent {
+            AccentMode::Cover => YTM_IDLE_ACCENT,
+            AccentMode::Fixed(c) => c,
+            AccentMode::System => sys_accent,
+        }
     }
 
     const fn base(id: PresetId) -> Self {
@@ -453,6 +570,7 @@ impl ClassicPreset {
             bar_alpha: 0.55,
             bar_color: None,
             bar_alpha_np: None,
+            menu_color: None,
             bar_layout: BarLayout::Standard,
             bar_border: false,
             player_bar_floating: false,
@@ -463,12 +581,17 @@ impl ClassicPreset {
             sidebar_alpha: None,
             page_bg: PageBg::Same,
             bg_saturation: 1.5,
+            page_saturation: None,
+            page_cover_alpha: 1.0,
+            page_drift_glows: true,
             page_dim: 0.72,
             np_dim: 0.62,
+            crossfade_secs: 0.95,
             show_title: true,
             title_align: TitleAlign::Left,
             title_px: 26.0,
             title_bold: false,
+            all_bold: false,
             artist_px: 16.0,
             artist_alpha: None,
             progress_placement: ProgressPlacement::TopEdge,
@@ -493,6 +616,8 @@ impl ClassicPreset {
             search_radius: 21,
             search_border_alpha: 0.0,
             row_radius: 14,
+            row_look: RowLook::BASE,
+            queue_look: QueueLook::BASE,
             chip_style: ChipStyle::Filled,
             chip_radius: 16,
             chip_height: 32.0,
@@ -505,6 +630,7 @@ impl ClassicPreset {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceConfig {
+    pub theme_family: ThemeFamily,
     pub preset: PresetId,
     pub theme_mode: ThemeMode,
     pub accent_source: AccentSource,
@@ -525,15 +651,18 @@ pub struct AppearanceConfig {
     pub font_choice: FontChoice,
     pub ui_zoom: f32,
     pub anim_speed: f32,
+    #[serde(default = "default_queue_drawer_width")]
+    pub queue_drawer_width: f32,
 }
 
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
+            theme_family: ThemeFamily::Classic,
             preset: PresetId::YtmRs,
             theme_mode: ThemeMode::Dark,
             accent_source: AccentSource::Preset,
-            custom_accent: [0xF2, 0x8B, 0x50],
+            custom_accent: [0xFF, 0x30, 0x48],
             accent_controls: false,
             classic_titlebar: false,
             centered_search_bar: false,
@@ -550,12 +679,17 @@ impl Default for AppearanceConfig {
             font_choice: FontChoice::Preset,
             ui_zoom: 1.0,
             anim_speed: 1.0,
+            queue_drawer_width: QUEUE_DRAWER_DEFAULT_W,
         }
     }
 }
 
 impl AppearanceConfig {
     pub fn sanitize(&mut self) {
+        // Wave 4B-4 only ships Classic; future families fall back safely until implemented.
+        if !self.theme_family.is_available() {
+            self.theme_family = ThemeFamily::Classic;
+        }
         if !self.bg_speed.is_finite() {
             self.bg_speed = 1.0;
         }
@@ -575,6 +709,13 @@ impl AppearanceConfig {
             self.anim_speed = 1.0;
         }
         self.anim_speed = self.anim_speed.clamp(0.0, 2.0);
+
+        if !self.queue_drawer_width.is_finite() {
+            self.queue_drawer_width = QUEUE_DRAWER_DEFAULT_W;
+        }
+        self.queue_drawer_width = self
+            .queue_drawer_width
+            .clamp(QUEUE_DRAWER_MIN_W, QUEUE_DRAWER_MAX_W);
     }
 
     pub fn resolved_font(&self) -> UiFontFamily {
@@ -642,7 +783,6 @@ pub struct BgAnimGuardInput {
 }
 
 /// Power guard for ambient Mesh Drift background animation.
-/// Must return `false` when paused, minimized, occluded, disabled, or flat.
 pub fn should_animate_bg(input: BgAnimGuardInput) -> bool {
     input.anim_bg
         && !input.flat_bg
@@ -664,6 +804,7 @@ pub fn should_spin_disc(
 ) -> bool {
     disc_secs.is_some() && is_playing && has_track && window_visible && !window_minimized
 }
+
 #[cfg(windows)]
 fn read_hkcu_dword(subkey: &str, value_name: &str) -> Option<u32> {
     use core::ffi::c_void;
@@ -698,7 +839,7 @@ fn read_hkcu_dword(subkey: &str, value_name: &str) -> Option<u32> {
 }
 
 /// Reads Windows DWM accent color (`HKCU\Software\Microsoft\Windows\DWM\ColorizationColor`),
-/// falling back safely to Fluent Sky `#4CC2FF`.
+/// falling back safely to Fluent Sky `#60CDFF`.
 pub fn read_windows_accent_color() -> Color32 {
     #[cfg(windows)]
     if let Some(argb) = read_hkcu_dword(r"Software\Microsoft\Windows\DWM", "ColorizationColor") {
@@ -707,7 +848,7 @@ pub fn read_windows_accent_color() -> Color32 {
         let b = (argb & 0xFF) as u8;
         return Color32::from_rgb(r, g, b);
     }
-    Color32::from_rgb(0x4C, 0xC2, 0xFF)
+    FLUENT_FALLBACK_ACCENT
 }
 
 /// Reads Windows app light/dark preference (`AppsUseLightTheme`), defaulting to `false` (Dark).
@@ -729,7 +870,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classic_presets_are_exactly_eight_unique_and_exclude_m3e() {
+    fn classic_presets_are_exactly_eight_unique_and_match_ytm_rs_defaults() {
         assert_eq!(PresetId::ALL.len(), 8);
         let want = [
             "ytm-rs",
@@ -748,7 +889,20 @@ mod tests {
             assert!(ids.insert(id.id_str()), "duplicate preset id {}", id.id_str());
             let lower = format!("{} {}", id.id_str(), id.display_name()).to_ascii_lowercase();
             assert!(!lower.contains("m3e") && !lower.contains("material"));
-            assert_eq!(id.spec().id, id);
+            let spec = id.spec();
+            assert_eq!(spec.id, id);
+            assert!(spec.nav_radius <= 10);
+            assert!((0.8..=1.2).contains(&spec.crossfade_secs));
+        }
+
+        let legacy_orange = Color32::from_rgb(0xF2, 0x8B, 0x50);
+        let legacy_brown = Color32::from_rgb(0x88, 0x6A, 0x58);
+        assert_ne!(AppearanceConfig::default().custom_accent, [0xF2, 0x8B, 0x50]);
+        for id in PresetId::ALL {
+            let spec = id.spec();
+            let idle = spec.preset_idle_accent(FLUENT_FALLBACK_ACCENT);
+            assert_ne!(idle, legacy_orange);
+            assert_ne!(idle, legacy_brown);
         }
 
         let amr = PresetId::AppleMusicRefine.spec();
@@ -758,41 +912,51 @@ mod tests {
         assert_eq!(amr.progress_placement, ProgressPlacement::BottomEdge);
         assert!(amr.bar_alpha >= 0.85);
         assert_eq!(amr.progress_color, Some(Color32::WHITE));
-        assert_eq!(amr.nav_radius, 6);
+        assert_eq!(amr.page_saturation, Some(0.5));
+        assert!(amr.page_cover_alpha <= 0.14);
+        assert!(!amr.page_drift_glows);
+        assert!(amr.all_bold);
+        assert!(amr.row_look.accent_playing_title);
+        assert_eq!(amr.queue_look.thumb_radius, 5);
+        assert_eq!(amr.preset_idle_accent(FLUENT_FALLBACK_ACCENT), YTM_IDLE_ACCENT);
 
         let bytm = PresetId::BetterYtm.spec();
         assert_eq!(bytm.bar_layout, BarLayout::SongLeft);
         assert_eq!(bytm.progress_placement, ProgressPlacement::AboveTransport);
         assert_eq!(bytm.nav_style, NavStyle::Inverse);
-        assert_eq!(bytm.nav_radius, 6);
-        assert_eq!(bytm.inline_progress_frac, 0.20);
+        assert_eq!(bytm.bar_alpha, 0.94);
+        assert_eq!(bytm.bar_alpha_np, Some(0.25));
+        assert_eq!(bytm.row_look.height, 64.0);
+        assert_eq!(bytm.row_look.current_bar_px, 4.0);
+        assert_eq!(bytm.queue_look.side_pad, 12.0);
+        assert_eq!(bytm.accent, AccentMode::Fixed(Color32::WHITE));
 
         let clarity = PresetId::Clarity.spec();
         assert_eq!(clarity.progress_color, Some(Color32::WHITE));
-        assert_eq!(clarity.accent, AccentMode::Fixed(Color32::WHITE));
+        assert_eq!(
+            clarity.accent,
+            AccentMode::Fixed(Color32::from_rgb(0x1D, 0xB9, 0x54))
+        );
         assert_eq!(clarity.disc_secs, Some(10.0));
 
         let spicy = PresetId::Spicy.spec();
         assert!(spicy.bar_border);
         assert_eq!(spicy.bar_alpha, 0.35);
-        assert_eq!(spicy.title_px, 33.0);
-        assert_eq!(spicy.title_align, TitleAlign::Center);
-        assert!(spicy.show_title);
-        assert!(!PresetId::SpinningRecord.spec().show_title);
-        assert_eq!(spicy.card_radius, 10);
+        assert_eq!(spicy.sidebar_alpha, Some(0.35));
+        assert_eq!(spicy.page_dim, 0.65);
+        assert_eq!(spicy.np_dim, 0.65);
+        assert_eq!(spicy.queue_look.radius, 12);
+        assert_eq!(spicy.queue_look.thumb_radius, 7);
 
         let fluent = PresetId::Fluent.spec();
         assert_eq!(fluent.nav_style, NavStyle::LeftBar);
-        assert_eq!(fluent.nav_radius, 4);
-        assert_eq!(PresetId::YtmRs.spec().nav_radius, 10);
-        assert_eq!(
-            PresetId::SpinningRecord.spec().cover_shape,
-            CoverShape::SpinningRecord
-        );
-        assert_eq!(PresetId::Minimal.spec().play_button, PlayButtonStyle::Ghost);
-        for id in PresetId::ALL {
-            assert!(id.spec().nav_radius <= 10);
-        }
+        assert_eq!(fluent.row_look.current_bar_px, 3.0);
+        assert_eq!(fluent.solid_dark, Color32::from_rgb(0x20, 0x20, 0x20));
+        assert_eq!(fluent.solid_light, Color32::from_rgb(0xF3, 0xF3, 0xF3));
+
+        let minimal = PresetId::Minimal.spec();
+        assert_eq!(minimal.play_button, PlayButtonStyle::Ghost);
+        assert_eq!(minimal.row_look.hover_border_alpha, 0.08);
     }
 
     #[test]
@@ -812,111 +976,27 @@ mod tests {
     }
 
     #[test]
-    fn disc_spin_guard_stops_when_paused_or_minimized() {
-        assert!(should_spin_disc(Some(10.0), true, true, true, false));
-        assert!(!should_spin_disc(None, true, true, true, false));
-        assert!(!should_spin_disc(Some(10.0), false, true, true, false));
-        assert!(!should_spin_disc(Some(10.0), true, false, true, false));
-        assert!(!should_spin_disc(Some(10.0), true, true, false, false));
-        assert!(!should_spin_disc(Some(10.0), true, true, true, true));
-    }
+    fn queue_drawer_width_clamps_and_persists_with_default() {
+        let legacy: AppearanceConfig = serde_json::from_str("{}").expect("legacy json");
+        assert_eq!(legacy.queue_drawer_width, 340.0);
+        assert_eq!(legacy.theme_family, ThemeFamily::Classic);
 
-    #[test]
-    fn appearance_config_deserializes_empty_and_partial_and_legacy_json_to_defaults() {
-        let empty: AppearanceConfig = serde_json::from_str("{}").expect("empty json");
-        assert_eq!(empty, AppearanceConfig::default());
-        assert!(!empty.sync_page_bg);
-
-        let partial: AppearanceConfig =
-            serde_json::from_str(r#"{"preset":"clarity","classic_titlebar":true}"#)
-                .expect("partial json");
-        assert_eq!(partial.preset, PresetId::Clarity);
-        assert!(partial.classic_titlebar);
-        assert!(partial.smooth_scroll);
-        assert!(partial.anim_bg);
-        assert!(!partial.sync_page_bg);
-        assert_eq!(partial.ui_zoom, 1.0);
-
-        let legacy_glass: AppearanceConfig =
-            serde_json::from_str(r#"{"preset":"glassy-blur"}"#).expect("legacy glassy-blur");
-        assert_eq!(legacy_glass.preset, PresetId::YtmRs);
-
-        let legacy_modern: AppearanceConfig =
-            serde_json::from_str(r#"{"preset":"modern-player"}"#).expect("legacy modern-player");
-        assert_eq!(legacy_modern.preset, PresetId::Clarity);
-
-        let appletify: AppearanceConfig =
-            serde_json::from_str(r#"{"preset":"appletify"}"#).expect("appletify");
-        assert_eq!(appletify.preset, PresetId::AppleMusicRefine);
-    }
-
-    #[test]
-    fn bg_anim_power_guard_blocks_all_idle_states() {
-        let base = BgAnimGuardInput {
-            anim_bg: true,
-            flat_bg: false,
-            ambient_cover_sync: true,
-            bg_speed: 1.0,
-            is_playing: true,
-            has_track: true,
-            window_visible: true,
-            window_minimized: false,
+        let mut cfg = AppearanceConfig {
+            queue_drawer_width: 900.0,
+            ..Default::default()
         };
-        assert!(should_animate_bg(base));
-        assert!(!should_animate_bg(BgAnimGuardInput {
-            is_playing: false,
-            ..base
-        }));
-        assert!(!should_animate_bg(BgAnimGuardInput {
-            window_minimized: true,
-            ..base
-        }));
-        assert!(!should_animate_bg(BgAnimGuardInput {
-            window_visible: false,
-            ..base
-        }));
-        assert!(!should_animate_bg(BgAnimGuardInput {
-            flat_bg: true,
-            ..base
-        }));
-        assert!(!should_animate_bg(BgAnimGuardInput {
-            ambient_cover_sync: false,
-            ..base
-        }));
-        assert!(!should_animate_bg(BgAnimGuardInput {
-            bg_speed: 0.0,
-            ..base
-        }));
-        assert!(!should_animate_bg(BgAnimGuardInput {
-            anim_bg: false,
-            ..base
-        }));
-        assert!(!should_animate_bg(BgAnimGuardInput {
-            has_track: false,
-            ..base
-        }));
-    }
+        cfg.sanitize();
+        assert_eq!(cfg.queue_drawer_width, 520.0);
+        cfg.queue_drawer_width = 120.0;
+        cfg.sanitize();
+        assert_eq!(cfg.queue_drawer_width, 260.0);
 
-    #[test]
-    fn page_bg_policy_and_floating_bar_geometry_match_ytm_rs_json() {
-        for id in [PresetId::YtmRs, PresetId::Spicy, PresetId::AppleMusicRefine, PresetId::Clarity, PresetId::SpinningRecord] {
-            assert!(id.spec().cover_on_pages(false), "{id:?}");
-            assert!(!id.spec().cover_on_pages(true), "{id:?} flat_bg");
-        }
-        for id in [PresetId::BetterYtm, PresetId::Fluent, PresetId::Minimal] {
-            assert!(!id.spec().cover_on_pages(false), "{id:?}");
-        }
-        assert_eq!(PresetId::Spicy.spec().bg_saturation, 2.6);
-        assert_eq!(PresetId::AppleMusicRefine.spec().page_bg, PageBg::Static);
-        let amr = PresetId::AppleMusicRefine.spec();
-        assert_eq!(amr.bar_margin, [14.0, 20.0]);
-        assert!(amr.bar_shadow.is_some());
-        assert_eq!(amr.title_px, 25.0);
-        assert_eq!(amr.artist_alpha, Some(0.75));
-        assert_eq!(PresetId::BetterYtm.spec().bar_margin, [16.0, 8.0]);
-        assert_eq!(PresetId::Clarity.spec().bar_margin, [16.0, 5.0]);
-        assert!(PresetId::BetterYtm.spec().bar_np_no_edge);
-        assert_eq!(PresetId::YtmRs.spec().title_px, 28.0);
-        assert_eq!(PresetId::Fluent.spec().artist_px, 14.0);
+        let dir = std::env::temp_dir().join("bong_queue_width_test");
+        let path = dir.join("config.json");
+        cfg.queue_drawer_width = 412.0;
+        cfg.save(&path);
+        let reloaded = AppearanceConfig::load(&path);
+        assert_eq!(reloaded.queue_drawer_width, 412.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

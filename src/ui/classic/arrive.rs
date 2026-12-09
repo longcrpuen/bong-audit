@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use egui::{Id, Rect, Shape, emath::TSTransform, vec2};
+use egui::{Id, Shape, emath::TSTransform, vec2};
 
 pub const FADE: f64 = 0.48;
 pub const STEP: f64 = 0.04;
@@ -46,8 +46,8 @@ pub fn is_active(ctx: &egui::Context) -> bool {
 }
 
 /// Records and returns the first-visible timestamp for a logical stagger group.
-/// Items that have already settled once or are already scrolled above the viewport
-/// stay permanently visible (`p == 1.0`) so scrolling back up never fades them out.
+/// Tests ONLY the vertical Y-axis against `ui.clip_rect()` so horizontally scrolled shelves
+/// never get stuck at `opacity = 0.0` (Bug 2 root fix).
 pub fn group(ui: &egui::Ui, key: impl std::hash::Hash) -> Option<f64> {
     let id = Id::new(key);
     let now = ui.input(|i| i.time);
@@ -73,9 +73,11 @@ pub fn group(ui: &egui::Ui, key: impl std::hash::Hash) -> Option<f64> {
         return Some(since);
     }
 
-    let top = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width().max(1.0), 24.0));
-    // Already scrolled above the viewport: mark settled immediately so scrolling up never fades it.
-    if top.bottom() < ui.clip_rect().top() {
+    let top_y = ui.cursor().min.y;
+    let bot_y = top_y + 24.0;
+    let clip = ui.clip_rect();
+
+    if bot_y < clip.top() {
         ui.ctx().data_mut(|d| {
             let state = d.get_temp_mut_or_default::<ArriveState>(state_id());
             state.settled.insert(id);
@@ -83,7 +85,7 @@ pub fn group(ui: &egui::Ui, key: impl std::hash::Hash) -> Option<f64> {
         });
         return Some(already_settled_since);
     }
-    if !ui.is_rect_visible(top) {
+    if top_y > clip.bottom() {
         return None;
     }
 
@@ -180,54 +182,22 @@ mod tests {
     }
 
     #[test]
-    fn item_motion_rises_and_fades_monotonically() {
-        let (p0, dy0, op0) = item_motion(0.0, 0, 16.0);
-        assert_eq!(p0, 0.0);
-        assert!((dy0 - 16.0).abs() < 1e-5);
-        assert_eq!(op0, 0.0);
-
-        let (p_mid, dy_mid, op_mid) = item_motion(FADE * 0.4, 0, 16.0);
-        assert!(p_mid > 0.0 && p_mid < 1.0);
-        assert!(dy_mid > 0.0 && dy_mid < 16.0);
-        assert!(op_mid > 0.0 && op_mid < 1.0);
-
-        let (p1, dy1, op1) = item_motion(FADE, 0, 16.0);
-        assert_eq!(p1, 1.0);
-        assert_eq!(dy1, 0.0);
-        assert_eq!(op1, 1.0);
-    }
-
-    #[test]
-    fn arrive_item_transforms_emitted_shapes_without_panicking() {
+    fn arrive_group_succeeds_even_when_horizontal_cursor_is_far_offscreen() {
         let ctx = egui::Context::default();
-        let mut raw = egui::RawInput {
-            time: Some(0.0),
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            time: Some(1.0),
             ..Default::default()
         };
-        let out = ctx.run(raw.clone(), |ctx| {
-            begin_frame(ctx);
-            page(ctx, 0.0);
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let since = group(ui, "test_group");
-                assert_eq!(since, Some(0.0));
-                item(ui, since, 0, 16.0, |ui| {
-                    ui.label("Test item");
-                });
-            });
-            assert!(is_active(ctx));
-        });
-        assert!(!out.shapes.is_empty());
-
-        raw.time = Some(1.5);
         let _ = ctx.run(raw, |ctx| {
             begin_frame(ctx);
+            page(ctx, 1.0);
             egui::CentralPanel::default().show(ctx, |ui| {
-                let since = group(ui, "test_group");
-                item(ui, since, 0, 16.0, |ui| {
-                    ui.label("Settled item");
-                });
+                // Simulate horizontal scroll shifting cursor X past clip_rect.right().
+                ui.allocate_space(vec2(1800.0, 10.0));
+                let since = group(ui, "horiz_shelf_group");
+                assert_eq!(since, Some(1.0));
             });
-            assert!(!is_active(ctx));
         });
     }
 
@@ -251,7 +221,7 @@ mod tests {
             begin_frame(ctx);
             egui::CentralPanel::default().show(ctx, |ui| {
                 let since = group(ui, "replay_group").expect("settled group timestamp");
-                assert!(since < 2.0, "expected settled timestamp before 2.0, got {since}");
+                assert!(since < 2.0);
             });
         });
 

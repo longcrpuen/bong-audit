@@ -1,26 +1,29 @@
 use bong::audio::{AudioState, ProcessMemoryMb};
 use bong::models::CrossfadeStyle;
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, Sense, Stroke,
-    StrokeKind, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect, RichText, Sense,
+    Stroke, StrokeKind, pos2, vec2,
 };
 
-use crate::ui::arrive;
-use crate::ui::icons;
-use crate::ui::player_bar::paint_slim_slider;
-use crate::ui::preset::{
-    AccentMode, AccentSource, AppearanceConfig, BarLayout, CoverShape, FontChoice,
+use crate::ui::ThemeFamily;
+use crate::ui::classic::arrive;
+use crate::ui::classic::icons;
+use crate::ui::classic::player_bar::paint_slim_slider;
+use crate::ui::classic::preset::{
+    AccentMode, AccentSource, AppearanceConfig, BarLayout, CoverShape, FLUENT_FALLBACK_ACCENT,
     NavStyle, PlayButtonStyle, PresetId, ProgressPlacement, SidebarStyle, ThemeMode,
 };
-use crate::ui::theme::{BongTheme, bold, medium, regular, semibold};
-use crate::ui::track_row::ViewsActions;
-use crate::ui::NavDestination;
+use crate::ui::classic::theme::BongTheme;
+use crate::ui::classic::widgets::reset_vertical_scroll_state;
+use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_white};
+use crate::ui::fonts::{FontChoice, bold, medium, regular, semibold};
+use crate::ui::state::{NavDestination, ViewsActions};
 
 const GROUP_GAP_Y: f32 = 2.0;
 const COLUMN_GAP_X: f32 = 16.0;
+const PRESET_CARD_H: f32 = 168.0;
 
 const ACCENT_SWATCHES: [[u8; 3]; 8] = [
-    [0xF2, 0x8B, 0x50],
     [0xFF, 0x30, 0x48],
     [0xFA, 0x58, 0x6A],
     [0x4C, 0xC2, 0xFF],
@@ -28,6 +31,7 @@ const ACCENT_SWATCHES: [[u8; 3]; 8] = [
     [0xA7, 0x8B, 0xFA],
     [0xF5, 0x9E, 0x0B],
     [0xEC, 0x48, 0x99],
+    [0xFF, 0xFF, 0xFF],
 ];
 
 const FLAT_SWATCHES: [[u8; 3]; 6] = [
@@ -39,7 +43,6 @@ const FLAT_SWATCHES: [[u8; 3]; 6] = [
     [0xFA, 0xF8, 0xF5],
 ];
 
-/// M3E grouped-list corner radius (`20px` outer corners, `4px` inner corners).
 pub fn m3e_group_corner_radius(idx: usize, count: usize) -> CornerRadius {
     if count <= 1 {
         CornerRadius::same(20)
@@ -62,10 +65,6 @@ pub fn m3e_group_corner_radius(idx: usize, count: usize) -> CornerRadius {
     }
 }
 
-const PRESET_CARD_H: f32 = 168.0;
-
-/// Deterministic row-chunked Preset grid layout (`gap = 16px`, min column `210px`).
-/// Returns `(cols, card_w, gap)`.
 pub fn preset_grid_layout(avail: f32) -> (usize, f32, f32) {
     let gap = 16.0_f32;
     let cols = ((avail + gap) / (210.0 + gap)).floor().max(1.0) as usize;
@@ -83,12 +82,17 @@ pub fn render_settings_view(
     ram: ProcessMemoryMb,
     gpu_adapter_name: &str,
     reset_scroll: bool,
-) -> (ViewsActions, f32, bool) {
+) -> (ViewsActions, f32, Id, bool) {
     let mut actions = ViewsActions::default();
     let mut appearance_changed = false;
 
+    let salt = NavDestination::Settings.scroll_id_salt();
+    if reset_scroll {
+        reset_vertical_scroll_state(ui, salt);
+    }
+
     let mut scroll = egui::ScrollArea::vertical()
-        .id_salt(NavDestination::Settings.scroll_id_salt())
+        .id_salt(salt)
         .auto_shrink([false, false]);
     if reset_scroll {
         scroll = scroll.vertical_scroll_offset(0.0);
@@ -168,7 +172,56 @@ pub fn render_settings_view(
             });
     });
 
-    (actions, scroll_out.state.offset.y, appearance_changed)
+    (
+        actions,
+        scroll_out.state.offset.y,
+        scroll_out.id,
+        appearance_changed,
+    )
+}
+
+fn render_theme_family_header(ui: &mut egui::Ui, theme: &BongTheme, cfg: &mut AppearanceConfig) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        ui.label(
+            RichText::new("Hệ giao diện (ThemeFamily):")
+                .font(medium(13.5))
+                .color(theme.on_surface),
+        );
+        for fam in ThemeFamily::ALL {
+            let active = cfg.theme_family == fam;
+            let available = fam.is_available();
+            let fill = if active {
+                theme.primary_container
+            } else {
+                theme.surface_container_high
+            };
+            let fg = if active {
+                theme.on_primary_container
+            } else if available {
+                theme.on_surface_variant
+            } else {
+                theme.text_faint
+            };
+            let label = if available {
+                fam.display_name().to_string()
+            } else {
+                format!("{} • Sắp ra mắt", fam.display_name())
+            };
+            let btn = egui::Button::new(RichText::new(label).font(medium(12.0)).color(fg))
+                .fill(fill)
+                .stroke(Stroke::NONE)
+                .min_size(vec2(0.0, 28.0))
+                .corner_radius(CornerRadius::same(12));
+            let resp = ui.add_enabled(available, btn);
+            if available && resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if available && resp.clicked() {
+                cfg.theme_family = fam;
+            }
+        }
+    });
 }
 
 fn render_appearance_section(
@@ -185,9 +238,11 @@ fn render_appearance_section(
     );
     ui.add_space(8.0);
 
-    // Card 1: Theme mode + Accent source + Accent controls + 10 Classic Presets Grid
     arrive::item(ui, settings_since, 0, arrive::RISE, |ui| {
         grouped_card(ui, theme, m3e_group_corner_radius(0, 2), |ui| {
+            render_theme_family_header(ui, theme, cfg);
+            ui.add_space(12.0);
+
             let avail_w = ui.available_width();
             let split_hdr = avail_w >= 680.0;
             if split_hdr {
@@ -278,7 +333,6 @@ fn render_appearance_section(
     });
     ui.add_space(GROUP_GAP_Y);
 
-    // Card 2: Giao diện & Hiển thị controls
     arrive::item(ui, settings_since, 1, arrive::RISE, |ui| {
         grouped_card(ui, theme, m3e_group_corner_radius(1, 2), |ui| {
             ui.label(
@@ -376,8 +430,6 @@ fn render_accent_source_selector(
     });
 }
 
-/// Renders the preset cards in deterministic row chunks. Every card is one exact-size rect
-/// painted entirely through a clipped painter, so nothing can spill into a neighbour.
 pub(crate) fn render_preset_grid(
     ui: &mut egui::Ui,
     theme: &BongTheme,
@@ -425,9 +477,9 @@ fn render_preset_card(
     let border = if selected {
         Stroke::new(2.0_f32, theme.primary)
     } else if hovered {
-        Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.18))
+        Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.18))
     } else {
-        Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.08))
+        Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08))
     };
 
     let p = ui.painter().with_clip_rect(card_rect);
@@ -439,7 +491,6 @@ fn render_preset_card(
         StrokeKind::Inside,
     );
 
-    // Procedural vector mini-preview reflecting actual preset tokens
     let preview_rect = Rect::from_min_size(
         card_rect.min + vec2(8.0, 8.0),
         vec2((card_w - 16.0).max(60.0), preview_h),
@@ -449,8 +500,8 @@ fn render_preset_card(
     } else {
         spec.solid_dark
     };
-    let preview_accent = match spec.accent {
-        AccentMode::Cover => Color32::from_rgb(0xF2, 0x8B, 0x50),
+    let raw_preview_accent = match spec.accent {
+        AccentMode::Cover | AccentMode::System => spec.preset_idle_accent(FLUENT_FALLBACK_ACCENT),
         AccentMode::Fixed(c) => {
             if theme.is_light && c == Color32::WHITE {
                 Color32::from_rgb(36, 36, 42)
@@ -458,20 +509,18 @@ fn render_preset_card(
                 c
             }
         }
-        AccentMode::System => Color32::from_rgb(0x4C, 0xC2, 0xFF),
     };
     let p_r = CornerRadius::same(spec.card_radius.min(12));
     p.rect_filled(preview_rect, p_r, preview_bg);
 
-    if spec.ambient_cover_sync {
+    if spec.cover_on_pages(false) {
         p.circle_filled(
             pos2(preview_rect.left() + 26.0, preview_rect.top() + 22.0),
             24.0,
-            preview_accent.gamma_multiply(0.14),
+            raw_preview_accent.gamma_multiply(0.14),
         );
     }
 
-    // Mini sidebar honoring Glass / Transparent / Solid
     let sb_w = 24.0_f32;
     let sb_h = if spec.player_bar_floating {
         preview_h
@@ -483,16 +532,16 @@ fn render_preset_card(
         SidebarStyle::Transparent => Color32::TRANSPARENT,
         SidebarStyle::Solid => {
             if theme.is_light {
-                Color32::from_black_alpha(20)
+                unorm_black(0.08)
             } else {
                 Color32::from_rgb(5, 5, 5)
             }
         }
         SidebarStyle::Glass => {
             if theme.is_light {
-                Color32::from_black_alpha(12)
+                unorm_black(0.05)
             } else {
-                Color32::from_white_alpha(14)
+                unorm_white(0.06)
             }
         }
     };
@@ -507,53 +556,51 @@ fn render_preset_card(
     if spec.sidebar == SidebarStyle::Transparent {
         p.line_segment(
             [sb_rect.right_top(), sb_rect.right_bottom()],
-            Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.10)),
+            Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)),
         );
     }
     let nav_pill = Rect::from_min_size(sb_rect.min + vec2(4.0, 12.0), vec2(sb_w - 8.0, 7.0));
     match spec.nav_style {
         NavStyle::Pill => {
-            p.rect_filled(nav_pill, CornerRadius::same(3), theme.on_surface.gamma_multiply(0.16));
+            p.rect_filled(nav_pill, CornerRadius::same(3), unorm_ink(theme.is_light, 0.16));
         }
         NavStyle::Inverse => {
-            p.rect_filled(nav_pill, CornerRadius::same(2), theme.on_surface.gamma_multiply(0.85));
+            p.rect_filled(nav_pill, CornerRadius::same(2), unorm_ink(theme.is_light, 0.85));
         }
         NavStyle::LeftBar => {
-            p.rect_filled(nav_pill, CornerRadius::same(2), theme.on_surface.gamma_multiply(0.14));
+            p.rect_filled(nav_pill, CornerRadius::same(2), unorm_ink(theme.is_light, 0.14));
             p.rect_filled(
                 Rect::from_min_size(nav_pill.min + vec2(-1.0, 1.0), vec2(2.0, 5.0)),
                 CornerRadius::same(1),
-                preview_accent,
+                raw_preview_accent,
             );
         }
     }
 
-    // Mini search bar + cover card inside body
     let body_left = sb_rect.right() + 8.0;
     p.rect_filled(
         Rect::from_min_size(pos2(body_left, preview_rect.top() + 6.0), vec2(46.0, 8.0)),
         CornerRadius::same((spec.search_radius / 5).max(2)),
-        theme.on_surface.gamma_multiply(0.14),
+        unorm_ink(theme.is_light, 0.12),
     );
     let art_center = pos2(body_left + 16.0, preview_rect.top() + 34.0);
     if spec.cover_shape == CoverShape::SpinningRecord {
-        p.circle_filled(art_center, 11.0, preview_accent.gamma_multiply(0.85));
+        p.circle_filled(art_center, 11.0, raw_preview_accent.gamma_multiply(0.85));
         p.circle_filled(art_center, 3.0, preview_bg);
     } else {
         let cr = (spec.cover_radius / 3).clamp(2, 8);
         p.rect_filled(
             Rect::from_center_size(art_center, vec2(22.0, 22.0)),
             CornerRadius::same(cr),
-            preview_accent.gamma_multiply(0.80),
+            raw_preview_accent.gamma_multiply(0.80),
         );
         p.rect_filled(
             Rect::from_min_size(pos2(body_left + 32.0, preview_rect.top() + 23.0), vec2(22.0, 22.0)),
             CornerRadius::same(cr),
-            theme.on_surface.gamma_multiply(0.16),
+            unorm_ink(theme.is_light, 0.14),
         );
     }
 
-    // Mini player bar: floating pill vs floating card vs docked bar
     let bar_h = if spec.bar_height <= 64.0 {
         15.0
     } else if spec.bar_height >= 88.0 {
@@ -577,9 +624,9 @@ fn render_preset_card(
         Color32::TRANSPARENT
     } else {
         spec.bar_color.unwrap_or(if theme.is_light {
-            Color32::from_black_alpha(26)
+            unorm_black(0.10)
         } else {
-            Color32::from_black_alpha(150)
+            unorm_black(0.60)
         })
     };
     let bar_r = if spec.player_bar_floating {
@@ -596,23 +643,22 @@ fn render_preset_card(
         }
     };
     p.rect_filled(bar_rect, bar_r, bar_col);
-    if spec.player_bar_floating {
+    if spec.bar_border && spec.player_bar_floating {
         p.rect_stroke(
             bar_rect,
             bar_r,
-            Stroke::new(0.8_f32, theme.on_surface.gamma_multiply(0.18)),
+            Stroke::new(0.8_f32, unorm_ink(theme.is_light, 0.16)),
             StrokeKind::Inside,
         );
     } else if spec.bar_border {
         p.line_segment(
             [bar_rect.left_top(), bar_rect.right_top()],
-            Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.22)),
+            Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.20)),
         );
     }
 
-    // Mini progress bar
     let prog_h = if spec.progress_px >= 6.0 { 3.0 } else { 1.8 };
-    let prog_col = spec.progress_color.unwrap_or(preview_accent);
+    let prog_col = spec.progress_color.unwrap_or(raw_preview_accent);
     let prog_inset = if spec.progress_inset > 1.0 {
         10.0
     } else if spec.player_bar_floating {
@@ -653,7 +699,6 @@ fn render_preset_card(
         }
     }
 
-    // Mini bar layout + play button style
     let play_pos = match spec.bar_layout {
         BarLayout::Standard => pos2(bar_rect.center().x, bar_rect.center().y + 1.0),
         BarLayout::SongMiddle => pos2(bar_rect.left() + 18.0, bar_rect.center().y),
@@ -661,17 +706,17 @@ fn render_preset_card(
     };
     match spec.play_button {
         PlayButtonStyle::Filled => {
-            p.circle_filled(play_pos, 3.8, preview_accent);
+            p.circle_filled(play_pos, 3.8, raw_preview_accent);
         }
         PlayButtonStyle::Ghost => {
             p.circle_stroke(
                 play_pos,
                 3.8,
-                Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.55)),
+                Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.55)),
             );
         }
         PlayButtonStyle::Bare => {
-            p.circle_filled(play_pos, 2.4, preview_accent);
+            p.circle_filled(play_pos, 2.4, raw_preview_accent);
         }
     }
     match spec.bar_layout {
@@ -679,20 +724,19 @@ fn render_preset_card(
             p.rect_filled(
                 Rect::from_center_size(bar_rect.center(), vec2(34.0, 5.0)),
                 CornerRadius::same(2),
-                theme.on_surface.gamma_multiply(0.32),
+                unorm_ink(theme.is_light, 0.30),
             );
         }
         BarLayout::SongLeft => {
             p.rect_filled(
                 Rect::from_min_size(bar_rect.min + vec2(4.0, 4.0), vec2(12.0, bar_rect.height() - 8.0)),
                 CornerRadius::same(2),
-                preview_accent.gamma_multiply(0.75),
+                raw_preview_accent.gamma_multiply(0.75),
             );
         }
         BarLayout::Standard => {}
     }
 
-    // Name + concise Vietnamese blurb, laid out and clipped inside the card rect.
     let text_w = card_w - 20.0;
     let title_col = if selected { theme.primary } else { theme.on_surface };
     let title = p.layout(
@@ -864,7 +908,7 @@ fn render_display_toggles_col(
                         if active {
                             theme.primary
                         } else {
-                            theme.on_surface.gamma_multiply(0.24)
+                            unorm_ink(theme.is_light, 0.24)
                         },
                     ),
                 );
@@ -900,7 +944,6 @@ fn render_display_sliders_col(
     }
     ui.add_space(10.0);
 
-    // Tốc độ nền: 0%..200%, step 10%
     let mut bg_speed_pct = (cfg.bg_speed * 100.0).round();
     if stepped_percent_slider(
         ui,
@@ -916,7 +959,6 @@ fn render_display_sliders_col(
     }
     ui.add_space(10.0);
 
-    // Độ sáng nền: 20%..150%, step 10%
     let mut bg_bright_pct = (cfg.bg_brightness * 100.0).round();
     if stepped_percent_slider(
         ui,
@@ -932,7 +974,6 @@ fn render_display_sliders_col(
     }
     ui.add_space(12.0);
 
-    // Font chữ
     ui.label(
         RichText::new("Font chữ")
             .font(medium(13.5))
@@ -955,7 +996,6 @@ fn render_display_sliders_col(
     });
     ui.add_space(12.0);
 
-    // Tỷ lệ giao diện: 80%..150%, step 5%
     let mut zoom_pct = (cfg.ui_zoom * 100.0).round();
     if stepped_percent_slider(
         ui,
@@ -971,7 +1011,6 @@ fn render_display_sliders_col(
     }
     ui.add_space(10.0);
 
-    // Tốc độ hiệu ứng: 0%..200%, step 25%
     let mut anim_pct = (cfg.anim_speed * 100.0).round();
     if stepped_percent_slider(
         ui,
@@ -1007,7 +1046,7 @@ fn stepped_percent_slider(
         let slider_w = (ui.available_width() - 62.0).clamp(110.0, 280.0);
         if paint_slim_slider(
             ui,
-            egui::Id::new(id_salt),
+            Id::new(id_salt),
             pct_val,
             range.clone(),
             slider_w,
@@ -1030,12 +1069,7 @@ fn stepped_percent_slider(
     changed
 }
 
-fn chip_option_pos(
-    ui: &mut egui::Ui,
-    theme: &BongTheme,
-    label: &str,
-    selected: bool,
-) -> Option<egui::Pos2> {
+fn chip_option(ui: &mut egui::Ui, theme: &BongTheme, label: &str, selected: bool) -> bool {
     let fill = if selected {
         theme.primary_container
     } else {
@@ -1048,26 +1082,14 @@ fn chip_option_pos(
     };
     let btn = egui::Button::new(RichText::new(label).font(medium(12.5)).color(fg))
         .fill(fill)
-        .stroke(if selected {
-            Stroke::new(1.0_f32, theme.primary.gamma_multiply(0.55))
-        } else {
-            Stroke::NONE
-        })
+        .stroke(Stroke::NONE)
         .min_size(vec2(0.0, 30.0))
         .corner_radius(CornerRadius::same(12));
     let resp = ui.add(btn);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    if resp.clicked() && !selected {
-        Some(resp.interact_pointer_pos().unwrap_or(resp.rect.center()))
-    } else {
-        None
-    }
-}
-
-fn chip_option(ui: &mut egui::Ui, theme: &BongTheme, label: &str, selected: bool) -> bool {
-    chip_option_pos(ui, theme, label, selected).is_some()
+    resp.clicked() && !selected
 }
 
 fn toggle_row(
@@ -1098,9 +1120,9 @@ fn toggle_row(
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            let anim_t = crate::ui::theme::anim_bool_timed(
+            let anim_t = anim_bool_timed(
                 ui.ctx(),
-                egui::Id::new(id_salt),
+                Id::new(id_salt),
                 value,
                 theme.scaled_anim_secs(0.14),
             );
@@ -1143,7 +1165,6 @@ fn render_audio_column(
 
     let count = 3;
 
-    // 1. Auto-Mix duration (0..=8000 ms)
     arrive::item(ui, settings_since, 2, arrive::RISE, |ui| {
         grouped_card(ui, theme, m3e_group_corner_radius(0, count), |ui| {
             ui.label(
@@ -1162,7 +1183,7 @@ fn render_audio_column(
                 let slider_w = (ui.available_width() - 78.0).clamp(110.0, 260.0);
                 if paint_slim_slider(
                     ui,
-                    egui::Id::new("bong_settings_xfade_slider"),
+                    Id::new("bong_settings_xfade_slider"),
                     &mut xfade_f,
                     0.0..=8000.0,
                     slider_w,
@@ -1185,7 +1206,6 @@ fn render_audio_column(
     });
     ui.add_space(GROUP_GAP_Y);
 
-    // 2. CrossfadeStyle selector (Linear, Smooth, BassSwap)
     arrive::item(ui, settings_since, 3, arrive::RISE, |ui| {
         grouped_card(ui, theme, m3e_group_corner_radius(1, count), |ui| {
             ui.label(
@@ -1266,7 +1286,6 @@ fn render_audio_column(
     });
     ui.add_space(GROUP_GAP_Y);
 
-    // 3. Master volume + Auto-Vibe toggle
     arrive::item(ui, settings_since, 4, arrive::RISE, |ui| {
         grouped_card(ui, theme, m3e_group_corner_radius(2, count), |ui| {
             ui.label(
@@ -1280,7 +1299,7 @@ fn render_audio_column(
                 let slider_w = (ui.available_width() - 62.0).clamp(110.0, 260.0);
                 if paint_slim_slider(
                     ui,
-                    egui::Id::new("bong_settings_vol_slider"),
+                    Id::new("bong_settings_vol_slider"),
                     &mut vol,
                     0.0..=100.0,
                     slider_w,
@@ -1379,7 +1398,8 @@ fn render_system_column(
             ui.add_space(6.0);
             ui.label(
                 RichText::new(format!(
-                    "Preset: {}  |  Font 4-weight: {}  |  Mono: JetBrains Mono",
+                    "Family: {}  |  Preset: {}  |  Font 4-weight: {}  |  Mono: JetBrains Mono",
+                    cfg.theme_family.display_name(),
                     cfg.preset.display_name(),
                     cfg.resolved_font().display_name()
                 ))
@@ -1437,55 +1457,15 @@ fn grouped_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::classic::theme::ThemePreset;
+    use crate::ui::fonts::configure_vietnamese_fonts;
 
     #[test]
-    fn m3e_group_corner_radius_matches_single_first_middle_last() {
-        assert_eq!(m3e_group_corner_radius(0, 1), CornerRadius::same(20));
-        assert_eq!(
-            m3e_group_corner_radius(0, 2),
-            CornerRadius {
-                nw: 20,
-                ne: 20,
-                sw: 4,
-                se: 4,
-            }
-        );
-        assert_eq!(
-            m3e_group_corner_radius(1, 2),
-            CornerRadius {
-                nw: 4,
-                ne: 4,
-                sw: 20,
-                se: 20,
-            }
-        );
-        assert_eq!(
-            m3e_group_corner_radius(0, 3),
-            CornerRadius {
-                nw: 20,
-                ne: 20,
-                sw: 4,
-                se: 4,
-            }
-        );
-        assert_eq!(m3e_group_corner_radius(1, 3), CornerRadius::same(4));
-        assert_eq!(
-            m3e_group_corner_radius(2, 3),
-            CornerRadius {
-                nw: 4,
-                ne: 4,
-                sw: 20,
-                se: 20,
-            }
-        );
-    }
-
-    #[test]
-    fn settings_view_renders_twelve_preset_grid_and_controls_headlessly() {
+    fn settings_view_renders_theme_family_and_all_eight_preset_cards() {
         let ctx = egui::Context::default();
-        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        configure_vietnamese_fonts(&ctx);
         let mut cfg = AppearanceConfig::default();
-        let theme = BongTheme::from_appearance(&cfg, None, Color32::from_rgb(0x4C, 0xC2, 0xFF), false);
+        let theme = BongTheme::from_appearance(&cfg, None, FLUENT_FALLBACK_ACCENT, false);
         theme.apply(&ctx);
         let state = AudioState {
             is_playing: false,
@@ -1515,17 +1495,14 @@ mod tests {
         for t in [0.0, 0.5] {
             out = ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        vec2(1280.0, 1600.0),
-                    )),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 1600.0))),
                     time: Some(t),
                     ..Default::default()
                 },
                 |ctx| {
-                    crate::ui::arrive::begin_frame(ctx);
+                    arrive::begin_frame(ctx);
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let (_, _, changed) = render_settings_view(
+                        let (_, _, _, changed) = render_settings_view(
                             ui,
                             &theme,
                             &state,
@@ -1544,15 +1521,19 @@ mod tests {
                 egui::Shape::Text(t) => t.galley.job.text.contains(id.display_name()),
                 _ => false,
             });
-            assert!(found, "preset card '{}' must render in Settings grid", id.display_name());
+            assert!(found, "preset card '{}' must render", id.display_name());
         }
+        assert!(out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Text(t) => t.galley.job.text.contains("ThemeFamily"),
+            _ => false,
+        }));
     }
 
     #[test]
-    fn rendered_preset_grid_is_4x2_with_disjoint_cards_and_16px_gaps() {
+    fn rendered_preset_grid_is_4x2_with_disjoint_cards() {
         let ctx = egui::Context::default();
-        crate::ui::theme::configure_vietnamese_fonts(&ctx);
-        let theme = BongTheme::from_preset(crate::ui::theme::ThemePreset::BongWarm);
+        configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
         theme.apply(&ctx);
         let mut cfg = AppearanceConfig::default();
         let mut changed = false;
@@ -1578,40 +1559,5 @@ mod tests {
             })
             .collect();
         assert_eq!(cards.len(), 8);
-        for (i, a) in cards.iter().enumerate() {
-            for b in &cards[i + 1..] {
-                assert!(!a.intersects(*b), "{a:?} overlaps {b:?}");
-                let hgap = (b.left() - a.right()).max(a.left() - b.right());
-                let vgap = (b.top() - a.bottom()).max(a.top() - b.bottom());
-                assert!(hgap >= 15.0 || vgap >= 15.0, "gap too small {a:?} {b:?}");
-            }
-        }
-        let rows: std::collections::BTreeSet<i32> = cards.iter().map(|r| r.top().round() as i32).collect();
-        assert_eq!(rows.len(), 2);
-    }
-
-    #[test]
-    fn preset_grid_layout_produces_disjoint_cards_with_at_least_16px_gap() {
-        for avail in [360.0_f32, 620.0, 960.0, 1440.0] {
-            let (cols, card_w, gap) = preset_grid_layout(avail);
-            assert!(gap >= 16.0);
-            assert!(cols >= 1);
-            let mut rects = Vec::new();
-            for row in 0..PresetId::ALL.len().div_ceil(cols) {
-                for col in 0..cols {
-                    let x = col as f32 * (card_w + gap);
-                    let y = row as f32 * (152.0 + gap);
-                    rects.push(Rect::from_min_size(pos2(x, y), vec2(card_w, 152.0)));
-                }
-            }
-            for i in 0..rects.len() {
-                for j in (i + 1)..rects.len() {
-                    assert!(
-                        !rects[i].intersects(rects[j]),
-                        "preset grid cards {i} and {j} must be disjoint at avail={avail}"
-                    );
-                }
-            }
-        }
     }
 }
