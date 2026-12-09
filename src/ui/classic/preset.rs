@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use egui::Color32;
 use serde::{Deserialize, Serialize};
@@ -17,12 +18,54 @@ const fn default_queue_drawer_width() -> f32 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassSpec {
+    pub blur_px: f32,
+    pub saturate: f32,
+    pub contrast: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrostedGlassRequest {
+    pub rect: egui::Rect,
+    pub corner_radius: f32,
+    pub blur_px: f32,
+    pub saturate: f32,
+    pub contrast: f32,
+    pub opacity: f32,
+}
+
+pub fn paint_frosted_glass(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    corner_radius: f32,
+    glass: GlassSpec,
+    opacity: f32,
+) {
+    let op = opacity.clamp(0.0, 1.0);
+    if op <= 0.005 || rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return;
+    }
+    painter.add(egui::Shape::Callback(egui::PaintCallback {
+        rect,
+        callback: Arc::new(FrostedGlassRequest {
+            rect,
+            corner_radius: corner_radius.max(0.0),
+            blur_px: glass.blur_px.max(0.0),
+            saturate: glass.saturate.max(0.0),
+            contrast: glass.contrast.max(0.0),
+            opacity: op,
+        }),
+    }));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RowLook {
     pub height: f32,
     pub radius: u8,
     pub hover_alpha: f32,
     pub current_alpha: f32,
     pub current_bar_px: f32,
+    pub hover_scale: f32,
     pub accent_playing_title: bool,
 }
 
@@ -33,6 +76,7 @@ impl RowLook {
         hover_alpha: 0.07,
         current_alpha: 0.07,
         current_bar_px: 0.0,
+        hover_scale: 1.0,
         accent_playing_title: false,
     };
 }
@@ -139,6 +183,16 @@ impl PresetId {
                 bar_color: Some(Color32::from_rgb(0x1E, 0x1E, 0x1E)),
                 bar_alpha: 0.85,
                 bar_alpha_np: Some(0.85),
+                top_bar_glass: Some(GlassSpec {
+                    blur_px: 10.0,
+                    saturate: 2.0,
+                    contrast: 1.0,
+                }),
+                bar_glass: Some(GlassSpec {
+                    blur_px: 25.0,
+                    saturate: 1.5,
+                    contrast: 1.0,
+                }),
                 menu_color: Some(Color32::from_rgb(0x0A, 0x0A, 0x0A)),
                 bar_layout: BarLayout::SongMiddle,
                 progress_placement: ProgressPlacement::BottomEdge,
@@ -174,6 +228,7 @@ impl PresetId {
                     hover_alpha: 0.06,
                     current_alpha: 0.06,
                     current_bar_px: 0.0,
+                    hover_scale: 1.0,
                     accent_playing_title: true,
                 },
                 queue_look: QueueLook {
@@ -193,8 +248,13 @@ impl PresetId {
                 bar_radius: 6,
                 bar_margin: [16.0, 8.0],
                 bar_color: Some(Color32::from_rgb(0x05, 0x05, 0x05)),
-                bar_alpha: 0.94,
+                bar_alpha: 0.70,
                 bar_alpha_np: Some(0.25),
+                bar_glass: Some(GlassSpec {
+                    blur_px: 16.0,
+                    saturate: 1.0,
+                    contrast: 1.0,
+                }),
                 bar_np_no_edge: true,
                 menu_color: Some(Color32::from_rgb(0x10, 0x10, 0x10)),
                 page_bg: PageBg::Solid,
@@ -216,9 +276,10 @@ impl PresetId {
                 row_look: RowLook {
                     height: 64.0,
                     radius: 6,
-                    hover_alpha: 0.08,
-                    current_alpha: 0.09,
+                    hover_alpha: 0.10,
+                    current_alpha: 0.10,
                     current_bar_px: 4.0,
+                    hover_scale: 1.02,
                     accent_playing_title: false,
                 },
                 queue_look: QueueLook {
@@ -239,6 +300,16 @@ impl PresetId {
                 bar_alpha: 0.35,
                 bar_border: true,
                 top_bar_band: Some([0.35, 64.0]),
+                top_bar_glass: Some(GlassSpec {
+                    blur_px: 18.0,
+                    saturate: 1.6,
+                    contrast: 1.0,
+                }),
+                bar_glass: Some(GlassSpec {
+                    blur_px: 18.0,
+                    saturate: 1.6,
+                    contrast: 1.0,
+                }),
                 cover_controls: true,
                 cover_progress: true,
                 cover_buttons: [46.0, 0.0, 1.1],
@@ -247,7 +318,7 @@ impl PresetId {
                 progress_color: Some(Color32::WHITE),
                 sidebar: SidebarStyle::Glass,
                 sidebar_alpha: Some(0.35),
-                bg_saturation: 2.6,
+                bg_saturation: 3.0,
                 page_dim: 0.65,
                 np_dim: 0.65,
                 title_align: TitleAlign::Center,
@@ -280,6 +351,16 @@ impl PresetId {
                 np_dim: 0.64,
                 bar_color: Some(Color32::from_rgb(0x0E, 0x0E, 0x12)),
                 bar_alpha: 0.86,
+                top_bar_glass: Some(GlassSpec {
+                    blur_px: 10.0,
+                    saturate: 1.0,
+                    contrast: 1.0,
+                }),
+                bar_glass: Some(GlassSpec {
+                    blur_px: 28.0,
+                    saturate: 1.5,
+                    contrast: 1.0,
+                }),
                 menu_color: Some(Color32::from_rgb(0x0E, 0x0E, 0x12)),
                 bar_layout: BarLayout::Standard,
                 progress_placement: ProgressPlacement::BottomEdge,
@@ -303,6 +384,7 @@ impl PresetId {
                 title_px: 28.0,
                 artist_px: 14.0,
                 bar_height: 80.0,
+                bar_alpha: 1.0,
                 bar_border: true,
                 sidebar: SidebarStyle::Transparent,
                 nav_style: NavStyle::LeftBar,
@@ -319,6 +401,7 @@ impl PresetId {
                     hover_alpha: 0.06,
                     current_alpha: 0.06,
                     current_bar_px: 3.0,
+                    hover_scale: 1.0,
                     accent_playing_title: false,
                 },
                 crossfade_secs: 0.85,
@@ -421,6 +504,8 @@ pub struct ClassicPreset {
     pub bar_alpha: f32,
     pub bar_color: Option<Color32>,
     pub bar_alpha_np: Option<f32>,
+    pub top_bar_glass: Option<GlassSpec>,
+    pub bar_glass: Option<GlassSpec>,
     pub menu_color: Option<Color32>,
     pub bar_layout: BarLayout,
     pub bar_border: bool,
@@ -516,6 +601,8 @@ impl ClassicPreset {
             bar_alpha: 0.55,
             bar_color: None,
             bar_alpha_np: None,
+            top_bar_glass: None,
+            bar_glass: None,
             menu_color: None,
             bar_layout: BarLayout::Standard,
             bar_border: false,
@@ -880,6 +967,8 @@ mod tests {
         assert_eq!(amr.play_scale, 1.1);
         assert_eq!(amr.font, UiFontFamily::Inter);
         assert!(amr.row_look.accent_playing_title);
+        assert!(amr.top_bar_glass.is_some());
+        assert!(amr.bar_glass.is_some());
         assert_eq!(amr.queue_look.thumb_radius, 5);
         assert_eq!(amr.preset_idle_accent(FLUENT_FALLBACK_ACCENT), YTM_IDLE_ACCENT);
 
@@ -890,13 +979,17 @@ mod tests {
         assert_eq!(bytm.bar_layout, BarLayout::SongLeft);
         assert_eq!(bytm.progress_placement, ProgressPlacement::AboveTransport);
         assert_eq!(bytm.nav_style, NavStyle::Inverse);
-        assert_eq!(bytm.bar_alpha, 0.94);
+        assert_eq!(bytm.bar_alpha, 0.70);
         assert_eq!(bytm.bar_alpha_np, Some(0.25));
+        assert!(bytm.bar_glass.is_some());
         assert!(bytm.cover_controls);
         assert_eq!(bytm.cover_buttons, [42.0, 0.5, 1.2]);
         assert!(bytm.cover_play_bare);
         assert_eq!(bytm.row_look.height, 64.0);
+        assert_eq!(bytm.row_look.hover_alpha, 0.10);
+        assert_eq!(bytm.row_look.current_alpha, 0.10);
         assert_eq!(bytm.row_look.current_bar_px, 4.0);
+        assert_eq!(bytm.row_look.hover_scale, 1.02);
         assert_eq!(bytm.queue_look.side_pad, 12.0);
         assert_eq!(bytm.accent, AccentMode::Fixed(Color32::WHITE));
         assert_eq!(bytm.font, UiFontFamily::Inter);
@@ -906,6 +999,8 @@ mod tests {
         assert_eq!(clarity.play_button, PlayButtonStyle::Bare);
         assert_eq!(clarity.bar_height, 92.0);
         assert_eq!(clarity.bar_margin, [16.0, 5.0]);
+        assert!(clarity.top_bar_glass.is_some());
+        assert!(clarity.bar_glass.is_some());
         assert_eq!(clarity.progress_color, Some(Color32::WHITE));
         assert_eq!(
             clarity.accent,
@@ -917,6 +1012,9 @@ mod tests {
         let spicy = PresetId::Spicy.spec();
         assert!(spicy.bar_border);
         assert_eq!(spicy.top_bar_band, Some([0.35, 64.0]));
+        assert!(spicy.top_bar_glass.is_some());
+        assert!(spicy.bar_glass.is_some());
+        assert_eq!(spicy.bg_saturation, 3.0);
         assert!(spicy.cover_controls);
         assert!(spicy.cover_progress);
         assert_eq!(spicy.cover_buttons, [46.0, 0.0, 1.1]);
@@ -932,6 +1030,9 @@ mod tests {
 
         let fluent = PresetId::Fluent.spec();
         assert_eq!(fluent.nav_style, NavStyle::LeftBar);
+        assert_eq!(fluent.bar_alpha, 1.0);
+        assert!(fluent.top_bar_glass.is_none());
+        assert!(fluent.bar_glass.is_none());
         assert_eq!(fluent.row_look.current_bar_px, 3.0);
         assert_eq!(fluent.solid_dark, Color32::from_rgb(0x20, 0x20, 0x20));
         assert_eq!(fluent.solid_light, Color32::from_rgb(0xF3, 0xF3, 0xF3));

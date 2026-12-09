@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use egui::{FontData, FontDefinitions, FontFamily, FontId};
 use serde::{Deserialize, Serialize};
@@ -101,6 +101,51 @@ fn load_windows_segoe_fonts() -> [Option<Vec<u8>>; 4] {
 #[cfg(not(windows))]
 fn load_windows_segoe_fonts() -> [Option<Vec<u8>>; 4] {
     [None, None, None, None]
+}
+
+#[cfg(windows)]
+fn load_windows_fallback_fonts_uncached() -> Vec<(String, Arc<FontData>)> {
+    let fonts_dir = std::env::var_os("SystemRoot")
+        .map(|r| std::path::PathBuf::from(r).join("Fonts"))
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\Fonts"));
+    let read_opt = |name: &str| {
+        let p = fonts_dir.join(name);
+        if p.exists() {
+            std::fs::read(p).ok()
+        } else {
+            None
+        }
+    };
+
+    let mut out = Vec::new();
+    for (key, file) in [
+        ("sys_segoeui", "segoeui.ttf"),
+        ("sys_seguisym", "seguisym.ttf"),
+        ("sys_seguiemj", "seguiemj.ttf"),
+    ] {
+        if let Some(bytes) = read_opt(file) {
+            out.push((key.to_owned(), Arc::new(FontData::from_owned(bytes))));
+        }
+    }
+    for cjk_file in ["YuGothR.ttc", "meiryo.ttc", "msyh.ttc", "malgun.ttf"] {
+        if let Some(bytes) = read_opt(cjk_file) {
+            let mut fd = FontData::from_owned(bytes);
+            fd.index = 0;
+            out.push(("sys_cjk".to_owned(), Arc::new(fd)));
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn load_windows_fallback_fonts_uncached() -> Vec<(String, Arc<FontData>)> {
+    Vec::new()
+}
+
+fn load_windows_fallback_fonts() -> &'static [(String, Arc<FontData>)] {
+    static FALLBACKS: OnceLock<Vec<(String, Arc<FontData>)>> = OnceLock::new();
+    FALLBACKS.get_or_init(load_windows_fallback_fonts_uncached)
 }
 
 /// Builds 5-weight Vietnamese-safe `FontDefinitions` (`Proportional` 400, `"light"` 300,
@@ -303,6 +348,32 @@ pub fn build_font_definitions(family: UiFontFamily, all_bold: bool) -> FontDefin
             .insert(FontFamily::Monospace, vec![mono_key, inter_regular]);
     }
 
+    // Append Windows system Unicode/symbol/emoji/CJK fallbacks strictly at the END of every
+    // text family so Inter / Segoe UI remain primary for Latin & Vietnamese glyphs.
+    let fallbacks = load_windows_fallback_fonts();
+    if !fallbacks.is_empty() {
+        let mut fallback_keys = Vec::with_capacity(fallbacks.len());
+        for (key, data) in fallbacks {
+            fonts.font_data.insert(key.clone(), Arc::clone(data));
+            fallback_keys.push(key.clone());
+        }
+        for fam in [
+            FontFamily::Proportional,
+            FontFamily::Name("regular".into()),
+            FontFamily::Name("light".into()),
+            FontFamily::Name("medium".into()),
+            FontFamily::Name("semibold".into()),
+            FontFamily::Name("bold".into()),
+            FontFamily::Name("display".into()),
+            FontFamily::Name("extrabold".into()),
+            FontFamily::Monospace,
+        ] {
+            if let Some(chain) = fonts.families.get_mut(&fam) {
+                chain.extend(fallback_keys.iter().cloned());
+            }
+        }
+    }
+
     fonts
 }
 
@@ -354,7 +425,8 @@ mod tests {
                     list.iter().any(|k| k.starts_with("inter_")),
                     "{fam} must include an inter_* Vietnamese fallback"
                 );
-                assert_eq!(list.last().map(String::as_str), Some("inter_regular"));
+                let last_non_sys = list.iter().rfind(|k| !k.starts_with("sys_")).map(String::as_str);
+                assert_eq!(last_non_sys, Some("inter_regular"));
             }
             if family == UiFontFamily::Inter {
                 assert_eq!(
@@ -363,11 +435,17 @@ mod tests {
                 );
             }
             assert!(defs.families.contains_key(&FontFamily::Monospace));
-            if family != UiFontFamily::SegoeUi {
-                assert!(defs
-                    .font_data
-                    .values()
-                    .all(|d| matches!(d.font, std::borrow::Cow::Borrowed(_))));
+            for (k, d) in &defs.font_data {
+                if k.starts_with("inter_")
+                    || k.starts_with("pjs_")
+                    || k == "bong_mono"
+                    || k == "lucide"
+                {
+                    assert!(
+                        matches!(d.font, std::borrow::Cow::Borrowed(_)),
+                        "bundled font {k} must stay borrowed"
+                    );
+                }
             }
         }
 
@@ -420,5 +498,74 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn windows_system_fallback_fonts_append_strictly_after_primary_and_inter_chains() {
+        let expected_sys: Vec<String> = load_windows_fallback_fonts()
+            .iter()
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        for family in [
+            UiFontFamily::Inter,
+            UiFontFamily::PlusJakartaSans,
+            UiFontFamily::SegoeUi,
+        ] {
+            for all_bold in [false, true] {
+                let defs = build_font_definitions(family, all_bold);
+                assert_eq!(
+                    defs.families[&FontFamily::Name("icons".into())],
+                    vec!["lucide".to_owned()],
+                    "icons family must remain pure Lucide"
+                );
+
+                for fam in [
+                    FontFamily::Proportional,
+                    FontFamily::Name("regular".into()),
+                    FontFamily::Name("light".into()),
+                    FontFamily::Name("medium".into()),
+                    FontFamily::Name("semibold".into()),
+                    FontFamily::Name("bold".into()),
+                    FontFamily::Name("display".into()),
+                    FontFamily::Name("extrabold".into()),
+                    FontFamily::Monospace,
+                ] {
+                    let chain = defs.families.get(&fam).expect("text family present");
+                    let inter_idx = chain
+                        .iter()
+                        .rposition(|k| k == "inter_regular")
+                        .expect("inter_regular present");
+                    let first_sys_idx = chain.iter().position(|k| k.starts_with("sys_"));
+                    if !expected_sys.is_empty() {
+                        let sys_start = first_sys_idx.expect("sys_* fallbacks appended");
+                        assert!(
+                            sys_start > inter_idx,
+                            "{family:?} all_bold={all_bold} {fam:?}: sys fallbacks must appear strictly after inter_regular"
+                        );
+                        assert_eq!(&chain[sys_start..], expected_sys.as_slice());
+                    } else {
+                        assert_eq!(first_sys_idx, None);
+                    }
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx, UiFontFamily::Inter, false);
+            let _ = ctx.run(Default::default(), |ctx| {
+                ctx.fonts(|f| {
+                    for ch in ['★', '𝐀', '🎵', '日'] {
+                        assert!(
+                            f.has_glyph(&regular(14.0), ch),
+                            "fallback chain missing glyph '{ch}' (U+{:04X})",
+                            ch as u32
+                        );
+                    }
+                });
+            });
+        }
     }
 }

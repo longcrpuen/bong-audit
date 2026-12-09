@@ -8,13 +8,13 @@ use winit::window::ResizeDirection;
 
 use crate::ui::classic::backdrop::{BackdropFrame, CoverBackdrop, drift_uv, paint_backdrop_frame};
 use crate::ui::classic::icons;
-use crate::ui::classic::preset::{NavStyle, SidebarStyle};
+use crate::ui::classic::preset::{NavStyle, SidebarStyle, paint_frosted_glass};
 use crate::ui::classic::search_bar::{SEARCH_PILL_MIN_WIDTH, render_search_bar};
 use crate::ui::classic::theme::{BongTheme, ThemePreset};
 use crate::ui::classic::vector::{self, IconKey};
 use crate::ui::color::{
     anim_bool_timed, attenuate_wash_color, hct_tone_color, lerp_color, rgb_to_hct, unorm_black,
-    unorm_ink, unorm_white,
+    unorm_ink, unorm_tint, unorm_white,
 };
 use crate::ui::state::{MascotSlots, NavDestination, SearchBarAction, SearchBarState, WindowActions};
 use crate::ui::window_frame::handle_drag_response;
@@ -217,6 +217,11 @@ pub fn render_floating_search_header(
                     handle_drag_response(&drag_left, actions);
                 }
 
+                if theme.glass_on {
+                    if let Some(glass) = theme.classic.top_bar_glass {
+                        paint_frosted_glass(ui.painter(), cap_rect, cap_radius, glass, 1.0);
+                    }
+                }
                 let cap_fill = if theme.is_light {
                     unorm_white(cap_alpha)
                 } else {
@@ -1103,6 +1108,11 @@ pub fn paint_page_top_fade(
             panel_rect.left_top(),
             pos2(panel_rect.right(), panel_rect.top() + band_h),
         );
+        if theme.glass_on {
+            if let Some(glass) = theme.classic.top_bar_glass {
+                paint_frosted_glass(painter, grad_rect, 0.0, glass, on);
+            }
+        }
         painter.add(egui::Shape::mesh(smooth_vgradient(
             grad_rect,
             top_col,
@@ -1114,6 +1124,11 @@ pub fn paint_page_top_fade(
             panel_rect.left_top(),
             pos2(panel_rect.right(), panel_rect.top() + TOP_BAR_HEIGHT),
         );
+        if theme.glass_on {
+            if let Some(glass) = theme.classic.top_bar_glass {
+                paint_frosted_glass(painter, top_band, 0.0, glass, on);
+            }
+        }
         painter.rect_filled(top_band, CornerRadius::ZERO, fade_col);
         let grad_band = Rect::from_min_max(
             pos2(panel_rect.left(), panel_rect.top() + TOP_BAR_HEIGHT),
@@ -1175,12 +1190,12 @@ pub fn top_fade_color(theme: &BongTheme) -> Color32 {
     if theme.preset == ThemePreset::LinuxRice {
         theme.central_panel_fill()
     } else if theme.is_light {
-        Color32::from_rgba_unmultiplied(theme.surface.r(), theme.surface.g(), theme.surface.b(), 220)
+        unorm_tint(theme.surface, 220.0 / 255.0)
     } else if theme.flat_bg {
         let base = theme.flat_color.unwrap_or(theme.surface);
-        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 220)
+        unorm_tint(base, 220.0 / 255.0)
     } else {
-        Color32::from_rgba_unmultiplied(theme.surface.r(), theme.surface.g(), theme.surface.b(), 215)
+        unorm_tint(theme.surface, 215.0 / 255.0)
     }
 }
 
@@ -1268,6 +1283,7 @@ pub fn paint_ambient_backdrop_ex(
     ctx: &egui::Context,
     theme: &BongTheme,
     cover_accent: Option<Color32>,
+    raw_cover_accent: Option<Color32>,
     drift_phase: f32,
     cover_url: Option<&str>,
     small: Option<&egui::ColorImage>,
@@ -1293,6 +1309,7 @@ pub fn paint_ambient_backdrop_ex(
         wants_cover,
         cover_url,
         small,
+        raw_cover_accent,
         theme.classic.resolved_page_saturation(),
         theme.dim_bright,
         base_surface,

@@ -11,10 +11,12 @@ use egui::{
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::icons::{self, HeartAction, VolumeIconLevel};
-use crate::ui::classic::preset::{BarLayout, ClassicPreset, PlayButtonStyle, ProgressPlacement};
+use crate::ui::classic::preset::{
+    BarLayout, ClassicPreset, PlayButtonStyle, ProgressPlacement, paint_frosted_glass,
+};
 use crate::ui::classic::theme::{BongTheme, ThemePreset};
 use crate::ui::classic::widgets::paint_artwork_thumb;
-use crate::ui::color::{anim_bool_timed, unorm_ink, unorm_white};
+use crate::ui::color::{anim_bool_timed, unorm_ink, unorm_tint, unorm_white};
 use crate::ui::state::{MascotSlots, PlayerBarActions, SeekLatchState, format_duration_ms};
 
 pub const PLAYER_BAR_HEIGHT: f32 = 72.0;
@@ -108,11 +110,31 @@ pub fn compute_floating_bar_rect(screen: Rect, classic: &ClassicPreset) -> Rect 
     Rect::from_min_size(pos2(left, bottom - bar_h), vec2(pill_w, bar_h))
 }
 
+/// Computes seek hover tooltip pill bounds positioned cleanly above `track_rect` and `avoid_rect`
+/// so it never collides with `ProgressPlacement::AboveTransport` elapsed/total time text.
+pub fn seek_tooltip_rect(
+    screen: Rect,
+    track_rect: Rect,
+    avoid_rect: Option<Rect>,
+    pointer_x: f32,
+    pill_size: egui::Vec2,
+) -> Rect {
+    let tip_x = pointer_x.clamp(
+        screen.left() + pill_size.x * 0.5 + 4.0,
+        (screen.right() - pill_size.x * 0.5 - 4.0).max(screen.left()),
+    );
+    let anchor_top = avoid_rect.map_or(track_rect.top(), |r| track_rect.top().min(r.top()));
+    let tip_y = (anchor_top - pill_size.y * 0.5 - 6.0)
+        .max(screen.top() + pill_size.y * 0.5 + 2.0);
+    Rect::from_center_size(pos2(tip_x, tip_y), pill_size)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_seek_interaction(
     ui: &mut egui::Ui,
     seek_id: Id,
     hit_rect: Rect,
+    avoid_rect: Option<Rect>,
     left: f32,
     right: f32,
     has_track: bool,
@@ -264,13 +286,7 @@ fn step_seek_interaction(
             let galley = tip_painter.layout_no_wrap(tip_text, font, theme.on_surface);
             let pill_size = galley.size() + vec2(10.0, 4.0);
             let screen = ui.ctx().screen_rect();
-            let tip_x = hx.clamp(
-                screen.left() + pill_size.x * 0.5 + 4.0,
-                (screen.right() - pill_size.x * 0.5 - 4.0).max(screen.left()),
-            );
-            let tip_y = (track_rect.top() - pill_size.y * 0.5 - 6.0)
-                .max(screen.top() + pill_size.y * 0.5 + 2.0);
-            let pill_rect = Rect::from_center_size(pos2(tip_x, tip_y), pill_size);
+            let pill_rect = seek_tooltip_rect(screen, track_rect, avoid_rect, hx, pill_size);
             tip_painter.rect_filled(
                 pill_rect,
                 CornerRadius::same(6),
@@ -315,6 +331,7 @@ pub fn step_top_edge_seek_bar(
         ui,
         seek_id,
         hit_rect,
+        None,
         left,
         right,
         has_track,
@@ -347,9 +364,11 @@ pub fn step_top_edge_seek_bar(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_inline_pill_seek_bar(
     ui: &mut egui::Ui,
     slot_rect: Rect,
+    avoid_rect: Option<Rect>,
     has_track: bool,
     state: &AudioState,
     latch: &mut SeekLatchState,
@@ -368,6 +387,7 @@ fn step_inline_pill_seek_bar(
         ui,
         seek_id,
         hit_rect,
+        avoid_rect,
         left,
         right,
         has_track,
@@ -418,24 +438,21 @@ pub fn player_bar_fill(theme: &BongTheme, np_t: f32) -> Color32 {
     } else {
         Color32::BLACK
     });
-    let base_a = match theme.classic.bar_alpha_np {
+    let eff_alpha = match theme.classic.bar_alpha_np {
         Some(np_alpha) => {
             let t = np_t.clamp(0.0, 1.0);
             (theme.classic.bar_alpha + (np_alpha - theme.classic.bar_alpha) * t).clamp(0.0, 1.0)
-                * 255.0
         }
-        None => theme.classic.bar_alpha.clamp(0.0, 1.0) * 255.0,
+        None => theme.classic.bar_alpha.clamp(0.0, 1.0),
     };
-    let a = if base_a <= 1.0 {
-        0
+    let final_alpha = if eff_alpha <= 1.0 / 255.0 {
+        0.0
     } else if theme.classic.bar_alpha_np.is_some() {
-        base_a.round() as u8
+        eff_alpha
     } else {
-        (base_a - 25.0 * np_t.clamp(0.0, 1.0))
-            .clamp(0.0, 255.0)
-            .round() as u8
+        (eff_alpha - (25.0 / 255.0) * np_t.clamp(0.0, 1.0)).clamp(0.0, 1.0)
     };
-    Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a)
+    unorm_tint(base, final_alpha)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -497,6 +514,22 @@ pub fn render_player_bar(
                     color: Color32::from_black_alpha((alpha * a * k * 255.0).round() as u8),
                 }
                 .as_shape(bar_rect, bar_rounding),
+            );
+        }
+    }
+    if theme.glass_on {
+        if let Some(glass) = theme.classic.bar_glass {
+            let glass_op = if theme.classic.bar_alpha_np.is_some() {
+                1.0 - 0.35 * np_t.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            paint_frosted_glass(
+                ui.painter(),
+                bar_rect,
+                f32::from(bar_rounding.nw),
+                glass,
+                glass_op,
             );
         }
     }
@@ -726,8 +759,16 @@ pub fn render_player_bar(
                 center_rect,
                 theme.classic.inline_progress_frac,
             );
-            let (inline_ms, seek_commit, seek_preview) =
-                step_inline_pill_seek_bar(ui, seek_slot, has_track, state, latch, theme, now);
+            let (inline_ms, seek_commit, seek_preview) = step_inline_pill_seek_bar(
+                ui,
+                seek_slot,
+                Some(time_rect),
+                has_track,
+                state,
+                latch,
+                theme,
+                now,
+            );
             actions.seek_commit_ms = seek_commit;
             actions.seek_preview_ms = seek_preview;
 
@@ -812,7 +853,7 @@ fn render_track_info_zone(
         };
         let p = ui.painter();
         let tw = p
-            .layout_no_wrap(t.to_owned(), theme.ui_font(13.5), theme.on_surface)
+            .layout_no_wrap(t.to_owned(), theme.semibold(13.5), theme.on_surface)
             .size()
             .x
             .min(280.0);
@@ -911,7 +952,7 @@ fn render_track_info_zone(
 
     let mut title_job = egui::text::LayoutJob::simple_singleline(
         title_text.to_owned(),
-        theme.ui_font(13.5),
+        theme.semibold(13.5),
         title_color,
     );
     title_job.wrap = egui::text::TextWrapping {
@@ -1630,7 +1671,7 @@ mod tests {
             false,
         );
         assert!(bar_edge(&bytm, true).1);
-        assert_eq!(player_bar_fill(&bytm, 0.0).a(), (0.94_f32 * 255.0).round() as u8);
+        assert_eq!(player_bar_fill(&bytm, 0.0).a(), (0.70_f32 * 255.0).round() as u8);
         assert_eq!(player_bar_fill(&bytm, 1.0).a(), (0.25_f32 * 255.0).round() as u8);
 
         let spicy = BongTheme::from_appearance(
@@ -1973,6 +2014,88 @@ mod tests {
                 _ => false,
             });
             assert!(has_triangle, "{preset:?} paused state must draw 3-point play triangle");
+        }
+    }
+
+    #[test]
+    fn better_ytm_seek_tooltip_clears_above_transport_time_label_and_glass_callbacks_emit() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let bar_rect = compute_floating_bar_rect(screen, &PresetId::BetterYtm.spec());
+        let center_rect = Rect::from_min_max(
+            pos2(bar_rect.center().x - 160.0, bar_rect.top() + 2.0),
+            pos2(bar_rect.center().x + 160.0, bar_rect.bottom() - 2.0),
+        );
+        let (time_rect, seek_slot) = inline_center_stack(bar_rect.width(), center_rect, 0.20);
+        let tip_rect = seek_tooltip_rect(
+            screen,
+            seek_slot,
+            Some(time_rect),
+            seek_slot.center().x,
+            vec2(46.0, 18.0),
+        );
+        assert!(
+            tip_rect.bottom() <= time_rect.top() - 4.0 && !tip_rect.intersects(time_rect),
+            "seek tooltip {tip_rect:?} must sit cleanly above time label {time_rect:?}"
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let state = sample_audio_state();
+        let liked = HashSet::new();
+        let mut mascot_slots = MascotSlots::default();
+        let mut latch = SeekLatchState::default();
+
+        for (preset, expect_glass) in [
+            (PresetId::AppleMusicRefine, true),
+            (PresetId::BetterYtm, true),
+            (PresetId::Spicy, true),
+            (PresetId::Clarity, true),
+            (PresetId::Fluent, false),
+        ] {
+            let ctx = egui::Context::default();
+            configure_vietnamese_fonts(&ctx);
+            let theme = BongTheme::from_appearance(
+                &AppearanceConfig {
+                    preset,
+                    glass_on: true,
+                    ..Default::default()
+                },
+                None,
+                Color32::WHITE,
+                false,
+            );
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_player_bar(
+                            ui,
+                            &theme,
+                            &state,
+                            &liked,
+                            &mut artwork,
+                            false,
+                            false,
+                            200.0,
+                            &mut mascot_slots,
+                            &mut latch,
+                        );
+                    });
+                },
+            );
+            let has_glass_cb = out.shapes.iter().any(|cs| {
+                matches!(&cs.shape, egui::Shape::Callback(cb) if cb.callback.is::<crate::ui::classic::preset::FrostedGlassRequest>())
+            });
+            assert_eq!(
+                has_glass_cb, expect_glass,
+                "{preset:?} player bar frosted glass callback expectation"
+            );
         }
     }
 }

@@ -3,7 +3,7 @@
 
 use egui::{Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, TextureWrapMode, pos2};
 
-use crate::ui::artwork::BACKDROP_DIM;
+use crate::ui::artwork::{BACKDROP_DIM, BACKDROP_TINT, BACKDROP_TINT_LUMA, is_vivid_color};
 use crate::ui::classic::preset::PresetId;
 use crate::ui::color::{ease_out_cubic, unorm_white};
 
@@ -11,8 +11,13 @@ const BLUR_RADIUS: usize = 3;
 const DRIFT_ZOOM: f32 = 1.18;
 const DRIFT_UV: f32 = 0.07;
 
-/// 2-pass separable box blur (edge-clamped) + saturation + bright-luma cap on a `32x32` image.
-pub fn blur_saturate_32(small: &ColorImage, saturation: f32, dim_bright: bool) -> ColorImage {
+/// 2-pass separable box blur + saturation + bright-luma cap + optional vivid accent tint.
+pub fn blur_saturate_32_tinted(
+    small: &ColorImage,
+    saturation: f32,
+    dim_bright: bool,
+    tint_accent: Option<Color32>,
+) -> ColorImage {
     const N: usize = BACKDROP_DIM;
     let mut a = [[0.0_f32; 3]; N * N];
     for (dst, p) in a.iter_mut().zip(&small.pixels) {
@@ -34,6 +39,19 @@ pub fn blur_saturate_32(small: &ColorImage, saturation: f32, dim_bright: bool) -
     }
     let mut out = ColorImage::new([N, N], Color32::BLACK);
     let sat = saturation.clamp(0.0, 4.0);
+    let tint_rgb = tint_accent.filter(|c| is_vivid_color(*c)).map(|acc| {
+        let ar = f32::from(acc.r());
+        let ag = f32::from(acc.g());
+        let ab = f32::from(acc.b());
+        let acc_luma = (0.2126 * ar + 0.7152 * ag + 0.0722 * ab).max(1.0);
+        let scale = (BACKDROP_TINT_LUMA / acc_luma).clamp(0.5, 2.5);
+        [
+            (ar * scale).min(255.0),
+            (ag * scale).min(255.0),
+            (ab * scale).min(255.0),
+        ]
+    });
+
     for y in 0..N {
         for x in 0..N {
             let mut s = [0.0_f32; 3];
@@ -52,11 +70,32 @@ pub fn blur_saturate_32(small: &ColorImage, saturation: f32, dim_bright: bool) -
                 bl *= cap;
             }
             let luma2 = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
-            let f = |v: f32| (luma2 + (v - luma2) * sat).clamp(0.0, 255.0).round() as u8;
-            out.pixels[y * N + x] = Color32::from_rgb(f(r), f(g), f(bl));
+            let mut sr = luma2 + (r - luma2) * sat;
+            let mut sg = luma2 + (g - luma2) * sat;
+            let mut sb = luma2 + (bl - luma2) * sat;
+
+            if sat >= 1.2 {
+                if let Some([tr, tg, tb]) = tint_rgb {
+                    let dark_boost = ((BACKDROP_TINT_LUMA - luma2) / BACKDROP_TINT_LUMA).clamp(0.25, 1.0);
+                    let mix_t = (BACKDROP_TINT * dark_boost).clamp(0.0, 0.55);
+                    let inv = 1.0 - mix_t;
+                    sr = sr * inv + tr * mix_t;
+                    sg = sg * inv + tg * mix_t;
+                    sb = sb * inv + tb * mix_t;
+                }
+            }
+
+            let f = |v: f32| v.clamp(0.0, 255.0).round() as u8;
+            out.pixels[y * N + x] = Color32::from_rgb(f(sr), f(sg), f(sb));
         }
     }
     out
+}
+
+/// 2-pass separable box blur (edge-clamped) + saturation + bright-luma cap on a `32x32` image.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn blur_saturate_32(small: &ColorImage, saturation: f32, dim_bright: bool) -> ColorImage {
+    blur_saturate_32_tinted(small, saturation, dim_bright, None)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,7 +131,7 @@ pub struct CoverBackdrop {
     name: &'static str,
     tex_slots: [Option<TextureHandle>; 2],
     active_slot: usize,
-    tex_key: Option<(String, u32, bool)>,
+    tex_key: Option<(String, u32, bool, Option<Color32>)>,
     has_cur_cover: bool,
     cur_visual: Option<BackdropVisualKey>,
     prev_layer: Option<BackdropLayer>,
@@ -133,6 +172,7 @@ impl CoverBackdrop {
         wants_cover: bool,
         cover_url: Option<&str>,
         small: Option<&ColorImage>,
+        tint_accent: Option<Color32>,
         saturation: f32,
         dim_bright: bool,
         surface: Color32,
@@ -147,13 +187,17 @@ impl CoverBackdrop {
             None
         };
         let sat_bucket = (saturation * 10.0).round() as u32;
+        let tint_key = (saturation >= 1.2)
+            .then_some(tint_accent)
+            .flatten()
+            .filter(|c| is_vivid_color(*c));
 
         // While a new cover is still loading over an already-loaded cover, keep the previous
         // cover texture key alive so switching tracks never flashes solid -> cover.
         let (next_tex_key, next_has_cover) = if !wants_cover || trimmed_url.is_none() {
             (None, false)
         } else if let (Some(u), Some(_)) = (trimmed_url, small) {
-            (Some((u.to_owned(), sat_bucket, dim_bright)), true)
+            (Some((u.to_owned(), sat_bucket, dim_bright, tint_key)), true)
         } else if self.has_cur_cover {
             (self.tex_key.clone(), true)
         } else {
@@ -165,7 +209,7 @@ impl CoverBackdrop {
             surface,
             scrim,
             cover_alpha: cover_alpha.clamp(0.0, 1.0),
-            cover_url: next_tex_key.as_ref().map(|(u, _, _)| u.clone()),
+            cover_url: next_tex_key.as_ref().map(|(u, _, _, _)| u.clone()),
             sat_bucket,
             dim_bright,
         };
@@ -197,11 +241,11 @@ impl CoverBackdrop {
         }
 
         if next_tex_key != self.tex_key {
-            if let (Some((u, _, _)), Some(img_small)) = (&next_tex_key, small) {
+            if let (Some((u, _, _, tint)), Some(img_small)) = (&next_tex_key, small) {
                 if self.has_cur_cover {
                     self.active_slot = 1 - self.active_slot;
                 }
-                let img = blur_saturate_32(img_small, saturation, dim_bright);
+                let img = blur_saturate_32_tinted(img_small, saturation, dim_bright, *tint);
                 let opts = TextureOptions {
                     wrap_mode: TextureWrapMode::ClampToEdge,
                     ..TextureOptions::LINEAR
@@ -356,6 +400,7 @@ mod tests {
             true,
             None,
             None,
+            None,
             1.5,
             true,
             Color32::BLACK,
@@ -374,6 +419,7 @@ mod tests {
             true,
             Some("a"),
             Some(&small_a),
+            None,
             1.5,
             true,
             Color32::BLACK,
@@ -393,6 +439,7 @@ mod tests {
             true,
             Some("a"),
             Some(&small_a),
+            None,
             1.5,
             true,
             Color32::BLACK,
@@ -412,6 +459,7 @@ mod tests {
             true,
             Some("b"),
             Some(&small_b),
+            None,
             1.5,
             true,
             Color32::BLACK,
@@ -432,6 +480,7 @@ mod tests {
             true,
             Some("b"),
             Some(&small_b),
+            None,
             1.5,
             true,
             Color32::BLACK,
@@ -446,6 +495,7 @@ mod tests {
             true,
             Some("b"),
             Some(&small_b),
+            None,
             0.5,
             true,
             Color32::BLACK,
@@ -461,6 +511,7 @@ mod tests {
             true,
             Some("b"),
             Some(&small_b),
+            None,
             0.5,
             true,
             Color32::BLACK,
@@ -470,6 +521,17 @@ mod tests {
             1.0,
         );
         assert!(!f5.animating);
+    }
+
+    #[test]
+    fn spicy_tinted_backdrop_lifts_dark_pixels_with_vivid_accent() {
+        let dark = downscale_32(&cover([20, 20, 24]));
+        let untinted = blur_saturate_32_tinted(&dark, 3.0, true, None);
+        let tinted = blur_saturate_32_tinted(&dark, 3.0, true, Some(Color32::from_rgb(20, 210, 245)));
+        let p_u = untinted.pixels[0];
+        let p_t = tinted.pixels[0];
+        assert!(p_t.b() > p_u.b() + 20, "expected vivid cyan lift, got {p_t:?} vs {p_u:?}");
+        assert!(is_vivid_color(p_t));
     }
 
     #[test]

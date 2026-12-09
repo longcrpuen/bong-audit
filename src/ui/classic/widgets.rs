@@ -303,6 +303,10 @@ pub(crate) fn close_active_row_menu(ctx: &egui::Context) {
     set_active_row_menu_id(ctx, None);
 }
 
+pub(crate) fn is_row_menu_open(ctx: &egui::Context, id: Id) -> bool {
+    active_row_menu_id(ctx) == Some(id)
+}
+
 fn set_active_row_menu_id(ctx: &egui::Context, id: Option<Id>) {
     ctx.memory_mut(|m| m.data.insert_temp(Id::new(ROW_MENU_MEMORY_KEY), id));
 }
@@ -462,6 +466,16 @@ pub(crate) fn row_pill_rect(row_rect: Rect) -> Rect {
     row_rect
 }
 
+pub(crate) fn scaled_row_rect(row_rect: Rect, hover_scale: f32, hover_t: f32) -> Rect {
+    let s = (hover_scale - 1.0).max(0.0) * hover_t.clamp(0.0, 1.0);
+    if s <= 0.0005 {
+        return row_rect;
+    }
+    let dx = (row_rect.width() * s * 0.5).min(3.5);
+    let dy = (row_rect.height() * s * 0.5).min(1.5);
+    row_rect.expand2(vec2(dx, dy))
+}
+
 pub fn row_pill_fill_for_theme_with_look(
     theme: &BongTheme,
     look: RowLook,
@@ -577,17 +591,15 @@ fn render_track_row_core(
         theme.scaled_anim_secs(0.15),
     );
     let rounding = CornerRadius::same(look.radius);
+    let pill_rect = scaled_row_rect(row_pill_rect(row_rect), look.hover_scale, hover_t);
     if let Some(fill) = row_pill_fill_for_theme_with_look(theme, look, is_active, hover_t) {
-        ui.painter().rect_filled(
-            row_pill_rect(row_rect),
-            rounding,
-            fill.gamma_multiply(ui.opacity()),
-        );
+        ui.painter()
+            .rect_filled(pill_rect, rounding, fill.gamma_multiply(ui.opacity()));
     }
     if is_active && look.current_bar_px > 0.0 {
         paint_current_row_left_bar(
             ui.painter(),
-            row_rect,
+            pill_rect,
             look.current_bar_px,
             theme.primary,
             ui.opacity(),
@@ -653,9 +665,14 @@ fn render_track_row_core(
         theme.on_surface
     };
 
+    let title_font = if is_active {
+        theme.bold(14.5)
+    } else {
+        theme.semibold(14.5)
+    };
     let mut title_job = egui::text::LayoutJob::simple_singleline(
         title.to_owned(),
-        theme.ui_font(14.5),
+        title_font,
         title_color,
     );
     title_job.wrap = egui::text::TextWrapping {
@@ -1044,7 +1061,7 @@ pub fn render_square_track_card(
                     ui.add(
                         egui::Label::new(
                             RichText::new(title)
-                                .font(theme.ui_font(13.0))
+                                .font(theme.semibold(13.0))
                                 .color(if is_active {
                                     active_title_col
                                 } else {

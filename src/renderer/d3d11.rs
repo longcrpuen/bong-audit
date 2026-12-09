@@ -9,20 +9,20 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
-    D3D11_BLEND_OP_ADD, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
-    D3D11_COMPARISON_ALWAYS, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_SINGLETHREADED,
-    D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-    D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_INPUT_ELEMENT_DESC, D3D11_INPUT_PER_VERTEX_DATA,
-    D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC,
-    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
-    D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_SRV, D3D11_TEXTURE_ADDRESS_CLAMP,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
-    D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
-    ID3D11InputLayout, ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView,
-    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC,
+    D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BOX, D3D11_BUFFER_DESC,
+    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_ALWAYS, D3D11_CPU_ACCESS_WRITE,
+    D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_CULL_NONE, D3D11_FILL_SOLID,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_INPUT_ELEMENT_DESC,
+    D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_SUBRESOURCE_DATA,
+    D3D11_TEX2D_SRV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer,
+    ID3D11Device, ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader,
+    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D;
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -37,11 +37,21 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{Interface, PCSTR};
 
+use crate::ui::classic::preset::FrostedGlassRequest;
+
 // Precompiled DXBC bytecode (`vs_4_0` / `ps_4_0`) for egui D3D11 quad rendering.
 // Source HLSL: ScreenSize cbuffer(b0), VsIn(POSITION, TEXCOORD0, COLOR0) -> NDC,
 // PsIn -> tex0.Sample(samp0, uv) * color.
 const VS_DXBC: &[u8] = include_bytes!("shaders/vs.cso");
 const PS_DXBC: &[u8] = include_bytes!("shaders/ps.cso");
+
+// Precompiled DXBC bytecode (`vs_4_0` / `ps_4_0`) for lightweight separable frosted glass:
+// - glass_vs: fullscreen triangle via SV_VertexID.
+// - glass_blur_ps: 5-tap bilinear separable Gaussian blur clamped to [uv_min, uv_max].
+// - glass_composite_ps: rounded-rect SDF mask + saturate + contrast + premultiplied alpha.
+const GLASS_VS_DXBC: &[u8] = include_bytes!("shaders/glass_vs.cso");
+const GLASS_BLUR_PS_DXBC: &[u8] = include_bytes!("shaders/glass_blur_ps.cso");
+const GLASS_COMPOSITE_PS_DXBC: &[u8] = include_bytes!("shaders/glass_composite_ps.cso");
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -56,6 +66,41 @@ struct GpuVertex {
 struct ScreenConstants {
     screen_size: [f32; 2],
     _pad: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BlurConstants {
+    texel_step: [f32; 2],
+    uv_min: [f32; 2],
+    uv_max: [f32; 2],
+    _pad: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GlassCompositeConstants {
+    uv_min: [f32; 2],
+    uv_max: [f32; 2],
+    rect_size: [f32; 2],
+    radius: f32,
+    saturate_k: f32,
+    contrast_k: f32,
+    opacity: f32,
+    _pad: [f32; 2],
+}
+
+struct GlassTargets {
+    crop_w: u32,
+    crop_h: u32,
+    blur_w: u32,
+    blur_h: u32,
+    scene_crop: ID3D11Texture2D,
+    scene_crop_srv: ID3D11ShaderResourceView,
+    blur_a_rtv: ID3D11RenderTargetView,
+    blur_a_srv: ID3D11ShaderResourceView,
+    blur_b_rtv: ID3D11RenderTargetView,
+    blur_b_srv: ID3D11ShaderResourceView,
 }
 
 struct D3d11Texture {
@@ -74,6 +119,14 @@ struct DrawCall {
     scissor: RECT,
 }
 
+enum RenderOp {
+    Draw(DrawCall),
+    Glass {
+        req: FrostedGlassRequest,
+        scissor: RECT,
+    },
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum D3d11Error {
     #[error("Win32/D3D11 error: {0}")]
@@ -86,6 +139,7 @@ pub struct D3d11Renderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap_chain: IDXGISwapChain1,
+    back_buffer: Option<ID3D11Texture2D>,
     rtv: Option<ID3D11RenderTargetView>,
     width: u32,
     height: u32,
@@ -95,12 +149,20 @@ pub struct D3d11Renderer {
 
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
+    glass_vs: ID3D11VertexShader,
+    glass_blur_ps: ID3D11PixelShader,
+    glass_composite_ps: ID3D11PixelShader,
     input_layout: ID3D11InputLayout,
     constant_buffer: ID3D11Buffer,
+    blur_cb: ID3D11Buffer,
+    comp_cb: ID3D11Buffer,
     blend_state: ID3D11BlendState,
+    opaque_blend_state: ID3D11BlendState,
     rasterizer_state: ID3D11RasterizerState,
+    no_scissor_rast: ID3D11RasterizerState,
     linear_sampler: ID3D11SamplerState,
     nearest_sampler: ID3D11SamplerState,
+    glass_targets: Option<GlassTargets>,
 
     vertex_buffer: Option<ID3D11Buffer>,
     vertex_capacity: usize,
@@ -110,7 +172,7 @@ pub struct D3d11Renderer {
     textures: HashMap<egui::TextureId, D3d11Texture>,
     scratch_vertices: Vec<GpuVertex>,
     scratch_indices: Vec<u32>,
-    scratch_draws: Vec<DrawCall>,
+    scratch_ops: Vec<RenderOp>,
     scratch_rgba: Vec<u8>,
 }
 
@@ -184,7 +246,7 @@ impl D3d11Renderer {
             };
 
             let swap_chain = factory2.CreateSwapChainForHwnd(&device, hwnd, &sc_desc, None, None)?;
-            let rtv = create_rtv(&device, &swap_chain)?;
+            let (back_buffer, rtv) = create_rtv(&device, &swap_chain)?;
 
             let mut vs: Option<ID3D11VertexShader> = None;
             device.CreateVertexShader(VS_DXBC, None, Some(&mut vs))?;
@@ -193,6 +255,18 @@ impl D3d11Renderer {
             let mut ps: Option<ID3D11PixelShader> = None;
             device.CreatePixelShader(PS_DXBC, None, Some(&mut ps))?;
             let ps = ps.ok_or(D3d11Error::EmptySwapChain)?;
+
+            let mut glass_vs: Option<ID3D11VertexShader> = None;
+            device.CreateVertexShader(GLASS_VS_DXBC, None, Some(&mut glass_vs))?;
+            let glass_vs = glass_vs.ok_or(D3d11Error::EmptySwapChain)?;
+
+            let mut glass_blur_ps: Option<ID3D11PixelShader> = None;
+            device.CreatePixelShader(GLASS_BLUR_PS_DXBC, None, Some(&mut glass_blur_ps))?;
+            let glass_blur_ps = glass_blur_ps.ok_or(D3d11Error::EmptySwapChain)?;
+
+            let mut glass_composite_ps: Option<ID3D11PixelShader> = None;
+            device.CreatePixelShader(GLASS_COMPOSITE_PS_DXBC, None, Some(&mut glass_composite_ps))?;
+            let glass_composite_ps = glass_composite_ps.ok_or(D3d11Error::EmptySwapChain)?;
 
             let layout_desc = [
                 D3D11_INPUT_ELEMENT_DESC {
@@ -227,17 +301,9 @@ impl D3d11Renderer {
             device.CreateInputLayout(&layout_desc, VS_DXBC, Some(&mut input_layout))?;
             let input_layout = input_layout.ok_or(D3d11Error::EmptySwapChain)?;
 
-            let cb_desc = D3D11_BUFFER_DESC {
-                ByteWidth: size_of::<ScreenConstants>() as u32,
-                Usage: D3D11_USAGE_DYNAMIC,
-                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-                MiscFlags: 0,
-                StructureByteStride: 0,
-            };
-            let mut constant_buffer: Option<ID3D11Buffer> = None;
-            device.CreateBuffer(&cb_desc, None, Some(&mut constant_buffer))?;
-            let constant_buffer = constant_buffer.ok_or(D3d11Error::EmptySwapChain)?;
+            let constant_buffer = create_dynamic_cb(&device, size_of::<ScreenConstants>() as u32)?;
+            let blur_cb = create_dynamic_cb(&device, size_of::<BlurConstants>() as u32)?;
+            let comp_cb = create_dynamic_cb(&device, size_of::<GlassCompositeConstants>() as u32)?;
 
             let mut blend_desc = D3D11_BLEND_DESC::default();
             blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
@@ -253,6 +319,13 @@ impl D3d11Renderer {
             let mut blend_state: Option<ID3D11BlendState> = None;
             device.CreateBlendState(&blend_desc, Some(&mut blend_state))?;
             let blend_state = blend_state.ok_or(D3d11Error::EmptySwapChain)?;
+
+            let mut opaque_blend_desc = D3D11_BLEND_DESC::default();
+            opaque_blend_desc.RenderTarget[0].RenderTargetWriteMask =
+                D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+            let mut opaque_blend_state: Option<ID3D11BlendState> = None;
+            device.CreateBlendState(&opaque_blend_desc, Some(&mut opaque_blend_state))?;
+            let opaque_blend_state = opaque_blend_state.ok_or(D3d11Error::EmptySwapChain)?;
 
             let rast_desc = D3D11_RASTERIZER_DESC {
                 FillMode: D3D11_FILL_SOLID,
@@ -270,6 +343,12 @@ impl D3d11Renderer {
             device.CreateRasterizerState(&rast_desc, Some(&mut rasterizer_state))?;
             let rasterizer_state = rasterizer_state.ok_or(D3d11Error::EmptySwapChain)?;
 
+            let mut no_scissor_desc = rast_desc;
+            no_scissor_desc.ScissorEnable = false.into();
+            let mut no_scissor_rast: Option<ID3D11RasterizerState> = None;
+            device.CreateRasterizerState(&no_scissor_desc, Some(&mut no_scissor_rast))?;
+            let no_scissor_rast = no_scissor_rast.ok_or(D3d11Error::EmptySwapChain)?;
+
             let linear_sampler = create_sampler(&device, D3D11_FILTER_MIN_MAG_MIP_LINEAR)?;
             let nearest_sampler = create_sampler(&device, D3D11_FILTER_MIN_MAG_MIP_POINT)?;
 
@@ -277,6 +356,7 @@ impl D3d11Renderer {
                 device,
                 context,
                 swap_chain,
+                back_buffer: Some(back_buffer),
                 rtv: Some(rtv),
                 width: init_w,
                 height: init_h,
@@ -285,12 +365,20 @@ impl D3d11Renderer {
                 adapter_device_id: desc.DeviceId,
                 vs,
                 ps,
+                glass_vs,
+                glass_blur_ps,
+                glass_composite_ps,
                 input_layout,
                 constant_buffer,
+                blur_cb,
+                comp_cb,
                 blend_state,
+                opaque_blend_state,
                 rasterizer_state,
+                no_scissor_rast,
                 linear_sampler,
                 nearest_sampler,
+                glass_targets: None,
                 vertex_buffer: None,
                 vertex_capacity: 0,
                 index_buffer: None,
@@ -298,7 +386,7 @@ impl D3d11Renderer {
                 textures: HashMap::new(),
                 scratch_vertices: Vec::with_capacity(4096),
                 scratch_indices: Vec::with_capacity(8192),
-                scratch_draws: Vec::with_capacity(128),
+                scratch_ops: Vec::with_capacity(128),
                 scratch_rgba: Vec::new(),
             })
         }
@@ -329,10 +417,12 @@ impl D3d11Renderer {
             return Ok(());
         }
 
-        // SAFETY: RTV is unbound and dropped before SwapChain ResizeBuffers.
+        // SAFETY: RTV and back_buffer are unbound and dropped before SwapChain ResizeBuffers.
         unsafe {
             self.context.OMSetRenderTargets(None, None);
             self.rtv = None;
+            self.back_buffer = None;
+            self.glass_targets = None;
             self.context.Flush();
             self.swap_chain.ResizeBuffers(
                 0,
@@ -341,7 +431,9 @@ impl D3d11Renderer {
                 DXGI_FORMAT_UNKNOWN,
                 DXGI_SWAP_CHAIN_FLAG(0),
             )?;
-            self.rtv = Some(create_rtv(&self.device, &self.swap_chain)?);
+            let (bb, rtv) = create_rtv(&self.device, &self.swap_chain)?;
+            self.back_buffer = Some(bb);
+            self.rtv = Some(rtv);
         }
         Ok(())
     }
@@ -368,21 +460,23 @@ impl D3d11Renderer {
             return Ok(());
         }
 
-        if self.rtv.is_none() {
+        if self.rtv.is_none() || self.back_buffer.is_none() {
             // SAFETY: Device and swap chain are live; recreates RTV if previously cleared.
             unsafe {
-                self.rtv = Some(create_rtv(&self.device, &self.swap_chain)?);
+                let (bb, rtv) = create_rtv(&self.device, &self.swap_chain)?;
+                self.back_buffer = Some(bb);
+                self.rtv = Some(rtv);
             }
         }
 
-        let Some(ref rtv) = self.rtv else {
+        let Some(rtv) = self.rtv.clone() else {
             return Ok(());
         };
 
         let ppp = pixels_per_point.max(0.1);
         self.scratch_vertices.clear();
         self.scratch_indices.clear();
-        self.scratch_draws.clear();
+        self.scratch_ops.clear();
 
         let w_i32 = self.width as i32;
         let h_i32 = self.height as i32;
@@ -392,13 +486,6 @@ impl D3d11Renderer {
             primitive,
         } in primitives
         {
-            let egui::epaint::Primitive::Mesh(mesh) = primitive else {
-                continue;
-            };
-            if mesh.vertices.is_empty() || mesh.indices.is_empty() {
-                continue;
-            }
-
             let left = ((clip_rect.min.x * ppp).floor() as i32).clamp(0, w_i32);
             let top = ((clip_rect.min.y * ppp).floor() as i32).clamp(0, h_i32);
             let right = ((clip_rect.max.x * ppp).ceil() as i32).clamp(0, w_i32);
@@ -406,39 +493,55 @@ impl D3d11Renderer {
             if right <= left || bottom <= top {
                 continue;
             }
+            let scissor = RECT {
+                left,
+                top,
+                right,
+                bottom,
+            };
 
-            let base_vertex = self.scratch_vertices.len() as i32;
-            let index_start = self.scratch_indices.len() as u32;
-            let index_count = mesh.indices.len() as u32;
+            match primitive {
+                egui::epaint::Primitive::Mesh(mesh) => {
+                    if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+                        continue;
+                    }
+                    let base_vertex = self.scratch_vertices.len() as i32;
+                    let index_start = self.scratch_indices.len() as u32;
+                    let index_count = mesh.indices.len() as u32;
 
-            self.scratch_vertices
-                .extend(mesh.vertices.iter().map(|v| GpuVertex {
-                    pos: [v.pos.x, v.pos.y],
-                    uv: [v.uv.x, v.uv.y],
-                    color: v.color.to_array(),
-                }));
-            self.scratch_indices.extend_from_slice(&mesh.indices);
-            self.scratch_draws.push(DrawCall {
-                base_vertex,
-                index_start,
-                index_count,
-                texture_id: mesh.texture_id,
-                scissor: RECT {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                },
-            });
+                    self.scratch_vertices
+                        .extend(mesh.vertices.iter().map(|v| GpuVertex {
+                            pos: [v.pos.x, v.pos.y],
+                            uv: [v.uv.x, v.uv.y],
+                            color: v.color.to_array(),
+                        }));
+                    self.scratch_indices.extend_from_slice(&mesh.indices);
+                    self.scratch_ops.push(RenderOp::Draw(DrawCall {
+                        base_vertex,
+                        index_start,
+                        index_count,
+                        texture_id: mesh.texture_id,
+                        scissor,
+                    }));
+                }
+                egui::epaint::Primitive::Callback(cb) => {
+                    if let Some(req) = cb.callback.downcast_ref::<FrostedGlassRequest>() {
+                        self.scratch_ops.push(RenderOp::Glass {
+                            req: *req,
+                            scissor,
+                        });
+                    }
+                }
+            }
         }
 
         // SAFETY: All D3D11 resources belong to `self.device` on this single UI thread.
         unsafe {
             let rtv_slice = [Some(rtv.clone())];
             self.context.OMSetRenderTargets(Some(&rtv_slice), None);
-            self.context.ClearRenderTargetView(rtv, &clear_rgba);
+            self.context.ClearRenderTargetView(&rtv, &clear_rgba);
 
-            let viewport = D3D11_VIEWPORT {
+            let full_viewport = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
                 Width: self.width as f32,
@@ -446,9 +549,14 @@ impl D3d11Renderer {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
-            self.context.RSSetViewports(Some(&[viewport]));
+            self.context.RSSetViewports(Some(&[full_viewport]));
 
-            if !self.scratch_draws.is_empty() {
+            let has_mesh_draws = self
+                .scratch_ops
+                .iter()
+                .any(|op| matches!(op, RenderOp::Draw(_)));
+
+            if has_mesh_draws {
                 self.ensure_vertex_buffer(self.scratch_vertices.len())?;
                 self.ensure_index_buffer(self.scratch_indices.len())?;
 
@@ -501,48 +609,31 @@ impl D3d11Renderer {
                 copy_nonoverlapping(&constants, mapped_cb.pData.cast::<ScreenConstants>(), 1);
                 self.context.Unmap(&self.constant_buffer, 0);
 
-                self.context
-                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                self.context.IASetInputLayout(&self.input_layout);
+                self.bind_egui_pipeline(&rtv, &full_viewport);
 
-                let vb_opt = [self.vertex_buffer.clone()];
-                let stride = size_of::<GpuVertex>() as u32;
-                let offset = 0u32;
-                self.context.IASetVertexBuffers(
-                    0,
-                    1,
-                    Some(vb_opt.as_ptr()),
-                    Some(&stride),
-                    Some(&offset),
-                );
-                if let Some(ref ib) = self.index_buffer {
-                    self.context
-                        .IASetIndexBuffer(ib, DXGI_FORMAT_R32_UINT, 0);
-                }
-
-                self.context.VSSetShader(&self.vs, None);
-                let cb_opt = [Some(self.constant_buffer.clone())];
-                self.context.VSSetConstantBuffers(0, Some(&cb_opt));
-                self.context.PSSetShader(&self.ps, None);
-                self.context
-                    .OMSetBlendState(&self.blend_state, None, u32::MAX);
-                self.context.RSSetState(&self.rasterizer_state);
-
-                for draw in &self.scratch_draws {
-                    let Some(tex) = self.textures.get(&draw.texture_id) else {
-                        continue;
-                    };
-                    self.context.RSSetScissorRects(Some(&[draw.scissor]));
-                    let srv_opt = [Some(tex.srv.clone())];
-                    self.context.PSSetShaderResources(0, Some(&srv_opt));
-                    let samp = if tex.nearest {
-                        self.nearest_sampler.clone()
-                    } else {
-                        self.linear_sampler.clone()
-                    };
-                    self.context.PSSetSamplers(0, Some(&[Some(samp)]));
-                    self.context
-                        .DrawIndexed(draw.index_count, draw.index_start, draw.base_vertex);
+                for idx in 0..self.scratch_ops.len() {
+                    match self.scratch_ops[idx] {
+                        RenderOp::Draw(ref draw) => {
+                            let Some(tex) = self.textures.get(&draw.texture_id) else {
+                                continue;
+                            };
+                            self.context.RSSetScissorRects(Some(&[draw.scissor]));
+                            let srv_opt = [Some(tex.srv.clone())];
+                            self.context.PSSetShaderResources(0, Some(&srv_opt));
+                            let samp = if tex.nearest {
+                                self.nearest_sampler.clone()
+                            } else {
+                                self.linear_sampler.clone()
+                            };
+                            self.context.PSSetSamplers(0, Some(&[Some(samp)]));
+                            self.context
+                                .DrawIndexed(draw.index_count, draw.index_start, draw.base_vertex);
+                        }
+                        RenderOp::Glass { req, scissor } => {
+                            self.render_frosted_glass(&rtv, req, scissor, ppp)?;
+                            self.bind_egui_pipeline(&rtv, &full_viewport);
+                        }
+                    }
                 }
             }
 
@@ -556,6 +647,342 @@ impl D3d11Renderer {
             self.textures.remove(id);
         }
 
+        Ok(())
+    }
+
+    unsafe fn bind_egui_pipeline(
+        &self,
+        rtv: &ID3D11RenderTargetView,
+        viewport: &D3D11_VIEWPORT,
+    ) {
+        unsafe {
+            let rtv_slice = [Some(rtv.clone())];
+            self.context.OMSetRenderTargets(Some(&rtv_slice), None);
+            self.context.RSSetViewports(Some(&[*viewport]));
+            self.context
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.context.IASetInputLayout(&self.input_layout);
+
+            let vb_opt = [self.vertex_buffer.clone()];
+            let stride = size_of::<GpuVertex>() as u32;
+            let offset = 0u32;
+            self.context.IASetVertexBuffers(
+                0,
+                1,
+                Some(vb_opt.as_ptr()),
+                Some(&stride),
+                Some(&offset),
+            );
+            if let Some(ref ib) = self.index_buffer {
+                self.context
+                    .IASetIndexBuffer(ib, DXGI_FORMAT_R32_UINT, 0);
+            }
+            self.context.VSSetShader(&self.vs, None);
+            let cb_opt = [Some(self.constant_buffer.clone())];
+            self.context.VSSetConstantBuffers(0, Some(&cb_opt));
+            self.context.PSSetShader(&self.ps, None);
+            self.context
+                .OMSetBlendState(&self.blend_state, None, u32::MAX);
+            self.context.RSSetState(&self.rasterizer_state);
+        }
+    }
+
+    fn ensure_glass_targets(&mut self, sw: u32, sh: u32) -> Result<&GlassTargets, D3d11Error> {
+        let bw = (sw / 2).max(1);
+        let bh = (sh / 2).max(1);
+        let need_alloc = match self.glass_targets {
+            Some(ref t) => sw > t.crop_w || sh > t.crop_h || bw > t.blur_w || bh > t.blur_h,
+            None => true,
+        };
+        if need_alloc {
+            let new_cw = self.glass_targets.as_ref().map_or(sw, |t| t.crop_w.max(sw));
+            let new_ch = self.glass_targets.as_ref().map_or(sh, |t| t.crop_h.max(sh));
+            let new_bw = (new_cw / 2).max(1);
+            let new_bh = (new_ch / 2).max(1);
+            // SAFETY: Creates standard UNORM render-target / SRV textures on `self.device`.
+            unsafe {
+                let (scene_crop, _, scene_crop_srv) = create_glass_tex(
+                    &self.device,
+                    new_cw,
+                    new_ch,
+                    false,
+                )?;
+                let (_blur_a, blur_a_rtv, blur_a_srv) = create_glass_tex(
+                    &self.device,
+                    new_bw,
+                    new_bh,
+                    true,
+                )?;
+                let (_blur_b, blur_b_rtv, blur_b_srv) = create_glass_tex(
+                    &self.device,
+                    new_bw,
+                    new_bh,
+                    true,
+                )?;
+                self.glass_targets = Some(GlassTargets {
+                    crop_w: new_cw,
+                    crop_h: new_ch,
+                    blur_w: new_bw,
+                    blur_h: new_bh,
+                    scene_crop,
+                    scene_crop_srv,
+                    blur_a_rtv: blur_a_rtv.ok_or(D3d11Error::EmptySwapChain)?,
+                    blur_a_srv,
+                    blur_b_rtv: blur_b_rtv.ok_or(D3d11Error::EmptySwapChain)?,
+                    blur_b_srv,
+                });
+            }
+        }
+        self.glass_targets
+            .as_ref()
+            .ok_or(D3d11Error::EmptySwapChain)
+    }
+
+    unsafe fn run_blur_pass(
+        &self,
+        srv: &ID3D11ShaderResourceView,
+        dst_rtv: &ID3D11RenderTargetView,
+        vp_w: u32,
+        vp_h: u32,
+        cb: &BlurConstants,
+    ) -> Result<(), D3d11Error> {
+        unsafe {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(
+                &self.blur_cb,
+                0,
+                D3D11_MAP_WRITE_DISCARD,
+                0,
+                Some(&mut mapped),
+            )?;
+            copy_nonoverlapping(cb, mapped.pData.cast::<BlurConstants>(), 1);
+            self.context.Unmap(&self.blur_cb, 0);
+
+            self.context.PSSetShaderResources(0, Some(&[None]));
+            let rtv_slice = [Some(dst_rtv.clone())];
+            self.context.OMSetRenderTargets(Some(&rtv_slice), None);
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: vp_w as f32,
+                Height: vp_h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            self.context.RSSetViewports(Some(&[vp]));
+            let cb_opt = [Some(self.blur_cb.clone())];
+            self.context.PSSetConstantBuffers(0, Some(&cb_opt));
+            let srv_opt = [Some(srv.clone())];
+            self.context.PSSetShaderResources(0, Some(&srv_opt));
+            self.context.Draw(3, 0);
+        }
+        Ok(())
+    }
+
+    unsafe fn render_frosted_glass(
+        &mut self,
+        main_rtv: &ID3D11RenderTargetView,
+        req: FrostedGlassRequest,
+        scissor: RECT,
+        ppp: f32,
+    ) -> Result<(), D3d11Error> {
+        let Some(back_buffer) = self.back_buffer.clone() else {
+            return Ok(());
+        };
+        let gx0 = (req.rect.min.x * ppp)
+            .floor()
+            .clamp(0.0, self.width as f32) as u32;
+        let gy0 = (req.rect.min.y * ppp)
+            .floor()
+            .clamp(0.0, self.height as f32) as u32;
+        let gx1 = (req.rect.max.x * ppp)
+            .ceil()
+            .clamp(0.0, self.width as f32) as u32;
+        let gy1 = (req.rect.max.y * ppp)
+            .ceil()
+            .clamp(0.0, self.height as f32) as u32;
+        if gx1 <= gx0 || gy1 <= gy0 {
+            return Ok(());
+        }
+        let gw = gx1 - gx0;
+        let gh = gy1 - gy0;
+        let pad = (req.blur_px * ppp * 1.5).ceil().clamp(8.0, 48.0) as u32;
+        let sx0 = gx0.saturating_sub(pad);
+        let sy0 = gy0.saturating_sub(pad);
+        let sx1 = (gx1 + pad).min(self.width);
+        let sy1 = (gy1 + pad).min(self.height);
+        let sw = sx1 - sx0;
+        let sh = sy1 - sy0;
+        let bw = (sw / 2).max(1);
+        let bh = (sh / 2).max(1);
+
+        let _ = self.ensure_glass_targets(sw, sh)?;
+        let Some(ref targets) = self.glass_targets else {
+            return Ok(());
+        };
+
+        let crop_w_f = targets.crop_w as f32;
+        let crop_h_f = targets.crop_h as f32;
+        let blur_w_f = targets.blur_w as f32;
+        let blur_h_f = targets.blur_h as f32;
+
+        unsafe {
+            self.context.OMSetRenderTargets(None, None);
+            self.context.PSSetShaderResources(0, Some(&[None]));
+
+            let src_box = D3D11_BOX {
+                left: sx0,
+                top: sy0,
+                front: 0,
+                right: sx1,
+                bottom: sy1,
+                back: 1,
+            };
+            self.context.CopySubresourceRegion(
+                &targets.scene_crop,
+                0,
+                0,
+                0,
+                0,
+                &back_buffer,
+                0,
+                Some(&src_box),
+            );
+
+            self.context.IASetInputLayout(None);
+            self.context
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.context.VSSetShader(&self.glass_vs, None);
+            self.context.PSSetShader(&self.glass_blur_ps, None);
+            self.context
+                .PSSetSamplers(0, Some(&[Some(self.linear_sampler.clone())]));
+            self.context
+                .OMSetBlendState(&self.opaque_blend_state, None, u32::MAX);
+            self.context.RSSetState(&self.no_scissor_rast);
+
+            let crop_uv_min = [0.5 / crop_w_f, 0.5 / crop_h_f];
+            let crop_uv_max = [
+                (sw as f32 - 0.5).max(0.5) / crop_w_f,
+                (sh as f32 - 0.5).max(0.5) / crop_h_f,
+            ];
+            let blur_uv_min = [0.5 / blur_w_f, 0.5 / blur_h_f];
+            let blur_uv_max = [
+                (bw as f32 - 0.5).max(0.5) / blur_w_f,
+                (bh as f32 - 0.5).max(0.5) / blur_h_f,
+            ];
+            let sigma_scale = (req.blur_px * ppp / 6.0).clamp(0.6, 2.4);
+
+            self.run_blur_pass(
+                &targets.scene_crop_srv,
+                &targets.blur_a_rtv,
+                bw,
+                bh,
+                &BlurConstants {
+                    texel_step: [sigma_scale / crop_w_f, 0.0],
+                    uv_min: crop_uv_min,
+                    uv_max: crop_uv_max,
+                    _pad: [0.0, 0.0],
+                },
+            )?;
+            self.run_blur_pass(
+                &targets.blur_a_srv,
+                &targets.blur_b_rtv,
+                bw,
+                bh,
+                &BlurConstants {
+                    texel_step: [0.0, sigma_scale / blur_h_f],
+                    uv_min: blur_uv_min,
+                    uv_max: blur_uv_max,
+                    _pad: [0.0, 0.0],
+                },
+            )?;
+            if req.blur_px >= 14.0 {
+                let s2 = sigma_scale * 1.4;
+                self.run_blur_pass(
+                    &targets.blur_b_srv,
+                    &targets.blur_a_rtv,
+                    bw,
+                    bh,
+                    &BlurConstants {
+                        texel_step: [s2 / blur_w_f, 0.0],
+                        uv_min: blur_uv_min,
+                        uv_max: blur_uv_max,
+                        _pad: [0.0, 0.0],
+                    },
+                )?;
+                self.run_blur_pass(
+                    &targets.blur_a_srv,
+                    &targets.blur_b_rtv,
+                    bw,
+                    bh,
+                    &BlurConstants {
+                        texel_step: [0.0, s2 / blur_h_f],
+                        uv_min: blur_uv_min,
+                        uv_max: blur_uv_max,
+                        _pad: [0.0, 0.0],
+                    },
+                )?;
+            }
+
+            // Composite blurred region onto the back buffer with rounded SDF mask.
+            let u0 = (gx0 - sx0) as f32 / sw as f32;
+            let u1 = (gx1 - sx0) as f32 / sw as f32;
+            let v0 = (gy0 - sy0) as f32 / sh as f32;
+            let v1 = (gy1 - sy0) as f32 / sh as f32;
+            let valid_u = bw as f32 / blur_w_f;
+            let valid_v = bh as f32 / blur_h_f;
+
+            let comp = GlassCompositeConstants {
+                uv_min: [
+                    (u0 * valid_u).clamp(blur_uv_min[0], blur_uv_max[0]),
+                    (v0 * valid_v).clamp(blur_uv_min[1], blur_uv_max[1]),
+                ],
+                uv_max: [
+                    (u1 * valid_u).clamp(blur_uv_min[0], blur_uv_max[0]),
+                    (v1 * valid_v).clamp(blur_uv_min[1], blur_uv_max[1]),
+                ],
+                rect_size: [gw as f32, gh as f32],
+                radius: req.corner_radius * ppp,
+                saturate_k: req.saturate,
+                contrast_k: req.contrast,
+                opacity: req.opacity,
+                _pad: [0.0, 0.0],
+            };
+            let mut mapped_comp = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(
+                &self.comp_cb,
+                0,
+                D3D11_MAP_WRITE_DISCARD,
+                0,
+                Some(&mut mapped_comp),
+            )?;
+            copy_nonoverlapping(&comp, mapped_comp.pData.cast::<GlassCompositeConstants>(), 1);
+            self.context.Unmap(&self.comp_cb, 0);
+
+            self.context.PSSetShaderResources(0, Some(&[None]));
+            let rtv_slice = [Some(main_rtv.clone())];
+            self.context.OMSetRenderTargets(Some(&rtv_slice), None);
+            let glass_vp = D3D11_VIEWPORT {
+                TopLeftX: gx0 as f32,
+                TopLeftY: gy0 as f32,
+                Width: gw as f32,
+                Height: gh as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            self.context.RSSetViewports(Some(&[glass_vp]));
+            self.context.RSSetState(&self.rasterizer_state);
+            self.context.RSSetScissorRects(Some(&[scissor]));
+            self.context
+                .OMSetBlendState(&self.blend_state, None, u32::MAX);
+            self.context.PSSetShader(&self.glass_composite_ps, None);
+            let cb_opt = [Some(self.comp_cb.clone())];
+            self.context.PSSetConstantBuffers(0, Some(&cb_opt));
+            let srv_opt = [Some(targets.blur_b_srv.clone())];
+            self.context.PSSetShaderResources(0, Some(&srv_opt));
+            self.context.Draw(3, 0);
+            self.context.PSSetShaderResources(0, Some(&[None]));
+        }
         Ok(())
     }
 
@@ -722,16 +1149,100 @@ impl D3d11Renderer {
     }
 }
 
+unsafe fn create_dynamic_cb(
+    device: &ID3D11Device,
+    byte_width: u32,
+) -> Result<ID3D11Buffer, D3d11Error> {
+    let cb_desc = D3D11_BUFFER_DESC {
+        ByteWidth: byte_width,
+        Usage: D3D11_USAGE_DYNAMIC,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+        MiscFlags: 0,
+        StructureByteStride: 0,
+    };
+    let mut buf: Option<ID3D11Buffer> = None;
+    unsafe {
+        device.CreateBuffer(&cb_desc, None, Some(&mut buf))?;
+    }
+    buf.ok_or(D3d11Error::EmptySwapChain)
+}
+
+unsafe fn create_glass_tex(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    render_target: bool,
+) -> Result<
+    (
+        ID3D11Texture2D,
+        Option<ID3D11RenderTargetView>,
+        ID3D11ShaderResourceView,
+    ),
+    D3d11Error,
+> {
+    let bind_flags = if render_target {
+        (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32
+    } else {
+        D3D11_BIND_SHADER_RESOURCE.0 as u32
+    };
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width.max(1),
+        Height: height.max(1),
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: bind_flags,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut tex: Option<ID3D11Texture2D> = None;
+    unsafe {
+        device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+    }
+    let tex = tex.ok_or(D3d11Error::EmptySwapChain)?;
+    let rtv = if render_target {
+        let mut r: Option<ID3D11RenderTargetView> = None;
+        unsafe {
+            device.CreateRenderTargetView(&tex, None, Some(&mut r))?;
+        }
+        Some(r.ok_or(D3d11Error::EmptySwapChain)?)
+    } else {
+        None
+    };
+    let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+            },
+        },
+    };
+    let mut srv: Option<ID3D11ShaderResourceView> = None;
+    unsafe {
+        device.CreateShaderResourceView(&tex, Some(&srv_desc), Some(&mut srv))?;
+    }
+    let srv = srv.ok_or(D3d11Error::EmptySwapChain)?;
+    Ok((tex, rtv, srv))
+}
+
 unsafe fn create_rtv(
     device: &ID3D11Device,
     swap_chain: &IDXGISwapChain1,
-) -> Result<ID3D11RenderTargetView, D3d11Error> {
+) -> Result<(ID3D11Texture2D, ID3D11RenderTargetView), D3d11Error> {
     let back_buffer: ID3D11Texture2D = unsafe { swap_chain.GetBuffer(0)? };
     let mut rtv: Option<ID3D11RenderTargetView> = None;
     unsafe {
         device.CreateRenderTargetView(&back_buffer, None, Some(&mut rtv))?;
     }
-    rtv.ok_or(D3d11Error::EmptySwapChain)
+    Ok((back_buffer, rtv.ok_or(D3d11Error::EmptySwapChain)?))
 }
 
 unsafe fn create_sampler(
@@ -765,7 +1276,9 @@ impl Drop for D3d11Renderer {
             self.context.Flush();
         }
         self.textures.clear();
+        self.glass_targets = None;
         self.rtv = None;
+        self.back_buffer = None;
         self.vertex_buffer = None;
         self.index_buffer = None;
     }

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use bong::audio::AudioState;
@@ -12,9 +13,10 @@ use crate::ui::classic::chrome::{
     CLASSIC_BTN_W, NOTCH_TOTAL_W, backdrop_scrim, paint_drift_glows, paint_start_notch,
 };
 use crate::ui::classic::icons;
-use crate::ui::classic::preset::TitleAlign;
+use crate::ui::classic::preset::{ClassicPreset, TitleAlign};
 use crate::ui::classic::queue::{
-    apply_queue_row_click, render_queue_track_row, should_autoscroll_queue,
+    QUEUE_BOTTOM_FADE_H, apply_queue_row_outcome, paint_queue_bottom_fade, queue_uses_bottom_fade,
+    render_queue_track_row, should_autoscroll_queue,
 };
 use crate::ui::classic::theme::{BongTheme, ThemePreset};
 use crate::ui::classic::widgets::TRACK_ROW_GAP;
@@ -36,8 +38,51 @@ pub(crate) fn np_col_width(content_w: f32) -> f32 {
     content_w * 0.42
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn np_art_side(col_w: f32, col_h: f32) -> f32 {
     (col_w * 0.82).min(col_h - 120.0).clamp(180.0, 440.0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NowPlayingStageLayout {
+    pub art_dim: f32,
+    pub top_pad: f32,
+    pub gap_after_art: f32,
+    pub text_h: f32,
+    pub extra_controls_h: f32,
+}
+
+/// Computes `ytm-rs/src/ui/nowplaying.rs` vertical budget reservation so cover art shrinks
+/// gracefully on compact heights and title/artist/cover_progress never overlap.
+pub fn compute_now_playing_stage_layout(
+    stage_w: f32,
+    stage_h: f32,
+    classic: &ClassicPreset,
+    two_line_title: bool,
+) -> NowPlayingStageLayout {
+    let title_mult = if two_line_title { 2.5 } else { 1.4 };
+    let text_h = 22.0 + classic.title_px * title_mult + classic.artist_px * 1.3;
+    let extra_controls_h = if classic.cover_progress {
+        28.0
+    } else if classic.cover_controls {
+        12.0
+    } else {
+        0.0
+    };
+    let gap_after_art = if stage_h < 380.0 { 12.0 } else { 18.0 };
+    let bottom_guard = 12.0;
+    let reserved = gap_after_art + text_h + extra_controls_h + bottom_guard;
+    let max_art_from_h = (stage_h - reserved - 8.0).max(96.0);
+    let max_art_from_w = (stage_w * 0.82).clamp(96.0, 440.0);
+    let art_dim = max_art_from_w.min(max_art_from_h).clamp(96.0, 440.0);
+    let top_pad = ((stage_h - (art_dim + reserved)) * 0.38).max(8.0);
+    NowPlayingStageLayout {
+        art_dim,
+        top_pad,
+        gap_after_art,
+        text_h,
+        extra_controls_h,
+    }
 }
 
 pub fn np_panel_visibility(p: f32, np_queue_open: bool) -> f32 {
@@ -208,6 +253,7 @@ pub fn render_now_playing_sheet(
     ctx: &egui::Context,
     theme: &BongTheme,
     state: &AudioState,
+    liked_ids: &HashSet<u64>,
     artwork: &mut ArtworkCache,
     step: NowPlayingStep,
     np_queue_open: bool,
@@ -291,12 +337,14 @@ pub fn render_now_playing_sheet(
             let painter = ui.painter();
             let backdrop = np_backdrop_rect(panel_rect, player_bar_h);
             let scrim = backdrop_scrim(theme, theme.classic.np_dim);
+            let raw_tint = cur_url.and_then(|u| artwork.accent_color(u));
             let bd_frame = np_backdrop.step(
                 ctx,
                 theme.classic.id,
                 !theme.flat_bg,
                 cur_url,
                 small_img.as_ref(),
+                raw_tint,
                 theme.classic.bg_saturation,
                 theme.dim_bright,
                 base_fill,
@@ -503,6 +551,7 @@ pub fn render_now_playing_sheet(
                                         rui,
                                         theme,
                                         state,
+                                        liked_ids,
                                         artwork,
                                         right_w,
                                         content_h,
@@ -557,14 +606,33 @@ fn render_now_playing_stage(
     actions: &mut ViewsActions,
     close_requested: &mut bool,
 ) {
-    let art_dim = np_art_side(stage_w, stage_h);
-    let top_pad = ((stage_h - (art_dim + 120.0)) * 0.38).max(8.0);
-    ui.add_space(top_pad);
-
     let track_opt = state
         .active_track
         .as_ref()
         .or(state.loading_track.as_ref());
+
+    let est_art = (stage_w * 0.82).clamp(96.0, 440.0);
+    let est_text_w = if theme.classic.title_align == TitleAlign::Left {
+        est_art
+    } else {
+        (est_art + 48.0).min((stage_w - 24.0).max(200.0))
+    };
+    let two_line_title = track_opt.is_some_and(|t| {
+        let tf = if theme.classic.title_bold || theme.classic.all_bold {
+            theme.bold(theme.classic.title_px)
+        } else {
+            theme.semibold(theme.classic.title_px)
+        };
+        ui.painter()
+            .layout_no_wrap(t.title.clone(), tf, theme.on_surface)
+            .size()
+            .x
+            > est_text_w
+    });
+    let stage_layout =
+        compute_now_playing_stage_layout(stage_w, stage_h, &theme.classic, two_line_title);
+    let art_dim = stage_layout.art_dim;
+    ui.add_space(stage_layout.top_pad);
 
     let shadow_idx = ui.painter().add(Shape::Noop);
     let art_size = vec2(art_dim, art_dim);
@@ -743,7 +811,7 @@ fn render_now_playing_stage(
         }
     }
 
-    ui.add_space(18.0);
+    ui.add_space(stage_layout.gap_after_art);
 
     if let Some(track) = track_opt {
         let left_title = theme.classic.title_align == TitleAlign::Left;
@@ -919,10 +987,12 @@ fn paint_cover_fallback(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_up_next_panel(
     ui: &mut egui::Ui,
     theme: &BongTheme,
     state: &AudioState,
+    liked_ids: &HashSet<u64>,
     artwork: &mut ArtworkCache,
     panel_w: f32,
     panel_h: f32,
@@ -932,7 +1002,6 @@ fn render_up_next_panel(
     ui.set_height(panel_h.max(120.0));
 
     let pill_rest = unorm_ink(theme.is_light, 0.07);
-    let pill_hover = unorm_ink(theme.is_light, 0.12);
 
     Frame::NONE
         .inner_margin(Margin {
@@ -964,34 +1033,57 @@ fn render_up_next_panel(
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let vibe_on = state.auto_radio_enabled;
-                    let vibe_bg = if vibe_on {
-                        theme.primary_container
-                    } else {
-                        pill_rest
-                    };
-                    let vibe_hover = if vibe_on {
-                        theme.primary_container.linear_multiply(1.1)
-                    } else {
-                        pill_hover
-                    };
-                    let vibe_fg = if vibe_on {
-                        theme.on_primary_container
+                    let vibe_id = ui.make_persistent_id("np_up_next_auto_vibe");
+                    let sw_t = anim_bool_timed(
+                        ui.ctx(),
+                        vibe_id.with("sw"),
+                        vibe_on,
+                        theme.scaled_anim_secs(0.14),
+                    );
+                    let label_fg = if vibe_on {
+                        theme.on_surface
                     } else {
                         theme.on_surface_variant
                     };
-                    if icons::pill_icon_button(
-                        ui,
-                        theme,
-                        "Auto-Vibe",
-                        11.5,
-                        vibe_bg,
-                        vibe_hover,
-                        vibe_fg,
-                        14.0,
-                        |p, c, fg| icons::paint_sparkle_radio_icon(p, c, 14.0, fg),
-                    )
-                    .on_hover_text("Tự động thêm nhạc cùng vibe khi sắp hết hàng đợi")
-                    .clicked()
+                    let label_galley = ui.painter().layout_no_wrap(
+                        "Auto-Vibe".to_owned(),
+                        theme.medium(12.0),
+                        label_fg,
+                    );
+                    let row_w = label_galley.size().x + 8.0 + 28.0 + 8.0;
+                    let (row_rect, row_resp) =
+                        ui.allocate_exact_size(vec2(row_w, 26.0), Sense::click());
+                    let hov = row_resp.hovered();
+                    if hov {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        ui.painter().rect_filled(
+                            row_rect,
+                            CornerRadius::same(13),
+                            unorm_ink(theme.is_light, 0.08),
+                        );
+                    }
+                    ui.painter().galley(
+                        pos2(
+                            row_rect.left() + 6.0,
+                            row_rect.center().y - label_galley.size().y * 0.5,
+                        ),
+                        label_galley,
+                        label_fg,
+                    );
+                    let sw_rect = Rect::from_center_size(
+                        pos2(row_rect.right() - 18.0, row_rect.center().y),
+                        vec2(26.0, 15.0),
+                    );
+                    let sw_track = lerp_color(unorm_ink(theme.is_light, 0.18), theme.primary, sw_t);
+                    ui.painter()
+                        .rect_filled(sw_rect, CornerRadius::same(8), sw_track);
+                    let thumb_x = egui::lerp((sw_rect.left() + 7.5)..=(sw_rect.right() - 7.5), sw_t);
+                    let thumb_col = lerp_color(theme.on_surface_variant, theme.on_primary, sw_t);
+                    ui.painter()
+                        .circle_filled(pos2(thumb_x, sw_rect.center().y), 5.0, thumb_col);
+                    if row_resp
+                        .on_hover_text("Tự động thêm nhạc cùng vibe khi sắp hết hàng đợi")
+                        .clicked()
                     {
                         actions.set_auto_radio_enabled = Some(!vibe_on);
                     }
@@ -1016,8 +1108,9 @@ fn render_up_next_panel(
                 );
             });
     } else {
+        let uses_fade = queue_uses_bottom_fade(theme);
         let autoscroll = should_autoscroll_queue(ui.ctx(), "now_playing_up_next_scroll", state);
-        egui::ScrollArea::vertical()
+        let scroll_out = egui::ScrollArea::vertical()
             .id_salt("now_playing_up_next_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1042,17 +1135,33 @@ fn render_up_next_panel(
                                 row_w,
                                 is_cur,
                                 state.is_playing,
+                                liked_ids.contains(&track.id),
                                 false,
                             );
                             if autoscroll && is_cur {
                                 ui.scroll_to_rect(row_outcome.rect, Some(Align::Center));
                             }
-                            if row_outcome.row_clicked {
-                                apply_queue_row_click(idx, state.queue_index, actions);
-                            }
+                            apply_queue_row_outcome(
+                                row_outcome,
+                                track,
+                                idx,
+                                state.queue_index,
+                                actions,
+                            );
+                        }
+                        if uses_fade {
+                            ui.add_space(QUEUE_BOTTOM_FADE_H + 12.0);
                         }
                     });
             });
+        if uses_fade && scroll_out.inner_rect.height() > QUEUE_BOTTOM_FADE_H {
+            let vp = scroll_out.inner_rect;
+            let fade_rect = Rect::from_min_max(
+                pos2(vp.left(), vp.bottom() - QUEUE_BOTTOM_FADE_H),
+                vp.max,
+            );
+            paint_queue_bottom_fade(ui.painter(), fade_rect, theme.surface);
+        }
     }
 }
 
@@ -1124,6 +1233,7 @@ mod tests {
             last_error: None,
         };
 
+        let liked = HashSet::new();
         for preset in PresetId::ALL {
             let ctx = egui::Context::default();
             configure_vietnamese_fonts(&ctx);
@@ -1156,6 +1266,7 @@ mod tests {
                         ctx,
                         &theme,
                         &state,
+                        &liked,
                         &mut artwork,
                         step,
                         true,
@@ -1221,6 +1332,7 @@ mod tests {
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
         let hover_center = pos2(screen.center().x, screen.center().y - 40.0);
 
+        let liked = HashSet::new();
         for (preset, expect_controls) in [
             (PresetId::BetterYtm, true),
             (PresetId::Spicy, true),
@@ -1260,6 +1372,7 @@ mod tests {
                             ctx,
                             &theme,
                             &state,
+                            &liked,
                             &mut artwork,
                             step,
                             false,
@@ -1333,5 +1446,31 @@ mod tests {
         assert_eq!(np_panel_visibility(0.0, false), 0.0);
         assert_eq!(np_panel_visibility(0.18, true), 0.0);
         assert_eq!(np_panel_visibility(1.0, true), 1.0);
+    }
+
+    #[test]
+    fn now_playing_vertical_clamp_prevents_overlap_at_compact_heights_across_all_5_presets() {
+        for preset in PresetId::ALL {
+            let spec = preset.spec();
+            for stage_h in [340.0_f32, 420.0, 560.0] {
+                for two_line in [false, true] {
+                    let layout = compute_now_playing_stage_layout(460.0, stage_h, &spec, two_line);
+                    let content_bottom = layout.top_pad
+                        + layout.art_dim
+                        + layout.gap_after_art
+                        + layout.text_h
+                        + layout.extra_controls_h;
+                    assert!(
+                        layout.art_dim >= 96.0,
+                        "{preset:?} stage_h={stage_h} art_dim={}",
+                        layout.art_dim
+                    );
+                    assert!(
+                        content_bottom <= stage_h + 0.5,
+                        "{preset:?} stage_h={stage_h} two_line={two_line} overflowed: {content_bottom} > {stage_h}"
+                    );
+                }
+            }
+        }
     }
 }

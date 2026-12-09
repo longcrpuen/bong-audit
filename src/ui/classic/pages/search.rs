@@ -518,7 +518,7 @@ fn render_artists_shelf(
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(&artist.username)
-                                                .font(theme.ui_font(13.0))
+                                                .font(theme.semibold(13.0))
                                                 .color(theme.on_surface),
                                         )
                                         .truncate()
@@ -606,7 +606,7 @@ fn render_playlists_shelf(
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(&pl.title)
-                                                .font(theme.ui_font(13.0))
+                                                .font(theme.semibold(13.0))
                                                 .color(theme.on_surface),
                                         )
                                         .truncate()

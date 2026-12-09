@@ -8,6 +8,10 @@ use tokio::sync::Semaphore;
 pub const MAX_ARTWORK_TEXTURES: usize = 120;
 pub const ARTWORK_DIM: u32 = 128;
 pub const BACKDROP_DIM: usize = 32;
+pub const PALETTE_SAMPLE_SIZE: usize = 64;
+pub const VIVID_SCORE: f32 = 0.05;
+pub const BACKDROP_TINT: f32 = 0.45;
+pub const BACKDROP_TINT_LUMA: f32 = 110.0;
 const MAX_CONCURRENT_FETCHES: usize = 4;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FAILED_CACHE: usize = 256;
@@ -150,7 +154,7 @@ impl ArtworkCache {
     pub fn insert_image(&mut self, ctx: &egui::Context, url: String, image: ColorImage) {
         self.access_clock = self.access_clock.wrapping_add(1);
         let clock = self.access_clock;
-        let accent = extract_image_accent(&image);
+        let accent = extract_vivid_accent(&image);
         let small = downscale_32(&image);
         let tex_name = format!("art:{url}");
         let texture = ctx.load_texture(tex_name, image, TextureOptions::LINEAR);
@@ -226,47 +230,111 @@ impl ArtworkCache {
     }
 }
 
-fn extract_image_accent(image: &ColorImage) -> Color32 {
-    let mut best_score = -1.0_f32;
-    let mut best = Color32::from_rgb(0xFF, 0x30, 0x48);
-    let mut sum_r = 0u64;
-    let mut sum_g = 0u64;
-    let mut sum_b = 0u64;
-    let mut count = 0u64;
+pub fn is_vivid_color(c: Color32) -> bool {
+    let max = c.r().max(c.g()).max(c.b());
+    let min = c.r().min(c.g()).min(c.b());
+    max.saturating_sub(min) >= 20
+}
 
-    for px in image.pixels.iter().step_by(9) {
-        if px.a() < 128 {
-            continue;
-        }
-        let r = px.r();
-        let g = px.g();
-        let b = px.b();
-        sum_r += u64::from(r);
-        sum_g += u64::from(g);
-        sum_b += u64::from(b);
-        count += 1;
+/// Hue-bucketed vividness palette extraction (`ytm-rs/src/art.rs` parity).
+/// Rejects dark compression noise so dark/neutral covers never get muddy tinted accents.
+pub fn extract_vivid_accent(image: &ColorImage) -> Color32 {
+    let [w, h] = image.size;
+    if w == 0 || h == 0 || image.pixels.is_empty() {
+        return Color32::from_rgb(0xFF, 0x30, 0x48);
+    }
 
-        let max = r.max(g).max(b) as f32;
-        let min = r.min(g).min(b) as f32;
-        let sat = max - min;
-        let luma = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
-        let mid = 1.0 - ((luma - 135.0).abs() / 150.0).clamp(0.0, 0.85);
-        let score = sat * mid;
-        if score > best_score {
-            best_score = score;
-            best = Color32::from_rgb(r, g, b);
+    const BUCKETS: usize = 36;
+    let mut score_sum = [0.0_f32; BUCKETS];
+    let mut r_sum = [0.0_f32; BUCKETS];
+    let mut g_sum = [0.0_f32; BUCKETS];
+    let mut b_sum = [0.0_f32; BUCKETS];
+    let mut luma_sum = 0.0_f32;
+    let mut valid_count = 0u32;
+
+    let step_x = w.min(PALETTE_SAMPLE_SIZE);
+    let step_y = h.min(PALETTE_SAMPLE_SIZE);
+    for sy in 0..step_y {
+        let y = sy * h / step_y;
+        for sx in 0..step_x {
+            let x = sx * w / step_x;
+            let px = image.pixels[y * w + x];
+            if px.a() < 128 {
+                continue;
+            }
+            let r = f32::from(px.r()) / 255.0;
+            let g = f32::from(px.g()) / 255.0;
+            let b = f32::from(px.b()) / 255.0;
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            luma_sum += luma;
+            valid_count += 1;
+
+            let max = r.max(g).max(b);
+            let min = r.min(g).min(b);
+            let delta = max - min;
+            if delta < 0.08 || max < 0.14 || luma < 0.08 || (luma > 0.94 && delta < 0.15) {
+                continue;
+            }
+            let sat = delta / max.max(1e-4);
+            let luma_w = (1.0 - (luma - 0.50).abs() * 1.45).clamp(0.05, 1.0);
+            let score = delta * sat * max * luma_w;
+            if score < 0.02 {
+                continue;
+            }
+
+            let hue_6 = if (max - r).abs() <= 1e-5 {
+                ((g - b) / delta).rem_euclid(6.0)
+            } else if (max - g).abs() <= 1e-5 {
+                ((b - r) / delta) + 2.0
+            } else {
+                ((r - g) / delta) + 4.0
+            };
+            let bucket = ((hue_6 * (BUCKETS as f32 / 6.0)).floor() as usize) % BUCKETS;
+            score_sum[bucket] += score;
+            r_sum[bucket] += r * score;
+            g_sum[bucket] += g * score;
+            b_sum[bucket] += b * score;
         }
     }
 
-    if best_score < 16.0 && count > 0 {
-        Color32::from_rgb(
-            (sum_r / count) as u8,
-            (sum_g / count) as u8,
-            (sum_b / count) as u8,
-        )
-    } else {
-        best
+    if valid_count == 0 {
+        return Color32::from_rgb(0xFF, 0x30, 0x48);
     }
+
+    let mut best_bucket = 0usize;
+    let mut best_score = 0.0_f32;
+    let norm = valid_count as f32;
+    for i in 0..BUCKETS {
+        let prev = (i + BUCKETS - 1) % BUCKETS;
+        let next = (i + 1) % BUCKETS;
+        let smoothed = (0.25 * score_sum[prev] + score_sum[i] + 0.25 * score_sum[next]) / norm;
+        if smoothed > best_score {
+            best_score = smoothed;
+            best_bucket = i;
+        }
+    }
+
+    if best_score >= VIVID_SCORE && score_sum[best_bucket] > 1e-5 {
+        let w_sum = score_sum[best_bucket];
+        let mut r = (r_sum[best_bucket] / w_sum).clamp(0.0, 1.0);
+        let mut g = (g_sum[best_bucket] / w_sum).clamp(0.0, 1.0);
+        let mut b = (b_sum[best_bucket] / w_sum).clamp(0.0, 1.0);
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if luma > 1e-3 && luma < 0.30 {
+            let lift = (0.30 / luma).clamp(1.0, 2.2);
+            r = (r * lift).min(1.0);
+            g = (g * lift).min(1.0);
+            b = (b * lift).min(1.0);
+        }
+        return Color32::from_rgb(
+            (r * 255.0).round() as u8,
+            (g * 255.0).round() as u8,
+            (b * 255.0).round() as u8,
+        );
+    }
+
+    let avg_g = ((luma_sum / norm) * 255.0).round().clamp(80.0, 210.0) as u8;
+    Color32::from_rgb(avg_g, avg_g, avg_g)
 }
 
 async fn fetch_and_decode(http: &reqwest::Client, url: &str) -> Option<ColorImage> {
@@ -365,6 +433,36 @@ mod tests {
     #[test]
     fn extract_image_accent_never_falls_back_to_brown() {
         let empty = ColorImage::new([4, 4], Color32::TRANSPARENT);
-        assert_eq!(extract_image_accent(&empty), Color32::from_rgb(0xFF, 0x30, 0x48));
+        assert_eq!(
+            extract_vivid_accent(&empty),
+            Color32::from_rgb(0xFF, 0x30, 0x48)
+        );
+    }
+
+    #[test]
+    fn hue_bucketed_palette_keeps_greyscale_neutral_rejects_dark_noise_and_picks_vivid() {
+        let grey = ColorImage::new([64, 64], Color32::from_rgb(130, 130, 130));
+        let g_acc = extract_vivid_accent(&grey);
+        assert_eq!(g_acc.r(), g_acc.g());
+        assert_eq!(g_acc.g(), g_acc.b());
+        assert!(!is_vivid_color(g_acc));
+
+        // 90% dark JPEG compression noise + 10% neutral grey must stay neutral, not muddy purple/brown.
+        let mut dark_noise = ColorImage::new([64, 64], Color32::from_rgb(14, 6, 18));
+        for px in dark_noise.pixels.iter_mut().take(400) {
+            *px = Color32::from_rgb(42, 42, 42);
+        }
+        let d_acc = extract_vivid_accent(&dark_noise);
+        assert_eq!(d_acc.r(), d_acc.g());
+        assert_eq!(d_acc.g(), d_acc.b());
+
+        // 70% dark backdrop + 30% vivid cyan must select vivid cyan accent.
+        let mut vivid = ColorImage::new([64, 64], Color32::from_rgb(16, 14, 20));
+        for px in vivid.pixels.iter_mut().take(64 * 20) {
+            *px = Color32::from_rgb(24, 212, 238);
+        }
+        let v_acc = extract_vivid_accent(&vivid);
+        assert!(is_vivid_color(v_acc), "expected vivid accent, got {v_acc:?}");
+        assert!(v_acc.b() > 160 && v_acc.g() > 140 && v_acc.r() < 90);
     }
 }

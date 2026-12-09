@@ -454,7 +454,7 @@ impl BongTheme {
 
     pub fn page_bottom_spacer(&self) -> f32 {
         if self.classic.player_bar_floating {
-            self.classic.bar_height + self.classic.bar_margin[1] + 12.0
+            self.classic.bar_height + self.classic.bar_margin[1] + 24.0
         } else {
             0.0
         }
@@ -521,6 +521,13 @@ impl BongTheme {
     }
 
     pub fn active_row_title_color(&self, cover_accent: Option<Color32>) -> Color32 {
+        if self.classic.id == PresetId::BetterYtm {
+            return if self.is_light {
+                self.on_surface
+            } else {
+                Color32::WHITE
+            };
+        }
         if self.classic.row_look.accent_playing_title {
             return self.primary;
         }

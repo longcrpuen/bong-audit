@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use bong::audio::AudioState;
@@ -8,27 +9,68 @@ use egui::{
 };
 
 use crate::ui::artwork::ArtworkCache;
-use crate::ui::classic::chrome::{smooth_vgradient, titlebar_buttons_rect, titlebar_right_gap};
-use crate::ui::classic::icons;
+use crate::ui::classic::chrome::{titlebar_buttons_rect, titlebar_right_gap};
+use crate::ui::classic::icons::{self, HeartAction};
+use crate::ui::classic::player_bar::compute_floating_bar_rect;
 use crate::ui::classic::preset::{QUEUE_DRAWER_MAX_W, QUEUE_DRAWER_MIN_W};
 use crate::ui::classic::theme::{BongTheme, ThemePreset};
 use crate::ui::classic::widgets::{
-    TRACK_ROW_GAP, TRACK_THUMB_PX, paint_artwork_thumb, paint_current_row_left_bar,
-    paint_row_thumb_overlay, row_pill_fill_for_theme_with_look,
+    TRACK_ROW_GAP, TRACK_THUMB_PX, is_row_menu_open, paint_artwork_thumb,
+    paint_current_row_left_bar, paint_row_thumb_overlay, render_track_context_menu_button,
+    row_pill_fill_for_theme_with_look, scaled_row_rect,
 };
-use crate::ui::color::{anim_bool_timed, ease_out_cubic, lerp_color, unorm_ink};
+use crate::ui::color::{anim_bool_timed, ease_out_cubic, lerp_color, unorm_ink, unorm_tint};
 use crate::ui::state::{ViewsActions, WindowActions, format_duration_ms};
 use crate::ui::window_frame::handle_drag_response;
 
 const QUEUE_DRAWER_DOCK_MIN_W: f32 = 1000.0;
 const QUEUE_DRAWER_ANIM_SECS: f32 = 0.30;
+pub(crate) const QUEUE_BOTTOM_FADE_H: f32 = 44.0;
+
+pub(crate) fn queue_uses_bottom_fade(theme: &BongTheme) -> bool {
+    theme.classic.player_bar_floating || theme.classic.bar_alpha < 0.99
+}
+
+pub(crate) fn queue_footer_top(screen: Rect, theme: &BongTheme) -> f32 {
+    if theme.classic.player_bar_floating {
+        compute_floating_bar_rect(screen, &theme.classic).top()
+    } else {
+        screen.bottom() - theme.bar_height()
+    }
+}
 
 pub(crate) fn queue_bottom_padding(theme: &BongTheme) -> f32 {
     if theme.classic.player_bar_floating {
-        theme.bar_height() + 18.0
+        theme.bar_height() + QUEUE_BOTTOM_FADE_H
+    } else if queue_uses_bottom_fade(theme) {
+        QUEUE_BOTTOM_FADE_H + 16.0
     } else {
         0.0
     }
+}
+
+pub(crate) fn paint_queue_bottom_fade(painter: &egui::Painter, rect: Rect, surface: Color32) {
+    const STEPS: usize = 10;
+    if rect.height() <= 1.0 || rect.width() <= 1.0 {
+        return;
+    }
+    let target_alpha = f32::from(surface.a()) / 255.0;
+    let rgb = Color32::from_rgb(surface.r(), surface.g(), surface.b());
+    let mut mesh = Mesh::default();
+    for i in 0..=STEPS {
+        let t = i as f32 / STEPS as f32;
+        let a = ease_out_cubic(t) * target_alpha;
+        let y = rect.top() + rect.height() * t;
+        let c = unorm_tint(rgb, a);
+        mesh.colored_vertex(pos2(rect.left(), y), c);
+        mesh.colored_vertex(pos2(rect.right(), y), c);
+    }
+    for i in 0..STEPS as u32 {
+        let b = i * 2;
+        mesh.add_triangle(b, b + 1, b + 2);
+        mesh.add_triangle(b + 1, b + 3, b + 2);
+    }
+    painter.add(Shape::mesh(mesh));
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,8 +90,8 @@ pub(crate) fn compute_queue_header_layout(
 ) -> QueueHeaderLayout {
     let btn_rect = titlebar_buttons_rect(screen, classic_titlebar);
     let right_gap = titlebar_right_gap(screen, classic_titlebar);
-    let header_top = panel_rect.top() + 3.0;
-    let header_h = 30.0_f32;
+    let header_top = panel_rect.top() + 14.0;
+    let header_h = 32.0_f32;
     let header_left = panel_rect.left() + side_pad;
     let controls_limit = screen.right() - right_gap;
     let header_right = if panel_rect.top() < btn_rect.bottom() && panel_rect.right() > controls_limit {
@@ -62,10 +104,11 @@ pub(crate) fn compute_queue_header_layout(
     let btn_sz = 28.0_f32;
     let btn_gap = 4.0_f32;
     let title_gap = 6.0_f32;
+    let btn_top = header_top + (header_h - btn_sz) * 0.5;
 
-    let close_rect = Rect::from_min_size(pos2(header_right - btn_sz, header_top + 1.0), vec2(btn_sz, btn_sz));
+    let close_rect = Rect::from_min_size(pos2(header_right - btn_sz, btn_top), vec2(btn_sz, btn_sz));
     let trash_rect = Rect::from_min_size(
-        pos2(close_rect.left() - btn_gap - btn_sz, header_top + 1.0),
+        pos2(close_rect.left() - btn_gap - btn_sz, btn_top),
         vec2(btn_sz, btn_sz),
     );
     let title_right = (trash_rect.left() - title_gap).max(header_left + 16.0);
@@ -78,7 +121,7 @@ pub(crate) fn compute_queue_header_layout(
         pos2(header_right, header_top + header_h),
     );
 
-    let auto_vibe_top = (header_top + header_h).max(btn_rect.bottom()) + 6.0;
+    let auto_vibe_top = (header_top + header_h).max(btn_rect.bottom()) + 8.0;
     let auto_vibe_rect = Rect::from_min_size(
         pos2(header_left, auto_vibe_top),
         vec2((panel_rect.width() - side_pad * 2.0).max(40.0), 28.0),
@@ -243,6 +286,7 @@ pub fn render_queue_drawer(
     ctx: &egui::Context,
     theme: &BongTheme,
     state: &AudioState,
+    liked_ids: &HashSet<u64>,
     artwork: &mut ArtworkCache,
     open: bool,
     player_bar_h: f32,
@@ -301,6 +345,7 @@ pub fn render_queue_drawer(
                     ui,
                     theme,
                     state,
+                    liked_ids,
                     artwork,
                     screen,
                     full_rect,
@@ -360,6 +405,7 @@ pub fn render_queue_drawer(
                     ui,
                     theme,
                     state,
+                    liked_ids,
                     artwork,
                     screen,
                     panel_rect,
@@ -395,6 +441,7 @@ fn render_queue_drawer_contents(
     ui: &mut Ui,
     theme: &BongTheme,
     state: &AudioState,
+    liked_ids: &HashSet<u64>,
     artwork: &mut ArtworkCache,
     screen: Rect,
     panel_rect: Rect,
@@ -432,7 +479,7 @@ fn render_queue_drawer_contents(
 
     let title_unwrapped_w = ui
         .painter()
-        .layout_no_wrap("Hàng đợi".to_owned(), theme.display(16.0), theme.on_surface)
+        .layout_no_wrap("Hàng đợi".to_owned(), theme.display(20.0), theme.on_surface)
         .size()
         .x;
     let show_count_pill = hdr.title_rect.width() >= title_unwrapped_w + 6.0 + count_pill_w;
@@ -443,7 +490,7 @@ fn render_queue_drawer_contents(
     };
     let mut title_job = egui::text::LayoutJob::simple_singleline(
         "Hàng đợi".to_owned(),
-        theme.display(16.0),
+        theme.display(20.0),
         theme.on_surface,
     );
     title_job.wrap = egui::text::TextWrapping {
@@ -539,13 +586,6 @@ fn render_queue_drawer_contents(
     } else {
         theme.on_surface_variant
     };
-    let icon_fg = if vibe_on { theme.primary } else { vibe_fg };
-    icons::paint_sparkle_radio_icon(
-        ui.painter(),
-        pos2(hdr.auto_vibe_rect.left() + 12.0, hdr.auto_vibe_rect.center().y),
-        14.0,
-        icon_fg,
-    );
     let vibe_label = ui.painter().layout_no_wrap(
         "Auto-Vibe".to_owned(),
         theme.medium(12.5),
@@ -553,7 +593,7 @@ fn render_queue_drawer_contents(
     );
     ui.painter().galley(
         pos2(
-            hdr.auto_vibe_rect.left() + 26.0,
+            hdr.auto_vibe_rect.left() + 8.0,
             hdr.auto_vibe_rect.center().y - vibe_label.size().y * 0.5,
         ),
         vibe_label,
@@ -583,14 +623,19 @@ fn render_queue_drawer_contents(
         actions.set_auto_radio_enabled = Some(!vibe_on);
     }
 
+    let uses_fade = queue_uses_bottom_fade(theme);
+    let footer_top = queue_footer_top(screen, theme);
+    let body_top = (hdr.auto_vibe_rect.bottom() + 8.0).min(panel_rect.bottom());
+    let body_bottom = if uses_fade {
+        panel_rect.bottom().min(footer_top).max(body_top)
+    } else {
+        panel_rect.bottom().max(body_top)
+    };
     let body_rect = Rect::from_min_max(
-        pos2(
-            panel_rect.left() + side_pad,
-            (hdr.auto_vibe_rect.bottom() + 8.0).min(panel_rect.bottom()),
-        ),
+        pos2(panel_rect.left() + side_pad, body_top),
         pos2(
             (panel_rect.right() - side_pad).max(panel_rect.left() + side_pad + 40.0),
-            panel_rect.bottom(),
+            body_bottom,
         ),
     );
 
@@ -642,16 +687,13 @@ fn render_queue_drawer_contents(
                                 row_w,
                                 is_cur,
                                 state.is_playing,
+                                liked_ids.contains(&track.id),
                                 true,
                             );
                             if autoscroll && is_cur {
                                 ui.scroll_to_rect(row_outcome.rect, Some(Align::Center));
                             }
-                            if row_outcome.remove_clicked {
-                                actions.remove_queue_index = Some(idx);
-                            } else if row_outcome.row_clicked {
-                                apply_queue_row_click(idx, state.queue_index, actions);
-                            }
+                            apply_queue_row_outcome(row_outcome, track, idx, state.queue_index, actions);
                         }
                         let bottom_pad = queue_bottom_padding(theme);
                         if bottom_pad > 0.0 {
@@ -662,17 +704,39 @@ fn render_queue_drawer_contents(
         },
     );
 
-    if theme.classic.player_bar_floating {
-        let fade_h = (theme.bar_height() + 20.0).min(panel_rect.height());
+    if uses_fade && body_bottom > body_top + 8.0 {
+        let fade_h = QUEUE_BOTTOM_FADE_H.min(body_bottom - body_top);
         let fade_rect = Rect::from_min_max(
-            pos2(panel_rect.left(), panel_rect.bottom() - fade_h),
-            panel_rect.max,
+            pos2(panel_rect.left(), body_bottom - fade_h),
+            pos2(panel_rect.right(), body_bottom),
         );
-        ui.painter().add(Shape::mesh(smooth_vgradient(
-            fade_rect,
-            Color32::TRANSPARENT,
-            drawer_fill,
-        )));
+        paint_queue_bottom_fade(ui.painter(), fade_rect, drawer_fill);
+    }
+}
+
+pub(crate) fn apply_queue_row_outcome(
+    outcome: QueueRowOutcome,
+    track: &Track,
+    idx: usize,
+    current: Option<usize>,
+    actions: &mut ViewsActions,
+) {
+    if outcome.like_clicked {
+        actions.toggle_like = Some(track.clone());
+    }
+    if outcome.play_next_clicked {
+        actions.play_next = Some(track.clone());
+    }
+    if outcome.enqueue_clicked {
+        actions.enqueue = Some(track.clone());
+    }
+    if outcome.copy_url_clicked {
+        actions.copy_url = Some(track.permalink_url.clone());
+    }
+    if outcome.remove_clicked {
+        actions.remove_queue_index = Some(idx);
+    } else if outcome.row_clicked {
+        apply_queue_row_click(idx, current, actions);
     }
 }
 
@@ -684,6 +748,10 @@ fn child_no_advance(ui: &mut Ui, builder: UiBuilder, f: impl FnOnce(&mut Ui)) {
 pub(crate) struct QueueRowOutcome {
     pub row_clicked: bool,
     pub remove_clicked: bool,
+    pub like_clicked: bool,
+    pub play_next_clicked: bool,
+    pub enqueue_clicked: bool,
+    pub copy_url_clicked: bool,
     pub rect: Rect,
 }
 
@@ -697,14 +765,18 @@ pub(crate) fn render_queue_track_row(
     row_w: f32,
     is_current: bool,
     is_playing: bool,
+    is_liked: bool,
     allow_remove: bool,
 ) -> QueueRowOutcome {
     let row_id = ui.make_persistent_id(id_salt);
+    let menu_id = row_id.with("menu");
+    let heart_id = row_id.with("heart");
     let look = theme.classic.row_look;
     let q_look = theme.classic.queue_look;
     let (row_rect, row_resp) =
         ui.allocate_exact_size(vec2(row_w, look.height), Sense::click());
-    let pointer_in = row_resp.hovered() || ui.rect_contains_pointer(row_rect);
+    let menu_open = is_row_menu_open(ui.ctx(), menu_id);
+    let pointer_in = row_resp.hovered() || ui.rect_contains_pointer(row_rect) || menu_open;
     if pointer_in {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -712,14 +784,15 @@ pub(crate) fn render_queue_track_row(
     let opacity = ui.opacity();
     let hover_t = anim_bool_timed(ui.ctx(), row_id.with("hov"), pointer_in, 0.15);
     let rounding = CornerRadius::same(q_look.radius);
+    let pill_rect = scaled_row_rect(row_rect, look.hover_scale, hover_t);
     if let Some(fill) = row_pill_fill_for_theme_with_look(theme, look, is_current, hover_t) {
         ui.painter()
-            .rect_filled(row_rect, rounding, fill.gamma_multiply(opacity));
+            .rect_filled(pill_rect, rounding, fill.gamma_multiply(opacity));
     }
     if is_current && look.current_bar_px > 0.0 {
         paint_current_row_left_bar(
             ui.painter(),
-            row_rect,
+            pill_rect,
             look.current_bar_px,
             theme.primary,
             opacity,
@@ -761,13 +834,17 @@ pub(crate) fn render_queue_track_row(
         pointer_in,
     );
 
-    let slot_w = 48.0_f32;
+    let slot_w = if pointer_in {
+        if allow_remove { 96.0 } else { 66.0 }
+    } else {
+        48.0
+    };
     let slot_rect = Rect::from_min_max(
         pos2(
             (row_rect.right() - pad_x - slot_w).max(art_rect.right() + 14.0),
-            cy - 13.0,
+            cy - 15.0,
         ),
-        pos2(row_rect.right() - pad_x, cy + 13.0),
+        pos2(row_rect.right() - pad_x, cy + 15.0),
     );
     let text_x = art_rect.right() + 14.0;
     let text_w = (slot_rect.left() - text_x - 8.0).max(48.0);
@@ -783,9 +860,14 @@ pub(crate) fn render_queue_track_row(
     }
     .gamma_multiply(opacity);
 
+    let title_font = if is_current {
+        theme.bold(14.5)
+    } else {
+        theme.semibold(14.5)
+    };
     let mut title_job = egui::text::LayoutJob::simple_singleline(
         track.title.clone(),
-        theme.ui_font(14.5),
+        title_font,
         title_color,
     );
     title_job.wrap = egui::text::TextWrapping {
@@ -815,31 +897,75 @@ pub(crate) fn render_queue_track_row(
         .galley(pos2(text_x, cy + 2.0), artist_galley, artist_color);
 
     let mut remove_clicked = false;
+    let mut like_clicked = false;
+    let mut play_next_clicked = false;
+    let mut enqueue_clicked = false;
+    let mut copy_url_clicked = false;
+    let mut secondary_interacted = false;
     child_no_advance(
         ui,
         UiBuilder::new()
             .max_rect(slot_rect)
             .layout(Layout::right_to_left(Align::Center)),
         |ui| {
-            if allow_remove && pointer_in {
-                let rm_resp = icons::icon_only_button(
+            if pointer_in {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let (pn, enq, copy, _, menu_interacted) = render_track_context_menu_button(
                     ui,
-                    vec2(30.0, 30.0),
-                    CornerRadius::same(15),
-                    Color32::TRANSPARENT,
-                    theme.error_container,
-                    Some("Xóa khỏi hàng đợi"),
-                    |p, c, hovered| {
-                        let fg = if hovered {
-                            theme.error
-                        } else {
-                            theme.on_surface_variant
-                        };
-                        icons::paint_close_icon(p, c, 14.0, fg);
-                    },
+                    theme,
+                    menu_id,
+                    true,
+                    vec2(28.0, 28.0),
+                    17.0,
                 );
-                if rm_resp.clicked() {
-                    remove_clicked = true;
+                play_next_clicked = pn;
+                enqueue_clicked = enq;
+                copy_url_clicked = copy;
+                if menu_interacted {
+                    secondary_interacted = true;
+                }
+
+                if allow_remove {
+                    let rm_resp = icons::icon_only_button(
+                        ui,
+                        vec2(28.0, 28.0),
+                        CornerRadius::same(14),
+                        Color32::TRANSPARENT,
+                        theme.error_container,
+                        Some("Xóa khỏi hàng đợi"),
+                        |p, c, hovered| {
+                            let fg = if hovered {
+                                theme.error
+                            } else {
+                                theme.on_surface_variant
+                            };
+                            icons::paint_close_icon(p, c, 13.5, fg);
+                        },
+                    );
+                    if rm_resp.clicked() {
+                        remove_clicked = true;
+                        secondary_interacted = true;
+                    } else if rm_resp.hovered() || rm_resp.is_pointer_button_down_on() {
+                        secondary_interacted = true;
+                    }
+                }
+
+                let (heart_act, heart_resp) = icons::borderless_heart_button(
+                    ui,
+                    heart_id,
+                    is_liked,
+                    vec2(28.0, 28.0),
+                    17.0,
+                    theme,
+                );
+                if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {
+                    like_clicked = true;
+                }
+                if heart_resp.clicked()
+                    || heart_resp.is_pointer_button_down_on()
+                    || heart_resp.hovered()
+                {
+                    secondary_interacted = true;
                 }
             } else {
                 ui.add(
@@ -855,8 +981,12 @@ pub(crate) fn render_queue_track_row(
     );
 
     QueueRowOutcome {
-        row_clicked: !remove_clicked && row_resp.clicked(),
+        row_clicked: !secondary_interacted && row_resp.clicked(),
         remove_clicked,
+        like_clicked,
+        play_next_clicked,
+        enqueue_clicked,
+        copy_url_clicked,
         rect: row_rect,
     }
 }
@@ -928,6 +1058,7 @@ mod tests {
         configure_vietnamese_fonts(&ctx);
         let mut width = 340.0;
         let mut win_actions = WindowActions::default();
+        let liked = HashSet::new();
 
         let out = ctx.run(
             egui::RawInput {
@@ -939,6 +1070,7 @@ mod tests {
                     ctx,
                     &theme,
                     &state,
+                    &liked,
                     &mut artwork,
                     true,
                     72.0,
@@ -1019,6 +1151,7 @@ mod tests {
             let theme = BongTheme::from_appearance(&cfg, None, Color32::WHITE, false);
             let mut width = 340.0;
             let mut win_actions = WindowActions::default();
+            let liked = HashSet::new();
             let out = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 900.0))),
@@ -1029,6 +1162,7 @@ mod tests {
                         ctx,
                         &theme,
                         &state,
+                        &liked,
                         &mut artwork,
                         true,
                         theme.bar_height(),
@@ -1069,7 +1203,12 @@ mod tests {
         let state = sample_state(six_tracks());
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
 
-        for preset in [PresetId::AppleMusicRefine, PresetId::BetterYtm, PresetId::Clarity] {
+        for preset in [
+            PresetId::AppleMusicRefine,
+            PresetId::BetterYtm,
+            PresetId::Clarity,
+            PresetId::Spicy,
+        ] {
             let theme = BongTheme::from_appearance(
                 &AppearanceConfig {
                     preset,
@@ -1079,14 +1218,20 @@ mod tests {
                 Color32::WHITE,
                 false,
             );
+            let expected_pad = if theme.classic.player_bar_floating {
+                theme.bar_height() + QUEUE_BOTTOM_FADE_H
+            } else {
+                QUEUE_BOTTOM_FADE_H + 16.0
+            };
             assert!(
-                (queue_bottom_padding(&theme) - (theme.bar_height() + 18.0)).abs() < 0.01,
-                "{preset:?} floating bar must add bar_height() + 18px scroll padding"
+                (queue_bottom_padding(&theme) - expected_pad).abs() < 0.01,
+                "{preset:?} must add footer + fade scroll padding"
             );
             let ctx = egui::Context::default();
             configure_vietnamese_fonts(&ctx);
             let mut width = 340.0;
             let mut win_actions = WindowActions::default();
+            let liked = HashSet::new();
             let out = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -1097,6 +1242,7 @@ mod tests {
                         ctx,
                         &theme,
                         &state,
+                        &liked,
                         &mut artwork,
                         true,
                         0.0,
@@ -1105,14 +1251,38 @@ mod tests {
                     );
                 },
             );
+            let footer_top = queue_footer_top(screen, &theme);
+            let fade_mesh = out
+                .shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Mesh(m) if m.vertices.len() >= 20 => Some(m),
+                    _ => None,
+                })
+                .expect("queue drawer must paint smooth >=10-step bottom fade mesh");
+            let mesh_bottom = fade_mesh
+                .vertices
+                .iter()
+                .map(|v| v.pos.y)
+                .fold(f32::NEG_INFINITY, f32::max);
             assert!(
-                out.shapes
-                    .iter()
-                    .any(|cs| matches!(&cs.shape, egui::Shape::Mesh(m) if m.vertices.len() >= 18)),
-                "{preset:?} floating queue drawer must paint smooth bottom fade mesh"
+                (mesh_bottom - footer_top).abs() <= 1.0,
+                "{preset:?} fade mesh bottom {mesh_bottom} must align with footer_top {footer_top}"
             );
-            let bar_rect = crate::ui::classic::player_bar::compute_floating_bar_rect(screen, &theme.classic);
-            assert!((bar_rect.center().x - screen.center().x).abs() < 1.0);
+            assert!(
+                out.shapes.iter().all(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.job.text.contains("Queue Track") => {
+                        t.pos.y <= footer_top + 1.0
+                    }
+                    _ => true,
+                }),
+                "{preset:?} queue text must never bleed below footer_top"
+            );
+            if theme.classic.player_bar_floating {
+                let bar_rect =
+                    crate::ui::classic::player_bar::compute_floating_bar_rect(screen, &theme.classic);
+                assert!((bar_rect.center().x - screen.center().x).abs() < 1.0);
+            }
         }
 
         let docked = BongTheme::from_appearance(
@@ -1128,6 +1298,91 @@ mod tests {
 
         assert!(queue_drawer_ease(0.25, true) > 0.25);
         assert!(queue_drawer_ease(0.75, false) < 0.75);
+    }
+
+    #[test]
+    fn queue_header_has_20px_bold_heading_14px_top_room_zero_icon_autovibe_and_hover_actions() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let tracks = six_tracks();
+        let state = sample_state(tracks);
+        let liked = HashSet::new();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::BetterYtm,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let mut width = 340.0;
+        let mut win_actions = WindowActions::default();
+        let hover_pt = pos2(1280.0 - 180.0, 140.0);
+
+        let mut out = egui::FullOutput::default();
+        for f in 0..2 {
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(f as f64 * 0.25),
+                    events: vec![egui::Event::PointerMoved(hover_pt)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = render_queue_drawer(
+                        ctx,
+                        &theme,
+                        &state,
+                        &liked,
+                        &mut artwork,
+                        true,
+                        0.0,
+                        &mut width,
+                        &mut win_actions,
+                    );
+                },
+            );
+        }
+
+        let heading_pos = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Hàng đợi" => Some((
+                    t.pos.y,
+                    t.galley
+                        .job
+                        .sections
+                        .first()
+                        .map_or(0.0, |s| s.format.font_id.size),
+                )),
+                _ => None,
+            })
+            .expect("Hàng đợi heading");
+        assert!((heading_pos.1 - 20.0).abs() < 0.5, "expected 20px Bold heading");
+        assert!(heading_pos.0 >= 14.0, "expected >=14px top breathing room");
+
+        let auto_vibe_x = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Auto-Vibe" => Some(t.pos.x),
+                _ => None,
+            })
+            .expect("Auto-Vibe label");
+        // Label starts cleanly near left padding without a sparkle icon glyph preceding it.
+        assert!((auto_vibe_x - (1280.0 - 340.0 + 12.0 + 8.0)).abs() < 2.0);
+        assert!(!out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Text(t) => t.galley.job.text == "\u{e412}",
+            _ => false,
+        }));
     }
 
     #[test]

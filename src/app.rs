@@ -2165,14 +2165,18 @@ mod tests {
                 UiFontFamily::PlusJakartaSans => 11,
                 UiFontFamily::SegoeUi => 7,
             };
-            assert_eq!(fonts.font_data.len(), expected_data_count);
+            let bundled: Vec<_> = fonts
+                .font_data
+                .iter()
+                .filter(|(k, _)| !k.starts_with("sys_"))
+                .collect();
+            assert_eq!(bundled.len(), expected_data_count);
             assert!(!fonts.font_data.contains_key("Ubuntu-Light"));
             assert!(
-                fonts
-                    .font_data
-                    .values()
-                    .all(|data| matches!(data.font, std::borrow::Cow::Borrowed(_))),
-                "Fonts must use zero-copy Cow::Borrowed static data"
+                bundled
+                    .iter()
+                    .all(|(_, data)| matches!(data.font, std::borrow::Cow::Borrowed(_))),
+                "Bundled fonts must use zero-copy Cow::Borrowed static data"
             );
             for key in ["light", "regular", "medium", "semibold", "bold", "extrabold", "icons"] {
                 assert!(
@@ -2556,6 +2560,7 @@ mod tests {
                 ctx,
                 &theme,
                 &state,
+                &liked,
                 &mut artwork,
                 true,
                 PLAYER_BAR_HEIGHT,
