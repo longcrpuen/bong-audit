@@ -193,7 +193,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             let _ = proxy_audio.send_event(UserEvent::RequestRepaint);
         }));
 
-        ui::theme::configure_vietnamese_fonts(&egui_ctx);
+        egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let mut egui_state = egui_winit::State::new(
             egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -206,14 +206,17 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
 
         let media_controls =
             app::init_media_controls(&window, deps.engine.clone(), egui_ctx.clone());
-        let app = app::BongApp::new(
+        let app = app::BongApp::new_with_config_path(
             deps.rt,
             deps.db,
             deps.sc,
             deps.engine,
             media_controls,
             adapter_name,
+            Some(ui::preset::resolve_config_path()),
         );
+        ui::theme::install_fonts(&egui_ctx, app.appearance.resolved_font());
+        egui_ctx.set_zoom_factor(app.appearance.ui_zoom);
         app.theme.apply(&egui_ctx);
 
         let mem_c = read_process_memory_mb();
@@ -292,15 +295,31 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             WindowEvent::ScaleFactorChanged { .. } => {
                 rt.window.request_redraw();
             }
+            WindowEvent::Occluded(occluded) => {
+                let minimized = rt.window.is_minimized().unwrap_or(false);
+                rt.app.set_window_visibility(!occluded, minimized);
+                if occluded || minimized {
+                    self.next_repaint_at = None;
+                } else {
+                    rt.window.request_redraw();
+                }
+            }
             WindowEvent::RedrawRequested => {
                 self.next_repaint_at = None;
                 let size = rt.window.inner_size();
-                if rt.window.is_minimized().unwrap_or(false) || size.width == 0 || size.height == 0 {
+                let minimized = rt.window.is_minimized().unwrap_or(false);
+                if minimized || size.width == 0 || size.height == 0 {
+                    rt.app.set_window_visibility(false, minimized);
                     return;
                 }
+                rt.app.set_window_visibility(true, false);
                 self.trimmed_for_idle = false;
                 let mut raw_input = rt.egui_state.take_egui_input(&rt.window);
-                let glide_active = rt.wheel_glide.filter(&mut raw_input.events, Instant::now());
+                let glide_active = rt.wheel_glide.filter_with_mode(
+                    &mut raw_input.events,
+                    Instant::now(),
+                    rt.app.appearance.smooth_scroll,
+                );
                 let is_maximized = rt.window.is_maximized();
                 let mut win_actions = ui::WindowActions::default();
                 let mut app_repaint: Option<Duration> = None;

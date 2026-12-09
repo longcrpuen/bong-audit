@@ -11,7 +11,7 @@ use crate::ui::home_explore::{
 };
 use crate::ui::icons;
 use crate::ui::skeleton::{render_card_shelf, render_shelf_header};
-use crate::ui::theme::{BongTheme, display_font_id};
+use crate::ui::theme::{BongTheme, bold, display_font_id, medium};
 use crate::ui::track_row::{
     TRACK_ROW_GAP, TRACK_ROW_HEIGHT, empty_box, render_clickable_track_row,
     render_track_rows_slice, visible_rows_range,
@@ -54,7 +54,7 @@ pub fn render_library_view(
                 ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Thư viện")
-                    .font(display_font_id(22.0))
+                    .font(bold(22.0))
                     .color(theme.on_surface),
             );
             ui.add_space(10.0);
@@ -70,18 +70,23 @@ pub fn render_library_view(
                 ),
             ] {
                 let selected = sub_tab == tab;
-                let btn = egui::Button::new(RichText::new(label).color(if selected {
-                    theme.on_secondary_container
-                } else {
-                    theme.on_surface_variant
-                }))
+                let btn = egui::Button::new(
+                    RichText::new(label)
+                        .font(medium(13.0))
+                        .color(if selected {
+                            theme.on_secondary_container
+                        } else {
+                            theme.on_surface_variant
+                        }),
+                )
                 .fill(if selected {
                     theme.secondary_container
                 } else {
                     theme.surface_container_low
                 })
                 .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(16));
+                .min_size(vec2(0.0, theme.classic.chip_height))
+                .corner_radius(CornerRadius::same(theme.classic.chip_radius));
                 if ui.add(btn).clicked() {
                     actions.switch_library_subtab = Some(tab);
                 }

@@ -4,6 +4,7 @@ pub mod home_explore;
 pub mod icons;
 pub mod overlays;
 pub mod player_bar;
+pub mod preset;
 pub mod search_bar;
 pub mod search_view;
 pub mod settings_view;

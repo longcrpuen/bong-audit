@@ -1,16 +1,43 @@
 use bong::audio::{AudioState, ProcessMemoryMb};
 use bong::models::CrossfadeStyle;
-use egui::{Align, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText, Sense, Stroke, vec2};
+use egui::{
+    Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, Sense, Stroke,
+    StrokeKind, pos2, vec2,
+};
 
-use crate::ui::{NavDestination, PAGE_CONTENT_MARGIN};
 use crate::ui::arrive;
 use crate::ui::icons;
 use crate::ui::player_bar::paint_slim_slider;
-use crate::ui::theme::{BongTheme, display_font_id};
+use crate::ui::preset::{
+    AccentMode, AccentSource, AppearanceConfig, BarLayout, CoverShape, FontChoice,
+    NavIndicatorStyle, PlayButtonStyle, PresetId, ProgressPlacement, ThemeMode,
+};
+use crate::ui::theme::{BongTheme, bold, medium, regular, semibold};
 use crate::ui::track_row::ViewsActions;
+use crate::ui::{NavDestination, PAGE_CONTENT_MARGIN};
 
 const GROUP_GAP_Y: f32 = 2.0;
 const COLUMN_GAP_X: f32 = 16.0;
+
+const ACCENT_SWATCHES: [[u8; 3]; 8] = [
+    [0xF2, 0x8B, 0x50],
+    [0xFF, 0x30, 0x48],
+    [0xFA, 0x58, 0x6A],
+    [0x4C, 0xC2, 0xFF],
+    [0x1D, 0xB9, 0x54],
+    [0xA7, 0x8B, 0xFA],
+    [0xF5, 0x9E, 0x0B],
+    [0xEC, 0x48, 0x99],
+];
+
+const FLAT_SWATCHES: [[u8; 3]; 6] = [
+    [0x0C, 0x0A, 0x0E],
+    [0x00, 0x00, 0x00],
+    [0x18, 0x18, 0x1B],
+    [0x1E, 0x20, 0x28],
+    [0xF3, 0xF3, 0xF3],
+    [0xFA, 0xF8, 0xF5],
+];
 
 /// M3E grouped-list corner radius (`20px` outer corners, `4px` inner corners).
 pub fn m3e_group_corner_radius(idx: usize, count: usize) -> CornerRadius {
@@ -39,11 +66,13 @@ pub fn render_settings_view(
     ui: &mut egui::Ui,
     theme: &BongTheme,
     state: &AudioState,
+    appearance: &mut AppearanceConfig,
     ram: ProcessMemoryMb,
     gpu_adapter_name: &str,
     reset_scroll: bool,
-) -> (ViewsActions, f32) {
+) -> (ViewsActions, f32, bool) {
     let mut actions = ViewsActions::default();
+    let mut appearance_changed = false;
 
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt(NavDestination::Settings.scroll_id_salt())
@@ -58,60 +87,926 @@ pub fn render_settings_view(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-            RichText::new("Cài đặt")
-                .font(display_font_id(24.0))
-                .color(theme.on_surface),
-        );
-        ui.add_space(10.0);
-
-        let avail_w = ui.available_width();
-        let two_cols = avail_w >= 720.0;
-        let settings_since = arrive::group(ui, "settings_cards");
-
-        if two_cols {
-            let col_w = ((avail_w - COLUMN_GAP_X) * 0.5).max(260.0);
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(
-                    vec2(col_w, 0.0),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.set_width(col_w);
-                        render_audio_column(ui, theme, state, settings_since, &mut actions);
-                    },
+                    RichText::new("Cài đặt")
+                        .font(bold(24.0))
+                        .color(theme.on_surface),
                 );
-                ui.add_space(COLUMN_GAP_X);
-                ui.allocate_ui_with_layout(
-                    vec2(col_w, 0.0),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.set_width(col_w);
-                        render_appearance_and_system_column(
-                            ui,
-                            theme,
-                            state,
-                            ram,
-                            gpu_adapter_name,
-                            settings_since,
+                ui.add_space(10.0);
+
+                let settings_since = arrive::group(ui, "settings_cards");
+
+                render_appearance_section(
+                    ui,
+                    theme,
+                    appearance,
+                    settings_since,
+                    &mut appearance_changed,
+                );
+                ui.add_space(20.0);
+
+                let avail_w = ui.available_width();
+                let two_cols = avail_w >= 720.0;
+                if two_cols {
+                    let col_w = ((avail_w - COLUMN_GAP_X) * 0.5).max(260.0);
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(col_w, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(col_w);
+                                render_audio_column(ui, theme, state, settings_since, &mut actions);
+                            },
                         );
-                    },
-                );
-            });
-        } else {
-            render_audio_column(ui, theme, state, settings_since, &mut actions);
-            ui.add_space(16.0);
-            render_appearance_and_system_column(
-                ui,
-                theme,
-                state,
-                ram,
-                gpu_adapter_name,
-                settings_since,
-            );
-        }
+                        ui.add_space(COLUMN_GAP_X);
+                        ui.allocate_ui_with_layout(
+                            vec2(col_w, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(col_w);
+                                render_system_column(
+                                    ui,
+                                    theme,
+                                    state,
+                                    appearance,
+                                    ram,
+                                    gpu_adapter_name,
+                                    settings_since,
+                                );
+                            },
+                        );
+                    });
+                } else {
+                    render_audio_column(ui, theme, state, settings_since, &mut actions);
+                    ui.add_space(16.0);
+                    render_system_column(
+                        ui,
+                        theme,
+                        state,
+                        appearance,
+                        ram,
+                        gpu_adapter_name,
+                        settings_since,
+                    );
+                }
             });
     });
 
-    (actions, scroll_out.state.offset.y)
+    (actions, scroll_out.state.offset.y, appearance_changed)
+}
+
+fn render_appearance_section(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    cfg: &mut AppearanceConfig,
+    settings_since: Option<f64>,
+    changed: &mut bool,
+) {
+    ui.label(
+        RichText::new("Giao diện & Chủ đề")
+            .font(semibold(17.0))
+            .color(theme.on_surface),
+    );
+    ui.add_space(8.0);
+
+    // Card 1: Theme mode + Accent source + Accent controls + 10 Classic Presets Grid
+    arrive::item(ui, settings_since, 0, arrive::RISE, |ui| {
+        grouped_card(ui, theme, m3e_group_corner_radius(0, 2), |ui| {
+            let avail_w = ui.available_width();
+            let split_hdr = avail_w >= 680.0;
+            if split_hdr {
+                let half = ((avail_w - 16.0) * 0.5).max(220.0);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(half, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(half);
+                            render_theme_mode_selector(ui, theme, cfg, changed);
+                        },
+                    );
+                    ui.add_space(16.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(half, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(half);
+                            render_accent_source_selector(ui, theme, cfg, changed);
+                        },
+                    );
+                });
+            } else {
+                render_theme_mode_selector(ui, theme, cfg, changed);
+                ui.add_space(10.0);
+                render_accent_source_selector(ui, theme, cfg, changed);
+            }
+
+            if cfg.accent_source == AccentSource::Custom {
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    ui.label(
+                        RichText::new("Màu tùy chỉnh:")
+                            .font(regular(12.5))
+                            .color(theme.on_surface_variant),
+                    );
+                    for swatch in ACCENT_SWATCHES {
+                        let col = Color32::from_rgb(swatch[0], swatch[1], swatch[2]);
+                        let active = cfg.custom_accent == swatch;
+                        let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        ui.painter().circle_filled(r.center(), 9.0, col);
+                        if active {
+                            ui.painter().circle_stroke(
+                                r.center(),
+                                10.5,
+                                Stroke::new(2.0_f32, theme.on_surface),
+                            );
+                        }
+                        if resp.clicked() {
+                            cfg.custom_accent = swatch;
+                            *changed = true;
+                        }
+                    }
+                    if ui.color_edit_button_srgb(&mut cfg.custom_accent).changed() {
+                        *changed = true;
+                    }
+                });
+            }
+
+            ui.add_space(10.0);
+            if toggle_row(
+                ui,
+                theme,
+                "accent_controls_toggle",
+                "Nút điều khiển theo màu nhấn",
+                "Tô màu nhấn cho nút Phát/Tạm dừng và các nút kích hoạt.",
+                cfg.accent_controls,
+            ) {
+                cfg.accent_controls = !cfg.accent_controls;
+                *changed = true;
+            }
+
+            ui.add_space(14.0);
+            ui.label(
+                RichText::new("Classic Presets (10 mẫu)")
+                    .font(semibold(14.0))
+                    .color(theme.on_surface),
+            );
+            ui.add_space(8.0);
+
+            let grid_w = ui.available_width();
+            let gap = 16.0_f32;
+            let min_col_w = 200.0_f32;
+            let cols = ((grid_w + gap) / (min_col_w + gap))
+                .floor()
+                .clamp(2.0, 4.0) as usize;
+            let card_w = ((grid_w - gap * (cols - 1) as f32) / cols as f32).max(140.0);
+
+            for row_presets in PresetId::ALL.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for &preset_id in row_presets {
+                        render_preset_card(ui, theme, cfg, preset_id, card_w, changed);
+                    }
+                });
+                ui.add_space(12.0);
+            }
+        });
+    });
+    ui.add_space(GROUP_GAP_Y);
+
+    // Card 2: Giao diện & Hiển thị controls
+    arrive::item(ui, settings_since, 1, arrive::RISE, |ui| {
+        grouped_card(ui, theme, m3e_group_corner_radius(1, 2), |ui| {
+            ui.label(
+                RichText::new("Giao diện & Hiển thị")
+                    .font(semibold(15.0))
+                    .color(theme.on_surface),
+            );
+            ui.add_space(10.0);
+
+            let avail_w = ui.available_width();
+            let two_cols = avail_w >= 680.0;
+            if two_cols {
+                let col_w = ((avail_w - COLUMN_GAP_X) * 0.5).max(240.0);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(col_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(col_w);
+                            render_display_toggles_col(ui, theme, cfg, changed);
+                        },
+                    );
+                    ui.add_space(COLUMN_GAP_X);
+                    ui.allocate_ui_with_layout(
+                        vec2(col_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(col_w);
+                            render_display_sliders_col(ui, theme, cfg, changed);
+                        },
+                    );
+                });
+            } else {
+                render_display_toggles_col(ui, theme, cfg, changed);
+                ui.add_space(12.0);
+                render_display_sliders_col(ui, theme, cfg, changed);
+            }
+        });
+    });
+}
+
+fn render_theme_mode_selector(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    cfg: &mut AppearanceConfig,
+    changed: &mut bool,
+) {
+    ui.label(
+        RichText::new("Chế độ màu")
+            .font(medium(13.5))
+            .color(theme.on_surface),
+    );
+    ui.add_space(6.0);
+    let modes = [
+        (ThemeMode::System, "Theo hệ thống"),
+        (ThemeMode::Light, "Sáng"),
+        (ThemeMode::Dark, "Tối"),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        for (mode, label) in modes {
+            if chip_option(ui, theme, label, cfg.theme_mode == mode) {
+                cfg.theme_mode = mode;
+                *changed = true;
+            }
+        }
+    });
+}
+
+fn render_accent_source_selector(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    cfg: &mut AppearanceConfig,
+    changed: &mut bool,
+) {
+    ui.label(
+        RichText::new("Màu nhấn")
+            .font(medium(13.5))
+            .color(theme.on_surface),
+    );
+    ui.add_space(6.0);
+    let sources = [
+        (AccentSource::Cover, "Theo ảnh bìa"),
+        (AccentSource::Preset, "Mặc định theme"),
+        (AccentSource::Custom, "Tùy chỉnh"),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        for (src, label) in sources {
+            if chip_option(ui, theme, label, cfg.accent_source == src) {
+                cfg.accent_source = src;
+                *changed = true;
+            }
+        }
+    });
+}
+
+fn render_preset_card(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    cfg: &mut AppearanceConfig,
+    preset_id: PresetId,
+    card_w: f32,
+    changed: &mut bool,
+) {
+    let spec = preset_id.spec();
+    let selected = cfg.preset == preset_id;
+    let preview_h = 80.0_f32;
+    let card_h = preview_h + 62.0;
+
+    let (card_rect, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+    let hovered = resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let bg = if selected {
+        theme.surface_container_highest
+    } else if hovered {
+        theme.surface_container_high
+    } else {
+        theme.surface_container_low
+    };
+    let border = if selected {
+        Stroke::new(2.0_f32, theme.primary)
+    } else if hovered {
+        Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.18))
+    } else {
+        Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.08))
+    };
+
+    ui.painter().rect(
+        card_rect,
+        CornerRadius::same(14),
+        bg,
+        border,
+        StrokeKind::Inside,
+    );
+
+    // Procedural vector mini-preview reflecting actual preset tokens
+    let preview_rect = Rect::from_min_size(
+        card_rect.min + vec2(8.0, 8.0),
+        vec2((card_w - 16.0).max(60.0), preview_h),
+    );
+    let preview_bg = if theme.is_light {
+        spec.solid_light
+    } else {
+        spec.solid_dark
+    };
+    let preview_accent = match spec.accent {
+        AccentMode::Cover => Color32::from_rgb(0xF2, 0x8B, 0x50),
+        AccentMode::Fixed(c) => {
+            if theme.is_light && c == Color32::WHITE {
+                Color32::from_rgb(36, 36, 42)
+            } else {
+                c
+            }
+        }
+        AccentMode::System => Color32::from_rgb(0x4C, 0xC2, 0xFF),
+    };
+    let p_r = CornerRadius::same(spec.card_radius.min(12));
+    ui.painter().rect_filled(preview_rect, p_r, preview_bg);
+
+    if spec.ambient_cover_sync {
+        ui.painter().circle_filled(
+            pos2(preview_rect.left() + 26.0, preview_rect.top() + 22.0),
+            26.0,
+            preview_accent.gamma_multiply(0.14),
+        );
+    }
+
+    // Mini sidebar
+    let sb_w = 24.0_f32;
+    let sb_rect = Rect::from_min_size(preview_rect.min, vec2(sb_w, preview_h - 20.0));
+    let sb_fill = if theme.is_light {
+        Color32::from_black_alpha(12)
+    } else {
+        Color32::from_white_alpha(12)
+    };
+    ui.painter().rect_filled(
+        sb_rect,
+        CornerRadius {
+            nw: p_r.nw,
+            ..Default::default()
+        },
+        sb_fill,
+    );
+    let nav_pill = Rect::from_min_size(sb_rect.min + vec2(4.0, 12.0), vec2(sb_w - 8.0, 7.0));
+    match spec.nav_indicator {
+        NavIndicatorStyle::Pill => {
+            ui.painter()
+                .rect_filled(nav_pill, CornerRadius::same(3), preview_accent.gamma_multiply(0.45));
+        }
+        NavIndicatorStyle::LeftBar => {
+            ui.painter()
+                .rect_filled(nav_pill, CornerRadius::same(2), theme.on_surface.gamma_multiply(0.16));
+            ui.painter().rect_filled(
+                Rect::from_min_size(nav_pill.min + vec2(-1.0, 1.0), vec2(2.0, 5.0)),
+                CornerRadius::same(1),
+                preview_accent,
+            );
+        }
+    }
+
+    // Mini search bar + cover card inside body
+    let body_left = sb_rect.right() + 8.0;
+    ui.painter().rect_filled(
+        Rect::from_min_size(pos2(body_left, preview_rect.top() + 6.0), vec2(46.0, 8.0)),
+        CornerRadius::same((spec.search_radius / 5).max(2)),
+        theme.on_surface.gamma_multiply(0.14),
+    );
+    let art_center = pos2(body_left + 16.0, preview_rect.top() + 36.0);
+    if spec.cover_shape == CoverShape::SpinningRecord {
+        ui.painter()
+            .circle_filled(art_center, 12.0, preview_accent.gamma_multiply(0.85));
+        ui.painter().circle_filled(art_center, 3.0, preview_bg);
+    } else {
+        let cr = (spec.cover_radius / 3).clamp(2, 8);
+        ui.painter().rect_filled(
+            Rect::from_center_size(art_center, vec2(24.0, 24.0)),
+            CornerRadius::same(cr),
+            preview_accent.gamma_multiply(0.80),
+        );
+        ui.painter().rect_filled(
+            Rect::from_min_size(pos2(body_left + 32.0, preview_rect.top() + 26.0), vec2(24.0, 24.0)),
+            CornerRadius::same(cr),
+            theme.on_surface.gamma_multiply(0.16),
+        );
+    }
+
+    // Mini player bar
+    let bar_h = if spec.bar_height <= 68.0 { 16.0 } else { 20.0 };
+    let bar_rect = if spec.player_bar_floating {
+        Rect::from_min_max(
+            pos2(preview_rect.left() + 6.0, preview_rect.bottom() - bar_h - 3.0),
+            pos2(preview_rect.right() - 6.0, preview_rect.bottom() - 3.0),
+        )
+    } else {
+        Rect::from_min_max(
+            pos2(preview_rect.left(), preview_rect.bottom() - bar_h),
+            preview_rect.max,
+        )
+    };
+    let bar_col = if spec.bar_alpha <= 0.01 {
+        Color32::TRANSPARENT
+    } else {
+        spec.bar_color.unwrap_or(if theme.is_light {
+            Color32::from_black_alpha(26)
+        } else {
+            Color32::from_black_alpha(150)
+        })
+    };
+    let bar_r = if spec.player_bar_floating {
+        CornerRadius::same(6)
+    } else {
+        CornerRadius {
+            sw: p_r.sw,
+            se: p_r.se,
+            ..Default::default()
+        }
+    };
+    ui.painter().rect_filled(bar_rect, bar_r, bar_col);
+    if spec.bar_border {
+        ui.painter().line_segment(
+            [bar_rect.left_top(), bar_rect.right_top()],
+            Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.22)),
+        );
+    }
+
+    // Mini progress bar
+    let prog_h = if spec.progress_px >= 6.0 { 3.0 } else { 1.8 };
+    let prog_y = if spec.progress_placement == ProgressPlacement::BottomEdge {
+        bar_rect.bottom() - prog_h
+    } else {
+        bar_rect.top()
+    };
+    let prog_col = spec.progress_color.unwrap_or(preview_accent);
+    ui.painter().rect_filled(
+        Rect::from_min_size(
+            pos2(bar_rect.left() + 2.0, prog_y),
+            vec2((bar_rect.width() - 4.0) * 0.62, prog_h),
+        ),
+        CornerRadius::same(1),
+        prog_col.gamma_multiply(spec.progress_alpha),
+    );
+
+    // Mini transport vs song middle
+    let play_x = match spec.bar_layout {
+        BarLayout::Standard => bar_rect.center().x,
+        BarLayout::SongMiddle => bar_rect.left() + 18.0,
+    };
+    let play_c = pos2(play_x, bar_rect.center().y + 1.0);
+    match spec.play_button {
+        PlayButtonStyle::Filled => {
+            ui.painter().circle_filled(play_c, 4.0, preview_accent);
+        }
+        PlayButtonStyle::Ghost => {
+            ui.painter()
+                .circle_stroke(play_c, 4.0, Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.55)));
+        }
+    }
+    if spec.bar_layout == BarLayout::SongMiddle {
+        ui.painter().rect_filled(
+            Rect::from_center_size(pos2(bar_rect.center().x, bar_rect.center().y + 1.0), vec2(36.0, 5.0)),
+            CornerRadius::same(2),
+            theme.on_surface.gamma_multiply(0.32),
+        );
+    }
+
+    // Name + concise Vietnamese blurb
+    let text_top = preview_rect.bottom() + 8.0;
+    let text_rect = Rect::from_min_max(
+        pos2(card_rect.left() + 10.0, text_top),
+        pos2(card_rect.right() - 10.0, card_rect.bottom() - 6.0),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(text_rect)
+            .layout(Layout::top_down(Align::Min)),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(preset_id.display_name())
+                            .font(semibold(13.0))
+                            .color(if selected {
+                                theme.primary
+                            } else {
+                                theme.on_surface
+                            }),
+                    )
+                    .truncate()
+                    .selectable(false),
+                );
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(preset_id.blurb())
+                        .font(regular(11.0))
+                        .color(theme.on_surface_variant),
+                )
+                .wrap()
+                .selectable(false),
+            );
+        },
+    );
+
+    if resp.clicked() && !selected {
+        cfg.preset = preset_id;
+        cfg.accent_controls = spec.accent_controls_default;
+        *changed = true;
+    }
+}
+
+fn render_display_toggles_col(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    cfg: &mut AppearanceConfig,
+    changed: &mut bool,
+) {
+    if toggle_row(
+        ui,
+        theme,
+        "classic_titlebar_toggle",
+        "Thanh tiêu đề cổ điển",
+        "Dùng 3 nút cửa sổ phẳng 46px góc phải và nút thu gọn tròn.",
+        cfg.classic_titlebar,
+    ) {
+        cfg.classic_titlebar = !cfg.classic_titlebar;
+        *changed = true;
+    }
+    ui.add_space(10.0);
+
+    if toggle_row(
+        ui,
+        theme,
+        "centered_search_toggle",
+        "Căn giữa thanh tìm kiếm",
+        "Đặt thanh tìm kiếm ở chính giữa thanh tiêu đề trên cùng.",
+        cfg.centered_search_bar,
+    ) {
+        cfg.centered_search_bar = !cfg.centered_search_bar;
+        *changed = true;
+    }
+    ui.add_space(10.0);
+
+    if toggle_row(
+        ui,
+        theme,
+        "smooth_scroll_toggle",
+        "Cuộn mượt",
+        "Nội suy mượt cho con lăn chuột và đà trượt touchpad.",
+        cfg.smooth_scroll,
+    ) {
+        cfg.smooth_scroll = !cfg.smooth_scroll;
+        *changed = true;
+    }
+    ui.add_space(10.0);
+
+    if toggle_row(
+        ui,
+        theme,
+        "seek_knob_toggle",
+        "Luôn hiện núm thanh tiến trình",
+        "Giữ chấm tròn tua nhạc luôn hiển thị kể cả khi không di chuột.",
+        cfg.seek_knob_always,
+    ) {
+        cfg.seek_knob_always = !cfg.seek_knob_always;
+        *changed = true;
+    }
+    ui.add_space(10.0);
+
+    if toggle_row(
+        ui,
+        theme,
+        "glass_on_toggle",
+        "Hiệu ứng kính mờ",
+        "Làm mờ trong suốt thanh bên và thanh điều khiển phát nhạc.",
+        cfg.glass_on,
+    ) {
+        cfg.glass_on = !cfg.glass_on;
+        *changed = true;
+    }
+    ui.add_space(10.0);
+
+    if toggle_row(
+        ui,
+        theme,
+        "dim_bright_toggle",
+        "Làm tối ảnh bìa quá sáng",
+        "Tự động giảm chói màu nền từ ảnh bìa để giữ chữ luôn rõ nét.",
+        cfg.dim_bright,
+    ) {
+        cfg.dim_bright = !cfg.dim_bright;
+        *changed = true;
+    }
+    ui.add_space(10.0);
+
+    if toggle_row(
+        ui,
+        theme,
+        "flat_bg_toggle",
+        "Nền phẳng 1 màu",
+        "Tắt dải màu từ ảnh bìa và dùng một màu nền đồng nhất.",
+        cfg.flat_bg,
+    ) {
+        cfg.flat_bg = !cfg.flat_bg;
+        *changed = true;
+    }
+
+    if cfg.flat_bg {
+        ui.add_space(8.0);
+        let mut flat_rgb = cfg.flat_color.unwrap_or([
+            theme.surface.r(),
+            theme.surface.g(),
+            theme.surface.b(),
+        ]);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            ui.label(
+                RichText::new("Màu nền phẳng:")
+                    .font(regular(12.0))
+                    .color(theme.on_surface_variant),
+            );
+            for sw in FLAT_SWATCHES {
+                let col = Color32::from_rgb(sw[0], sw[1], sw[2]);
+                let active = cfg.flat_color == Some(sw);
+                let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                ui.painter().circle_filled(r.center(), 8.0, col);
+                ui.painter().circle_stroke(
+                    r.center(),
+                    8.5,
+                    Stroke::new(
+                        if active { 2.0_f32 } else { 1.0_f32 },
+                        if active {
+                            theme.primary
+                        } else {
+                            theme.on_surface.gamma_multiply(0.24)
+                        },
+                    ),
+                );
+                if resp.clicked() {
+                    cfg.flat_color = Some(sw);
+                    *changed = true;
+                }
+            }
+            if ui.color_edit_button_srgb(&mut flat_rgb).changed() {
+                cfg.flat_color = Some(flat_rgb);
+                *changed = true;
+            }
+        });
+    }
+}
+
+fn render_display_sliders_col(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    cfg: &mut AppearanceConfig,
+    changed: &mut bool,
+) {
+    if toggle_row(
+        ui,
+        theme,
+        "anim_bg_toggle",
+        "Nền chuyển động nhẹ",
+        "Các vùng màu dịu nhẹ trôi chậm khi đang phát (0% CPU khi tạm dừng).",
+        cfg.anim_bg,
+    ) {
+        cfg.anim_bg = !cfg.anim_bg;
+        *changed = true;
+    }
+    ui.add_space(10.0);
+
+    // Tốc độ nền: 0%..200%, step 10%
+    let mut bg_speed_pct = (cfg.bg_speed * 100.0).round();
+    if stepped_percent_slider(
+        ui,
+        theme,
+        "bong_settings_bg_speed",
+        "Tốc độ nền",
+        &mut bg_speed_pct,
+        0.0..=200.0,
+        10.0,
+    ) {
+        cfg.bg_speed = (bg_speed_pct / 100.0).clamp(0.0, 2.0);
+        *changed = true;
+    }
+    ui.add_space(10.0);
+
+    // Độ sáng nền: 20%..150%, step 10%
+    let mut bg_bright_pct = (cfg.bg_brightness * 100.0).round();
+    if stepped_percent_slider(
+        ui,
+        theme,
+        "bong_settings_bg_brightness",
+        "Độ sáng nền",
+        &mut bg_bright_pct,
+        20.0..=150.0,
+        10.0,
+    ) {
+        cfg.bg_brightness = (bg_bright_pct / 100.0).clamp(0.2, 1.5);
+        *changed = true;
+    }
+    ui.add_space(12.0);
+
+    // Font chữ
+    ui.label(
+        RichText::new("Font chữ")
+            .font(medium(13.5))
+            .color(theme.on_surface),
+    );
+    ui.add_space(6.0);
+    let font_opts = [
+        (FontChoice::Preset, "Theo preset"),
+        (FontChoice::Inter, "Inter"),
+        (FontChoice::PlusJakartaSans, "Plus Jakarta Sans"),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        for (choice, label) in font_opts {
+            if chip_option(ui, theme, label, cfg.font_choice == choice) {
+                cfg.font_choice = choice;
+                *changed = true;
+            }
+        }
+    });
+    ui.add_space(12.0);
+
+    // Tỷ lệ giao diện: 80%..150%, step 5%
+    let mut zoom_pct = (cfg.ui_zoom * 100.0).round();
+    if stepped_percent_slider(
+        ui,
+        theme,
+        "bong_settings_ui_zoom",
+        "Tỷ lệ giao diện (Ctrl + / - / 0)",
+        &mut zoom_pct,
+        80.0..=150.0,
+        5.0,
+    ) {
+        cfg.ui_zoom = (zoom_pct / 100.0).clamp(0.8, 1.5);
+        *changed = true;
+    }
+    ui.add_space(10.0);
+
+    // Tốc độ hiệu ứng: 0%..200%, step 25%
+    let mut anim_pct = (cfg.anim_speed * 100.0).round();
+    if stepped_percent_slider(
+        ui,
+        theme,
+        "bong_settings_anim_speed",
+        "Tốc độ hiệu ứng",
+        &mut anim_pct,
+        0.0..=200.0,
+        25.0,
+    ) {
+        cfg.anim_speed = (anim_pct / 100.0).clamp(0.0, 2.0);
+        *changed = true;
+    }
+}
+
+fn stepped_percent_slider(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    id_salt: &str,
+    label: &str,
+    pct_val: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+) -> bool {
+    ui.label(
+        RichText::new(label)
+            .font(medium(13.0))
+            .color(theme.on_surface),
+    );
+    ui.add_space(2.0);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        let slider_w = (ui.available_width() - 62.0).clamp(110.0, 280.0);
+        if paint_slim_slider(
+            ui,
+            egui::Id::new(id_salt),
+            pct_val,
+            range.clone(),
+            slider_w,
+            theme,
+        )
+        .changed()
+        {
+            *pct_val = ((*pct_val / step).round() * step).clamp(*range.start(), *range.end());
+            changed = true;
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("{:.0}%", *pct_val))
+                    .monospace()
+                    .size(12.5)
+                    .color(theme.primary),
+            );
+        });
+    });
+    changed
+}
+
+fn chip_option(ui: &mut egui::Ui, theme: &BongTheme, label: &str, selected: bool) -> bool {
+    let fill = if selected {
+        theme.primary_container
+    } else {
+        theme.surface_container_high
+    };
+    let fg = if selected {
+        theme.on_primary_container
+    } else {
+        theme.on_surface_variant
+    };
+    let btn = egui::Button::new(RichText::new(label).font(medium(12.5)).color(fg))
+        .fill(fill)
+        .stroke(if selected {
+            Stroke::new(1.0_f32, theme.primary.gamma_multiply(0.55))
+        } else {
+            Stroke::NONE
+        })
+        .min_size(vec2(0.0, 30.0))
+        .corner_radius(CornerRadius::same(12));
+    let resp = ui.add(btn);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp.clicked() && !selected
+}
+
+fn toggle_row(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    id_salt: &str,
+    title: &str,
+    subtitle: &str,
+    value: bool,
+) -> bool {
+    let mut toggled = false;
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.set_max_width((ui.available_width() - 56.0).max(120.0));
+            ui.label(
+                RichText::new(title)
+                    .font(medium(13.5))
+                    .color(theme.on_surface),
+            );
+            ui.label(
+                RichText::new(subtitle)
+                    .font(regular(11.5))
+                    .color(theme.on_surface_variant),
+            );
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (rect, resp) = ui.allocate_exact_size(vec2(42.0, 24.0), Sense::click());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let anim_t = crate::ui::theme::anim_bool_timed(
+                ui.ctx(),
+                egui::Id::new(id_salt),
+                value,
+                theme.scaled_anim_secs(0.14),
+            );
+            let track_fill = if value {
+                theme.primary
+            } else {
+                theme.surface_container_highest
+            };
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(12), track_fill);
+            let knob_x = rect.left() + 12.0 + anim_t * 18.0;
+            let knob_col = if value {
+                theme.on_primary
+            } else {
+                theme.on_surface_variant
+            };
+            ui.painter()
+                .circle_filled(pos2(knob_x, rect.center().y), 8.5, knob_col);
+            if resp.clicked() {
+                toggled = true;
+            }
+        });
+    });
+    toggled
 }
 
 fn render_audio_column(
@@ -123,7 +1018,7 @@ fn render_audio_column(
 ) {
     ui.label(
         RichText::new("Âm thanh & Phát lại")
-            .font(display_font_id(16.0))
+            .font(semibold(16.0))
             .color(theme.on_surface),
     );
     ui.add_space(8.0);
@@ -131,17 +1026,16 @@ fn render_audio_column(
     let count = 3;
 
     // 1. Auto-Mix duration (0..=8000 ms)
-    arrive::item(ui, settings_since, 0, arrive::RISE, |ui| {
+    arrive::item(ui, settings_since, 2, arrive::RISE, |ui| {
         grouped_card(ui, theme, m3e_group_corner_radius(0, count), |ui| {
             ui.label(
                 RichText::new("Auto-Mix mặc định")
-                    .strong()
-                    .size(14.0)
+                    .font(medium(14.0))
                     .color(theme.on_surface),
             );
             ui.label(
                 RichText::new("Thời lượng chồng âm giữa hai bài hát (0 - 8000 ms).")
-                    .size(12.0)
+                    .font(regular(12.0))
                     .color(theme.on_surface_variant),
             );
             ui.add_space(4.0);
@@ -174,17 +1068,16 @@ fn render_audio_column(
     ui.add_space(GROUP_GAP_Y);
 
     // 2. CrossfadeStyle selector (Linear, Smooth, BassSwap)
-    arrive::item(ui, settings_since, 1, arrive::RISE, |ui| {
+    arrive::item(ui, settings_since, 3, arrive::RISE, |ui| {
         grouped_card(ui, theme, m3e_group_corner_radius(1, count), |ui| {
             ui.label(
                 RichText::new("Kiểu chuyển tiếp (CrossfadeStyle)")
-                    .strong()
-                    .size(14.0)
+                    .font(medium(14.0))
                     .color(theme.on_surface),
             );
             ui.label(
                 RichText::new("Chọn đường cong gain & bộ lọc tần số khi chuyển bài tự động.")
-                    .size(12.0)
+                    .font(regular(12.0))
                     .color(theme.on_surface_variant),
             );
             ui.add_space(6.0);
@@ -236,14 +1129,14 @@ fn render_audio_column(
                         rect.center() + vec2(0.0, -7.0),
                         egui::Align2::CENTER_CENTER,
                         title,
-                        egui::FontId::proportional(13.0),
+                        medium(13.0),
                         fg,
                     );
                     ui.painter().text(
                         rect.center() + vec2(0.0, 9.0),
                         egui::Align2::CENTER_CENTER,
                         hint,
-                        egui::FontId::proportional(10.5),
+                        regular(10.5),
                         sub_fg,
                     );
                     if resp.clicked() && !selected {
@@ -256,12 +1149,11 @@ fn render_audio_column(
     ui.add_space(GROUP_GAP_Y);
 
     // 3. Master volume + Auto-Vibe toggle
-    arrive::item(ui, settings_since, 2, arrive::RISE, |ui| {
+    arrive::item(ui, settings_since, 4, arrive::RISE, |ui| {
         grouped_card(ui, theme, m3e_group_corner_radius(2, count), |ui| {
             ui.label(
                 RichText::new("Âm lượng tổng")
-                    .strong()
-                    .size(14.0)
+                    .font(medium(14.0))
                     .color(theme.on_surface),
             );
             ui.add_space(2.0);
@@ -297,13 +1189,12 @@ fn render_audio_column(
                     ui.set_max_width((ui.available_width() - 110.0).max(120.0));
                     ui.label(
                         RichText::new("Auto-Vibe")
-                            .strong()
-                            .size(13.5)
+                            .font(medium(13.5))
                             .color(theme.on_surface),
                     );
                     ui.label(
                         RichText::new("Tự động nối bài liên quan khi sắp hết hàng đợi.")
-                            .size(11.5)
+                            .font(regular(11.5))
                             .color(theme.on_surface_variant),
                     );
                 });
@@ -344,121 +1235,40 @@ fn render_audio_column(
     });
 }
 
-fn render_appearance_and_system_column(
+fn render_system_column(
     ui: &mut egui::Ui,
     theme: &BongTheme,
     state: &AudioState,
+    cfg: &AppearanceConfig,
     ram: ProcessMemoryMb,
     gpu_adapter_name: &str,
     settings_since: Option<f64>,
 ) {
     ui.label(
-        RichText::new("Giao diện & Hệ thống")
-            .font(display_font_id(16.0))
+        RichText::new("Hệ thống & Hiệu năng")
+            .font(semibold(16.0))
             .color(theme.on_surface),
     );
     ui.add_space(8.0);
 
-    let count = 2;
-
-    // 1. Clean Classic appearance card
-    arrive::item(ui, settings_since, 3, arrive::RISE, |ui| {
-        grouped_card(ui, theme, m3e_group_corner_radius(0, count), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Giao diện Classic")
-                        .strong()
-                        .size(14.0)
-                        .color(theme.on_surface),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    Frame::new()
-                        .fill(theme.primary_container)
-                        .corner_radius(CornerRadius::same(10))
-                        .stroke(Stroke::NONE)
-                        .inner_margin(Margin::symmetric(8, 2))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("Đang dùng")
-                                    .size(11.0)
-                                    .color(theme.on_primary_container),
-                            );
-                        });
-                });
-            });
-            ui.add_space(6.0);
-
-            let row_w = ui.available_width();
-            let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, 52.0), Sense::hover());
-            ui.painter().rect_filled(
-                row_rect,
-                CornerRadius::same(14),
-                theme.surface_container_high,
-            );
-
-            let sw_y = row_rect.center().y;
-            let sw_x = row_rect.left() + 18.0;
-            ui.painter()
-                .circle_filled(egui::pos2(sw_x, sw_y), 7.0, theme.surface);
-            ui.painter()
-                .circle_filled(egui::pos2(sw_x + 11.0, sw_y), 7.0, theme.primary_container);
-            ui.painter()
-                .circle_filled(egui::pos2(sw_x + 22.0, sw_y), 7.5, theme.primary);
-
-            let text_left = sw_x + 38.0;
-            let text_rect = egui::Rect::from_min_max(
-                egui::pos2(text_left, row_rect.top() + 7.0),
-                egui::pos2(row_rect.right() - 12.0, row_rect.bottom() - 7.0),
-            );
-            ui.scope_builder(
-                egui::UiBuilder::new()
-                    .max_rect(text_rect)
-                    .layout(Layout::top_down(Align::Min)),
-                |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("Bông Classic (Warm Dark)")
-                                .strong()
-                                .size(13.0)
-                                .color(theme.on_surface),
-                        )
-                        .truncate()
-                        .selectable(false),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("Tông đất ấm dịu mắt, bố cục gọn gàng tối ưu cho nghe nhạc dài.")
-                                .size(11.5)
-                                .color(theme.on_surface_variant),
-                        )
-                        .truncate()
-                        .selectable(false),
-                    );
-                },
-            );
-        });
-    });
-    ui.add_space(GROUP_GAP_Y);
-
-    // 2. System, Font hierarchy, GPU & RAM telemetry
-    arrive::item(ui, settings_since, 4, arrive::RISE, |ui| {
-        grouped_card(ui, theme, m3e_group_corner_radius(1, count), |ui| {
+    arrive::item(ui, settings_since, 5, arrive::RISE, |ui| {
+        grouped_card(ui, theme, m3e_group_corner_radius(0, 1), |ui| {
             ui.label(
-                RichText::new("Hệ thống & Font")
-                    .strong()
-                    .size(14.0)
+                RichText::new("Thông tin hệ thống & Typography")
+                    .font(medium(14.0))
                     .color(theme.on_surface),
             );
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.label(
-                RichText::new(
-                    "Font: Bricolage Grotesque (Display)  |  Be Vietnam Pro (Body)  |  JetBrains Mono",
-                )
-                .size(12.0)
+                RichText::new(format!(
+                    "Preset: {}  |  Font 4-weight: {}  |  Mono: JetBrains Mono",
+                    cfg.preset.display_name(),
+                    cfg.resolved_font().display_name()
+                ))
+                .font(regular(12.0))
                 .color(theme.on_surface_variant),
             );
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.label(
                 RichText::new(format!("GPU Adapter (D3D11): {gpu_adapter_name}"))
                     .monospace()
@@ -550,5 +1360,73 @@ mod tests {
                 se: 20,
             }
         );
+    }
+
+    #[test]
+    fn settings_view_renders_ten_preset_grid_and_controls_headlessly() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        let mut cfg = AppearanceConfig::default();
+        let theme = BongTheme::from_appearance(&cfg, None, Color32::from_rgb(0x4C, 0xC2, 0xFF), false);
+        theme.apply(&ctx);
+        let state = AudioState {
+            is_playing: false,
+            is_buffering: false,
+            is_crossfading: false,
+            next_ready: false,
+            position_ms: 0,
+            duration_ms: 0,
+            active_track: None,
+            loading_track: None,
+            queue: Vec::new(),
+            queue_index: None,
+            crossfade_ms: 2500,
+            crossfade_style: CrossfadeStyle::Smooth,
+            repeat_mode: bong::models::RepeatMode::Off,
+            shuffle_enabled: false,
+            volume: 0.8,
+            auto_radio_enabled: true,
+            generation_id: 1,
+            confirmed_generation_id: 1,
+            active_voices: 0,
+            last_error: None,
+        };
+        let ram = ProcessMemoryMb::default();
+
+        let mut out = egui::FullOutput::default();
+        for t in [0.0, 0.5] {
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(1280.0, 1400.0),
+                    )),
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |ctx| {
+                    crate::ui::arrive::begin_frame(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (_, _, changed) = render_settings_view(
+                            ui,
+                            &theme,
+                            &state,
+                            &mut cfg,
+                            ram,
+                            "TestGPU",
+                            false,
+                        );
+                        assert!(!changed);
+                    });
+                },
+            );
+        }
+        for id in PresetId::ALL {
+            let found = out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Text(t) => t.galley.job.text.contains(id.display_name()),
+                _ => false,
+            });
+            assert!(found, "preset card '{}' must render in Settings grid", id.display_name());
+        }
     }
 }

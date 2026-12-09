@@ -12,11 +12,14 @@ use crate::ui::WindowActions;
 use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb};
 use crate::ui::format_duration_ms;
 use crate::ui::icons::{self, HeartAction};
+use crate::ui::preset::CoverShape;
 use crate::ui::shell::{
-    NOTCH_HEIGHT, NOTCH_TOTAL_W, paint_start_notch, TOP_BAR_HEIGHT, handle_drag_response, lerp_color,
+    CLASSIC_BTN_W, NOTCH_HEIGHT, NOTCH_TOTAL_W, TOP_BAR_HEIGHT, handle_drag_response, lerp_color,
+    paint_start_notch,
 };
 use crate::ui::theme::{
-    BongTheme, ThemePreset, anim_bool_timed, display_font_id, ease_out_cubic, semibold_font_id,
+    BongTheme, ThemePreset, anim_bool_timed, attenuate_wash_color, display_font_id,
+    ease_out_cubic, regular, semibold, semibold_font_id,
 };
 use crate::ui::track_row::{
     ROW_PILL_RADIUS, TRACK_ROW_GAP, TRACK_ROW_HEIGHT, TRACK_THUMB_PX, TRACK_THUMB_RADIUS,
@@ -74,12 +77,13 @@ pub struct NowPlayingTransition {
 }
 
 impl NowPlayingTransition {
-    pub fn step(
+    pub fn step_scaled(
         &mut self,
         cur_id: Option<u64>,
         cur_url: Option<&str>,
         target_accent: Color32,
         now_secs: f64,
+        crossfade_secs: f32,
     ) -> (Color32, f32) {
         if cur_id != self.current_track_id {
             if self.current_track_id.is_some() && cur_id.is_some() {
@@ -94,9 +98,14 @@ impl NowPlayingTransition {
             self.current_cover_url = cur_url.map(str::to_owned);
         }
 
-        let blend = if let Some(changed_at) = self.art_changed_time {
-            let raw_t =
-                ((now_secs - changed_at) as f32 / NOW_PLAYING_CROSSFADE_SECS).clamp(0.0, 1.0);
+        let blend = if crossfade_secs <= 0.001 {
+            self.art_changed_time = None;
+            self.prev_track_id = None;
+            self.prev_accent = None;
+            self.prev_cover_url = None;
+            1.0
+        } else if let Some(changed_at) = self.art_changed_time {
+            let raw_t = ((now_secs - changed_at) as f32 / crossfade_secs).clamp(0.0, 1.0);
             if raw_t >= 1.0 {
                 self.art_changed_time = None;
                 self.prev_track_id = None;
@@ -324,7 +333,11 @@ pub fn render_queue_drawer(
     win_actions: &mut WindowActions,
 ) -> (ViewsActions, bool, bool) {
     let raw_q = ctx
-        .animate_bool_with_time(egui::Id::new("queue-drawer"), open, QUEUE_DRAWER_ANIM_SECS)
+        .animate_bool_with_time(
+            egui::Id::new("queue-drawer"),
+            open,
+            theme.scaled_anim_secs(QUEUE_DRAWER_ANIM_SECS),
+        )
         .clamp(0.0, 1.0);
     let q = ease_out_cubic(raw_q).clamp(0.0, 1.0);
     let is_animating = raw_q > 0.0 && raw_q < 1.0;
@@ -342,10 +355,15 @@ pub fn render_queue_drawer(
     let docked = screen.width() >= QUEUE_DRAWER_DOCK_MIN_W;
 
     if docked {
-        let docked_fill = if theme.preset == ThemePreset::LinuxRice {
-            theme.panel_fill(Color32::from_rgb(16, 15, 14))
+        let base_drawer = if theme.is_light {
+            theme.surface_container_low
         } else {
             Color32::from_rgb(16, 15, 14)
+        };
+        let docked_fill = if theme.preset == ThemePreset::LinuxRice {
+            theme.panel_fill(base_drawer)
+        } else {
+            base_drawer
         };
         egui::SidePanel::right("queue_drawer")
             .resizable(false)
@@ -405,7 +423,16 @@ pub fn render_queue_drawer(
                 });
         }
 
-        let floating_fill = Color32::from_rgba_unmultiplied(14, 13, 12, 240);
+        let floating_fill = if theme.is_light {
+            Color32::from_rgba_unmultiplied(
+                theme.surface_container_low.r(),
+                theme.surface_container_low.g(),
+                theme.surface_container_low.b(),
+                244,
+            )
+        } else {
+            Color32::from_rgba_unmultiplied(14, 13, 12, 240)
+        };
         egui::Area::new(egui::Id::new("bong_queue_drawer_overlay"))
             .order(Order::Foreground)
             .movable(false)
@@ -825,6 +852,7 @@ fn render_queue_track_row(
 }
 
 /// Renders the slide-up Now Playing overlay with a smooth dark gradient wash behind the artwork.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub fn render_now_playing_overlay(
     ctx: &egui::Context,
@@ -838,6 +866,35 @@ pub fn render_now_playing_overlay(
     transition: &mut NowPlayingTransition,
     win_actions: &mut WindowActions,
 ) -> (ViewsActions, bool, bool) {
+    render_now_playing_overlay_with_vinyl(
+        ctx,
+        theme,
+        state,
+        liked_ids,
+        artwork,
+        open,
+        np_queue_open,
+        player_bar_h,
+        transition,
+        win_actions,
+        0.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_now_playing_overlay_with_vinyl(
+    ctx: &egui::Context,
+    theme: &BongTheme,
+    state: &AudioState,
+    liked_ids: &HashSet<u64>,
+    artwork: &mut ArtworkCache,
+    open: bool,
+    np_queue_open: bool,
+    player_bar_h: f32,
+    transition: &mut NowPlayingTransition,
+    win_actions: &mut WindowActions,
+    vinyl_angle_rad: f32,
+) -> (ViewsActions, bool, bool) {
     let display_track = state
         .active_track
         .as_ref()
@@ -849,7 +906,7 @@ pub fn render_now_playing_overlay(
         .animate_bool_with_time(
             egui::Id::new("now-playing-overlay"),
             open,
-            NOW_PLAYING_ANIM_SECS,
+            theme.scaled_anim_secs(NOW_PLAYING_ANIM_SECS),
         )
         .clamp(0.0, 1.0);
     let t = ease_out_cubic(raw_t);
@@ -857,12 +914,19 @@ pub fn render_now_playing_overlay(
     if slide_animating {
         ctx.request_repaint_after(Duration::from_millis(16));
     }
+    let crossfade_secs = theme.scaled_anim_secs(NOW_PLAYING_CROSSFADE_SECS);
     if t <= 0.001 {
         let idle_accent = cur_url
             .and_then(|u| artwork.accent_color(u))
             .unwrap_or(theme.primary);
         // Keep stepping while closed so the app-wide ambient wash crossfades in lockstep.
-        let (_, blend) = transition.step(cur_id, cur_url, idle_accent, ctx.input(|i| i.time));
+        let (_, blend) = transition.step_scaled(
+            cur_id,
+            cur_url,
+            idle_accent,
+            ctx.input(|i| i.time),
+            crossfade_secs,
+        );
         if blend < 1.0 {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -873,7 +937,7 @@ pub fn render_now_playing_overlay(
         .animate_bool_with_time(
             egui::Id::new("np-panel"),
             np_queue_open,
-            NOW_PLAYING_PANEL_ANIM_SECS,
+            theme.scaled_anim_secs(NOW_PLAYING_PANEL_ANIM_SECS),
         )
         .clamp(0.0, 1.0);
     let np_panel_animating = p > 0.0 && p < 1.0;
@@ -886,7 +950,8 @@ pub fn render_now_playing_overlay(
     let target_accent = cur_url
         .and_then(|u| artwork.accent_color(u))
         .unwrap_or(theme.primary);
-    let (accent, blend) = transition.step(cur_id, cur_url, target_accent, now_secs);
+    let (accent, blend) =
+        transition.step_scaled(cur_id, cur_url, target_accent, now_secs, crossfade_secs);
     let prev_tex = if blend < 1.0 {
         transition
             .prev_cover_url
@@ -928,7 +993,9 @@ pub fn render_now_playing_overlay(
             let (panel_rect, _) =
                 ui.allocate_exact_size(vec2(avail_w, avail_h), Sense::click());
 
-            let base_fill = if theme.preset == ThemePreset::LinuxRice {
+            let base_fill = if theme.flat_bg {
+                theme.flat_color.unwrap_or(theme.surface)
+            } else if theme.preset == ThemePreset::LinuxRice {
                 Color32::from_rgba_unmultiplied(
                     theme.surface.r(),
                     theme.surface.g(),
@@ -941,47 +1008,99 @@ pub fn render_now_playing_overlay(
             let painter = ui.painter();
             let backdrop = np_backdrop_rect(panel_rect, player_bar_h);
             painter.rect_filled(backdrop, CornerRadius::ZERO, base_fill);
-            painter.add(Shape::mesh(now_playing_wash_mesh(backdrop, accent)));
-
-            // Top-left compact `v` close pill (`ytm-rs` parity) + empty top window-drag strip.
-            let notch_painter = ctx.layer_painter(egui::LayerId::new(
-                Order::Foreground,
-                egui::Id::new("bong_np_start_notch_gfx"),
-            ));
-            let notch_body = paint_start_notch(
-                &notch_painter,
-                pos2(screen.left(), screen.top()),
-                1.0 / ctx.pixels_per_point(),
-            );
-            let close_pill_rect = Rect::from_min_size(
-                pos2(screen.left() + 3.0, screen.top() + 3.0),
-                vec2(30.0, 24.0),
-            );
-            let close_id = ui.make_persistent_id("bong_np_top_left_close");
-            let close_resp = ui.interact(close_pill_rect, close_id, Sense::click());
-            let close_hovered = close_resp.hovered();
-            if close_hovered {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            let h = anim_bool_timed(ctx, close_id.with("hov"), close_hovered, 0.15);
-            notch_painter.rect_filled(
-                close_pill_rect,
-                CornerRadius::same(7),
-                Color32::from_white_alpha((0.14 * h * 255.0).round() as u8),
-            );
-            icons::paint_chevron_up_down_icon(
-                &notch_painter,
-                close_pill_rect.center(),
-                16.0,
-                true,
-                lerp_color(theme.on_surface_variant, Color32::WHITE, h),
-            );
-            if close_resp.on_hover_text("Thu gọn (Esc)").clicked() {
-                close_requested = true;
+            if !theme.flat_bg && theme.classic.ambient_cover_sync {
+                let wash = attenuate_wash_color(
+                    accent,
+                    theme.dim_bright,
+                    theme.bg_brightness,
+                    theme.is_light,
+                );
+                painter.add(Shape::mesh(now_playing_wash_mesh(backdrop, wash)));
             }
 
-            let drag_left = notch_body.right() + 8.0;
-            let drag_right = (panel_rect.right() - NOTCH_TOTAL_W - 8.0).max(drag_left);
+            let drag_left = if theme.classic_titlebar {
+                let close_center = pos2(panel_rect.left() + 34.0, panel_rect.top() + 28.0);
+                let close_rect = Rect::from_center_size(close_center, vec2(34.0, 34.0));
+                let close_id = ui.make_persistent_id("bong_np_classic_close");
+                let close_resp = ui.interact(close_rect, close_id, Sense::click());
+                let close_hovered = close_resp.hovered();
+                if close_hovered {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let h = anim_bool_timed(
+                    ctx,
+                    close_id.with("hov"),
+                    close_hovered,
+                    theme.scaled_anim_secs(0.15),
+                );
+                let circle_fill = if theme.is_light {
+                    Color32::from_black_alpha((14.0 + 20.0 * h).round() as u8)
+                } else {
+                    Color32::from_white_alpha((16.0 + 24.0 * h).round() as u8)
+                };
+                painter.circle_filled(close_center, 17.0, circle_fill);
+                icons::paint_chevron_up_down_icon(
+                    painter,
+                    close_center,
+                    16.0,
+                    true,
+                    lerp_color(theme.on_surface_variant, theme.on_surface, h),
+                );
+                if close_resp.on_hover_text("Thu gọn (Esc)").clicked() {
+                    close_requested = true;
+                }
+                close_rect.right() + 10.0
+            } else {
+                // Top-left compact `v` close pill (`ytm-rs` parity) + empty top window-drag strip.
+                let notch_painter = ctx.layer_painter(egui::LayerId::new(
+                    Order::Foreground,
+                    egui::Id::new("bong_np_start_notch_gfx"),
+                ));
+                let notch_body = paint_start_notch(
+                    &notch_painter,
+                    pos2(screen.left(), screen.top()),
+                    1.0 / ctx.pixels_per_point(),
+                );
+                let close_pill_rect = Rect::from_min_size(
+                    pos2(screen.left() + 3.0, screen.top() + 3.0),
+                    vec2(30.0, 24.0),
+                );
+                let close_id = ui.make_persistent_id("bong_np_top_left_close");
+                let close_resp = ui.interact(close_pill_rect, close_id, Sense::click());
+                let close_hovered = close_resp.hovered();
+                if close_hovered {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let h = anim_bool_timed(
+                    ctx,
+                    close_id.with("hov"),
+                    close_hovered,
+                    theme.scaled_anim_secs(0.15),
+                );
+                notch_painter.rect_filled(
+                    close_pill_rect,
+                    CornerRadius::same(7),
+                    Color32::from_white_alpha((0.14 * h * 255.0).round() as u8),
+                );
+                icons::paint_chevron_up_down_icon(
+                    &notch_painter,
+                    close_pill_rect.center(),
+                    16.0,
+                    true,
+                    lerp_color(theme.on_surface_variant, Color32::WHITE, h),
+                );
+                if close_resp.on_hover_text("Thu gọn (Esc)").clicked() {
+                    close_requested = true;
+                }
+                notch_body.right() + 8.0
+            };
+
+            let right_reserve = if theme.classic_titlebar {
+                CLASSIC_BTN_W * 3.0 + 8.0
+            } else {
+                NOTCH_TOTAL_W + 8.0
+            };
+            let drag_right = (panel_rect.right() - right_reserve).max(drag_left);
             if drag_right > drag_left + 8.0 {
                 let drag_strip = Rect::from_min_max(
                     pos2(drag_left, panel_rect.top()),
@@ -1039,6 +1158,7 @@ pub fn render_now_playing_overlay(
                                     cur_tex,
                                     prev_tex,
                                     blend,
+                                    vinyl_angle_rad,
                                     stage_rect.width(),
                                     content_h,
                                     &mut actions,
@@ -1086,6 +1206,7 @@ pub fn render_now_playing_overlay(
                                         cur_tex,
                                         prev_tex,
                                         blend,
+                                        vinyl_angle_rad,
                                         inner_rect.width().min(560.0),
                                         content_h,
                                         &mut actions,
@@ -1110,6 +1231,7 @@ fn render_now_playing_stage(
     cur_tex: Option<egui::TextureId>,
     prev_tex: Option<egui::TextureId>,
     blend: f32,
+    vinyl_angle_rad: f32,
     stage_w: f32,
     stage_h: f32,
     actions: &mut ViewsActions,
@@ -1126,19 +1248,37 @@ fn render_now_playing_stage(
 
     let shadow_idx = ui.painter().add(Shape::Noop);
     let art_size = vec2(art_dim, art_dim);
-    let art_rounding = CornerRadius::same(12);
+    let is_vinyl = theme.classic.cover_shape == CoverShape::SpinningRecord;
+    let art_rounding = if is_vinyl {
+        CornerRadius::same((art_dim * 0.5).round().min(255.0) as u8)
+    } else {
+        CornerRadius::same(theme.classic.cover_radius)
+    };
     let (art_rect, _) = ui.allocate_exact_size(art_size, Sense::empty());
+    let brightness = theme.classic.cover_brightness.clamp(0.4, 1.0);
+    let base_tint = Color32::from_gray((brightness * 255.0).round() as u8);
 
-    if blend < 1.0 {
+    if is_vinyl {
+        if blend < 1.0 {
+            if let Some(prev_id) = prev_tex {
+                paint_vinyl_disc(ui.painter(), art_rect, Some(prev_id), vinyl_angle_rad, base_tint, theme);
+            }
+            let cur_tint = base_tint.gamma_multiply(blend);
+            paint_vinyl_disc(ui.painter(), art_rect, cur_tex, vinyl_angle_rad, cur_tint, theme);
+        } else {
+            paint_vinyl_disc(ui.painter(), art_rect, cur_tex, vinyl_angle_rad, base_tint, theme);
+        }
+    } else if blend < 1.0 {
         if let Some(prev_id) = prev_tex {
             egui::Image::from_texture(egui::load::SizedTexture::new(prev_id, art_size))
                 .corner_radius(art_rounding)
+                .tint(base_tint)
                 .paint_at(ui, art_rect);
         } else {
             ui.painter()
                 .rect_filled(art_rect, art_rounding, theme.surface_container_high);
         }
-        let tint = Color32::WHITE.gamma_multiply(blend);
+        let tint = base_tint.gamma_multiply(blend);
         if let Some(cur_id) = cur_tex {
             egui::Image::from_texture(egui::load::SizedTexture::new(cur_id, art_size))
                 .corner_radius(art_rounding)
@@ -1157,6 +1297,7 @@ fn render_now_playing_stage(
     } else if let Some(cur_id) = cur_tex {
         egui::Image::from_texture(egui::load::SizedTexture::new(cur_id, art_size))
             .corner_radius(art_rounding)
+            .tint(base_tint)
             .paint_at(ui, art_rect);
     } else {
         paint_cover_fallback(
@@ -1175,7 +1316,7 @@ fn render_now_playing_stage(
             offset: [0, 10],
             blur: 28,
             spread: 0,
-            color: Color32::from_black_alpha(110),
+            color: Color32::from_black_alpha(if theme.is_light { 54 } else { 110 }),
         }
         .as_shape(art_rect, art_rounding),
     );
@@ -1334,8 +1475,8 @@ fn render_now_playing_title_and_artist(
         title,
         0.0,
         egui::text::TextFormat {
-            font_id: semibold_font_id(title_px),
-            color: Color32::WHITE,
+            font_id: semibold(title_px),
+            color: theme.on_surface,
             ..Default::default()
         },
     );
@@ -1343,7 +1484,7 @@ fn render_now_playing_title_and_artist(
 
     let mut artist_job = egui::text::LayoutJob::simple_singleline(
         artist.to_owned(),
-        egui::FontId::proportional(14.5),
+        regular(14.5),
         theme.on_surface_variant,
     );
     artist_job.wrap = egui::text::TextWrapping {
@@ -1367,7 +1508,7 @@ fn render_now_playing_title_and_artist(
     ui.painter().galley(
         pos2(block_rect.center().x, block_rect.top()),
         title_galley,
-        Color32::WHITE,
+        theme.on_surface,
     );
 
     let artist_w = artist_galley.size().x.min(max_text_w).max(1.0);
@@ -1388,7 +1529,7 @@ fn render_now_playing_title_and_artist(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let artist_fg = if artist_hovered {
-        Color32::WHITE
+        theme.on_surface
     } else {
         theme.on_surface_variant
     };
@@ -1404,13 +1545,66 @@ fn render_now_playing_title_and_artist(
         let ul_y = (artist_rect.bottom() - 1.0).min(artist_rect.center().y + 8.5);
         ui.painter().line_segment(
             [pos2(artist_rect.left(), ul_y), pos2(artist_rect.right(), ul_y)],
-            Stroke::new(1.0_f32, Color32::WHITE.gamma_multiply(0.75)),
+            Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.75)),
         );
     }
     if artist_resp.clicked() {
         actions.open_artist_by_name = Some((artist.to_owned(), permalink_url.to_owned()));
         *close_requested = true;
     }
+}
+
+fn paint_vinyl_disc(
+    painter: &egui::Painter,
+    rect: Rect,
+    tex_id: Option<egui::TextureId>,
+    angle_rad: f32,
+    tint: Color32,
+    theme: &BongTheme,
+) {
+    const SEGS: usize = 48;
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.5;
+    if let Some(tid) = tex_id {
+        let mut mesh = Mesh::with_texture(tid);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: c,
+            uv: pos2(0.5, 0.5),
+            color: tint,
+        });
+        for i in 0..=SEGS {
+            let theta = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+            let rot = theta - angle_rad;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: pos2(c.x + theta.cos() * r, c.y + theta.sin() * r),
+                uv: pos2(0.5 + 0.5 * rot.cos(), 0.5 + 0.5 * rot.sin()),
+                color: tint,
+            });
+        }
+        for i in 0..SEGS {
+            mesh.add_triangle(0, 1 + i as u32, 2 + i as u32);
+        }
+        painter.add(Shape::mesh(mesh));
+    } else {
+        painter.circle_filled(c, r, theme.surface_container_high);
+    }
+
+    // Vinyl outer rim + subtle concentric grooves + center spindle hole.
+    painter.circle_stroke(c, r - 1.0, Stroke::new(2.0_f32, Color32::from_black_alpha(150)));
+    for frac in [0.84_f32, 0.66_f32, 0.48_f32] {
+        painter.circle_stroke(
+            c,
+            r * frac,
+            Stroke::new(0.8_f32, Color32::from_white_alpha(22)),
+        );
+    }
+    painter.circle_filled(c, (r * 0.14).max(12.0), Color32::from_rgb(18, 18, 22));
+    painter.circle_stroke(
+        c,
+        (r * 0.14).max(12.0),
+        Stroke::new(1.5_f32, Color32::from_white_alpha(48)),
+    );
+    painter.circle_filled(c, (r * 0.055).max(4.5), theme.surface);
 }
 
 fn paint_cover_fallback(

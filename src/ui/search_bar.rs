@@ -11,7 +11,6 @@ pub const SEARCH_DEBOUNCE_MS: u64 = 180;
 pub const SEARCH_PILL_MIN_WIDTH: f32 = 360.0;
 pub const SEARCH_PILL_MAX_WIDTH: f32 = 520.0;
 pub const SEARCH_PILL_HEIGHT: f32 = 40.0;
-pub const SEARCH_PILL_RADIUS: u8 = 20;
 
 #[derive(Default)]
 pub struct SearchBarState {
@@ -82,7 +81,7 @@ pub fn render_search_bar(
                 vec2(edit_width, 22.0),
                 egui::TextEdit::singleline(&mut state.query_input)
                     .id(egui::Id::new("bong_search_input"))
-                    .font(egui::FontId::proportional(14.0))
+                    .font(crate::ui::theme::regular(14.0))
                     .frame(false)
                     .text_color(theme.on_surface)
                     .hint_text(
@@ -222,12 +221,25 @@ pub fn render_search_bar(
     } else {
         theme.panel_fill(theme.surface_container_high)
     };
+    let search_r = CornerRadius::same(theme.classic.search_radius);
+    let border_stroke = if theme.classic.search_border_alpha > 0.0 {
+        Stroke::new(
+            1.0_f32,
+            theme
+                .on_surface
+                .gamma_multiply(theme.classic.search_border_alpha),
+        )
+    } else {
+        Stroke::NONE
+    };
     ui.painter().set(
         where_bg,
-        egui::epaint::RectShape::filled(
+        egui::epaint::RectShape::new(
             bar_rect,
-            CornerRadius::same(SEARCH_PILL_RADIUS),
+            search_r,
             pill_fill,
+            border_stroke,
+            egui::StrokeKind::Inside,
         ),
     );
 
@@ -274,7 +286,7 @@ pub fn render_search_bar(
                                 text_pos,
                                 egui::Align2::LEFT_CENTER,
                                 item,
-                                egui::FontId::proportional(13.5),
+                                crate::ui::theme::regular(13.5),
                                 if is_selected {
                                     theme.primary
                                 } else {
@@ -353,7 +365,7 @@ mod tests {
                 .iter()
                 .find_map(|cs| match &cs.shape {
                     egui::Shape::Rect(r)
-                        if r.corner_radius == CornerRadius::same(SEARCH_PILL_RADIUS) =>
+                        if r.corner_radius == CornerRadius::same(theme.classic.search_radius) =>
                     {
                         Some(r.rect)
                     }

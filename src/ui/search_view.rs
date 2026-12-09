@@ -16,7 +16,7 @@ use crate::ui::skeleton::{
     render_card_shelf, render_shelf_header, render_skeleton_track_rows,
     render_skeleton_unified_search,
 };
-use crate::ui::theme::{BongTheme, display_font_id};
+use crate::ui::theme::{BongTheme, bold, display_font_id};
 use crate::ui::track_row::{
     ViewsActions, clickable_artist_label, empty_box, format_compact_count,
     paint_artwork_play_overlay, render_error_banner, render_track_context_menu_button,
@@ -124,7 +124,7 @@ pub fn render_search_view(
                 ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Tìm kiếm")
-                        .font(display_font_id(24.0))
+                        .font(bold(24.0))
                         .color(theme.on_surface),
                 );
                 if !(is_searching && is_all_empty) {

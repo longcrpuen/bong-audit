@@ -11,7 +11,7 @@ use crate::ui::arrive;
 use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb};
 use crate::ui::format_duration_ms;
 use crate::ui::icons::{self, HeartAction};
-use crate::ui::theme::{BongTheme, anim_bool_timed, semibold_font_id};
+use crate::ui::theme::{BongTheme, anim_bool_timed, medium, regular};
 use crate::ui::LibrarySubTab;
 
 const ROW_MENU_MEMORY_KEY: &str = "bong_track_row_menu";
@@ -69,7 +69,7 @@ pub fn clickable_artist_label(
     let max_w = ui.available_width().max(24.0);
     let mut job = egui::text::LayoutJob::simple_singleline(
         artist.to_owned(),
-        egui::FontId::proportional(font_size),
+        regular(font_size),
         theme.on_surface_variant,
     );
     job.wrap = egui::text::TextWrapping {
@@ -362,6 +362,26 @@ pub fn row_pill_fill(is_current: bool, hover_t: f32) -> Option<Color32> {
     }
 }
 
+pub fn row_pill_fill_for_theme(
+    theme: &BongTheme,
+    is_current: bool,
+    hover_t: f32,
+) -> Option<Color32> {
+    if !theme.is_light {
+        return row_pill_fill(is_current, hover_t);
+    }
+    let hover_t = hover_t.clamp(0.0, 1.0);
+    if is_current {
+        let a = ((0.07 + 0.05 * hover_t) * 255.0) as u8;
+        Some(Color32::from_black_alpha(a))
+    } else if hover_t > 0.0 {
+        let a = (0.07 * hover_t * 255.0) as u8;
+        (a > 0).then_some(Color32::from_black_alpha(a))
+    } else {
+        None
+    }
+}
+
 /// Paints `ytm-rs` 1:1 row thumbnail overlay:
 /// - Active row: `rgba(0, 0, 0, 0.45)` dim + 3-bar white equalizer on `art_rect.shrink(10.0)`.
 /// - Hovered inactive row: `rgba(0, 0, 0, 0.50)` dim + centered white play triangle (`r = 7.0`).
@@ -433,11 +453,16 @@ fn render_track_row_core(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let hover_t = anim_bool_timed(ui.ctx(), base_id.with("hov"), pointer_in || menu_open, 0.15);
-    if let Some(fill) = row_pill_fill(is_active, hover_t) {
+    let hover_t = anim_bool_timed(
+        ui.ctx(),
+        base_id.with("hov"),
+        pointer_in || menu_open,
+        theme.scaled_anim_secs(0.15),
+    );
+    if let Some(fill) = row_pill_fill_for_theme(theme, is_active, hover_t) {
         ui.painter().rect_filled(
             row_pill_rect(row_rect),
-            CornerRadius::same(ROW_PILL_RADIUS),
+            CornerRadius::same(theme.classic.row_radius),
             fill.gamma_multiply(ui.opacity()),
         );
     }
@@ -451,7 +476,7 @@ fn render_track_row_core(
 
     let cy = row_rect.center().y;
     let pad_x = 10.0_f32;
-    let thumb_rounding = CornerRadius::same(TRACK_THUMB_RADIUS);
+    let thumb_rounding = CornerRadius::same(theme.classic.thumb_radius);
     let art_slot = Rect::from_min_size(
         pos2(row_rect.left() + pad_x, cy - art_dim * 0.5),
         vec2(art_dim, art_dim),
@@ -503,7 +528,7 @@ fn render_track_row_core(
 
     let mut title_job = egui::text::LayoutJob::simple_singleline(
         title.to_owned(),
-        semibold_font_id(14.5),
+        medium(14.5),
         title_color,
     );
     title_job.wrap = egui::text::TextWrapping {
@@ -518,7 +543,7 @@ fn render_track_row_core(
 
     let mut artist_job = egui::text::LayoutJob::simple_singleline(
         artist.to_owned(),
-        egui::FontId::proportional(13.0),
+        regular(13.0),
         theme.on_surface_variant,
     );
     artist_job.wrap = egui::text::TextWrapping {

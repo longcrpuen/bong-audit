@@ -16,7 +16,8 @@ use crate::ui::skeleton::{
     render_skeleton_square_card_shelf, render_skeleton_track_grid, render_skeleton_track_rows,
     shelf_is_overflowing,
 };
-use crate::ui::theme::{BongTheme, display_font_id};
+use crate::ui::preset::ChipStyle;
+use crate::ui::theme::{BongTheme, bold, display_font_id, medium, semibold};
 use crate::ui::track_row::{
     ViewsActions, apply_track_row_outcome, clickable_artist_label, empty_box, format_compact_count,
     render_compact_track_tile, render_error_banner, render_track_rows_slice,
@@ -102,7 +103,7 @@ pub fn render_home_view(
                 ui.set_width(ui.available_width());
                 ui.label(
             RichText::new("Trang chủ")
-                .font(display_font_id(24.0))
+                .font(bold(24.0))
                 .color(theme.on_surface),
         );
         ui.add_space(12.0);
@@ -207,7 +208,7 @@ pub fn render_home_view(
         // Section 2: Gợi ý theo vibe (borderless responsive grid + structured skeleton)
         ui.label(
             RichText::new("Gợi ý theo vibe")
-                .font(display_font_id(18.0))
+                .font(semibold(18.0))
                 .color(theme.on_surface),
         );
         ui.add_space(8.0);
@@ -319,11 +320,12 @@ pub fn render_square_track_card(
             };
             if let Some(bg) = fill {
                 ui.painter()
-                    .rect_filled(card_rect, CornerRadius::same(16), bg);
+                    .rect_filled(card_rect, CornerRadius::same(theme.classic.card_radius), bg);
             }
 
             let mut artist_interacted = false;
             let inner = card_rect.shrink2(vec2(6.0, 6.0));
+            let art_corner = CornerRadius::same(theme.classic.cover_radius.min(24));
             ui.scope_builder(
                 UiBuilder::new()
                     .max_rect(inner)
@@ -336,14 +338,14 @@ pub fn render_square_track_card(
                         artwork_url,
                         title.chars().next(),
                         vec2(SQUARE_CARD_ART, SQUARE_CARD_ART),
-                        CornerRadius::same(12),
+                        art_corner,
                         theme,
                     );
 
                     if is_active {
                         ui.painter().rect_filled(
                             art_rect,
-                            CornerRadius::same(12),
+                            art_corner,
                             Color32::from_rgba_unmultiplied(0, 0, 0, 120),
                         );
                         let eq_rect =
@@ -352,7 +354,7 @@ pub fn render_square_track_card(
                     } else if pointer_in {
                         ui.painter().rect_filled(
                             art_rect,
-                            CornerRadius::same(12),
+                            art_corner,
                             Color32::from_rgba_unmultiplied(0, 0, 0, 92),
                         );
                         let fab_center = pos2(art_rect.right() - 22.0, art_rect.bottom() - 22.0);
@@ -364,8 +366,7 @@ pub fn render_square_track_card(
                     ui.add(
                         egui::Label::new(
                             RichText::new(title)
-                                .strong()
-                                .size(13.0)
+                                .font(medium(13.0))
                                 .color(if is_active {
                                     theme.primary
                                 } else {
@@ -426,7 +427,7 @@ pub fn render_explore_view(
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Khám phá")
-                    .font(display_font_id(24.0))
+                    .font(bold(24.0))
                     .color(theme.on_surface),
             );
             if shelf_is_overflowing(ui.ctx(), chips_shelf_id) {
@@ -442,20 +443,44 @@ pub fn render_explore_view(
                 ui.spacing_mut().item_spacing.x = 8.0;
                 for vibe in EXPLORE_VIBES {
                     let selected = vibe.id == selected_vibe.id;
-                    let fill = if selected {
-                        theme.primary_container
-                    } else {
-                        theme.panel_fill(theme.surface_container_high)
+                    let (fill, fg, stroke) = match theme.classic.chip_style {
+                        ChipStyle::Filled => (
+                            if selected {
+                                theme.primary_container
+                            } else {
+                                theme.panel_fill(theme.surface_container_high)
+                            },
+                            if selected {
+                                theme.on_primary_container
+                            } else {
+                                theme.on_surface_variant
+                            },
+                            Stroke::NONE,
+                        ),
+                        ChipStyle::Ghost => (
+                            if selected {
+                                theme.on_surface.gamma_multiply(0.10)
+                            } else {
+                                Color32::TRANSPARENT
+                            },
+                            if selected {
+                                theme.on_surface
+                            } else {
+                                theme.on_surface_variant
+                            },
+                            Stroke::new(
+                                1.0_f32,
+                                theme
+                                    .on_surface
+                                    .gamma_multiply(if selected { 0.35 } else { 0.14 }),
+                            ),
+                        ),
                     };
-                    let fg = if selected {
-                        theme.on_primary_container
-                    } else {
-                        theme.on_surface_variant
-                    };
-                    let btn = egui::Button::new(RichText::new(vibe.label).size(13.0).color(fg))
+                    let btn = egui::Button::new(RichText::new(vibe.label).font(medium(13.0)).color(fg))
                         .fill(fill)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(16));
+                        .stroke(stroke)
+                        .min_size(vec2(0.0, theme.classic.chip_height))
+                        .corner_radius(CornerRadius::same(theme.classic.chip_radius));
                     if ui.add(btn).clicked() && !selected {
                         actions.select_explore_vibe = Some(vibe.id);
                     }

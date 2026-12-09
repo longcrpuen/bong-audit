@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -19,11 +20,13 @@ use tokio_util::sync::CancellationToken;
 use crate::ui::arrive;
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::overlays::{
-    NowPlayingTransition, ToastState, ToastUndoAction, render_now_playing_overlay,
+    NowPlayingTransition, ToastState, ToastUndoAction, render_now_playing_overlay_with_vinyl,
     render_queue_drawer, render_toast,
 };
-use crate::ui::player_bar::{
-    PLAYER_BAR_HEIGHT, PlayerBarActions, SeekLatchState, render_player_bar,
+use crate::ui::player_bar::{PlayerBarActions, SeekLatchState, render_player_bar};
+use crate::ui::preset::{
+    AppearanceConfig, BgAnimGuardInput, CoverShape, read_windows_accent_color,
+    read_windows_apps_use_light_theme, should_animate_bg,
 };
 use crate::ui::search_bar::{
     SEARCH_DEBOUNCE_MS, SearchBarAction, SearchBarState, looks_like_soundcloud_url,
@@ -33,7 +36,7 @@ use crate::ui::shell::{
     TOP_FADE_BAND_H, handle_edge_resize_hit_targets, render_nav_rail, render_top_bar,
     top_fade_alpha, top_fade_band_mesh,
 };
-use crate::ui::theme::{BongTheme, ThemePreset, WallpaperBackdrop};
+use crate::ui::theme::{BongTheme, ThemePreset, WallpaperBackdrop, install_fonts};
 use crate::ui::views::{
     ArtistPageState, ExploreState, SearchDetailView, SearchState, ViewsActions,
     render_artist_view, render_explore_view, render_home_view, render_library_view,
@@ -82,6 +85,9 @@ pub enum ShortcutAction {
     VolumeUp,
     VolumeDown,
     FocusSearch,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
 }
 
 enum SearchOutcome {
@@ -145,6 +151,17 @@ pub struct BongApp {
     sc: ScClient,
     engine: AudioEngine,
     pub theme: BongTheme,
+    pub appearance: AppearanceConfig,
+    config_path: Option<PathBuf>,
+    sys_accent: egui::Color32,
+    sys_light: bool,
+    window_visible: bool,
+    window_minimized: bool,
+    bg_drift_phase: f32,
+    vinyl_angle_rad: f32,
+    last_frame_at: Instant,
+    applied_zoom: f32,
+    last_theme_accent: Option<egui::Color32>,
     theme_preset: ThemePreset,
     wallpaper_path: Option<String>,
     wallpaper_backdrop: WallpaperBackdrop,
@@ -211,6 +228,7 @@ pub struct BongApp {
 }
 
 impl BongApp {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         rt: tokio::runtime::Runtime,
         db: Db,
@@ -219,12 +237,31 @@ impl BongApp {
         media_controls: Option<MediaControls>,
         gpu_adapter_name: String,
     ) -> Self {
+        Self::new_with_config_path(rt, db, sc, engine, media_controls, gpu_adapter_name, None)
+    }
+
+    pub fn new_with_config_path(
+        rt: tokio::runtime::Runtime,
+        db: Db,
+        sc: ScClient,
+        engine: AudioEngine,
+        media_controls: Option<MediaControls>,
+        gpu_adapter_name: String,
+        config_path: Option<PathBuf>,
+    ) -> Self {
         let liked_tracks = db.list_liked_tracks().unwrap_or_default();
         let liked_ids = liked_tracks.iter().map(|t| t.id).collect();
         let history = db.list_play_history(50).unwrap_or_default();
-        // Wave 3B focuses strictly on polished Classic (`BongWarm`) appearance.
+        let appearance = config_path
+            .as_deref()
+            .map(AppearanceConfig::load)
+            .unwrap_or_default();
+        let sys_accent = read_windows_accent_color();
+        let sys_light = read_windows_apps_use_light_theme();
         let theme_preset = ThemePreset::BongWarm;
         let wallpaper_path = None;
+        let theme = BongTheme::from_appearance(&appearance, None, sys_accent, sys_light);
+        let applied_zoom = appearance.ui_zoom;
 
         let artwork = ArtworkCache::new(sc.http_client().clone(), rt.handle().clone());
         let (search_tx, search_rx) = mpsc::channel();
@@ -238,7 +275,18 @@ impl BongApp {
             db,
             sc,
             engine,
-            theme: BongTheme::from_preset(theme_preset),
+            theme,
+            appearance,
+            config_path,
+            sys_accent,
+            sys_light,
+            window_visible: true,
+            window_minimized: false,
+            bg_drift_phase: 0.0,
+            vinyl_angle_rad: 0.0,
+            last_frame_at: now,
+            applied_zoom,
+            last_theme_accent: None,
             theme_preset,
             wallpaper_path,
             wallpaper_backdrop: WallpaperBackdrop::default(),
@@ -335,6 +383,44 @@ impl BongApp {
             explore_vibe: self.explore_state.selected_vibe_id,
             detail,
             search_gen,
+        }
+    }
+
+    pub fn set_window_visibility(&mut self, visible: bool, minimized: bool) {
+        self.window_visible = visible;
+        self.window_minimized = minimized;
+    }
+
+    pub fn sync_appearance(
+        &mut self,
+        ctx: &egui::Context,
+        cover_accent: Option<egui::Color32>,
+        force_update: bool,
+    ) {
+        if self.theme_preset == ThemePreset::LinuxRice {
+            return;
+        }
+        if force_update || cover_accent != self.last_theme_accent {
+            self.appearance.sanitize();
+            self.last_theme_accent = cover_accent;
+            self.theme = BongTheme::from_appearance(
+                &self.appearance,
+                cover_accent,
+                self.sys_accent,
+                self.sys_light,
+            );
+            self.theme.apply(ctx);
+        }
+        install_fonts(ctx, self.appearance.resolved_font());
+        if (self.appearance.ui_zoom - self.applied_zoom).abs() > 0.001 {
+            ctx.set_zoom_factor(self.appearance.ui_zoom);
+            self.applied_zoom = self.appearance.ui_zoom;
+        }
+        if force_update {
+            if let Some(ref path) = self.config_path {
+                self.appearance.save(path);
+            }
+            ctx.request_repaint();
         }
     }
 
@@ -1535,6 +1621,18 @@ impl BongApp {
                     self.engine
                         .set_volume((state.volume - SHORTCUT_VOLUME_STEP).clamp(0.0, 1.0));
                 }
+                ShortcutAction::ZoomIn => {
+                    self.appearance.ui_zoom = (self.appearance.ui_zoom + 0.05).clamp(0.8, 1.5);
+                    self.sync_appearance(ctx, self.last_theme_accent, true);
+                }
+                ShortcutAction::ZoomOut => {
+                    self.appearance.ui_zoom = (self.appearance.ui_zoom - 0.05).clamp(0.8, 1.5);
+                    self.sync_appearance(ctx, self.last_theme_accent, true);
+                }
+                ShortcutAction::ZoomReset => {
+                    self.appearance.ui_zoom = 1.0;
+                    self.sync_appearance(ctx, self.last_theme_accent, true);
+                }
             }
         }
     }
@@ -1600,6 +1698,11 @@ impl BongApp {
         window_maximized: bool,
     ) -> (WindowActions, Option<Duration>) {
         let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last_frame_at)
+            .as_secs_f32()
+            .clamp(0.0, 0.1);
+        self.last_frame_at = now;
 
         arrive::begin_frame(ctx);
         self.maybe_start_history_backfill(ctx);
@@ -1672,16 +1775,49 @@ impl BongApp {
         let ambient_accent = (state.active_track.is_some() || state.loading_track.is_some())
             .then_some(self.np_transition.last_accent)
             .flatten();
+        self.sync_appearance(ctx, ambient_accent, false);
+
+        let bg_drift_active = self.theme_preset != ThemePreset::LinuxRice
+            && should_animate_bg(BgAnimGuardInput {
+                anim_bg: self.theme.anim_bg,
+                flat_bg: self.theme.flat_bg,
+                ambient_cover_sync: self.theme.classic.ambient_cover_sync,
+                bg_speed: self.theme.bg_speed,
+                is_playing: state.is_playing,
+                has_track: state.active_track.is_some(),
+                window_visible: self.window_visible,
+                window_minimized: self.window_minimized,
+            });
+        if bg_drift_active {
+            self.bg_drift_phase =
+                (self.bg_drift_phase + dt * 0.28 * self.theme.bg_speed) % std::f32::consts::TAU;
+        }
+
+        let vinyl_spin_active = self.now_playing_open
+            && self.theme.classic.cover_shape == CoverShape::SpinningRecord
+            && state.is_playing
+            && state.active_track.is_some()
+            && self.window_visible
+            && !self.window_minimized;
+        if vinyl_spin_active {
+            self.vinyl_angle_rad =
+                (self.vinyl_angle_rad + dt * (std::f32::consts::TAU / 60.0)) % std::f32::consts::TAU;
+        }
+
         if self.theme_preset != ThemePreset::LinuxRice {
-            if let Some(acc) = ambient_accent {
-                crate::ui::shell::paint_ambient_backdrop(ctx, acc);
-            }
+            crate::ui::shell::paint_ambient_backdrop_ex(
+                ctx,
+                &self.theme,
+                ambient_accent,
+                self.bg_drift_phase,
+            );
         }
 
         let mut win_actions = WindowActions::default();
         self.mascot_slots = MascotSlots::default();
 
         // 1) Render Bottom Player Bar FIRST so it spans 100% of `ctx.screen_rect().width()` edge-to-edge.
+        let bar_reserve_h = self.theme.player_bar_reserve_height();
         let queue_btn_active = if self.now_playing_open {
             self.np_queue_open
         } else {
@@ -1690,7 +1826,7 @@ impl BongApp {
         // Panel only reserves the space; the bar paints on a Foreground Area so Now Playing
         // (extended behind it) never covers the bar.
         let bar_panel_rect = egui::TopBottomPanel::bottom("bong_player_bar")
-            .exact_height(PLAYER_BAR_HEIGHT)
+            .exact_height(bar_reserve_h)
             .show_separator_line(false)
             .frame(egui::Frame::NONE)
             .show(ctx, |_| {})
@@ -1701,7 +1837,7 @@ impl BongApp {
             .fixed_pos(bar_panel_rect.min)
             .constrain(false)
             .show(ctx, |ui| {
-                ui.set_max_size(egui::vec2(ctx.screen_rect().width(), PLAYER_BAR_HEIGHT));
+                ui.set_max_size(egui::vec2(ctx.screen_rect().width(), bar_reserve_h));
                 render_player_bar(
                     ui,
                     &self.theme,
@@ -1727,7 +1863,7 @@ impl BongApp {
             &state,
             &mut self.artwork,
             side_queue_open,
-            PLAYER_BAR_HEIGHT,
+            bar_reserve_h,
             &mut win_actions,
         );
         self.queue_drawer_animating = queue_anim;
@@ -1758,8 +1894,12 @@ impl BongApp {
             self.rail_anim_start = Some((self.rail_width, target_w, now));
         }
         if let Some((from_w, to_w, started_at)) = self.rail_anim_start {
-            let t = (now.saturating_duration_since(started_at).as_secs_f32() / RAIL_ANIM_SECS)
-                .clamp(0.0, 1.0);
+            let rail_secs = self.theme.scaled_anim_secs(RAIL_ANIM_SECS);
+            let t = if rail_secs <= 0.001 {
+                1.0
+            } else {
+                (now.saturating_duration_since(started_at).as_secs_f32() / rail_secs).clamp(0.0, 1.0)
+            };
             let ease = 1.0 - (1.0 - t).powi(3);
             self.rail_width = from_w + (to_w - from_w) * ease;
             if t >= 1.0 {
@@ -1810,6 +1950,7 @@ impl BongApp {
             arrive::page(ctx, changed_at);
         }
 
+        let mut appearance_changed = false;
         let reset_scroll = std::mem::take(&mut self.pending_scroll_reset);
         let view_actions = egui::CentralPanel::default()
             .frame(
@@ -1870,14 +2011,19 @@ impl BongApp {
                         reset_scroll,
                         &mut self.artwork,
                     ),
-                    NavDestination::Settings => render_settings_view(
-                        ui,
-                        &self.theme,
-                        &state,
-                        self.ram,
-                        &self.gpu_adapter_name,
-                        reset_scroll,
-                    ),
+                    NavDestination::Settings => {
+                        let (out, scrolled, changed) = render_settings_view(
+                            ui,
+                            &self.theme,
+                            &state,
+                            &mut self.appearance,
+                            self.ram,
+                            &self.gpu_adapter_name,
+                            reset_scroll,
+                        );
+                        appearance_changed = changed;
+                        (out, scrolled)
+                    }
                     NavDestination::Artist => {
                         if let Some(ref artist_page) = self.artist_page {
                             render_artist_view(
@@ -1896,7 +2042,7 @@ impl BongApp {
                                 &state,
                                 &self.liked_ids,
                                 &self.history,
-                                false,
+                               false,
                                 &self.home_recommendations,
                                 self.home_recs_loading,
                                 reset_scroll,
@@ -1919,9 +2065,12 @@ impl BongApp {
                 out
             })
             .inner;
+        if appearance_changed {
+            self.sync_appearance(ctx, ambient_accent, true);
+        }
         self.apply_views_actions(ctx, &state, view_actions);
 
-        let (np_actions, np_close, np_anim) = render_now_playing_overlay(
+        let (np_actions, np_close, np_anim) = render_now_playing_overlay_with_vinyl(
             ctx,
             &self.theme,
             &state,
@@ -1929,9 +2078,10 @@ impl BongApp {
             &mut self.artwork,
             self.now_playing_open,
             self.np_queue_open,
-            PLAYER_BAR_HEIGHT,
+            bar_reserve_h,
             &mut self.np_transition,
             &mut win_actions,
+            self.vinyl_angle_rad,
         );
         self.now_playing_animating = np_anim;
         if np_close {
@@ -1941,7 +2091,7 @@ impl BongApp {
         self.apply_views_actions(ctx, &state, np_actions);
 
         if let Some(ToastUndoAction::RestoreLike { track, was_liked }) =
-            render_toast(ctx, &self.theme, &mut self.toast, PLAYER_BAR_HEIGHT, now)
+            render_toast(ctx, &self.theme, &mut self.toast, bar_reserve_h, now)
         {
             if self.liked_ids.contains(&track.id) != was_liked {
                 self.toggle_like_track_with_toast(&track, false);
@@ -1969,6 +2119,8 @@ impl BongApp {
             Some(Duration::from_millis(40))
         } else if let Some(deb) = debounce_repaint {
             Some(deb.max(Duration::from_millis(20)))
+        } else if bg_drift_active || vinyl_spin_active {
+            Some(Duration::from_millis(34))
         } else if state.is_playing
             || state.is_buffering
             || state.is_crossfading
@@ -2106,6 +2258,17 @@ pub fn consume_shortcut_actions(ctx: &egui::Context) -> Vec<ShortcutAction> {
         if i.consume_key(egui::Modifiers::CTRL, egui::Key::K) {
             actions.push(ShortcutAction::FocusSearch);
         }
+        if i.consume_key(egui::Modifiers::CTRL, egui::Key::Equals)
+            || i.consume_key(egui::Modifiers::CTRL, egui::Key::Plus)
+        {
+            actions.push(ShortcutAction::ZoomIn);
+        }
+        if i.consume_key(egui::Modifiers::CTRL, egui::Key::Minus) {
+            actions.push(ShortcutAction::ZoomOut);
+        }
+        if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num0) {
+            actions.push(ShortcutAction::ZoomReset);
+        }
         if wants_kb {
             return;
         }
@@ -2232,8 +2395,9 @@ pub fn init_media_controls(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::player_bar::step_top_edge_seek_bar;
-    use crate::ui::theme::build_vietnamese_font_definitions;
+    use crate::ui::player_bar::{PLAYER_BAR_HEIGHT, step_top_edge_seek_bar};
+    use crate::ui::preset::UiFontFamily;
+    use crate::ui::theme::build_font_definitions;
 
     fn sample_track(id: u64, title: &str) -> Track {
         Track {
@@ -2249,38 +2413,36 @@ mod tests {
     }
 
     #[test]
-    fn loads_bundled_3_font_hierarchy_for_vietnamese_glyphs() {
-        let (fonts, loaded) = build_vietnamese_font_definitions();
-        if cfg!(windows) {
-            assert_eq!(
-                loaded.len(),
-                3,
-                "expected BeVietnamPro + BricolageGrotesque + JetBrainsMono, got {loaded:?}"
-            );
-            assert!(loaded[0].ends_with("BeVietnamPro-Regular.ttf"));
-            assert!(loaded[1].ends_with("BricolageGrotesque-SemiBold.ttf"));
-            assert!(loaded[2].ends_with("JetBrainsMono-Regular.ttf"));
-            assert!(
-                fonts.font_data.len() <= 3 && !fonts.font_data.contains_key("Ubuntu-Light"),
-                "bundled eframe default fonts must be stripped"
-            );
+    fn loads_bundled_4_weight_fonts_for_inter_and_plus_jakarta_sans() {
+        for family in [UiFontFamily::Inter, UiFontFamily::PlusJakartaSans] {
+            let fonts = build_font_definitions(family);
+            assert_eq!(fonts.font_data.len(), 5);
+            assert!(!fonts.font_data.contains_key("Ubuntu-Light"));
             assert!(
                 fonts
                     .font_data
                     .values()
                     .all(|data| matches!(data.font, std::borrow::Cow::Borrowed(_))),
-                "Fonts must use zero-copy Cow::Borrowed static file mappings"
+                "Fonts must use zero-copy Cow::Borrowed static data"
             );
+            for key in ["medium", "semibold", "bold"] {
+                assert!(
+                    fonts
+                        .families
+                        .contains_key(&egui::FontFamily::Name(key.into())),
+                    "missing weight family {key}"
+                );
+            }
             let prop = fonts
                 .families
                 .get(&egui::FontFamily::Proportional)
                 .expect("proportional family");
-            assert_eq!(prop.as_slice(), &["bong_body"]);
+            assert_eq!(prop.as_slice(), &["bong_regular"]);
             let mono = fonts
                 .families
                 .get(&egui::FontFamily::Monospace)
                 .expect("monospace family");
-            assert!(mono.contains(&"bong_body".to_string()));
+            assert!(mono.contains(&"bong_regular".to_string()));
         }
     }
 

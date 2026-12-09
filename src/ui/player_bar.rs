@@ -11,13 +11,12 @@ use egui::{
 
 use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb};
 use crate::ui::icons::{self, HeartAction};
-use crate::ui::theme::BongTheme;
+use crate::ui::preset::{BarLayout, PlayButtonStyle, ProgressPlacement};
+use crate::ui::theme::{BongTheme, medium, regular};
 use crate::ui::{MascotSlots, format_duration_ms};
 
 pub const PLAYER_BAR_HEIGHT: f32 = 72.0;
 pub const SEEK_LATCH_TIMEOUT: Duration = Duration::from_millis(1500);
-const SEEK_IDLE_HEIGHT: f32 = 3.0;
-const SEEK_HOVER_HEIGHT: f32 = 5.0;
 const SEEK_HIT_HEIGHT: f32 = 12.0;
 
 #[derive(Debug, Default)]
@@ -167,10 +166,18 @@ pub fn step_top_edge_seek_bar(
 
     let left = bar_rect.left();
     let right = bar_rect.right().max(left + 1.0);
-    let hit_rect = Rect::from_min_max(
-        pos2(left, bar_rect.top()),
-        pos2(right, (bar_rect.top() + SEEK_HIT_HEIGHT).min(bar_rect.bottom())),
-    );
+    let at_bottom = theme.classic.progress_placement == ProgressPlacement::BottomEdge;
+    let hit_rect = if at_bottom {
+        Rect::from_min_max(
+            pos2(left, (bar_rect.bottom() - SEEK_HIT_HEIGHT).max(bar_rect.top())),
+            pos2(right, bar_rect.bottom()),
+        )
+    } else {
+        Rect::from_min_max(
+            pos2(left, bar_rect.top()),
+            pos2(right, (bar_rect.top() + SEEK_HIT_HEIGHT).min(bar_rect.bottom())),
+        )
+    };
     let seek_id = ui.make_persistent_id("bong_top_edge_seekbar");
     let seek_resp = ui.interact(
         hit_rect,
@@ -232,34 +239,53 @@ pub fn step_top_edge_seek_bar(
         ui.ctx(),
         seek_id.with("hover_t"),
         hovered_or_down,
-        0.12,
+        theme.scaled_anim_secs(0.12),
     );
-    let track_h = SEEK_IDLE_HEIGHT + (SEEK_HOVER_HEIGHT - SEEK_IDLE_HEIGHT) * hover_t;
-    let track_rect = Rect::from_min_max(
-        pos2(left, bar_rect.top()),
-        pos2(right, bar_rect.top() + track_h),
-    );
+    let idle_h = theme.classic.progress_px.max(2.0);
+    let hover_h = (idle_h + 2.0).max(5.0);
+    let track_h = idle_h + (hover_h - idle_h) * hover_t;
+    let track_rounding = if idle_h >= 6.0 {
+        CornerRadius::same((track_h * 0.5).round() as u8)
+    } else {
+        CornerRadius::ZERO
+    };
+    let track_rect = if at_bottom {
+        Rect::from_min_max(
+            pos2(left, (bar_rect.bottom() - track_h).max(bar_rect.top())),
+            pos2(right, bar_rect.bottom()),
+        )
+    } else {
+        Rect::from_min_max(
+            pos2(left, bar_rect.top()),
+            pos2(right, bar_rect.top() + track_h),
+        )
+    };
+
+    let base_prog = theme.classic.progress_color.unwrap_or(theme.primary);
+    let active_color = base_prog.gamma_multiply(theme.classic.progress_alpha);
 
     let painter = ui.painter();
-    painter.rect_filled(
-        track_rect,
-        CornerRadius::ZERO,
-        theme.surface_container_highest,
-    );
+    painter.rect_filled(track_rect, track_rounding, theme.surface_container_highest);
 
     if has_track && thumb_x > left + 0.5 {
         let active_rect = Rect::from_min_max(
-            pos2(left, bar_rect.top()),
-            pos2(thumb_x, bar_rect.top() + track_h),
+            pos2(left, track_rect.top()),
+            pos2(thumb_x, track_rect.bottom()),
         );
-        painter.rect_filled(active_rect, CornerRadius::ZERO, theme.primary);
+        painter.rect_filled(active_rect, track_rounding, active_color);
     }
 
-    if has_track && hover_t > 0.02 {
-        let knob_r = 6.2_f32 * hover_t;
-        let knob_y = bar_rect.top() + track_h * 0.5;
+    let show_knob = has_track
+        && (theme.seek_knob_always || (theme.classic.progress_thumb && hover_t > 0.02));
+    if show_knob {
+        let knob_r = if theme.seek_knob_always {
+            5.2 + 1.2 * hover_t
+        } else {
+            6.2 * hover_t
+        };
+        let knob_y = track_rect.center().y;
         let clamped_x = thumb_x.clamp(left + knob_r, (right - knob_r).max(left));
-        painter.circle_filled(pos2(clamped_x, knob_y), knob_r, theme.primary);
+        painter.circle_filled(pos2(clamped_x, knob_y), knob_r, active_color);
     }
 
     if hovered_or_down {
@@ -281,7 +307,7 @@ pub fn step_top_edge_seek_bar(
                 screen.left() + pill_size.x * 0.5 + 4.0,
                 (screen.right() - pill_size.x * 0.5 - 4.0).max(screen.left()),
             );
-            let tip_y = (bar_rect.top() - pill_size.y * 0.5 - 6.0)
+            let tip_y = (track_rect.top() - pill_size.y * 0.5 - 6.0)
                 .max(screen.top() + pill_size.y * 0.5 + 2.0);
             let pill_rect = Rect::from_center_size(pos2(tip_x, tip_y), pill_size);
             tip_painter.rect_filled(
@@ -300,12 +326,28 @@ pub fn step_top_edge_seek_bar(
     (active_ms, committed, preview_out, hit_rect)
 }
 
-/// Translucent bar shading: `black(0.55)` (140) idle -> `black(0.45)` (115) with Now Playing open.
+/// Translucent or solid bar shading driven by active preset, `glass_on`, and `is_light`.
 pub fn player_bar_fill(theme: &BongTheme, np_t: f32) -> Color32 {
     if theme.preset == crate::ui::theme::ThemePreset::LinuxRice {
         return theme.panel_fill(theme.surface_container_low);
     }
-    Color32::from_black_alpha((140.0 - 25.0 * np_t.clamp(0.0, 1.0)).round() as u8)
+    if !theme.glass_on && theme.classic.bar_alpha > 0.0 {
+        return theme.classic.bar_color.unwrap_or(theme.surface_container);
+    }
+    let base = theme.classic.bar_color.unwrap_or(if theme.is_light {
+        theme.surface_container_low
+    } else {
+        Color32::BLACK
+    });
+    let base_a = theme.classic.bar_alpha.clamp(0.0, 1.0) * 255.0;
+    let a = if base_a <= 1.0 {
+        0
+    } else {
+        (base_a - 25.0 * np_t.clamp(0.0, 1.0))
+            .clamp(0.0, 255.0)
+            .round() as u8
+    };
+    Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -329,70 +371,244 @@ pub fn render_player_bar(
         latch.clear();
     }
 
-    // Span 100% of `ctx.screen_rect().width()` edge-to-edge at all window sizes and DPI scales
-    // (fixes maximized bottom-right clipping / dead black gap).
     let screen = ui.ctx().screen_rect();
     let panel_top = ui.max_rect().top();
-    let bar_h = ui.max_rect().height().max(PLAYER_BAR_HEIGHT);
-    let bar_rect = Rect::from_min_max(
+    let bar_h = ui.max_rect().height().max(theme.player_bar_reserve_height().min(PLAYER_BAR_HEIGHT));
+    let full_rect = Rect::from_min_max(
         pos2(screen.left(), panel_top),
         pos2(screen.right(), panel_top + bar_h),
     );
     ui.set_min_width(screen.width());
-    ui.expand_to_include_rect(bar_rect);
-    let np_t = ui
-        .ctx()
-        .animate_bool_with_time(egui::Id::new("now-playing-overlay"), now_playing_open, 0.28);
+    ui.expand_to_include_rect(full_rect);
+
+    let (bar_rect, bar_rounding) = if theme.classic.player_bar_floating {
+        let mx = theme.classic.bar_margin[0];
+        let my = theme.classic.bar_margin[1];
+        (
+            full_rect.shrink2(vec2(mx, my)),
+            CornerRadius::same(theme.classic.bar_radius),
+        )
+    } else {
+        (full_rect, CornerRadius::ZERO)
+    };
+
+    let np_t = ui.ctx().animate_bool_with_time(
+        egui::Id::new("now-playing-overlay"),
+        now_playing_open,
+        theme.scaled_anim_secs(0.28),
+    );
     ui.painter()
-        .rect_filled(bar_rect, CornerRadius::ZERO, player_bar_fill(theme, np_t));
+        .rect_filled(bar_rect, bar_rounding, player_bar_fill(theme, np_t));
+    if theme.classic.bar_border {
+        let border_col = theme.on_surface.gamma_multiply(0.10);
+        if theme.classic.player_bar_floating {
+            ui.painter().rect_stroke(
+                bar_rect,
+                bar_rounding,
+                Stroke::new(1.0_f32, border_col),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            ui.painter().line_segment(
+                [bar_rect.left_top(), bar_rect.right_top()],
+                Stroke::new(1.0_f32, border_col),
+            );
+        }
+    }
 
     let has_track = state.active_track.is_some();
     let now = Instant::now();
+    let seek_bar_bounds = if theme.classic.player_bar_floating {
+        let inset = f32::from(theme.classic.bar_radius) * 0.55;
+        Rect::from_min_max(
+            pos2(bar_rect.left() + inset, bar_rect.top()),
+            pos2(bar_rect.right() - inset, bar_rect.bottom()),
+        )
+    } else {
+        bar_rect
+    };
     let (display_ms, seek_commit, seek_preview, _) =
-        step_top_edge_seek_bar(ui, bar_rect, has_track, state, latch, theme, now);
+        step_top_edge_seek_bar(ui, seek_bar_bounds, has_track, state, latch, theme, now);
     actions.seek_commit_ms = seek_commit;
     actions.seek_preview_ms = seek_preview;
 
-    // Background click target across the Player Bar body below the top seekbar strip.
-    // Registered BEFORE child controls so transport/volume/heart/queue buttons keep priority.
-    let body_click_rect = Rect::from_min_max(
-        pos2(
-            bar_rect.left(),
-            (bar_rect.top() + SEEK_HIT_HEIGHT).min(bar_rect.bottom()),
-        ),
-        bar_rect.max,
-    );
+    let body_click_rect = if theme.classic.progress_placement == ProgressPlacement::BottomEdge {
+        Rect::from_min_max(
+            bar_rect.min,
+            pos2(
+                bar_rect.right(),
+                (bar_rect.bottom() - SEEK_HIT_HEIGHT).max(bar_rect.top()),
+            ),
+        )
+    } else {
+        Rect::from_min_max(
+            pos2(
+                bar_rect.left(),
+                (bar_rect.top() + SEEK_HIT_HEIGHT).min(bar_rect.bottom()),
+            ),
+            bar_rect.max,
+        )
+    };
     let bg_toggle_resp = ui.interact(
         body_click_rect,
         ui.make_persistent_id("player_bar_body_bg_toggle"),
         Sense::click(),
     );
 
-    // Single clean horizontal row centered on one shared vertical midline (`~72px` tall).
+    let top_pad = if theme.classic.progress_placement == ProgressPlacement::TopEdge {
+        theme.classic.progress_px.max(5.0)
+    } else {
+        2.0
+    };
+    let bot_pad = if theme.classic.progress_placement == ProgressPlacement::BottomEdge {
+        theme.classic.progress_px.max(5.0)
+    } else {
+        2.0
+    };
     let row_rect = Rect::from_min_max(
-        pos2(bar_rect.left() + 24.0, bar_rect.top() + SEEK_HOVER_HEIGHT),
-        pos2(bar_rect.right() - 24.0, bar_rect.bottom()),
+        pos2(bar_rect.left() + 24.0, bar_rect.top() + top_pad),
+        pos2(bar_rect.right() - 24.0, bar_rect.bottom() - bot_pad),
     );
     let row_w = row_rect.width().max(320.0);
-    let center_w = 196.0_f32.min((row_w * 0.34).max(168.0));
-    let center_left = (bar_rect.center().x - center_w * 0.5)
-        .clamp(row_rect.left() + 170.0, (row_rect.right() - center_w - 220.0).max(row_rect.left()));
-    let center_rect = Rect::from_min_max(
-        pos2(center_left, row_rect.top()),
-        pos2(center_left + center_w, row_rect.bottom()),
-    );
-    let left_rect = Rect::from_min_max(
-        row_rect.min,
-        pos2((center_rect.left() - 16.0).max(row_rect.left() + 80.0), row_rect.bottom()),
-    );
-    let right_rect = Rect::from_min_max(
-        pos2((center_rect.right() + 16.0).min(row_rect.right() - 80.0), row_rect.top()),
-        row_rect.max,
-    );
 
-    // LEFT ZONE: Vertically centered 44x44 cover + [Title / clickable Artist] + tight borderless Heart
-    let mid_y = row_rect.center().y;
-    let art_slot = Rect::from_min_size(pos2(left_rect.left(), mid_y - 22.0), vec2(44.0, 44.0));
+    match theme.classic.bar_layout {
+        BarLayout::Standard => {
+            let center_w = 196.0_f32.min((row_w * 0.34).max(168.0));
+            let center_left = (bar_rect.center().x - center_w * 0.5).clamp(
+                row_rect.left() + 170.0,
+                (row_rect.right() - center_w - 220.0).max(row_rect.left()),
+            );
+            let center_rect = Rect::from_min_max(
+                pos2(center_left, row_rect.top()),
+                pos2(center_left + center_w, row_rect.bottom()),
+            );
+            let left_rect = Rect::from_min_max(
+                row_rect.min,
+                pos2(
+                    (center_rect.left() - 16.0).max(row_rect.left() + 80.0),
+                    row_rect.bottom(),
+                ),
+            );
+            let right_rect = Rect::from_min_max(
+                pos2(
+                    (center_rect.right() + 16.0).min(row_rect.right() - 80.0),
+                    row_rect.top(),
+                ),
+                row_rect.max,
+            );
+            render_track_info_zone(
+                ui,
+                theme,
+                state,
+                liked_ids,
+                artwork,
+                left_rect,
+                now_playing_open,
+                false,
+                &mut actions,
+            );
+            render_transport_zone(ui, theme, state, has_track, center_rect, &mut actions);
+            render_right_controls_zone(
+                ui,
+                theme,
+                state,
+                has_track,
+                display_ms,
+                right_rect,
+                queue_drawer_open,
+                now_playing_open,
+                &mut actions,
+            );
+        }
+        BarLayout::SongMiddle => {
+            let transport_w = 190.0_f32.min((row_w * 0.28).max(168.0));
+            let left_rect = Rect::from_min_max(
+                row_rect.min,
+                pos2((row_rect.left() + transport_w).min(row_rect.right()), row_rect.bottom()),
+            );
+            let mid_w = (row_w * 0.36).clamp(200.0, 380.0);
+            let mid_left = (bar_rect.center().x - mid_w * 0.5).clamp(
+                left_rect.right() + 12.0,
+                (row_rect.right() - mid_w - 210.0).max(left_rect.right() + 12.0),
+            );
+            let center_rect = Rect::from_min_max(
+                pos2(mid_left, row_rect.top()),
+                pos2((mid_left + mid_w).min(row_rect.right() - 80.0), row_rect.bottom()),
+            );
+            let right_rect = Rect::from_min_max(
+                pos2((center_rect.right() + 12.0).min(row_rect.right() - 80.0), row_rect.top()),
+                row_rect.max,
+            );
+            render_transport_zone(ui, theme, state, has_track, left_rect, &mut actions);
+            render_track_info_zone(
+                ui,
+                theme,
+                state,
+                liked_ids,
+                artwork,
+                center_rect,
+                now_playing_open,
+                true,
+                &mut actions,
+            );
+            render_right_controls_zone(
+                ui,
+                theme,
+                state,
+                has_track,
+                display_ms,
+                right_rect,
+                queue_drawer_open,
+                now_playing_open,
+                &mut actions,
+            );
+        }
+    }
+
+    if bg_toggle_resp.clicked() {
+        actions.toggle_now_playing = true;
+    }
+
+    mascot_slots.above_player_rect = Some(Rect::from_min_max(
+        pos2(
+            (bar_rect.left() + rail_width).min(bar_rect.right()),
+            bar_rect.top() - 40.0,
+        ),
+        pos2(bar_rect.right(), bar_rect.top()),
+    ));
+
+    actions
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_track_info_zone(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    state: &AudioState,
+    liked_ids: &HashSet<u64>,
+    artwork: &mut ArtworkCache,
+    zone_rect: Rect,
+    now_playing_open: bool,
+    song_middle: bool,
+    actions: &mut PlayerBarActions,
+) {
+    let mid_y = zone_rect.center().y;
+    let art_dim = (zone_rect.height() - 14.0).clamp(36.0, 44.0);
+    let art_corner = CornerRadius::same(theme.classic.thumb_radius.max(5));
+
+    if song_middle {
+        ui.painter().rect_filled(
+            zone_rect.shrink2(vec2(0.0, 4.0)),
+            CornerRadius::same(theme.classic.chrome_radius.max(6)),
+            theme.on_surface.gamma_multiply(0.05),
+        );
+    }
+
+    let left_pad = if song_middle { 8.0 } else { 0.0 };
+    let art_slot = Rect::from_min_size(
+        pos2(zone_rect.left() + left_pad, mid_y - art_dim * 0.5),
+        vec2(art_dim, art_dim),
+    );
     let art_track = state
         .active_track
         .as_ref()
@@ -408,8 +624,8 @@ pub fn render_player_bar(
                 artwork,
                 art_track.and_then(|t| t.artwork_url.as_deref()),
                 art_track.and_then(|t| t.title.chars().next()),
-                vec2(44.0, 44.0),
-                CornerRadius::same(6),
+                vec2(art_dim, art_dim),
+                art_corner,
                 theme,
             );
         },
@@ -431,9 +647,9 @@ pub fn render_player_bar(
         actions.toggle_now_playing = true;
     }
 
-    let text_left = (art_rect.right() + 12.0).min(left_rect.right());
+    let text_left = (art_rect.right() + 12.0).min(zone_rect.right());
     let heart_reserve = if state.active_track.is_some() { 36.0 } else { 0.0 };
-    let max_text_w = (left_rect.right() - text_left - heart_reserve).clamp(64.0, 280.0);
+    let max_text_w = (zone_rect.right() - text_left - heart_reserve - left_pad).clamp(64.0, 280.0);
 
     let (title_text, title_color, sub_text, sub_font_sz, artist_target) =
         if let Some(ref track) = state.active_track {
@@ -464,7 +680,7 @@ pub fn render_player_bar(
 
     let mut title_job = egui::text::LayoutJob::simple_singleline(
         title_text.to_owned(),
-        egui::FontId::proportional(13.5),
+        medium(13.5),
         title_color,
     );
     title_job.wrap = egui::text::TextWrapping {
@@ -477,7 +693,7 @@ pub fn render_player_bar(
 
     let mut sub_job = egui::text::LayoutJob::simple_singleline(
         sub_text.to_owned(),
-        egui::FontId::proportional(sub_font_sz),
+        regular(sub_font_sz),
         theme.on_surface_variant,
     );
     sub_job.wrap = egui::text::TextWrapping {
@@ -493,7 +709,7 @@ pub fn render_player_bar(
     let line_gap = 2.5_f32;
     let stack_h = title_sz.y + line_gap + sub_sz.y;
     let stack_w = title_sz.x.max(sub_sz.x).clamp(1.0, max_text_w);
-    let stack_top = (mid_y - stack_h * 0.5).max(bar_rect.top() + SEEK_HIT_HEIGHT + 2.0);
+    let stack_top = (mid_y - stack_h * 0.5).max(zone_rect.top() + 2.0);
 
     ui.painter()
         .galley(pos2(text_left, stack_top), title_galley, title_color);
@@ -540,7 +756,7 @@ pub fn render_player_bar(
 
     if let Some(ref track) = state.active_track {
         let liked = liked_ids.contains(&track.id);
-        let heart_x = (text_left + stack_w + 6.0).min((left_rect.right() - 30.0).max(text_left));
+        let heart_x = (text_left + stack_w + 6.0).min((zone_rect.right() - 30.0 - left_pad).max(text_left));
         let heart_slot = Rect::from_min_size(pos2(heart_x, mid_y - 15.0), vec2(30.0, 30.0));
         ui.scope_builder(
             UiBuilder::new()
@@ -561,16 +777,39 @@ pub fn render_player_bar(
             },
         );
     }
+}
 
-    // CENTER ZONE: Shuffle / Prev / Play-Pause / Next / Repeat centered on the shared midline
+fn render_transport_zone(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    state: &AudioState,
+    has_track: bool,
+    zone_rect: Rect,
+    actions: &mut PlayerBarActions,
+) {
+    let hover_pill = if theme.is_light {
+        Color32::from_black_alpha(18)
+    } else {
+        Color32::from_white_alpha(24)
+    };
+    let active_fg = if theme.accent_controls {
+        theme.primary
+    } else {
+        theme.on_surface
+    };
+
     ui.scope_builder(
         UiBuilder::new()
-            .max_rect(center_rect)
+            .max_rect(zone_rect)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let controls_w = 28.0 + 30.0 + 40.0 + 30.0 + 28.0 + 4.0 * 6.0;
-            let lead = ((center_rect.width() - controls_w) * 0.5).max(0.0);
+            let lead = if theme.classic.bar_layout == BarLayout::SongMiddle {
+                0.0
+            } else {
+                ((zone_rect.width() - controls_w) * 0.5).max(0.0)
+            };
             if lead > 0.0 {
                 ui.add_space(lead);
             }
@@ -585,11 +824,11 @@ pub fn render_player_bar(
                 vec2(28.0, 28.0),
                 CornerRadius::same(14),
                 Color32::TRANSPARENT,
-                Color32::from_white_alpha(24),
+                hover_pill,
                 Some(shuf_tip),
                 |painter, center, hovered| {
                     let fg = if state.shuffle_enabled {
-                        Color32::WHITE
+                        active_fg
                     } else if hovered {
                         theme.on_surface
                     } else {
@@ -597,7 +836,7 @@ pub fn render_player_bar(
                     };
                     icons::paint_shuffle_icon(painter, center, 15.0, fg);
                     if state.shuffle_enabled {
-                        painter.circle_filled(center + vec2(0.0, 11.0), 1.5, Color32::WHITE);
+                        painter.circle_filled(center + vec2(0.0, 11.0), 1.5, active_fg);
                     }
                 },
             )
@@ -606,7 +845,7 @@ pub fn render_player_bar(
                 actions.toggle_shuffle = true;
             }
 
-            if draw_circle_transport_btn(ui, theme, false, true)
+            if draw_circle_transport_btn(ui, theme, false, true, hover_pill)
                 .on_hover_text("Bài trước")
                 .clicked()
             {
@@ -623,20 +862,48 @@ pub fn render_player_bar(
                     Sense::hover()
                 },
             );
-            if has_track && play_resp.hovered() {
+            let play_hovered = has_track && play_resp.hovered();
+            if play_hovered {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                ui.painter().circle_filled(
-                    play_rect.center(),
-                    19.0,
-                    Color32::from_white_alpha(24),
-                );
             }
-            let fg = if has_track || buffering {
-                Color32::WHITE
-            } else {
-                theme.on_surface_variant
+
+            let c = play_rect.center();
+            let fg = match theme.classic.play_button {
+                PlayButtonStyle::Ghost => {
+                    let outline = if theme.accent_controls && (has_track || buffering) {
+                        theme.primary.gamma_multiply(if play_hovered { 0.70 } else { 0.45 })
+                    } else {
+                        theme.on_surface.gamma_multiply(if play_hovered { 0.24 } else { 0.12 })
+                    };
+                    ui.painter().circle_stroke(c, 18.0, Stroke::new(1.2_f32, outline));
+                    if has_track || buffering {
+                        active_fg
+                    } else {
+                        theme.on_surface_variant
+                    }
+                }
+                PlayButtonStyle::Filled => {
+                    if theme.accent_controls && (has_track || buffering) {
+                        let fill = if play_hovered {
+                            theme.primary.linear_multiply(1.08)
+                        } else {
+                            theme.primary
+                        };
+                        ui.painter().circle_filled(c, 18.5, fill);
+                        theme.on_primary
+                    } else {
+                        if play_hovered {
+                            ui.painter().circle_filled(c, 19.0, hover_pill);
+                        }
+                        if has_track || buffering {
+                            theme.on_surface
+                        } else {
+                            theme.on_surface_variant
+                        }
+                    }
+                }
             };
-            let c = play_resp.rect.center();
+
             if buffering {
                 let angle = ui.input(|i| i.time) as f32 * 6.0;
                 let radius = 9.0_f32;
@@ -670,7 +937,7 @@ pub fn render_player_bar(
                 actions.toggle_pause = true;
             }
 
-            if draw_circle_transport_btn(ui, theme, true, true)
+            if draw_circle_transport_btn(ui, theme, true, true, hover_pill)
                 .on_hover_text("Bài tiếp")
                 .clicked()
             {
@@ -688,11 +955,11 @@ pub fn render_player_bar(
                 vec2(28.0, 28.0),
                 CornerRadius::same(14),
                 Color32::TRANSPARENT,
-                Color32::from_white_alpha(24),
+                hover_pill,
                 Some(rep_tip),
                 |painter, center, hovered| {
                     let fg = if repeat_active {
-                        Color32::WHITE
+                        active_fg
                     } else if hovered {
                         theme.on_surface
                     } else {
@@ -706,7 +973,7 @@ pub fn render_player_bar(
                         fg,
                     );
                     if repeat_active {
-                        painter.circle_filled(center + vec2(0.0, 11.0), 1.5, Color32::WHITE);
+                        painter.circle_filled(center + vec2(0.0, 11.0), 1.5, active_fg);
                     }
                 },
             )
@@ -716,8 +983,31 @@ pub fn render_player_bar(
             }
         },
     );
+}
 
-    // RIGHT ZONE: Time readout + Mute + Volume slim slider + Queue toggle + Now Playing toggle
+#[allow(clippy::too_many_arguments)]
+fn render_right_controls_zone(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    state: &AudioState,
+    has_track: bool,
+    display_ms: u64,
+    right_rect: Rect,
+    queue_drawer_open: bool,
+    now_playing_open: bool,
+    actions: &mut PlayerBarActions,
+) {
+    let hover_pill = if theme.is_light {
+        Color32::from_black_alpha(18)
+    } else {
+        Color32::from_white_alpha(24)
+    };
+    let active_fg = if theme.accent_controls {
+        theme.primary
+    } else {
+        theme.on_surface
+    };
+
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(right_rect)
@@ -735,11 +1025,11 @@ pub fn render_player_bar(
                 vec2(30.0, 30.0),
                 CornerRadius::same(15),
                 Color32::TRANSPARENT,
-                Color32::from_white_alpha(24),
+                hover_pill,
                 Some(np_tip),
                 |painter, center, hovered| {
                     let fg = if now_playing_open {
-                        Color32::WHITE
+                        active_fg
                     } else if hovered {
                         theme.on_surface
                     } else {
@@ -783,11 +1073,11 @@ pub fn render_player_bar(
                     vec2(30.0, 30.0),
                     CornerRadius::same(15),
                     Color32::TRANSPARENT,
-                    Color32::from_white_alpha(24),
+                    hover_pill,
                     Some("Hàng đợi"),
                     |painter, center, hovered| {
                         let fg = if queue_drawer_open {
-                            Color32::WHITE
+                            active_fg
                         } else if hovered {
                             theme.on_surface
                         } else {
@@ -827,13 +1117,11 @@ pub fn render_player_bar(
                 vec2(26.0, 26.0),
                 CornerRadius::same(13),
                 Color32::TRANSPARENT,
-                Color32::from_white_alpha(24),
+                hover_pill,
                 Some(mute_tip),
                 |painter, center, hovered| {
-                    let fg = if is_muted {
+                    let fg = if is_muted || hovered {
                         theme.on_surface
-                    } else if hovered {
-                        Color32::WHITE
                     } else {
                         theme.on_surface_variant
                     };
@@ -869,20 +1157,6 @@ pub fn render_player_bar(
             );
         },
     );
-
-    if bg_toggle_resp.clicked() {
-        actions.toggle_now_playing = true;
-    }
-
-    mascot_slots.above_player_rect = Some(Rect::from_min_max(
-        pos2(
-            (bar_rect.left() + rail_width).min(bar_rect.right()),
-            bar_rect.top() - 40.0,
-        ),
-        pos2(bar_rect.right(), bar_rect.top()),
-    ));
-
-    actions
 }
 
 fn draw_circle_transport_btn(
@@ -890,6 +1164,7 @@ fn draw_circle_transport_btn(
     theme: &BongTheme,
     is_next: bool,
     enabled: bool,
+    hover_pill: Color32,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(
         vec2(30.0, 30.0),
@@ -897,14 +1172,9 @@ fn draw_circle_transport_btn(
     );
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        ui.painter()
-            .circle_filled(rect.center(), 14.0, Color32::from_white_alpha(24));
+        ui.painter().circle_filled(rect.center(), 14.0, hover_pill);
     }
-    let fg = if resp.hovered() {
-        Color32::WHITE
-    } else {
-        theme.on_surface
-    };
+    let fg = theme.on_surface;
     let c = rect.center();
     if is_next {
         let pts = vec![
@@ -1149,6 +1419,7 @@ mod tests {
             .expect("tokio rt");
         let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
         let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
         let theme = BongTheme::from_preset(ThemePreset::BongWarm);
         let state = sample_audio_state();
         let liked = HashSet::new();

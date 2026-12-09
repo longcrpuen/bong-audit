@@ -1,11 +1,13 @@
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use egui::epaint::Shadow;
 use egui::{
     Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Order,
     Rect, Stroke, TextureHandle, TextureOptions, TextStyle, pos2,
+};
+
+use crate::ui::preset::{
+    AccentMode, AccentSource, AppearanceConfig, ClassicPreset, PresetId, ThemeMode, UiFontFamily,
 };
 
 /// Theme preset identifier (`Bông Warm` Classic; `M3eTonal` and `LinuxRice` reserved for
@@ -46,14 +48,31 @@ impl ThemePreset {
 }
 
 pub const TEXT: Color32 = Color32::from_rgb(242, 240, 245);
+#[cfg_attr(not(test), allow(dead_code))]
 pub const TEXT_DIM: Color32 = Color32::from_rgb(178, 172, 186);
+#[cfg_attr(not(test), allow(dead_code))]
 pub const TEXT_FAINT: Color32 = Color32::from_rgb(130, 124, 140);
+#[cfg_attr(not(test), allow(dead_code))]
 pub const ACTIVE_TITLE_WARM: Color32 = Color32::from_rgb(255, 176, 133);
 
-/// Material 3 Expressive strict tonal elevation palette.
+/// Theme palette + resolved Classic preset appearance tokens.
 #[derive(Debug, Clone, Copy)]
 pub struct BongTheme {
     pub preset: ThemePreset,
+    pub classic: ClassicPreset,
+    pub is_light: bool,
+    pub accent_controls: bool,
+    pub classic_titlebar: bool,
+    pub centered_search_bar: bool,
+    pub seek_knob_always: bool,
+    pub anim_bg: bool,
+    pub bg_speed: f32,
+    pub bg_brightness: f32,
+    pub flat_bg: bool,
+    pub flat_color: Option<Color32>,
+    pub glass_on: bool,
+    pub dim_bright: bool,
+    pub anim_speed: f32,
     pub surface: Color32,
     pub surface_container_low: Color32,
     pub surface_container: Color32,
@@ -74,10 +93,26 @@ pub struct BongTheme {
 }
 
 impl BongTheme {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_preset(preset: ThemePreset) -> Self {
+        let classic = PresetId::YtmRs.spec();
         match preset {
             ThemePreset::BongWarm => Self {
                 preset,
+                classic,
+                is_light: false,
+                accent_controls: false,
+                classic_titlebar: false,
+                centered_search_bar: false,
+                seek_knob_always: false,
+                anim_bg: true,
+                bg_speed: 1.0,
+                bg_brightness: 1.0,
+                flat_bg: false,
+                flat_color: None,
+                glass_on: true,
+                dim_bright: true,
+                anim_speed: 1.0,
                 surface: Color32::from_rgb(0x12, 0x10, 0x0E),
                 surface_container_low: Color32::from_rgb(0x1A, 0x17, 0x14),
                 surface_container: Color32::from_rgb(0x21, 0x1D, 0x19),
@@ -98,6 +133,20 @@ impl BongTheme {
             },
             ThemePreset::M3eTonal => Self {
                 preset,
+                classic,
+                is_light: false,
+                accent_controls: false,
+                classic_titlebar: false,
+                centered_search_bar: false,
+                seek_knob_always: false,
+                anim_bg: true,
+                bg_speed: 1.0,
+                bg_brightness: 1.0,
+                flat_bg: false,
+                flat_color: None,
+                glass_on: true,
+                dim_bright: true,
+                anim_speed: 1.0,
                 surface: Color32::from_rgb(0x11, 0x13, 0x18),
                 surface_container_low: Color32::from_rgb(0x19, 0x1B, 0x21),
                 surface_container: Color32::from_rgb(0x1E, 0x20, 0x27),
@@ -120,6 +169,199 @@ impl BongTheme {
         }
     }
 
+    /// Resolves a complete WCAG AA Light or Dark theme from `AppearanceConfig` and active preset.
+    pub fn from_appearance(
+        cfg: &AppearanceConfig,
+        cover_accent: Option<Color32>,
+        sys_accent: Color32,
+        sys_light: bool,
+    ) -> Self {
+        let classic = cfg.preset.spec();
+        let is_light = match cfg.theme_mode {
+            ThemeMode::System => sys_light,
+            ThemeMode::Light => true,
+            ThemeMode::Dark => false,
+        };
+
+        let preset_accent = match classic.accent {
+            AccentMode::Cover => cover_accent.unwrap_or(Color32::from_rgb(0xF2, 0x8B, 0x50)),
+            AccentMode::Fixed(c) => c,
+            AccentMode::System => sys_accent,
+        };
+        let raw_accent = match cfg.accent_source {
+            AccentSource::Cover => cover_accent.unwrap_or(preset_accent),
+            AccentSource::Preset => preset_accent,
+            AccentSource::Custom => cfg.custom_accent_color(),
+        };
+
+        let (
+            surface,
+            surface_container_low,
+            surface_container,
+            surface_container_high,
+            surface_container_highest,
+            on_surface,
+            on_surface_variant,
+            text_faint,
+            error,
+            error_container,
+        ) = if is_light {
+            let base = classic.solid_light;
+            (
+                base,
+                mix_rgb(base, Color32::BLACK, 0.03),
+                mix_rgb(base, Color32::BLACK, 0.06),
+                mix_rgb(base, Color32::BLACK, 0.10),
+                mix_rgb(base, Color32::BLACK, 0.14),
+                Color32::from_rgb(22, 21, 26),
+                Color32::from_rgb(76, 73, 84),
+                Color32::from_rgb(108, 104, 116),
+                Color32::from_rgb(0xB3, 0x26, 0x1E),
+                Color32::from_rgb(0xF9, 0xDE, 0xDC),
+            )
+        } else {
+            let base = classic.solid_dark;
+            let lift = Color32::from_rgb(248, 245, 252);
+            (
+                base,
+                mix_rgb(base, lift, 0.04),
+                mix_rgb(base, lift, 0.07),
+                mix_rgb(base, lift, 0.11),
+                mix_rgb(base, lift, 0.16),
+                TEXT,
+                Color32::from_rgb(184, 179, 192),
+                Color32::from_rgb(138, 132, 148),
+                Color32::from_rgb(0xF2, 0xB8, 0xB5),
+                Color32::from_rgb(0x5E, 0x1F, 0x1D),
+            )
+        };
+
+        let (hue, chroma, _) = rgb_to_hct(raw_accent.r(), raw_accent.g(), raw_accent.b());
+        let is_achromatic_white = chroma < 8.0 && relative_luminance(raw_accent) > 0.72;
+
+        let (primary, on_primary, primary_container, on_primary_container, secondary_container, on_secondary_container, active_title) =
+            if is_light {
+                let primary = if is_achromatic_white {
+                    Color32::from_rgb(28, 28, 34)
+                } else if wcag_contrast(raw_accent, surface_container_high) >= 4.5 {
+                    raw_accent
+                } else {
+                    hct_tone_color(hue, chroma.clamp(38.0, 78.0), 36.0)
+                };
+                let on_primary = if relative_luminance(primary) > 0.42 {
+                    Color32::from_rgb(20, 20, 24)
+                } else {
+                    Color32::WHITE
+                };
+                let primary_container = mix_rgb(surface, primary, 0.16);
+                let on_primary_container = if wcag_contrast(primary, primary_container) >= 4.5 {
+                    primary
+                } else {
+                    on_surface
+                };
+                let secondary_container = mix_rgb(surface_container_high, primary, 0.08);
+                (
+                    primary,
+                    on_primary,
+                    primary_container,
+                    on_primary_container,
+                    secondary_container,
+                    on_surface,
+                    primary,
+                )
+            } else if is_achromatic_white {
+                (
+                    Color32::WHITE,
+                    Color32::from_rgb(18, 18, 22),
+                    Color32::from_rgb(56, 56, 64),
+                    Color32::WHITE,
+                    Color32::from_rgb(42, 42, 48),
+                    Color32::WHITE,
+                    Color32::WHITE,
+                )
+            } else {
+                let primary = if wcag_contrast(raw_accent, surface_container_high) >= 4.5 {
+                    raw_accent
+                } else {
+                    hct_tone_color(hue, chroma.clamp(40.0, 80.0), 74.0)
+                };
+                let on_primary = if relative_luminance(primary) > 0.38 {
+                    Color32::from_rgb(18, 18, 22)
+                } else {
+                    Color32::WHITE
+                };
+                let primary_container = mix_rgb(surface, primary, 0.28);
+                let on_primary_container = mix_rgb(primary, Color32::WHITE, 0.78);
+                let secondary_container = mix_rgb(surface_container_high, primary, 0.10);
+                let active_title = if chroma >= 12.0 {
+                    hct_tone_color(hue, chroma.clamp(32.0, 68.0), 82.0)
+                } else {
+                    Color32::WHITE
+                };
+                (
+                    primary,
+                    on_primary,
+                    primary_container,
+                    on_primary_container,
+                    secondary_container,
+                    TEXT,
+                    active_title,
+                )
+            };
+
+        Self {
+            preset: ThemePreset::BongWarm,
+            classic,
+            is_light,
+            accent_controls: cfg.accent_controls,
+            classic_titlebar: cfg.classic_titlebar,
+            centered_search_bar: cfg.centered_search_bar,
+            seek_knob_always: cfg.seek_knob_always,
+            anim_bg: cfg.anim_bg,
+            bg_speed: cfg.bg_speed,
+            bg_brightness: cfg.bg_brightness,
+            flat_bg: cfg.flat_bg,
+            flat_color: cfg.flat_color32(),
+            glass_on: cfg.glass_on,
+            dim_bright: cfg.dim_bright,
+            anim_speed: cfg.anim_speed,
+            surface,
+            surface_container_low,
+            surface_container,
+            surface_container_high,
+            surface_container_highest,
+            primary,
+            on_primary,
+            primary_container,
+            on_primary_container,
+            secondary_container,
+            on_secondary_container,
+            on_surface,
+            on_surface_variant,
+            text_faint,
+            active_title,
+            error,
+            error_container,
+        }
+    }
+
+    pub fn player_bar_reserve_height(&self) -> f32 {
+        if self.classic.player_bar_floating {
+            self.classic.bar_height + self.classic.bar_margin[1] * 2.0
+        } else {
+            self.classic.bar_height
+        }
+    }
+
+    /// Scales UI transition durations by `anim_speed` (`0.0` = instant).
+    pub fn scaled_anim_secs(&self, base_secs: f32) -> f32 {
+        if self.anim_speed <= 0.01 {
+            0.0
+        } else {
+            (base_secs / self.anim_speed).clamp(0.01, 2.0)
+        }
+    }
+
     /// Generates a Matugen-style HCT tonal palette from an extracted wallpaper RGB seed.
     pub fn linux_rice_from_seed(seed_rgb: [u8; 3]) -> Self {
         let (hue, raw_chroma, _) = rgb_to_hct(seed_rgb[0], seed_rgb[1], seed_rgb[2]);
@@ -129,6 +371,20 @@ impl BongTheme {
 
         Self {
             preset: ThemePreset::LinuxRice,
+            classic: PresetId::YtmRs.spec(),
+            is_light: false,
+            accent_controls: false,
+            classic_titlebar: false,
+            centered_search_bar: false,
+            seek_knob_always: false,
+            anim_bg: true,
+            bg_speed: 1.0,
+            bg_brightness: 1.0,
+            flat_bg: false,
+            flat_color: None,
+            glass_on: true,
+            dim_bright: true,
+            anim_speed: 1.0,
             surface: hct_tone_color(hue, neutral_chroma, 7.0),
             surface_container_low: hct_tone_color(hue, neutral_chroma, 10.5),
             surface_container: hct_tone_color(hue, neutral_chroma, 14.0),
@@ -199,18 +455,27 @@ impl BongTheme {
     }
 
     pub fn clear_rgba(&self) -> [f32; 4] {
+        let base = if self.flat_bg {
+            self.flat_color.unwrap_or(self.surface)
+        } else {
+            self.surface
+        };
         [
-            f32::from(self.surface.r()) / 255.0,
-            f32::from(self.surface.g()) / 255.0,
-            f32::from(self.surface.b()) / 255.0,
+            f32::from(base.r()) / 255.0,
+            f32::from(base.g()) / 255.0,
+            f32::from(base.b()) / 255.0,
             1.0,
         ]
     }
 
     pub fn apply(&self, ctx: &egui::Context) {
         let mut style = (*ctx.style()).clone();
-        style.visuals = egui::Visuals::dark();
-        style.visuals.dark_mode = true;
+        style.visuals = if self.is_light {
+            egui::Visuals::light()
+        } else {
+            egui::Visuals::dark()
+        };
+        style.visuals.dark_mode = !self.is_light;
         style.visuals.panel_fill = self.panel_fill(self.surface);
         style.visuals.window_fill = self.surface_container;
         style.visuals.extreme_bg_color = self.surface_container_low;
@@ -231,49 +496,57 @@ impl BongTheme {
         style.visuals.selection.bg_fill = self.primary_container;
         style.visuals.selection.stroke = Stroke::new(1.0_f32, self.primary);
 
-        // Keep widget foreground strokes crisp neutral white so floating scrollbars (`foreground_color = true`)
+        // Keep widget foreground strokes crisp neutral so floating scrollbars (`foreground_color = true`)
         // never inherit a warm brownish or peach tint (`override_text_color` still drives body text).
-        const SCROLL_HANDLE_WHITE: Color32 = Color32::from_rgb(245, 245, 245);
+        let scroll_handle = if self.is_light {
+            Color32::from_rgb(48, 46, 54)
+        } else {
+            Color32::from_rgb(245, 245, 245)
+        };
         let w = &mut style.visuals.widgets;
         w.noninteractive.bg_fill = self.surface_container;
         w.noninteractive.weak_bg_fill = self.surface_container_low;
         w.noninteractive.bg_stroke = Stroke::NONE;
-        w.noninteractive.fg_stroke = Stroke::new(1.0_f32, SCROLL_HANDLE_WHITE);
+        w.noninteractive.fg_stroke = Stroke::new(1.0_f32, scroll_handle);
         w.noninteractive.corner_radius = CornerRadius::same(12);
 
         w.inactive.bg_fill = self.surface_container_high;
         w.inactive.weak_bg_fill = self.surface_container;
         w.inactive.bg_stroke = Stroke::NONE;
-        w.inactive.fg_stroke = Stroke::new(1.0_f32, SCROLL_HANDLE_WHITE);
+        w.inactive.fg_stroke = Stroke::new(1.0_f32, scroll_handle);
         w.inactive.corner_radius = CornerRadius::same(14);
 
         w.hovered.bg_fill = self.secondary_container;
         w.hovered.weak_bg_fill = self.secondary_container;
         w.hovered.bg_stroke = Stroke::NONE;
-        w.hovered.fg_stroke = Stroke::new(1.0_f32, SCROLL_HANDLE_WHITE);
+        w.hovered.fg_stroke = Stroke::new(1.0_f32, scroll_handle);
         w.hovered.corner_radius = CornerRadius::same(14);
         w.hovered.expansion = 0.0;
 
         w.active.bg_fill = self.primary_container;
         w.active.weak_bg_fill = self.primary_container;
         w.active.bg_stroke = Stroke::NONE;
-        w.active.fg_stroke = Stroke::new(1.0_f32, SCROLL_HANDLE_WHITE);
+        w.active.fg_stroke = Stroke::new(1.0_f32, scroll_handle);
         w.active.corner_radius = CornerRadius::same(14);
         w.active.expansion = 0.0;
 
         w.open.bg_fill = self.secondary_container;
         w.open.weak_bg_fill = self.secondary_container;
         w.open.bg_stroke = Stroke::NONE;
-        w.open.fg_stroke = Stroke::new(1.0_f32, SCROLL_HANDLE_WHITE);
+        w.open.fg_stroke = Stroke::new(1.0_f32, scroll_handle);
 
         style.spacing.item_spacing = egui::vec2(10.0, 8.0);
         style.spacing.button_padding = egui::vec2(12.0, 7.0);
         style.spacing.slider_rail_height = 4.0;
 
-        // Floating thin overlay scrollbar matching `ytm-rs/src/theme.rs` with crisp neutral white handle.
+        // Floating thin overlay scrollbar matching `ytm-rs/src/theme.rs` with crisp neutral handle.
         let mut scroll = egui::style::ScrollStyle::floating();
-        scroll.bar_width = 9.0;
-        scroll.floating_width = 2.5;
+        scroll.bar_width = self.classic.scrollbar_width;
+        scroll.floating_width = if (self.classic.scrollbar_width - 9.0).abs() < 0.1 {
+            2.5
+        } else {
+            (self.classic.scrollbar_width * 0.28).clamp(2.0, 4.0)
+        };
         scroll.floating_allocated_width = 0.0;
         scroll.handle_min_length = 36.0;
         scroll.bar_inner_margin = 4.0;
@@ -287,22 +560,10 @@ impl BongTheme {
         scroll.foreground_color = true;
         style.spacing.scroll = scroll;
 
-        style.text_styles.insert(
-            TextStyle::Heading,
-            FontId::new(20.0, FontFamily::Name("display".into())),
-        );
-        style.text_styles.insert(
-            TextStyle::Body,
-            FontId::new(14.0, FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            TextStyle::Button,
-            FontId::new(13.5, FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            TextStyle::Small,
-            FontId::new(12.0, FontFamily::Proportional),
-        );
+        style.text_styles.insert(TextStyle::Heading, bold(20.0));
+        style.text_styles.insert(TextStyle::Body, regular(14.0));
+        style.text_styles.insert(TextStyle::Button, medium(13.5));
+        style.text_styles.insert(TextStyle::Small, regular(12.0));
         style.text_styles.insert(
             TextStyle::Monospace,
             FontId::new(12.5, FontFamily::Monospace),
@@ -312,12 +573,75 @@ impl BongTheme {
     }
 }
 
+pub fn regular(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Proportional)
+}
+
+pub fn medium(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("medium".into()))
+}
+
+pub fn semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("semibold".into()))
+}
+
+pub fn bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("bold".into()))
+}
+
 pub fn display_font_id(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("display".into()))
+    semibold(size)
 }
 
 pub fn semibold_font_id(size: f32) -> FontId {
-    display_font_id(size)
+    semibold(size)
+}
+
+pub fn mix_rgb(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    Color32::from_rgb(
+        (f32::from(a.r()) * inv + f32::from(b.r()) * t).round() as u8,
+        (f32::from(a.g()) * inv + f32::from(b.g()) * t).round() as u8,
+        (f32::from(a.b()) * inv + f32::from(b.b()) * t).round() as u8,
+    )
+}
+
+fn srgb_channel_lum(c: u8) -> f32 {
+    let v = f32::from(c) / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub fn relative_luminance(color: Color32) -> f32 {
+    0.2126 * srgb_channel_lum(color.r())
+        + 0.7152 * srgb_channel_lum(color.g())
+        + 0.0722 * srgb_channel_lum(color.b())
+}
+
+pub fn wcag_contrast(fg: Color32, bg: Color32) -> f32 {
+    let l1 = relative_luminance(fg);
+    let l2 = relative_luminance(bg);
+    (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+}
+
+/// Attenuates overly bright cover wash colors (when `dim_bright` is active) and scales by `bg_brightness`.
+pub fn attenuate_wash_color(color: Color32, dim_bright: bool, brightness: f32, is_light: bool) -> Color32 {
+    let lum = relative_luminance(color);
+    let dim_factor = if !is_light && dim_bright && lum > 0.36 {
+        (0.36 / lum).clamp(0.42, 1.0)
+    } else {
+        1.0
+    };
+    let scale = (dim_factor * brightness).clamp(0.15, 1.5);
+    Color32::from_rgb(
+        (f32::from(color.r()) * scale).round().clamp(0.0, 255.0) as u8,
+        (f32::from(color.g()) * scale).round().clamp(0.0, 255.0) as u8,
+        (f32::from(color.b()) * scale).round().clamp(0.0, 255.0) as u8,
+    )
 }
 
 pub fn ease_out_cubic(t: f32) -> f32 {
@@ -604,200 +928,89 @@ fn dim_rgba(buf: &mut [u8], factor: f32) {
     }
 }
 
-#[cfg(windows)]
-fn map_font_file_static(path: &Path) -> Option<&'static [u8]> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, GetFileSizeEx, OPEN_EXISTING,
-    };
-    use windows::Win32::System::Memory::{
-        CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
-    };
-    use windows::core::PCWSTR;
+static INTER_REGULAR: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.ttf");
+static INTER_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/Inter-Medium.ttf");
+static INTER_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-SemiBold.ttf");
+static INTER_BOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-Bold.ttf");
 
-    static MAPPED_FONTS: OnceLock<Mutex<HashMap<PathBuf, &'static [u8]>>> = OnceLock::new();
-    let cache = MAPPED_FONTS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(&slice) = guard.get(path) {
-            return Some(slice);
-        }
-    }
+static PJS_REGULAR: &[u8] = include_bytes!("../../assets/fonts/PlusJakartaSans-Regular.ttf");
+static PJS_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/PlusJakartaSans-Medium.ttf");
+static PJS_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/PlusJakartaSans-SemiBold.ttf");
+static PJS_BOLD: &[u8] = include_bytes!("../../assets/fonts/PlusJakartaSans-Bold.ttf");
+static JETBRAINS_MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
 
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-
-    // SAFETY: Read-only Win32 file mapping keeps shared OS pages backed for process lifetime.
-    let slice = unsafe {
-        let Ok(file) = CreateFileW(
-            PCWSTR(wide.as_ptr()),
-            FILE_GENERIC_READ.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            None,
-        ) else {
-            return None;
-        };
-
-        let mut size_bytes: i64 = 0;
-        let size_ok = GetFileSizeEx(file, &raw mut size_bytes).is_ok()
-            && size_bytes > 0
-            && size_bytes <= 64 * 1024 * 1024;
-        if !size_ok {
-            let _ = CloseHandle(file);
-            return None;
-        }
-        let Ok(len) = usize::try_from(size_bytes) else {
-            let _ = CloseHandle(file);
-            return None;
-        };
-
-        let mapping = CreateFileMappingW(file, None, PAGE_READONLY, 0, 0, PCWSTR::null());
-        let _ = CloseHandle(file);
-        let Ok(mapping) = mapping else {
-            return None;
-        };
-
-        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
-        let _ = CloseHandle(mapping);
-        if view.Value.is_null() {
-            return None;
-        }
-
-        std::slice::from_raw_parts(view.Value.cast::<u8>(), len)
-    };
-
-    if let Ok(mut guard) = cache.lock() {
-        let entry = guard.entry(path.to_path_buf()).or_insert(slice);
-        return Some(*entry);
-    }
-    Some(slice)
-}
-
-#[cfg(not(windows))]
-fn map_font_file_static(_path: &Path) -> Option<&'static [u8]> {
-    None
-}
-
-fn load_first_font(candidates: &[PathBuf]) -> Option<(PathBuf, FontData)> {
-    for path in candidates {
-        if let Some(static_bytes) = map_font_file_static(path) {
-            return Some((path.clone(), FontData::from_static(static_bytes)));
-        }
-        if let Ok(bytes) = std::fs::read(path) {
-            return Some((path.clone(), FontData::from_owned(bytes)));
-        }
-    }
-    None
-}
-
-fn asset_font_candidates(filename: &str) -> Vec<PathBuf> {
-    let mut out = vec![PathBuf::from("assets").join("fonts").join(filename)];
-    if let Ok(exe) = std::env::current_exe() {
-        let mut dir = exe.parent();
-        for _ in 0..4 {
-            let Some(d) = dir else { break };
-            out.push(d.join("assets").join("fonts").join(filename));
-            dir = d.parent();
-        }
-    }
-    out
-}
-
-/// Builds 3-role Vietnamese-safe `FontDefinitions` (Display `Bricolage Grotesque`, Body
-/// `Be Vietnam Pro`, Tabular Mono `JetBrains Mono`) from `assets/fonts/`, falling back to
-/// Windows system fonts (`SegUIVar.ttf`, `segoeuib.ttf`, `CascadiaMono.ttf`) with zero-copy mmap.
-pub fn build_vietnamese_font_definitions() -> (FontDefinitions, Vec<PathBuf>) {
-    let windir = std::env::var("WINDIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let win_fonts = windir.join("Fonts");
-
-    let mut body_candidates = asset_font_candidates("BeVietnamPro-Regular.ttf");
-    body_candidates.extend([
-        win_fonts.join("SegUIVar.ttf"),
-        win_fonts.join("segoeui.ttf"),
-        PathBuf::from(r"C:\Windows\Fonts\segoeui.ttf"),
-        win_fonts.join("arial.ttf"),
-        PathBuf::from(r"C:\Windows\Fonts\arial.ttf"),
-    ]);
-
-    let mut display_candidates = asset_font_candidates("BricolageGrotesque-SemiBold.ttf");
-    display_candidates.extend([
-        win_fonts.join("segoeuib.ttf"),
-        PathBuf::from(r"C:\Windows\Fonts\segoeuib.ttf"),
-    ]);
-
-    let mut mono_candidates = asset_font_candidates("JetBrainsMono-Regular.ttf");
-    mono_candidates.extend([
-        win_fonts.join("CascadiaMono.ttf"),
-        PathBuf::from(r"C:\Windows\Fonts\CascadiaMono.ttf"),
-        win_fonts.join("consola.ttf"),
-        PathBuf::from(r"C:\Windows\Fonts\consola.ttf"),
-    ]);
-
-    let Some((body_path, body_data)) = load_first_font(&body_candidates) else {
-        return (FontDefinitions::default(), Vec::new());
+/// Builds 4-weight Vietnamese-safe `FontDefinitions` (`Proportional` 400, `"medium"` 500,
+/// `"semibold"` 600, `"bold"` 700 + `Monospace`) for `Inter` or `Plus Jakarta Sans`.
+pub fn build_font_definitions(family: UiFontFamily) -> FontDefinitions {
+    let (r, m, s, b) = match family {
+        UiFontFamily::Inter => (INTER_REGULAR, INTER_MEDIUM, INTER_SEMIBOLD, INTER_BOLD),
+        UiFontFamily::PlusJakartaSans => (PJS_REGULAR, PJS_MEDIUM, PJS_SEMIBOLD, PJS_BOLD),
     };
 
     let mut fonts = FontDefinitions::empty();
-    let mut loaded_paths = vec![body_path];
+    let regular_key = "bong_regular".to_owned();
+    let medium_key = "bong_medium".to_owned();
+    let semibold_key = "bong_semibold".to_owned();
+    let bold_key = "bong_bold".to_owned();
+    let mono_key = "bong_mono".to_owned();
 
-    let body_key = "bong_body".to_owned();
-    fonts.font_data.insert(body_key.clone(), Arc::new(body_data));
-
-    let mut display_chain = Vec::with_capacity(2);
-    if let Some((disp_path, disp_data)) = load_first_font(&display_candidates) {
-        let disp_key = "bong_display".to_owned();
-        fonts.font_data.insert(disp_key.clone(), Arc::new(disp_data));
-        display_chain.push(disp_key);
-        loaded_paths.push(disp_path);
-    }
-    display_chain.push(body_key.clone());
-
-    let mut mono_chain = Vec::with_capacity(2);
-    if let Some((mono_path, mono_data)) = load_first_font(&mono_candidates) {
-        let mono_key = "bong_mono".to_owned();
-        fonts.font_data.insert(mono_key.clone(), Arc::new(mono_data));
-        mono_chain.push(mono_key);
-        loaded_paths.push(mono_path);
-    }
-    // Keep body font as fallback in Monospace so Vietnamese diacritics never render as tofu.
-    mono_chain.push(body_key.clone());
+    fonts
+        .font_data
+        .insert(regular_key.clone(), Arc::new(FontData::from_static(r)));
+    fonts
+        .font_data
+        .insert(medium_key.clone(), Arc::new(FontData::from_static(m)));
+    fonts
+        .font_data
+        .insert(semibold_key.clone(), Arc::new(FontData::from_static(s)));
+    fonts
+        .font_data
+        .insert(bold_key.clone(), Arc::new(FontData::from_static(b)));
+    fonts.font_data.insert(
+        mono_key.clone(),
+        Arc::new(FontData::from_static(JETBRAINS_MONO)),
+    );
 
     fonts
         .families
-        .insert(FontFamily::Proportional, vec![body_key]);
+        .insert(FontFamily::Proportional, vec![regular_key.clone()]);
     fonts
         .families
-        .insert(FontFamily::Name("display".into()), display_chain);
-    fonts.families.insert(FontFamily::Monospace, mono_chain);
+        .insert(FontFamily::Name("medium".into()), vec![medium_key]);
+    fonts.families.insert(
+        FontFamily::Name("semibold".into()),
+        vec![semibold_key.clone()],
+    );
+    fonts
+        .families
+        .insert(FontFamily::Name("bold".into()), vec![bold_key]);
+    fonts
+        .families
+        .insert(FontFamily::Name("display".into()), vec![semibold_key]);
+    fonts
+        .families
+        .insert(FontFamily::Monospace, vec![mono_key, regular_key]);
 
-    (fonts, loaded_paths)
+    fonts
 }
 
-pub fn configure_vietnamese_fonts(ctx: &egui::Context) -> Vec<PathBuf> {
-    let (fonts, loaded_paths) = build_vietnamese_font_definitions();
-    if !loaded_paths.is_empty() {
-        let joined = loaded_paths
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        tracing::info!("Loaded Vietnamese 3-role fonts: {joined}");
-        ctx.set_fonts(fonts);
-    } else {
-        tracing::warn!("Vietnamese 3-role fonts not found; falling back to default egui fonts");
+/// Generation-gated font installer: calls `ctx.set_fonts(...)` ONLY when `family` changes.
+/// Returns `true` if the font atlas was updated, `false` when already active.
+pub fn install_fonts(ctx: &egui::Context, family: UiFontFamily) -> bool {
+    let cache_id = egui::Id::new("bong_installed_font_family");
+    let already_installed = ctx.data(|d| d.get_temp::<UiFontFamily>(cache_id) == Some(family));
+    if already_installed {
+        return false;
     }
-    loaded_paths
+    ctx.set_fonts(build_font_definitions(family));
+    ctx.data_mut(|d| d.insert_temp(cache_id, family));
+    tracing::info!("Installed 4-weight Vietnamese font family: {}", family.display_name());
+    true
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn configure_vietnamese_fonts(ctx: &egui::Context) {
+    install_fonts(ctx, UiFontFamily::Inter);
 }
 
 #[cfg(test)]
@@ -1060,6 +1273,54 @@ mod tests {
         }
         let seed = extract_dominant_seed_rgb(&rgba);
         assert_eq!(seed, [35, 190, 210]);
+    }
+
+    #[test]
+    fn all_ten_presets_pass_wcag_aa_in_light_and_dark_modes() {
+        for preset_id in PresetId::ALL {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                let cfg = AppearanceConfig {
+                    preset: preset_id,
+                    theme_mode: mode,
+                    ..Default::default()
+                };
+                let theme = BongTheme::from_appearance(
+                    &cfg,
+                    Some(Color32::from_rgb(0x40, 0x90, 0xE0)),
+                    Color32::from_rgb(0x4C, 0xC2, 0xFF),
+                    false,
+                );
+                let c_primary_text = wcag_contrast(theme.on_surface, theme.surface);
+                let c_variant_text = wcag_contrast(theme.on_surface_variant, theme.surface);
+                assert!(
+                    c_primary_text >= 4.5,
+                    "{preset_id:?} {mode:?}: primary contrast {c_primary_text:.2} < 4.5"
+                );
+                assert!(
+                    c_variant_text >= 4.5,
+                    "{preset_id:?} {mode:?}: variant contrast {c_variant_text:.2} < 4.5"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn font_registry_loads_four_weights_and_install_fonts_is_idempotent() {
+        for family in [UiFontFamily::Inter, UiFontFamily::PlusJakartaSans] {
+            let defs = build_font_definitions(family);
+            assert!(defs.families.contains_key(&FontFamily::Proportional));
+            assert!(defs.families.contains_key(&FontFamily::Name("medium".into())));
+            assert!(defs.families.contains_key(&FontFamily::Name("semibold".into())));
+            assert!(defs.families.contains_key(&FontFamily::Name("bold".into())));
+            assert!(defs.families.contains_key(&FontFamily::Monospace));
+            assert!(defs.font_data.values().all(|d| matches!(d.font, std::borrow::Cow::Borrowed(_))));
+        }
+
+        let ctx = egui::Context::default();
+        assert!(install_fonts(&ctx, UiFontFamily::Inter));
+        assert!(!install_fonts(&ctx, UiFontFamily::Inter));
+        assert!(install_fonts(&ctx, UiFontFamily::PlusJakartaSans));
+        assert!(!install_fonts(&ctx, UiFontFamily::PlusJakartaSans));
     }
 
     #[test]
