@@ -627,6 +627,44 @@ fn paint_notch_top_left_fillet(
     painter.add(mesh);
 }
 
+/// Top-left `Side::Start` notch width (`3 + 30 + 8`), mirroring the top-right window notch.
+pub(crate) const START_NOTCH_W: f32 = NOTCH_PAD_EDGE + NOTCH_BTN_W + NOTCH_PAD_IN;
+
+/// Paints the top-left notch flush at `origin` (`se = 14` + concave right flare) and returns its body.
+pub(crate) fn paint_start_notch(painter: &egui::Painter, origin: Pos2, aa_px: f32) -> Rect {
+    const SEGMENTS: usize = 12;
+    let body = Rect::from_min_size(origin, vec2(START_NOTCH_W, NOTCH_H));
+    let fill = NOTCH_FILL;
+    let center = pos2(body.right() + NOTCH_FLARE, body.top() + NOTCH_FLARE);
+    let aa = aa_px.max(0.75);
+
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(body.right_top(), fill);
+    for i in 0..=SEGMENTS {
+        let theta = -std::f32::consts::FRAC_PI_2 * (1.0 + i as f32 / SEGMENTS as f32);
+        let radial = vec2(theta.cos(), theta.sin());
+        let inner = center + radial * NOTCH_FLARE;
+        mesh.colored_vertex(inner, fill);
+        mesh.colored_vertex(inner - radial * aa, Color32::TRANSPARENT);
+    }
+    for i in 0..SEGMENTS {
+        let c = 1 + (i * 2) as u32;
+        mesh.add_triangle(0, c, c + 2);
+        mesh.add_triangle(c, c + 1, c + 3);
+        mesh.add_triangle(c, c + 3, c + 2);
+    }
+    painter.add(mesh);
+    painter.rect_filled(
+        body,
+        CornerRadius {
+            se: NOTCH_CURVE,
+            ..Default::default()
+        },
+        fill,
+    );
+    body
+}
+
 pub(crate) fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let inv = 1.0 - t;

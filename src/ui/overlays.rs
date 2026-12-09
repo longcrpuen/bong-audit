@@ -13,7 +13,7 @@ use crate::ui::artwork::{ArtworkCache, paint_artwork_thumb};
 use crate::ui::format_duration_ms;
 use crate::ui::icons::{self, HeartAction};
 use crate::ui::shell::{
-    NOTCH_FILL, NOTCH_HEIGHT, NOTCH_TOTAL_W, TOP_BAR_HEIGHT, handle_drag_response, lerp_color,
+    NOTCH_HEIGHT, NOTCH_TOTAL_W, paint_start_notch, TOP_BAR_HEIGHT, handle_drag_response, lerp_color,
 };
 use crate::ui::theme::{
     BongTheme, ThemePreset, anim_bool_timed, display_font_id, ease_out_cubic, semibold_font_id,
@@ -658,6 +658,13 @@ fn render_queue_drawer_contents(
     );
 }
 
+/// Child `Ui` that never advances the parent cursor (`scope_builder` would pull it back up to the
+/// thumbnail's bottom and shrink the row stride to ~45px).
+fn child_no_advance(ui: &mut egui::Ui, builder: UiBuilder, f: impl FnOnce(&mut egui::Ui)) {
+    let mut child = ui.new_child(builder);
+    f(&mut child);
+}
+
 #[derive(Default)]
 struct QueueRowOutcome {
     row_clicked: bool,
@@ -703,7 +710,8 @@ fn render_queue_track_row(
         vec2(TRACK_THUMB_PX, TRACK_THUMB_PX),
     );
     let mut art_rect = art_slot;
-    ui.scope_builder(
+    child_no_advance(
+        ui,
         UiBuilder::new()
             .max_rect(art_slot)
             .layout(Layout::left_to_right(Align::Center)),
@@ -780,7 +788,8 @@ fn render_queue_track_row(
         .galley(pos2(text_x, cy + 2.0), artist_galley, artist_color);
 
     let mut remove_clicked = false;
-    ui.scope_builder(
+    child_no_advance(
+        ui,
         UiBuilder::new()
             .max_rect(slot_rect)
             .layout(Layout::right_to_left(Align::Center)),
@@ -939,9 +948,18 @@ pub fn render_now_playing_overlay(
             painter.add(Shape::mesh(now_playing_wash_mesh(panel_rect, accent)));
 
             // Top-left compact `v` close pill (`ytm-rs` parity) + empty top window-drag strip.
+            let notch_painter = ctx.layer_painter(egui::LayerId::new(
+                Order::Foreground,
+                egui::Id::new("bong_np_start_notch_gfx"),
+            ));
+            let notch_body = paint_start_notch(
+                &notch_painter,
+                pos2(screen.left(), screen.top()),
+                1.0 / ctx.pixels_per_point(),
+            );
             let close_pill_rect = Rect::from_min_size(
-                pos2(panel_rect.left() + 14.0, panel_rect.top() + 8.0),
-                vec2(36.0, 28.0),
+                pos2(screen.left() + 3.0, screen.top() + 3.0),
+                vec2(30.0, 24.0),
             );
             let close_id = ui.make_persistent_id("bong_np_top_left_close");
             let close_resp = ui.interact(close_pill_rect, close_id, Sense::click());
@@ -949,30 +967,24 @@ pub fn render_now_playing_overlay(
             if close_hovered {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            let close_bg = if close_hovered {
-                Color32::from_black_alpha(150)
-            } else {
-                NOTCH_FILL
-            };
-            let close_fg = if close_hovered {
-                Color32::WHITE
-            } else {
-                theme.on_surface_variant
-            };
-            ui.painter()
-                .rect_filled(close_pill_rect, CornerRadius::same(14), close_bg);
+            let h = anim_bool_timed(ctx, close_id.with("hov"), close_hovered, 0.15);
+            notch_painter.rect_filled(
+                close_pill_rect,
+                CornerRadius::same(7),
+                Color32::from_white_alpha((0.14 * h * 255.0).round() as u8),
+            );
             icons::paint_chevron_up_down_icon(
-                ui.painter(),
+                &notch_painter,
                 close_pill_rect.center(),
-                15.0,
+                16.0,
                 true,
-                close_fg,
+                lerp_color(theme.on_surface_variant, Color32::WHITE, h),
             );
             if close_resp.on_hover_text("Thu gọn (Esc)").clicked() {
                 close_requested = true;
             }
 
-            let drag_left = close_pill_rect.right() + 8.0;
+            let drag_left = notch_body.right() + 8.0;
             let drag_right = (panel_rect.right() - NOTCH_TOTAL_W - 8.0).max(drag_left);
             if drag_right > drag_left + 8.0 {
                 let drag_strip = Rect::from_min_max(
@@ -1631,6 +1643,43 @@ mod tests {
         assert!(row_pill_fill(false, 0.0).is_none());
         let max = row_pill_fill(false, 1.0).unwrap().a();
         assert!(max <= 19);
+    }
+
+    #[test]
+    fn up_next_rows_render_disjoint_pills_and_start_notch_matches_end_notch() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        theme.apply(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+            ..Default::default()
+        };
+        let (mut rects, mut body) = (Vec::new(), Rect::NOTHING);
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
+                for i in 0..2u64 {
+                    let t = sample_track(i);
+                    let before = ui.cursor().top();
+                    render_queue_track_row(ui, &theme, &mut artwork, ("t", i), &t, 300.0, false, false, false);
+                    rects.push((before, ui.min_rect().bottom()));
+                }
+            });
+            let p = ctx.layer_painter(egui::LayerId::new(Order::Foreground, egui::Id::new("t_notch")));
+            body = paint_start_notch(&p, Pos2::ZERO, 1.0);
+        });
+        let row0_bottom = rects[0].0 + TRACK_ROW_HEIGHT;
+        assert!(row0_bottom + 4.0 <= rects[1].0 + 0.01, "{rects:?}");
+        assert!(row_pill_fill(false, 1.0).unwrap().a() <= 18);
+        assert_eq!(crate::ui::shell::NOTCH_FILL, Color32::from_black_alpha(107));
+        assert_eq!(body.min, Pos2::ZERO);
+        assert_eq!(body.size(), vec2(41.0, 32.0));
     }
 
     #[test]
