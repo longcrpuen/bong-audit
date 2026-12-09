@@ -18,7 +18,7 @@ use crate::ui::shell::{
     paint_start_notch,
 };
 use crate::ui::theme::{
-    BongTheme, ThemePreset, anim_bool_timed, attenuate_wash_color, display_font_id,
+    BongTheme, ThemePreset, anim_bool_timed, attenuate_wash_color, bold, display_font_id,
     ease_out_cubic, regular, semibold, semibold_font_id,
 };
 use crate::ui::track_row::{
@@ -1378,6 +1378,11 @@ fn render_now_playing_stage(
             close_requested,
         );
 
+        if theme.classic.cover_controls {
+            ui.add_space(12.0);
+            render_cover_controls(ui, theme, state, max_text_w, actions);
+        }
+
         ui.add_space(16.0);
 
         let liked = liked_ids.contains(&track.id);
@@ -1502,7 +1507,13 @@ fn render_now_playing_title_and_artist(
     actions: &mut ViewsActions,
     close_requested: &mut bool,
 ) {
-    let title_px = 22.0_f32;
+    let title_px = if theme.classic.cover_controls { 33.0_f32 } else { 22.0_f32 };
+    let artist_px = if theme.classic.cover_controls { 23.0_f32 } else { 14.5_f32 };
+    let title_font = if theme.classic.cover_controls {
+        bold(title_px)
+    } else {
+        semibold(title_px)
+    };
     let mut title_job = egui::text::LayoutJob {
         halign: Align::Center,
         wrap: egui::text::TextWrapping {
@@ -1517,7 +1528,7 @@ fn render_now_playing_title_and_artist(
         title,
         0.0,
         egui::text::TextFormat {
-            font_id: semibold(title_px),
+            font_id: title_font,
             color: theme.on_surface,
             ..Default::default()
         },
@@ -1526,7 +1537,7 @@ fn render_now_playing_title_and_artist(
 
     let mut artist_job = egui::text::LayoutJob::simple_singleline(
         artist.to_owned(),
-        regular(14.5),
+        regular(artist_px),
         theme.on_surface_variant,
     );
     artist_job.wrap = egui::text::TextWrapping {
@@ -1542,7 +1553,7 @@ fn render_now_playing_title_and_artist(
     } else {
         (title_galley.size().y + 6.0).max(title_px * 1.4)
     };
-    let artist_h = artist_galley.size().y.max(17.0);
+    let artist_h = artist_galley.size().y.max(artist_px + 2.5);
     let block_h = artist_offset_y + artist_h;
     let pad_x = if theme.classic.np_title_glass_card { 16.0 } else { 0.0 };
     let pad_y = if theme.classic.np_title_glass_card { 12.0 } else { 0.0 };
@@ -1614,6 +1625,73 @@ fn render_now_playing_title_and_artist(
         actions.open_artist_by_name = Some((artist.to_owned(), permalink_url.to_owned()));
         *close_requested = true;
     }
+}
+
+/// Spicy-style bare Prev/Play/Next + inline progress bar placed right under the cover column.
+fn render_cover_controls(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    state: &AudioState,
+    width: f32,
+    actions: &mut ViewsActions,
+) {
+    let btn = 40.0_f32;
+    let (row, _) = ui.allocate_exact_size(vec2(width, btn), Sense::empty());
+    let cx = row.center().x;
+    for (i, kind) in [-1_i32, 0, 1].into_iter().enumerate() {
+        let rect = Rect::from_center_size(pos2(cx + kind as f32 * 56.0, row.center().y), vec2(btn, btn));
+        let resp = ui.interact(rect, ui.id().with(("np_cover_ctl", i)), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let fg = if resp.hovered() {
+            theme.on_surface
+        } else {
+            theme.on_surface.gamma_multiply(0.85)
+        };
+        let c = rect.center();
+        let p = ui.painter();
+        match kind {
+            0 if state.is_playing => icons::paint_pause_icon(p, c, 26.0, fg),
+            0 => icons::paint_play_icon(p, c, 26.0, fg),
+            _ => {
+                let s = kind as f32;
+                let tri = vec![
+                    c + vec2(s * 8.0, 0.0),
+                    c + vec2(-s * 4.0, -8.0),
+                    c + vec2(-s * 4.0, 8.0),
+                ];
+                p.add(Shape::convex_polygon(tri, fg, Stroke::NONE));
+                p.line_segment(
+                    [c + vec2(s * 9.0, -8.0), c + vec2(s * 9.0, 8.0)],
+                    Stroke::new(2.0_f32, fg),
+                );
+            }
+        }
+        if resp.clicked() {
+            match kind {
+                -1 => actions.prev = true,
+                0 => actions.toggle_pause = true,
+                _ => actions.next = true,
+            }
+        }
+    }
+
+    ui.add_space(6.0);
+    let (bar, _) = ui.allocate_exact_size(vec2(width, 4.0), Sense::empty());
+    let frac = if state.duration_ms > 0 {
+        (state.position_ms as f32 / state.duration_ms as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let r = CornerRadius::same(2);
+    ui.painter().rect_filled(bar, r, Color32::from_white_alpha(38));
+    let fill = Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height()));
+    ui.painter().rect_filled(
+        fill,
+        r,
+        theme.classic.progress_color.unwrap_or(theme.primary),
+    );
 }
 
 fn paint_vinyl_disc(

@@ -46,6 +46,9 @@ pub struct ViewsActions {
     pub open_playlist_detail: Option<PlaylistSummary>,
     pub close_search_detail: bool,
     pub close_artist_page: bool,
+    pub toggle_pause: bool,
+    pub prev: bool,
+    pub next: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

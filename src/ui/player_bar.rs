@@ -16,6 +16,8 @@ use crate::ui::theme::{BongTheme, medium, regular};
 use crate::ui::{MascotSlots, format_duration_ms};
 
 pub const PLAYER_BAR_HEIGHT: f32 = 72.0;
+/// egui temp-memory key holding the Clarity mini disc angle in radians (written by `app.rs`).
+pub const DISC_ANGLE_KEY: &str = "bong_clarity_disc_angle";
 pub const SEEK_LATCH_TIMEOUT: Duration = Duration::from_millis(1500);
 const SEEK_HIT_HEIGHT: f32 = 12.0;
 
@@ -246,7 +248,15 @@ fn step_seek_interaction(
     let active_color = base_prog.gamma_multiply(theme.classic.progress_alpha);
 
     let painter = ui.painter();
-    painter.rect_filled(track_rect, track_rounding, theme.surface_container_highest);
+    painter.rect_filled(
+        track_rect,
+        track_rounding,
+        if theme.classic.progress_color.is_some() && !theme.is_light {
+            Color32::from_white_alpha(38)
+        } else {
+            theme.surface_container_highest
+        },
+    );
 
     if has_track && thumb_x > left + 0.5 {
         let active_rect = Rect::from_min_max(
@@ -414,6 +424,16 @@ fn step_inline_pill_seek_bar(
     (ms, commit, preview)
 }
 
+/// Better-YTM center stack: timestamp row on top, then a short (`frac` of the bar, 140..260px)
+/// centered pill seekbar. Returns `(time_rect, seek_slot)`; transport sits below.
+pub fn inline_center_stack(bar_w: f32, center_rect: Rect, frac: f32) -> (Rect, Rect) {
+    let seek_w = (bar_w * frac).clamp(140.0, 260.0).min(center_rect.width());
+    let left = center_rect.center().x - seek_w * 0.5;
+    let time_rect = Rect::from_min_size(pos2(left, center_rect.top() + 3.0), vec2(seek_w, 14.0));
+    let seek_slot = Rect::from_min_size(pos2(left, time_rect.bottom()), vec2(seek_w, 12.0));
+    (time_rect, seek_slot)
+}
+
 /// Translucent or solid bar shading driven by active preset, `glass_on`, and `is_light`.
 pub fn player_bar_fill(theme: &BongTheme, np_t: f32) -> Color32 {
     if theme.preset == crate::ui::theme::ThemePreset::LinuxRice {
@@ -427,9 +447,18 @@ pub fn player_bar_fill(theme: &BongTheme, np_t: f32) -> Color32 {
     } else {
         Color32::BLACK
     });
-    let base_a = theme.classic.bar_alpha.clamp(0.0, 1.0) * 255.0;
+    let base_a = match theme.classic.bar_alpha_np {
+        Some(np_alpha) => {
+            let t = np_t.clamp(0.0, 1.0);
+            (theme.classic.bar_alpha + (np_alpha - theme.classic.bar_alpha) * t).clamp(0.0, 1.0)
+                * 255.0
+        }
+        None => theme.classic.bar_alpha.clamp(0.0, 1.0) * 255.0,
+    };
     let a = if base_a <= 1.0 {
         0
+    } else if theme.classic.bar_alpha_np.is_some() {
+        base_a.round() as u8
     } else {
         (base_a - 25.0 * np_t.clamp(0.0, 1.0))
             .clamp(0.0, 255.0)
@@ -720,15 +749,10 @@ pub fn render_player_bar(
                 &mut actions,
             );
 
-            let prog_row_h = 20.0_f32;
-            let prog_rect = Rect::from_min_size(
-                pos2(center_rect.left(), center_rect.top() + 4.0),
-                vec2(center_rect.width(), prog_row_h),
-            );
-            let time_w = 42.0_f32;
-            let seek_slot = Rect::from_min_max(
-                pos2(prog_rect.left() + time_w + 6.0, prog_rect.top()),
-                pos2((prog_rect.right() - time_w - 6.0).max(prog_rect.left() + time_w + 48.0), prog_rect.bottom()),
+            let (time_rect, seek_slot) = inline_center_stack(
+                bar_rect.width(),
+                center_rect,
+                theme.classic.inline_progress_frac,
             );
             let (inline_ms, seek_commit, seek_preview) =
                 step_inline_pill_seek_bar(ui, seek_slot, has_track, state, latch, theme, now);
@@ -736,24 +760,20 @@ pub fn render_player_bar(
             actions.seek_preview_ms = seek_preview;
 
             let cur_ms = if has_track { inline_ms } else { 0 };
-            let time_font = egui::FontId::monospace(10.5);
             ui.painter().text(
-                pos2(prog_rect.left() + time_w, prog_rect.center().y),
-                egui::Align2::RIGHT_CENTER,
-                format_duration_ms(cur_ms),
-                time_font.clone(),
-                theme.on_surface_variant,
-            );
-            ui.painter().text(
-                pos2(seek_slot.right() + 6.0, prog_rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                format_duration_ms(state.duration_ms),
-                time_font,
+                time_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                format!(
+                    "{} / {}",
+                    format_duration_ms(cur_ms),
+                    format_duration_ms(state.duration_ms)
+                ),
+                egui::FontId::monospace(10.5),
                 theme.on_surface_variant,
             );
 
             let transport_rect = Rect::from_min_max(
-                pos2(center_rect.left(), prog_rect.bottom() + 2.0),
+                pos2(center_rect.left(), seek_slot.bottom() + 2.0),
                 center_rect.max,
             );
             render_transport_zone(ui, theme, state, has_track, transport_rect, &mut actions);
@@ -812,15 +832,29 @@ fn render_track_info_zone(
         theme.classic.thumb_radius.max(5)
     });
 
-    if song_middle {
-        ui.painter().rect_filled(
-            zone_rect.shrink2(vec2(0.0, 4.0)),
-            CornerRadius::same(theme.classic.chrome_radius.max(6)),
-            theme.on_surface.gamma_multiply(0.05),
-        );
-    }
-
-    let left_pad = if song_middle { 8.0 } else { 0.0 };
+    // Borderless: no box behind the title (Apple Music Refine). The art + text group is centered.
+    let left_pad = if song_middle {
+        let (t, s) = match state.active_track.as_ref().or(state.loading_track.as_ref()) {
+            Some(tr) => (tr.title.as_str(), tr.artist.as_str()),
+            None => ("Chưa phát bài nào", "Tìm kiếm để bắt đầu"),
+        };
+        let p = ui.painter();
+        let tw = p
+            .layout_no_wrap(t.to_owned(), medium(13.5), theme.on_surface)
+            .size()
+            .x
+            .min(280.0);
+        let sw = p
+            .layout_no_wrap(s.to_owned(), regular(12.0), theme.on_surface)
+            .size()
+            .x
+            .min(280.0);
+        let heart = if state.active_track.is_some() { 36.0 } else { 0.0 };
+        let group = art_dim + 12.0 + tw.max(sw) + heart;
+        ((zone_rect.width() - group) * 0.5).max(0.0)
+    } else {
+        0.0
+    };
     let art_slot = Rect::from_min_size(
         pos2(zone_rect.left() + left_pad, mid_y - art_dim * 0.5),
         vec2(art_dim, art_dim),
@@ -830,6 +864,17 @@ fn render_track_info_zone(
         .as_ref()
         .or(state.loading_track.as_ref());
     let mut art_rect = art_slot;
+    let disc_peek = if theme.classic.disc_secs.is_some() {
+        let r = art_dim * 0.46;
+        let angle: f32 = ui
+            .ctx()
+            .data(|d| d.get_temp(egui::Id::new(DISC_ANGLE_KEY)))
+            .unwrap_or(0.0);
+        paint_mini_disc(ui.painter(), pos2(art_slot.right() - r * 0.1, mid_y), r, angle);
+        r * 0.9
+    } else {
+        0.0
+    };
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(art_slot)
@@ -863,7 +908,7 @@ fn render_track_info_zone(
         actions.toggle_now_playing = true;
     }
 
-    let text_left = (art_rect.right() + 12.0).min(zone_rect.right());
+    let text_left = (art_rect.right() + 12.0 + disc_peek).min(zone_rect.right());
     let heart_reserve = if state.active_track.is_some() { 36.0 } else { 0.0 };
     let max_text_w = (zone_rect.right() - text_left - heart_reserve - left_pad).clamp(64.0, 280.0);
 
@@ -993,6 +1038,19 @@ fn render_track_info_zone(
             },
         );
     }
+}
+
+/// Clarity mini vinyl disc (black record, grooves, white label with a marker so rotation reads).
+fn paint_mini_disc(painter: &egui::Painter, c: egui::Pos2, r: f32, angle: f32) {
+    painter.circle_filled(c, r, Color32::from_rgb(0x12, 0x12, 0x14));
+    for k in [0.86_f32, 0.72, 0.58] {
+        painter.circle_stroke(c, r * k, Stroke::new(0.8_f32, Color32::from_white_alpha(18)));
+    }
+    painter.circle_stroke(c, r, Stroke::new(1.0_f32, Color32::from_white_alpha(36)));
+    painter.circle_filled(c, r * 0.32, Color32::from_gray(0xE6));
+    let dir = egui::Vec2::angled(angle);
+    painter.circle_filled(c + dir * r * 0.18, r * 0.07, Color32::from_gray(0x30));
+    painter.circle_filled(c, r * 0.06, Color32::from_rgb(0x12, 0x12, 0x14));
 }
 
 fn render_transport_zone(
@@ -1966,7 +2024,7 @@ mod tests {
         use crate::ui::preset::{AppearanceConfig, PresetId};
         use egui::{Color32, CornerRadius};
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
-        let at_rect = compute_floating_bar_rect(screen, &PresetId::AppleTify.spec());
+        let at_rect = compute_floating_bar_rect(screen, &PresetId::AppleMusicRefine.spec());
         assert!((at_rect.width() - 1200.0).abs() < 0.5);
         assert!((at_rect.center().x - 960.0).abs() < 0.5);
         assert!((at_rect.bottom() - (1080.0 - 14.0)).abs() < 0.5);
@@ -2040,5 +2098,27 @@ mod tests {
             _ => false,
         });
         assert!(has_pill, "floating player bar must render floating pill rect");
+    }
+
+    #[test]
+    fn better_ytm_stack_is_centered_20pct_with_time_above_and_refine_bar_is_opaque() {
+        use crate::ui::player_bar::{inline_center_stack, player_bar_fill};
+        use crate::ui::preset::{AppearanceConfig, PresetId};
+        use egui::{Color32, Rect, pos2, vec2};
+        let center = Rect::from_min_size(pos2(300.0, 0.0), vec2(400.0, 83.0));
+        let (time, seek) = inline_center_stack(1000.0, center, 0.20);
+        assert!((seek.width() - 200.0).abs() < 0.5);
+        assert!((seek.center().x - center.center().x).abs() < 0.5);
+        assert!(time.bottom() <= seek.top() + 0.01);
+
+        let theme_of = |preset| {
+            let cfg = AppearanceConfig { preset, ..Default::default() };
+            BongTheme::from_appearance(&cfg, None, Color32::WHITE, false)
+        };
+        let amr = theme_of(PresetId::AppleMusicRefine);
+        assert!(player_bar_fill(&amr, 0.0).a() >= 216);
+        assert!(player_bar_fill(&amr, 1.0).a() >= 216);
+        assert_eq!(amr.classic.progress_color, Some(Color32::WHITE));
+        assert_eq!(theme_of(PresetId::Clarity).classic.progress_color, Some(Color32::WHITE));
     }
 }

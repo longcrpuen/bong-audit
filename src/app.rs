@@ -35,7 +35,7 @@ use crate::ui::search_bar::{
 };
 use crate::ui::settings_view::render_settings_view;
 use crate::ui::shell::{
-    TOP_BAR_HEIGHT, TOP_FADE_BAND_H, ThemeRipple, handle_edge_resize_hit_targets,
+    TOP_BAR_HEIGHT, TOP_FADE_BAND_H, handle_edge_resize_hit_targets,
     render_floating_search_header, render_nav_rail, render_window_controls, top_fade_alpha,
     top_fade_band_mesh,
 };
@@ -183,7 +183,6 @@ pub struct BongApp {
     now_playing_animating: bool,
     np_queue_open: bool,
     np_transition: NowPlayingTransition,
-    theme_ripple: Option<ThemeRipple>,
     toast: ToastState,
     library_subtab: LibrarySubTab,
     search_bar: SearchBarState,
@@ -315,7 +314,6 @@ impl BongApp {
             now_playing_animating: false,
             np_queue_open: true,
             np_transition: NowPlayingTransition::default(),
-            theme_ripple: None,
             toast: ToastState::default(),
             library_subtab: LibrarySubTab::History,
             search_bar: SearchBarState::default(),
@@ -434,7 +432,6 @@ impl BongApp {
             || self.rail_anim_start.is_some()
             || self.queue_drawer_animating
             || self.now_playing_animating
-            || self.theme_ripple.is_some()
     }
 
     fn refresh_liked(&mut self) {
@@ -1378,6 +1375,17 @@ impl BongApp {
         state: &AudioState,
         actions: ViewsActions,
     ) {
+        if actions.toggle_pause {
+            self.was_playing_last_frame = false;
+            self.engine.toggle_pause();
+        }
+        if actions.prev {
+            self.seek_latch.clear();
+            self.engine.prev();
+        }
+        if actions.next {
+            self.advance_next_or_auto_vibe(ctx, state);
+        }
         let mut queue_mutated = false;
 
         if let Some((tracks, idx)) = actions.set_queue_and_play {
@@ -1783,12 +1791,6 @@ impl BongApp {
             .flatten();
         self.sync_appearance(ctx, ambient_accent, false);
 
-        let now_secs = ctx.input(|i| i.time);
-        if let Some(ripple) = self.theme_ripple {
-            if !ripple.is_active(now_secs) {
-                self.theme_ripple = None;
-            }
-        }
 
         let bg_drift_active = self.theme_preset != ThemePreset::LinuxRice
             && should_animate_bg(BgAnimGuardInput {
@@ -1817,22 +1819,28 @@ impl BongApp {
                 (self.vinyl_angle_rad + dt * (std::f32::consts::TAU / 60.0)) % std::f32::consts::TAU;
         }
 
+        // Clarity mini vinyl disc: angle lives in egui memory, advanced only while playing and visible.
+        let disc_spin_active = crate::ui::preset::should_spin_disc(
+            self.theme.classic.disc_secs,
+            state.is_playing,
+            state.active_track.is_some(),
+            self.window_visible,
+            self.window_minimized,
+        );
+        if let (true, Some(secs)) = (disc_spin_active, self.theme.classic.disc_secs) {
+            let id = egui::Id::new(crate::ui::player_bar::DISC_ANGLE_KEY);
+            let a: f32 = ctx.data(|d| d.get_temp(id)).unwrap_or(0.0);
+            let next = (a + dt * (std::f32::consts::TAU / secs.max(1.0))) % std::f32::consts::TAU;
+            ctx.data_mut(|d| d.insert_temp(id, next));
+        }
+
         if self.theme_preset != ThemePreset::LinuxRice {
-            if let Some(ref ripple) = self.theme_ripple {
-                let bg_painter = ctx.layer_painter(egui::LayerId::background());
-                bg_painter.rect_filled(
-                    ctx.screen_rect(),
-                    egui::CornerRadius::ZERO,
-                    ripple.blended_surface(now_secs),
-                );
-            } else {
-                crate::ui::shell::paint_ambient_backdrop_ex(
-                    ctx,
-                    &self.theme,
-                    ambient_accent,
-                    self.bg_drift_phase,
-                );
-            }
+            crate::ui::shell::paint_ambient_backdrop_ex(
+                ctx,
+                &self.theme,
+                ambient_accent,
+                self.bg_drift_phase,
+            );
         }
 
         let mut win_actions = WindowActions::default();
@@ -2001,7 +2009,6 @@ impl BongApp {
         }
 
         let mut appearance_changed = false;
-        let mut ripple_origin: Option<egui::Pos2> = None;
         let mut central_panel_rect = ctx.screen_rect();
         let reset_scroll = std::mem::take(&mut self.pending_scroll_reset);
         let view_actions = egui::CentralPanel::default()
@@ -2065,7 +2072,7 @@ impl BongApp {
                         &mut self.artwork,
                     ),
                     NavDestination::Settings => {
-                        let (out, scrolled, changed, r_origin) = render_settings_view(
+                        let (out, scrolled, changed) = render_settings_view(
                             ui,
                             &self.theme,
                             &state,
@@ -2075,7 +2082,6 @@ impl BongApp {
                             reset_scroll,
                         );
                         appearance_changed = changed;
-                        ripple_origin = r_origin;
                         (out, scrolled)
                     }
                     NavDestination::Artist => {
@@ -2146,18 +2152,7 @@ impl BongApp {
         };
 
         if appearance_changed {
-            let prev_surface = self.theme.surface;
             self.sync_appearance(ctx, ambient_accent, true);
-            if let Some(origin) = ripple_origin {
-                self.theme_ripple = ThemeRipple::start(
-                    origin,
-                    self.theme.primary,
-                    prev_surface,
-                    self.theme.surface,
-                    now_secs,
-                    self.theme.anim_speed,
-                );
-            }
         }
         self.apply_views_actions(ctx, &state, view_actions);
 
@@ -2196,9 +2191,6 @@ impl BongApp {
         }
 
         render_window_controls(ctx, &self.theme, window_maximized, &mut win_actions);
-        if let Some(ref ripple) = self.theme_ripple {
-            ripple.paint(ctx, now_secs);
-        }
 
         crate::ui::icons::render_unlike_hold_hint(ctx, &self.theme);
         handle_edge_resize_hit_targets(ctx, window_maximized, &mut win_actions);
@@ -2220,7 +2212,7 @@ impl BongApp {
             Some(Duration::from_millis(40))
         } else if let Some(deb) = debounce_repaint {
             Some(deb.max(Duration::from_millis(20)))
-        } else if bg_drift_active || vinyl_spin_active {
+        } else if bg_drift_active || vinyl_spin_active || disc_spin_active {
             Some(Duration::from_millis(34))
         } else if state.is_playing
             || state.is_buffering

@@ -7,13 +7,13 @@ use egui::{
 use winit::window::ResizeDirection;
 
 use crate::ui::icons;
-use crate::ui::preset::{NavIndicatorStyle, SidebarStyle};
+use crate::ui::preset::{NavStyle, SidebarStyle};
 use crate::ui::search_bar::{
     SEARCH_PILL_MAX_WIDTH, SEARCH_PILL_MIN_WIDTH, SearchBarAction, SearchBarState,
     render_search_bar,
 };
 use crate::ui::theme::{
-    BongTheme, attenuate_wash_color, display_font_id, ease_out_cubic, hct_tone_color, medium,
+    BongTheme, attenuate_wash_color, display_font_id, hct_tone_color, medium,
     regular, rgb_to_hct,
 };
 use crate::ui::{MascotSlots, NavDestination, WindowActions};
@@ -22,6 +22,7 @@ pub const TOP_BAR_HEIGHT: f32 = 58.0;
 pub const TOP_FADE_BAND_H: f32 = 18.0;
 pub const CLASSIC_BTN_W: f32 = 46.0;
 pub const NOTCH_FILL: Color32 = Color32::from_black_alpha(107);
+const NAV_ITEM_H: f32 = 40.0;
 const NOTCH_H: f32 = 32.0;
 pub const NOTCH_HEIGHT: f32 = NOTCH_H;
 const NOTCH_BTN_W: f32 = 30.0;
@@ -84,127 +85,6 @@ pub const NAV_MAIN_ITEMS: [(NavDestination, &str); 3] = [
     (NavDestination::Explore, "Khám phá"),
     (NavDestination::Library, "Thư viện"),
 ];
-
-pub const THEME_RIPPLE_DURATION_SECS: f32 = 0.42;
-pub const THEME_SURFACE_CROSSFADE_SECS: f32 = 0.30;
-
-/// Lightweight pure-`egui::Painter` radial wash ripple + smooth surface crossfade triggered on
-/// preset or Light/Dark switches (`0 MB` extra texture RAM, `0%` idle CPU once settled).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ThemeRipple {
-    pub origin: Pos2,
-    pub color: Color32,
-    pub started_at: f64,
-    pub duration_secs: f32,
-    pub from_surface: Color32,
-    pub to_surface: Color32,
-    pub surface_duration_secs: f32,
-}
-
-impl ThemeRipple {
-    pub fn start(
-        origin: Pos2,
-        color: Color32,
-        from_surface: Color32,
-        to_surface: Color32,
-        now_secs: f64,
-        anim_speed: f32,
-    ) -> Option<Self> {
-        if anim_speed <= 0.01 {
-            return None;
-        }
-        let scale = anim_speed.clamp(0.25, 2.0);
-        Some(Self {
-            origin,
-            color,
-            started_at: now_secs,
-            duration_secs: (THEME_RIPPLE_DURATION_SECS / scale).clamp(0.15, 1.2),
-            from_surface,
-            to_surface,
-            surface_duration_secs: (THEME_SURFACE_CROSSFADE_SECS / scale).clamp(0.10, 1.0),
-        })
-    }
-
-    pub fn is_active(&self, now_secs: f64) -> bool {
-        let elapsed = (now_secs - self.started_at) as f32;
-        elapsed >= 0.0 && elapsed < self.duration_secs
-    }
-
-    pub fn progress(&self, now_secs: f64) -> f32 {
-        let elapsed = ((now_secs - self.started_at) as f32).max(0.0);
-        (elapsed / self.duration_secs.max(f32::EPSILON)).clamp(0.0, 1.0)
-    }
-
-    pub fn max_corner_distance(&self, screen: Rect) -> f32 {
-        [
-            screen.left_top(),
-            screen.right_top(),
-            screen.left_bottom(),
-            screen.right_bottom(),
-        ]
-        .into_iter()
-        .map(|corner| self.origin.distance(corner))
-        .fold(1.0_f32, f32::max)
-    }
-
-    pub fn radius(&self, screen: Rect, now_secs: f64) -> f32 {
-        self.max_corner_distance(screen) * ease_out_cubic(self.progress(now_secs))
-    }
-
-    pub fn alpha(&self, now_secs: f64) -> f32 {
-        0.28 * (1.0 - ease_out_cubic(self.progress(now_secs)))
-    }
-
-    pub fn blended_surface(&self, now_secs: f64) -> Color32 {
-        let elapsed = ((now_secs - self.started_at) as f32).max(0.0);
-        let t = (elapsed / self.surface_duration_secs.max(f32::EPSILON)).clamp(0.0, 1.0);
-        lerp_color(self.from_surface, self.to_surface, ease_out_cubic(t))
-    }
-
-    pub fn paint(&self, ctx: &egui::Context, now_secs: f64) {
-        if !self.is_active(now_secs) {
-            return;
-        }
-        let screen = ctx.screen_rect();
-        if screen.width() <= 1.0 || screen.height() <= 1.0 {
-            return;
-        }
-        let radius = self.radius(screen, now_secs).max(2.0);
-        let alpha = self.alpha(now_secs);
-        if alpha <= 0.002 {
-            return;
-        }
-        let painter = ctx
-            .layer_painter(egui::LayerId::new(
-                Order::Foreground,
-                egui::Id::new("bong_theme_ripple_fx"),
-            ))
-            .with_clip_rect(screen);
-
-        const SEGS: usize = 36;
-        let center_col = self.color.gamma_multiply(alpha * 0.55);
-        let edge_col = self.color.gamma_multiply(alpha);
-        let mut mesh = Mesh::default();
-        mesh.colored_vertex(self.origin, center_col);
-        for i in 0..=SEGS {
-            let theta = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
-            let p = pos2(
-                self.origin.x + theta.cos() * radius,
-                self.origin.y + theta.sin() * radius,
-            );
-            mesh.colored_vertex(p, edge_col);
-        }
-        for i in 0..SEGS {
-            mesh.add_triangle(0, 1 + i as u32, 2 + i as u32);
-        }
-        painter.add(egui::Shape::mesh(mesh));
-        painter.circle_stroke(
-            self.origin,
-            radius,
-            Stroke::new(2.0_f32, self.color.gamma_multiply(alpha * 1.15)),
-        );
-    }
-}
 
 pub fn hit_test_resize_direction(screen: Rect, pos: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
     if !screen.contains(pos) {
@@ -1004,13 +884,13 @@ pub fn render_nav_rail(
                 {
                     switched = Some(d);
                 }
-                ui.add_space(4.0);
+                ui.add_space(3.0);
             }
 
-            // Pin `Cài đặt` cleanly to the bottom of the Sidebar (1:1 `ytm-rs`).
+            // Pin `Cài đặt` to the bottom (1:1 `ytm-rs`): no divider, clear of the floating bar.
             ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                 if theme.classic.player_bar_floating {
-                    ui.add_space(theme.classic.bar_height + theme.classic.bar_margin[1] + 4.0);
+                    ui.add_space(theme.page_bottom_spacer());
                 }
                 if let Some(d) = render_nav_item_row(
                     ui,
@@ -1023,18 +903,6 @@ pub fn render_nav_rail(
                 ) {
                     switched = Some(d);
                 }
-                ui.add_space(8.0);
-                let sep_w = ui.available_width();
-                let (sep_rect, _) = ui.allocate_exact_size(vec2(sep_w, 1.0), Sense::empty());
-                let sep_col = if theme.is_light {
-                    Color32::from_black_alpha(18)
-                } else {
-                    Color32::from_white_alpha(18)
-                };
-                ui.painter().line_segment(
-                    [sep_rect.left_center(), sep_rect.right_center()],
-                    Stroke::new(1.0_f32, sep_col),
-                );
             });
         });
 
@@ -1052,15 +920,15 @@ fn render_nav_item_row(
 ) -> Option<NavDestination> {
     let is_active = *active == dest;
     let row_w = ui.available_width();
-    let (row_rect, resp) = ui.allocate_exact_size(vec2(row_w, 42.0), Sense::click());
+    let (row_rect, resp) = ui.allocate_exact_size(vec2(row_w, NAV_ITEM_H), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
     let neutral_active = if theme.is_light {
-        Color32::from_black_alpha(20)
+        Color32::from_black_alpha(18)
     } else {
-        Color32::from_white_alpha(26)
+        Color32::from_white_alpha(23)
     };
     let neutral_hover = if theme.is_light {
         Color32::from_black_alpha(13)
@@ -1068,20 +936,31 @@ fn render_nav_item_row(
         Color32::from_white_alpha(15)
     };
 
+    let radius = CornerRadius::same(theme.classic.nav_radius.min(10));
+    let (ink, ink_fill) = if theme.is_light {
+        (Color32::WHITE, Color32::BLACK)
+    } else {
+        (Color32::BLACK, Color32::WHITE)
+    };
+    let inverse_active = is_active && theme.classic.nav_style == NavStyle::Inverse;
+
     if is_active {
-        match theme.classic.nav_indicator {
-            NavIndicatorStyle::Pill => {
+        match theme.classic.nav_style {
+            NavStyle::Pill => {
                 let fill = if theme.accent_controls {
                     theme.primary_container
                 } else {
                     neutral_active
                 };
-                ui.painter().rect_filled(row_rect, CornerRadius::same(21), fill);
+                ui.painter().rect_filled(row_rect, radius, fill);
             }
-            NavIndicatorStyle::LeftBar => {
+            NavStyle::Inverse => {
+                ui.painter().rect_filled(row_rect, radius, ink_fill);
+            }
+            NavStyle::LeftBar => {
                 ui.painter().rect_filled(
                     row_rect,
-                    CornerRadius::same(8),
+                    radius,
                     if theme.is_light {
                         Color32::from_black_alpha(15)
                     } else {
@@ -1097,16 +976,13 @@ fn render_nav_item_row(
             }
         }
     } else if resp.hovered() {
-        let r = match theme.classic.nav_indicator {
-            NavIndicatorStyle::Pill => 21,
-            NavIndicatorStyle::LeftBar => 8,
-        };
-        ui.painter()
-            .rect_filled(row_rect, CornerRadius::same(r), neutral_hover);
+        ui.painter().rect_filled(row_rect, radius, neutral_hover);
     }
 
-    let fg = if is_active {
-        if theme.accent_controls && theme.classic.nav_indicator == NavIndicatorStyle::Pill {
+    let fg = if inverse_active {
+        ink
+    } else if is_active {
+        if theme.accent_controls && theme.classic.nav_style == NavStyle::Pill {
             theme.on_primary_container
         } else {
             theme.on_surface
@@ -1777,7 +1653,7 @@ mod tests {
         assert_eq!(sidebar_fill(&glass_light), Color32::from_white_alpha(140));
 
         let trans_cfg = AppearanceConfig {
-            preset: PresetId::AppleTify,
+            preset: PresetId::Fluent,
             ..Default::default()
         };
         let trans_theme = BongTheme::from_appearance(&trans_cfg, None, Color32::WHITE, false);
@@ -1836,43 +1712,85 @@ mod tests {
         assert!(settings_y > 600.0, "Cài đặt must be pinned to bottom, got {settings_y}");
     }
 
-    #[test]
-    fn theme_ripple_expands_monotonically_from_origin_and_stops_after_duration() {
-        let origin = pos2(320.0, 410.0);
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
-        assert!(
-            ThemeRipple::start(
-                origin,
-                Color32::from_rgb(0xFA, 0x24, 0x3C),
-                Color32::BLACK,
-                Color32::WHITE,
-                1.0,
-                0.0,
-            )
-            .is_none()
+    fn nav_rail_shapes(preset: crate::ui::preset::PresetId, light: bool) -> (egui::FullOutput, f32) {
+        use crate::ui::preset::{AppearanceConfig, ThemeMode};
+        let cfg = AppearanceConfig {
+            preset,
+            theme_mode: if light { ThemeMode::Light } else { ThemeMode::Dark },
+            ..Default::default()
+        };
+        let theme = BongTheme::from_appearance(&cfg, None, Color32::WHITE, light);
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        theme.apply(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 720.0));
+        let mut rail_expanded = true;
+        let mut active = NavDestination::Home;
+        let mut mascot_slots = MascotSlots::default();
+        let mut actions = WindowActions::default();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_nav_rail(
+                    ctx,
+                    &theme,
+                    200.0,
+                    &mut rail_expanded,
+                    &mut active,
+                    &mut mascot_slots,
+                    &mut actions,
+                );
+                egui::CentralPanel::default().show(ctx, |_| {});
+            },
         );
+        (out, theme.classic.nav_radius as f32)
+    }
 
-        let ripple = ThemeRipple::start(
-            origin,
-            Color32::from_rgb(0xFA, 0x24, 0x3C),
-            Color32::from_rgb(0x10, 0x10, 0x10),
-            Color32::from_rgb(0xF5, 0xF4, 0xF8),
-            10.0,
-            1.0,
-        )
-        .expect("active ripple");
-        assert_eq!(ripple.origin, origin);
-        assert!(ripple.is_active(10.0));
-        assert!(ripple.is_active(10.41));
-        assert!(!ripple.is_active(10.42));
-        assert!(!ripple.is_active(10.50));
+    #[test]
+    fn sidebar_nav_uses_rounded_rects_without_divider_above_settings() {
+        use crate::ui::preset::PresetId;
+        for preset in PresetId::ALL {
+            let (out, radius) = nav_rail_shapes(preset, false);
+            assert!(radius <= 10.0, "{preset:?} nav radius {radius}");
+            for cs in &out.shapes {
+                if let egui::Shape::Rect(r) = &cs.shape {
+                    assert!(r.corner_radius.nw < 21, "pill-shaped nav rect for {preset:?}");
+                }
+                if let egui::Shape::LineSegment { points, .. } = &cs.shape {
+                    let horizontal = (points[0].y - points[1].y).abs() < 0.5;
+                    assert!(
+                        !(horizontal && (points[0].x - points[1].x).abs() > 100.0),
+                        "divider line found for {preset:?}"
+                    );
+                }
+            }
+        }
+    }
 
-        let r0 = ripple.radius(screen, 10.0);
-        let r1 = ripple.radius(screen, 10.10);
-        let r2 = ripple.radius(screen, 10.25);
-        let r3 = ripple.radius(screen, 10.42);
-        assert_eq!(r0, 0.0);
-        assert!(r1 > r0 && r2 > r1 && r3 >= r2);
-        assert!((ripple.alpha(10.42) - 0.0).abs() < 1e-5);
+    #[test]
+    fn better_ytm_inverse_nav_has_inverted_high_contrast_ink() {
+        use crate::ui::preset::PresetId;
+        for (light, fill, ink) in [
+            (false, Color32::WHITE, Color32::BLACK),
+            (true, Color32::BLACK, Color32::WHITE),
+        ] {
+            let (out, radius) = nav_rail_shapes(PresetId::BetterYtm, light);
+            assert_eq!(radius, 6.0);
+            let has_fill = out.shapes.iter().any(|cs| {
+                matches!(&cs.shape, egui::Shape::Rect(r)
+                    if r.fill == fill && r.corner_radius == CornerRadius::same(6))
+            });
+            assert!(has_fill, "inverse active fill missing (light={light})");
+            let ink_ok = out.shapes.iter().any(|cs| {
+                matches!(&cs.shape, egui::Shape::Text(t)
+                    if t.galley.job.text == "Trang chủ" && t.override_text_color.unwrap_or(t.fallback_color) == ink)
+                    || matches!(&cs.shape, egui::Shape::Text(t)
+                    if t.galley.job.text == "Trang chủ" && t.galley.job.sections.iter().all(|s| s.format.color == ink))
+            });
+            assert!(ink_ok, "inverse ink missing (light={light})");
+        }
     }
 }

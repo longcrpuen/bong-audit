@@ -10,7 +10,7 @@ use crate::ui::icons;
 use crate::ui::player_bar::paint_slim_slider;
 use crate::ui::preset::{
     AccentMode, AccentSource, AppearanceConfig, BarLayout, CoverShape, FontChoice,
-    NavIndicatorStyle, PlayButtonStyle, PresetId, ProgressPlacement, SidebarStyle, ThemeMode,
+    NavStyle, PlayButtonStyle, PresetId, ProgressPlacement, SidebarStyle, ThemeMode,
 };
 use crate::ui::theme::{BongTheme, bold, medium, regular, semibold};
 use crate::ui::track_row::ViewsActions;
@@ -62,6 +62,8 @@ pub fn m3e_group_corner_radius(idx: usize, count: usize) -> CornerRadius {
     }
 }
 
+const PRESET_CARD_H: f32 = 168.0;
+
 /// Deterministic row-chunked Preset grid layout (`gap = 16px`, min column `210px`).
 /// Returns `(cols, card_w, gap)`.
 pub fn preset_grid_layout(avail: f32) -> (usize, f32, f32) {
@@ -81,10 +83,9 @@ pub fn render_settings_view(
     ram: ProcessMemoryMb,
     gpu_adapter_name: &str,
     reset_scroll: bool,
-) -> (ViewsActions, f32, bool, Option<egui::Pos2>) {
+) -> (ViewsActions, f32, bool) {
     let mut actions = ViewsActions::default();
     let mut appearance_changed = false;
-    let mut ripple_origin: Option<egui::Pos2> = None;
 
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt(NavDestination::Settings.scroll_id_salt())
@@ -113,7 +114,6 @@ pub fn render_settings_view(
                     appearance,
                     settings_since,
                     &mut appearance_changed,
-                    &mut ripple_origin,
                 );
                 ui.add_space(20.0);
 
@@ -168,12 +168,7 @@ pub fn render_settings_view(
             });
     });
 
-    (
-        actions,
-        scroll_out.state.offset.y,
-        appearance_changed,
-        ripple_origin,
-    )
+    (actions, scroll_out.state.offset.y, appearance_changed)
 }
 
 fn render_appearance_section(
@@ -182,7 +177,6 @@ fn render_appearance_section(
     cfg: &mut AppearanceConfig,
     settings_since: Option<f64>,
     changed: &mut bool,
-    ripple_origin: &mut Option<egui::Pos2>,
 ) {
     ui.label(
         RichText::new("Giao diện & Chủ đề")
@@ -204,7 +198,7 @@ fn render_appearance_section(
                         Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_width(half);
-                            render_theme_mode_selector(ui, theme, cfg, changed, ripple_origin);
+                            render_theme_mode_selector(ui, theme, cfg, changed);
                         },
                     );
                     ui.add_space(16.0);
@@ -218,7 +212,7 @@ fn render_appearance_section(
                     );
                 });
             } else {
-                render_theme_mode_selector(ui, theme, cfg, changed, ripple_origin);
+                render_theme_mode_selector(ui, theme, cfg, changed);
                 ui.add_space(10.0);
                 render_accent_source_selector(ui, theme, cfg, changed);
             }
@@ -273,32 +267,13 @@ fn render_appearance_section(
 
             ui.add_space(14.0);
             ui.label(
-                RichText::new("Classic Presets (12 mẫu)")
+                RichText::new("Classic Presets (8 mẫu)")
                     .font(semibold(14.0))
                     .color(theme.on_surface),
             );
             ui.add_space(8.0);
 
-            let grid_w = ui.available_width();
-            let (cols, card_w, gap) = preset_grid_layout(grid_w);
-
-            for row_presets in PresetId::ALL.chunks(cols) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(gap, gap);
-                    for &preset_id in row_presets {
-                        render_preset_card(
-                            ui,
-                            theme,
-                            cfg,
-                            preset_id,
-                            card_w,
-                            changed,
-                            ripple_origin,
-                        );
-                    }
-                });
-                ui.add_space(gap);
-            }
+            render_preset_grid(ui, theme, cfg, changed);
         });
     });
     ui.add_space(GROUP_GAP_Y);
@@ -350,7 +325,6 @@ fn render_theme_mode_selector(
     theme: &BongTheme,
     cfg: &mut AppearanceConfig,
     changed: &mut bool,
-    ripple_origin: &mut Option<egui::Pos2>,
 ) {
     ui.label(
         RichText::new("Chế độ màu")
@@ -366,10 +340,9 @@ fn render_theme_mode_selector(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
         for (mode, label) in modes {
-            if let Some(pos) = chip_option_pos(ui, theme, label, cfg.theme_mode == mode) {
+            if chip_option(ui, theme, label, cfg.theme_mode == mode) {
                 cfg.theme_mode = mode;
                 *changed = true;
-                *ripple_origin = Some(pos);
             }
         }
     });
@@ -403,6 +376,26 @@ fn render_accent_source_selector(
     });
 }
 
+/// Renders the preset cards in deterministic row chunks. Every card is one exact-size rect
+/// painted entirely through a clipped painter, so nothing can spill into a neighbour.
+pub(crate) fn render_preset_grid(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    cfg: &mut AppearanceConfig,
+    changed: &mut bool,
+) {
+    let (cols, card_w, gap) = preset_grid_layout(ui.available_width());
+    for row_presets in PresetId::ALL.chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(gap, gap);
+            for &preset_id in row_presets {
+                render_preset_card(ui, theme, cfg, preset_id, card_w, changed);
+            }
+        });
+        ui.add_space(gap);
+    }
+}
+
 fn render_preset_card(
     ui: &mut egui::Ui,
     theme: &BongTheme,
@@ -410,12 +403,11 @@ fn render_preset_card(
     preset_id: PresetId,
     card_w: f32,
     changed: &mut bool,
-    ripple_origin: &mut Option<egui::Pos2>,
 ) {
     let spec = preset_id.spec();
     let selected = cfg.preset == preset_id;
     let preview_h = 84.0_f32;
-    let card_h = preview_h + 68.0;
+    let card_h = PRESET_CARD_H;
 
     let (card_rect, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
     let hovered = resp.hovered();
@@ -519,11 +511,14 @@ fn render_preset_card(
         );
     }
     let nav_pill = Rect::from_min_size(sb_rect.min + vec2(4.0, 12.0), vec2(sb_w - 8.0, 7.0));
-    match spec.nav_indicator {
-        NavIndicatorStyle::Pill => {
+    match spec.nav_style {
+        NavStyle::Pill => {
             p.rect_filled(nav_pill, CornerRadius::same(3), theme.on_surface.gamma_multiply(0.16));
         }
-        NavIndicatorStyle::LeftBar => {
+        NavStyle::Inverse => {
+            p.rect_filled(nav_pill, CornerRadius::same(2), theme.on_surface.gamma_multiply(0.85));
+        }
+        NavStyle::LeftBar => {
             p.rect_filled(nav_pill, CornerRadius::same(2), theme.on_surface.gamma_multiply(0.14));
             p.rect_filled(
                 Rect::from_min_size(nav_pill.min + vec2(-1.0, 1.0), vec2(2.0, 5.0)),
@@ -697,50 +692,36 @@ fn render_preset_card(
         BarLayout::Standard => {}
     }
 
-    // Name + concise Vietnamese blurb
-    let text_top = preview_rect.bottom() + 8.0;
-    let text_rect = Rect::from_min_max(
-        pos2(card_rect.left() + 10.0, text_top),
-        pos2(card_rect.right() - 10.0, card_rect.bottom() - 6.0),
+    // Name + concise Vietnamese blurb, laid out and clipped inside the card rect.
+    let text_w = card_w - 20.0;
+    let title_col = if selected { theme.primary } else { theme.on_surface };
+    let title = p.layout(
+        preset_id.display_name().to_owned(),
+        semibold(13.0),
+        title_col,
+        text_w,
     );
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(text_rect)
-            .layout(Layout::top_down(Align::Min)),
-        |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(preset_id.display_name())
-                            .font(semibold(13.0))
-                            .color(if selected {
-                                theme.primary
-                            } else {
-                                theme.on_surface
-                            }),
-                    )
-                    .truncate()
-                    .selectable(false),
-                );
-            });
-            ui.add(
-                egui::Label::new(
-                    RichText::new(preset_id.blurb())
-                        .font(regular(11.0))
-                        .color(theme.on_surface_variant),
-                )
-                .wrap()
-                .selectable(false),
-            );
-        },
+    let title_pos = pos2(card_rect.left() + 10.0, preview_rect.bottom() + 8.0);
+    let title_h = title.size().y;
+    p.galley(title_pos, title, title_col);
+    let mut blurb = egui::text::LayoutJob::simple(
+        preset_id.blurb().to_owned(),
+        regular(11.0),
+        theme.on_surface_variant,
+        text_w,
+    );
+    blurb.wrap.max_rows = 3;
+    let blurb = p.layout_job(blurb);
+    p.galley(
+        pos2(title_pos.x, title_pos.y + title_h + 3.0),
+        blurb,
+        theme.on_surface_variant,
     );
 
     if resp.clicked() && !selected {
         cfg.preset = preset_id;
         cfg.accent_controls = spec.accent_controls_default;
         *changed = true;
-        *ripple_origin = Some(resp.interact_pointer_pos().unwrap_or(card_rect.center()));
     }
 }
 
@@ -1544,7 +1525,7 @@ mod tests {
                 |ctx| {
                     crate::ui::arrive::begin_frame(ctx);
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let (_, _, changed, _) = render_settings_view(
+                        let (_, _, changed) = render_settings_view(
                             ui,
                             &theme,
                             &state,
@@ -1565,6 +1546,48 @@ mod tests {
             });
             assert!(found, "preset card '{}' must render in Settings grid", id.display_name());
         }
+    }
+
+    #[test]
+    fn rendered_preset_grid_is_4x2_with_disjoint_cards_and_16px_gaps() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(crate::ui::theme::ThemePreset::BongWarm);
+        theme.apply(&ctx);
+        let mut cfg = AppearanceConfig::default();
+        let mut changed = false;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_preset_grid(ui, &theme, &mut cfg, &mut changed);
+                });
+            },
+        );
+        let cards: Vec<Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r) if (r.rect.height() - PRESET_CARD_H).abs() < 0.01 => {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cards.len(), 8);
+        for (i, a) in cards.iter().enumerate() {
+            for b in &cards[i + 1..] {
+                assert!(!a.intersects(*b), "{a:?} overlaps {b:?}");
+                let hgap = (b.left() - a.right()).max(a.left() - b.right());
+                let vgap = (b.top() - a.bottom()).max(a.top() - b.bottom());
+                assert!(hgap >= 15.0 || vgap >= 15.0, "gap too small {a:?} {b:?}");
+            }
+        }
+        let rows: std::collections::BTreeSet<i32> = cards.iter().map(|r| r.top().round() as i32).collect();
+        assert_eq!(rows.len(), 2);
     }
 
     #[test]

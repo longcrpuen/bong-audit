@@ -374,9 +374,18 @@ pub fn render_square_track_card(
                             art_corner,
                             Color32::from_rgba_unmultiplied(0, 0, 0, 92),
                         );
-                        let fab_center = pos2(art_rect.right() - 22.0, art_rect.bottom() - 22.0);
-                        ui.painter().circle_filled(fab_center, 16.0, theme.primary);
-                        icons::paint_play_icon(ui.painter(), fab_center, 14.0, theme.on_primary);
+                        let fab_center = if theme.classic.cover_controls {
+                            // Spicy: bare centered Play glyph, no accent FAB.
+                            art_rect.center()
+                        } else {
+                            pos2(art_rect.right() - 22.0, art_rect.bottom() - 22.0)
+                        };
+                        if theme.classic.cover_controls {
+                            icons::paint_play_icon(ui.painter(), fab_center, 26.0, Color32::WHITE);
+                        } else {
+                            ui.painter().circle_filled(fab_center, 16.0, theme.primary);
+                            icons::paint_play_icon(ui.painter(), fab_center, 14.0, theme.on_primary);
+                        }
                     }
 
                     ui.add_space(6.0);
