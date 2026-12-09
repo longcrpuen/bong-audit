@@ -433,7 +433,7 @@ fn render_track_row_core(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let hover_t = anim_bool_timed(ui.ctx(), base_id.with("hov"), pointer_in || menu_open, 0.12);
+    let hover_t = anim_bool_timed(ui.ctx(), base_id.with("hov"), pointer_in || menu_open, 0.15);
     if let Some(fill) = row_pill_fill(is_active, hover_t) {
         ui.painter().rect_filled(
             row_pill_rect(row_rect),

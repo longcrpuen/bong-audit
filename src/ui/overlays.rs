@@ -33,6 +33,19 @@ pub const NOW_PLAYING_CROSSFADE_SECS: f32 = 0.45;
 const NOW_PLAYING_TOP_STRIP_H: f32 = 44.0;
 
 /// Computes `ytm-rs` Now Playing right `"Tiếp theo"` column visibility (`0.0..=1.0`) from linear `p`.
+pub(crate) const NP_CONTENT_INSET_X: f32 = 36.0;
+pub(crate) const NP_COL_GAP: f32 = 28.0;
+
+/// Left cover column width: 42% of the content width.
+pub(crate) fn np_col_width(content_w: f32) -> f32 {
+    content_w * 0.42
+}
+
+/// Hero cover side, `ytm-rs` 1:1.
+pub(crate) fn np_art_side(col_w: f32, col_h: f32) -> f32 {
+    (col_w * 0.82).min(col_h - 120.0).clamp(180.0, 440.0)
+}
+
 pub fn np_panel_visibility(p: f32, np_queue_open: bool) -> f32 {
     let p = p.clamp(0.0, 1.0);
     if np_queue_open {
@@ -673,7 +686,7 @@ fn render_queue_track_row(
     }
 
     let opacity = ui.opacity();
-    let hover_t = anim_bool_timed(ui.ctx(), row_id.with("hov"), pointer_in, 0.12);
+    let hover_t = anim_bool_timed(ui.ctx(), row_id.with("hov"), pointer_in, 0.15);
     if let Some(fill) = row_pill_fill(is_current, hover_t) {
         ui.painter().rect_filled(
             row_rect,
@@ -978,8 +991,8 @@ pub fn render_now_playing_overlay(
             }
 
             let inner_rect = Rect::from_min_max(
-                pos2(panel_rect.left() + 28.0, (panel_rect.top() + 48.0).min(panel_rect.bottom())),
-                pos2((panel_rect.right() - 28.0).max(panel_rect.left() + 28.0), (panel_rect.bottom() - 18.0).max(panel_rect.top() + 48.0)),
+                pos2(panel_rect.left() + NP_CONTENT_INSET_X, (panel_rect.top() + 48.0).min(panel_rect.bottom())),
+                pos2((panel_rect.right() - NP_CONTENT_INSET_X).max(panel_rect.left() + NP_CONTENT_INSET_X), (panel_rect.bottom() - 16.0).max(panel_rect.top() + 48.0)),
             );
             ui.scope_builder(
                 UiBuilder::new()
@@ -988,9 +1001,9 @@ pub fn render_now_playing_overlay(
                 |ui| {
                     let content_h = ui.available_height().max(120.0);
                     if wide {
-                        let gap = 32.0_f32;
-                        let right_w = (inner_rect.width() * 0.40).clamp(300.0, 420.0);
-                        let left_w = (inner_rect.width() - right_w - gap).max(320.0);
+                        let gap = NP_COL_GAP;
+                        let left_w = np_col_width(inner_rect.width());
+                        let right_w = (inner_rect.width() - left_w - gap).max(0.0);
                         let glide = ease_out_cubic(p);
                         let panel_vis = np_panel_visibility(p, np_queue_open);
 
@@ -1094,9 +1107,7 @@ fn render_now_playing_stage(
     actions: &mut ViewsActions,
     close_requested: &mut bool,
 ) {
-    let art_dim = (stage_h - 190.0)
-        .clamp(200.0, 300.0)
-        .min((stage_w * 0.72).max(200.0));
+    let art_dim = np_art_side(stage_w, stage_h);
     let top_pad = ((stage_h - (art_dim + 150.0)) * 0.35).max(8.0);
     ui.add_space(top_pad);
 
@@ -1598,6 +1609,28 @@ mod tests {
             permalink_url: format!("https://soundcloud.com/test/{id}"),
             transcodings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn now_playing_split_is_42_28_58_and_art_side_formula() {
+        let content_w = 1000.0_f32;
+        let col_w = np_col_width(content_w);
+        assert_eq!(col_w, 420.0);
+        assert_eq!(NP_COL_GAP, 28.0);
+        assert_eq!(content_w - col_w - NP_COL_GAP, 552.0);
+        assert_eq!(np_art_side(420.0, 700.0), 420.0 * 0.82);
+        assert_eq!(np_art_side(420.0, 250.0), 180.0);
+        assert_eq!(np_art_side(900.0, 900.0), 440.0);
+    }
+
+    #[test]
+    fn queue_row_pills_are_disjoint_and_subtle() {
+        let a = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, TRACK_ROW_HEIGHT));
+        let b = a.translate(vec2(0.0, TRACK_ROW_HEIGHT + TRACK_ROW_GAP));
+        assert!(a.bottom() < b.top());
+        assert!(row_pill_fill(false, 0.0).is_none());
+        let max = row_pill_fill(false, 1.0).unwrap().a();
+        assert!(max <= 19);
     }
 
     #[test]
