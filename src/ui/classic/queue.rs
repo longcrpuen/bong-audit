@@ -736,7 +736,7 @@ pub(crate) fn render_queue_track_row(
         pointer_in,
         theme.scaled_anim_secs(0.15),
     );
-    let rounding = CornerRadius::same(q_look.radius);
+    let rounding = CornerRadius::same(q_look.radius.min(look.radius));
     let pill_rect = scaled_row_rect(row_rect, look.hover_scale, hover_t);
     if let Some(fill) = row_pill_fill_for_theme_with_look(theme, look, is_current, hover_t) {
         ui.painter().rect_filled(pill_rect, rounding, fill);
@@ -1041,7 +1041,10 @@ mod tests {
         );
         let row_fill = out.shapes.iter().find_map(|cs| match &cs.shape {
             egui::Shape::Rect(r)
-                if r.corner_radius == CornerRadius::same(theme.classic.queue_look.radius)
+                if r.corner_radius
+                    == CornerRadius::same(
+                        theme.classic.queue_look.radius.min(theme.classic.row_look.radius),
+                    )
                     && r.rect.height() >= 54.0 =>
             {
                 Some(r.fill)

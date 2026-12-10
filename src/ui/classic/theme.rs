@@ -425,6 +425,13 @@ impl BongTheme {
         FontId::new(size, egui::FontFamily::Name("display".into()))
     }
 
+    /// Artist/time text: the preset's `artist_alpha` over `on_surface` (one alpha), else `on_surface_variant`.
+    pub fn byline_color(&self) -> Color32 {
+        self.classic
+            .artist_alpha
+            .map_or(self.on_surface_variant, |a| self.on_surface.gamma_multiply(a))
+    }
+
     pub fn mono(&self, size: f32) -> FontId {
         FontId::new(size, egui::FontFamily::Monospace)
     }
@@ -777,7 +784,7 @@ impl BongTheme {
         scroll.handle_min_length = 28.0;
         scroll.bar_inner_margin = 4.0;
         scroll.bar_outer_margin = 5.0;
-        scroll.dormant_handle_opacity = 0.24;
+        scroll.dormant_handle_opacity = 0.0; // invisible at rest, fades in on scroll/hover
         scroll.active_handle_opacity = 0.58;
         scroll.interact_handle_opacity = 0.90;
         scroll.dormant_background_opacity = 0.0;
@@ -826,7 +833,7 @@ mod tests {
             assert!((style.spacing.scroll.floating_width - 6.0).abs() < 1e-4);
             assert_eq!(style.spacing.scroll.floating_allocated_width, 0.0);
             assert!((style.spacing.scroll.bar_outer_margin - 5.0).abs() < 1e-4);
-            assert!((style.spacing.scroll.dormant_handle_opacity - 0.24).abs() < 1e-4);
+            assert!((style.spacing.scroll.dormant_handle_opacity - 0.0).abs() < 1e-4);
             assert!((style.spacing.scroll.active_handle_opacity - 0.58).abs() < 1e-4);
             assert!((style.spacing.scroll.interact_handle_opacity - 0.90).abs() < 1e-4);
             assert!((style.spacing.scroll.handle_min_length - 28.0).abs() < 1e-4);

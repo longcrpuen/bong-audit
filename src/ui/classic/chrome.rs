@@ -6,9 +6,11 @@ use egui::{
 };
 use winit::window::ResizeDirection;
 
-use crate::ui::classic::backdrop::{BackdropFrame, CoverBackdrop, drift_uv, paint_backdrop_frame, zoom_uv};
+use crate::ui::classic::backdrop::{
+    BackdropFrame, CoverBackdrop, STATIC_LUMA_FLOOR, drift_uv, paint_backdrop_frame, zoom_uv,
+};
 use crate::ui::classic::icons;
-use crate::ui::classic::preset::{NavStyle, SidebarStyle, paint_frosted_glass};
+use crate::ui::classic::preset::{NavStyle, PageBg, SidebarStyle, paint_frosted_glass};
 use crate::ui::classic::search_bar::{SEARCH_PILL_MIN_WIDTH, render_search_bar};
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT, ThemePreset};
 use crate::ui::classic::vector::{self, IconKey};
@@ -287,7 +289,7 @@ pub fn render_floating_search_header(
                     );
                 }
                 let cap_fill = if theme.is_light {
-                    unorm_white(0.94)
+                    unorm_white(cap_alpha)
                 } else {
                     unorm_black(cap_alpha)
                 };
@@ -1458,6 +1460,8 @@ pub fn paint_ambient_backdrop_ex(
     let scrim = backdrop_scrim(theme, theme.classic.page_dim);
     let crossfade_secs = theme.scaled_anim_secs(theme.classic.crossfade_secs);
     page_backdrop.set_contrast(theme.classic.page_contrast);
+    let static_dark = matches!(theme.classic.page_bg, PageBg::Static) && !theme.is_light;
+    page_backdrop.set_luma_floor(if static_dark { STATIC_LUMA_FLOOR } else { 0.0 });
     let frame: BackdropFrame = page_backdrop.step(
         ctx,
         theme.classic.id,
@@ -1635,6 +1639,17 @@ mod tests {
         );
         assert_eq!(sidebar_fill(&clarity), unorm_black(0.28));
         assert_eq!(central_fill(&clarity), Color32::TRANSPARENT);
+        let amr = BongTheme::from_appearance(
+            &crate::ui::classic::preset::AppearanceConfig {
+                preset: crate::ui::classic::preset::PresetId::AppleMusicRefine,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        assert_eq!(amr.classic.page_bg, PageBg::Static);
+        assert_eq!(central_fill(&amr), Color32::TRANSPARENT);
 
         let m = ambient_wash_mesh(Rect::from_min_size(Pos2::ZERO, vec2(10.0, 10.0)), Color32::RED);
         assert!(m.vertices.iter().all(|v| v.color.a() as f32 / 255.0 <= 0.14));

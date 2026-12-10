@@ -16,9 +16,9 @@ const MAX_CONCURRENT_FETCHES: usize = 4;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FAILED_CACHE: usize = 256;
 
-/// Rewrites SoundCloud `-large.jpg` artwork URLs to `-t200x200.jpg` for smaller downloads.
+/// Rewrites SoundCloud `-large.jpg` (100x100) artwork URLs to `-t500x500.jpg` (500x500).
 pub fn preferred_artwork_url(url: &str) -> String {
-    url.replace("-large.jpg", "-t200x200.jpg")
+    url.replace("-large.jpg", "-t500x500.jpg")
 }
 
 /// Detects SoundCloud default placeholder avatar URLs so we can paint a clean tonal silhouette.
@@ -386,7 +386,7 @@ mod tests {
     fn preferred_artwork_url_rewrites_large_jpg_and_preserves_others() {
         assert_eq!(
             preferred_artwork_url("https://i1.sndcdn.com/artworks-000123-abc-large.jpg"),
-            "https://i1.sndcdn.com/artworks-000123-abc-t200x200.jpg"
+            "https://i1.sndcdn.com/artworks-000123-abc-t500x500.jpg"
         );
         assert_eq!(
             preferred_artwork_url("https://i1.sndcdn.com/artworks-000123-abc-t500x500.jpg"),

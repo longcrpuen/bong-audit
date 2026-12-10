@@ -207,7 +207,7 @@ pub fn render_home_view(
                     );
                 } else {
                     let avail_w = ui.available_width();
-                    let gap = 10.0_f32;
+                    let gap = 14.0_f32;
                     let cols = if avail_w >= 820.0 {
                         3
                     } else if avail_w >= 540.0 {

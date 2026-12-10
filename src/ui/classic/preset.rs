@@ -303,7 +303,7 @@ impl PresetId {
                 all_bold: true,
                 row_look: RowLook {
                     height: 56.0,
-                    radius: 10,
+                    radius: 8,
                     hover_alpha: 0.09,
                     current_alpha: 0.06,
                     current_bar_px: 0.0,
@@ -1157,6 +1157,7 @@ mod tests {
         assert_eq!((amr.page_dim, amr.page_contrast, amr.page_scale, amr.np_dim), (0.55, 1.3, 1.6, 0.57));
         assert_eq!((amr.bar_radius, amr.bar_height, amr.progress_inset), (50, 60.0, 60.0));
         assert_eq!(amr.page_bg, PageBg::Static);
+        assert!(amr.row_look.radius <= 8);
         for other in [PresetId::BetterYtm, PresetId::Spicy, PresetId::Clarity, PresetId::Fluent] {
             let s = other.spec();
             assert_eq!((s.page_contrast, s.page_scale), (1.0, 1.0), "{other:?}");

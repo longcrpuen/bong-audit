@@ -799,8 +799,8 @@ pub fn render_player_bar(
                     format_duration_ms(cur_ms),
                     format_duration_ms(state.duration_ms)
                 ),
-                theme.mono(10.5),
-                theme.on_surface_variant,
+                theme.regular(12.0),
+                theme.byline_color(),
             );
 
             let transport_rect = Rect::from_min_max(
@@ -982,10 +982,7 @@ fn render_track_info_zone(
     let title_galley = ui.painter().layout_job(title_job);
 
     let artist_base = if state.active_track.is_some() || state.loading_track.is_some() {
-        theme
-            .classic
-            .artist_alpha
-            .map_or(theme.on_surface_variant, |a| theme.on_surface.gamma_multiply(a))
+        theme.byline_color()
     } else {
         theme.on_surface_variant
     };
@@ -1669,8 +1666,8 @@ fn render_right_controls_zone(
                         format_duration_ms(cur_ms),
                         format_duration_ms(state.duration_ms)
                     ))
-                    .font(theme.mono(11.5))
-                    .color(theme.on_surface_variant),
+                    .font(theme.regular(12.0))
+                    .color(theme.byline_color()),
                 );
             }
         },

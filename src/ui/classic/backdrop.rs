@@ -10,12 +10,15 @@ use crate::ui::color::{ease_out_cubic, unorm_tint, unorm_white};
 const BLUR_RADIUS: usize = 3;
 const DRIFT_ZOOM: f32 = 1.18;
 const DRIFT_UV: f32 = 0.07;
+/// Minimum luma lifted into a `Static` page backdrop so dark covers stay tinted, not pure black.
+pub const STATIC_LUMA_FLOOR: f32 = 56.0;
 
 /// 2-pass separable box blur + saturation + bright-luma cap + optional vivid accent tint.
 pub fn blur_saturate_32_tinted(
     small: &ColorImage,
     saturation: f32,
     contrast: f32,
+    luma_floor: f32,
     dim_bright: bool,
     tint_accent: Option<Color32>,
 ) -> ColorImage {
@@ -88,6 +91,8 @@ pub fn blur_saturate_32_tinted(
 
             let k = |v: f32| (v - 128.0) * contrast + 128.0;
             let (sr, sg, sb) = (k(sr), k(sg), k(sb));
+            let lift = (luma_floor - (0.2126 * sr + 0.7152 * sg + 0.0722 * sb)).max(0.0);
+            let (sr, sg, sb) = (sr + lift, sg + lift, sb + lift);
             let f = |v: f32| v.clamp(0.0, 255.0).round() as u8;
             out.pixels[y * N + x] = Color32::from_rgb(f(sr), f(sg), f(sb));
         }
@@ -98,7 +103,7 @@ pub fn blur_saturate_32_tinted(
 /// 2-pass separable box blur (edge-clamped) + saturation + bright-luma cap on a `32x32` image.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn blur_saturate_32(small: &ColorImage, saturation: f32, dim_bright: bool) -> ColorImage {
-    blur_saturate_32_tinted(small, saturation, 1.0, dim_bright, None)
+    blur_saturate_32_tinted(small, saturation, 1.0, 0.0, dim_bright, None)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -141,6 +146,7 @@ pub struct CoverBackdrop {
     started_at: Option<f64>,
     duration_secs: f32,
     contrast: f32,
+    luma_floor: f32,
     pub builds: u32,
 }
 
@@ -157,6 +163,7 @@ impl CoverBackdrop {
             started_at: None,
             duration_secs: 0.95,
             contrast: 1.0,
+            luma_floor: 0.0,
             builds: 0,
         }
     }
@@ -164,6 +171,11 @@ impl CoverBackdrop {
     /// Page contrast baked into the next texture (`1.0` = neutral); part of the texture cache key.
     pub fn set_contrast(&mut self, contrast: f32) {
         self.contrast = contrast.clamp(0.5, 2.0);
+    }
+
+    /// Minimum luma baked into the next texture (`0.0` = off); part of the texture cache key.
+    pub fn set_luma_floor(&mut self, floor: f32) {
+        self.luma_floor = floor.clamp(0.0, 128.0);
     }
 
     pub fn active_id(&self) -> Option<egui::TextureId> {
@@ -196,7 +208,8 @@ impl CoverBackdrop {
         } else {
             None
         };
-        let sat_bucket = (saturation * 10.0).round() as u32 + (self.contrast * 10.0).round() as u32 * 1000;
+        let sat_bucket = (saturation * 10.0).round() as u32 + (self.contrast * 10.0).round() as u32 * 1000
+            + self.luma_floor.round() as u32 * 100_000;
         let tint_key = (saturation >= 1.2)
             .then_some(tint_accent)
             .flatten()
@@ -255,7 +268,7 @@ impl CoverBackdrop {
                 if self.has_cur_cover {
                     self.active_slot = 1 - self.active_slot;
                 }
-                let img = blur_saturate_32_tinted(img_small, saturation, self.contrast, dim_bright, *tint);
+                let img = blur_saturate_32_tinted(img_small, saturation, self.contrast, self.luma_floor, dim_bright, *tint);
                 let opts = TextureOptions {
                     wrap_mode: TextureWrapMode::ClampToEdge,
                     ..TextureOptions::LINEAR
@@ -540,8 +553,8 @@ mod tests {
     #[test]
     fn spicy_tinted_backdrop_lifts_dark_pixels_with_vivid_accent() {
         let dark = downscale_32(&cover([20, 20, 24]));
-        let untinted = blur_saturate_32_tinted(&dark, 3.0, 1.0, true, None);
-        let tinted = blur_saturate_32_tinted(&dark, 3.0, 1.0, true, Some(Color32::from_rgb(20, 210, 245)));
+        let untinted = blur_saturate_32_tinted(&dark, 3.0, 1.0, 0.0, true, None);
+        let tinted = blur_saturate_32_tinted(&dark, 3.0, 1.0, 0.0, true, Some(Color32::from_rgb(20, 210, 245)));
         let p_u = untinted.pixels[0];
         let p_t = tinted.pixels[0];
         assert!(p_t.b() > p_u.b() + 20, "expected vivid cyan lift, got {p_t:?} vs {p_u:?}");
@@ -549,11 +562,20 @@ mod tests {
     }
 
     #[test]
+    fn luma_floor_lifts_black_covers_only_when_set() {
+        let small = downscale_32(&cover([0, 0, 0]));
+        let off = blur_saturate_32_tinted(&small, 1.0, 1.0, 0.0, false, None).pixels[0];
+        let on = blur_saturate_32_tinted(&small, 1.0, 1.0, STATIC_LUMA_FLOOR, false, None).pixels[0];
+        assert_eq!(off, Color32::BLACK);
+        assert!(on.r() >= 55 && on.g() >= 55 && on.b() >= 55, "{on:?}");
+    }
+
+    #[test]
     fn zoom_and_contrast_bake() {
         assert_eq!(zoom_uv(Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), 1.6).size(), egui::vec2(0.625, 0.625));
         let small = downscale_32(&cover([200, 60, 60]));
-        let flat = blur_saturate_32_tinted(&small, 1.0, 1.0, false, None).pixels[0];
-        let hard = blur_saturate_32_tinted(&small, 1.0, 1.3, false, None).pixels[0];
+        let flat = blur_saturate_32_tinted(&small, 1.0, 1.0, 0.0, false, None).pixels[0];
+        let hard = blur_saturate_32_tinted(&small, 1.0, 1.3, 0.0, false, None).pixels[0];
         assert!(hard.r() > flat.r() && hard.g() < flat.g());
     }
 
