@@ -19,10 +19,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::now_playing::NpTab;
+use crate::ui::classic::preset::ProgressPlacement;
 #[cfg(test)]
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::theme::ThemePreset;
-use crate::ui::classic::widgets::close_active_row_menu;
+use crate::ui::classic::widgets::{close_active_row_menu, equalizer_shown, skeleton_shown};
 use crate::ui::classic::{ClassicFrameInput, ClassicShell, arrive};
 use crate::ui::state::{
     ArtistPageState, ExploreState, LibrarySubTab, NavDestination, PlayerBarActions,
@@ -305,10 +306,6 @@ impl BongApp {
 
     pub fn take_tab_changed(&mut self) -> bool {
         self.shell.take_tab_changed()
-    }
-
-    pub fn scene_generation(&self) -> u64 {
-        self.shell.classic().scene_generation
     }
 
     fn refresh_liked(&mut self) {
@@ -2025,12 +2022,19 @@ impl BongApp {
 
         let artist_loading = self.artist_page.as_ref().is_some_and(|p| p.is_loading);
         let classic = self.shell.classic();
+        let scrub_width_px = active_scrub_bar_width_px(ctx, classic);
         let next_repaint = compute_next_repaint(RepaintScheduleInput {
             has_active_animation: classic.has_active_animation(),
             bg_drift_active: classic.bg_drift_active,
+            disc_spin_active: classic.disc_spin_active,
+            skeleton_shown: skeleton_shown(ctx),
+            equalizer_shown: equalizer_shown(ctx),
             pending_key_seek: classic.seek_latch.pending_key_seek.is_some(),
             debounce_repaint: frame_out.debounce_repaint,
             is_playing: state.is_playing,
+            position_ms: state.position_ms,
+            duration_ms: state.duration_ms,
+            scrub_width_px,
             is_buffering: state.is_buffering,
             is_crossfading: state.is_crossfading,
             is_searching: self.is_searching,
@@ -2046,13 +2050,66 @@ impl BongApp {
     }
 }
 
+fn active_scrub_bar_width_px(ctx: &egui::Context, classic: &ClassicShell) -> f32 {
+    let ppp = ctx.pixels_per_point().max(0.5);
+    let screen_w = ctx.screen_rect().width().max(1.0);
+    let spec = &classic.theme.classic;
+    let bar_w = if spec.player_bar_floating {
+        let avail = (screen_w - spec.bar_margin[0] * 2.0).max(1.0);
+        spec.bar_max_px.map_or(avail, |m| avail.min(m))
+    } else {
+        screen_w
+    };
+    let logical_w = if classic.now_playing_open {
+        screen_w.min(560.0)
+    } else {
+        match spec.progress_placement {
+            ProgressPlacement::AboveTransport => {
+                (bar_w * spec.inline_progress_frac).clamp(140.0, 260.0)
+            }
+            ProgressPlacement::BottomEdge | ProgressPlacement::TopEdge => {
+                (bar_w - spec.progress_inset * 2.0).max(140.0)
+            }
+        }
+    };
+    logical_w * ppp
+}
+
+/// Computes time until the displayed `MM:SS` second or scrub-bar physical pixel next changes,
+/// capping scrub-pixel polling to `<= 2 Hz` (`>= 500 ms`) on static pages.
+pub(crate) fn playback_progress_repaint_delay(
+    position_ms: u64,
+    duration_ms: u64,
+    scrub_width_px: f32,
+) -> Duration {
+    if duration_ms == 0 || scrub_width_px <= 1.0 {
+        return Duration::from_millis(500);
+    }
+    let to_next_sec_ms = (1_000 - (position_ms % 1_000)).max(50);
+
+    let w = f64::from(scrub_width_px);
+    let dur = duration_ms as f64;
+    let pos = (position_ms.min(duration_ms)) as f64;
+    let cur_px = (pos * w / dur).floor();
+    let next_px_ms = (((cur_px + 1.0) * dur) / w).ceil() as u64;
+    let to_next_px_ms = next_px_ms.saturating_sub(position_ms).max(500);
+
+    Duration::from_millis(to_next_sec_ms.min(to_next_px_ms).min(1_000))
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct RepaintScheduleInput {
     pub has_active_animation: bool,
     pub bg_drift_active: bool,
+    pub disc_spin_active: bool,
+    pub skeleton_shown: bool,
+    pub equalizer_shown: bool,
     pub pending_key_seek: bool,
     pub debounce_repaint: Option<Duration>,
     pub is_playing: bool,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub scrub_width_px: f32,
     pub is_buffering: bool,
     pub is_crossfading: bool,
     pub is_searching: bool,
@@ -2067,15 +2124,27 @@ pub(crate) struct RepaintScheduleInput {
 pub(crate) fn compute_next_repaint(input: RepaintScheduleInput) -> Option<Duration> {
     if input.has_active_animation {
         Some(Duration::from_millis(16))
-    } else if input.bg_drift_active {
+    } else if input.bg_drift_active || input.disc_spin_active || input.is_buffering {
         Some(Duration::from_millis(33))
     } else if input.pending_key_seek {
         Some(Duration::from_millis(40))
     } else if let Some(deb) = input.debounce_repaint {
         Some(deb.max(Duration::from_millis(20)))
-    } else if input.is_playing
-        || input.is_buffering
-        || input.is_crossfading
+    } else if input.skeleton_shown {
+        Some(Duration::from_millis(66))
+    } else if input.equalizer_shown && input.is_playing {
+        Some(Duration::from_millis(83))
+    } else if input.is_playing {
+        let prog = playback_progress_repaint_delay(
+            input.position_ms,
+            input.duration_ms,
+            input.scrub_width_px,
+        );
+        Some(match input.toast_remaining {
+            Some(rem) => prog.min(rem.min(Duration::from_secs(5))),
+            None => prog,
+        })
+    } else if input.is_crossfading
         || input.is_searching
         || input.artist_loading
         || input.home_recs_loading
@@ -2083,7 +2152,7 @@ pub(crate) fn compute_next_repaint(input: RepaintScheduleInput) -> Option<Durati
         || input.auto_vibe_loading
         || input.pending_seek
     {
-        Some(Duration::from_millis(200))
+        Some(Duration::from_millis(500))
     } else {
         input
             .toast_remaining
@@ -2411,7 +2480,21 @@ mod tests {
             is_playing: true,
             ..Default::default()
         };
-        assert_eq!(compute_next_repaint(playing), Some(Duration::from_millis(200)));
+        assert_eq!(compute_next_repaint(playing), Some(Duration::from_millis(500)));
+
+        let playing_eq = RepaintScheduleInput {
+            is_playing: true,
+            equalizer_shown: true,
+            ..Default::default()
+        };
+        assert_eq!(compute_next_repaint(playing_eq), Some(Duration::from_millis(83)));
+
+        let paused_eq = RepaintScheduleInput {
+            is_playing: false,
+            equalizer_shown: true,
+            ..Default::default()
+        };
+        assert_eq!(compute_next_repaint(paused_eq), None);
 
         let drift = RepaintScheduleInput {
             bg_drift_active: true,
@@ -3393,5 +3476,134 @@ mod tests {
         let back_snap = engine.snapshot();
         assert_eq!(back_snap.queue.len(), 6);
         assert_eq!(back_snap.queue_index, Some(0));
+    }
+
+    #[test]
+    fn playback_progress_repaint_aligns_to_second_or_pixel_and_caps_at_2hz() {
+        // Better-YTM ~220px scrub bar on a 4-minute song (240s -> 1.09s/px): sleeps full 1000ms (1 Hz).
+        assert_eq!(
+            playback_progress_repaint_delay(0, 240_000, 220.0),
+            Duration::from_millis(1_000)
+        );
+        // Off-phase at 350ms snaps cleanly onto the 1000ms MM:SS flip (650ms).
+        assert_eq!(
+            playback_progress_repaint_delay(350, 240_000, 220.0),
+            Duration::from_millis(650)
+        );
+        // Wide 1100px scrub bar on a 60s clip (54ms/px): capped at >= 500ms (<= 2 Hz).
+        assert_eq!(
+            playback_progress_repaint_delay(0, 60_000, 1100.0),
+            Duration::from_millis(500)
+        );
+
+        let static_playing = RepaintScheduleInput {
+            is_playing: true,
+            position_ms: 0,
+            duration_ms: 240_000,
+            scrub_width_px: 220.0,
+            equalizer_shown: false,
+            bg_drift_active: false,
+            skeleton_shown: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_next_repaint(static_playing),
+            Some(Duration::from_millis(1_000))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sibling_frosted_glass_surfaces_route_through_dual_kawase_in_dark_and_light_modes() {
+        use crate::renderer::d3d11::compute_kawase_plan;
+        use crate::ui::classic::preset::{FrostedGlassRequest, PresetId, ThemeMode};
+        use windows::Win32::Foundation::RECT;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 760.0));
+        let full_scissor = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 760,
+        };
+
+        for preset in PresetId::ALL {
+            for (mode, expect_dark_glass) in [(ThemeMode::Dark, true), (ThemeMode::Light, false)] {
+                {
+                    let classic = app.shell.classic_mut();
+                    classic.appearance.preset = preset;
+                    classic.appearance.theme_mode = mode;
+                    classic.appearance.glass_on = true;
+                    classic.queue_drawer_open = true;
+                    classic.now_playing_open = false;
+                    classic.search_bar.suggestions_open = true;
+                    classic.search_bar.suggestions = vec!["lofi chill".to_string()];
+                    classic.sync_appearance(&ctx, None, ThemePreset::BongWarm, true);
+                }
+
+                let mut out = egui::FullOutput::default();
+                for step in 0..2 {
+                    out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            time: Some(1.0 + f64::from(step) * 0.05),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            let _ = app.update(ctx, false);
+                        },
+                    );
+                }
+
+                let clipped = ctx.tessellate(out.shapes, 1.0);
+                let mut glass_count = 0usize;
+                for prim in &clipped {
+                    if let egui::epaint::Primitive::Callback(cb) = &prim.primitive {
+                        if let Some(req) = cb.callback.downcast_ref::<FrostedGlassRequest>() {
+                            glass_count += 1;
+                            let plan = compute_kawase_plan(
+                                req.rect,
+                                full_scissor,
+                                req.blur_px,
+                                req.opacity,
+                                1.0,
+                                [1280, 760],
+                                false,
+                            );
+                            assert!(
+                                plan.is_some(),
+                                "Dual Kawase plan must succeed for visible glass surface on {preset:?}"
+                            );
+                        }
+                    }
+                }
+
+                let spec = preset.spec();
+                let preset_uses_glass = spec.bar_glass.is_some() || spec.top_bar_glass.is_some();
+                if expect_dark_glass && preset_uses_glass {
+                    assert!(
+                        glass_count >= 1,
+                        "Dark Mode {preset:?} must emit Dual Kawase FrostedGlassRequest"
+                    );
+                } else {
+                    assert_eq!(
+                        glass_count, 0,
+                        "Light Mode or non-glass preset ({preset:?}, {mode:?}) must emit 0 dark frosted glass callbacks"
+                    );
+                }
+            }
+        }
     }
 }

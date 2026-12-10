@@ -130,18 +130,6 @@ pub struct ClassicShell {
     pub tab_changed_this_frame: bool,
     pub last_search_header_visible: bool,
     pub last_vertical_scroll_id: Option<Id>,
-    pub scene_generation: u64,
-    last_screen_rect: egui::Rect,
-    last_page_scroll_y: f32,
-    last_queue_scroll_y: f32,
-    last_scene_cover_url: Option<String>,
-    last_page_bd_builds: u32,
-    last_np_bd_builds: u32,
-    last_scene_queue_open: bool,
-    last_scene_np_open: bool,
-    last_scene_np_tab: NpTab,
-    last_scene_search_gen: u64,
-    last_scene_loading_mask: u8,
 }
 
 impl ClassicShell {
@@ -201,18 +189,6 @@ impl ClassicShell {
             tab_changed_this_frame: false,
             last_search_header_visible: true,
             last_vertical_scroll_id: None,
-            scene_generation: 1,
-            last_screen_rect: egui::Rect::NOTHING,
-            last_page_scroll_y: 0.0,
-            last_queue_scroll_y: 0.0,
-            last_scene_cover_url: None,
-            last_page_bd_builds: 0,
-            last_np_bd_builds: 0,
-            last_scene_queue_open: false,
-            last_scene_np_open: false,
-            last_scene_np_tab: NpTab::UpNext,
-            last_scene_search_gen: 0,
-            last_scene_loading_mask: 0,
         }
     }
 
@@ -292,7 +268,6 @@ impl ClassicShell {
             || self.queue_drawer_animating
             || self.now_playing_animating
             || self.backdrop_animating
-            || self.disc_spin_active
     }
 
     pub fn take_tab_changed(&mut self) -> bool {
@@ -511,7 +486,6 @@ impl ClassicShell {
 
         // 3) Full-bleed Nav Rail & CentralPanel (culled when opaque Fullscreen Now Playing covers 100%)
         let mut central_panel_rect = ctx.screen_rect();
-        let mut page_scrolled_y = self.last_page_scroll_y;
         let view_actions = if !np_opaque_fullscreen {
             let prev_rail_expanded = self.rail_expanded;
             let (nav_switched, go_home) = render_nav_rail(
@@ -669,7 +643,6 @@ impl ClassicShell {
                         }
                     };
 
-                    page_scrolled_y = page_scrolled;
                     paint_page_top_fade(ui.painter(), panel_rect, &self.theme, page_scrolled);
                     (actions, scroll_id)
                 })
@@ -747,49 +720,6 @@ impl ClassicShell {
         out.view_actions.reload_page |= header_reload_clicked;
         out.debounce_repaint = debounce_repaint;
         self.arrive_active = arrive::is_active(ctx);
-
-        let screen_rect = ctx.screen_rect();
-        let queue_scroll_y = ctx
-            .data(|d| d.get_temp::<f32>(Id::new("bong_queue_drawer_scroll_y")))
-            .unwrap_or(0.0);
-        let loading_mask = u8::from(input.is_searching)
-            | (u8::from(input.home_recs_loading) << 1)
-            | (u8::from(input.explore_state.loading_vibe.is_some()) << 2)
-            | (u8::from(input.artist_page.is_some_and(|p| p.is_loading)) << 3);
-        let scene_dirty = screen_rect != self.last_screen_rect
-            || (page_scrolled_y - self.last_page_scroll_y).abs() > 0.1
-            || (queue_scroll_y - self.last_queue_scroll_y).abs() > 0.1
-            || self.arrive_active
-            || self.rail_anim_start.is_some()
-            || self.queue_drawer_animating
-            || self.now_playing_animating
-            || self.backdrop_animating
-            || self.bg_drift_active
-            || self.tab_changed_this_frame
-            || appearance_changed
-            || queue_width_changed
-            || cover_url != self.last_scene_cover_url
-            || self.page_backdrop.builds != self.last_page_bd_builds
-            || self.np_backdrop.builds != self.last_np_bd_builds
-            || self.queue_drawer_open != self.last_scene_queue_open
-            || self.now_playing_open != self.last_scene_np_open
-            || self.np_tab != self.last_scene_np_tab
-            || input.search_state.request_gen != self.last_scene_search_gen
-            || loading_mask != self.last_scene_loading_mask;
-        if scene_dirty {
-            self.scene_generation = self.scene_generation.wrapping_add(1);
-            self.last_screen_rect = screen_rect;
-            self.last_page_scroll_y = page_scrolled_y;
-            self.last_queue_scroll_y = queue_scroll_y;
-            self.last_scene_cover_url = cover_url;
-            self.last_page_bd_builds = self.page_backdrop.builds;
-            self.last_np_bd_builds = self.np_backdrop.builds;
-            self.last_scene_queue_open = self.queue_drawer_open;
-            self.last_scene_np_open = self.now_playing_open;
-            self.last_scene_np_tab = self.np_tab;
-            self.last_scene_search_gen = input.search_state.request_gen;
-            self.last_scene_loading_mask = loading_mask;
-        }
         out
     }
 }

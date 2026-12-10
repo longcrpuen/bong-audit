@@ -32,8 +32,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_GPU_PREFERENCE_MINIMUM_POWER, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIAdapter1,
-    IDXGIDevice3, IDXGIFactory2, IDXGIFactory6, IDXGISwapChain1,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, DXGI_USAGE_SHADER_INPUT,
+    IDXGIAdapter, IDXGIAdapter1, IDXGIDevice3, IDXGIFactory2, IDXGIFactory6, IDXGISwapChain1,
 };
 use windows::core::{Interface, PCSTR};
 
@@ -45,13 +45,20 @@ use crate::ui::classic::preset::FrostedGlassRequest;
 const VS_DXBC: &[u8] = include_bytes!("shaders/vs.cso");
 const PS_DXBC: &[u8] = include_bytes!("shaders/ps.cso");
 
-// Precompiled DXBC bytecode (`vs_4_0` / `ps_4_0`) for lightweight separable frosted glass:
-// - glass_vs: fullscreen triangle via SV_VertexID.
-// - glass_blur_ps: 5-tap bilinear separable Gaussian blur clamped to [uv_min, uv_max].
-// - glass_composite_ps: rounded-rect SDF mask + saturate + contrast + premultiplied alpha.
+// Precompiled DXBC bytecode (`vs_4_0` / `ps_4_0`) for 5-level Dual Kawase frosted glass
+// ported 1:1 from `ytm-rs` (`src/renderer/shaders/glass_*.hlsl`):
+// - glass_vs: fullscreen-viewport triangle via SV_VertexID (top-left UV 0..1).
+// - glass_blit_ps: clamped 2x2 bilinear downsample from backbuffer sub-rect into level 0 (1/2 res).
+// - glass_down_ps: 5-tap Dual Kawase downsample `(center * 4 + 4 diagonals) / 8` with `u_lim` clamp.
+// - glass_up_ps: 8-tap Dual Kawase tent upsample `/ 12` with `u_lim` clamp.
+// - glass_show_ps: saturate, contrast, bright, AA rounded-rect SDF, bottom fade, horizontal feather, premultiplied alpha.
 const GLASS_VS_DXBC: &[u8] = include_bytes!("shaders/glass_vs.cso");
-const GLASS_BLUR_PS_DXBC: &[u8] = include_bytes!("shaders/glass_blur_ps.cso");
-const GLASS_COMPOSITE_PS_DXBC: &[u8] = include_bytes!("shaders/glass_composite_ps.cso");
+const GLASS_BLIT_PS_DXBC: &[u8] = include_bytes!("shaders/glass_blit_ps.cso");
+const GLASS_DOWN_PS_DXBC: &[u8] = include_bytes!("shaders/glass_down_ps.cso");
+const GLASS_UP_PS_DXBC: &[u8] = include_bytes!("shaders/glass_up_ps.cso");
+const GLASS_SHOW_PS_DXBC: &[u8] = include_bytes!("shaders/glass_show_ps.cso");
+
+pub(crate) const GLASS_LEVELS: usize = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -70,127 +77,239 @@ struct ScreenConstants {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct BlurConstants {
-    texel_step: [f32; 2],
-    uv_min: [f32; 2],
-    uv_max: [f32; 2],
+struct GlassPassConstants {
+    u_src: [f32; 4],
+    u_lim: [f32; 4],
+    u_step: [f32; 2],
     _pad: [f32; 2],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct GlassCompositeConstants {
-    uv_min: [f32; 2],
-    uv_max: [f32; 2],
-    rect_size: [f32; 2],
-    radius: f32,
-    saturate_k: f32,
-    contrast_k: f32,
-    opacity: f32,
-    _pad: [f32; 2],
+struct GlassShowConstants {
+    u_src: [f32; 4],
+    u_lim: [f32; 4],
+    u_size: [f32; 2],
+    u_radius: f32,
+    u_opacity: f32,
+    u_saturate: f32,
+    u_contrast: f32,
+    u_fade: f32,
+    u_bright: f32,
+    u_feather: f32,
+    _pad: [f32; 3],
 }
 
-struct GlassTargets {
-    crop_w: u32,
-    crop_h: u32,
-    blur_w: u32,
-    blur_h: u32,
-    scene_crop: ID3D11Texture2D,
-    scene_crop_srv: ID3D11ShaderResourceView,
-    blur_a_rtv: ID3D11RenderTargetView,
-    blur_a_srv: ID3D11ShaderResourceView,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct GlassCacheKey {
-    slot: usize,
-    gx0: u32,
-    gy0: u32,
-    gx1: u32,
-    gy1: u32,
-    blur_bits: u32,
-    sat_bits: u32,
-    con_bits: u32,
-    scene_generation: u64,
-}
-
-struct CachedGlassSlot {
-    key: Option<GlassCacheKey>,
-    tex_w: u32,
-    tex_h: u32,
-    uv_min: [f32; 2],
-    uv_max: [f32; 2],
+struct GlassLevel {
     _tex: ID3D11Texture2D,
     rtv: ID3D11RenderTargetView,
     srv: ID3D11ShaderResourceView,
 }
 
-fn glass_blur_dims(sw: u32, sh: u32) -> (u32, u32) {
-    ((sw / 4).max(1), (sh / 4).max(1))
+struct FallbackCrop {
+    w: u32,
+    h: u32,
+    tex: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GlassSubrect {
-    pub gx0: u32,
-    pub gy0: u32,
-    pub gx1: u32,
-    pub gy1: u32,
-    pub gw: u32,
-    pub gh: u32,
-    pub sx0: u32,
-    pub sy0: u32,
-    pub sx1: u32,
-    pub sy1: u32,
-    pub sw: u32,
-    pub sh: u32,
-    pub bw: u32,
-    pub bh: u32,
+struct GlassPyramid {
+    size: [u32; 2],
+    levels: [GlassLevel; GLASS_LEVELS],
+    fallback_crop: Option<FallbackCrop>,
 }
 
-pub(crate) fn compute_glass_subrect(
+pub(crate) fn pyramid_level_dims(sw: u32, sh: u32, level: usize) -> (u32, u32) {
+    ((sw >> (level + 1)).max(1), (sh >> (level + 1)).max(1))
+}
+
+fn inset_texels(lo: f32, hi: f32) -> (f32, f32) {
+    let (a, b) = (lo + 0.5, hi - 0.5);
+    if a <= b {
+        (a, b)
+    } else {
+        let mid = (lo + hi) * 0.5;
+        (mid, mid)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct KawaseEdges {
+    pub contained: bool,
+    pub fade: f32,
+    pub feather: f32,
+    pub bright: f32,
+}
+
+impl Default for KawaseEdges {
+    fn default() -> Self {
+        Self {
+            contained: false,
+            fade: 0.0,
+            feather: 0.0,
+            bright: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct KawasePlan {
+    pub vp_left: i32,
+    pub vp_top: i32,
+    pub vp_w: i32,
+    pub vp_h: i32,
+    pub sigma: f32,
+    pub n: usize,
+    pub offset: f32,
+    pub snap: i32,
+    pub pad: i32,
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+impl KawasePlan {
+    pub fn level_region(&self, i: usize) -> (i32, i32, i32, i32) {
+        let ax = self.x0 >> (i + 1);
+        let ay = self.y0 >> (i + 1);
+        let cx = (self.x1 >> (i + 1)).max(ax + 1);
+        let cy = (self.y1 >> (i + 1)).max(ay + 1);
+        (ax, ay, cx, cy)
+    }
+
+    pub fn tex_size(sw: i32, sh: i32, i: usize) -> (f32, f32) {
+        (
+            (sw >> (i + 1)).max(1) as f32,
+            (sh >> (i + 1)).max(1) as f32,
+        )
+    }
+
+    pub fn src_box(&self, sw: i32, sh: i32, i: usize) -> [f32; 4] {
+        let (a, b, c, d) = self.level_region(i);
+        let (w, h) = Self::tex_size(sw, sh, i);
+        [a as f32 / w, b as f32 / h, c as f32 / w, d as f32 / h]
+    }
+
+    pub fn u_lim(&self, sw: i32, sh: i32, i: usize, contained: bool) -> [f32; 4] {
+        let (w, h) = Self::tex_size(sw, sh, i);
+        if contained {
+            let s = (2u32 << i) as f32;
+            let (xl, xh) = inset_texels(
+                self.vp_left.max(0) as f32 / s,
+                (self.vp_left + self.vp_w).min(sw) as f32 / s,
+            );
+            let (yl, yh) = inset_texels(
+                self.vp_top.max(0) as f32 / s,
+                (self.vp_top + self.vp_h).min(sh) as f32 / s,
+            );
+            [xl / w, yl / h, xh / w, yh / h]
+        } else {
+            let (a, b, c, d) = self.level_region(i);
+            let (xl, xh) = inset_texels(a as f32, c as f32);
+            let (yl, yh) = inset_texels(b as f32, d as f32);
+            [xl / w, yl / h, xh / w, yh / h]
+        }
+    }
+
+    pub fn backbuffer_src_and_lim(
+        &self,
+        sw: i32,
+        sh: i32,
+        contained: bool,
+    ) -> ([f32; 4], [f32; 4]) {
+        let (a0, b0, c0, d0) = self.level_region(0);
+        let sw_f = sw.max(1) as f32;
+        let sh_f = sh.max(1) as f32;
+        let bx0 = (a0 * 2).min(sw) as f32;
+        let by0 = (b0 * 2).min(sh) as f32;
+        let bx1 = (c0 * 2).min(sw).max((a0 * 2 + 1).min(sw)) as f32;
+        let by1 = (d0 * 2).min(sh).max((b0 * 2 + 1).min(sh)) as f32;
+        let src = [bx0 / sw_f, by0 / sh_f, bx1 / sw_f, by1 / sh_f];
+        let lim = if contained {
+            let (xl, xh) = inset_texels(
+                self.vp_left.max(0) as f32,
+                (self.vp_left + self.vp_w).min(sw) as f32,
+            );
+            let (yl, yh) = inset_texels(
+                self.vp_top.max(0) as f32,
+                (self.vp_top + self.vp_h).min(sh) as f32,
+            );
+            [xl / sw_f, yl / sh_f, xh / sw_f, yh / sh_f]
+        } else {
+            let (xl, xh) = inset_texels(self.x0 as f32, self.x1 as f32);
+            let (yl, yh) = inset_texels(self.y0 as f32, self.y1 as f32);
+            [xl / sw_f, yl / sh_f, xh / sw_f, yh / sh_f]
+        };
+        (src, lim)
+    }
+}
+
+pub(crate) fn compute_kawase_plan(
     rect: egui::Rect,
+    scissor: RECT,
     blur_px: f32,
+    opacity: f32,
     ppp: f32,
-    screen_w: u32,
-    screen_h: u32,
-) -> Option<GlassSubrect> {
-    if screen_w == 0 || screen_h == 0 || !rect.is_finite() {
+    screen_px: [u32; 2],
+    contained: bool,
+) -> Option<KawasePlan> {
+    let sw = screen_px[0] as i32;
+    let sh = screen_px[1] as i32;
+    if sw <= 0 || sh <= 0 || blur_px <= 0.0 || opacity <= 0.0 || !rect.is_finite() {
         return None;
     }
-    let gx0 = (rect.min.x * ppp).floor().clamp(0.0, screen_w as f32) as u32;
-    let gy0 = (rect.min.y * ppp).floor().clamp(0.0, screen_h as f32) as u32;
-    let gx1 = (rect.max.x * ppp).ceil().clamp(0.0, screen_w as f32) as u32;
-    let gy1 = (rect.max.y * ppp).ceil().clamp(0.0, screen_h as f32) as u32;
-    if gx1 <= gx0 || gy1 <= gy0 {
+    let ppp = ppp.max(0.1);
+    let vp_left = (rect.min.x * ppp).round() as i32;
+    let vp_top = (rect.min.y * ppp).round() as i32;
+    let vp_right = (rect.max.x * ppp).round() as i32;
+    let vp_bottom = (rect.max.y * ppp).round() as i32;
+    let vp_w = vp_right - vp_left;
+    let vp_h = vp_bottom - vp_top;
+    if vp_w <= 0 || vp_h <= 0 {
         return None;
     }
-    let gw = gx1 - gx0;
-    let gh = gy1 - gy0;
-    let pad = (blur_px.max(0.0) * ppp.max(0.1) * 1.5)
-        .ceil()
-        .clamp(8.0, 48.0) as u32;
-    let sx0 = gx0.saturating_sub(pad);
-    let sy0 = gy0.saturating_sub(pad);
-    let sx1 = (gx1 + pad).min(screen_w);
-    let sy1 = (gy1 + pad).min(screen_h);
-    let sw = sx1 - sx0;
-    let sh = sy1 - sy0;
-    let (bw, bh) = glass_blur_dims(sw, sh);
-    Some(GlassSubrect {
-        gx0,
-        gy0,
-        gx1,
-        gy1,
-        gw,
-        gh,
-        sx0,
-        sy0,
-        sx1,
-        sy1,
-        sw,
-        sh,
-        bw,
-        bh,
+
+    let vis_x0 = vp_left.max(scissor.left).max(0);
+    let vis_y0 = vp_top.max(scissor.top).max(0);
+    let vis_x1 = vp_right.min(scissor.right).min(sw);
+    let vis_y1 = vp_bottom.min(scissor.bottom).min(sh);
+    if vis_x1 <= vis_x0 || vis_y1 <= vis_y0 {
+        return None;
+    }
+
+    let sigma = (blur_px * ppp).max(1.0);
+    let n = ((sigma / 1.5).log2().ceil() as i32).clamp(1, (GLASS_LEVELS as i32) - 1) as usize;
+    let offset = (sigma / (1.5 * (1u32 << (n - 1)) as f32)).clamp(0.6, 2.0);
+    let snap = 1_i32 << n;
+    let pad = if contained {
+        0
+    } else {
+        (sigma * 2.5) as i32 + (2 << n)
+    };
+
+    let x0 = ((vis_x0 - pad).max(0) / snap) * snap;
+    let y0 = ((vis_y0 - pad).max(0) / snap) * snap;
+    let x1 = (((vis_x1 + pad).min(sw) + snap - 1) / snap * snap).min(sw);
+    let y1 = (((vis_y1 + pad).min(sh) + snap - 1) / snap * snap).min(sh);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+
+    Some(KawasePlan {
+        vp_left,
+        vp_top,
+        vp_w,
+        vp_h,
+        sigma,
+        n,
+        offset,
+        snap,
+        pad,
+        x0,
+        y0,
+        x1,
+        y1,
     })
 }
 
@@ -231,9 +350,11 @@ pub struct D3d11Renderer {
     context: ID3D11DeviceContext,
     swap_chain: IDXGISwapChain1,
     back_buffer: Option<ID3D11Texture2D>,
+    back_buffer_srv: Option<ID3D11ShaderResourceView>,
     rtv: Option<ID3D11RenderTargetView>,
     width: u32,
     height: u32,
+    hidden: bool,
     adapter_name: String,
     adapter_vendor_id: u32,
     adapter_device_id: u32,
@@ -241,20 +362,21 @@ pub struct D3d11Renderer {
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     glass_vs: ID3D11VertexShader,
-    glass_blur_ps: ID3D11PixelShader,
-    glass_composite_ps: ID3D11PixelShader,
+    glass_blit_ps: ID3D11PixelShader,
+    glass_down_ps: ID3D11PixelShader,
+    glass_up_ps: ID3D11PixelShader,
+    glass_show_ps: ID3D11PixelShader,
     input_layout: ID3D11InputLayout,
     constant_buffer: ID3D11Buffer,
-    blur_cb: ID3D11Buffer,
-    comp_cb: ID3D11Buffer,
+    pass_cb: ID3D11Buffer,
+    show_cb: ID3D11Buffer,
     blend_state: ID3D11BlendState,
     opaque_blend_state: ID3D11BlendState,
     rasterizer_state: ID3D11RasterizerState,
     no_scissor_rast: ID3D11RasterizerState,
     linear_sampler: ID3D11SamplerState,
     nearest_sampler: ID3D11SamplerState,
-    glass_targets: Option<GlassTargets>,
-    glass_cache: Vec<CachedGlassSlot>,
+    glass_pyramid: Option<GlassPyramid>,
 
     vertex_buffer: Option<ID3D11Buffer>,
     vertex_capacity: usize,
@@ -320,7 +442,7 @@ impl D3d11Renderer {
 
             let _ = factory2.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
-            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+            let mut sc_desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: init_w,
                 Height: init_h,
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -329,7 +451,7 @@ impl D3d11Renderer {
                     Count: 1,
                     Quality: 0,
                 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT,
                 BufferCount: 2,
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
@@ -337,8 +459,16 @@ impl D3d11Renderer {
                 Flags: 0,
             };
 
-            let swap_chain = factory2.CreateSwapChainForHwnd(&device, hwnd, &sc_desc, None, None)?;
-            let (back_buffer, rtv) = create_rtv(&device, &swap_chain)?;
+            let swap_chain = match factory2.CreateSwapChainForHwnd(
+                &device, hwnd, &sc_desc, None, None,
+            ) {
+                Ok(sc) => sc,
+                Err(_) => {
+                    sc_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+                    factory2.CreateSwapChainForHwnd(&device, hwnd, &sc_desc, None, None)?
+                }
+            };
+            let (back_buffer, rtv, back_buffer_srv) = create_rtv(&device, &swap_chain)?;
 
             let mut vs: Option<ID3D11VertexShader> = None;
             device.CreateVertexShader(VS_DXBC, None, Some(&mut vs))?;
@@ -352,13 +482,15 @@ impl D3d11Renderer {
             device.CreateVertexShader(GLASS_VS_DXBC, None, Some(&mut glass_vs))?;
             let glass_vs = glass_vs.ok_or(D3d11Error::EmptySwapChain)?;
 
-            let mut glass_blur_ps: Option<ID3D11PixelShader> = None;
-            device.CreatePixelShader(GLASS_BLUR_PS_DXBC, None, Some(&mut glass_blur_ps))?;
-            let glass_blur_ps = glass_blur_ps.ok_or(D3d11Error::EmptySwapChain)?;
-
-            let mut glass_composite_ps: Option<ID3D11PixelShader> = None;
-            device.CreatePixelShader(GLASS_COMPOSITE_PS_DXBC, None, Some(&mut glass_composite_ps))?;
-            let glass_composite_ps = glass_composite_ps.ok_or(D3d11Error::EmptySwapChain)?;
+            let load_ps = |dxbc: &[u8]| -> Result<ID3D11PixelShader, D3d11Error> {
+                let mut shader: Option<ID3D11PixelShader> = None;
+                device.CreatePixelShader(dxbc, None, Some(&mut shader))?;
+                shader.ok_or(D3d11Error::EmptySwapChain)
+            };
+            let glass_blit_ps = load_ps(GLASS_BLIT_PS_DXBC)?;
+            let glass_down_ps = load_ps(GLASS_DOWN_PS_DXBC)?;
+            let glass_up_ps = load_ps(GLASS_UP_PS_DXBC)?;
+            let glass_show_ps = load_ps(GLASS_SHOW_PS_DXBC)?;
 
             let layout_desc = [
                 D3D11_INPUT_ELEMENT_DESC {
@@ -394,8 +526,8 @@ impl D3d11Renderer {
             let input_layout = input_layout.ok_or(D3d11Error::EmptySwapChain)?;
 
             let constant_buffer = create_dynamic_cb(&device, size_of::<ScreenConstants>() as u32)?;
-            let blur_cb = create_dynamic_cb(&device, size_of::<BlurConstants>() as u32)?;
-            let comp_cb = create_dynamic_cb(&device, size_of::<GlassCompositeConstants>() as u32)?;
+            let pass_cb = create_dynamic_cb(&device, size_of::<GlassPassConstants>() as u32)?;
+            let show_cb = create_dynamic_cb(&device, size_of::<GlassShowConstants>() as u32)?;
 
             let mut blend_desc = D3D11_BLEND_DESC::default();
             blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
@@ -449,29 +581,32 @@ impl D3d11Renderer {
                 context,
                 swap_chain,
                 back_buffer: Some(back_buffer),
+                back_buffer_srv,
                 rtv: Some(rtv),
                 width: init_w,
                 height: init_h,
+                hidden: false,
                 adapter_name,
                 adapter_vendor_id: desc.VendorId,
                 adapter_device_id: desc.DeviceId,
                 vs,
                 ps,
                 glass_vs,
-                glass_blur_ps,
-                glass_composite_ps,
+                glass_blit_ps,
+                glass_down_ps,
+                glass_up_ps,
+                glass_show_ps,
                 input_layout,
                 constant_buffer,
-                blur_cb,
-                comp_cb,
+                pass_cb,
+                show_cb,
                 blend_state,
                 opaque_blend_state,
                 rasterizer_state,
                 no_scissor_rast,
                 linear_sampler,
                 nearest_sampler,
-                glass_targets: None,
-                glass_cache: Vec::new(),
+                glass_pyramid: None,
                 vertex_buffer: None,
                 vertex_capacity: 0,
                 index_buffer: None,
@@ -493,6 +628,22 @@ impl D3d11Renderer {
         (self.adapter_vendor_id, self.adapter_device_id)
     }
 
+    /// Halts all D3D11 draw/blur passes and swapchain `Present()` while occluded or minimized.
+    pub fn set_hidden(&mut self, hidden: bool) {
+        if self.hidden == hidden {
+            return;
+        }
+        self.hidden = hidden;
+        if hidden {
+            // SAFETY: Single-threaded D3D11 context unbinds targets before DXGI trim on occlusion/minimize.
+            unsafe {
+                self.context.PSSetShaderResources(0, Some(&[None]));
+                self.context.OMSetRenderTargets(None, None);
+            }
+            self.trim();
+        }
+    }
+
     /// Releases transient DXGI/driver scratch memory when entering 0 Hz idle.
     pub fn trim(&self) {
         // SAFETY: `self.device` is live; `IDXGIDevice3::Trim` is safe on an idle single-threaded device.
@@ -510,13 +661,14 @@ impl D3d11Renderer {
             return Ok(());
         }
 
-        // SAFETY: RTV and back_buffer are unbound and dropped before SwapChain ResizeBuffers.
+        // SAFETY: SRV, RTV, and back_buffer are all unbound and dropped before SwapChain ResizeBuffers.
         unsafe {
+            self.context.PSSetShaderResources(0, Some(&[None]));
             self.context.OMSetRenderTargets(None, None);
             self.rtv = None;
+            self.back_buffer_srv = None;
             self.back_buffer = None;
-            self.glass_targets = None;
-            self.glass_cache.clear();
+            self.glass_pyramid = None;
             self.context.Flush();
             self.swap_chain.ResizeBuffers(
                 0,
@@ -525,9 +677,27 @@ impl D3d11Renderer {
                 DXGI_FORMAT_UNKNOWN,
                 DXGI_SWAP_CHAIN_FLAG(0),
             )?;
-            let (bb, rtv) = create_rtv(&self.device, &self.swap_chain)?;
+            let (bb, rtv, bb_srv) = create_rtv(&self.device, &self.swap_chain)?;
             self.back_buffer = Some(bb);
+            self.back_buffer_srv = bb_srv;
             self.rtv = Some(rtv);
+        }
+        Ok(())
+    }
+
+    pub fn apply_textures_delta(
+        &mut self,
+        textures_delta: &egui::TexturesDelta,
+    ) -> Result<(), D3d11Error> {
+        if !textures_delta.set.is_empty() {
+            for (id, delta) in &textures_delta.set {
+                self.upload_texture(*id, delta)?;
+            }
+            self.scratch_rgba.clear();
+            self.scratch_rgba.shrink_to(64 * 1024);
+        }
+        for id in &textures_delta.free {
+            self.textures.remove(id);
         }
         Ok(())
     }
@@ -538,8 +708,10 @@ impl D3d11Renderer {
         pixels_per_point: f32,
         primitives: &[egui::ClippedPrimitive],
         textures_delta: &egui::TexturesDelta,
-        scene_generation: u64,
     ) -> Result<(), D3d11Error> {
+        if self.hidden {
+            return Ok(());
+        }
         if !textures_delta.set.is_empty() {
             for (id, delta) in &textures_delta.set {
                 self.upload_texture(*id, delta)?;
@@ -547,7 +719,6 @@ impl D3d11Renderer {
             self.scratch_rgba.clear();
             self.scratch_rgba.shrink_to(64 * 1024);
         }
-        let effective_gen = scene_generation;
 
         if self.width == 0 || self.height == 0 {
             for id in &textures_delta.free {
@@ -559,8 +730,9 @@ impl D3d11Renderer {
         if self.rtv.is_none() || self.back_buffer.is_none() {
             // SAFETY: Device and swap chain are live; recreates RTV if previously cleared.
             unsafe {
-                let (bb, rtv) = create_rtv(&self.device, &self.swap_chain)?;
+                let (bb, rtv, bb_srv) = create_rtv(&self.device, &self.swap_chain)?;
                 self.back_buffer = Some(bb);
+                self.back_buffer_srv = bb_srv;
                 self.rtv = Some(rtv);
             }
         }
@@ -652,62 +824,63 @@ impl D3d11Renderer {
                 .iter()
                 .any(|op| matches!(op, RenderOp::Draw(_)));
 
-            if has_mesh_draws {
-                self.ensure_vertex_buffer(self.scratch_vertices.len())?;
-                self.ensure_index_buffer(self.scratch_indices.len())?;
+            if !self.scratch_ops.is_empty() {
+                if has_mesh_draws {
+                    self.ensure_vertex_buffer(self.scratch_vertices.len())?;
+                    self.ensure_index_buffer(self.scratch_indices.len())?;
 
-                if let Some(ref vb) = self.vertex_buffer {
-                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    if let Some(ref vb) = self.vertex_buffer {
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        self.context.Map(
+                            vb,
+                            0,
+                            D3D11_MAP_WRITE_DISCARD,
+                            0,
+                            Some(&mut mapped),
+                        )?;
+                        copy_nonoverlapping(
+                            self.scratch_vertices.as_ptr(),
+                            mapped.pData.cast::<GpuVertex>(),
+                            self.scratch_vertices.len(),
+                        );
+                        self.context.Unmap(vb, 0);
+                    }
+
+                    if let Some(ref ib) = self.index_buffer {
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        self.context.Map(
+                            ib,
+                            0,
+                            D3D11_MAP_WRITE_DISCARD,
+                            0,
+                            Some(&mut mapped),
+                        )?;
+                        copy_nonoverlapping(
+                            self.scratch_indices.as_ptr(),
+                            mapped.pData.cast::<u32>(),
+                            self.scratch_indices.len(),
+                        );
+                        self.context.Unmap(ib, 0);
+                    }
+
+                    let mut mapped_cb = D3D11_MAPPED_SUBRESOURCE::default();
                     self.context.Map(
-                        vb,
+                        &self.constant_buffer,
                         0,
                         D3D11_MAP_WRITE_DISCARD,
                         0,
-                        Some(&mut mapped),
+                        Some(&mut mapped_cb),
                     )?;
-                    copy_nonoverlapping(
-                        self.scratch_vertices.as_ptr(),
-                        mapped.pData.cast::<GpuVertex>(),
-                        self.scratch_vertices.len(),
-                    );
-                    self.context.Unmap(vb, 0);
+                    let constants = ScreenConstants {
+                        screen_size: [self.width as f32 / ppp, self.height as f32 / ppp],
+                        _pad: [0.0, 0.0],
+                    };
+                    copy_nonoverlapping(&constants, mapped_cb.pData.cast::<ScreenConstants>(), 1);
+                    self.context.Unmap(&self.constant_buffer, 0);
+
+                    self.bind_egui_pipeline(&rtv, &full_viewport);
                 }
 
-                if let Some(ref ib) = self.index_buffer {
-                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                    self.context.Map(
-                        ib,
-                        0,
-                        D3D11_MAP_WRITE_DISCARD,
-                        0,
-                        Some(&mut mapped),
-                    )?;
-                    copy_nonoverlapping(
-                        self.scratch_indices.as_ptr(),
-                        mapped.pData.cast::<u32>(),
-                        self.scratch_indices.len(),
-                    );
-                    self.context.Unmap(ib, 0);
-                }
-
-                let mut mapped_cb = D3D11_MAPPED_SUBRESOURCE::default();
-                self.context.Map(
-                    &self.constant_buffer,
-                    0,
-                    D3D11_MAP_WRITE_DISCARD,
-                    0,
-                    Some(&mut mapped_cb),
-                )?;
-                let constants = ScreenConstants {
-                    screen_size: [self.width as f32 / ppp, self.height as f32 / ppp],
-                    _pad: [0.0, 0.0],
-                };
-                copy_nonoverlapping(&constants, mapped_cb.pData.cast::<ScreenConstants>(), 1);
-                self.context.Unmap(&self.constant_buffer, 0);
-
-                self.bind_egui_pipeline(&rtv, &full_viewport);
-
-                let mut glass_slot = 0usize;
                 for idx in 0..self.scratch_ops.len() {
                     match self.scratch_ops[idx] {
                         RenderOp::Draw(ref draw) => {
@@ -732,11 +905,11 @@ impl D3d11Renderer {
                                 req,
                                 scissor,
                                 ppp,
-                                glass_slot,
-                                effective_gen,
+                                KawaseEdges::default(),
                             )?;
-                            glass_slot += 1;
-                            self.bind_egui_pipeline(&rtv, &full_viewport);
+                            if has_mesh_draws {
+                                self.bind_egui_pipeline(&rtv, &full_viewport);
+                            }
                         }
                     }
                 }
@@ -792,118 +965,102 @@ impl D3d11Renderer {
         }
     }
 
-    fn ensure_glass_targets(&mut self, sw: u32, sh: u32) -> Result<(), D3d11Error> {
-        let (bw, bh) = glass_blur_dims(sw, sh);
-        let need_alloc = match self.glass_targets {
-            Some(ref t) => sw > t.crop_w || sh > t.crop_h || bw > t.blur_w || bh > t.blur_h,
+    fn ensure_glass_pyramid(&mut self) -> Result<(), D3d11Error> {
+        let target_size = [self.width, self.height];
+        if self
+            .glass_pyramid
+            .as_ref()
+            .is_some_and(|p| p.size == target_size)
+        {
+            return Ok(());
+        }
+        // SAFETY: Allocates 5-level half..1/32 R8G8B8A8_UNORM pyramid on `self.device` (< 2.7 MiB at 1080p).
+        unsafe {
+            let mut vec_levels = Vec::with_capacity(GLASS_LEVELS);
+            for i in 0..GLASS_LEVELS {
+                let (lw, lh) = pyramid_level_dims(self.width, self.height, i);
+                let (tex, rtv, srv) = create_glass_tex(&self.device, lw, lh, true)?;
+                vec_levels.push(GlassLevel {
+                    _tex: tex,
+                    rtv: rtv.ok_or(D3d11Error::EmptySwapChain)?,
+                    srv,
+                });
+            }
+            let levels: [GlassLevel; GLASS_LEVELS] = vec_levels
+                .try_into()
+                .map_err(|_| D3d11Error::EmptySwapChain)?;
+            self.glass_pyramid = Some(GlassPyramid {
+                size: target_size,
+                levels,
+                fallback_crop: None,
+            });
+        }
+        Ok(())
+    }
+
+    fn ensure_fallback_crop(&mut self, crop_w: u32, crop_h: u32) -> Result<(), D3d11Error> {
+        let Some(ref mut pyr) = self.glass_pyramid else {
+            return Ok(());
+        };
+        let need_alloc = match pyr.fallback_crop {
+            Some(ref c) => crop_w > c.w || crop_h > c.h,
             None => true,
         };
         if need_alloc {
-            let new_cw = self.glass_targets.as_ref().map_or(sw, |t| t.crop_w.max(sw));
-            let new_ch = self.glass_targets.as_ref().map_or(sh, |t| t.crop_h.max(sh));
-            let (new_bw, new_bh) = glass_blur_dims(new_cw, new_ch);
-            // SAFETY: Creates standard UNORM render-target / SRV textures on `self.device`.
-            unsafe {
-                let (scene_crop, _, scene_crop_srv) = create_glass_tex(
-                    &self.device,
-                    new_cw,
-                    new_ch,
-                    false,
-                )?;
-                let (_blur_a, blur_a_rtv, blur_a_srv) = create_glass_tex(
-                    &self.device,
-                    new_bw,
-                    new_bh,
-                    true,
-                )?;
-                self.glass_targets = Some(GlassTargets {
-                    crop_w: new_cw,
-                    crop_h: new_ch,
-                    blur_w: new_bw,
-                    blur_h: new_bh,
-                    scene_crop,
-                    scene_crop_srv,
-                    blur_a_rtv: blur_a_rtv.ok_or(D3d11Error::EmptySwapChain)?,
-                    blur_a_srv,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    fn ensure_glass_cache_slot(
-        &mut self,
-        slot_idx: usize,
-        bw: u32,
-        bh: u32,
-    ) -> Result<(), D3d11Error> {
-        while self.glass_cache.len() <= slot_idx {
-            let (tex, rtv, srv) = unsafe { create_glass_tex(&self.device, bw, bh, true)? };
-            self.glass_cache.push(CachedGlassSlot {
-                key: None,
-                tex_w: bw,
-                tex_h: bh,
-                uv_min: [0.0, 0.0],
-                uv_max: [1.0, 1.0],
-                _tex: tex,
-                rtv: rtv.ok_or(D3d11Error::EmptySwapChain)?,
+            let new_w = pyr.fallback_crop.as_ref().map_or(crop_w, |c| c.w.max(crop_w));
+            let new_h = pyr.fallback_crop.as_ref().map_or(crop_h, |c| c.h.max(crop_h));
+            // SAFETY: Sub-rect staging texture only when swapchain lacks `DXGI_USAGE_SHADER_INPUT`.
+            let (tex, _, srv) = unsafe { create_glass_tex(&self.device, new_w, new_h, false)? };
+            pyr.fallback_crop = Some(FallbackCrop {
+                w: new_w,
+                h: new_h,
+                tex,
                 srv,
             });
         }
-        let slot = &mut self.glass_cache[slot_idx];
-        if bw > slot.tex_w || bh > slot.tex_h {
-            let new_w = slot.tex_w.max(bw);
-            let new_h = slot.tex_h.max(bh);
-            let (tex, rtv, srv) = unsafe { create_glass_tex(&self.device, new_w, new_h, true)? };
-            *slot = CachedGlassSlot {
-                key: None,
-                tex_w: new_w,
-                tex_h: new_h,
-                uv_min: [0.0, 0.0],
-                uv_max: [1.0, 1.0],
-                _tex: tex,
-                rtv: rtv.ok_or(D3d11Error::EmptySwapChain)?,
-                srv,
-            };
-        }
         Ok(())
     }
 
-    unsafe fn run_blur_pass(
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_glass_pass(
         &self,
-        srv: &ID3D11ShaderResourceView,
+        ps: &ID3D11PixelShader,
+        src_srv: &ID3D11ShaderResourceView,
         dst_rtv: &ID3D11RenderTargetView,
-        vp_w: u32,
-        vp_h: u32,
-        cb: &BlurConstants,
+        vp_x: i32,
+        vp_y: i32,
+        vp_w: i32,
+        vp_h: i32,
+        cb: &GlassPassConstants,
     ) -> Result<(), D3d11Error> {
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context.Map(
-                &self.blur_cb,
+                &self.pass_cb,
                 0,
                 D3D11_MAP_WRITE_DISCARD,
                 0,
                 Some(&mut mapped),
             )?;
-            copy_nonoverlapping(cb, mapped.pData.cast::<BlurConstants>(), 1);
-            self.context.Unmap(&self.blur_cb, 0);
+            copy_nonoverlapping(cb, mapped.pData.cast::<GlassPassConstants>(), 1);
+            self.context.Unmap(&self.pass_cb, 0);
 
             self.context.PSSetShaderResources(0, Some(&[None]));
             let rtv_slice = [Some(dst_rtv.clone())];
             self.context.OMSetRenderTargets(Some(&rtv_slice), None);
             let vp = D3D11_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
+                TopLeftX: vp_x as f32,
+                TopLeftY: vp_y as f32,
                 Width: vp_w as f32,
                 Height: vp_h as f32,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
             self.context.RSSetViewports(Some(&[vp]));
-            let cb_opt = [Some(self.blur_cb.clone())];
+            self.context.PSSetShader(ps, None);
+            let cb_opt = [Some(self.pass_cb.clone())];
             self.context.PSSetConstantBuffers(0, Some(&cb_opt));
-            let srv_opt = [Some(srv.clone())];
+            let srv_opt = [Some(src_srv.clone())];
             self.context.PSSetShaderResources(0, Some(&srv_opt));
             self.context.Draw(3, 0);
         }
@@ -916,47 +1073,34 @@ impl D3d11Renderer {
         req: FrostedGlassRequest,
         scissor: RECT,
         ppp: f32,
-        slot_idx: usize,
-        scene_generation: u64,
+        edges: KawaseEdges,
     ) -> Result<(), D3d11Error> {
+        let Some(plan) = compute_kawase_plan(
+            req.rect,
+            scissor,
+            req.blur_px,
+            req.opacity,
+            ppp,
+            [self.width, self.height],
+            edges.contained,
+        ) else {
+            return Ok(());
+        };
         let Some(back_buffer) = self.back_buffer.clone() else {
             return Ok(());
         };
-        let Some(sub) = compute_glass_subrect(req.rect, req.blur_px, ppp, self.width, self.height) else {
+        self.ensure_glass_pyramid()?;
+        if self.back_buffer_srv.is_none() {
+            let cw = (plan.x1 - plan.x0) as u32;
+            let ch = (plan.y1 - plan.y0) as u32;
+            self.ensure_fallback_crop(cw, ch)?;
+        }
+        let Some(ref pyr) = self.glass_pyramid else {
             return Ok(());
         };
-        let GlassSubrect {
-            gx0,
-            gy0,
-            gx1,
-            gy1,
-            gw,
-            gh,
-            sx0,
-            sy0,
-            sx1,
-            sy1,
-            sw,
-            sh,
-            bw,
-            bh,
-        } = sub;
 
-        let key = GlassCacheKey {
-            slot: slot_idx,
-            gx0,
-            gy0,
-            gx1,
-            gy1,
-            blur_bits: req.blur_px.to_bits(),
-            sat_bits: req.saturate.to_bits(),
-            con_bits: req.contrast.to_bits(),
-            scene_generation,
-        };
-        let cache_hit = self
-            .glass_cache
-            .get(slot_idx)
-            .is_some_and(|s| s.key == Some(key));
+        let sw = self.width as i32;
+        let sh = self.height as i32;
 
         unsafe {
             self.context.IASetInputLayout(None);
@@ -965,31 +1109,45 @@ impl D3d11Renderer {
             self.context.VSSetShader(&self.glass_vs, None);
             self.context
                 .PSSetSamplers(0, Some(&[Some(self.linear_sampler.clone())]));
+            self.context
+                .OMSetBlendState(&self.opaque_blend_state, None, u32::MAX);
+            self.context.RSSetState(&self.no_scissor_rast);
 
-            if !cache_hit {
-                self.ensure_glass_targets(sw, sh)?;
-                self.ensure_glass_cache_slot(slot_idx, bw, bh)?;
-                let Some(ref targets) = self.glass_targets else {
-                    return Ok(());
-                };
-                let crop_w_f = targets.crop_w as f32;
-                let crop_h_f = targets.crop_h as f32;
-                let blur_w_f = targets.blur_w as f32;
-                let blur_h_f = targets.blur_h as f32;
+            // Unbind main_rtv before reading back_buffer into level 0 (1/2 res).
+            self.context.PSSetShaderResources(0, Some(&[None]));
+            self.context.OMSetRenderTargets(None, None);
 
-                self.context.OMSetRenderTargets(None, None);
-                self.context.PSSetShaderResources(0, Some(&[None]));
-
+            let (a0, b0, c0, d0) = plan.level_region(0);
+            if let Some(ref bb_srv) = self.back_buffer_srv {
+                let (u_src, u_lim) = plan.backbuffer_src_and_lim(sw, sh, edges.contained);
+                self.run_glass_pass(
+                    &self.glass_blit_ps,
+                    bb_srv,
+                    &pyr.levels[0].rtv,
+                    a0,
+                    b0,
+                    c0 - a0,
+                    d0 - b0,
+                    &GlassPassConstants {
+                        u_src,
+                        u_lim,
+                        u_step: [0.0, 0.0],
+                        _pad: [0.0, 0.0],
+                    },
+                )?;
+            } else if let Some(ref crop) = pyr.fallback_crop {
+                let sub_w = (plan.x1 - plan.x0) as u32;
+                let sub_h = (plan.y1 - plan.y0) as u32;
                 let src_box = D3D11_BOX {
-                    left: sx0,
-                    top: sy0,
+                    left: plan.x0 as u32,
+                    top: plan.y0 as u32,
                     front: 0,
-                    right: sx1,
-                    bottom: sy1,
+                    right: plan.x1 as u32,
+                    bottom: plan.y1 as u32,
                     back: 1,
                 };
                 self.context.CopySubresourceRegion(
-                    &targets.scene_crop,
+                    &crop.tex,
                     0,
                     0,
                     0,
@@ -998,105 +1156,123 @@ impl D3d11Renderer {
                     0,
                     Some(&src_box),
                 );
-
-                self.context.PSSetShader(&self.glass_blur_ps, None);
-                self.context
-                    .OMSetBlendState(&self.opaque_blend_state, None, u32::MAX);
-                self.context.RSSetState(&self.no_scissor_rast);
-
-                let crop_uv_min = [0.5 / crop_w_f, 0.5 / crop_h_f];
-                let crop_uv_max = [
-                    (sw as f32 - 0.5).max(0.5) / crop_w_f,
-                    (sh as f32 - 0.5).max(0.5) / crop_h_f,
-                ];
-                let blur_uv_min = [0.5 / blur_w_f, 0.5 / blur_h_f];
-                let blur_uv_max = [
-                    (bw as f32 - 0.5).max(0.5) / blur_w_f,
-                    (bh as f32 - 0.5).max(0.5) / blur_h_f,
-                ];
-                let sigma_scale = (req.blur_px * ppp / 4.0).clamp(0.8, 3.0);
-
-                self.run_blur_pass(
-                    &targets.scene_crop_srv,
-                    &targets.blur_a_rtv,
-                    bw,
-                    bh,
-                    &BlurConstants {
-                        texel_step: [sigma_scale / crop_w_f, 0.0],
-                        uv_min: crop_uv_min,
-                        uv_max: crop_uv_max,
+                let cw_f = crop.w.max(1) as f32;
+                let ch_f = crop.h.max(1) as f32;
+                let (xl, xh) = if edges.contained {
+                    inset_texels(
+                        (plan.vp_left.max(0) - plan.x0) as f32,
+                        ((plan.vp_left + plan.vp_w).min(sw) - plan.x0) as f32,
+                    )
+                } else {
+                    inset_texels(0.0, sub_w as f32)
+                };
+                let (yl, yh) = if edges.contained {
+                    inset_texels(
+                        (plan.vp_top.max(0) - plan.y0) as f32,
+                        ((plan.vp_top + plan.vp_h).min(sh) - plan.y0) as f32,
+                    )
+                } else {
+                    inset_texels(0.0, sub_h as f32)
+                };
+                self.run_glass_pass(
+                    &self.glass_blit_ps,
+                    &crop.srv,
+                    &pyr.levels[0].rtv,
+                    a0,
+                    b0,
+                    c0 - a0,
+                    d0 - b0,
+                    &GlassPassConstants {
+                        u_src: [0.0, 0.0, sub_w as f32 / cw_f, sub_h as f32 / ch_f],
+                        u_lim: [xl / cw_f, yl / ch_f, xh / cw_f, yh / ch_f],
+                        u_step: [0.0, 0.0],
                         _pad: [0.0, 0.0],
                     },
                 )?;
-                let slot_rtv = self.glass_cache[slot_idx].rtv.clone();
-                self.run_blur_pass(
-                    &targets.blur_a_srv,
-                    &slot_rtv,
-                    bw,
-                    bh,
-                    &BlurConstants {
-                        texel_step: [0.0, sigma_scale / blur_h_f],
-                        uv_min: blur_uv_min,
-                        uv_max: blur_uv_max,
-                        _pad: [0.0, 0.0],
-                    },
-                )?;
-
-                let slot = &mut self.glass_cache[slot_idx];
-                let slot_w_f = slot.tex_w as f32;
-                let slot_h_f = slot.tex_h as f32;
-                let s_uv_min = [0.5 / slot_w_f, 0.5 / slot_h_f];
-                let s_uv_max = [
-                    (bw as f32 - 0.5).max(0.5) / slot_w_f,
-                    (bh as f32 - 0.5).max(0.5) / slot_h_f,
-                ];
-                let u0 = (gx0 - sx0) as f32 / sw as f32;
-                let u1 = (gx1 - sx0) as f32 / sw as f32;
-                let v0 = (gy0 - sy0) as f32 / sh as f32;
-                let v1 = (gy1 - sy0) as f32 / sh as f32;
-                let valid_u = bw as f32 / slot_w_f;
-                let valid_v = bh as f32 / slot_h_f;
-                slot.uv_min = [
-                    (u0 * valid_u).clamp(s_uv_min[0], s_uv_max[0]),
-                    (v0 * valid_v).clamp(s_uv_min[1], s_uv_max[1]),
-                ];
-                slot.uv_max = [
-                    (u1 * valid_u).clamp(s_uv_min[0], s_uv_max[0]),
-                    (v1 * valid_v).clamp(s_uv_min[1], s_uv_max[1]),
-                ];
-                slot.key = Some(key);
             }
 
-            let slot = &self.glass_cache[slot_idx];
-            let comp = GlassCompositeConstants {
-                uv_min: slot.uv_min,
-                uv_max: slot.uv_max,
-                rect_size: [gw as f32, gh as f32],
-                radius: req.corner_radius * ppp,
-                saturate_k: req.saturate,
-                contrast_k: req.contrast,
-                opacity: req.opacity,
-                _pad: [0.0, 0.0],
+            // 2. GLASS_DOWN for i in 1..n: 5-tap (center * 4 + 4 diagonals) / 8.
+            for i in 1..plan.n {
+                let (a, b, c, d) = plan.level_region(i);
+                let (w, h) = KawasePlan::tex_size(sw, sh, i - 1);
+                self.run_glass_pass(
+                    &self.glass_down_ps,
+                    &pyr.levels[i - 1].srv,
+                    &pyr.levels[i].rtv,
+                    a,
+                    b,
+                    c - a,
+                    d - b,
+                    &GlassPassConstants {
+                        u_src: plan.src_box(sw, sh, i - 1),
+                        u_lim: plan.u_lim(sw, sh, i - 1, edges.contained),
+                        u_step: [plan.offset / w, plan.offset / h],
+                        _pad: [0.0, 0.0],
+                    },
+                )?;
+            }
+
+            // 3. GLASS_UP for i in (0..n-1).rev(): 8-tap Dual Kawase tent / 12.
+            for i in (0..plan.n.saturating_sub(1)).rev() {
+                let (a, b, c, d) = plan.level_region(i);
+                let (w, h) = KawasePlan::tex_size(sw, sh, i + 1);
+                self.run_glass_pass(
+                    &self.glass_up_ps,
+                    &pyr.levels[i + 1].srv,
+                    &pyr.levels[i].rtv,
+                    a,
+                    b,
+                    c - a,
+                    d - b,
+                    &GlassPassConstants {
+                        u_src: plan.src_box(sw, sh, i + 1),
+                        u_lim: plan.u_lim(sw, sh, i + 1, edges.contained),
+                        u_step: [plan.offset * 0.5 / w, plan.offset * 0.5 / h],
+                        _pad: [0.0, 0.0],
+                    },
+                )?;
+            }
+
+            // 4. GLASS_SHOW onto backbuffer within panel viewport & scissor.
+            let (w0, h0) = KawasePlan::tex_size(sw, sh, 0);
+            let show_src = [
+                plan.vp_left as f32 * 0.5 / w0,
+                plan.vp_top as f32 * 0.5 / h0,
+                (plan.vp_left + plan.vp_w) as f32 * 0.5 / w0,
+                (plan.vp_top + plan.vp_h) as f32 * 0.5 / h0,
+            ];
+            let show = GlassShowConstants {
+                u_src: show_src,
+                u_lim: plan.u_lim(sw, sh, 0, edges.contained),
+                u_size: [plan.vp_w as f32, plan.vp_h as f32],
+                u_radius: req.corner_radius * ppp,
+                u_opacity: req.opacity,
+                u_saturate: req.saturate,
+                u_contrast: req.contrast,
+                u_fade: edges.fade * ppp,
+                u_bright: edges.bright,
+                u_feather: edges.feather * ppp,
+                _pad: [0.0; 3],
             };
-            let mut mapped_comp = D3D11_MAPPED_SUBRESOURCE::default();
+            let mut mapped_show = D3D11_MAPPED_SUBRESOURCE::default();
             self.context.Map(
-                &self.comp_cb,
+                &self.show_cb,
                 0,
                 D3D11_MAP_WRITE_DISCARD,
                 0,
-                Some(&mut mapped_comp),
+                Some(&mut mapped_show),
             )?;
-            copy_nonoverlapping(&comp, mapped_comp.pData.cast::<GlassCompositeConstants>(), 1);
-            self.context.Unmap(&self.comp_cb, 0);
+            copy_nonoverlapping(&show, mapped_show.pData.cast::<GlassShowConstants>(), 1);
+            self.context.Unmap(&self.show_cb, 0);
 
             self.context.PSSetShaderResources(0, Some(&[None]));
             let rtv_slice = [Some(main_rtv.clone())];
             self.context.OMSetRenderTargets(Some(&rtv_slice), None);
             let glass_vp = D3D11_VIEWPORT {
-                TopLeftX: gx0 as f32,
-                TopLeftY: gy0 as f32,
-                Width: gw as f32,
-                Height: gh as f32,
+                TopLeftX: plan.vp_left as f32,
+                TopLeftY: plan.vp_top as f32,
+                Width: plan.vp_w as f32,
+                Height: plan.vp_h as f32,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
@@ -1105,10 +1281,10 @@ impl D3d11Renderer {
             self.context.RSSetScissorRects(Some(&[scissor]));
             self.context
                 .OMSetBlendState(&self.blend_state, None, u32::MAX);
-            self.context.PSSetShader(&self.glass_composite_ps, None);
-            let cb_opt = [Some(self.comp_cb.clone())];
+            self.context.PSSetShader(&self.glass_show_ps, None);
+            let cb_opt = [Some(self.show_cb.clone())];
             self.context.PSSetConstantBuffers(0, Some(&cb_opt));
-            let srv_opt = [Some(slot.srv.clone())];
+            let srv_opt = [Some(pyr.levels[0].srv.clone())];
             self.context.PSSetShaderResources(0, Some(&srv_opt));
             self.context.Draw(3, 0);
             self.context.PSSetShaderResources(0, Some(&[None]));
@@ -1366,13 +1542,32 @@ unsafe fn create_glass_tex(
 unsafe fn create_rtv(
     device: &ID3D11Device,
     swap_chain: &IDXGISwapChain1,
-) -> Result<(ID3D11Texture2D, ID3D11RenderTargetView), D3d11Error> {
+) -> Result<
+    (
+        ID3D11Texture2D,
+        ID3D11RenderTargetView,
+        Option<ID3D11ShaderResourceView>,
+    ),
+    D3d11Error,
+> {
     let back_buffer: ID3D11Texture2D = unsafe { swap_chain.GetBuffer(0)? };
     let mut rtv: Option<ID3D11RenderTargetView> = None;
+    let mut srv: Option<ID3D11ShaderResourceView> = None;
+    let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+            },
+        },
+    };
     unsafe {
         device.CreateRenderTargetView(&back_buffer, None, Some(&mut rtv))?;
+        let _ = device.CreateShaderResourceView(&back_buffer, Some(&srv_desc), Some(&mut srv));
     }
-    Ok((back_buffer, rtv.ok_or(D3d11Error::EmptySwapChain)?))
+    Ok((back_buffer, rtv.ok_or(D3d11Error::EmptySwapChain)?, srv))
 }
 
 unsafe fn create_sampler(
@@ -1406,9 +1601,9 @@ impl Drop for D3d11Renderer {
             self.context.Flush();
         }
         self.textures.clear();
-        self.glass_cache.clear();
-        self.glass_targets = None;
+        self.glass_pyramid = None;
         self.rtv = None;
+        self.back_buffer_srv = None;
         self.back_buffer = None;
         self.vertex_buffer = None;
         self.index_buffer = None;
@@ -1419,77 +1614,210 @@ impl Drop for D3d11Renderer {
 mod tests {
     use super::*;
 
-    #[test]
-    fn glass_blur_uses_quarter_res_and_cache_key_tracks_scene_generation() {
-        assert_eq!(glass_blur_dims(1280, 120), (320, 30));
-        assert_eq!(glass_blur_dims(3, 2), (1, 1));
-
-        let k1 = GlassCacheKey {
-            slot: 0,
-            gx0: 10,
-            gy0: 20,
-            gx1: 410,
-            gy1: 110,
-            blur_bits: 16.0_f32.to_bits(),
-            sat_bits: 1.5_f32.to_bits(),
-            con_bits: 1.0_f32.to_bits(),
-            scene_generation: 7,
-        };
-        let mut k2 = k1;
-        assert_eq!(k1, k2);
-        k2.scene_generation = 8;
-        assert_ne!(k1, k2);
+    fn full_scissor(w: i32, h: i32) -> RECT {
+        RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        }
     }
 
     #[test]
-    fn compute_glass_subrect_clamps_panel_rect_and_halo_to_screen_bounds() {
-        let sub = compute_glass_subrect(
+    fn pyramid_levels_match_half_through_one_thirty_second_swapchain_dims() {
+        assert_eq!(GLASS_LEVELS, 5);
+        assert_eq!(size_of::<GlassPassConstants>(), 48);
+        assert_eq!(size_of::<GlassShowConstants>(), 80);
+        let dims: Vec<(u32, u32)> = (0..GLASS_LEVELS)
+            .map(|i| pyramid_level_dims(1920, 1080, i))
+            .collect();
+        assert_eq!(dims, vec![(960, 540), (480, 270), (240, 135), (120, 67), (60, 33)]);
+        assert_eq!(pyramid_level_dims(3, 2, 4), (1, 1));
+    }
+
+    #[test]
+    fn dual_kawase_n_offset_snap_and_u_lim_math_match_reference() {
+        // Better-YTM floating player bar: blur_px = 16.0 at 1.0x DPI -> sigma = 16.0, n = 4, snap = 16.
+        let plan = compute_kawase_plan(
             egui::Rect::from_min_max(egui::pos2(16.0, 982.0), egui::pos2(1904.0, 1072.0)),
+            full_scissor(1920, 1080),
             16.0,
             1.0,
-            1920,
-            1080,
+            1.0,
+            [1920, 1080],
+            false,
         )
-        .expect("valid panel rect");
-        assert_eq!((sub.gx0, sub.gy0, sub.gx1, sub.gy1), (16, 982, 1904, 1072));
-        assert_eq!((sub.sx0, sub.sy0, sub.sx1, sub.sy1), (0, 958, 1920, 1080));
-        assert!(sub.sw * sub.sh < (1920 * 1080) / 5);
-        assert_eq!((sub.bw, sub.bh), (1920 / 4, 122 / 4));
+        .expect("visible glass rect");
 
-        let clipped = compute_glass_subrect(
-            egui::Rect::from_min_max(egui::pos2(-50.0, -20.0), egui::pos2(200.0, 40.0)),
-            10.0,
+        assert_eq!(plan.n, 4);
+        assert_eq!(plan.snap, 16);
+        assert!((plan.offset - (16.0 / 12.0)).abs() < 1e-5);
+        assert_eq!(plan.pad, 40 + 32);
+        assert_eq!(plan.x0 % plan.snap, 0);
+        assert_eq!(plan.y0 % plan.snap, 0);
+        assert_eq!(plan.x0, 0);
+        assert_eq!(plan.x1, 1920);
+        assert_eq!(plan.y0, ((982 - 72) / 16) * 16);
+        assert_eq!(plan.y1, 1080);
+        assert!(
+            (plan.x1 - plan.x0) * (plan.y1 - plan.y0) < (1920 * 1080) / 4,
+            "sub-region must stay scoped to bar + halo, never full-screen"
+        );
+
+        // Uncontained u_lim insets half a texel inside the rendered sub-region at every level.
+        for lv in 0..plan.n {
+            let src = plan.src_box(1920, 1080, lv);
+            let lim = plan.u_lim(1920, 1080, lv, false);
+            assert!(lim[0] > src[0] && lim[2] < src[2]);
+            assert!(lim[1] > src[1] && lim[3] < src[3]);
+            assert!(lim[0] <= lim[2] && lim[1] <= lim[3]);
+        }
+
+        // Contained frost sets pad = 0 and clamps u_lim strictly inside the panel box.
+        let contained = compute_kawase_plan(
+            egui::Rect::from_min_max(egui::pos2(100.0, 200.0), egui::pos2(500.0, 260.0)),
+            full_scissor(1920, 1080),
+            25.0,
+            0.85,
             1.25,
-            1280,
-            720,
+            [1920, 1080],
+            true,
         )
-        .expect("clipped rect");
-        assert_eq!(clipped.gx0, 0);
-        assert_eq!(clipped.gy0, 0);
-        assert_eq!(clipped.sx0, 0);
-        assert_eq!(clipped.sy0, 0);
-        assert_eq!(clipped.gx1, 250);
-        assert_eq!(clipped.gy1, 50);
+        .expect("contained rect");
+        assert_eq!(contained.pad, 0);
+        assert_eq!(contained.n, 4);
+        let lim0 = contained.u_lim(1920, 1080, 0, true);
+        let (w0, h0) = KawasePlan::tex_size(1920, 1080, 0);
+        assert!((lim0[0] - ((125.0 * 0.5 + 0.5) / w0)).abs() < 1e-5);
+        assert!((lim0[2] - ((625.0 * 0.5 - 0.5) / w0)).abs() < 1e-5);
+        assert!((lim0[1] - ((250.0 * 0.5 + 0.5) / h0)).abs() < 1e-5);
+        assert!((lim0[3] - ((325.0 * 0.5 - 0.5) / h0)).abs() < 1e-5);
 
+        // Small blur (sigma = 1.2) -> n = 1, offset = 0.8; large blur (sigma = 40) -> n = 4, offset = 2.0.
+        let tiny = compute_kawase_plan(
+            egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(120.0, 40.0)),
+            full_scissor(1280, 720),
+            1.2,
+            1.0,
+            1.0,
+            [1280, 720],
+            false,
+        )
+        .expect("tiny blur");
+        assert_eq!(tiny.n, 1);
+        assert!((tiny.offset - 0.8).abs() < 1e-5);
+
+        let strong = compute_kawase_plan(
+            egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(120.0, 40.0)),
+            full_scissor(1280, 720),
+            28.0,
+            1.0,
+            1.5,
+            [1280, 720],
+            false,
+        )
+        .expect("strong blur");
+        assert_eq!(strong.n, 4);
+        assert!((strong.offset - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn compute_kawase_plan_skips_invisible_offscreen_or_zero_opacity_rects() {
+        let sc = full_scissor(1280, 720);
+        // Off-screen rect
         assert_eq!(
-            compute_glass_subrect(
+            compute_kawase_plan(
                 egui::Rect::from_min_max(egui::pos2(1300.0, 10.0), egui::pos2(1400.0, 60.0)),
-                10.0,
+                sc,
+                16.0,
                 1.0,
-                1280,
-                720,
+                1.0,
+                [1280, 720],
+                false,
+            ),
+            None
+        );
+        // Clipped out by scissor (e.g. scrolled/hidden drawer)
+        let tight_scissor = RECT {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 200,
+        };
+        assert_eq!(
+            compute_kawase_plan(
+                egui::Rect::from_min_max(egui::pos2(300.0, 300.0), egui::pos2(500.0, 380.0)),
+                tight_scissor,
+                16.0,
+                1.0,
+                1.0,
+                [1280, 720],
+                false,
+            ),
+            None
+        );
+        // Zero opacity or zero blur
+        assert_eq!(
+            compute_kawase_plan(
+                egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(200.0, 60.0)),
+                sc,
+                16.0,
+                0.0,
+                1.0,
+                [1280, 720],
+                false,
             ),
             None
         );
         assert_eq!(
-            compute_glass_subrect(
-                egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(10.0, 50.0)),
-                10.0,
+            compute_kawase_plan(
+                egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(200.0, 60.0)),
+                sc,
+                0.0,
                 1.0,
-                1280,
-                720,
+                1.0,
+                [1280, 720],
+                false,
             ),
             None
         );
+    }
+
+    #[test]
+    fn d3d11_device_validates_all_dual_kawase_dxbc_shaders() {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+        unsafe {
+            let mut device: Option<ID3D11Device> = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_SINGLETHREADED,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .expect("WARP D3D11 device");
+            let dev = device.expect("device instance");
+
+            let mut vs: Option<ID3D11VertexShader> = None;
+            dev.CreateVertexShader(GLASS_VS_DXBC, None, Some(&mut vs))
+                .expect("glass_vs.cso valid");
+            assert!(vs.is_some());
+
+            for (name, dxbc) in [
+                ("glass_blit_ps.cso", GLASS_BLIT_PS_DXBC),
+                ("glass_down_ps.cso", GLASS_DOWN_PS_DXBC),
+                ("glass_up_ps.cso", GLASS_UP_PS_DXBC),
+                ("glass_show_ps.cso", GLASS_SHOW_PS_DXBC),
+            ] {
+                let mut ps: Option<ID3D11PixelShader> = None;
+                dev.CreatePixelShader(dxbc, None, Some(&mut ps))
+                    .unwrap_or_else(|e| panic!("{name} rejected by D3D11: {e}"));
+                assert!(ps.is_some(), "{name} returned null shader");
+            }
+        }
     }
 }

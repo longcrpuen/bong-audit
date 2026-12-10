@@ -571,6 +571,33 @@ pub fn row_pill_fill_for_theme(
     row_pill_fill_for_theme_with_look(theme, theme.classic.row_look, is_current, hover_t)
 }
 
+/// Last frame the playing bars were drawn on (frame pacing reads it).
+pub fn equalizer_id() -> Id {
+    Id::new("equalizer_frame")
+}
+
+/// Whether the playing bars were on screen last frame.
+pub fn equalizer_shown(ctx: &egui::Context) -> bool {
+    let now = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<u64>(equalizer_id()))
+        .is_some_and(|f| f + 1 >= now)
+}
+
+fn mark_equalizer_shown(ctx: &egui::Context) {
+    let now = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(equalizer_id(), now));
+}
+
+pub fn skeleton_id() -> Id {
+    Id::new("skeleton_frame")
+}
+
+pub fn skeleton_shown(ctx: &egui::Context) -> bool {
+    let now = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<u64>(skeleton_id()))
+        .is_some_and(|f| f + 1 >= now)
+}
+
 /// Paints `ytm-rs` 1:1 row thumbnail overlay.
 pub(crate) fn paint_row_thumb_overlay(
     ui: &Ui,
@@ -589,7 +616,10 @@ pub(crate) fn paint_row_thumb_overlay(
             Color32::from_rgba_unmultiplied(0, 0, 0, 115).gamma_multiply(opacity),
         );
         let eq_rect = art_rect.shrink(10.0);
-        icons::paint_equalizer_bars(ui, eq_id, eq_rect, is_playing);
+        if ui.is_rect_visible(eq_rect) && opacity > 0.001 {
+            mark_equalizer_shown(ui.ctx());
+            icons::paint_equalizer_bars(ui, eq_id, eq_rect, is_playing);
+        }
     } else if hovered {
         ui.painter().rect_filled(
             art_rect,
@@ -1301,7 +1331,10 @@ pub fn render_square_track_card_ex(
                 ui.painter()
                     .rect_filled(art_rect, art_corner, unorm_black(0.47));
                 let eq_rect = Rect::from_center_size(art_rect.center(), vec2(32.0, 28.0));
-                icons::paint_equalizer_bars(ui, base_id.with("eq"), eq_rect, is_playing);
+                if ui.is_rect_visible(eq_rect) && ui.opacity() > 0.001 {
+                    mark_equalizer_shown(ui.ctx());
+                    icons::paint_equalizer_bars(ui, base_id.with("eq"), eq_rect, is_playing);
+                }
             } else if h > 0.004 {
                 ui.painter().rect_filled(
                     art_rect,
@@ -1667,7 +1700,11 @@ fn pulse_tonal_color(ui: &Ui, theme: &BongTheme, phase_shift: f32, soft: bool) -
 }
 
 fn schedule_loading_shimmer(ui: &Ui) {
-    ui.ctx().request_repaint_after(SKELETON_REPAINT_INTERVAL);
+    if ui.is_rect_visible(ui.max_rect()) && ui.opacity() > 0.001 {
+        let now = ui.ctx().cumulative_pass_nr();
+        ui.ctx().data_mut(|d| d.insert_temp(skeleton_id(), now));
+        ui.ctx().request_repaint_after(SKELETON_REPAINT_INTERVAL);
+    }
 }
 
 pub fn render_skeleton_square_card_shelf(
@@ -2404,5 +2441,89 @@ mod tests {
             egui::Shape::Circle(c) => (c.radius - 16.0).abs() < 0.2 && c.fill == Color32::WHITE,
             _ => false,
         }));
+    }
+
+    #[test]
+    fn equalizer_shown_gates_repaints_only_while_equalizer_is_visible_on_screen() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0));
+
+        // Frame 0: nothing active -> equalizer_shown is false.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |_ui| {});
+            },
+        );
+        assert!(!equalizer_shown(&ctx));
+
+        // Frame 1: active playing row visible on screen -> equalizer_shown is true and schedules ~12 Hz.
+        let vis_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let art = Rect::from_min_size(pos2(20.0, 20.0), vec2(40.0, 40.0));
+                    paint_row_thumb_overlay(
+                        ui,
+                        Id::new("vis_eq"),
+                        art,
+                        CornerRadius::same(6),
+                        true,
+                        true,
+                        false,
+                    );
+                });
+            },
+        );
+        assert!(equalizer_shown(&ctx));
+        assert!(
+            vis_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                <= Duration::from_millis(100)
+        );
+
+        // Frames 2..4: equalizer scrolled outside clip_rect -> zero 12 Hz repaints and equalizer_shown clears.
+        let mut clipped_out = egui::FullOutput::default();
+        for step in 2..=4 {
+            clipped_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(f64::from(step) * 0.2),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_clip_rect(Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0)));
+                        let offscreen_art =
+                            Rect::from_min_size(pos2(260.0, 260.0), vec2(40.0, 40.0));
+                        paint_row_thumb_overlay(
+                            ui,
+                            Id::new("vis_eq"),
+                            offscreen_art,
+                            CornerRadius::same(6),
+                            true,
+                            true,
+                            false,
+                        );
+                    });
+                },
+            );
+        }
+        assert!(
+            !equalizer_shown(&ctx),
+            "clipped-out equalizer must not mark equalizer_shown"
+        );
+        assert_eq!(
+            clipped_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX,
+            "off-screen equalizer must request zero repaints"
+        );
     }
 }

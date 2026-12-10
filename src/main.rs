@@ -92,20 +92,185 @@ struct ShellRuntime {
     app: app::BongApp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VisibilityTransition {
+    Visible,
+    BecameHidden,
+    StillHidden,
+    Restored,
+}
+
+pub(crate) fn compute_is_hidden(
+    window_occluded: bool,
+    is_minimized: bool,
+    is_visible: bool,
+) -> bool {
+    window_occluded || is_minimized || !is_visible
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VisibilityGate {
+    pub window_occluded: bool,
+    pub is_hidden: bool,
+}
+
+impl VisibilityGate {
+    pub fn update(
+        &mut self,
+        window_occluded: bool,
+        is_minimized: bool,
+        is_visible: bool,
+    ) -> VisibilityTransition {
+        self.window_occluded = window_occluded;
+        let now_hidden = compute_is_hidden(window_occluded, is_minimized, is_visible);
+        let prev = self.is_hidden;
+        self.is_hidden = now_hidden;
+        match (prev, now_hidden) {
+            (false, true) => VisibilityTransition::BecameHidden,
+            (true, false) => VisibilityTransition::Restored,
+            (true, true) => VisibilityTransition::StillHidden,
+            (false, false) => VisibilityTransition::Visible,
+        }
+    }
+
+    fn sync_window(&mut self, window: &Window) -> VisibilityTransition {
+        let minimized = window.is_minimized().unwrap_or(false);
+        let visible = window.is_visible().unwrap_or(true);
+        self.update(self.window_occluded, minimized, visible)
+    }
+}
+
+/// Frame-pacing guard mirroring `ytm-rs` `ui/pace.rs`: holds redraws to the monitor refresh
+/// rate (`0.9 / hz`) so graphics drivers with VSync forced Off cannot spin uncapped FPS on
+/// high-rate pointer moves.
+struct FramePacer {
+    last_frame_start: Option<Instant>,
+    gap: Option<Duration>,
+    gap_checked: Instant,
+    override_hz: Option<f64>,
+    log_fps: bool,
+    window_start: Instant,
+    frames: u32,
+    worst: Duration,
+}
+
+impl FramePacer {
+    fn new(now: Instant) -> Self {
+        let override_hz = std::env::var("BONG_FPS")
+            .or_else(|_| std::env::var("YTM_FPS"))
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|&hz| hz > 1.0);
+        let log_fps =
+            std::env::var_os("BONG_FPS_LOG").is_some() || std::env::var_os("YTM_FPS_LOG").is_some();
+        Self {
+            last_frame_start: None,
+            gap: Self::compute_gap(None, override_hz),
+            gap_checked: now.checked_sub(Duration::from_secs(2)).unwrap_or(now),
+            override_hz,
+            log_fps,
+            window_start: now,
+            frames: 0,
+            worst: Duration::ZERO,
+        }
+    }
+
+    fn compute_gap(monitor_hz: Option<f64>, override_hz: Option<f64>) -> Option<Duration> {
+        match override_hz {
+            Some(hz) if hz > 1.0 => Some(Duration::from_secs_f64(1.0 / hz)),
+            _ => monitor_hz
+                .filter(|&hz| hz >= 10.0)
+                .map(|hz| Duration::from_secs_f64(0.9 / hz)),
+        }
+    }
+
+    fn refresh_from_window(&mut self, window: &Window, now: Instant) {
+        if now.saturating_duration_since(self.gap_checked) >= Duration::from_secs(1) {
+            let monitor_hz = window
+                .current_monitor()
+                .and_then(|m| m.refresh_rate_millihertz())
+                .filter(|&mhz| mhz >= 10_000)
+                .map(|mhz| f64::from(mhz) / 1000.0);
+            self.gap = Self::compute_gap(monitor_hz, self.override_hz);
+            self.gap_checked = now;
+        }
+    }
+
+    fn remaining_gap(&self, now: Instant) -> Option<Duration> {
+        let (last, gap) = (self.last_frame_start?, self.gap?);
+        let next = last + gap;
+        (next > now).then(|| next - now)
+    }
+
+    fn mark_frame_start(&mut self, now: Instant) -> Instant {
+        if let Some(prev) = self.last_frame_start {
+            self.worst = self.worst.max(now.saturating_duration_since(prev));
+        }
+        self.last_frame_start = Some(now);
+        self.frames += 1;
+        let span = now.saturating_duration_since(self.window_start).as_secs_f64();
+        if span >= 5.0 {
+            if self.log_fps {
+                tracing::info!(
+                    "fps {:.1}, longest frame {} ms",
+                    f64::from(self.frames) / span,
+                    self.worst.as_millis()
+                );
+            }
+            self.window_start = now;
+            self.frames = 0;
+            self.worst = Duration::ZERO;
+        }
+        now
+    }
+}
+
 struct BongShellApp {
     pending: Option<InitDeps>,
     runtime: Option<ShellRuntime>,
     next_repaint_at: Option<Instant>,
     trimmed_for_idle: bool,
+    vis_gate: VisibilityGate,
+    pending_resize: Option<(u32, u32)>,
+    force_immediate_redraw: bool,
+    pacer: FramePacer,
 }
 
 impl BongShellApp {
-    fn schedule_repaint(&mut self, delay: Duration) {
-        let target = Instant::now() + delay;
+    fn schedule_repaint_at(&mut self, target: Instant) {
+        if self.vis_gate.is_hidden {
+            self.next_repaint_at = None;
+            return;
+        }
         self.next_repaint_at = Some(match self.next_repaint_at {
             Some(prev) => prev.min(target),
             None => target,
         });
+    }
+
+    fn schedule_repaint(&mut self, delay: Duration) {
+        self.schedule_repaint_at(Instant::now() + delay);
+    }
+
+    fn schedule_repaint_from(&mut self, began: Instant, delay: Duration) {
+        self.schedule_repaint_at(began + delay);
+    }
+
+    fn request_paced_redraw(&mut self) {
+        if self.vis_gate.is_hidden {
+            self.next_repaint_at = None;
+            return;
+        }
+        let Some(ref mut rt) = self.runtime else {
+            return;
+        };
+        let now = Instant::now();
+        self.pacer.refresh_from_window(&rt.window, now);
+        if let Some(wait) = self.pacer.remaining_gap(now) {
+            self.schedule_repaint_at(now + wait);
+        } else {
+            rt.window.request_redraw();
+        }
     }
 }
 
@@ -230,6 +395,8 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         );
 
         window.set_visible(true);
+        self.vis_gate = VisibilityGate::default();
+        self.force_immediate_redraw = true;
         window.request_redraw();
 
         self.runtime = Some(ShellRuntime {
@@ -244,16 +411,20 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
-        let Some(ref rt) = self.runtime else {
+        if self.runtime.is_none() {
             return;
-        };
+        }
+        if self.vis_gate.is_hidden {
+            self.next_repaint_at = None;
+            return;
+        }
         match event {
             UserEvent::RequestRepaint => {
-                rt.window.request_redraw();
+                self.request_paced_redraw();
             }
             UserEvent::RequestRepaintAfter(delay) => {
                 if delay.is_zero() {
-                    rt.window.request_redraw();
+                    self.request_paced_redraw();
                 } else {
                     self.schedule_repaint(delay);
                 }
@@ -274,48 +445,93 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             return;
         }
 
-        let resp = rt.egui_state.on_window_event(&rt.window, &event);
-        if resp.repaint && !matches!(event, WindowEvent::RedrawRequested) {
-            rt.window.request_redraw();
+        if matches!(event, WindowEvent::CloseRequested) {
+            event_loop.exit();
+            return;
+        }
+        if let WindowEvent::Occluded(occluded) = event {
+            self.vis_gate.window_occluded = occluded;
+        }
+        if let WindowEvent::Resized(new_size) = event {
+            self.pending_resize = Some((new_size.width, new_size.height));
         }
 
-        match event {
-            WindowEvent::CloseRequested => {
-                event_loop.exit();
-            }
-            WindowEvent::Resized(new_size) => {
+        let transition = self.vis_gate.sync_window(&rt.window);
+        let minimized = rt.window.is_minimized().unwrap_or(false);
+        let visible = rt.window.is_visible().unwrap_or(true);
+        rt.app
+            .set_window_visibility(!self.vis_gate.window_occluded && visible, minimized);
+
+        match transition {
+            VisibilityTransition::BecameHidden | VisibilityTransition::StillHidden => {
+                self.next_repaint_at = None;
                 #[cfg(windows)]
-                if let Err(err) = rt.renderer.resize(new_size.width, new_size.height) {
-                    tracing::warn!("D3D11 resize failed: {err}");
+                rt.renderer.set_hidden(true);
+                return;
+            }
+            VisibilityTransition::Restored => {
+                #[cfg(windows)]
+                rt.renderer.set_hidden(false);
+                if let Some((w, h)) = self.pending_resize.take() {
+                    #[cfg(windows)]
+                    if let Err(err) = rt.renderer.resize(w, h) {
+                        tracing::warn!("D3D11 resize on restore failed: {err}");
+                    }
                 }
+                self.next_repaint_at = None;
+                self.force_immediate_redraw = true;
+                rt.window.request_redraw();
+                if matches!(event, WindowEvent::Occluded(false)) {
+                    return;
+                }
+            }
+            VisibilityTransition::Visible => {}
+        }
+
+        let resp = rt.egui_state.on_window_event(&rt.window, &event);
+        let mut need_paced_redraw =
+            resp.repaint && !matches!(event, WindowEvent::RedrawRequested);
+
+        match event {
+            WindowEvent::Resized(_) => {
+                if let Some((w, h)) = self.pending_resize.take() {
+                    #[cfg(windows)]
+                    if let Err(err) = rt.renderer.resize(w, h) {
+                        tracing::warn!("D3D11 resize failed: {err}");
+                    }
+                }
+                self.force_immediate_redraw = true;
+                need_paced_redraw = false;
                 rt.window.request_redraw();
             }
             WindowEvent::ScaleFactorChanged { .. } => {
+                self.force_immediate_redraw = true;
+                need_paced_redraw = false;
                 rt.window.request_redraw();
             }
-            WindowEvent::Occluded(occluded) => {
-                let minimized = rt.window.is_minimized().unwrap_or(false);
-                rt.app.set_window_visibility(!occluded, minimized);
-                if occluded || minimized {
-                    self.next_repaint_at = None;
-                } else {
-                    rt.window.request_redraw();
-                }
-            }
             WindowEvent::RedrawRequested => {
+                need_paced_redraw = false;
                 self.next_repaint_at = None;
                 let size = rt.window.inner_size();
-                let minimized = rt.window.is_minimized().unwrap_or(false);
-                if minimized || size.width == 0 || size.height == 0 {
-                    rt.app.set_window_visibility(false, minimized);
+                if self.vis_gate.is_hidden || size.width == 0 || size.height == 0 {
                     return;
                 }
-                rt.app.set_window_visibility(true, false);
+                let now = Instant::now();
+                self.pacer.refresh_from_window(&rt.window, now);
+                if !self.force_immediate_redraw {
+                    if let Some(wait) = self.pacer.remaining_gap(now) {
+                        self.schedule_repaint_at(now + wait);
+                        return;
+                    }
+                }
+                self.force_immediate_redraw = false;
+                let frame_start = self.pacer.mark_frame_start(now);
+
                 self.trimmed_for_idle = false;
                 let mut raw_input = rt.egui_state.take_egui_input(&rt.window);
                 let glide_active = rt.wheel_glide.filter_with_mode(
                     &mut raw_input.events,
-                    Instant::now(),
+                    frame_start,
                     rt.app.smooth_scroll(),
                 );
                 let is_maximized = rt.window.is_maximized();
@@ -340,7 +556,22 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     return;
                 }
                 if win_actions.minimize {
+                    #[cfg(windows)]
+                    if let Err(err) = rt.renderer.apply_textures_delta(&full_output.textures_delta)
+                    {
+                        tracing::warn!("D3D11 texture upload before minimize failed: {err}");
+                    }
                     rt.window.set_minimized(true);
+                    self.vis_gate.update(
+                        self.vis_gate.window_occluded,
+                        true,
+                        rt.window.is_visible().unwrap_or(true),
+                    );
+                    rt.app.set_window_visibility(false, true);
+                    #[cfg(windows)]
+                    rt.renderer.set_hidden(true);
+                    self.next_repaint_at = None;
+                    return;
                 }
                 if win_actions.toggle_fullscreen {
                     let next_fs = if is_fullscreen {
@@ -368,30 +599,62 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     ppp,
                     &clipped,
                     &full_output.textures_delta,
-                    rt.app.scene_generation(),
                 ) {
                     tracing::warn!("D3D11 render failed: {err}");
                 }
 
                 if (glide_active && !tab_changed) || rt.app.has_active_animation() {
-                    self.schedule_repaint(Duration::from_millis(16));
+                    self.schedule_repaint_from(frame_start, Duration::from_millis(16));
                 } else if let Some(delay) = app_repaint {
-                    self.schedule_repaint(delay);
+                    self.schedule_repaint_from(frame_start, delay);
                 }
                 if let Some(vp) = full_output.viewport_output.get(&egui::ViewportId::ROOT) {
                     if !vp.repaint_delay.is_zero() && vp.repaint_delay < Duration::from_secs(2) {
-                        self.schedule_repaint(vp.repaint_delay);
+                        self.schedule_repaint_from(frame_start, vp.repaint_delay);
                     }
                 }
             }
             _ => {}
         }
+
+        if need_paced_redraw {
+            self.request_paced_redraw();
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(ref rt) = self.runtime else {
+        let Some(ref mut rt) = self.runtime else {
             return;
         };
+        let transition = self.vis_gate.sync_window(&rt.window);
+        if transition == VisibilityTransition::Restored {
+            #[cfg(windows)]
+            rt.renderer.set_hidden(false);
+            if let Some((w, h)) = self.pending_resize.take() {
+                #[cfg(windows)]
+                if let Err(err) = rt.renderer.resize(w, h) {
+                    tracing::warn!("D3D11 resize on restore failed: {err}");
+                }
+            }
+            self.next_repaint_at = None;
+            self.force_immediate_redraw = true;
+            rt.window.request_redraw();
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+        if self.vis_gate.is_hidden {
+            self.next_repaint_at = None;
+            #[cfg(windows)]
+            rt.renderer.set_hidden(true);
+            if !self.trimmed_for_idle {
+                #[cfg(windows)]
+                rt.renderer.trim();
+                self.trimmed_for_idle = true;
+            }
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+
         if let Some(deadline) = self.next_repaint_at {
             if Instant::now() >= deadline {
                 self.next_repaint_at = None;
@@ -497,9 +760,118 @@ fn main() {
         runtime: None,
         next_repaint_at: None,
         trimmed_for_idle: false,
+        vis_gate: VisibilityGate::default(),
+        pending_resize: None,
+        force_immediate_redraw: false,
+        pacer: FramePacer::new(Instant::now()),
     };
 
     if let Err(err) = event_loop.run_app(&mut shell) {
         tracing::error!("winit event loop exited with error: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visibility_gate_halts_while_occluded_or_minimized_and_wakes_on_restore() {
+        let mut gate = VisibilityGate::default();
+        assert!(!gate.is_hidden);
+        assert_eq!(gate.update(false, false, true), VisibilityTransition::Visible);
+
+        // Fullscreen game occludes window -> BecameHidden.
+        assert_eq!(
+            gate.update(true, false, true),
+            VisibilityTransition::BecameHidden
+        );
+        assert!(gate.is_hidden);
+        assert_eq!(
+            gate.update(true, false, true),
+            VisibilityTransition::StillHidden
+        );
+
+        // Minimized while occluded stays hidden; un-occluding while still minimized must NOT wake early.
+        assert_eq!(
+            gate.update(true, true, true),
+            VisibilityTransition::StillHidden
+        );
+        assert_eq!(
+            gate.update(false, true, true),
+            VisibilityTransition::StillHidden
+        );
+        assert!(gate.is_hidden);
+
+        // Restoring window transitions true -> false once (`Restored`).
+        assert_eq!(
+            gate.update(false, false, true),
+            VisibilityTransition::Restored
+        );
+        assert!(!gate.is_hidden);
+
+        // Explicit window hide (`!is_visible`) also halts and wakes on show.
+        assert_eq!(
+            gate.update(false, false, false),
+            VisibilityTransition::BecameHidden
+        );
+        assert!(gate.is_hidden);
+        assert_eq!(
+            gate.update(false, false, true),
+            VisibilityTransition::Restored
+        );
+
+        // Shell repaint timer scheduling is 100% suppressed while hidden.
+        let now = Instant::now();
+        let mut shell = BongShellApp {
+            pending: None,
+            runtime: None,
+            next_repaint_at: None,
+            trimmed_for_idle: false,
+            vis_gate: VisibilityGate {
+                window_occluded: true,
+                is_hidden: true,
+            },
+            pending_resize: None,
+            force_immediate_redraw: false,
+            pacer: FramePacer::new(now),
+        };
+        shell.schedule_repaint(Duration::from_millis(16));
+        assert_eq!(
+            shell.next_repaint_at, None,
+            "hidden window must suppress all timed WaitUntil wakeups"
+        );
+
+        assert_eq!(
+            shell.vis_gate.update(false, false, true),
+            VisibilityTransition::Restored
+        );
+        shell.schedule_repaint_at(now + Duration::from_millis(500));
+        assert_eq!(shell.next_repaint_at, Some(now + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn frame_pacer_caps_pointer_floods_to_monitor_refresh_without_blocking_vsync() {
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new(t0);
+        pacer.gap = FramePacer::compute_gap(Some(60.0), None);
+        assert_eq!(pacer.gap, Some(Duration::from_millis(15)));
+        assert_eq!(FramePacer::compute_gap(None, None), None);
+        assert_eq!(
+            FramePacer::compute_gap(Some(60.0), Some(100.0)),
+            Some(Duration::from_millis(10))
+        );
+
+        // First frame runs immediately.
+        assert_eq!(pacer.remaining_gap(t0), None);
+        pacer.mark_frame_start(t0);
+
+        // 1000 Hz mouse move 1 ms later with VSync forced Off -> held back for 14 ms.
+        assert_eq!(
+            pacer.remaining_gap(t0 + Duration::from_millis(1)),
+            Some(Duration::from_millis(14))
+        );
+        // Working 60 Hz VSync completes at 16.67 ms -> zero extra wait.
+        assert_eq!(pacer.remaining_gap(t0 + Duration::from_micros(16_667)), None);
     }
 }
