@@ -347,6 +347,10 @@ impl PresetId {
                     contrast: 1.0,
                 }),
                 bar_np_no_edge: true,
+                bar_border: true,
+                top_bar_solid: true,
+                search_alpha: Some(0.10),
+                search_radius: 6,
                 menu_color: Some(Color32::from_rgb(0x10, 0x10, 0x10)),
                 page_bg: PageBg::Solid,
                 title_align: TitleAlign::Center,
@@ -359,6 +363,7 @@ impl PresetId {
                 nav_style: NavStyle::Inverse,
                 nav_radius: 6,
                 cover_radius: 6,
+                card_radius: 6,
                 thumb_radius: 6,
                 row_radius: 6,
                 cover_controls: true,
@@ -381,7 +386,7 @@ impl PresetId {
                     ..CardLook::BASE
                 },
                 nav_item: NavItemLook {
-                    hover_alpha: 0.08,
+                    hover_alpha: 0.10,
                     slide_px: 4.0,
                 },
                 controls: ControlsLook {
@@ -1210,6 +1215,15 @@ mod tests {
         assert_eq!(bytm.controls.play_hover_scale, 1.10);
         assert_eq!(bytm.controls.cover_play_hover, 1.20);
         assert_eq!(bytm.queue_look.side_pad, 12.0);
+        assert!(bytm.top_bar_solid);
+        assert!(bytm.top_bar_glass.is_none() && bytm.top_bar_band.is_none());
+        assert_eq!(bytm.solid_dark, Color32::from_rgb(3, 3, 3));
+        assert_eq!(bytm.solid_dark.a(), 255);
+        assert_eq!((bytm.search_radius, bytm.search_alpha), (6, Some(0.10)));
+        assert!(bytm.bar_border);
+        assert_eq!((bytm.bar_radius, bytm.card_radius, bytm.row_look.radius), (6, 6, 6));
+        assert_eq!(bytm.nav_item.hover_alpha, 0.10);
+        assert_eq!(bytm.card_fill, 0.0);
         assert_eq!(bytm.accent, AccentMode::Fixed(Color32::WHITE));
         assert_eq!(bytm.font, UiFontFamily::Inter);
 

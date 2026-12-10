@@ -390,6 +390,6 @@ mod tests {
             })
             .expect("search bar pill rect");
         assert_eq!(pill.stroke, Stroke::NONE);
-        assert_eq!(pill.fill, unorm_white(0.08));
+        assert_eq!(pill.fill, unorm_white(0.10));
     }
 }
