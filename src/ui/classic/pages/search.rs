@@ -3,21 +3,22 @@ use std::collections::HashSet;
 use bong::audio::AudioState;
 use bong::models::{ArtistSummary, PlaylistSummary, Track};
 use egui::{
-    Align, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect, RichText, Sense, Stroke,
-    UiBuilder, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect, RichText, Sense,
+    Stroke, StrokeKind, UiBuilder, pos2, vec2,
 };
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::arrive;
 use crate::ui::classic::icons::{self, HeartAction};
+use crate::ui::classic::preset::CardPlayStyle;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
-    clickable_artist_label, empty_box, format_compact_count, paint_artwork_play_overlay,
-    paint_artwork_thumb, paint_avatar, render_card_shelf, render_error_banner, render_shelf_header,
-    render_skeleton_track_rows, render_skeleton_unified_search, render_track_context_menu_button,
-    render_track_rows_slice, reset_vertical_scroll_state,
+    clickable_artist_label, empty_box, format_compact_count, paint_artwork_thumb,
+    paint_artwork_thumb_at, paint_avatar, render_card_shelf, render_error_banner,
+    render_shelf_header, render_skeleton_track_rows, render_skeleton_unified_search,
+    render_track_context_menu_button, render_track_rows_slice, reset_vertical_scroll_state,
 };
-use crate::ui::color::unorm_ink;
+use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink};
 use crate::ui::state::{NavDestination, SearchDetailView, SearchState, ViewsActions, format_duration_ms};
 
 #[allow(clippy::too_many_arguments)]
@@ -311,8 +312,17 @@ fn render_top_result_section(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let bg = if is_active || pointer_in {
+    let h = anim_bool_timed(
+        ui.ctx(),
+        card_resp.id.with("hov"),
+        pointer_in,
+        theme.scaled_anim_secs(0.15),
+    );
+    let card_look = theme.classic.card_look;
+    let bg = if is_active {
         unorm_ink(theme.is_light, 0.08)
+    } else if h > 0.004 && card_look.hover_bg_alpha > 0.001 {
+        unorm_ink(theme.is_light, card_look.hover_bg_alpha * h)
     } else {
         theme.panel_fill(theme.surface_container)
     };
@@ -328,22 +338,90 @@ fn render_top_result_section(
             .layout(Layout::top_down(Align::Min)),
         |ui| {
             ui.set_max_width(inner.width());
-            let art_rect = paint_artwork_thumb(
+            let art_corner = CornerRadius::same(14);
+            let (art_slot, _) = ui.allocate_exact_size(vec2(88.0, 88.0), Sense::empty());
+            let scale_grow = (card_look.hover_scale - 1.0).max(0.0) * h;
+            let art_rect = if scale_grow > 0.0005 {
+                art_slot.expand(art_slot.width() * scale_grow * 0.5)
+            } else {
+                art_slot
+            };
+            if h > 0.004 {
+                if let Some([dy, blur, alpha]) = card_look.hover_shadow {
+                    ui.painter().add(
+                        egui::epaint::Shadow {
+                            offset: [0, (dy * h).round() as i8],
+                            blur: (blur * h).round().min(255.0) as u8,
+                            spread: 0,
+                            color: unorm_black(alpha * h),
+                        }
+                        .as_shape(art_rect, art_corner),
+                    );
+                }
+            }
+            let z = (card_look.image_zoom * 0.5 * h).clamp(0.0, 0.25);
+            let uv = Rect::from_min_max(pos2(z, z), pos2(1.0 - z, 1.0 - z));
+            paint_artwork_thumb_at(
                 ui,
                 artwork,
                 top.artwork_url.as_deref(),
                 top.title.chars().next(),
-                vec2(88.0, 88.0),
-                CornerRadius::same(14),
+                art_rect,
+                art_corner,
                 theme,
+                uv,
             );
-            if pointer_in || is_active {
-                paint_artwork_play_overlay(
-                    ui.painter(),
+            if h > 0.004 && card_look.image_outline > 0.001 {
+                ui.painter().rect_stroke(
                     art_rect,
-                    CornerRadius::same(14),
-                    18.0,
+                    art_corner,
+                    Stroke::new(1.0_f32, unorm_ink(theme.is_light, card_look.image_outline * h)),
+                    StrokeKind::Inside,
                 );
+            }
+            let overlay_t = if is_active { 1.0 } else { h };
+            if overlay_t > 0.004 {
+                ui.painter().rect_filled(
+                    art_rect,
+                    art_corner,
+                    unorm_black(card_look.image_dim * overlay_t),
+                );
+                match card_look.play_style {
+                    CardPlayStyle::BareCenter => {
+                        icons::paint_play_icon(
+                            ui.painter(),
+                            art_rect.center(),
+                            20.0,
+                            Color32::WHITE.gamma_multiply(overlay_t),
+                        );
+                    }
+                    CardPlayStyle::CircleWhiteBlack => {
+                        ui.painter().circle_filled(
+                            art_rect.center(),
+                            17.0,
+                            Color32::WHITE.gamma_multiply(overlay_t),
+                        );
+                        icons::paint_play_icon(
+                            ui.painter(),
+                            art_rect.center(),
+                            15.0,
+                            Color32::BLACK.gamma_multiply(overlay_t),
+                        );
+                    }
+                    CardPlayStyle::PrimaryFab => {
+                        ui.painter().circle_filled(
+                            art_rect.center(),
+                            17.0,
+                            theme.primary.gamma_multiply(overlay_t),
+                        );
+                        icons::paint_play_icon(
+                            ui.painter(),
+                            art_rect.center(),
+                            15.0,
+                            theme.on_primary.gamma_multiply(overlay_t),
+                        );
+                    }
+                }
             }
 
             ui.add_space(10.0);
@@ -493,10 +571,19 @@ fn render_artists_shelf(
                                 card_resp.hovered() || ui.rect_contains_pointer(card_rect);
                             if pointer_in {
                                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            let h = anim_bool_timed(
+                                ui.ctx(),
+                                card_resp.id.with("hov"),
+                                pointer_in,
+                                theme.scaled_anim_secs(0.15),
+                            );
+                            let card_look = theme.classic.card_look;
+                            if h > 0.004 && card_look.hover_bg_alpha > 0.001 {
                                 ui.painter().rect_filled(
                                     card_rect,
                                     CornerRadius::same(16),
-                                    theme.surface_container,
+                                    unorm_ink(theme.is_light, card_look.hover_bg_alpha * h),
                                 );
                             }
 
@@ -579,10 +666,19 @@ fn render_playlists_shelf(
                                 card_resp.hovered() || ui.rect_contains_pointer(card_rect);
                             if pointer_in {
                                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            let h = anim_bool_timed(
+                                ui.ctx(),
+                                card_resp.id.with("hov"),
+                                pointer_in,
+                                theme.scaled_anim_secs(0.15),
+                            );
+                            let card_look = theme.classic.card_look;
+                            if h > 0.004 && card_look.hover_bg_alpha > 0.001 {
                                 ui.painter().rect_filled(
                                     card_rect,
                                     CornerRadius::same(16),
-                                    theme.surface_container,
+                                    unorm_ink(theme.is_light, card_look.hover_bg_alpha * h),
                                 );
                             }
 
@@ -593,15 +689,54 @@ fn render_playlists_shelf(
                                     .layout(Layout::top_down(Align::Min)),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.y = 3.0;
-                                    paint_artwork_thumb(
+                                    let art_corner = CornerRadius::same(theme.classic.cover_radius.min(16));
+                                    let (art_slot, _) = ui.allocate_exact_size(vec2(128.0, 128.0), Sense::empty());
+                                    let scale_grow = (card_look.hover_scale - 1.0).max(0.0) * h;
+                                    let art_rect = if scale_grow > 0.0005 {
+                                        art_slot.expand(art_slot.width() * scale_grow * 0.5)
+                                    } else {
+                                        art_slot
+                                    };
+                                    if h > 0.004 {
+                                        if let Some([dy, blur, alpha]) = card_look.hover_shadow {
+                                            ui.painter().add(
+                                                egui::epaint::Shadow {
+                                                    offset: [0, (dy * h).round() as i8],
+                                                    blur: (blur * h).round().min(255.0) as u8,
+                                                    spread: 0,
+                                                    color: unorm_black(alpha * h),
+                                                }
+                                                .as_shape(art_rect, art_corner),
+                                            );
+                                        }
+                                    }
+                                    let z = (card_look.image_zoom * 0.5 * h).clamp(0.0, 0.25);
+                                    let uv = Rect::from_min_max(pos2(z, z), pos2(1.0 - z, 1.0 - z));
+                                    paint_artwork_thumb_at(
                                         ui,
                                         artwork,
                                         pl.artwork_url.as_deref(),
                                         pl.title.chars().next(),
-                                        vec2(128.0, 128.0),
-                                        CornerRadius::same(12),
+                                        art_rect,
+                                        art_corner,
                                         theme,
+                                        uv,
                                     );
+                                    if h > 0.004 && card_look.image_outline > 0.001 {
+                                        ui.painter().rect_stroke(
+                                            art_rect,
+                                            art_corner,
+                                            Stroke::new(1.0_f32, unorm_ink(theme.is_light, card_look.image_outline * h)),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
+                                    if h > 0.004 {
+                                        ui.painter().rect_filled(
+                                            art_rect,
+                                            art_corner,
+                                            unorm_black(card_look.image_dim * h),
+                                        );
+                                    }
                                     ui.add_space(6.0);
                                     ui.add(
                                         egui::Label::new(

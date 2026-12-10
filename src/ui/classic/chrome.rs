@@ -274,6 +274,48 @@ pub fn render_floating_search_header(
                     handle_drag_response(&drag_right, actions);
                 }
             } else {
+                if theme.classic.top_bar_solid {
+                    let solid_fill = if theme.flat_bg {
+                        theme.flat_color.unwrap_or(theme.surface)
+                    } else {
+                        theme.surface
+                    };
+                    ui.painter()
+                        .rect_filled(header_rect, CornerRadius::ZERO, solid_fill);
+                    ui.painter().line_segment(
+                        [
+                            pos2(header_rect.left(), header_rect.bottom() - 0.5),
+                            pos2(header_rect.right(), header_rect.bottom() - 0.5),
+                        ],
+                        Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.06)),
+                    );
+                } else if theme.classic.top_bar_band.is_none() {
+                    if let Some(glass) = theme.classic.top_bar_glass {
+                        if theme.glass_on {
+                            paint_frosted_glass(ui.painter(), header_rect, 0.0, glass, 1.0);
+                        }
+                        let tint = if theme.is_light {
+                            unorm_tint(theme.surface, 0.72)
+                        } else {
+                            unorm_tint(Color32::from_rgb(0x0E, 0x0E, 0x12), 0.48)
+                        };
+                        ui.painter()
+                            .rect_filled(header_rect, CornerRadius::ZERO, tint);
+                        let hairline = if theme.is_light {
+                            unorm_ink(true, 0.06)
+                        } else {
+                            unorm_white(0.06)
+                        };
+                        ui.painter().line_segment(
+                            [
+                                pos2(header_rect.left(), header_rect.bottom() - 0.5),
+                                pos2(header_rect.right(), header_rect.bottom() - 0.5),
+                            ],
+                            Stroke::new(1.0_f32, hairline),
+                        );
+                    }
+                }
+
                 let reload_w = 34.0_f32;
                 let reload_gap = 8.0_f32;
                 let reload_span = reload_w + reload_gap;
@@ -949,7 +991,13 @@ fn render_nav_item_row(
     }
 
     let neutral_active = unorm_ink(theme.is_light, 0.09);
-    let neutral_hover = unorm_ink(theme.is_light, 0.06);
+    let nh = anim_bool_timed(
+        ui.ctx(),
+        resp.id.with("nh"),
+        resp.hovered() && !is_active,
+        theme.scaled_anim_secs(0.14),
+    );
+    let neutral_hover = unorm_ink(theme.is_light, theme.classic.nav_item.hover_alpha * nh);
 
     let radius = CornerRadius::same(theme.classic.nav_radius.min(10));
     let (ink, ink_fill) = if theme.is_light {
@@ -977,13 +1025,13 @@ fn render_nav_item_row(
                     .rect_filled(row_rect, radius, unorm_ink(theme.is_light, 0.075));
                 let bar = Rect::from_center_size(
                     pos2(row_rect.left() + 2.5, row_rect.center().y),
-                    vec2(3.0, 18.0),
+                    vec2(3.0, 16.0),
                 );
                 ui.painter()
                     .rect_filled(bar, CornerRadius::same(2), theme.primary);
             }
         }
-    } else if resp.hovered() {
+    } else if nh > 0.004 {
         ui.painter().rect_filled(row_rect, radius, neutral_hover);
     }
 
@@ -1000,8 +1048,13 @@ fn render_nav_item_row(
     } else {
         theme.on_surface_variant
     };
+    let slide_x = if label_alpha > 0.02 {
+        theme.classic.nav_item.slide_px * nh
+    } else {
+        0.0
+    };
     // inner_margin.left == 12.0, collapsed row_w == 40.0 -> row_rect.left() + 20.0 == 32.0 == rail_rect.center().x!
-    let icon_center = pos2(row_rect.left() + 20.0, row_rect.center().y);
+    let icon_center = pos2(row_rect.left() + 20.0 + slide_x, row_rect.center().y);
     draw_nav_icon(ui.painter(), dest, icon_center, fg);
 
     if label_alpha > 0.02 {
@@ -1012,7 +1065,7 @@ fn render_nav_item_row(
             theme.regular(14.0)
         };
         ui.painter().text(
-            pos2(row_rect.left() + 42.0, row_rect.center().y),
+            pos2(row_rect.left() + 42.0 + slide_x, row_rect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
             font,
@@ -1091,7 +1144,7 @@ pub fn paint_page_top_fade(
     theme: &BongTheme,
     page_scrolled: f32,
 ) {
-    if theme.classic.under_top {
+    if theme.classic.under_top || theme.classic.top_bar_solid {
         return;
     }
     let on = top_fade_alpha(page_scrolled);

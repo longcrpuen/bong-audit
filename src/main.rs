@@ -358,6 +358,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     ppp,
                     &clipped,
                     &full_output.textures_delta,
+                    rt.app.scene_generation(),
                 ) {
                     tracing::warn!("D3D11 render failed: {err}");
                 }

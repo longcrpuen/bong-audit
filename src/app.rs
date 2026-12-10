@@ -285,6 +285,10 @@ impl BongApp {
         self.shell.take_tab_changed()
     }
 
+    pub fn scene_generation(&self) -> u64 {
+        self.shell.classic().scene_generation
+    }
+
     fn refresh_liked(&mut self) {
         match self.db.list_liked_tracks() {
             Ok(tracks) => {
@@ -1855,32 +1859,69 @@ impl BongApp {
 
         let artist_loading = self.artist_page.as_ref().is_some_and(|p| p.is_loading);
         let classic = self.shell.classic();
-        let next_repaint = if classic.has_active_animation() {
-            Some(Duration::from_millis(16))
-        } else if classic.seek_latch.pending_key_seek.is_some() {
-            Some(Duration::from_millis(40))
-        } else if let Some(deb) = frame_out.debounce_repaint {
-            Some(deb.max(Duration::from_millis(20)))
-        } else if state.is_playing
-            || state.is_buffering
-            || state.is_crossfading
-            || state.active_voices > 0
-            || self.is_searching
-            || artist_loading
-            || self.home_recs_loading
-            || self.explore_state.loading_vibe.is_some()
-            || self.auto_vibe_loading
-            || classic.seek_latch.pending_seek.is_some()
-        {
-            Some(Duration::from_millis(55))
-        } else {
-            classic
-                .toast
-                .remaining(now)
-                .map(|rem| rem.min(Duration::from_secs(5)))
-        };
+        let next_repaint = compute_next_repaint(RepaintScheduleInput {
+            has_active_animation: classic.has_active_animation(),
+            bg_drift_active: classic.bg_drift_active,
+            pending_key_seek: classic.seek_latch.pending_key_seek.is_some(),
+            debounce_repaint: frame_out.debounce_repaint,
+            is_playing: state.is_playing,
+            is_buffering: state.is_buffering,
+            is_crossfading: state.is_crossfading,
+            is_searching: self.is_searching,
+            artist_loading,
+            home_recs_loading: self.home_recs_loading,
+            explore_loading: self.explore_state.loading_vibe.is_some(),
+            auto_vibe_loading: self.auto_vibe_loading,
+            pending_seek: classic.seek_latch.pending_seek.is_some(),
+            toast_remaining: classic.toast.remaining(now),
+        });
 
         (frame_out.win_actions, next_repaint)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RepaintScheduleInput {
+    pub has_active_animation: bool,
+    pub bg_drift_active: bool,
+    pub pending_key_seek: bool,
+    pub debounce_repaint: Option<Duration>,
+    pub is_playing: bool,
+    pub is_buffering: bool,
+    pub is_crossfading: bool,
+    pub is_searching: bool,
+    pub artist_loading: bool,
+    pub home_recs_loading: bool,
+    pub explore_loading: bool,
+    pub auto_vibe_loading: bool,
+    pub pending_seek: bool,
+    pub toast_remaining: Option<Duration>,
+}
+
+pub(crate) fn compute_next_repaint(input: RepaintScheduleInput) -> Option<Duration> {
+    if input.has_active_animation {
+        Some(Duration::from_millis(16))
+    } else if input.bg_drift_active {
+        Some(Duration::from_millis(33))
+    } else if input.pending_key_seek {
+        Some(Duration::from_millis(40))
+    } else if let Some(deb) = input.debounce_repaint {
+        Some(deb.max(Duration::from_millis(20)))
+    } else if input.is_playing
+        || input.is_buffering
+        || input.is_crossfading
+        || input.is_searching
+        || input.artist_loading
+        || input.home_recs_loading
+        || input.explore_loading
+        || input.auto_vibe_loading
+        || input.pending_seek
+    {
+        Some(Duration::from_millis(200))
+    } else {
+        input
+            .toast_remaining
+            .map(|rem| rem.min(Duration::from_secs(5)))
     }
 }
 
@@ -2157,26 +2198,22 @@ mod tests {
     }
 
     #[test]
-    fn loads_bundled_5_weight_fonts_for_inter_and_plus_jakarta_sans() {
-        for family in [UiFontFamily::Inter, UiFontFamily::PlusJakartaSans] {
+    fn loads_bundled_5_weight_fonts_for_inter_and_segoe_ui() {
+        for family in [UiFontFamily::Inter, UiFontFamily::SegoeUi] {
             let fonts = build_font_definitions(family, false);
-            let expected_data_count = match family {
-                UiFontFamily::Inter => 7,
-                UiFontFamily::PlusJakartaSans => 11,
-                UiFontFamily::SegoeUi => 7,
-            };
             let bundled: Vec<_> = fonts
                 .font_data
                 .iter()
-                .filter(|(k, _)| !k.starts_with("sys_"))
+                .filter(|(k, _)| !k.starts_with("sys_") && !k.starts_with("segoe_"))
                 .collect();
-            assert_eq!(bundled.len(), expected_data_count);
+            assert_eq!(bundled.len(), 7);
             assert!(!fonts.font_data.contains_key("Ubuntu-Light"));
             assert!(
-                bundled
-                    .iter()
-                    .all(|(_, data)| matches!(data.font, std::borrow::Cow::Borrowed(_))),
-                "Bundled fonts must use zero-copy Cow::Borrowed static data"
+                fonts
+                    .font_data
+                    .values()
+                    .all(|data| matches!(data.font, std::borrow::Cow::Borrowed(_))),
+                "All fonts (bundled + Win32 mapped) must use zero-copy Cow::Borrowed data"
             );
             for key in ["light", "regular", "medium", "semibold", "bold", "extrabold", "icons"] {
                 assert!(
@@ -2197,6 +2234,25 @@ mod tests {
                 .expect("monospace family");
             assert!(mono.contains(&"inter_regular".to_string()));
         }
+    }
+
+    #[test]
+    fn paused_idle_with_active_voices_sleeps_at_zero_hz() {
+        let idle = RepaintScheduleInput::default();
+        assert_eq!(compute_next_repaint(idle), None);
+
+        let playing = RepaintScheduleInput {
+            is_playing: true,
+            ..Default::default()
+        };
+        assert_eq!(compute_next_repaint(playing), Some(Duration::from_millis(200)));
+
+        let drift = RepaintScheduleInput {
+            bg_drift_active: true,
+            is_playing: true,
+            ..Default::default()
+        };
+        assert_eq!(compute_next_repaint(drift), Some(Duration::from_millis(33)));
     }
 
     #[test]

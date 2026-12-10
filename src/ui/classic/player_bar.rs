@@ -6,7 +6,7 @@ use bong::models::RepeatMode;
 use egui::epaint::PathShape;
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Order, Pos2, Rect,
-    RichText, Sense, Stroke, UiBuilder, pos2, vec2,
+    RichText, Sense, Stroke, UiBuilder, Vec2, pos2, vec2,
 };
 
 use crate::ui::artwork::ArtworkCache;
@@ -963,10 +963,18 @@ fn render_track_info_zone(
     };
     let title_galley = ui.painter().layout_job(title_job);
 
+    let artist_base = if state.active_track.is_some() || state.loading_track.is_some() {
+        theme
+            .classic
+            .artist_alpha
+            .map_or(theme.on_surface_variant, |a| theme.on_surface.gamma_multiply(a))
+    } else {
+        theme.on_surface_variant
+    };
     let mut sub_job = egui::text::LayoutJob::simple_singleline(
         sub_text.to_owned(),
         theme.body_font(sub_font_sz),
-        theme.on_surface_variant,
+        artist_base,
     );
     sub_job.wrap = egui::text::TextWrapping {
         max_width: max_text_w,
@@ -1004,7 +1012,7 @@ fn render_track_info_zone(
         let artist_fg = if artist_hovered {
             theme.on_surface
         } else {
-            theme.on_surface_variant
+            artist_base
         };
         ui.painter().galley(
             pos2(artist_rect.left(), artist_rect.center().y - sub_sz.y * 0.5),
@@ -1117,23 +1125,27 @@ fn render_track_info_zone(
                                 let item_hov = item_resp.hovered();
                                 if item_hov {
                                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                let mh = anim_bool_timed(
+                                    ui.ctx(),
+                                    item_resp.id.with("mh"),
+                                    item_hov,
+                                    theme.scaled_anim_secs(0.12),
+                                );
+                                if mh > 0.004 {
                                     ui.painter().rect_filled(
                                         item_rect,
                                         CornerRadius::same(8),
-                                        theme.secondary_container,
+                                        unorm_ink(theme.is_light, theme.classic.menu_look.hover_alpha * mh),
                                     );
                                 }
-                                let fg = if item_hov {
-                                    theme.on_secondary_container
-                                } else {
-                                    theme.on_surface
-                                };
+                                let slide = theme.classic.menu_look.item_slide * mh;
                                 ui.painter().text(
-                                    pos2(item_rect.left() + 10.0, item_rect.center().y),
+                                    pos2(item_rect.left() + 10.0 + slide, item_rect.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     *label,
                                     theme.medium(13.0),
-                                    fg,
+                                    theme.on_surface,
                                 );
                                 if item_resp.clicked() {
                                     match idx {
@@ -1187,6 +1199,35 @@ fn paint_mini_disc(painter: &egui::Painter, c: Pos2, r: f32, angle: f32) {
     painter.circle_filled(c, r * 0.06, Color32::from_rgb(0x12, 0x12, 0x14));
 }
 
+fn scaled_control_icon_button(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    id_salt: &str,
+    size: Vec2,
+    hover_bg: Color32,
+    tooltip: &str,
+    paint_icon: impl FnOnce(&egui::Painter, Pos2, bool, f32),
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let bh = anim_bool_timed(
+        ui.ctx(),
+        ui.make_persistent_id(id_salt).with("h"),
+        hovered,
+        theme.scaled_anim_secs(0.13),
+    );
+    if bh > 0.004 {
+        ui.painter()
+            .circle_filled(rect.center(), size.x.min(size.y) * 0.5, hover_bg.gamma_multiply(bh));
+    }
+    let scale = 1.0 + (theme.classic.controls.hover_scale - 1.0) * bh;
+    paint_icon(ui.painter(), rect.center(), hovered, scale);
+    resp.on_hover_text(tooltip)
+}
+
 fn render_transport_zone(
     ui: &mut egui::Ui,
     theme: &BongTheme,
@@ -1196,7 +1237,7 @@ fn render_transport_zone(
     actions: &mut PlayerBarActions,
 ) {
     let hover_pill = unorm_ink(theme.is_light, 0.09);
-    let active_fg = if theme.accent_controls {
+    let active_fg = if theme.accent_controls || theme.classic.accent_toggles {
         theme.primary
     } else {
         theme.on_surface
@@ -1225,14 +1266,14 @@ fn render_transport_zone(
             } else {
                 "Phát ngẫu nhiên"
             };
-            if icons::icon_only_button(
+            if scaled_control_icon_button(
                 ui,
+                theme,
+                "bong_bar_shuffle_btn",
                 vec2(34.0, 34.0),
-                CornerRadius::same(17),
-                Color32::TRANSPARENT,
                 hover_pill,
-                Some(shuf_tip),
-                |painter, center, hovered| {
+                shuf_tip,
+                |painter, center, hovered, scale| {
                     let fg = if state.shuffle_enabled {
                         active_fg
                     } else if hovered {
@@ -1240,7 +1281,7 @@ fn render_transport_zone(
                     } else {
                         theme.on_surface_variant
                     };
-                    icons::paint_shuffle_icon(painter, center, 18.0, fg);
+                    icons::paint_shuffle_icon(painter, center, 18.0 * scale, fg);
                     if state.shuffle_enabled {
                         let dot_y = (center.y + 19.0).min(zone_rect.bottom() - 2.5);
                         painter.circle_filled(pos2(center.x, dot_y), 2.0, active_fg);
@@ -1282,7 +1323,7 @@ fn render_transport_zone(
             let scale = if active && play_resp.is_pointer_button_down_on() {
                 0.92
             } else {
-                1.0 + 0.05 * ph
+                1.0 + (theme.classic.controls.play_hover_scale - 1.0) * ph
             };
             let r = 23.0 * play_scale * scale;
 
@@ -1364,14 +1405,14 @@ fn render_transport_zone(
                 RepeatMode::All => "Lặp lại: Tất cả",
                 RepeatMode::One => "Lặp lại: Một bài",
             };
-            if icons::icon_only_button(
+            if scaled_control_icon_button(
                 ui,
+                theme,
+                "bong_bar_repeat_btn",
                 vec2(34.0, 34.0),
-                CornerRadius::same(17),
-                Color32::TRANSPARENT,
                 hover_pill,
-                Some(rep_tip),
-                |painter, center, hovered| {
+                rep_tip,
+                |painter, center, hovered, scale| {
                     let fg = if repeat_active {
                         active_fg
                     } else if hovered {
@@ -1382,7 +1423,7 @@ fn render_transport_zone(
                     icons::paint_repeat_icon(
                         painter,
                         center,
-                        18.0,
+                        18.0 * scale,
                         state.repeat_mode,
                         fg,
                     );
@@ -1414,7 +1455,7 @@ fn render_right_controls_zone(
     actions: &mut PlayerBarActions,
 ) {
     let hover_pill = unorm_ink(theme.is_light, 0.09);
-    let active_fg = if theme.accent_controls {
+    let active_fg = if theme.accent_controls || theme.classic.accent_toggles {
         theme.primary
     } else {
         theme.on_surface
@@ -1432,14 +1473,14 @@ fn render_right_controls_zone(
             } else {
                 "Mở Đang phát"
             };
-            if icons::icon_only_button(
+            if scaled_control_icon_button(
                 ui,
+                theme,
+                "bong_bar_np_btn",
                 vec2(34.0, 34.0),
-                CornerRadius::same(17),
-                Color32::TRANSPARENT,
                 hover_pill,
-                Some(np_tip),
-                |painter, center, hovered| {
+                np_tip,
+                |painter, center, hovered, scale| {
                     let fg = if now_playing_open {
                         active_fg
                     } else if hovered {
@@ -1450,7 +1491,7 @@ fn render_right_controls_zone(
                     icons::paint_chevron_up_down_icon(
                         painter,
                         center,
-                        18.0,
+                        18.0 * scale,
                         now_playing_open,
                         fg,
                     );
@@ -1461,66 +1502,82 @@ fn render_right_controls_zone(
                 actions.toggle_now_playing = true;
             }
 
-            let q_count = state.queue.len();
-            let count_label = if q_count > 99 {
-                "99+".to_string()
-            } else {
-                q_count.to_string()
-            };
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                if q_count > 0 {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(count_label)
-                                .font(theme.mono(10.5))
-                                .color(theme.on_surface_variant),
-                        )
-                        .selectable(false),
-                    );
-                }
-                if icons::icon_only_button(
-                    ui,
-                    vec2(34.0, 34.0),
-                    CornerRadius::same(17),
-                    Color32::TRANSPARENT,
-                    hover_pill,
-                    Some("Hàng đợi"),
-                    |painter, center, hovered| {
-                        let fg = if queue_drawer_open {
-                            active_fg
-                        } else if hovered {
-                            theme.on_surface
-                        } else {
-                            theme.on_surface_variant
-                        };
-                        icons::paint_queue_icon_for_preset(
-                            painter,
-                            center,
-                            18.0,
-                            theme.classic.id,
-                            fg,
-                        );
-                    },
-                )
-                .clicked()
-                {
-                    actions.toggle_queue_drawer = true;
-                }
-            });
-
-            let mut vol_pct = (state.volume * 100.0).round();
-            if paint_slim_slider(
+            if scaled_control_icon_button(
                 ui,
-                Id::new("bong_bar_vol_slider"),
-                &mut vol_pct,
-                0.0..=100.0,
-                78.0,
                 theme,
+                "bong_bar_queue_btn",
+                vec2(34.0, 34.0),
+                hover_pill,
+                "Hàng đợi",
+                |painter, center, hovered, scale| {
+                    let fg = if queue_drawer_open {
+                        active_fg
+                    } else if hovered {
+                        theme.on_surface
+                    } else {
+                        theme.on_surface_variant
+                    };
+                    icons::paint_queue_icon_for_preset(
+                        painter,
+                        center,
+                        18.0 * scale,
+                        theme.classic.id,
+                        fg,
+                    );
+                },
             )
-            .changed()
+            .clicked()
             {
-                actions.set_volume = Some((vol_pct / 100.0).clamp(0.0, 1.0));
+                actions.toggle_queue_drawer = true;
+            }
+
+            let vol_zone_id = Id::new("bong_bar_vol_zone");
+            let vol_drag_id = Id::new("bong_bar_vol_drag");
+            let mut slider_rect = Rect::NOTHING;
+            let mut slider_dragging = false;
+            let slider_w = if theme.classic.controls.volume_on_hover {
+                let prev_zone = ui.ctx().data(|d| d.get_temp::<Rect>(vol_zone_id));
+                let prev_drag = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(vol_drag_id))
+                    .unwrap_or(false);
+                let want = prev_drag
+                    || prev_zone.is_some_and(|r| ui.rect_contains_pointer(r.expand(6.0)));
+                let hov_t = anim_bool_timed(
+                    ui.ctx(),
+                    Id::new("bong_bar_vol_hov"),
+                    want,
+                    theme.scaled_anim_secs(0.16),
+                );
+                78.0 * hov_t
+            } else {
+                78.0
+            };
+            if slider_w > 1.5 {
+                let opacity = if theme.classic.controls.volume_on_hover {
+                    (slider_w / 78.0).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                ui.scope(|ui| {
+                    if opacity < 0.999 {
+                        ui.multiply_opacity(opacity);
+                    }
+                    let mut vol_pct = (state.volume * 100.0).round();
+                    let s_resp = paint_slim_slider(
+                        ui,
+                        Id::new("bong_bar_vol_slider"),
+                        &mut vol_pct,
+                        0.0..=100.0,
+                        slider_w,
+                        theme,
+                    );
+                    slider_rect = s_resp.rect;
+                    slider_dragging = s_resp.dragged();
+                    if s_resp.changed() {
+                        actions.set_volume = Some((vol_pct / 100.0).clamp(0.0, 1.0));
+                    }
+                });
             }
 
             let vol_level = volume_icon_level(state.volume);
@@ -1530,24 +1587,34 @@ fn render_right_controls_zone(
             } else {
                 "Tắt tiếng"
             };
-            if icons::icon_only_button(
+            let mute_resp = scaled_control_icon_button(
                 ui,
+                theme,
+                "bong_bar_mute_btn",
                 vec2(34.0, 34.0),
-                CornerRadius::same(17),
-                Color32::TRANSPARENT,
                 hover_pill,
-                Some(mute_tip),
-                |painter, center, hovered| {
+                mute_tip,
+                |painter, center, hovered, scale| {
                     let fg = if is_muted || hovered {
                         theme.on_surface
                     } else {
                         theme.on_surface_variant
                     };
-                    icons::paint_volume_icon_level(painter, center, 18.0, vol_level, fg);
+                    icons::paint_volume_icon_level(painter, center, 18.0 * scale, vol_level, fg);
                 },
-            )
-            .clicked()
-            {
+            );
+            if theme.classic.controls.volume_on_hover {
+                let zone = if slider_rect != Rect::NOTHING {
+                    mute_resp.rect.union(slider_rect)
+                } else {
+                    mute_resp.rect
+                };
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(vol_zone_id, zone);
+                    d.insert_temp(vol_drag_id, slider_dragging);
+                });
+            }
+            if mute_resp.clicked() {
                 let mem_id = Id::new("bong_bar_prev_volume");
                 if is_muted {
                     let restored = ui
@@ -1589,16 +1656,27 @@ fn draw_circle_transport_btn(
         vec2(38.0, 38.0),
         if enabled { Sense::click() } else { Sense::hover() },
     );
-    if resp.hovered() && enabled {
+    let hovered = resp.hovered() && enabled;
+    if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        ui.painter().circle_filled(rect.center(), 19.0, hover_pill);
     }
+    let bh = anim_bool_timed(
+        ui.ctx(),
+        resp.id.with(if is_next { "next_h" } else { "prev_h" }),
+        hovered,
+        theme.scaled_anim_secs(0.13),
+    );
+    if bh > 0.004 {
+        ui.painter()
+            .circle_filled(rect.center(), 19.0, hover_pill.gamma_multiply(bh));
+    }
+    let scale = 1.0 + (theme.classic.controls.hover_scale - 1.0) * bh;
     let fg = theme.on_surface;
     let c = rect.center();
     if is_next {
-        icons::paint_next_icon(ui.painter(), c, 22.0, fg);
+        icons::paint_next_icon(ui.painter(), c, 22.0 * scale, fg);
     } else {
-        icons::paint_prev_icon(ui.painter(), c, 22.0, fg);
+        icons::paint_prev_icon(ui.painter(), c, 22.0 * scale, fg);
     }
     resp
 }

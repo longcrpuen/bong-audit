@@ -7,20 +7,19 @@ use egui::{
 
 use crate::ui::ThemeFamily;
 use crate::ui::classic::arrive;
-use crate::ui::classic::icons;
 use crate::ui::classic::player_bar::paint_slim_slider;
 use crate::ui::classic::preset::{
     AccentMode, AccentSource, AppearanceConfig, BarLayout, FLUENT_FALLBACK_ACCENT, NavStyle,
     PlayButtonStyle, PresetId, ProgressPlacement, SidebarStyle, ThemeMode,
 };
 use crate::ui::classic::theme::BongTheme;
-use crate::ui::classic::widgets::reset_vertical_scroll_state;
+use crate::ui::classic::widgets::{render_auto_vibe_row, reset_vertical_scroll_state};
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_white};
 use crate::ui::fonts::FontChoice;
 use crate::ui::state::{NavDestination, ViewsActions};
 
-const GROUP_GAP_Y: f32 = 2.0;
 const COLUMN_GAP_X: f32 = 16.0;
+const SECTION_GAP_Y: f32 = 16.0;
 const PRESET_CARD_H: f32 = 168.0;
 
 const ACCENT_SWATCHES: [[u8; 3]; 8] = [
@@ -42,28 +41,6 @@ const FLAT_SWATCHES: [[u8; 3]; 6] = [
     [0xF3, 0xF3, 0xF3],
     [0xFA, 0xF8, 0xF5],
 ];
-
-pub fn m3e_group_corner_radius(idx: usize, count: usize) -> CornerRadius {
-    if count <= 1 {
-        CornerRadius::same(20)
-    } else if idx == 0 {
-        CornerRadius {
-            nw: 20,
-            ne: 20,
-            sw: 4,
-            se: 4,
-        }
-    } else if idx + 1 >= count {
-        CornerRadius {
-            nw: 4,
-            ne: 4,
-            sw: 20,
-            se: 20,
-        }
-    } else {
-        CornerRadius::same(4)
-    }
-}
 
 pub fn preset_grid_layout(avail: f32) -> (usize, f32, f32) {
     let gap = 16.0_f32;
@@ -184,7 +161,7 @@ fn render_theme_family_header(ui: &mut egui::Ui, theme: &BongTheme, cfg: &mut Ap
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
         ui.label(
-            RichText::new("Hệ giao diện (ThemeFamily):")
+            RichText::new("Hệ giao diện:")
                 .font(theme.medium(13.5))
                 .color(theme.on_surface),
         );
@@ -194,7 +171,7 @@ fn render_theme_family_header(ui: &mut egui::Ui, theme: &BongTheme, cfg: &mut Ap
             let fill = if active {
                 theme.primary_container
             } else {
-                theme.surface_container_high
+                unorm_ink(theme.is_light, 0.06)
             };
             let fg = if active {
                 theme.on_primary_container
@@ -239,7 +216,7 @@ fn render_appearance_section(
     ui.add_space(8.0);
 
     arrive::item(ui, settings_since, 0, arrive::RISE, |ui| {
-        grouped_card(ui, theme, m3e_group_corner_radius(0, 2), |ui| {
+        classic_section_card(ui, theme, |ui| {
             render_theme_family_header(ui, theme, cfg);
             ui.add_space(12.0);
 
@@ -331,10 +308,10 @@ fn render_appearance_section(
             render_preset_grid(ui, theme, cfg, changed);
         });
     });
-    ui.add_space(GROUP_GAP_Y);
+    ui.add_space(SECTION_GAP_Y);
 
     arrive::item(ui, settings_since, 1, arrive::RISE, |ui| {
-        grouped_card(ui, theme, m3e_group_corner_radius(1, 2), |ui| {
+        classic_section_card(ui, theme, |ui| {
             ui.label(
                 RichText::new("Giao diện & Hiển thị")
                     .font(theme.semibold(15.0))
@@ -971,7 +948,6 @@ fn render_display_sliders_col(
     let font_opts = [
         (FontChoice::Preset, "Theo preset"),
         (FontChoice::Inter, "Inter"),
-        (FontChoice::PlusJakartaSans, "Plus Jakarta Sans"),
         (FontChoice::SegoeUi, "Segoe UI"),
     ];
     ui.horizontal_wrapped(|ui| {
@@ -1061,7 +1037,7 @@ fn chip_option(ui: &mut egui::Ui, theme: &BongTheme, label: &str, selected: bool
     let fill = if selected {
         theme.primary_container
     } else {
-        theme.surface_container_high
+        unorm_ink(theme.is_light, 0.06)
     };
     let fg = if selected {
         theme.on_primary_container
@@ -1151,10 +1127,8 @@ fn render_audio_column(
     );
     ui.add_space(8.0);
 
-    let count = 3;
-
     arrive::item(ui, settings_since, 2, arrive::RISE, |ui| {
-        grouped_card(ui, theme, m3e_group_corner_radius(0, count), |ui| {
+        classic_section_card(ui, theme, |ui| {
             ui.label(
                 RichText::new("Auto-Mix mặc định")
                     .font(theme.medium(14.0))
@@ -1189,14 +1163,11 @@ fn render_audio_column(
                     );
                 });
             });
-        });
-    });
-    ui.add_space(GROUP_GAP_Y);
 
-    arrive::item(ui, settings_since, 3, arrive::RISE, |ui| {
-        grouped_card(ui, theme, m3e_group_corner_radius(1, count), |ui| {
+            hairline_divider(ui, theme);
+
             ui.label(
-                RichText::new("Kiểu chuyển tiếp (CrossfadeStyle)")
+                RichText::new("Kiểu chuyển tiếp")
                     .font(theme.medium(14.0))
                     .color(theme.on_surface),
             );
@@ -1219,7 +1190,7 @@ fn render_audio_column(
                     let fill = if selected {
                         theme.primary_container
                     } else {
-                        theme.surface_container_high
+                        unorm_ink(theme.is_light, 0.06)
                     };
                     let fg = if selected {
                         theme.on_primary_container
@@ -1245,11 +1216,11 @@ fn render_audio_column(
                             fill
                         }
                     } else if hovered {
-                        theme.secondary_container
+                        unorm_ink(theme.is_light, 0.11)
                     } else {
                         fill
                     };
-                    ui.painter().rect_filled(rect, CornerRadius::same(14), bg);
+                    ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
                     ui.painter().text(
                         rect.center() + vec2(0.0, -7.0),
                         egui::Align2::CENTER_CENTER,
@@ -1269,12 +1240,9 @@ fn render_audio_column(
                     }
                 }
             });
-        });
-    });
-    ui.add_space(GROUP_GAP_Y);
 
-    arrive::item(ui, settings_since, 4, arrive::RISE, |ui| {
-        grouped_card(ui, theme, m3e_group_corner_radius(2, count), |ui| {
+            hairline_divider(ui, theme);
+
             ui.label(
                 RichText::new("Âm lượng tổng")
                     .font(theme.medium(14.0))
@@ -1307,54 +1275,16 @@ fn render_audio_column(
 
             ui.add_space(10.0);
 
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_max_width((ui.available_width() - 110.0).max(120.0));
-                    ui.label(
-                        RichText::new("Auto-Vibe")
-                            .font(theme.medium(13.5))
-                            .color(theme.on_surface),
-                    );
-                    ui.label(
-                        RichText::new("Tự động nối bài liên quan khi sắp hết hàng đợi.")
-                            .font(theme.regular(11.5))
-                            .color(theme.on_surface_variant),
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let vibe_on = state.auto_radio_enabled;
-                    let vibe_bg = if vibe_on {
-                        theme.primary_container
-                    } else {
-                        theme.surface_container_high
-                    };
-                    let vibe_hover = if vibe_on {
-                        theme.primary_container.linear_multiply(1.1)
-                    } else {
-                        theme.secondary_container
-                    };
-                    let vibe_fg = if vibe_on {
-                        theme.on_primary_container
-                    } else {
-                        theme.on_surface_variant
-                    };
-                    if icons::pill_icon_button(
-                        ui,
-                        theme,
-                        if vibe_on { "Đang bật" } else { "Đang tắt" },
-                        12.0,
-                        vibe_bg,
-                        vibe_hover,
-                        vibe_fg,
-                        14.0,
-                        |p, c, fg| icons::paint_sparkle_radio_icon(p, c, 14.0, fg),
-                    )
-                    .clicked()
-                    {
-                        actions.set_auto_radio_enabled = Some(!vibe_on);
-                    }
-                });
-            });
+            if render_auto_vibe_row(
+                ui,
+                "bong_settings_auto_vibe",
+                None,
+                state.auto_radio_enabled,
+                Some("Tự động nối bài liên quan khi sắp hết hàng đợi."),
+                theme,
+            ) {
+                actions.set_auto_radio_enabled = Some(!state.auto_radio_enabled);
+            }
         });
     });
 }
@@ -1375,8 +1305,8 @@ fn render_system_column(
     );
     ui.add_space(8.0);
 
-    arrive::item(ui, settings_since, 5, arrive::RISE, |ui| {
-        grouped_card(ui, theme, m3e_group_corner_radius(0, 1), |ui| {
+    arrive::item(ui, settings_since, 3, arrive::RISE, |ui| {
+        classic_section_card(ui, theme, |ui| {
             ui.label(
                 RichText::new("Thông tin hệ thống & Typography")
                     .font(theme.medium(14.0))
@@ -1385,7 +1315,7 @@ fn render_system_column(
             ui.add_space(6.0);
             ui.label(
                 RichText::new(format!(
-                    "Family: {}  |  Preset: {}  |  Font 4-weight: {}  |  Mono: JetBrains Mono",
+                    "Giao diện: {}  |  Preset: {}  |  Font: {}  |  Mono: JetBrains Mono",
                     cfg.theme_family.display_name(),
                     cfg.preset.display_name(),
                     cfg.resolved_font().display_name()
@@ -1419,16 +1349,27 @@ fn render_system_column(
     });
 }
 
-fn grouped_card(
+fn hairline_divider(ui: &mut egui::Ui, theme: &BongTheme) {
+    ui.add_space(12.0);
+    let w = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::empty());
+    ui.painter().line_segment(
+        [rect.left_center(), rect.right_center()],
+        Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)),
+    );
+    ui.add_space(12.0);
+}
+
+fn classic_section_card(
     ui: &mut egui::Ui,
     theme: &BongTheme,
-    rounding: CornerRadius,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
+    let radius = CornerRadius::same(theme.classic.card_radius.max(12));
     Frame::new()
-        .fill(theme.panel_fill(theme.surface_container))
-        .corner_radius(rounding)
-        .stroke(Stroke::NONE)
+        .fill(unorm_ink(theme.is_light, 0.05))
+        .corner_radius(radius)
+        .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)))
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
             ui.vertical(|ui| {
@@ -1508,7 +1449,12 @@ mod tests {
             assert!(found, "preset card '{}' must render", id.display_name());
         }
         assert!(out.shapes.iter().any(|cs| match &cs.shape {
-            egui::Shape::Text(t) => t.galley.job.text.contains("ThemeFamily"),
+            egui::Shape::Text(t) => t.galley.job.text.contains("Hệ giao diện"),
+            _ => false,
+        }));
+        assert!(!out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Text(t) => t.galley.job.text.contains("Plus Jakarta Sans")
+                || t.galley.job.text.contains("Font 4-weight"),
             _ => false,
         }));
     }

@@ -44,7 +44,6 @@ pub enum IconKey {
     Reload,
     MusicNote,
     UserSilhouette,
-    SparkleRadio,
 }
 
 #[derive(Clone, Copy)]
@@ -93,7 +92,6 @@ fn lucide_glyph(key: IconKey) -> Option<char> {
         IconKey::ChevronLeft => Some('\u{e06e}'),
         IconKey::ChevronRight => Some('\u{e06f}'),
         IconKey::MusicNote => Some('\u{e122}'),
-        IconKey::SparkleRadio => Some('\u{e412}'),
         IconKey::PlayOutline => Some('\u{e13c}'),
         IconKey::PauseOutline => Some('\u{e12e}'),
         IconKey::Play
@@ -366,16 +364,6 @@ fn layers_for(key: IconKey) -> &'static [SvgLayer] {
             },
             SvgLayer {
                 path: "M 5.2 19.6 C 5.6 15.2 8.4 13.4 12 13.4 C 15.6 13.4 18.4 15.2 18.8 19.6 Z",
-                mode: PaintMode::Fill,
-            },
-        ],
-        IconKey::SparkleRadio => &[
-            SvgLayer {
-                path: "M 10.5 3.5 L 12.6 9.4 L 18.5 11.5 L 12.6 13.6 L 10.5 19.5 L 8.4 13.6 L 2.5 11.5 L 8.4 9.4 Z",
-                mode: PaintMode::Fill,
-            },
-            SvgLayer {
-                path: "M 19 3.5 A 1.7 1.7 0 1 1 19 6.9 A 1.7 1.7 0 1 1 19 3.5 Z",
                 mode: PaintMode::Fill,
             },
         ],

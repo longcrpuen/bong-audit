@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use bong::audio::AudioState;
 use bong::models::{PlayHistoryEntry, Track};
-use egui::{CornerRadius, Frame, Id, Margin, RichText, Stroke};
+use egui::{Align, CornerRadius, Frame, Id, Layout, Margin, RichText, Stroke};
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::arrive;
@@ -11,9 +11,10 @@ use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
     SQUARE_CARD_ART, SQUARE_CARD_GAP, SQUARE_CARD_H, SQUARE_CARD_W, apply_track_row_outcome,
     empty_box, render_card_shelf, render_compact_track_tile, render_shelf_header,
-    render_skeleton_square_card_shelf, render_skeleton_track_grid, render_square_track_card,
+    render_skeleton_square_card_shelf, render_skeleton_track_grid, render_square_track_card_ex,
     reset_vertical_scroll_state,
 };
+use crate::ui::color::unorm_ink;
 use crate::ui::state::{NavDestination, ViewsActions};
 
 #[allow(clippy::too_many_arguments)]
@@ -83,10 +84,11 @@ pub fn render_home_view(
                         6,
                     );
                 } else if deduped_recent.is_empty() {
+                    let card_r = CornerRadius::same(theme.classic.card_radius.max(12));
                     Frame::new()
-                        .fill(theme.panel_fill(theme.surface_container_low))
-                        .corner_radius(CornerRadius::same(16))
-                        .stroke(Stroke::NONE)
+                        .fill(unorm_ink(theme.is_light, 0.05))
+                        .corner_radius(card_r)
+                        .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)))
                         .inner_margin(Margin::same(18))
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
@@ -102,9 +104,9 @@ pub fn render_home_view(
                                     theme,
                                     "Khám phá tìm kiếm",
                                     13.0,
-                                    theme.primary_container,
-                                    theme.primary_container.linear_multiply(1.1),
-                                    theme.on_primary_container,
+                                    theme.primary,
+                                    theme.primary.linear_multiply(1.08),
+                                    theme.on_primary,
                                     14.0,
                                     |p, c, fg| icons::paint_play_icon(p, c, 14.0, fg),
                                 )
@@ -127,7 +129,7 @@ pub fn render_home_view(
                                 ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                                 for (idx, entry) in deduped_recent.iter().enumerate() {
                                     arrive::item(ui, recent_since, idx, arrive::RISE, |ui| {
-                                        let (clicked, artist_clicked) = render_square_track_card(
+                                        let card_out = render_square_track_card_ex(
                                             ui,
                                             theme,
                                             artwork,
@@ -137,13 +139,23 @@ pub fn render_home_view(
                                             entry.artwork_url.as_deref(),
                                             active_id == Some(entry.track_id),
                                             state.is_playing,
+                                            true,
                                         );
-                                        if artist_clicked {
+                                        if card_out.play_next_clicked {
+                                            actions.play_next = Some((*entry).to_track());
+                                        }
+                                        if card_out.enqueue_clicked {
+                                            actions.enqueue = Some((*entry).to_track());
+                                        }
+                                        if card_out.copy_url_clicked {
+                                            actions.copy_url = Some(entry.permalink_url.clone());
+                                        }
+                                        if card_out.artist_clicked {
                                             actions.open_artist_by_name = Some((
                                                 entry.artist.clone(),
                                                 entry.permalink_url.clone(),
                                             ));
-                                        } else if clicked {
+                                        } else if card_out.clicked {
                                             actions.play_history_entry = Some((*entry).clone());
                                         }
                                     });
@@ -156,11 +168,33 @@ pub fn render_home_view(
                 ui.add_space(20.0);
 
                 // Section 2: Gợi ý theo vibe
-                ui.label(
-                    RichText::new("Gợi ý theo vibe")
-                        .font(theme.display(18.0))
-                        .color(theme.on_surface),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Gợi ý theo vibe")
+                            .font(theme.display(18.0))
+                            .color(theme.on_surface),
+                    );
+                    if !home_recommendations.is_empty() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icons::pill_icon_button(
+                                ui,
+                                theme,
+                                "Phát tất cả",
+                                12.5,
+                                unorm_ink(theme.is_light, 0.08),
+                                unorm_ink(theme.is_light, 0.14),
+                                theme.on_surface,
+                                12.0,
+                                |p, c, fg| icons::paint_play_icon(p, c, 12.0, fg),
+                            )
+                            .clicked()
+                            {
+                                actions.set_queue_and_play =
+                                    Some((home_recommendations.to_vec(), 0));
+                            }
+                        });
+                    }
+                });
                 ui.add_space(8.0);
 
                 if home_recs_loading && home_recommendations.is_empty() {

@@ -81,6 +81,82 @@ impl RowLook {
     };
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CardPlayStyle {
+    #[default]
+    PrimaryFab,
+    CircleWhiteBlack,
+    BareCenter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CardLook {
+    pub hover_scale: f32,
+    pub hover_shadow: Option<[f32; 3]>,
+    pub image_zoom: f32,
+    pub image_dim: f32,
+    pub image_outline: f32,
+    pub hover_bg_alpha: f32,
+    pub play_style: CardPlayStyle,
+}
+
+impl CardLook {
+    pub const BASE: Self = Self {
+        hover_scale: 1.0,
+        hover_shadow: None,
+        image_zoom: 0.0,
+        image_dim: 0.36,
+        image_outline: 0.0,
+        hover_bg_alpha: 0.06,
+        play_style: CardPlayStyle::PrimaryFab,
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NavItemLook {
+    pub hover_alpha: f32,
+    pub slide_px: f32,
+}
+
+impl NavItemLook {
+    pub const BASE: Self = Self {
+        hover_alpha: 0.06,
+        slide_px: 0.0,
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ControlsLook {
+    pub hover_scale: f32,
+    pub play_hover_scale: f32,
+    pub like_hover_scale: f32,
+    pub cover_play_hover: f32,
+    pub volume_on_hover: bool,
+}
+
+impl ControlsLook {
+    pub const BASE: Self = Self {
+        hover_scale: 1.0,
+        play_hover_scale: 1.05,
+        like_hover_scale: 1.0,
+        cover_play_hover: 1.08,
+        volume_on_hover: false,
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MenuLook {
+    pub hover_alpha: f32,
+    pub item_slide: f32,
+}
+
+impl MenuLook {
+    pub const BASE: Self = Self {
+        hover_alpha: 0.10,
+        item_slide: 0.0,
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct QueueLook {
     pub radius: u8,
@@ -172,7 +248,7 @@ impl PresetId {
         match self {
             Self::AppleMusicRefine => ClassicPreset {
                 id: Self::AppleMusicRefine,
-                accent: AccentMode::Cover,
+                accent: AccentMode::Fixed(YTM_IDLE_ACCENT),
                 solid_dark: Color32::BLACK,
                 player_bar_floating: true,
                 bar_height: 60.0,
@@ -201,6 +277,7 @@ impl PresetId {
                 progress_color: Some(Color32::WHITE),
                 play_button: PlayButtonStyle::Bare,
                 play_scale: 1.1,
+                accent_toggles: true,
                 sidebar: SidebarStyle::Glass,
                 nav_radius: 6,
                 cover_radius: 20,
@@ -230,6 +307,19 @@ impl PresetId {
                     current_bar_px: 0.0,
                     hover_scale: 1.0,
                     accent_playing_title: true,
+                },
+                card_look: CardLook {
+                    image_outline: 0.15,
+                    hover_bg_alpha: 0.0,
+                    ..CardLook::BASE
+                },
+                nav_item: NavItemLook {
+                    hover_alpha: 0.08,
+                    slide_px: 0.0,
+                },
+                menu_look: MenuLook {
+                    hover_alpha: 0.12,
+                    item_slide: 0.0,
                 },
                 queue_look: QueueLook {
                     thumb_radius: 5,
@@ -282,6 +372,22 @@ impl PresetId {
                     hover_scale: 1.02,
                     accent_playing_title: false,
                 },
+                card_look: CardLook {
+                    image_zoom: 0.04,
+                    image_dim: 0.50,
+                    hover_bg_alpha: 0.0,
+                    play_style: CardPlayStyle::CircleWhiteBlack,
+                    ..CardLook::BASE
+                },
+                nav_item: NavItemLook {
+                    hover_alpha: 0.08,
+                    slide_px: 4.0,
+                },
+                controls: ControlsLook {
+                    play_hover_scale: 1.10,
+                    cover_play_hover: 1.20,
+                    ..ControlsLook::BASE
+                },
                 queue_look: QueueLook {
                     radius: 6,
                     thumb_radius: 6,
@@ -327,9 +433,31 @@ impl PresetId {
                 artist_px: 23.0,
                 card_radius: 10,
                 cover_radius: 12,
+                card_look: CardLook {
+                    hover_scale: 1.03,
+                    hover_shadow: Some([6.0, 16.0, 0.30]),
+                    hover_bg_alpha: 0.0,
+                    play_style: CardPlayStyle::BareCenter,
+                    ..CardLook::BASE
+                },
+                nav_item: NavItemLook {
+                    hover_alpha: 0.08,
+                    slide_px: 0.0,
+                },
+                controls: ControlsLook {
+                    hover_scale: 1.08,
+                    play_hover_scale: 1.08,
+                    like_hover_scale: 1.28,
+                    ..ControlsLook::BASE
+                },
+                menu_look: MenuLook {
+                    hover_alpha: 0.10,
+                    item_slide: 4.0,
+                },
                 queue_look: QueueLook {
                     radius: 12,
                     thumb_radius: 7,
+                    surface_alpha: 0.0,
                     ..QueueLook::BASE
                 },
                 crossfade_secs: 1.1,
@@ -347,8 +475,12 @@ impl PresetId {
                 bar_shadow: Some([12.0, 40.0, 0.45]),
                 page_bg: PageBg::Same,
                 bg_saturation: 1.4,
-                page_dim: 0.76,
+                page_saturation: Some(0.85),
+                page_cover_alpha: 0.38,
+                page_drift_glows: false,
+                page_dim: 0.84,
                 np_dim: 0.64,
+                under_top: true,
                 bar_color: Some(Color32::from_rgb(0x0E, 0x0E, 0x12)),
                 bar_alpha: 0.86,
                 top_bar_glass: Some(GlassSpec {
@@ -370,6 +502,14 @@ impl PresetId {
                 disc_secs: Some(10.0),
                 sidebar: SidebarStyle::Glass,
                 cover_radius: 20,
+                nav_item: NavItemLook {
+                    hover_alpha: 0.12,
+                    slide_px: 0.0,
+                },
+                controls: ControlsLook {
+                    volume_on_hover: true,
+                    ..ControlsLook::BASE
+                },
                 crossfade_secs: 0.95,
                 font: UiFontFamily::Inter,
                 ..ClassicPreset::base(Self::Clarity)
@@ -381,6 +521,10 @@ impl PresetId {
                 solid_light: Color32::from_rgb(0xF3, 0xF3, 0xF3),
                 menu_color: Some(Color32::from_rgb(0x2C, 0x2C, 0x2C)),
                 page_bg: PageBg::Solid,
+                top_bar_solid: true,
+                search_alpha: Some(0.06),
+                search_border_alpha: 0.10,
+                search_radius: 6,
                 title_px: 28.0,
                 artist_px: 14.0,
                 bar_height: 80.0,
@@ -403,6 +547,10 @@ impl PresetId {
                     current_bar_px: 3.0,
                     hover_scale: 1.0,
                     accent_playing_title: false,
+                },
+                nav_item: NavItemLook {
+                    hover_alpha: 0.06,
+                    slide_px: 0.0,
                 },
                 crossfade_secs: 0.85,
                 font: UiFontFamily::SegoeUi,
@@ -505,6 +653,7 @@ pub struct ClassicPreset {
     pub bar_color: Option<Color32>,
     pub bar_alpha_np: Option<f32>,
     pub top_bar_glass: Option<GlassSpec>,
+    pub top_bar_solid: bool,
     pub bar_glass: Option<GlassSpec>,
     pub menu_color: Option<Color32>,
     pub bar_layout: BarLayout,
@@ -549,6 +698,7 @@ pub struct ClassicPreset {
     pub progress_color: Option<Color32>,
     pub play_button: PlayButtonStyle,
     pub play_scale: f32,
+    pub accent_toggles: bool,
     pub sidebar: SidebarStyle,
     pub nav_style: NavStyle,
     pub nav_radius: u8,
@@ -562,6 +712,10 @@ pub struct ClassicPreset {
     pub search_border_alpha: f32,
     pub row_radius: u8,
     pub row_look: RowLook,
+    pub card_look: CardLook,
+    pub nav_item: NavItemLook,
+    pub controls: ControlsLook,
+    pub menu_look: MenuLook,
     pub queue_look: QueueLook,
     pub chip_radius: u8,
     pub chip_height: f32,
@@ -602,6 +756,7 @@ impl ClassicPreset {
             bar_color: None,
             bar_alpha_np: None,
             top_bar_glass: None,
+            top_bar_solid: false,
             bar_glass: None,
             menu_color: None,
             bar_layout: BarLayout::Standard,
@@ -646,6 +801,7 @@ impl ClassicPreset {
             progress_color: None,
             play_button: PlayButtonStyle::Filled,
             play_scale: 1.0,
+            accent_toggles: false,
             sidebar: SidebarStyle::Glass,
             nav_style: NavStyle::Pill,
             nav_radius: 10,
@@ -659,10 +815,14 @@ impl ClassicPreset {
             search_border_alpha: 0.0,
             row_radius: 14,
             row_look: RowLook::BASE,
+            card_look: CardLook::BASE,
+            nav_item: NavItemLook::BASE,
+            controls: ControlsLook::BASE,
+            menu_look: MenuLook::BASE,
             queue_look: QueueLook::BASE,
             chip_radius: 16,
             chip_height: 32.0,
-            scrollbar_width: 10.0,
+            scrollbar_width: 11.0,
             font: UiFontFamily::Inter,
         }
     }
@@ -709,7 +869,7 @@ impl Default for AppearanceConfig {
             centered_search_bar: false,
             smooth_scroll: true,
             seek_knob_always: false,
-            anim_bg: true,
+            anim_bg: false,
             bg_speed: 1.0,
             bg_brightness: 1.0,
             flat_bg: false,
@@ -763,7 +923,6 @@ impl AppearanceConfig {
         match self.font_choice {
             FontChoice::Preset => self.preset.spec().font,
             FontChoice::Inter => UiFontFamily::Inter,
-            FontChoice::PlusJakartaSans => UiFontFamily::PlusJakartaSans,
             FontChoice::SegoeUi => UiFontFamily::SegoeUi,
         }
     }
@@ -932,11 +1091,12 @@ mod tests {
             assert_eq!(spec.id, id);
             assert!(spec.nav_radius <= 10);
             assert!((0.8..=1.2).contains(&spec.crossfade_secs));
-            assert_eq!(spec.scrollbar_width, 10.0);
+            assert_eq!(spec.scrollbar_width, 11.0);
         }
 
         let legacy_orange = Color32::from_rgb(0xF2, 0x8B, 0x50);
         let legacy_brown = Color32::from_rgb(0x88, 0x6A, 0x58);
+        assert!(!AppearanceConfig::default().anim_bg);
         assert_ne!(AppearanceConfig::default().custom_accent, [0xF2, 0x8B, 0x50]);
         for id in PresetId::ALL {
             let spec = id.spec();
@@ -964,12 +1124,18 @@ mod tests {
         assert!(amr.page_cover_alpha <= 0.14);
         assert!(!amr.page_drift_glows);
         assert!(amr.all_bold);
+        assert!(amr.accent_toggles);
+        assert_eq!(amr.play_button, PlayButtonStyle::Bare);
         assert_eq!(amr.play_scale, 1.1);
         assert_eq!(amr.font, UiFontFamily::Inter);
         assert!(amr.row_look.accent_playing_title);
+        assert_eq!(amr.card_look.image_outline, 0.15);
+        assert_eq!(amr.nav_item.hover_alpha, 0.08);
+        assert_eq!(amr.menu_look.hover_alpha, 0.12);
         assert!(amr.top_bar_glass.is_some());
         assert!(amr.bar_glass.is_some());
         assert_eq!(amr.queue_look.thumb_radius, 5);
+        assert_eq!(amr.accent, AccentMode::Fixed(YTM_IDLE_ACCENT));
         assert_eq!(amr.preset_idle_accent(FLUENT_FALLBACK_ACCENT), YTM_IDLE_ACCENT);
 
         let bytm = PresetId::BetterYtm.spec();
@@ -990,17 +1156,30 @@ mod tests {
         assert_eq!(bytm.row_look.current_alpha, 0.10);
         assert_eq!(bytm.row_look.current_bar_px, 4.0);
         assert_eq!(bytm.row_look.hover_scale, 1.02);
+        assert_eq!(bytm.card_look.image_zoom, 0.04);
+        assert_eq!(bytm.card_look.image_dim, 0.50);
+        assert_eq!(bytm.card_look.play_style, CardPlayStyle::CircleWhiteBlack);
+        assert_eq!(bytm.nav_item.slide_px, 4.0);
+        assert_eq!(bytm.controls.play_hover_scale, 1.10);
+        assert_eq!(bytm.controls.cover_play_hover, 1.20);
         assert_eq!(bytm.queue_look.side_pad, 12.0);
         assert_eq!(bytm.accent, AccentMode::Fixed(Color32::WHITE));
         assert_eq!(bytm.font, UiFontFamily::Inter);
 
         let clarity = PresetId::Clarity.spec();
         assert!(clarity.player_bar_floating);
+        assert!(clarity.under_top);
+        assert_eq!(clarity.page_saturation, Some(0.85));
+        assert_eq!(clarity.page_cover_alpha, 0.38);
+        assert_eq!(clarity.page_dim, 0.84);
+        assert!(!clarity.page_drift_glows);
         assert_eq!(clarity.play_button, PlayButtonStyle::Bare);
         assert_eq!(clarity.bar_height, 92.0);
         assert_eq!(clarity.bar_margin, [16.0, 5.0]);
         assert!(clarity.top_bar_glass.is_some());
         assert!(clarity.bar_glass.is_some());
+        assert_eq!(clarity.nav_item.hover_alpha, 0.12);
+        assert!(clarity.controls.volume_on_hover);
         assert_eq!(clarity.progress_color, Some(Color32::WHITE));
         assert_eq!(
             clarity.accent,
@@ -1024,12 +1203,22 @@ mod tests {
         assert_eq!(spicy.sidebar_alpha, Some(0.35));
         assert_eq!(spicy.page_dim, 0.65);
         assert_eq!(spicy.np_dim, 0.65);
+        assert_eq!(spicy.card_look.hover_scale, 1.03);
+        assert_eq!(spicy.card_look.play_style, CardPlayStyle::BareCenter);
+        assert_eq!(spicy.controls.hover_scale, 1.08);
+        assert_eq!(spicy.controls.like_hover_scale, 1.28);
+        assert_eq!(spicy.menu_look.item_slide, 4.0);
         assert_eq!(spicy.queue_look.radius, 12);
         assert_eq!(spicy.queue_look.thumb_radius, 7);
+        assert_eq!(spicy.queue_look.surface_alpha, 0.0);
         assert_eq!(spicy.font, UiFontFamily::Inter);
 
         let fluent = PresetId::Fluent.spec();
         assert_eq!(fluent.nav_style, NavStyle::LeftBar);
+        assert!(fluent.top_bar_solid);
+        assert_eq!(fluent.search_alpha, Some(0.06));
+        assert_eq!(fluent.search_border_alpha, 0.10);
+        assert_eq!(fluent.search_radius, 6);
         assert_eq!(fluent.bar_alpha, 1.0);
         assert!(fluent.top_bar_glass.is_none());
         assert!(fluent.bar_glass.is_none());

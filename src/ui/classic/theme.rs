@@ -104,7 +104,7 @@ impl BongTheme {
                 classic_titlebar: false,
                 centered_search_bar: false,
                 seek_knob_always: false,
-                anim_bg: true,
+                anim_bg: false,
                 bg_speed: 1.0,
                 bg_brightness: 1.0,
                 flat_bg: false,
@@ -139,7 +139,7 @@ impl BongTheme {
                 classic_titlebar: false,
                 centered_search_bar: false,
                 seek_knob_always: false,
-                anim_bg: true,
+                anim_bg: false,
                 bg_speed: 1.0,
                 bg_brightness: 1.0,
                 flat_bg: false,
@@ -357,7 +357,7 @@ impl BongTheme {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn light(&self, size: f32) -> FontId {
         if self.classic.all_bold {
-            bold(size)
+            semibold(size)
         } else {
             light(size)
         }
@@ -365,7 +365,7 @@ impl BongTheme {
 
     pub fn regular(&self, size: f32) -> FontId {
         if self.classic.all_bold {
-            bold(size)
+            semibold(size)
         } else {
             regular(size)
         }
@@ -373,18 +373,14 @@ impl BongTheme {
 
     pub fn medium(&self, size: f32) -> FontId {
         if self.classic.all_bold {
-            bold(size)
+            semibold(size)
         } else {
             medium(size)
         }
     }
 
     pub fn semibold(&self, size: f32) -> FontId {
-        if self.classic.all_bold {
-            bold(size)
-        } else {
-            semibold(size)
-        }
+        semibold(size)
     }
 
     pub fn bold(&self, size: f32) -> FontId {
@@ -396,11 +392,7 @@ impl BongTheme {
     }
 
     pub fn mono(&self, size: f32) -> FontId {
-        if self.classic.all_bold {
-            bold(size)
-        } else {
-            FontId::new(size, egui::FontFamily::Monospace)
-        }
+        FontId::new(size, egui::FontFamily::Monospace)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -665,14 +657,14 @@ impl BongTheme {
 
         let mut scroll = egui::style::ScrollStyle::floating();
         scroll.bar_width = self.classic.scrollbar_width;
-        scroll.floating_width = 4.0;
+        scroll.floating_width = 6.0;
         scroll.floating_allocated_width = 0.0;
         scroll.handle_min_length = 28.0;
         scroll.bar_inner_margin = 4.0;
-        scroll.bar_outer_margin = 2.0;
-        scroll.dormant_handle_opacity = 0.0;
-        scroll.active_handle_opacity = 0.45;
-        scroll.interact_handle_opacity = 0.85;
+        scroll.bar_outer_margin = 5.0;
+        scroll.dormant_handle_opacity = 0.24;
+        scroll.active_handle_opacity = 0.58;
+        scroll.interact_handle_opacity = 0.90;
         scroll.dormant_background_opacity = 0.0;
         scroll.active_background_opacity = 0.0;
         scroll.interact_background_opacity = 0.0;
@@ -715,10 +707,13 @@ mod tests {
             assert_eq!(style.visuals.widgets.hovered.bg_stroke, Stroke::NONE);
             assert_eq!(style.visuals.widgets.active.bg_stroke, Stroke::NONE);
             assert!(style.spacing.scroll.floating);
-            assert!((style.spacing.scroll.bar_width - 10.0).abs() < 1e-4);
-            assert!((style.spacing.scroll.floating_width - 4.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.bar_width - 11.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.floating_width - 6.0).abs() < 1e-4);
             assert_eq!(style.spacing.scroll.floating_allocated_width, 0.0);
-            assert!((style.spacing.scroll.bar_outer_margin - 2.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.bar_outer_margin - 5.0).abs() < 1e-4);
+            assert!((style.spacing.scroll.dormant_handle_opacity - 0.24).abs() < 1e-4);
+            assert!((style.spacing.scroll.active_handle_opacity - 0.58).abs() < 1e-4);
+            assert!((style.spacing.scroll.interact_handle_opacity - 0.90).abs() < 1e-4);
             assert!((style.spacing.scroll.handle_min_length - 28.0).abs() < 1e-4);
 
             let white_pill = unorm_white(0.07);
@@ -759,7 +754,7 @@ mod tests {
                 theme.apply(&ctx);
                 let scroll = ctx.style().spacing.scroll;
                 assert!(scroll.floating);
-                assert!((scroll.bar_width - 10.0).abs() < 1e-4, "{preset_id:?} scrollbar must be 10px");
+                assert!((scroll.bar_width - 11.0).abs() < 1e-4, "{preset_id:?} scrollbar must be 11px");
 
                 assert!(wcag_contrast(theme.on_surface, theme.surface) >= 4.5);
                 assert!(wcag_contrast(theme.on_surface_variant, theme.surface) >= 4.5);
@@ -777,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn apple_music_refine_all_bold_resolves_every_weight_and_text_style_to_bold() {
+    fn apple_music_refine_all_bold_preserves_bold_800_and_monospace() {
         let amr = BongTheme::from_appearance(
             &AppearanceConfig {
                 preset: PresetId::AppleMusicRefine,
@@ -787,26 +782,32 @@ mod tests {
             Color32::WHITE,
             false,
         );
-        assert_eq!(amr.light(12.0), bold(12.0));
-        assert_eq!(amr.regular(14.0), bold(14.0));
-        assert_eq!(amr.medium(13.0), bold(13.0));
-        assert_eq!(amr.semibold(15.0), bold(15.0));
-        assert_eq!(amr.weighted(FontWeight::Light, 11.0), bold(11.0));
-        assert_eq!(amr.weighted(FontWeight::Regular, 13.0), bold(13.0));
-        assert_eq!(amr.weighted(FontWeight::Medium, 13.0), bold(13.0));
-        assert_eq!(amr.weighted(FontWeight::SemiBold, 14.0), bold(14.0));
+        assert_eq!(amr.light(12.0), semibold(12.0));
+        assert_eq!(amr.regular(14.0), semibold(14.0));
+        assert_eq!(amr.medium(13.0), semibold(13.0));
+        assert_eq!(amr.semibold(15.0), semibold(15.0));
+        assert_eq!(amr.weighted(FontWeight::Light, 11.0), semibold(11.0));
+        assert_eq!(amr.weighted(FontWeight::Regular, 13.0), semibold(13.0));
+        assert_eq!(amr.weighted(FontWeight::Medium, 13.0), semibold(13.0));
+        assert_eq!(amr.weighted(FontWeight::SemiBold, 14.0), semibold(14.0));
         assert_eq!(amr.weighted(FontWeight::Bold, 16.0), bold(16.0));
-        assert_eq!(amr.body_font(13.0), bold(13.0));
-        assert_eq!(amr.ui_font(14.0), bold(14.0));
-        assert_eq!(amr.mono(11.5), bold(11.5));
+        assert_eq!(amr.body_font(13.0), semibold(13.0));
+        assert_eq!(amr.ui_font(14.0), semibold(14.0));
+        assert_eq!(
+            amr.mono(11.5),
+            FontId::new(11.5, egui::FontFamily::Monospace)
+        );
 
         let ctx = egui::Context::default();
         amr.apply(&ctx);
         let style = ctx.style();
-        assert_eq!(style.text_styles[&TextStyle::Body], bold(14.0));
-        assert_eq!(style.text_styles[&TextStyle::Small], bold(12.0));
-        assert_eq!(style.text_styles[&TextStyle::Button], bold(13.5));
-        assert_eq!(style.text_styles[&TextStyle::Monospace], bold(12.5));
+        assert_eq!(style.text_styles[&TextStyle::Body], semibold(14.0));
+        assert_eq!(style.text_styles[&TextStyle::Small], semibold(12.0));
+        assert_eq!(style.text_styles[&TextStyle::Button], semibold(13.5));
+        assert_eq!(
+            style.text_styles[&TextStyle::Monospace],
+            FontId::new(12.5, egui::FontFamily::Monospace)
+        );
 
         let bytm = BongTheme::from_appearance(
             &AppearanceConfig {

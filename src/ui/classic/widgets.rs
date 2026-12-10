@@ -4,28 +4,28 @@ use std::time::Duration;
 
 use bong::models::{CrossfadeStyle, Track};
 use egui::scroll_area::ScrollBarVisibility;
+use egui::epaint::{PathShape, PathStroke};
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect, RichText, Sense,
-    Stroke, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Pos2, Rect, RichText,
+    Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
 use crate::ui::artwork::{ArtworkCache, is_default_avatar_url};
 use crate::ui::classic::arrive;
 use crate::ui::classic::icons::{self, HeartAction};
-use crate::ui::classic::preset::RowLook;
+use crate::ui::classic::preset::{CardPlayStyle, PresetId, RowLook};
 use crate::ui::classic::theme::BongTheme;
-use crate::ui::color::{anim_bool_timed, unorm_ink};
+use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink};
 use crate::ui::state::{ViewsActions, format_duration_ms};
 
 const ROW_MENU_MEMORY_KEY: &str = "bong_track_row_menu";
 const SKELETON_REPAINT_INTERVAL: Duration = Duration::from_millis(33);
 const SHELF_ANIM_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 
-pub(crate) const TRACK_ROW_HEIGHT: f32 = 56.0;
 pub(crate) const TRACK_ROW_GAP: f32 = 4.0;
 pub(crate) const TRACK_THUMB_PX: f32 = 40.0;
 pub const SQUARE_CARD_W: f32 = 156.0;
-pub const SQUARE_CARD_H: f32 = 216.0;
+pub const SQUARE_CARD_H: f32 = 198.0;
 pub const SQUARE_CARD_ART: f32 = 144.0;
 pub const SQUARE_CARD_GAP: f32 = 12.0;
 
@@ -88,8 +88,9 @@ pub fn shelf_is_overflowing(ctx: &egui::Context, shelf_id: &str) -> bool {
         .is_some_and(|m| m.max_scroll_x > 1.0)
 }
 
-/// Renders rounded artwork (or a tonal monogram / vector music note placeholder while loading).
-pub fn paint_artwork_thumb(
+/// Renders rounded artwork with custom UV crop (or a tonal monogram / vector music note placeholder).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_artwork_thumb_uv(
     ui: &mut Ui,
     cache: &mut ArtworkCache,
     url: Option<&str>,
@@ -97,11 +98,29 @@ pub fn paint_artwork_thumb(
     size: Vec2,
     rounding: CornerRadius,
     theme: &BongTheme,
+    uv: Rect,
 ) -> Rect {
     let (rect, _) = ui.allocate_exact_size(size, Sense::empty());
+    paint_artwork_thumb_at(ui, cache, url, fallback_char, rect, rounding, theme, uv);
+    rect
+}
+
+/// Paints rounded artwork directly into a pre-computed `rect` with custom UV crop.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_artwork_thumb_at(
+    ui: &mut Ui,
+    cache: &mut ArtworkCache,
+    url: Option<&str>,
+    fallback_char: Option<char>,
+    rect: Rect,
+    rounding: CornerRadius,
+    theme: &BongTheme,
+    uv: Rect,
+) {
     let tex_id = url.and_then(|u| cache.get_or_request(ui.ctx(), u));
     if let Some(id) = tex_id {
-        egui::Image::from_texture(egui::load::SizedTexture::new(id, size))
+        egui::Image::from_texture(egui::load::SizedTexture::new(id, rect.size()))
+            .uv(uv)
             .corner_radius(rounding)
             .paint_at(ui, rect);
     } else {
@@ -109,7 +128,7 @@ pub fn paint_artwork_thumb(
             .rect_filled(rect, rounding, theme.surface_container_high);
         if let Some(ch) = fallback_char.filter(|c| !c.is_whitespace()) {
             let glyph: String = ch.to_uppercase().collect();
-            let font_sz = (size.y * 0.40).clamp(13.0, 26.0);
+            let font_sz = (rect.height() * 0.40).clamp(13.0, 26.0);
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -121,12 +140,33 @@ pub fn paint_artwork_thumb(
             icons::paint_music_note_icon(
                 ui.painter(),
                 rect.center(),
-                size.y * 0.44,
+                rect.height() * 0.44,
                 theme.on_surface_variant,
             );
         }
     }
-    rect
+}
+
+/// Renders rounded artwork (or a tonal monogram / vector music note placeholder while loading).
+pub fn paint_artwork_thumb(
+    ui: &mut Ui,
+    cache: &mut ArtworkCache,
+    url: Option<&str>,
+    fallback_char: Option<char>,
+    size: Vec2,
+    rounding: CornerRadius,
+    theme: &BongTheme,
+) -> Rect {
+    paint_artwork_thumb_uv(
+        ui,
+        cache,
+        url,
+        fallback_char,
+        size,
+        rounding,
+        theme,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+    )
 }
 
 /// Renders a circular artist avatar, falling back to a dark tonal circle and vector silhouette.
@@ -275,26 +315,6 @@ pub fn render_error_banner(
     }
 }
 
-pub fn paint_artwork_play_overlay(
-    painter: &egui::Painter,
-    art_rect: Rect,
-    rounding: CornerRadius,
-    icon_size: f32,
-) {
-    painter.rect_filled(
-        art_rect,
-        rounding,
-        Color32::from_rgba_unmultiplied(0, 0, 0, 108),
-    );
-    let badge_r = (art_rect.width().min(art_rect.height()) * 0.28).clamp(11.0, 20.0);
-    painter.circle_filled(
-        art_rect.center(),
-        badge_r,
-        Color32::from_rgba_unmultiplied(16, 14, 14, 195),
-    );
-    icons::paint_play_icon(painter, art_rect.center(), icon_size, Color32::WHITE);
-}
-
 fn active_row_menu_id(ctx: &egui::Context) -> Option<Id> {
     ctx.memory(|m| m.data.get_temp::<Option<Id>>(Id::new(ROW_MENU_MEMORY_KEY)).flatten())
 }
@@ -405,23 +425,27 @@ pub fn render_track_context_menu_button(
                             let item_hov = item_resp.hovered();
                             if item_hov {
                                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            let mh = anim_bool_timed(
+                                ui.ctx(),
+                                item_resp.id.with("mh"),
+                                item_hov,
+                                theme.scaled_anim_secs(0.12),
+                            );
+                            if mh > 0.004 {
                                 ui.painter().rect_filled(
                                     item_rect,
                                     CornerRadius::same(8),
-                                    theme.secondary_container,
+                                    unorm_ink(theme.is_light, theme.classic.menu_look.hover_alpha * mh),
                                 );
                             }
-                            let fg = if item_hov {
-                                theme.on_secondary_container
-                            } else {
-                                theme.on_surface
-                            };
+                            let slide = theme.classic.menu_look.item_slide * mh;
                             ui.painter().text(
-                                pos2(item_rect.left() + 10.0, item_rect.center().y),
+                                pos2(item_rect.left() + 10.0 + slide, item_rect.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 *label,
                                 theme.medium(13.0),
-                                fg,
+                                theme.on_surface,
                             );
                             if item_resp.clicked() {
                                 match idx {
@@ -467,13 +491,18 @@ pub(crate) fn row_pill_rect(row_rect: Rect) -> Rect {
 }
 
 pub(crate) fn scaled_row_rect(row_rect: Rect, hover_scale: f32, hover_t: f32) -> Rect {
-    let s = (hover_scale - 1.0).max(0.0) * hover_t.clamp(0.0, 1.0);
+    let s = (hover_scale - 1.0).max(0.0);
     if s <= 0.0005 {
         return row_rect;
     }
-    let dx = (row_rect.width() * s * 0.5).min(3.5);
-    let dy = (row_rect.height() * s * 0.5).min(1.5);
-    row_rect.expand2(vec2(dx, dy))
+    let t = hover_t.clamp(0.0, 1.0);
+    let pad_x = (row_rect.width() * s * 0.5).min(3.0);
+    let inset_x = pad_x * (1.0 - t);
+    let dy = (row_rect.height() * s * 0.5).min(1.5) * t;
+    Rect::from_min_max(
+        pos2(row_rect.left() + inset_x, row_rect.top() - dy),
+        pos2((row_rect.right() - inset_x).max(row_rect.left() + inset_x + 1.0), row_rect.bottom() + dy),
+    )
 }
 
 pub fn row_pill_fill_for_theme_with_look(
@@ -536,6 +565,18 @@ pub(crate) fn paint_row_thumb_overlay(
     }
 }
 
+pub(crate) fn current_bar_color(theme: &BongTheme) -> Color32 {
+    if theme.classic.id == PresetId::BetterYtm {
+        if theme.is_light {
+            theme.on_surface
+        } else {
+            Color32::WHITE
+        }
+    } else {
+        theme.primary
+    }
+}
+
 pub(crate) fn paint_current_row_left_bar(
     painter: &egui::Painter,
     row_rect: Rect,
@@ -546,12 +587,9 @@ pub(crate) fn paint_current_row_left_bar(
     if bar_px <= 0.0 {
         return;
     }
-    let bar_h = (row_rect.height() - 16.0).max(20.0);
-    let bar_rect = Rect::from_min_size(
-        pos2(row_rect.left(), row_rect.center().y - bar_h * 0.5),
-        vec2(bar_px, bar_h),
-    );
-    painter.rect_filled(bar_rect, CornerRadius::same(2), color.gamma_multiply(opacity));
+    let bar_rect = Rect::from_min_size(row_rect.min, vec2(bar_px, row_rect.height()));
+    let r = (bar_px * 0.5).round().clamp(1.0, 255.0) as u8;
+    painter.rect_filled(bar_rect, CornerRadius::same(r), color.gamma_multiply(opacity));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -601,7 +639,7 @@ fn render_track_row_core(
             ui.painter(),
             pill_rect,
             look.current_bar_px,
-            theme.primary,
+            current_bar_color(theme),
             ui.opacity(),
         );
     }
@@ -854,7 +892,7 @@ pub fn render_compact_track_tile(
         is_playing,
         is_liked,
         width,
-        TRACK_ROW_HEIGHT,
+        theme.classic.row_look.height,
         TRACK_THUMB_PX,
         false,
     )
@@ -962,6 +1000,140 @@ pub fn render_track_rows_slice(
     }
 }
 
+/// Shared circular `18x18px` M3E-style check button (zero icon) for `Auto-Vibe` rows.
+pub fn paint_circular_check(
+    ui: &Ui,
+    id: Id,
+    center: Pos2,
+    checked: bool,
+    theme: &BongTheme,
+) {
+    let t = anim_bool_timed(
+        ui.ctx(),
+        id.with("chk"),
+        checked,
+        theme.scaled_anim_secs(0.14),
+    );
+    if 1.0 - t > 0.01 {
+        ui.painter().circle_stroke(
+            center,
+            8.25,
+            Stroke::new(1.5_f32, unorm_ink(theme.is_light, 0.28 * (1.0 - t))),
+        );
+    }
+    if t > 0.01 {
+        ui.painter()
+            .circle_filled(center, 9.0, theme.primary.gamma_multiply(t));
+        let pts = vec![
+            center + vec2(-3.8, 0.2),
+            center + vec2(-1.1, 3.0),
+            center + vec2(4.0, -2.8),
+        ];
+        ui.painter().add(PathShape::line(
+            pts,
+            PathStroke::new(1.7_f32, theme.on_primary.gamma_multiply(t)),
+        ));
+    }
+}
+
+/// Shared clean `"Auto-Vibe"` row (zero icon) with right-aligned `18x18px` circular check button.
+pub fn render_auto_vibe_row(
+    ui: &mut Ui,
+    id_salt: impl Hash,
+    fixed_rect: Option<Rect>,
+    enabled: bool,
+    subtitle: Option<&str>,
+    theme: &BongTheme,
+) -> bool {
+    let row_id = ui.make_persistent_id(id_salt);
+    let (row_rect, resp) = if let Some(rect) = fixed_rect {
+        (rect, ui.interact(rect, row_id, Sense::click()))
+    } else {
+        let h = if subtitle.is_some() { 40.0 } else { 28.0 };
+        let w = ui.available_width().max(120.0);
+        let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::empty());
+        let resp = ui.interact(r, row_id, Sense::click());
+        (r, resp)
+    };
+
+    let hov = resp.hovered();
+    if hov {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let ht = anim_bool_timed(
+        ui.ctx(),
+        row_id.with("hov"),
+        hov,
+        theme.scaled_anim_secs(0.12),
+    );
+    if ht > 0.004 && subtitle.is_none() {
+        ui.painter().rect_filled(
+            row_rect,
+            CornerRadius::same(8),
+            unorm_ink(theme.is_light, 0.06 * ht),
+        );
+    }
+
+    let label_fg = if enabled || hov {
+        theme.on_surface
+    } else {
+        theme.on_surface_variant
+    };
+    let left_pad = if subtitle.is_some() { 0.0 } else { 8.0 };
+    if let Some(sub) = subtitle {
+        let title_galley = ui.painter().layout_no_wrap(
+            "Auto-Vibe".to_owned(),
+            theme.medium(13.5),
+            theme.on_surface,
+        );
+        let sub_galley = ui.painter().layout(
+            sub.to_owned(),
+            theme.regular(11.5),
+            theme.on_surface_variant,
+            (row_rect.width() - 36.0).max(100.0),
+        );
+        let total_h = title_galley.size().y + 2.0 + sub_galley.size().y;
+        let top = row_rect.center().y - total_h * 0.5;
+        let title_h = title_galley.size().y;
+        ui.painter()
+            .galley(pos2(row_rect.left(), top), title_galley, theme.on_surface);
+        ui.painter().galley(
+            pos2(row_rect.left(), top + title_h + 2.0),
+            sub_galley,
+            theme.on_surface_variant,
+        );
+    } else {
+        let galley = ui.painter().layout_no_wrap(
+            "Auto-Vibe".to_owned(),
+            theme.medium(12.5),
+            label_fg,
+        );
+        ui.painter().galley(
+            pos2(
+                row_rect.left() + left_pad,
+                row_rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            label_fg,
+        );
+    }
+
+    let check_center = pos2(row_rect.right() - 15.0, row_rect.center().y);
+    paint_circular_check(ui, row_id, check_center, enabled, theme);
+
+    resp.on_hover_text("Tự động thêm nhạc cùng vibe khi sắp hết hàng đợi")
+        .clicked()
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SquareCardOutcome {
+    pub clicked: bool,
+    pub artist_clicked: bool,
+    pub play_next_clicked: bool,
+    pub enqueue_clicked: bool,
+    pub copy_url_clicked: bool,
+}
+
 /// Returns `(card_fill, title_color, artist_color)` for active playing/hovered square cards.
 pub fn active_card_colors(theme: &BongTheme) -> (Color32, Color32, Color32) {
     (
@@ -971,9 +1143,9 @@ pub fn active_card_colors(theme: &BongTheme) -> (Color32, Color32, Color32) {
     )
 }
 
-/// Borderless square-cover card (`156x216`, `144x144` artwork, zero accent borders).
+/// Borderless square-cover card (`156x198`, `144x144` artwork, animated per-preset `CardLook`).
 #[allow(clippy::too_many_arguments)]
-pub fn render_square_track_card(
+pub fn render_square_track_card_ex(
     ui: &mut Ui,
     theme: &BongTheme,
     artwork: &mut ArtworkCache,
@@ -983,10 +1155,11 @@ pub fn render_square_track_card(
     artwork_url: Option<&str>,
     is_active: bool,
     is_playing: bool,
-) -> (bool, bool) {
+    enable_context_menu: bool,
+) -> SquareCardOutcome {
     let base_id = ui.make_persistent_id(id_salt);
-    let mut card_clicked = false;
-    let mut artist_clicked = false;
+    let menu_id = base_id.with("card_menu");
+    let mut out = SquareCardOutcome::default();
 
     ui.allocate_ui_with_layout(
         vec2(SQUARE_CARD_W, SQUARE_CARD_H),
@@ -996,21 +1169,38 @@ pub fn render_square_track_card(
             ui.set_max_size(vec2(SQUARE_CARD_W, SQUARE_CARD_H));
             let (card_rect, card_resp) =
                 ui.allocate_exact_size(vec2(SQUARE_CARD_W, SQUARE_CARD_H), Sense::click());
-            let pointer_in = card_resp.hovered() || ui.rect_contains_pointer(card_rect);
+            let menu_open = enable_context_menu && is_row_menu_open(ui.ctx(), menu_id);
+            let pointer_in = card_resp.hovered() || ui.rect_contains_pointer(card_rect) || menu_open;
             if pointer_in {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
+            if enable_context_menu && card_resp.secondary_clicked() {
+                set_active_row_menu_id(ui.ctx(), if menu_open { None } else { Some(menu_id) });
+            }
 
+            let h = anim_bool_timed(
+                ui.ctx(),
+                base_id.with("hov"),
+                pointer_in,
+                theme.scaled_anim_secs(0.15),
+            );
+            let card_look = theme.classic.card_look;
             let (active_fill, active_title_col, _) = active_card_colors(theme);
-            if is_active || pointer_in {
+            if is_active {
                 ui.painter().rect_filled(
                     card_rect,
                     CornerRadius::same(theme.classic.card_radius),
                     active_fill,
                 );
+            } else if h > 0.004 && card_look.hover_bg_alpha > 0.001 {
+                ui.painter().rect_filled(
+                    card_rect,
+                    CornerRadius::same(theme.classic.card_radius),
+                    unorm_ink(theme.is_light, card_look.hover_bg_alpha * h),
+                );
             }
 
-            let mut artist_interacted = false;
+            let mut secondary_interacted = false;
             let inner = card_rect.shrink2(vec2(6.0, 6.0));
             let art_corner = CornerRadius::same(theme.classic.cover_radius.min(24));
             ui.scope_builder(
@@ -1019,45 +1209,143 @@ pub fn render_square_track_card(
                     .layout(Layout::top_down(Align::Min)),
                 |ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
-                    let art_rect = paint_artwork_thumb(
+                    let (art_slot, _) =
+                        ui.allocate_exact_size(vec2(SQUARE_CARD_ART, SQUARE_CARD_ART), Sense::empty());
+                    let scale_grow = (card_look.hover_scale - 1.0).max(0.0) * h;
+                    let art_rect = if scale_grow > 0.0005 {
+                        art_slot.expand(art_slot.width() * scale_grow * 0.5)
+                    } else {
+                        art_slot
+                    };
+
+                    if h > 0.004 {
+                        if let Some([dy, blur, alpha]) = card_look.hover_shadow {
+                            ui.painter().add(
+                                egui::epaint::Shadow {
+                                    offset: [0, (dy * h).round() as i8],
+                                    blur: (blur * h).round().min(255.0) as u8,
+                                    spread: 0,
+                                    color: unorm_black(alpha * h),
+                                }
+                                .as_shape(art_rect, art_corner),
+                            );
+                        }
+                    }
+
+                    let z = (card_look.image_zoom * 0.5 * h).clamp(0.0, 0.25);
+                    let uv = Rect::from_min_max(pos2(z, z), pos2(1.0 - z, 1.0 - z));
+                    paint_artwork_thumb_at(
                         ui,
                         artwork,
                         artwork_url,
                         title.chars().next(),
-                        vec2(SQUARE_CARD_ART, SQUARE_CARD_ART),
+                        art_rect,
                         art_corner,
                         theme,
+                        uv,
                     );
 
-                    if is_active {
-                        ui.painter().rect_filled(
+                    if h > 0.004 && card_look.image_outline > 0.001 {
+                        ui.painter().rect_stroke(
                             art_rect,
                             art_corner,
-                            Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                            Stroke::new(1.0_f32, unorm_ink(theme.is_light, card_look.image_outline * h)),
+                            StrokeKind::Inside,
                         );
+                    }
+
+                    if is_active {
+                        ui.painter()
+                            .rect_filled(art_rect, art_corner, unorm_black(0.47));
                         let eq_rect = Rect::from_center_size(art_rect.center(), vec2(32.0, 28.0));
                         icons::paint_equalizer_bars(ui, base_id.with("eq"), eq_rect, is_playing);
-                    } else if pointer_in {
+                    } else if h > 0.004 {
                         ui.painter().rect_filled(
                             art_rect,
                             art_corner,
-                            Color32::from_rgba_unmultiplied(0, 0, 0, 92),
+                            unorm_black(card_look.image_dim * h),
                         );
-                        let bare_play = theme.classic.id == crate::ui::classic::preset::PresetId::Spicy;
-                        let fab_center = if bare_play {
-                            art_rect.center()
-                        } else {
-                            pos2(art_rect.right() - 22.0, art_rect.bottom() - 22.0)
-                        };
-                        if bare_play {
-                            icons::paint_play_icon(ui.painter(), fab_center, 26.0, Color32::WHITE);
-                        } else {
-                            ui.painter().circle_filled(fab_center, 16.0, theme.primary);
-                            icons::paint_play_icon(ui.painter(), fab_center, 14.0, theme.on_primary);
+                        match card_look.play_style {
+                            CardPlayStyle::BareCenter => {
+                                icons::paint_play_icon(
+                                    ui.painter(),
+                                    art_rect.center(),
+                                    26.0,
+                                    Color32::WHITE.gamma_multiply(h),
+                                );
+                            }
+                            CardPlayStyle::CircleWhiteBlack => {
+                                let fab_center =
+                                    pos2(art_rect.right() - 22.0, art_rect.bottom() - 22.0);
+                                ui.painter().circle_filled(
+                                    fab_center,
+                                    16.0,
+                                    Color32::WHITE.gamma_multiply(h),
+                                );
+                                icons::paint_play_icon(
+                                    ui.painter(),
+                                    fab_center,
+                                    14.0,
+                                    Color32::BLACK.gamma_multiply(h),
+                                );
+                            }
+                            CardPlayStyle::PrimaryFab => {
+                                let fab_center =
+                                    pos2(art_rect.right() - 22.0, art_rect.bottom() - 22.0);
+                                ui.painter().circle_filled(
+                                    fab_center,
+                                    16.0,
+                                    theme.primary.gamma_multiply(h),
+                                );
+                                icons::paint_play_icon(
+                                    ui.painter(),
+                                    fab_center,
+                                    14.0,
+                                    theme.on_primary.gamma_multiply(h),
+                                );
+                            }
                         }
                     }
 
-                    ui.add_space(6.0);
+                    if enable_context_menu && (pointer_in || is_row_menu_open(ui.ctx(), menu_id)) {
+                        let btn_rect = Rect::from_min_size(
+                            pos2(art_rect.right() - 32.0, art_rect.top() + 6.0),
+                            vec2(26.0, 26.0),
+                        );
+                        ui.painter()
+                            .circle_filled(btn_rect.center(), 13.0, unorm_black(0.55));
+                        let mut menu_pn = false;
+                        let mut menu_enq = false;
+                        let mut menu_copy = false;
+                        let mut menu_int = false;
+                        ui.scope_builder(
+                            UiBuilder::new()
+                                .max_rect(btn_rect)
+                                .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                            |ui| {
+                                let (pn, enq, copy, _, mi) = render_track_context_menu_button(
+                                    ui,
+                                    theme,
+                                    menu_id,
+                                    true,
+                                    vec2(26.0, 26.0),
+                                    15.0,
+                                );
+                                menu_pn = pn;
+                                menu_enq = enq;
+                                menu_copy = copy;
+                                menu_int = mi;
+                            },
+                        );
+                        out.play_next_clicked = menu_pn;
+                        out.enqueue_clicked = menu_enq;
+                        out.copy_url_clicked = menu_copy;
+                        if menu_int {
+                            secondary_interacted = true;
+                        }
+                    }
+
+                    ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(
                             RichText::new(title)
@@ -1073,21 +1361,49 @@ pub fn render_square_track_card(
                     );
                     let artist_resp = clickable_artist_label(ui, theme, artist, 11.5);
                     if artist_resp.clicked() {
-                        artist_clicked = true;
-                        artist_interacted = true;
+                        out.artist_clicked = true;
+                        secondary_interacted = true;
                     } else if artist_resp.hovered() || artist_resp.is_pointer_button_down_on() {
-                        artist_interacted = true;
+                        secondary_interacted = true;
                     }
                 },
             );
 
-            if !artist_interacted && card_resp.clicked() {
-                card_clicked = true;
+            if !secondary_interacted && card_resp.clicked() {
+                out.clicked = true;
             }
         },
     );
 
-    (card_clicked, artist_clicked)
+    out
+}
+
+/// Borderless square-cover card (`156x198`, `144x144` artwork, zero accent borders).
+#[allow(clippy::too_many_arguments)]
+pub fn render_square_track_card(
+    ui: &mut Ui,
+    theme: &BongTheme,
+    artwork: &mut ArtworkCache,
+    id_salt: impl Hash,
+    title: &str,
+    artist: &str,
+    artwork_url: Option<&str>,
+    is_active: bool,
+    is_playing: bool,
+) -> (bool, bool) {
+    let out = render_square_track_card_ex(
+        ui,
+        theme,
+        artwork,
+        id_salt,
+        title,
+        artist,
+        artwork_url,
+        is_active,
+        is_playing,
+        false,
+    );
+    (out.clicked, out.artist_clicked)
 }
 
 pub fn render_shelf_steppers(ui: &mut Ui, theme: &BongTheme, shelf_id: &str) {
@@ -1767,10 +2083,75 @@ mod tests {
             },
         );
         let has_4px_bar = out.shapes.iter().any(|cs| match &cs.shape {
-            egui::Shape::Rect(r) => (r.rect.width() - 4.0).abs() < 0.1 && r.fill == theme.primary,
+            egui::Shape::Rect(r) => {
+                (r.rect.width() - 4.0).abs() < 0.1
+                    && (r.rect.height() - 64.0).abs() < 0.5
+                    && r.fill == Color32::WHITE
+            }
             _ => false,
         });
-        assert!(has_4px_bar, "Better-YTM active row must draw 4px left vertical bar");
+        assert!(
+            has_4px_bar,
+            "Better-YTM active row must draw full-height 4px white left bar"
+        );
+
+        let fluent_theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::Fluent,
+                ..Default::default()
+            },
+            None,
+            Color32::from_rgb(0x60, 0xCD, 0xFF),
+            false,
+        );
+        let f_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 200.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_clickable_track_row(
+                        ui,
+                        &fluent_theme,
+                        &mut artwork,
+                        "fluent_active",
+                        "Track Title",
+                        "Artist",
+                        120_000,
+                        None,
+                        true,
+                        true,
+                        false,
+                    );
+                });
+            },
+        );
+        assert!(f_out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Rect(r) => {
+                (r.rect.width() - 3.0).abs() < 0.1
+                    && (r.rect.height() - 56.0).abs() < 0.5
+                    && r.fill == fluent_theme.primary
+            }
+            _ => false,
+        }));
+
+        for zero_preset in [
+            PresetId::AppleMusicRefine,
+            PresetId::Spicy,
+            PresetId::Clarity,
+        ] {
+            let zp_theme = BongTheme::from_appearance(
+                &AppearanceConfig {
+                    preset: zero_preset,
+                    ..Default::default()
+                },
+                None,
+                Color32::WHITE,
+                false,
+            );
+            assert_eq!(zp_theme.classic.row_look.current_bar_px, 0.0);
+        }
     }
 
     #[test]

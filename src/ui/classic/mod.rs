@@ -126,6 +126,18 @@ pub struct ClassicShell {
     pub tab_changed_this_frame: bool,
     pub last_search_header_visible: bool,
     pub last_vertical_scroll_id: Option<Id>,
+    pub scene_generation: u64,
+    last_screen_rect: egui::Rect,
+    last_page_scroll_y: f32,
+    last_queue_scroll_y: f32,
+    last_scene_cover_url: Option<String>,
+    last_page_bd_builds: u32,
+    last_np_bd_builds: u32,
+    last_scene_queue_open: bool,
+    last_scene_np_open: bool,
+    last_scene_np_queue_open: bool,
+    last_scene_search_gen: u64,
+    last_scene_loading_mask: u8,
 }
 
 impl ClassicShell {
@@ -185,6 +197,18 @@ impl ClassicShell {
             tab_changed_this_frame: false,
             last_search_header_visible: true,
             last_vertical_scroll_id: None,
+            scene_generation: 1,
+            last_screen_rect: egui::Rect::NOTHING,
+            last_page_scroll_y: 0.0,
+            last_queue_scroll_y: 0.0,
+            last_scene_cover_url: None,
+            last_page_bd_builds: 0,
+            last_np_bd_builds: 0,
+            last_scene_queue_open: false,
+            last_scene_np_open: false,
+            last_scene_np_queue_open: true,
+            last_scene_search_gen: 0,
+            last_scene_loading_mask: 0,
         }
     }
 
@@ -264,7 +288,6 @@ impl ClassicShell {
             || self.queue_drawer_animating
             || self.now_playing_animating
             || self.backdrop_animating
-            || self.bg_drift_active
             || self.disc_spin_active
     }
 
@@ -364,8 +387,10 @@ impl ClassicShell {
             ctx.data_mut(|d| d.insert_temp(id, next));
         }
 
+        let np_opaque_fullscreen = np_step.sheet_visible && np_step.slide_t >= 0.999;
+
         let mut page_bd_animating = false;
-        if input.theme_preset != ThemePreset::LinuxRice {
+        if !np_opaque_fullscreen && input.theme_preset != ThemePreset::LinuxRice {
             let small_img = cover_url
                 .as_deref()
                 .and_then(|u| input.artwork.small_image(u).cloned());
@@ -476,169 +501,176 @@ impl ClassicShell {
         }
         let mut appearance_changed = queue_width_changed;
 
-        // 3) Full-bleed Nav Rail
-        let prev_rail_expanded = self.rail_expanded;
-        let (nav_switched, go_home) = render_nav_rail(
-            ctx,
-            &self.theme,
-            self.rail_width,
-            &mut self.rail_expanded,
-            &mut self.nav,
-            &mut self.mascot_slots,
-            &mut out.win_actions,
-        );
-        if self.rail_expanded != prev_rail_expanded {
-            let target_w = if self.rail_expanded {
-                RAIL_EXPANDED_W
-            } else {
-                RAIL_COLLAPSED_W
-            };
-            self.rail_anim_start = Some((self.rail_width, target_w, now));
-        }
-        if let Some((from_w, to_w, started_at)) = self.rail_anim_start {
-            let rail_secs = self.theme.scaled_anim_secs(RAIL_ANIM_SECS);
-            let t = if rail_secs <= 0.001 {
-                1.0
-            } else {
-                (now.saturating_duration_since(started_at).as_secs_f32() / rail_secs)
-                    .clamp(0.0, 1.0)
-            };
-            let ease = 1.0 - (1.0 - t).powi(3);
-            self.rail_width = from_w + (to_w - from_w) * ease;
-            if t >= 1.0 {
-                self.rail_width = to_w;
-                self.rail_anim_start = None;
-            }
-        }
-        if go_home {
-            self.nav = NavDestination::Home;
-            self.now_playing_open = false;
-            self.pending_scroll_reset = true;
-            self.tab_changed_this_frame = true;
-            out.nav_switched = Some(NavDestination::Home);
-        }
-        if let Some(dest) = nav_switched {
-            self.now_playing_open = false;
-            self.pending_scroll_reset = true;
-            self.tab_changed_this_frame = true;
-            out.nav_switched = Some(dest);
-        }
-
-        let cur_view_key =
-            self.current_view_key(input.explore_state, input.search_state, input.artist_page);
-        if cur_view_key != self.last_view_key {
-            self.last_view_key = cur_view_key;
-            self.pending_scroll_reset = true;
-            self.tab_changed_this_frame = true;
-            arrive::page(ctx, now_secs);
-        }
-
+        // 3) Full-bleed Nav Rail & CentralPanel (culled when opaque Fullscreen Now Playing covers 100%)
         let mut central_panel_rect = ctx.screen_rect();
-        let reset_scroll = std::mem::take(&mut self.pending_scroll_reset);
-        let (view_actions, scroll_id) = egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(central_fill(&self.theme))
-                    .stroke(egui::Stroke::NONE)
-                    .inner_margin(egui::Margin::ZERO),
-            )
-            .show(ctx, |ui| {
-                let panel_rect = ui.max_rect();
-                central_panel_rect = panel_rect;
-                let (actions, page_scrolled, scroll_id) = match self.nav {
-                    NavDestination::Home => render_home_view(
-                        ui,
-                        &self.theme,
-                        input.state,
-                        input.liked_ids,
-                        input.history,
-                        false,
-                        input.home_recommendations,
-                        input.home_recs_loading,
-                        reset_scroll,
-                        input.artwork,
-                    ),
-                    NavDestination::Explore => render_explore_view(
-                        ui,
-                        &self.theme,
-                        input.state,
-                        input.explore_state,
-                        input.liked_ids,
-                        reset_scroll,
-                        input.artwork,
-                    ),
-                    NavDestination::Search => render_search_view(
-                        ui,
-                        &self.theme,
-                        input.state,
-                        input.search_state,
-                        input.is_searching,
-                        input.liked_ids,
-                        input.artwork,
-                        input.status_msg,
-                        input.error_msg,
-                        input.has_dismissable_error,
-                        reset_scroll,
-                    ),
-                    NavDestination::Library => render_library_view(
-                        ui,
-                        &self.theme,
-                        input.state,
-                        self.library_subtab,
-                        input.liked_tracks,
-                        input.liked_ids,
-                        input.history,
-                        reset_scroll,
-                        input.artwork,
-                    ),
-                    NavDestination::Settings => {
-                        let (actions, scrolled, sid, changed) = render_settings_view(
+        let mut page_scrolled_y = self.last_page_scroll_y;
+        let view_actions = if !np_opaque_fullscreen {
+            let prev_rail_expanded = self.rail_expanded;
+            let (nav_switched, go_home) = render_nav_rail(
+                ctx,
+                &self.theme,
+                self.rail_width,
+                &mut self.rail_expanded,
+                &mut self.nav,
+                &mut self.mascot_slots,
+                &mut out.win_actions,
+            );
+            if self.rail_expanded != prev_rail_expanded {
+                let target_w = if self.rail_expanded {
+                    RAIL_EXPANDED_W
+                } else {
+                    RAIL_COLLAPSED_W
+                };
+                self.rail_anim_start = Some((self.rail_width, target_w, now));
+            }
+            if let Some((from_w, to_w, started_at)) = self.rail_anim_start {
+                let rail_secs = self.theme.scaled_anim_secs(RAIL_ANIM_SECS);
+                let t = if rail_secs <= 0.001 {
+                    1.0
+                } else {
+                    (now.saturating_duration_since(started_at).as_secs_f32() / rail_secs)
+                        .clamp(0.0, 1.0)
+                };
+                let ease = 1.0 - (1.0 - t).powi(3);
+                self.rail_width = from_w + (to_w - from_w) * ease;
+                if t >= 1.0 {
+                    self.rail_width = to_w;
+                    self.rail_anim_start = None;
+                }
+            }
+            if go_home {
+                self.nav = NavDestination::Home;
+                self.now_playing_open = false;
+                self.pending_scroll_reset = true;
+                self.tab_changed_this_frame = true;
+                out.nav_switched = Some(NavDestination::Home);
+            }
+            if let Some(dest) = nav_switched {
+                self.now_playing_open = false;
+                self.pending_scroll_reset = true;
+                self.tab_changed_this_frame = true;
+                out.nav_switched = Some(dest);
+            }
+
+            let cur_view_key =
+                self.current_view_key(input.explore_state, input.search_state, input.artist_page);
+            if cur_view_key != self.last_view_key {
+                self.last_view_key = cur_view_key;
+                self.pending_scroll_reset = true;
+                self.tab_changed_this_frame = true;
+                arrive::page(ctx, now_secs);
+            }
+
+            let reset_scroll = std::mem::take(&mut self.pending_scroll_reset);
+            let (actions, scroll_id) = egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(central_fill(&self.theme))
+                        .stroke(egui::Stroke::NONE)
+                        .inner_margin(egui::Margin::ZERO),
+                )
+                .show(ctx, |ui| {
+                    let panel_rect = ui.max_rect();
+                    central_panel_rect = panel_rect;
+                    let (actions, page_scrolled, scroll_id) = match self.nav {
+                        NavDestination::Home => render_home_view(
                             ui,
                             &self.theme,
                             input.state,
-                            &mut self.appearance,
-                            input.ram,
-                            input.gpu_adapter_name,
+                            input.liked_ids,
+                            input.history,
+                            false,
+                            input.home_recommendations,
+                            input.home_recs_loading,
                             reset_scroll,
-                        );
-                        if changed {
-                            appearance_changed = true;
-                        }
-                        (actions, scrolled, sid)
-                    }
-                    NavDestination::Artist => {
-                        if let Some(artist_page) = input.artist_page {
-                            render_artist_view(
+                            input.artwork,
+                        ),
+                        NavDestination::Explore => render_explore_view(
+                            ui,
+                            &self.theme,
+                            input.state,
+                            input.explore_state,
+                            input.liked_ids,
+                            reset_scroll,
+                            input.artwork,
+                        ),
+                        NavDestination::Search => render_search_view(
+                            ui,
+                            &self.theme,
+                            input.state,
+                            input.search_state,
+                            input.is_searching,
+                            input.liked_ids,
+                            input.artwork,
+                            input.status_msg,
+                            input.error_msg,
+                            input.has_dismissable_error,
+                            reset_scroll,
+                        ),
+                        NavDestination::Library => render_library_view(
+                            ui,
+                            &self.theme,
+                            input.state,
+                            self.library_subtab,
+                            input.liked_tracks,
+                            input.liked_ids,
+                            input.history,
+                            reset_scroll,
+                            input.artwork,
+                        ),
+                        NavDestination::Settings => {
+                            let (actions, scrolled, sid, changed) = render_settings_view(
                                 ui,
                                 &self.theme,
                                 input.state,
-                                artist_page,
-                                input.liked_ids,
+                                &mut self.appearance,
+                                input.ram,
+                                input.gpu_adapter_name,
                                 reset_scroll,
-                                input.artwork,
-                            )
-                        } else {
-                            render_home_view(
-                                ui,
-                                &self.theme,
-                                input.state,
-                                input.liked_ids,
-                                input.history,
-                                false,
-                                input.home_recommendations,
-                                input.home_recs_loading,
-                                reset_scroll,
-                                input.artwork,
-                            )
+                            );
+                            if changed {
+                                appearance_changed = true;
+                            }
+                            (actions, scrolled, sid)
                         }
-                    }
-                };
+                        NavDestination::Artist => {
+                            if let Some(artist_page) = input.artist_page {
+                                render_artist_view(
+                                    ui,
+                                    &self.theme,
+                                    input.state,
+                                    artist_page,
+                                    input.liked_ids,
+                                    reset_scroll,
+                                    input.artwork,
+                                )
+                            } else {
+                                render_home_view(
+                                    ui,
+                                    &self.theme,
+                                    input.state,
+                                    input.liked_ids,
+                                    input.history,
+                                    false,
+                                    input.home_recommendations,
+                                    input.home_recs_loading,
+                                    reset_scroll,
+                                    input.artwork,
+                                )
+                            }
+                        }
+                    };
 
-                paint_page_top_fade(ui.painter(), panel_rect, &self.theme, page_scrolled);
-                (actions, scroll_id)
-            })
-            .inner;
-        self.last_vertical_scroll_id = Some(scroll_id);
+                    page_scrolled_y = page_scrolled;
+                    paint_page_top_fade(ui.painter(), panel_rect, &self.theme, page_scrolled);
+                    (actions, scroll_id)
+                })
+                .inner;
+            self.last_vertical_scroll_id = Some(scroll_id);
+            actions
+        } else {
+            ViewsActions::default()
+        };
 
         // Bug 1 fix: ONLY gate Search Header on `!np_step.sheet_visible` — NEVER on `accent_blend < 1.0`.
         self.last_search_header_visible = !np_step.sheet_visible;
@@ -698,6 +730,49 @@ impl ClassicShell {
         out.view_actions.reload_page |= header_reload_clicked;
         out.debounce_repaint = debounce_repaint;
         self.arrive_active = arrive::is_active(ctx);
+
+        let screen_rect = ctx.screen_rect();
+        let queue_scroll_y = ctx
+            .data(|d| d.get_temp::<f32>(Id::new("bong_queue_drawer_scroll_y")))
+            .unwrap_or(0.0);
+        let loading_mask = u8::from(input.is_searching)
+            | (u8::from(input.home_recs_loading) << 1)
+            | (u8::from(input.explore_state.loading_vibe.is_some()) << 2)
+            | (u8::from(input.artist_page.is_some_and(|p| p.is_loading)) << 3);
+        let scene_dirty = screen_rect != self.last_screen_rect
+            || (page_scrolled_y - self.last_page_scroll_y).abs() > 0.1
+            || (queue_scroll_y - self.last_queue_scroll_y).abs() > 0.1
+            || self.arrive_active
+            || self.rail_anim_start.is_some()
+            || self.queue_drawer_animating
+            || self.now_playing_animating
+            || self.backdrop_animating
+            || self.bg_drift_active
+            || self.tab_changed_this_frame
+            || appearance_changed
+            || queue_width_changed
+            || cover_url != self.last_scene_cover_url
+            || self.page_backdrop.builds != self.last_page_bd_builds
+            || self.np_backdrop.builds != self.last_np_bd_builds
+            || self.queue_drawer_open != self.last_scene_queue_open
+            || self.now_playing_open != self.last_scene_np_open
+            || self.np_queue_open != self.last_scene_np_queue_open
+            || input.search_state.request_gen != self.last_scene_search_gen
+            || loading_mask != self.last_scene_loading_mask;
+        if scene_dirty {
+            self.scene_generation = self.scene_generation.wrapping_add(1);
+            self.last_screen_rect = screen_rect;
+            self.last_page_scroll_y = page_scrolled_y;
+            self.last_queue_scroll_y = queue_scroll_y;
+            self.last_scene_cover_url = cover_url;
+            self.last_page_bd_builds = self.page_backdrop.builds;
+            self.last_np_bd_builds = self.np_backdrop.builds;
+            self.last_scene_queue_open = self.queue_drawer_open;
+            self.last_scene_np_open = self.now_playing_open;
+            self.last_scene_np_queue_open = self.np_queue_open;
+            self.last_scene_search_gen = input.search_state.request_gen;
+            self.last_scene_loading_mask = loading_mask;
+        }
         out
     }
 }

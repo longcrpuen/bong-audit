@@ -3,7 +3,7 @@ use winit::window::ResizeDirection;
 
 use crate::ui::state::WindowActions;
 
-const RESIZE_EDGE_PX: f32 = 6.0;
+const RESIZE_EDGE_PX: f32 = 4.0;
 const RESIZE_CORNER_PX: f32 = 8.0;
 
 pub fn hit_test_resize_direction(screen: Rect, pos: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
@@ -229,6 +229,7 @@ mod tests {
             hit_test_resize_direction(screen, pos2(998.0, 350.0)),
             Some((ResizeDirection::East, CursorIcon::ResizeHorizontal))
         );
+        assert_eq!(hit_test_resize_direction(screen, pos2(995.0, 350.0)), None);
         assert_eq!(hit_test_resize_direction(screen, pos2(500.0, 350.0)), None);
     }
 }

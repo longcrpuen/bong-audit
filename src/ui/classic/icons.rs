@@ -10,7 +10,7 @@ use egui::{
 use crate::ui::classic::preset::PresetId;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::vector::{self, IconKey};
-use crate::ui::color::lerp_color;
+use crate::ui::color::{anim_bool_timed, lerp_color};
 
 const DEFAULT_UNLIKE_MS: f64 = 600.0;
 const UNLIKE_RETURN_SECS: f64 = 0.22;
@@ -120,15 +120,13 @@ pub fn paint_equalizer_bars(ui: &Ui, id: Id, rect: Rect, is_playing: bool) {
     let static_heights = [0.46_f32, 0.78_f32, 0.58_f32];
 
     for (i, &static_h) in static_heights.iter().enumerate() {
-        let target_frac = if is_playing {
+        let bar_id = id.with(("eq_bar", i));
+        let frac = if is_playing {
             let phase = time * 6.5 + i as f32 * 1.65;
             0.28 + 0.72 * (phase.sin() * 0.5 + 0.5)
         } else {
-            static_h
+            ui.ctx().animate_value_with_time(bar_id, static_h, 0.08)
         };
-
-        let bar_id = id.with(("eq_bar", i));
-        let frac = ui.ctx().animate_value_with_time(bar_id, target_frac, 0.08);
         let h = (max_h * frac).max(3.0);
         let x = start_x + i as f32 * (bar_w + gap);
         let r = Rect::from_min_max(pos2(x, bottom - h), pos2(x + bar_w, bottom));
@@ -140,7 +138,7 @@ pub fn paint_equalizer_bars(ui: &Ui, id: Id, rect: Rect, is_playing: bool) {
     }
 
     if is_playing {
-        ui.ctx().request_repaint_after(Duration::from_millis(50));
+        ui.ctx().request_repaint_after(Duration::from_millis(83));
     }
 }
 
@@ -241,10 +239,6 @@ pub fn paint_reload_icon(painter: &Painter, center: Pos2, size: f32, color: Colo
 
 pub fn paint_trash_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     vector::paint_icon(painter, IconKey::Trash, center, size, color);
-}
-
-pub fn paint_sparkle_radio_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    vector::paint_icon(painter, IconKey::SparkleRadio, center, size, color);
 }
 
 pub fn paint_close_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
@@ -409,6 +403,13 @@ pub fn borderless_heart_button(
     let now = ui.input(|i| i.time);
     let mut action = HeartAction::None;
     let mut drain_progress = 0.0_f32;
+    let lh = anim_bool_timed(
+        ui.ctx(),
+        id.with("hov"),
+        hovered,
+        theme.scaled_anim_secs(0.13),
+    );
+    let draw_size = icon_size * (1.0 + (theme.classic.controls.like_hover_scale - 1.0) * lh);
 
     if !is_liked {
         ui.ctx()
@@ -418,7 +419,7 @@ pub fn borderless_heart_button(
         } else {
             theme.on_surface_variant
         };
-        paint_heart_icon(ui.painter(), rect.center(), icon_size, false, fg);
+        paint_heart_icon(ui.painter(), rect.center(), draw_size, false, fg);
         if resp.clicked() {
             action = HeartAction::Like;
         }
@@ -524,19 +525,19 @@ pub fn borderless_heart_button(
     let fg = lerp_color(dim_gray, active_fg, fill_factor);
 
     if drain_progress > 0.001 {
-        paint_heart_icon(ui.painter(), rect.center(), icon_size, false, dim_gray);
+        paint_heart_icon(ui.painter(), rect.center(), draw_size, false, dim_gray);
         if fill_factor > 0.02 {
-            let half = icon_size * 0.52;
+            let half = draw_size * 0.52;
             let fill_top = rect.center().y + half - (half * 2.0 * fill_factor);
             let clip_rect = Rect::from_min_max(
                 pos2(rect.left() - 2.0, fill_top),
                 pos2(rect.right() + 2.0, rect.bottom() + 2.0),
             );
             let clipped = ui.painter().with_clip_rect(ui.clip_rect().intersect(clip_rect));
-            paint_heart_icon(&clipped, rect.center(), icon_size, true, fg);
+            paint_heart_icon(&clipped, rect.center(), draw_size, true, fg);
         }
     } else {
-        paint_heart_icon(ui.painter(), rect.center(), icon_size, true, fg);
+        paint_heart_icon(ui.painter(), rect.center(), draw_size, true, fg);
     }
 
     let owns_hint = ui.ctx().data(|d| {
@@ -741,24 +742,29 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0));
         let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(32.0, 32.0));
 
-        let play_out = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                time: Some(0.5),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    paint_equalizer_bars(ui, Id::new("eq_test"), rect, true);
-                });
-            },
-        );
+        let mut play_out = egui::FullOutput::default();
+        for f in 0..3 {
+            play_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(f as f64 * 0.25),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        paint_equalizer_bars(ui, Id::new("eq_test"), rect, true);
+                    });
+                },
+            );
+        }
+        let play_delay = play_out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay);
         assert!(
-            play_out
-                .viewport_output
-                .get(&egui::ViewportId::ROOT)
-                .is_some_and(|v| v.repaint_delay <= Duration::from_millis(100)),
-            "playing equalizer must request periodic animation repaints"
+            play_delay.is_some_and(|d| d >= Duration::from_millis(50)
+                && d <= Duration::from_millis(100)),
+            "playing equalizer must throttle repaints to ~12 Hz (83ms - 1 frame), got {play_delay:?}"
         );
 
         let pause_out = ctx.run(

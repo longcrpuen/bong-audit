@@ -12,20 +12,22 @@ use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::chrome::{titlebar_buttons_rect, titlebar_right_gap};
 use crate::ui::classic::icons::{self, HeartAction};
 use crate::ui::classic::player_bar::compute_floating_bar_rect;
-use crate::ui::classic::preset::{QUEUE_DRAWER_MAX_W, QUEUE_DRAWER_MIN_W};
+use crate::ui::classic::preset::{QUEUE_DRAWER_MAX_W, QUEUE_DRAWER_MIN_W, paint_frosted_glass};
 use crate::ui::classic::theme::{BongTheme, ThemePreset};
 use crate::ui::classic::widgets::{
-    TRACK_ROW_GAP, TRACK_THUMB_PX, is_row_menu_open, paint_artwork_thumb,
-    paint_current_row_left_bar, paint_row_thumb_overlay, render_track_context_menu_button,
-    row_pill_fill_for_theme_with_look, scaled_row_rect,
+    TRACK_ROW_GAP, TRACK_THUMB_PX, current_bar_color, is_row_menu_open, paint_artwork_thumb,
+    paint_current_row_left_bar, paint_row_thumb_overlay, render_auto_vibe_row,
+    render_track_context_menu_button, row_pill_fill_for_theme_with_look, scaled_row_rect,
 };
-use crate::ui::color::{anim_bool_timed, ease_out_cubic, lerp_color, unorm_ink, unorm_tint};
+use crate::ui::color::{
+    anim_bool_timed, ease_out_cubic, unorm_black, unorm_ink, unorm_tint, unorm_white,
+};
 use crate::ui::state::{ViewsActions, WindowActions, format_duration_ms};
 use crate::ui::window_frame::handle_drag_response;
 
 const QUEUE_DRAWER_DOCK_MIN_W: f32 = 1000.0;
 const QUEUE_DRAWER_ANIM_SECS: f32 = 0.30;
-pub(crate) const QUEUE_BOTTOM_FADE_H: f32 = 44.0;
+pub(crate) const QUEUE_DISSOLVE_H: f32 = 40.0;
 
 pub(crate) fn queue_uses_bottom_fade(theme: &BongTheme) -> bool {
     theme.classic.player_bar_floating || theme.classic.bar_alpha < 0.99
@@ -41,36 +43,44 @@ pub(crate) fn queue_footer_top(screen: Rect, theme: &BongTheme) -> f32 {
 
 pub(crate) fn queue_bottom_padding(theme: &BongTheme) -> f32 {
     if theme.classic.player_bar_floating {
-        theme.bar_height() + QUEUE_BOTTOM_FADE_H
+        theme.bar_height() + QUEUE_DISSOLVE_H
     } else if queue_uses_bottom_fade(theme) {
-        QUEUE_BOTTOM_FADE_H + 16.0
+        QUEUE_DISSOLVE_H + 16.0
     } else {
         0.0
     }
 }
 
-pub(crate) fn paint_queue_bottom_fade(painter: &egui::Painter, rect: Rect, surface: Color32) {
-    const STEPS: usize = 10;
-    if rect.height() <= 1.0 || rect.width() <= 1.0 {
-        return;
+pub(crate) fn queue_effective_cutoff_y(
+    screen: Rect,
+    panel_rect: Rect,
+    theme: &BongTheme,
+) -> Option<f32> {
+    if !queue_uses_bottom_fade(theme) {
+        return None;
     }
-    let target_alpha = f32::from(surface.a()) / 255.0;
-    let rgb = Color32::from_rgb(surface.r(), surface.g(), surface.b());
-    let mut mesh = Mesh::default();
-    for i in 0..=STEPS {
-        let t = i as f32 / STEPS as f32;
-        let a = ease_out_cubic(t) * target_alpha;
-        let y = rect.top() + rect.height() * t;
-        let c = unorm_tint(rgb, a);
-        mesh.colored_vertex(pos2(rect.left(), y), c);
-        mesh.colored_vertex(pos2(rect.right(), y), c);
+    if theme.classic.player_bar_floating {
+        let bar = compute_floating_bar_rect(screen, &theme.classic);
+        if panel_rect.right() <= bar.left() || panel_rect.left() >= bar.right() {
+            return None;
+        }
+        Some((bar.top() - 6.0).min(panel_rect.bottom()))
+    } else {
+        Some((queue_footer_top(screen, theme) - 6.0).min(panel_rect.bottom()))
     }
-    for i in 0..STEPS as u32 {
-        let b = i * 2;
-        mesh.add_triangle(b, b + 1, b + 2);
-        mesh.add_triangle(b + 1, b + 3, b + 2);
+}
+
+pub(crate) fn queue_row_dissolve_alpha(row_top: f32, row_h: f32, cutoff_y: f32) -> f32 {
+    let fade_top = cutoff_y - QUEUE_DISSOLVE_H;
+    let row_mid = row_top + row_h * 0.5;
+    if row_mid <= fade_top {
+        1.0
+    } else if row_mid >= cutoff_y {
+        0.0
+    } else {
+        let t = ((cutoff_y - row_mid) / QUEUE_DISSOLVE_H).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
     }
-    painter.add(Shape::mesh(mesh));
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -187,27 +197,50 @@ pub fn queue_drawer_ease(raw_t: f32, opening: bool) -> f32 {
 
 pub fn queue_drawer_surface(theme: &BongTheme, is_floating: bool) -> (Color32, Stroke) {
     let base = theme.surface_elevated();
-    let alpha = theme.classic.queue_look.surface_alpha.clamp(0.5, 1.0);
+    let alpha = theme.classic.queue_look.surface_alpha.clamp(0.0, 1.0);
+    if alpha <= 0.005 {
+        let fill = if is_floating {
+            if theme.is_light {
+                unorm_white(0.55)
+            } else {
+                unorm_black(0.35)
+            }
+        } else {
+            Color32::TRANSPARENT
+        };
+        return (fill, Stroke::NONE);
+    }
     if theme.is_light {
         let fill = if is_floating && theme.glass_on {
-            Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 240)
+            unorm_tint(base, 240.0 / 255.0)
         } else {
             base
         };
         (fill, Stroke::NONE)
     } else {
         let fill = if theme.glass_on {
-            let a = if is_floating {
-                232
-            } else {
-                (alpha * 255.0).round() as u8
-            };
-            Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a)
+            let a = if is_floating { 232.0 / 255.0 } else { alpha };
+            unorm_tint(base, a)
         } else {
             base
         };
         (fill, Stroke::NONE)
     }
+}
+
+fn paint_queue_left_edge(ctx: &egui::Context, theme: &BongTheme, rect: Rect) {
+    if theme.classic.queue_look.surface_alpha <= 0.05 {
+        ctx.layer_painter(egui::LayerId::new(
+            Order::Foreground,
+            Id::new("bong_queue_left_shadow"),
+        ))
+        .line_segment(
+            [rect.left_top(), rect.left_bottom()],
+            Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.06)),
+        );
+        return;
+    }
+    paint_queue_left_shadow(ctx, theme, rect);
 }
 
 fn paint_queue_left_shadow(ctx: &egui::Context, theme: &BongTheme, rect: Rect) {
@@ -338,7 +371,7 @@ pub fn render_queue_drawer(
                 let clip_rect = ui.max_rect();
                 side_rect = clip_rect;
                 ui.set_clip_rect(clip_rect);
-                paint_queue_left_shadow(ctx, theme, clip_rect);
+                paint_queue_left_edge(ctx, theme, clip_rect);
                 let full_rect =
                     Rect::from_min_size(clip_rect.min, vec2(drawer_w, clip_rect.height()));
                 render_queue_drawer_contents(
@@ -349,7 +382,6 @@ pub fn render_queue_drawer(
                     artwork,
                     screen,
                     full_rect,
-                    docked_fill,
                     &mut actions,
                     &mut close_requested,
                     win_actions,
@@ -398,9 +430,14 @@ pub fn render_queue_drawer(
                 let (panel_rect, _) =
                     ui.allocate_exact_size(vec2(drawer_w, drawer_h), Sense::click());
                 float_panel_rect = panel_rect;
+                if theme.classic.queue_look.surface_alpha <= 0.05 && theme.glass_on {
+                    if let Some(glass) = theme.classic.bar_glass {
+                        paint_frosted_glass(ui.painter(), panel_rect, 0.0, glass, 1.0);
+                    }
+                }
                 ui.painter()
                     .rect_filled(panel_rect, CornerRadius::ZERO, floating_fill);
-                paint_queue_left_shadow(ctx, theme, panel_rect);
+                paint_queue_left_edge(ctx, theme, panel_rect);
                 render_queue_drawer_contents(
                     ui,
                     theme,
@@ -409,7 +446,6 @@ pub fn render_queue_drawer(
                     artwork,
                     screen,
                     panel_rect,
-                    floating_fill,
                     &mut actions,
                     &mut close_requested,
                     win_actions,
@@ -445,7 +481,6 @@ fn render_queue_drawer_contents(
     artwork: &mut ArtworkCache,
     screen: Rect,
     panel_rect: Rect,
-    drawer_fill: Color32,
     actions: &mut ViewsActions,
     close_requested: &mut bool,
     win_actions: &mut WindowActions,
@@ -467,27 +502,9 @@ fn render_queue_drawer_contents(
         handle_drag_response(&drag_resp, win_actions);
     }
 
-    let pill_rest = unorm_ink(theme.is_light, 0.07);
     let pill_hover = unorm_ink(theme.is_light, 0.12);
 
-    let count_text = state.queue.len().to_string();
-    let count_galley = ui
-        .painter()
-        .layout_no_wrap(count_text, theme.mono(10.5), theme.on_surface_variant);
-    let count_pill_w = count_galley.size().x + 12.0;
-    let count_pill_h = (count_galley.size().y + 4.0).max(16.0);
-
-    let title_unwrapped_w = ui
-        .painter()
-        .layout_no_wrap("Hàng đợi".to_owned(), theme.display(20.0), theme.on_surface)
-        .size()
-        .x;
-    let show_count_pill = hdr.title_rect.width() >= title_unwrapped_w + 6.0 + count_pill_w;
-    let max_title_w = if show_count_pill {
-        (hdr.title_rect.width() - count_pill_w - 6.0).max(16.0)
-    } else {
-        hdr.title_rect.width().max(16.0)
-    };
+    let max_title_w = hdr.title_rect.width().max(16.0);
     let mut title_job = egui::text::LayoutJob::simple_singleline(
         "Hàng đợi".to_owned(),
         theme.display(20.0),
@@ -504,25 +521,7 @@ fn render_queue_drawer_contents(
         hdr.title_rect.left(),
         hdr.title_rect.center().y - title_galley.size().y * 0.5,
     );
-    let title_w = title_galley.size().x;
     ui.painter().galley(title_pos, title_galley, theme.on_surface);
-
-    if show_count_pill {
-        let pill_rect = Rect::from_min_size(
-            pos2(
-                hdr.title_rect.left() + title_w + 6.0,
-                hdr.title_rect.center().y - count_pill_h * 0.5,
-            ),
-            vec2(count_pill_w, count_pill_h),
-        );
-        ui.painter()
-            .rect_filled(pill_rect, CornerRadius::same(8), pill_rest);
-        ui.painter().galley(
-            pill_rect.center() - count_galley.size() * 0.5,
-            count_galley,
-            theme.on_surface_variant,
-        );
-    }
 
     let queue_empty = state.queue.is_empty();
     let trash_resp = ui.interact(
@@ -569,149 +568,133 @@ fn render_queue_drawer_contents(
         *close_requested = true;
     }
 
-    let vibe_on = state.auto_radio_enabled;
-    let vibe_id = ui.make_persistent_id("bong_queue_auto_vibe_row");
-    let vibe_resp = ui.interact(hdr.auto_vibe_rect, vibe_id, Sense::click());
-    let vibe_hov = vibe_resp.hovered();
-    if vibe_hov {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        ui.painter().rect_filled(
-            hdr.auto_vibe_rect,
-            CornerRadius::same(8),
-            unorm_ink(theme.is_light, 0.06),
-        );
-    }
-    let vibe_fg = if vibe_on || vibe_hov {
-        theme.on_surface
-    } else {
-        theme.on_surface_variant
-    };
-    let vibe_label = ui.painter().layout_no_wrap(
-        "Auto-Vibe".to_owned(),
-        theme.medium(12.5),
-        vibe_fg,
-    );
-    ui.painter().galley(
-        pos2(
-            hdr.auto_vibe_rect.left() + 8.0,
-            hdr.auto_vibe_rect.center().y - vibe_label.size().y * 0.5,
-        ),
-        vibe_label,
-        vibe_fg,
-    );
-    let sw_t = anim_bool_timed(
-        ui.ctx(),
-        vibe_id.with("sw"),
-        vibe_on,
-        theme.scaled_anim_secs(0.14),
-    );
-    let sw_rect = Rect::from_center_size(
-        pos2(hdr.auto_vibe_rect.right() - 20.0, hdr.auto_vibe_rect.center().y),
-        vec2(28.0, 16.0),
-    );
-    let sw_track = lerp_color(unorm_ink(theme.is_light, 0.18), theme.primary, sw_t);
-    ui.painter()
-        .rect_filled(sw_rect, CornerRadius::same(8), sw_track);
-    let thumb_x = egui::lerp((sw_rect.left() + 8.0)..=(sw_rect.right() - 8.0), sw_t);
-    let thumb_col = lerp_color(theme.on_surface_variant, theme.on_primary, sw_t);
-    ui.painter()
-        .circle_filled(pos2(thumb_x, sw_rect.center().y), 5.5, thumb_col);
-    if vibe_resp
-        .on_hover_text("Tự động thêm nhạc cùng vibe khi sắp hết hàng đợi")
-        .clicked()
-    {
-        actions.set_auto_radio_enabled = Some(!vibe_on);
+    if render_auto_vibe_row(
+        ui,
+        "bong_queue_auto_vibe_row",
+        Some(hdr.auto_vibe_rect),
+        state.auto_radio_enabled,
+        None,
+        theme,
+    ) {
+        actions.set_auto_radio_enabled = Some(!state.auto_radio_enabled);
     }
 
-    let uses_fade = queue_uses_bottom_fade(theme);
-    let footer_top = queue_footer_top(screen, theme);
+    let cutoff_y = queue_effective_cutoff_y(screen, panel_rect, theme);
     let body_top = (hdr.auto_vibe_rect.bottom() + 8.0).min(panel_rect.bottom());
-    let body_bottom = if uses_fade {
-        panel_rect.bottom().min(footer_top).max(body_top)
-    } else {
-        panel_rect.bottom().max(body_top)
-    };
+    let body_bottom = cutoff_y.unwrap_or(panel_rect.bottom()).max(body_top);
     let body_rect = Rect::from_min_max(
-        pos2(panel_rect.left() + side_pad, body_top),
+        pos2(panel_rect.left(), body_top),
         pos2(
-            (panel_rect.right() - side_pad).max(panel_rect.left() + side_pad + 40.0),
+            panel_rect.right().max(panel_rect.left() + side_pad * 2.0 + 40.0),
             body_bottom,
         ),
     );
+    let pad_i8 = side_pad.round().clamp(0.0, 127.0) as i8;
 
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(body_rect)
             .layout(Layout::top_down(Align::Min)),
         |ui| {
-
+            ui.set_clip_rect(ui.clip_rect().intersect(body_rect));
             if state.queue.is_empty() {
-                Frame::new()
-                    .fill(unorm_ink(theme.is_light, 0.04))
-                    .corner_radius(CornerRadius::same(theme.classic.queue_look.radius))
-                    .stroke(Stroke::NONE)
-                    .inner_margin(Margin::same(14))
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(pad_i8, 0))
                     .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new("Hàng đợi đang trống.")
-                                    .font(theme.ui_font(13.0))
-                                    .color(theme.on_surface),
-                            );
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new("Nhấn vào bài hát để phát hoặc nhấn + để thêm.")
-                                    .font(theme.body_font(12.0))
-                                    .color(theme.on_surface_variant),
-                            );
-                        });
+                        Frame::new()
+                            .fill(unorm_ink(theme.is_light, 0.04))
+                            .corner_radius(CornerRadius::same(theme.classic.queue_look.radius))
+                            .stroke(Stroke::NONE)
+                            .inner_margin(Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new("Hàng đợi đang trống.")
+                                            .font(theme.ui_font(13.0))
+                                            .color(theme.on_surface),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new("Nhấn vào bài hát để phát hoặc nhấn + để thêm.")
+                                            .font(theme.body_font(12.0))
+                                            .color(theme.on_surface_variant),
+                                    );
+                                });
+                            });
                     });
             } else {
                 let autoscroll =
                     should_autoscroll_queue(ui.ctx(), "global_queue_scroll", state);
-                egui::ScrollArea::vertical()
+                let scroll_out = egui::ScrollArea::vertical()
                     .id_salt("global_queue_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
-                        let row_w = ui.available_width();
-                        for (idx, track) in state.queue.iter().enumerate() {
-                            let is_cur = state.queue_index == Some(idx);
-                            let row_outcome = render_queue_track_row(
-                                ui,
-                                theme,
-                                artwork,
-                                ("queue_drawer_row", idx, track.id),
-                                track,
-                                row_w,
-                                is_cur,
-                                state.is_playing,
-                                liked_ids.contains(&track.id),
-                                true,
-                            );
-                            if autoscroll && is_cur {
-                                ui.scroll_to_rect(row_outcome.rect, Some(Align::Center));
-                            }
-                            apply_queue_row_outcome(row_outcome, track, idx, state.queue_index, actions);
-                        }
-                        let bottom_pad = queue_bottom_padding(theme);
-                        if bottom_pad > 0.0 {
-                            ui.add_space(bottom_pad);
-                        }
+                        ui.set_clip_rect(ui.clip_rect().intersect(body_rect));
+                        Frame::NONE
+                            .inner_margin(Margin::symmetric(pad_i8, 0))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
+                                let row_w = ui.available_width();
+                                let row_h = theme.classic.row_look.height;
+                                for (idx, track) in state.queue.iter().enumerate() {
+                                    let is_cur = state.queue_index == Some(idx);
+                                    let row_top = ui.cursor().min.y;
+                                    let row_alpha = cutoff_y.map_or(1.0, |cy| {
+                                        queue_row_dissolve_alpha(row_top, row_h, cy)
+                                    });
+                                    if row_alpha <= 0.004 {
+                                        let (skipped_rect, _) =
+                                            ui.allocate_exact_size(vec2(row_w, row_h), Sense::empty());
+                                        if autoscroll && is_cur {
+                                            ui.scroll_to_rect(skipped_rect, Some(Align::Center));
+                                        }
+                                        continue;
+                                    }
+                                    ui.scope(|ui| {
+                                        if row_alpha < 0.999 {
+                                            ui.multiply_opacity(row_alpha);
+                                        }
+                                        let row_outcome = render_queue_track_row(
+                                            ui,
+                                            theme,
+                                            artwork,
+                                            ("queue_drawer_row", idx, track.id),
+                                            track,
+                                            row_w,
+                                            is_cur,
+                                            state.is_playing,
+                                            liked_ids.contains(&track.id),
+                                            true,
+                                        );
+                                        if autoscroll && is_cur {
+                                            ui.scroll_to_rect(row_outcome.rect, Some(Align::Center));
+                                        }
+                                        apply_queue_row_outcome(
+                                            row_outcome,
+                                            track,
+                                            idx,
+                                            state.queue_index,
+                                            actions,
+                                        );
+                                    });
+                                }
+                                let bottom_pad = if cutoff_y.is_some() {
+                                    queue_bottom_padding(theme)
+                                } else {
+                                    0.0
+                                };
+                                if bottom_pad > 0.0 {
+                                    ui.add_space(bottom_pad);
+                                }
+                            });
                     });
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(Id::new("bong_queue_drawer_scroll_y"), scroll_out.state.offset.y);
+                });
             }
         },
     );
-
-    if uses_fade && body_bottom > body_top + 8.0 {
-        let fade_h = QUEUE_BOTTOM_FADE_H.min(body_bottom - body_top);
-        let fade_rect = Rect::from_min_max(
-            pos2(panel_rect.left(), body_bottom - fade_h),
-            pos2(panel_rect.right(), body_bottom),
-        );
-        paint_queue_bottom_fade(ui.painter(), fade_rect, drawer_fill);
-    }
 }
 
 pub(crate) fn apply_queue_row_outcome(
@@ -781,21 +764,19 @@ pub(crate) fn render_queue_track_row(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let opacity = ui.opacity();
     let hover_t = anim_bool_timed(ui.ctx(), row_id.with("hov"), pointer_in, 0.15);
     let rounding = CornerRadius::same(q_look.radius);
     let pill_rect = scaled_row_rect(row_rect, look.hover_scale, hover_t);
     if let Some(fill) = row_pill_fill_for_theme_with_look(theme, look, is_current, hover_t) {
-        ui.painter()
-            .rect_filled(pill_rect, rounding, fill.gamma_multiply(opacity));
+        ui.painter().rect_filled(pill_rect, rounding, fill);
     }
     if is_current && look.current_bar_px > 0.0 {
         paint_current_row_left_bar(
             ui.painter(),
             pill_rect,
             look.current_bar_px,
-            theme.primary,
-            opacity,
+            current_bar_color(theme),
+            ui.opacity(),
         );
     }
 
@@ -857,8 +838,7 @@ pub(crate) fn render_queue_track_row(
         theme.active_row_title_color(cover_acc)
     } else {
         theme.on_surface
-    }
-    .gamma_multiply(opacity);
+    };
 
     let title_font = if is_current {
         theme.bold(14.5)
@@ -880,7 +860,7 @@ pub(crate) fn render_queue_track_row(
     ui.painter()
         .galley(pos2(text_x, cy - 18.0), title_galley, title_color);
 
-    let artist_color = theme.on_surface_variant.gamma_multiply(opacity);
+    let artist_color = theme.on_surface_variant;
     let mut artist_job = egui::text::LayoutJob::simple_singleline(
         track.artist.clone(),
         theme.body_font(13.0),
@@ -1184,25 +1164,44 @@ mod tests {
             if preset == PresetId::BetterYtm {
                 assert!(
                     out.shapes.iter().any(|cs| match &cs.shape {
-                        egui::Shape::Rect(r) => (r.rect.width() - 4.0).abs() < 0.1 && r.fill == theme.primary,
+                        egui::Shape::Rect(r) => {
+                            (r.rect.width() - 4.0).abs() < 0.1
+                                && (r.rect.height() - 64.0).abs() < 0.5
+                                && r.fill == Color32::WHITE
+                        }
                         _ => false,
                     }),
-                    "Better-YTM active queue row must draw 4px left indicator bar"
+                    "Better-YTM active queue row must draw full-height 4px white left bar"
                 );
             }
         }
     }
 
     #[test]
-    fn floating_queue_drawer_adds_scroll_padding_fade_mesh_and_clears_titlebar() {
+    fn floating_queue_drawer_clips_at_cutoff_and_guards_x_intersection() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("tokio rt");
         let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
         let state = sample_state(six_tracks());
-        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        let wide_screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 720.0));
+        let narrow_screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
 
+        // Wide window: Apple Music Refine 1200px centered bar [360..1560] does NOT overlap right drawer [1580..1920]
+        let amr = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::AppleMusicRefine,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let right_drawer = Rect::from_min_size(pos2(1920.0 - 340.0, 0.0), vec2(340.0, 720.0));
+        assert_eq!(queue_effective_cutoff_y(wide_screen, right_drawer, &amr), None);
+
+        // Narrow window: 1200px bar overlaps right drawer [940..1280], cutoff_y = footer_top - 6.0
         for preset in [
             PresetId::AppleMusicRefine,
             PresetId::BetterYtm,
@@ -1219,13 +1218,13 @@ mod tests {
                 false,
             );
             let expected_pad = if theme.classic.player_bar_floating {
-                theme.bar_height() + QUEUE_BOTTOM_FADE_H
+                theme.bar_height() + QUEUE_DISSOLVE_H
             } else {
-                QUEUE_BOTTOM_FADE_H + 16.0
+                QUEUE_DISSOLVE_H + 16.0
             };
             assert!(
                 (queue_bottom_padding(&theme) - expected_pad).abs() < 0.01,
-                "{preset:?} must add footer + fade scroll padding"
+                "{preset:?} must add footer + dissolve scroll padding"
             );
             let ctx = egui::Context::default();
             configure_vietnamese_fonts(&ctx);
@@ -1234,7 +1233,7 @@ mod tests {
             let liked = HashSet::new();
             let out = ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(screen),
+                    screen_rect: Some(narrow_screen),
                     ..Default::default()
                 },
                 |ctx| {
@@ -1251,38 +1250,30 @@ mod tests {
                     );
                 },
             );
-            let footer_top = queue_footer_top(screen, &theme);
-            let fade_mesh = out
-                .shapes
-                .iter()
-                .find_map(|cs| match &cs.shape {
-                    egui::Shape::Mesh(m) if m.vertices.len() >= 20 => Some(m),
-                    _ => None,
-                })
-                .expect("queue drawer must paint smooth >=10-step bottom fade mesh");
-            let mesh_bottom = fade_mesh
-                .vertices
-                .iter()
-                .map(|v| v.pos.y)
-                .fold(f32::NEG_INFINITY, f32::max);
+            let footer_top = queue_footer_top(narrow_screen, &theme);
+            let cutoff_y = footer_top - 6.0;
+            // No opaque fade slab mesh emitted.
             assert!(
-                (mesh_bottom - footer_top).abs() <= 1.0,
-                "{preset:?} fade mesh bottom {mesh_bottom} must align with footer_top {footer_top}"
+                !out.shapes.iter().any(|cs| match &cs.shape {
+                    egui::Shape::Mesh(m) => m.vertices.len() >= 20,
+                    _ => false,
+                }),
+                "{preset:?} must not emit legacy opaque fade mesh"
             );
             assert!(
                 out.shapes.iter().all(|cs| match &cs.shape {
                     egui::Shape::Text(t) if t.galley.job.text.contains("Queue Track") => {
-                        t.pos.y <= footer_top + 1.0
+                        cs.clip_rect.bottom() <= cutoff_y + 0.5 && t.pos.y <= cutoff_y + 1.0
                     }
                     _ => true,
                 }),
-                "{preset:?} queue text must never bleed below footer_top"
+                "{preset:?} queue text must clip at cutoff_y {cutoff_y}"
             );
-            if theme.classic.player_bar_floating {
-                let bar_rect =
-                    crate::ui::classic::player_bar::compute_floating_bar_rect(screen, &theme.classic);
-                assert!((bar_rect.center().x - screen.center().x).abs() < 1.0);
-            }
+            // Dissolve curve bounds check:
+            assert_eq!(queue_row_dissolve_alpha(cutoff_y - 100.0, 56.0, cutoff_y), 1.0);
+            assert_eq!(queue_row_dissolve_alpha(cutoff_y, 56.0, cutoff_y), 0.0);
+            let mid = queue_row_dissolve_alpha(cutoff_y - 48.0, 56.0, cutoff_y);
+            assert!(mid > 0.0 && mid < 1.0);
         }
 
         let docked = BongTheme::from_appearance(
@@ -1295,6 +1286,14 @@ mod tests {
             false,
         );
         assert_eq!(queue_bottom_padding(&docked), 0.0);
+        assert_eq!(
+            queue_effective_cutoff_y(
+                narrow_screen,
+                Rect::from_min_size(pos2(940.0, 0.0), vec2(340.0, 640.0)),
+                &docked
+            ),
+            None
+        );
 
         assert!(queue_drawer_ease(0.25, true) > 0.25);
         assert!(queue_drawer_ease(0.75, false) < 0.75);
@@ -1380,7 +1379,7 @@ mod tests {
         // Label starts cleanly near left padding without a sparkle icon glyph preceding it.
         assert!((auto_vibe_x - (1280.0 - 340.0 + 12.0 + 8.0)).abs() < 2.0);
         assert!(!out.shapes.iter().any(|cs| match &cs.shape {
-            egui::Shape::Text(t) => t.galley.job.text == "\u{e412}",
+            egui::Shape::Text(t) => t.galley.job.text == "\u{e412}" || t.galley.job.text == "6",
             _ => false,
         }));
     }

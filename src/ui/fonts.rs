@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "kebab-case")]
 pub enum UiFontFamily {
     #[default]
+    #[serde(alias = "plus-jakarta-sans")]
     Inter,
-    PlusJakartaSans,
     SegoeUi,
 }
 
@@ -16,7 +16,6 @@ impl UiFontFamily {
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Inter => "Inter",
-            Self::PlusJakartaSans => "Plus Jakarta Sans",
             Self::SegoeUi => "Segoe UI",
         }
     }
@@ -26,9 +25,9 @@ impl UiFontFamily {
 #[serde(rename_all = "kebab-case")]
 pub enum FontChoice {
     #[default]
+    #[serde(alias = "plus-jakarta-sans")]
     Preset,
     Inter,
-    PlusJakartaSans,
     SegoeUi,
 }
 
@@ -48,11 +47,6 @@ static INTER_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/Inter-Medium.ttf
 static INTER_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-SemiBold.ttf");
 static INTER_EXTRABOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-ExtraBold.ttf");
 static LUCIDE: &[u8] = include_bytes!("../../assets/fonts/lucide.ttf");
-
-static PJS_REGULAR: &[u8] = include_bytes!("../../assets/fonts/PlusJakartaSans-Regular.ttf");
-static PJS_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/PlusJakartaSans-Medium.ttf");
-static PJS_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/PlusJakartaSans-SemiBold.ttf");
-static PJS_BOLD: &[u8] = include_bytes!("../../assets/fonts/PlusJakartaSans-Bold.ttf");
 static JETBRAINS_MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -86,50 +80,104 @@ pub fn icon_font(size: f32) -> FontId {
 }
 
 #[cfg(windows)]
-fn load_windows_segoe_fonts() -> [Option<Vec<u8>>; 4] {
-    let fonts_dir = std::env::var_os("SystemRoot")
+fn windows_fonts_dir() -> std::path::PathBuf {
+    std::env::var_os("SystemRoot")
         .map(|r| std::path::PathBuf::from(r).join("Fonts"))
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\Fonts"));
-    let read_opt = |name: &str| std::fs::read(fonts_dir.join(name)).ok();
-    let regular = read_opt("SegUIVar.ttf").or_else(|| read_opt("segoeui.ttf"));
-    let light = read_opt("segoeuil.ttf");
-    let semibold = read_opt("seguisb.ttf");
-    let bold = read_opt("segoeuib.ttf");
-    [regular, light, semibold, bold]
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\Fonts"))
+}
+
+/// Maps a read-only system font file for the process lifetime so `FontData::from_static`
+/// stays zero-copy (`Cow::Borrowed`) without cloning bytes into Private Working Set.
+#[cfg(windows)]
+fn map_file_readonly_static(path: &std::path::Path) -> Option<&'static [u8]> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetFileSizeEx, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
+    };
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: Null-terminated UTF-16 path; handles are closed right after mapping and the
+    // read-only view stays mapped for `'static` process lifetime so `FontData::from_static` never dangles.
+    unsafe {
+        let file = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            HANDLE::default(),
+        )
+        .ok()?;
+        let mut size: i64 = 0;
+        let got_size = GetFileSizeEx(file, &mut size).is_ok();
+        let Ok(len) = usize::try_from(size) else {
+            let _ = CloseHandle(file);
+            return None;
+        };
+        if !got_size || len == 0 {
+            let _ = CloseHandle(file);
+            return None;
+        }
+        let mapping = CreateFileMappingW(file, None, PAGE_READONLY, 0, 0, PCWSTR::null());
+        let _ = CloseHandle(file);
+        let Ok(mapping) = mapping else {
+            return None;
+        };
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        let _ = CloseHandle(mapping);
+        if view.Value.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(view.Value.cast::<u8>(), len))
+    }
+}
+
+#[cfg(windows)]
+fn load_windows_segoe_fonts() -> &'static [Option<&'static [u8]>; 4] {
+    static SEGOE: OnceLock<[Option<&'static [u8]>; 4]> = OnceLock::new();
+    SEGOE.get_or_init(|| {
+        let fonts_dir = windows_fonts_dir();
+        let map_opt = |name: &str| map_file_readonly_static(&fonts_dir.join(name));
+        let regular = map_opt("SegUIVar.ttf").or_else(|| map_opt("segoeui.ttf"));
+        let light = map_opt("segoeuil.ttf");
+        let semibold = map_opt("seguisb.ttf");
+        let bold = map_opt("segoeuib.ttf");
+        [regular, light, semibold, bold]
+    })
 }
 
 #[cfg(not(windows))]
-fn load_windows_segoe_fonts() -> [Option<Vec<u8>>; 4] {
-    [None, None, None, None]
+fn load_windows_segoe_fonts() -> &'static [Option<&'static [u8]>; 4] {
+    &[None, None, None, None]
 }
 
 #[cfg(windows)]
 fn load_windows_fallback_fonts_uncached() -> Vec<(String, Arc<FontData>)> {
-    let fonts_dir = std::env::var_os("SystemRoot")
-        .map(|r| std::path::PathBuf::from(r).join("Fonts"))
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\Fonts"));
-    let read_opt = |name: &str| {
-        let p = fonts_dir.join(name);
-        if p.exists() {
-            std::fs::read(p).ok()
-        } else {
-            None
-        }
-    };
-
+    let fonts_dir = windows_fonts_dir();
     let mut out = Vec::new();
     for (key, file) in [
         ("sys_segoeui", "segoeui.ttf"),
         ("sys_seguisym", "seguisym.ttf"),
         ("sys_seguiemj", "seguiemj.ttf"),
     ] {
-        if let Some(bytes) = read_opt(file) {
-            out.push((key.to_owned(), Arc::new(FontData::from_owned(bytes))));
+        if let Some(bytes) = map_file_readonly_static(&fonts_dir.join(file)) {
+            out.push((key.to_owned(), Arc::new(FontData::from_static(bytes))));
         }
     }
     for cjk_file in ["YuGothR.ttc", "meiryo.ttc", "msyh.ttc", "malgun.ttf"] {
-        if let Some(bytes) = read_opt(cjk_file) {
-            let mut fd = FontData::from_owned(bytes);
+        if let Some(bytes) = map_file_readonly_static(&fonts_dir.join(cjk_file)) {
+            let mut fd = FontData::from_static(bytes);
             fd.index = 0;
             out.push(("sys_cjk".to_owned(), Arc::new(fd)));
             break;
@@ -209,44 +257,17 @@ pub fn build_font_definitions(family: UiFontFamily, all_bold: bool) -> FontDefin
                     bold_c,
                 )
             }
-            UiFontFamily::PlusJakartaSans => {
-                let pjs_regular = "pjs_regular".to_owned();
-                let pjs_medium = "pjs_medium".to_owned();
-                let pjs_semibold = "pjs_semibold".to_owned();
-                let pjs_bold = "pjs_bold".to_owned();
-                fonts
-                    .font_data
-                    .insert(pjs_regular.clone(), Arc::new(FontData::from_static(PJS_REGULAR)));
-                fonts
-                    .font_data
-                    .insert(pjs_medium.clone(), Arc::new(FontData::from_static(PJS_MEDIUM)));
-                fonts
-                    .font_data
-                    .insert(pjs_semibold.clone(), Arc::new(FontData::from_static(PJS_SEMIBOLD)));
-                fonts
-                    .font_data
-                    .insert(pjs_bold.clone(), Arc::new(FontData::from_static(PJS_BOLD)));
-
-                let bold_c = vec![pjs_bold, inter_extrabold, inter_regular.clone()];
-                (
-                    vec![pjs_regular.clone(), inter_light, inter_regular.clone()],
-                    vec![pjs_regular, inter_regular.clone()],
-                    vec![pjs_medium, inter_medium, inter_regular.clone()],
-                    vec![pjs_semibold, inter_semibold.clone(), inter_regular.clone()],
-                    bold_c.clone(),
-                    bold_c,
-                )
-            }
             UiFontFamily::SegoeUi => {
-                let [reg_b, light_b, sb_b, bold_b] = load_windows_segoe_fonts();
-                let insert_opt = |fonts: &mut FontDefinitions, key: &str, bytes: Option<Vec<u8>>| {
-                    bytes.map(|b| {
-                        fonts
-                            .font_data
-                            .insert(key.to_owned(), Arc::new(FontData::from_owned(b)));
-                        key.to_owned()
-                    })
-                };
+                let [reg_b, light_b, sb_b, bold_b] = *load_windows_segoe_fonts();
+                let insert_opt =
+                    |fonts: &mut FontDefinitions, key: &str, bytes: Option<&'static [u8]>| {
+                        bytes.map(|b| {
+                            fonts
+                                .font_data
+                                .insert(key.to_owned(), Arc::new(FontData::from_static(b)));
+                            key.to_owned()
+                        })
+                    };
                 let s_reg = insert_opt(&mut fonts, "segoe_regular", reg_b);
                 let s_light = insert_opt(&mut fonts, "segoe_light", light_b);
                 let s_sb = insert_opt(&mut fonts, "segoe_semibold", sb_b);
@@ -304,20 +325,19 @@ pub fn build_font_definitions(family: UiFontFamily, all_bold: bool) -> FontDefin
             .insert(FontFamily::Name("medium".into()), semibold_chain.clone());
         fonts
             .families
-            .insert(FontFamily::Name("semibold".into()), semibold_chain.clone());
+            .insert(FontFamily::Name("semibold".into()), semibold_chain);
         fonts
             .families
-            .insert(FontFamily::Name("bold".into()), semibold_chain.clone());
+            .insert(FontFamily::Name("bold".into()), bold_chain);
         fonts
             .families
             .insert(FontFamily::Name("display".into()), display_chain.clone());
         fonts
             .families
             .insert(FontFamily::Name("extrabold".into()), display_chain);
-        let mut mono_bold = semibold_chain;
-        mono_bold.push(mono_key);
-        mono_bold.push(inter_regular);
-        fonts.families.insert(FontFamily::Monospace, mono_bold);
+        fonts
+            .families
+            .insert(FontFamily::Monospace, vec![mono_key, inter_regular]);
     } else {
         fonts
             .families
@@ -408,11 +428,7 @@ mod tests {
     #[test]
     fn font_registry_maps_display_to_bold_with_regular_fallback_chains() {
         assert_eq!(display_font_id(20.0), bold(20.0));
-        for family in [
-            UiFontFamily::Inter,
-            UiFontFamily::PlusJakartaSans,
-            UiFontFamily::SegoeUi,
-        ] {
+        for family in [UiFontFamily::Inter, UiFontFamily::SegoeUi] {
             let defs = build_font_definitions(family, false);
             assert!(defs.families.contains_key(&FontFamily::Proportional));
             assert!(defs.families.contains_key(&FontFamily::Name("icons".into())));
@@ -436,35 +452,40 @@ mod tests {
             }
             assert!(defs.families.contains_key(&FontFamily::Monospace));
             for (k, d) in &defs.font_data {
-                if k.starts_with("inter_")
-                    || k.starts_with("pjs_")
-                    || k == "bong_mono"
-                    || k == "lucide"
-                {
-                    assert!(
-                        matches!(d.font, std::borrow::Cow::Borrowed(_)),
-                        "bundled font {k} must stay borrowed"
-                    );
-                }
+                assert!(
+                    matches!(d.font, std::borrow::Cow::Borrowed(_)),
+                    "font {k} must stay zero-copy Cow::Borrowed"
+                );
             }
         }
 
         let bold_defs = build_font_definitions(UiFontFamily::Inter, true);
         assert_eq!(bold_defs.families[&FontFamily::Proportional][0], "inter_semibold");
-        for fam in ["light", "regular", "medium", "semibold", "bold"] {
+        for fam in ["light", "regular", "medium", "semibold"] {
             assert_eq!(
                 bold_defs.families[&FontFamily::Name(fam.into())][0],
                 "inter_semibold",
-                "all_bold must promote {fam} to inter_semibold"
+                "all_bold must map {fam} to inter_semibold"
             );
         }
+        for fam in ["bold", "display", "extrabold"] {
+            assert_eq!(
+                bold_defs.families[&FontFamily::Name(fam.into())][0],
+                "inter_extrabold",
+                "all_bold must keep {fam} on bold_chain (800)"
+            );
+        }
+        assert_eq!(bold_defs.families[&FontFamily::Monospace][0], "bong_mono");
+
+        let migrated: FontChoice =
+            serde_json::from_str("\"plus-jakarta-sans\"").expect("alias deserializes");
+        assert_eq!(migrated, FontChoice::Preset);
 
         let ctx = egui::Context::default();
         assert!(install_fonts(&ctx, UiFontFamily::Inter, false));
         assert!(!install_fonts(&ctx, UiFontFamily::Inter, false));
         assert!(install_fonts(&ctx, UiFontFamily::Inter, true));
         assert!(!install_fonts(&ctx, UiFontFamily::Inter, true));
-        assert!(install_fonts(&ctx, UiFontFamily::PlusJakartaSans, false));
         assert!(install_fonts(&ctx, UiFontFamily::SegoeUi, false));
         assert!(!install_fonts(&ctx, UiFontFamily::SegoeUi, false));
     }
@@ -507,11 +528,7 @@ mod tests {
             .map(|(k, _)| k.clone())
             .collect();
 
-        for family in [
-            UiFontFamily::Inter,
-            UiFontFamily::PlusJakartaSans,
-            UiFontFamily::SegoeUi,
-        ] {
+        for family in [UiFontFamily::Inter, UiFontFamily::SegoeUi] {
             for all_bold in [false, true] {
                 let defs = build_font_definitions(family, all_bold);
                 assert_eq!(

@@ -7,7 +7,7 @@ use egui::{
 
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::vector::{self, IconKey};
-use crate::ui::color::{unorm_black, unorm_ink, unorm_white};
+use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_white};
 use crate::ui::state::{
     SEARCH_DEBOUNCE_MS, SearchBarAction, SearchBarState, looks_like_soundcloud_url,
 };
@@ -266,14 +266,26 @@ pub fn render_search_bar(
                                 vec2(ui.available_width(), 30.0),
                                 Sense::click(),
                             );
-                            if is_selected || row_resp.hovered() {
+                            let row_hov = is_selected || row_resp.hovered();
+                            if row_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            let mh = anim_bool_timed(
+                                ui.ctx(),
+                                row_resp.id.with("mh"),
+                                row_hov,
+                                theme.scaled_anim_secs(0.12),
+                            );
+                            if mh > 0.004 {
                                 ui.painter().rect_filled(
                                     row_rect,
                                     CornerRadius::same(10),
-                                    theme.secondary_container,
+                                    unorm_ink(theme.is_light, theme.classic.menu_look.hover_alpha * mh),
                                 );
                             }
-                            let text_pos = egui::pos2(row_rect.left() + 12.0, row_rect.center().y);
+                            let slide = theme.classic.menu_look.item_slide * mh;
+                            let text_pos =
+                                egui::pos2(row_rect.left() + 12.0 + slide, row_rect.center().y);
                             ui.painter().text(
                                 text_pos,
                                 egui::Align2::LEFT_CENTER,
