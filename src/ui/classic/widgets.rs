@@ -16,7 +16,7 @@ use crate::ui::classic::chrome;
 use crate::ui::classic::icons::{self, HeartAction};
 use crate::ui::classic::preset::{CardPlayStyle, PresetId, RowLook};
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT};
-use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink};
+use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_white};
 use crate::ui::state::{ViewsActions, format_duration_ms};
 
 const ROW_MENU_MEMORY_KEY: &str = "bong_track_row_menu";
@@ -1230,14 +1230,18 @@ pub struct SquareCardOutcome {
 
 /// Returns `(card_fill, title_color, artist_color)` for active playing/hovered square cards.
 pub fn active_card_colors(theme: &BongTheme) -> (Color32, Color32, Color32) {
-    (
-        unorm_ink(theme.is_light, 0.08),
-        theme.on_surface,
-        theme.on_surface_variant,
-    )
+    let fill = if theme.classic.card_fill > 0.0 {
+        unorm_ink(
+            theme.is_light,
+            (theme.classic.card_fill + 0.04).clamp(0.0, 0.25),
+        )
+    } else {
+        Color32::TRANSPARENT
+    };
+    (fill, theme.on_surface, theme.on_surface_variant)
 }
 
-/// Borderless square-cover card (`156x204`, `144x144` artwork, animated per-preset `CardLook`).
+/// Square-cover card (`144x144` artwork, frameless by default matching `ytm-rs`, or subtly framed when `card_fill > 0.0`).
 #[allow(clippy::too_many_arguments)]
 pub fn render_square_track_card_ex(
     ui: &mut Ui,
@@ -1255,16 +1259,26 @@ pub fn render_square_track_card_ex(
     let menu_id = base_id.with("card_menu");
     let mut out = SquareCardOutcome::default();
 
+    let has_outer_box = theme.classic.card_fill > 0.0 || theme.classic.card_stroke > 0.0;
+    let pad = if has_outer_box { 6.0 } else { 0.0 };
+    let card_w = SQUARE_CARD_ART + pad * 2.0;
+    let card_h = if has_outer_box {
+        SQUARE_CARD_H + 8.0
+    } else {
+        SQUARE_CARD_H
+    };
+
     ui.allocate_ui_with_layout(
-        vec2(SQUARE_CARD_W, SQUARE_CARD_H),
+        vec2(card_w, card_h),
         Layout::top_down(Align::Min),
         |ui| {
-            ui.set_min_size(vec2(SQUARE_CARD_W, SQUARE_CARD_H));
-            ui.set_max_size(vec2(SQUARE_CARD_W, SQUARE_CARD_H));
+            ui.set_min_size(vec2(card_w, card_h));
+            ui.set_max_size(vec2(card_w, card_h));
             let (card_rect, card_resp) =
-                ui.allocate_exact_size(vec2(SQUARE_CARD_W, SQUARE_CARD_H), Sense::click());
+                ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
             let menu_open = enable_context_menu && is_row_menu_open(ui.ctx(), menu_id);
-            let pointer_in = card_resp.hovered() || ui.rect_contains_pointer(card_rect) || menu_open;
+            let pointer_in =
+                card_resp.hovered() || ui.rect_contains_pointer(card_rect) || menu_open;
             if pointer_in {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
@@ -1281,25 +1295,34 @@ pub fn render_square_track_card_ex(
             let card_look = theme.classic.card_look;
             let (active_fill, active_title_col, _) = active_card_colors(theme);
             let art_corner = CornerRadius::same(theme.classic.cover_radius.min(24));
-            let card_corner = CornerRadius::same(concentric_outer(art_corner.nw, 6.0));
-            if is_active {
-                ui.painter().rect_filled(card_rect, card_corner, active_fill);
-            } else if h > 0.004 && card_look.hover_bg_alpha > 0.001 {
-                ui.painter().rect_filled(
+            let card_corner = CornerRadius::same(concentric_outer(art_corner.nw, pad));
+
+            if theme.classic.card_fill > 0.0 {
+                let fill = if is_active {
+                    active_fill
+                } else {
+                    let a = (theme.classic.card_fill + card_look.hover_bg_alpha * 0.5 * h)
+                        .clamp(0.0, 0.25);
+                    unorm_ink(theme.is_light, a)
+                };
+                ui.painter().rect_filled(card_rect, card_corner, fill);
+            }
+            if theme.classic.card_stroke > 0.0 {
+                ui.painter().rect_stroke(
                     card_rect,
                     card_corner,
-                    unorm_ink(theme.is_light, card_look.hover_bg_alpha * h),
+                    Stroke::new(1.0_f32, unorm_ink(theme.is_light, theme.classic.card_stroke)),
+                    StrokeKind::Inside,
                 );
             }
 
             let mut secondary_interacted = false;
-            let inner = Rect::from_min_max(
-                card_rect.min + vec2(6.0, 6.0),
-                card_rect.max - vec2(6.0, 12.0),
+            let art_slot = Rect::from_min_size(
+                card_rect.min + vec2(pad, pad),
+                vec2(SQUARE_CARD_ART, SQUARE_CARD_ART),
             );
-            let art_slot = Rect::from_min_size(inner.min, vec2(SQUARE_CARD_ART, SQUARE_CARD_ART));
             let scale_grow = (card_look.hover_scale - 1.0).max(0.0) * h;
-            let art_rect = if scale_grow > 0.0005 {
+            let img = if scale_grow > 0.0005 {
                 art_slot.expand(art_slot.width() * scale_grow * 0.5)
             } else {
                 art_slot
@@ -1314,7 +1337,7 @@ pub fn render_square_track_card_ex(
                             spread: 0,
                             color: unorm_black(alpha * h),
                         }
-                        .as_shape(art_rect, art_corner),
+                        .as_shape(img, art_corner),
                     );
                 }
             }
@@ -1326,47 +1349,51 @@ pub fn render_square_track_card_ex(
                 artwork,
                 artwork_url,
                 title.chars().next(),
-                art_rect,
+                img,
                 art_corner,
                 theme,
                 uv,
             );
 
-            if h > 0.004 && card_look.image_outline > 0.001 {
-                ui.painter().rect_stroke(
-                    art_rect,
+            if is_active {
+                ui.painter()
+                    .rect_filled(img, art_corner, unorm_black(0.47));
+            } else if h > 0.004 {
+                ui.painter().rect_filled(
+                    img,
                     art_corner,
-                    Stroke::new(1.0_f32, unorm_ink(theme.is_light, card_look.image_outline * h)),
+                    unorm_black(card_look.image_dim * h),
+                );
+            }
+
+            if card_look.image_outline > 0.001 {
+                ui.painter().rect_stroke(
+                    img,
+                    art_corner,
+                    Stroke::new(1.0_f32, unorm_ink(theme.is_light, card_look.image_outline)),
                     StrokeKind::Inside,
                 );
             }
 
             if is_active {
-                ui.painter()
-                    .rect_filled(art_rect, art_corner, unorm_black(0.47));
-                let eq_rect = Rect::from_center_size(art_rect.center(), vec2(32.0, 28.0));
+                let eq_rect = Rect::from_center_size(img.center(), vec2(32.0, 28.0));
                 if ui.is_rect_visible(eq_rect) && ui.opacity() > 0.001 {
                     mark_equalizer_shown(ui.ctx());
                     icons::paint_equalizer_bars(ui, base_id.with("eq"), eq_rect, is_playing);
                 }
-            } else if h > 0.004 {
-                ui.painter().rect_filled(
-                    art_rect,
-                    art_corner,
-                    unorm_black(card_look.image_dim * h),
-                );
+            } else if h > 0.01 {
                 match card_look.play_style {
                     CardPlayStyle::BareCenter => {
                         icons::paint_play_icon(
                             ui.painter(),
-                            art_rect.center(),
+                            img.center(),
                             26.0,
-                            Color32::WHITE.gamma_multiply(h),
+                            unorm_white(h),
                         );
                     }
                     CardPlayStyle::CircleWhiteBlack => {
                         let fab_center =
-                            pos2(art_rect.right() - 22.0, art_rect.bottom() - 22.0);
+                            img.right_bottom() + vec2(-30.0, -30.0 + 8.0 * (1.0 - h));
                         let (disc_col, icon_col) = if theme.is_light {
                             (TEXT_LIGHT, Color32::WHITE)
                         } else {
@@ -1383,7 +1410,7 @@ pub fn render_square_track_card_ex(
                     }
                     CardPlayStyle::PrimaryFab => {
                         let fab_center =
-                            pos2(art_rect.right() - 22.0, art_rect.bottom() - 22.0);
+                            img.right_bottom() + vec2(-30.0, -30.0 + 8.0 * (1.0 - h));
                         ui.painter().circle_filled(
                             fab_center,
                             16.0,
@@ -1401,7 +1428,7 @@ pub fn render_square_track_card_ex(
 
             if enable_context_menu && (pointer_in || is_row_menu_open(ui.ctx(), menu_id)) {
                 let btn_rect = Rect::from_min_size(
-                    pos2(art_rect.right() - 32.0, art_rect.top() + 6.0),
+                    pos2(img.right() - 32.0, img.top() + 6.0),
                     vec2(26.0, 26.0),
                 );
                 ui.painter()
@@ -1429,30 +1456,38 @@ pub fn render_square_track_card_ex(
                 }
             }
 
-            let meta_rect = Rect::from_min_max(
-                pos2(inner.left(), art_slot.bottom() + 6.0),
-                inner.max,
+            let title_color = if is_active {
+                active_title_col
+            } else {
+                theme.on_surface
+            };
+            let text_left = art_slot.left();
+            let text_w = SQUARE_CARD_ART;
+            let mut title_job = egui::text::LayoutJob::simple(
+                title.to_owned(),
+                theme.semibold(13.0),
+                title_color,
+                text_w,
             );
-            let mut meta_ui = ui.new_child(
+            title_job.wrap = egui::text::TextWrapping {
+                max_width: text_w,
+                max_rows: 2,
+                break_anywhere: false,
+                overflow_character: Some('…'),
+            };
+            let title_galley = ui.painter().layout_job(title_job);
+            let title_h = title_galley.size().y;
+            let title_pos = pos2(text_left, img.bottom() + 10.0);
+            ui.painter().galley(title_pos, title_galley, title_color);
+
+            let sub_y = img.bottom() + 14.0 + title_h;
+            let artist_rect = Rect::from_min_size(pos2(text_left, sub_y), vec2(text_w, 18.0));
+            let mut artist_ui = ui.new_child(
                 UiBuilder::new()
-                    .max_rect(meta_rect)
-                    .layout(Layout::top_down(Align::Min)),
+                    .max_rect(artist_rect)
+                    .layout(Layout::left_to_right(Align::Min)),
             );
-            meta_ui.spacing_mut().item_spacing.y = 3.0;
-            meta_ui.add(
-                egui::Label::new(
-                    RichText::new(title)
-                        .font(theme.semibold(13.0))
-                        .color(if is_active {
-                            active_title_col
-                        } else {
-                            theme.on_surface
-                        }),
-                )
-                .truncate()
-                .selectable(false),
-            );
-            let artist_resp = clickable_artist_label(&mut meta_ui, theme, artist, 11.5);
+            let artist_resp = clickable_artist_label(&mut artist_ui, theme, artist, 11.5);
             if artist_resp.clicked() {
                 out.artist_clicked = true;
                 secondary_interacted = true;
@@ -2485,25 +2520,127 @@ mod tests {
             "title Y shifted on hover: rest={rest_y}, hover={hover_y}"
         );
         assert!(hover_out.shapes.iter().any(|cs| match &cs.shape {
-            egui::Shape::Circle(c) => (c.radius - 16.0).abs() < 0.2 && c.fill == Color32::WHITE,
+            egui::Shape::Circle(c) => {
+                (c.radius - 16.0).abs() < 0.2
+                    && c.fill == Color32::WHITE
+                    && (c.center.x - (SQUARE_CARD_ART - 30.0)).abs() < 1.0
+                    && (c.center.y - (SQUARE_CARD_ART - 30.0)).abs() < 2.0
+            }
             _ => false,
         }));
 
-        // +6.0px bottom padding gives artist line breathing room above concentric bottom corners.
-        let amr = BongTheme::from_appearance(
+        // Frameless presets (card_fill == 0.0): zero outer hover/active card box across all 4.
+        for frameless_preset in [
+            PresetId::AppleMusicRefine,
+            PresetId::BetterYtm,
+            PresetId::Spicy,
+            PresetId::Clarity,
+        ] {
+            let ft = BongTheme::from_appearance(
+                &AppearanceConfig {
+                    preset: frameless_preset,
+                    ..Default::default()
+                },
+                None,
+                Color32::WHITE,
+                false,
+            );
+            assert_eq!(ft.classic.card_fill, 0.0);
+            for (is_active, hov) in [(false, true), (true, false)] {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(1.0),
+                    events: if hov {
+                        vec![egui::Event::PointerMoved(hover_pos)]
+                    } else {
+                        vec![egui::Event::PointerMoved(pos2(350.0, 300.0))]
+                    },
+                    ..Default::default()
+                };
+                let f_out = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            let _ = render_square_track_card_ex(
+                                ui,
+                                &ft,
+                                &mut artwork,
+                                ("frameless_check", frameless_preset, is_active, hov),
+                                "Title",
+                                "Artist Line",
+                                None,
+                                is_active,
+                                is_active,
+                                false,
+                            );
+                        });
+                });
+                let has_outer_box = f_out.shapes.iter().any(|cs| match &cs.shape {
+                    egui::Shape::Rect(r) => {
+                        r.rect.width() <= SQUARE_CARD_W + 2.0
+                            && r.rect.height() >= SQUARE_CARD_H - 1.0
+                            && r.rect.height() <= SQUARE_CARD_H + 16.0
+                    }
+                    _ => false,
+                });
+                assert!(
+                    !has_outer_box,
+                    "{frameless_preset:?} (active={is_active}, hov={hov}) must not draw outer card box"
+                );
+                if frameless_preset == PresetId::AppleMusicRefine {
+                    let art_corner = CornerRadius::same(ft.classic.cover_radius.min(24));
+                    let has_outline = f_out.shapes.iter().any(|cs| match &cs.shape {
+                        egui::Shape::Rect(r) => {
+                            r.corner_radius == art_corner
+                                && (r.rect.width() - SQUARE_CARD_ART).abs() < 0.5
+                                && r.stroke == Stroke::new(1.0_f32, unorm_white(0.15))
+                        }
+                        _ => false,
+                    });
+                    assert!(
+                        has_outline,
+                        "AppleMusicRefine must draw 1px 0.15 image_outline on artwork"
+                    );
+                    let (title_pos, title_h) = f_out
+                        .shapes
+                        .iter()
+                        .find_map(|cs| match &cs.shape {
+                            egui::Shape::Text(t) if t.galley.job.text == "Title" => {
+                                Some((t.pos, t.galley.size().y))
+                            }
+                            _ => None,
+                        })
+                        .expect("AMR Title text");
+                    let artist_pos = f_out
+                        .shapes
+                        .iter()
+                        .find_map(|cs| match &cs.shape {
+                            egui::Shape::Text(t) if t.galley.job.text == "Artist Line" => Some(t.pos),
+                            _ => None,
+                        })
+                        .expect("AMR Artist Line text");
+                    assert!((title_pos.x - 0.0).abs() < 1.0);
+                    assert!((title_pos.y - (SQUARE_CARD_ART + 10.0)).abs() < 1.0);
+                    assert!((artist_pos.y - (SQUARE_CARD_ART + 14.0 + title_h)).abs() < 1.0);
+                }
+            }
+        }
+
+        // Bordered preset (Fluent: card_fill > 0.0 && card_stroke > 0.0) draws subtle outer card box.
+        let fluent = BongTheme::from_appearance(
             &AppearanceConfig {
-                preset: PresetId::AppleMusicRefine,
+                preset: PresetId::Fluent,
                 ..Default::default()
             },
             None,
-            Color32::WHITE,
+            Color32::from_rgb(0x60, 0xCD, 0xFF),
             false,
         );
-        let amr_out = ctx.run(
+        let fl_out = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
                 time: Some(1.0),
-                events: vec![egui::Event::PointerMoved(hover_pos)],
+                events: vec![egui::Event::PointerMoved(pos2(350.0, 300.0))],
                 ..Default::default()
             },
             |ctx| {
@@ -2512,9 +2649,9 @@ mod tests {
                     .show(ctx, |ui| {
                         let _ = render_square_track_card_ex(
                             ui,
-                            &amr,
+                            &fluent,
                             &mut artwork,
-                            "amr_card_pad",
+                            "fluent_bordered_card",
                             "Title",
                             "Artist Line",
                             None,
@@ -2525,35 +2662,30 @@ mod tests {
                     });
             },
         );
-        let expected_r = CornerRadius::same(concentric_outer(amr.classic.cover_radius.min(24), 6.0));
-        let card_rect = amr_out
-            .shapes
-            .iter()
-            .find_map(|cs| match &cs.shape {
-                egui::Shape::Rect(r)
-                    if r.corner_radius == expected_r
-                        && (r.rect.height() - SQUARE_CARD_H).abs() < 0.5 =>
-                {
-                    Some(r.rect)
-                }
-                _ => None,
-            })
-            .expect("AMR hover card rect with concentric corner radius");
-        let artist_bottom = amr_out
-            .shapes
-            .iter()
-            .find_map(|cs| match &cs.shape {
-                egui::Shape::Text(t) if t.galley.job.text == "Artist Line" => {
-                    Some(t.pos.y + t.galley.size().y)
-                }
-                _ => None,
-            })
-            .expect("Artist Line text");
-        assert!(
-            card_rect.bottom() - artist_bottom >= 12.0,
-            "expected >=12px bottom breathing room, got {}",
-            card_rect.bottom() - artist_bottom
-        );
+        let expected_r = CornerRadius::same(concentric_outer(
+            fluent.classic.cover_radius.min(24),
+            6.0,
+        ));
+        let has_fluent_fill = fl_out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Rect(r) => {
+                r.corner_radius == expected_r
+                    && r.rect.height() >= SQUARE_CARD_H - 1.0
+                    && r.rect.width() <= SQUARE_CARD_W + 2.0
+                    && r.fill == unorm_white(fluent.classic.card_fill)
+            }
+            _ => false,
+        });
+        let has_fluent_stroke = fl_out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Rect(r) => {
+                r.corner_radius == expected_r
+                    && r.rect.height() >= SQUARE_CARD_H - 1.0
+                    && r.rect.width() <= SQUARE_CARD_W + 2.0
+                    && r.stroke == Stroke::new(1.0_f32, unorm_white(fluent.classic.card_stroke))
+            }
+            _ => false,
+        });
+        assert!(has_fluent_fill, "Fluent must draw subtle outer card fill");
+        assert!(has_fluent_stroke, "Fluent must draw subtle outer card stroke");
     }
 
     #[test]

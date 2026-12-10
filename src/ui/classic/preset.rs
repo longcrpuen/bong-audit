@@ -107,7 +107,7 @@ impl CardLook {
         image_zoom: 0.0,
         image_dim: 0.36,
         image_outline: 0.0,
-        hover_bg_alpha: 0.06,
+        hover_bg_alpha: 0.0,
         play_style: CardPlayStyle::PrimaryFab,
     };
 }
@@ -312,7 +312,6 @@ impl PresetId {
                 },
                 card_look: CardLook {
                     image_outline: 0.15,
-                    hover_bg_alpha: 0.07,
                     ..CardLook::BASE
                 },
                 nav_item: NavItemLook {
@@ -512,10 +511,7 @@ impl PresetId {
                     hover_alpha: 0.08,
                     ..RowLook::BASE
                 },
-                card_look: CardLook {
-                    hover_bg_alpha: 0.07,
-                    ..CardLook::BASE
-                },
+                card_look: CardLook::BASE,
                 nav_item: NavItemLook {
                     hover_alpha: 0.12,
                     slide_px: 0.0,
@@ -565,6 +561,12 @@ impl PresetId {
                 nav_item: NavItemLook {
                     hover_alpha: 0.06,
                     slide_px: 0.0,
+                },
+                card_fill: 0.04,
+                card_stroke: 0.06,
+                card_look: CardLook {
+                    hover_bg_alpha: 0.06,
+                    ..CardLook::BASE
                 },
                 crossfade_secs: 0.85,
                 font: UiFontFamily::SegoeUi,
@@ -728,6 +730,8 @@ pub struct ClassicPreset {
     pub search_border_alpha: f32,
     pub row_radius: u8,
     pub row_look: RowLook,
+    pub card_fill: f32,
+    pub card_stroke: f32,
     pub card_look: CardLook,
     pub nav_item: NavItemLook,
     pub controls: ControlsLook,
@@ -848,6 +852,8 @@ impl ClassicPreset {
             search_border_alpha: 0.0,
             row_radius: 14,
             row_look: RowLook::BASE,
+            card_fill: 0.0,
+            card_stroke: 0.0,
             card_look: CardLook::BASE,
             nav_item: NavItemLook::BASE,
             controls: ControlsLook::BASE,
@@ -1268,6 +1274,21 @@ mod tests {
         assert_eq!(fluent.solid_light, Some(Color32::from_rgb(0xF3, 0xF3, 0xF3)));
         assert_eq!(fluent.resolved_solid_light(), Color32::from_rgb(0xF3, 0xF3, 0xF3));
         assert_eq!(fluent.font, UiFontFamily::SegoeUi);
+        assert!(fluent.card_fill > 0.0);
+        assert!(fluent.card_stroke > 0.0);
+        assert!(fluent.card_look.hover_bg_alpha > 0.0);
+
+        for frameless in [
+            PresetId::AppleMusicRefine,
+            PresetId::BetterYtm,
+            PresetId::Spicy,
+            PresetId::Clarity,
+        ] {
+            let s = frameless.spec();
+            assert_eq!(s.card_fill, 0.0, "{frameless:?} card_fill");
+            assert_eq!(s.card_stroke, 0.0, "{frameless:?} card_stroke");
+            assert_eq!(s.card_look.hover_bg_alpha, 0.0, "{frameless:?} hover_bg_alpha");
+        }
     }
 
     #[test]
