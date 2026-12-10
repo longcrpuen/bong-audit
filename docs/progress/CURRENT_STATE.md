@@ -1,11 +1,15 @@
 # Bông — Current State
 
 - **Branch:** `feat/wave4a-preset-engine-fonts`
-- **Latest Code Commit (Wave 4B Step 2A-fix3):** `41afb4d` (`fix(ui): frameless ytm-rs square/shelf cards when card_fill == 0.0`)
-- **Previous:** `8debb65` (Step 2A-fix2), `109c962` (Step 2A-fix), `391358c` (Step 2A), `e47d8cf` (Step 1B), `fa18050` (Step 1A).
+- **Latest Code Commit (Wave 4B Step 2B-fix1):** `8ed9bf3` (`fix(ui): borderless row hover, 6px row gap, and 20px home grid col gap`)
+- **Previous:** `caed33f` (Step 2B), `41afb4d` (Step 2A-fix3), `8debb65` (Step 2A-fix2), `109c962` (Step 2A-fix), `391358c` (Step 2A), `e47d8cf` (Step 1B), `fa18050` (Step 1A).
 - **Verification:** `cargo check --all-targets` (0 warnings), `cargo clippy --all-targets -- -D warnings` clean, `cargo test` all pass. No new `unwrap()`, no banned non-UNORM color helpers.
-- **Test Suite:** `170` passing (`62` lib + `108` bin). Updated/added card tests in `preset.rs` and `widgets.rs` verifying frameless cards (`card_fill == 0.0`, `card_stroke == 0.0`, `hover_bg_alpha == 0.0`) on `AppleMusicRefine`, `BetterYtm`, `Spicy`, `Clarity` (plus `1.0`px `0.15` `image_outline` on AMR and `img.bottom() + 10.0` / `14.0 + title_h` text placement) and subtle outer card fill/stroke on `Fluent` (`card_fill == 0.04`, `card_stroke == 0.06`).
-- **Release Binary:** `bong.exe` = `11.27 MiB` (`11,817,984` bytes <= 12 MiB).
+- **Test Suite:** `173` passing (`62` lib + `111` bin). Added/updated row hover & spacing tests in `widgets.rs`, `queue.rs`, `pages/home.rs`, and `now_playing.rs` verifying borderless hover (`Stroke::NONE`), `4px` left `current_bar` on Better-YTM, `6.0` px vertical row gap (`TRACK_ROW_GAP`), and `20.0` px horizontal Home grid column gap (`HOME_GRID_COL_GAP`).
+- **Release Binary:** `bong.exe` = `11.27 MiB` (`11,818,496` bytes <= 12 MiB).
+- **Step 2B-fix1 delivered (row/queue hover & spacing):**
+  - Removed `rect_stroke` hover border outline from `render_track_row_core` (`widgets.rs`) and `render_queue_track_row` (`queue.rs`) so hovered/active track and queue rows render ONLY a clean translucent `rect_filled`, preserving Better-YTM's `4px` left vertical `current_bar`.
+  - Raised `TRACK_ROW_GAP` from `4.0` to `6.0` px (`widgets.rs`) and wrapped Home's multi-column `"Gợi ý theo vibe"` grid (`pages/home.rs`) and skeleton grid (`widgets.rs`) in `ui.vertical` with `item_spacing.y = TRACK_ROW_GAP` for uniform `6.0` px vertical breathing space across Home, Outer Queue, Now Playing Queue/Related, History/Library, and Search track lists.
+  - Added `HOME_GRID_COL_GAP = 20.0` (`widgets.rs`) for Home's `"Gợi ý theo vibe"` grid and skeleton grid, and switched `render_track_row_core`'s right controls slot from `ui.scope_builder` to `ui.new_child` so it no longer rewinds the horizontal cursor inside Home's grid columns.
 - **Step 2A-fix3 delivered:**
   - Added `card_fill` and `card_stroke` to `ClassicPreset` (`preset.rs`), defaulting to `0.0` (frameless) for `AppleMusicRefine`, `BetterYtm`, `Spicy`, `Clarity` (with `CardLook::hover_bg_alpha: 0.0` so Search artist/playlist shelves also stay frameless), and setting `card_fill: 0.04`, `card_stroke: 0.06`, `hover_bg_alpha: 0.06` exclusively on `Fluent`.
   - Refactored `render_square_track_card_ex` (`widgets.rs`) to match `ytm-rs` (`widgets.rs:951-1029`): zero outer hover/active card box when `card_fill == 0.0`, rounded cover at `img` with optional `1.0`px `image_outline` (`0.15` on AMR), `image_dim * h` hover dim, rising bottom-right Play FAB (`img.right_bottom() + vec2(-30.0, -30.0 + 8.0 * (1.0 - h))`), centered equalizer when active, and 2-line wrapped title (`img.bottom() + 10.0`) + artist (`img.bottom() + 14.0 + title_h`) rendered directly on the open backdrop across Home, Library ("Nổi bật gần đây" / "Yêu thích nổi bật"), and Explore.
