@@ -1,7 +1,7 @@
 # Bông — Current State
 
 - **Branch:** `feat/wave4a-preset-engine-fonts`
-- **Latest Code Commit (Wave 4B Step 2A-fix):** `PENDING_SHA` (`fix(ui): Wave 4B-2A-fix refine polish`)
+- **Latest Code Commit (Wave 4B Step 2A-fix):** `109c962` (`fix(ui): Wave 4B-2A-fix refine polish`)
 - **Previous:** `391358c` (Step 2A), `e47d8cf` (Step 1B), `fa18050` (Step 1A).
 - **Verification:** `cargo check --all-targets` (0 warnings), `cargo clippy --all-targets -- -D warnings` clean, `cargo test` all pass. Ponytail-review (self-run on diff): no new `unwrap()`, no banned non-UNORM color helpers.
 - **Test Suite:** `171` passing (`62` lib + `109` bin). New: artwork `-large`->`-t500x500`, AMR row radius <= 8, AMR `central_fill` transparent with `Static`, backdrop luma floor.
