@@ -9,10 +9,10 @@ use crate::ui::classic::arrive;
 use crate::ui::classic::icons;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
-    SQUARE_CARD_ART, SQUARE_CARD_GAP, SQUARE_CARD_H, SQUARE_CARD_W, apply_track_row_outcome,
-    empty_box, render_card_shelf, render_compact_track_tile, render_shelf_header,
-    render_skeleton_square_card_shelf, render_skeleton_track_grid, render_square_track_card_ex,
-    reset_vertical_scroll_state,
+    HOME_GRID_COL_GAP, SQUARE_CARD_ART, SQUARE_CARD_GAP, SQUARE_CARD_H, SQUARE_CARD_W,
+    TRACK_ROW_GAP, apply_track_row_outcome, empty_box, render_card_shelf,
+    render_compact_track_tile, render_shelf_header, render_skeleton_square_card_shelf,
+    render_skeleton_track_grid, render_square_track_card_ex, reset_vertical_scroll_state,
 };
 use crate::ui::color::unorm_ink;
 use crate::ui::state::{NavDestination, ViewsActions};
@@ -207,7 +207,7 @@ pub fn render_home_view(
                     );
                 } else {
                     let avail_w = ui.available_width();
-                    let gap = 14.0_f32;
+                    let gap = HOME_GRID_COL_GAP;
                     let cols = if avail_w >= 820.0 {
                         3
                     } else if avail_w >= 540.0 {
@@ -220,37 +220,39 @@ pub fn render_home_view(
                         .max(180.0);
                     let recs_since = arrive::group(ui, "home_vibe_recs");
 
-                    for (row_idx, row) in home_recommendations.chunks(cols).enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for (col_idx, track) in row.iter().enumerate() {
-                                let idx = row_idx * cols + col_idx;
-                                arrive::item(ui, recs_since, idx, arrive::RISE, |ui| {
-                                    let is_active = active_id == Some(track.id);
-                                    let is_liked = liked_ids.contains(&track.id);
-                                    let outcome = render_compact_track_tile(
-                                        ui,
-                                        theme,
-                                        artwork,
-                                        ("home_vibe_rec", idx, track.id),
-                                        track,
-                                        tile_w,
-                                        is_active,
-                                        state.is_playing,
-                                        is_liked,
-                                    );
-                                    apply_track_row_outcome(
-                                        outcome,
-                                        track,
-                                        home_recommendations,
-                                        idx,
-                                        &mut actions,
-                                    );
-                                });
-                            }
-                        });
-                        ui.add_space(4.0);
-                    }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
+                        for (row_idx, row) in home_recommendations.chunks(cols).enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for (col_idx, track) in row.iter().enumerate() {
+                                    let idx = row_idx * cols + col_idx;
+                                    arrive::item(ui, recs_since, idx, arrive::RISE, |ui| {
+                                        let is_active = active_id == Some(track.id);
+                                        let is_liked = liked_ids.contains(&track.id);
+                                        let outcome = render_compact_track_tile(
+                                            ui,
+                                            theme,
+                                            artwork,
+                                            ("home_vibe_rec", idx, track.id),
+                                            track,
+                                            tile_w,
+                                            is_active,
+                                            state.is_playing,
+                                            is_liked,
+                                        );
+                                        apply_track_row_outcome(
+                                            outcome,
+                                            track,
+                                            home_recommendations,
+                                            idx,
+                                            &mut actions,
+                                        );
+                                    });
+                                }
+                            });
+                        }
+                    });
                 }
                 let bottom_sp = theme.page_bottom_spacer();
                 if bottom_sp > 0.0 {
@@ -260,4 +262,189 @@ pub fn render_home_view(
     });
 
     (actions, scroll_out.state.offset.y, scroll_out.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use bong::models::{CrossfadeStyle, RepeatMode};
+    use egui::{Color32, Pos2, Rect, vec2};
+
+    use super::*;
+    use crate::ui::classic::preset::{AppearanceConfig, PresetId};
+    use crate::ui::color::unorm_white;
+    use crate::ui::fonts::configure_vietnamese_fonts;
+
+    #[test]
+    fn home_vibe_grid_has_20px_col_gap_6px_row_gap_and_borderless_hover() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let recs: Vec<Track> = (0..6_u64)
+            .map(|i| Track {
+                id: 200 + i,
+                title: format!("Rec {i}"),
+                artist: format!("Artist {i}"),
+                duration_ms: 180_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: format!("https://soundcloud.com/test/rec-{i}"),
+                transcodings: Vec::new(),
+            })
+            .collect();
+        let state = AudioState {
+            is_playing: true,
+            is_buffering: false,
+            is_crossfading: false,
+            next_ready: false,
+            position_ms: 0,
+            duration_ms: 180_000,
+            active_track: Some(recs[0].clone()),
+            loading_track: None,
+            queue: recs.clone(),
+            queue_index: Some(0),
+            crossfade_ms: 2500,
+            crossfade_style: CrossfadeStyle::Smooth,
+            repeat_mode: RepeatMode::Off,
+            shuffle_enabled: false,
+            volume: 0.8,
+            auto_radio_enabled: false,
+            generation_id: 1,
+            confirmed_generation_id: 1,
+            active_voices: 0,
+            last_error: None,
+        };
+        let theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::BetterYtm,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let liked = HashSet::new();
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 800.0));
+
+        let mut settle_out = egui::FullOutput::default();
+        for t in [0.0_f64, 1.5] {
+            settle_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            let _ = render_home_view(
+                                ui,
+                                &theme,
+                                &state,
+                                &liked,
+                                &[],
+                                false,
+                                &recs,
+                                false,
+                                false,
+                                &mut artwork,
+                            );
+                        });
+                },
+            );
+        }
+
+        let text_pos = |out: &egui::FullOutput, label: &str| -> Pos2 {
+            out.shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos),
+                    _ => None,
+                })
+                .expect(label)
+        };
+        let p0 = text_pos(&settle_out, "Rec 0");
+        let p1 = text_pos(&settle_out, "Rec 1");
+        let p3 = text_pos(&settle_out, "Rec 3");
+
+        let margin_h = f32::from(theme.content_margin().left + theme.content_margin().right);
+        let avail_w = 1100.0 - margin_h;
+        let expected_tile_w = ((avail_w - 20.0 * 2.0) / 3.0).floor();
+        assert!(
+            ((p1.x - p0.x) - (expected_tile_w + 20.0)).abs() < 2.0,
+            "expected 20px col gap (dx={}), got {}",
+            expected_tile_w + 20.0,
+            p1.x - p0.x
+        );
+        assert!(
+            ((p3.y - p0.y) - (64.0 + 6.0)).abs() < 0.5,
+            "expected 6px vertical row gap (stride 70), got {}",
+            p3.y - p0.y
+        );
+
+        let mut hov_out = egui::FullOutput::default();
+        for t in [1.75_f64, 2.0] {
+            hov_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events: vec![egui::Event::PointerMoved(p1)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            let _ = render_home_view(
+                                ui,
+                                &theme,
+                                &state,
+                                &liked,
+                                &[],
+                                false,
+                                &recs,
+                                false,
+                                false,
+                                &mut artwork,
+                            );
+                        });
+                },
+            );
+        }
+        assert!(
+            !hov_out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Rect(r) => {
+                    r.stroke != Stroke::NONE && r.rect.height() >= 50.0 && r.rect.height() <= 72.0
+                }
+                _ => false,
+            }),
+            "hovered Home grid row must have zero border stroke"
+        );
+        assert!(
+            hov_out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Rect(r) => {
+                    r.stroke == Stroke::NONE
+                        && (r.rect.height() - 66.0).abs() < 1.0
+                        && r.fill == unorm_white(theme.classic.row_look.hover_alpha)
+                }
+                _ => false,
+            }),
+            "hovered Home grid row must render borderless translucent rect_filled"
+        );
+        assert!(
+            hov_out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Rect(r) => {
+                    (r.rect.width() - 4.0).abs() < 0.1
+                        && (r.rect.height() - 64.0).abs() < 0.5
+                        && r.fill == Color32::WHITE
+                }
+                _ => false,
+            }),
+            "active Home grid row must keep 4px white left bar"
+        );
+    }
 }

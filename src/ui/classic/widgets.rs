@@ -23,7 +23,8 @@ const ROW_MENU_MEMORY_KEY: &str = "bong_track_row_menu";
 const SKELETON_REPAINT_INTERVAL: Duration = Duration::from_millis(66);
 const SHELF_ANIM_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 
-pub(crate) const TRACK_ROW_GAP: f32 = 4.0;
+pub(crate) const TRACK_ROW_GAP: f32 = 6.0;
+pub(crate) const HOME_GRID_COL_GAP: f32 = 20.0;
 pub(crate) const TRACK_THUMB_PX: f32 = 40.0;
 pub const SQUARE_CARD_W: f32 = 156.0;
 pub const SQUARE_CARD_H: f32 = 204.0;
@@ -718,17 +719,6 @@ fn render_track_row_core(
         ui.painter()
             .rect_filled(pill_rect, rounding, fill.gamma_multiply(ui.opacity()));
     }
-    if look.hover_scale > 1.001 && hover_t > 0.004 {
-        ui.painter().rect_stroke(
-            pill_rect,
-            rounding,
-            Stroke::new(
-                1.0_f32,
-                unorm_ink(theme.is_light, 0.08 * hover_t * ui.opacity()),
-            ),
-            StrokeKind::Inside,
-        );
-    }
     if is_active && look.current_bar_px > 0.0 {
         paint_current_row_left_bar(
             ui.painter(),
@@ -740,9 +730,6 @@ fn render_track_row_core(
     }
 
     let mut artist_clicked = false;
-    let mut play_next_clicked = false;
-    let mut enqueue_clicked = false;
-    let mut copy_url_clicked = false;
     let mut like_clicked = false;
     let mut secondary_interacted = false;
 
@@ -860,62 +847,61 @@ fn render_track_row_core(
         secondary_interacted = true;
     }
 
-    ui.scope_builder(
-        UiBuilder::new()
-            .max_rect(right_rect)
-            .layout(Layout::right_to_left(Align::Center)),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let (pn, enq, copy, _, menu_interacted) = render_track_context_menu_button(
+    let (play_next_clicked, enqueue_clicked, copy_url_clicked) = {
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(right_rect)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        let ui = &mut child;
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let (pn, enq, copy, _, menu_interacted) = render_track_context_menu_button(
+            ui,
+            theme,
+            menu_id,
+            pointer_in,
+            vec2(28.0, 28.0),
+            18.0,
+        );
+        if menu_interacted {
+            secondary_interacted = true;
+        }
+
+        let show_heart = pointer_in || is_liked || menu_open;
+        if show_heart {
+            let (heart_act, heart_resp) = icons::borderless_heart_button(
                 ui,
-                theme,
-                menu_id,
-                pointer_in,
+                heart_salt,
+                is_liked,
                 vec2(28.0, 28.0),
                 18.0,
+                theme,
             );
-            play_next_clicked = pn;
-            enqueue_clicked = enq;
-            copy_url_clicked = copy;
-            if menu_interacted {
+            if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {
+                like_clicked = true;
+            }
+            if heart_resp.clicked()
+                || heart_resp.is_pointer_button_down_on()
+                || heart_resp.hovered()
+            {
                 secondary_interacted = true;
             }
+        } else {
+            ui.allocate_exact_size(vec2(28.0, 28.0), Sense::empty());
+        }
 
-            let show_heart = pointer_in || is_liked || menu_open;
-            if show_heart {
-                let (heart_act, heart_resp) = icons::borderless_heart_button(
-                    ui,
-                    heart_salt,
-                    is_liked,
-                    vec2(28.0, 28.0),
-                    18.0,
-                    theme,
-                );
-                if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {
-                    like_clicked = true;
-                }
-                if heart_resp.clicked()
-                    || heart_resp.is_pointer_button_down_on()
-                    || heart_resp.hovered()
-                {
-                    secondary_interacted = true;
-                }
-            } else {
-                ui.allocate_exact_size(vec2(28.0, 28.0), Sense::empty());
-            }
-
-            if show_duration {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format_duration_ms(duration_ms))
-                            .font(theme.regular(12.0))
-                            .color(theme.text_faint),
-                    )
-                    .selectable(false),
-                );
-            }
-        },
-    );
+        if show_duration {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format_duration_ms(duration_ms))
+                        .font(theme.regular(12.0))
+                        .color(theme.text_faint),
+                )
+                .selectable(false),
+            );
+        }
+        (pn, enq, copy)
+    };
 
     TrackRowOutcome {
         row_clicked: !secondary_interacted && row_resp.clicked(),
@@ -1859,7 +1845,7 @@ pub fn render_skeleton_artist_shelf(ui: &mut Ui, theme: &BongTheme, max_cards: u
 pub fn render_skeleton_track_grid(ui: &mut Ui, theme: &BongTheme, rows: usize) {
     schedule_loading_shimmer(ui);
     let avail_w = ui.available_width();
-    let gap = 10.0_f32;
+    let gap = HOME_GRID_COL_GAP;
     let cols = if avail_w >= 820.0 {
         3
     } else if avail_w >= 540.0 {
@@ -1871,49 +1857,51 @@ pub fn render_skeleton_track_grid(ui: &mut Ui, theme: &BongTheme, rows: usize) {
         .floor()
         .max(180.0);
 
-    for r in 0..rows {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for c in 0..cols {
-                let idx = r * cols + c;
-                let phase = idx as f32 * 0.32;
-                let (tile_rect, _) = ui.allocate_exact_size(vec2(tile_w, 56.0), Sense::hover());
-                let p = ui.painter();
-                let art_rect = Rect::from_min_size(
-                    pos2(tile_rect.left() + 10.0, tile_rect.center().y - 23.0),
-                    vec2(46.0, 46.0),
-                );
-                p.rect_filled(
-                    art_rect,
-                    CornerRadius::same(8),
-                    pulse_tonal_color(ui, theme, phase, false),
-                );
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
+        for r in 0..rows {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for c in 0..cols {
+                    let idx = r * cols + c;
+                    let phase = idx as f32 * 0.32;
+                    let (tile_rect, _) = ui.allocate_exact_size(vec2(tile_w, 56.0), Sense::hover());
+                    let p = ui.painter();
+                    let art_rect = Rect::from_min_size(
+                        pos2(tile_rect.left() + 10.0, tile_rect.center().y - 23.0),
+                        vec2(46.0, 46.0),
+                    );
+                    p.rect_filled(
+                        art_rect,
+                        CornerRadius::same(8),
+                        pulse_tonal_color(ui, theme, phase, false),
+                    );
 
-                let text_avail = (tile_rect.right() - art_rect.right() - 28.0).max(72.0);
-                let title_ratio = [0.74_f32, 0.60, 0.82, 0.66][idx % 4];
-                let sub_ratio = [0.44_f32, 0.52, 0.38, 0.48][idx % 4];
-                let title_rect = Rect::from_min_size(
-                    pos2(art_rect.right() + 10.0, tile_rect.center().y - 13.0),
-                    vec2(text_avail * title_ratio, 11.5),
-                );
-                let sub_rect = Rect::from_min_size(
-                    pos2(art_rect.right() + 10.0, tile_rect.center().y + 4.0),
-                    vec2(text_avail * sub_ratio, 9.5),
-                );
-                p.rect_filled(
-                    title_rect,
-                    CornerRadius::same(6),
-                    pulse_tonal_color(ui, theme, phase + 0.16, false),
-                );
-                p.rect_filled(
-                    sub_rect,
-                    CornerRadius::same(5),
-                    pulse_tonal_color(ui, theme, phase + 0.30, true),
-                );
-            }
-        });
-        ui.add_space(4.0);
-    }
+                    let text_avail = (tile_rect.right() - art_rect.right() - 28.0).max(72.0);
+                    let title_ratio = [0.74_f32, 0.60, 0.82, 0.66][idx % 4];
+                    let sub_ratio = [0.44_f32, 0.52, 0.38, 0.48][idx % 4];
+                    let title_rect = Rect::from_min_size(
+                        pos2(art_rect.right() + 10.0, tile_rect.center().y - 13.0),
+                        vec2(text_avail * title_ratio, 11.5),
+                    );
+                    let sub_rect = Rect::from_min_size(
+                        pos2(art_rect.right() + 10.0, tile_rect.center().y + 4.0),
+                        vec2(text_avail * sub_ratio, 9.5),
+                    );
+                    p.rect_filled(
+                        title_rect,
+                        CornerRadius::same(6),
+                        pulse_tonal_color(ui, theme, phase + 0.16, false),
+                    );
+                    p.rect_filled(
+                        sub_rect,
+                        CornerRadius::same(5),
+                        pulse_tonal_color(ui, theme, phase + 0.30, true),
+                    );
+                }
+            });
+        }
+    });
 }
 
 pub fn render_skeleton_track_rows(ui: &mut Ui, theme: &BongTheme, count: usize) {
@@ -2315,6 +2303,102 @@ mod tests {
             );
             assert_eq!(zp_theme.classic.row_look.current_bar_px, 0.0);
         }
+        assert_eq!(TRACK_ROW_GAP, 6.0);
+        assert_eq!(HOME_GRID_COL_GAP, 20.0);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::BetterYtm,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let rows = vec![sample_track(10), sample_track(11)];
+        let liked = HashSet::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 300.0));
+        // Settle arrive::item, then hover row 1 at its vertical center.
+        let mut out = egui::FullOutput::default();
+        for t in [0.0_f64, 1.5, 1.8, 2.1] {
+            let mut actions = ViewsActions::default();
+            let events = if t >= 1.8 {
+                vec![egui::Event::PointerMoved(pos2(200.0, 64.0 + 6.0 + 32.0))]
+            } else {
+                Vec::new()
+            };
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            render_track_rows_slice(
+                                ui,
+                                &theme,
+                                &rows,
+                                &rows,
+                                0,
+                                Some(10),
+                                true,
+                                &liked,
+                                &mut artwork,
+                                "slice_gap_hover",
+                                &mut actions,
+                            );
+                        });
+                },
+            );
+        }
+        let has_row_stroke = out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Rect(r) => r.stroke != Stroke::NONE && r.rect.height() >= 50.0,
+            _ => false,
+        });
+        assert!(!has_row_stroke, "hovered track row must have zero border stroke");
+        assert!(
+            out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Rect(r) => {
+                    r.stroke == Stroke::NONE
+                        && (r.rect.height() - 66.0).abs() < 1.0
+                        && r.fill == unorm_white(theme.classic.row_look.hover_alpha)
+                }
+                _ => false,
+            }),
+            "Better-YTM hovered track row must paint borderless translucent rect_filled"
+        );
+        let y0 = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Track 10" => Some(t.pos.y),
+                _ => None,
+            })
+            .expect("Track 10 text");
+        let y1 = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Track 11" => Some(t.pos.y),
+                _ => None,
+            })
+            .expect("Track 11 text");
+        assert!(
+            ((y1 - y0) - (64.0 + 6.0)).abs() < 0.5,
+            "consecutive track rows must have 6px vertical gap (stride 70), got {}",
+            y1 - y0
+        );
     }
 
     #[test]

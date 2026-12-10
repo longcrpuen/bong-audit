@@ -2338,4 +2338,181 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn now_playing_queue_rows_have_6px_gap_borderless_hover_and_4px_bar() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let mk = |id: u64, title: &str| Track {
+            id,
+            title: title.into(),
+            artist: "Artist".into(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: format!("https://soundcloud.com/test/{id}"),
+            transcodings: Vec::new(),
+        };
+        let q0 = mk(1, "NP Queue 0");
+        let q1 = mk(2, "NP Queue 1");
+        let state = AudioState {
+            is_playing: true,
+            is_buffering: false,
+            is_crossfading: false,
+            next_ready: false,
+            position_ms: 5_000,
+            duration_ms: 180_000,
+            active_track: Some(q0.clone()),
+            loading_track: None,
+            queue: vec![q0, q1],
+            queue_index: Some(0),
+            crossfade_ms: 2500,
+            crossfade_style: CrossfadeStyle::Smooth,
+            repeat_mode: RepeatMode::Off,
+            shuffle_enabled: false,
+            volume: 0.8,
+            auto_radio_enabled: true,
+            generation_id: 1,
+            confirmed_generation_id: 1,
+            active_voices: 0,
+            last_error: None,
+        };
+        let theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::BetterYtm,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let liked = HashSet::new();
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut trans = NowPlayingTransition::default();
+        let mut np_bd = CoverBackdrop::new("np_row_test");
+        let mut win_actions = WindowActions::default();
+        let mut tab = NpTab::UpNext;
+
+        let mut settle_out = egui::FullOutput::default();
+        for f in 0..2 {
+            settle_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(f as f64 * 0.25),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let step = step_now_playing_state(
+                        ctx,
+                        &theme,
+                        &state,
+                        None,
+                        YTM_IDLE_ACCENT,
+                        true,
+                        &mut trans,
+                    );
+                    let _ = render_now_playing_sheet(
+                        ctx,
+                        &theme,
+                        &state,
+                        &liked,
+                        &mut artwork,
+                        step,
+                        &mut tab,
+                        &[],
+                        &[],
+                        false,
+                        false,
+                        72.0,
+                        &trans,
+                        &mut np_bd,
+                        &mut win_actions,
+                        0.0,
+                    );
+                },
+            );
+        }
+        let pos_of = |out: &egui::FullOutput, label: &str| -> egui::Pos2 {
+            out.shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == label && t.pos.x > 600.0 => {
+                        Some(t.pos)
+                    }
+                    _ => None,
+                })
+                .expect(label)
+        };
+        let p0 = pos_of(&settle_out, "NP Queue 0");
+        let p1 = pos_of(&settle_out, "NP Queue 1");
+        assert!(
+            ((p1.y - p0.y) - (64.0 + 6.0)).abs() < 0.5,
+            "Now Playing queue rows must have 6px vertical gap (stride 70), got {}",
+            p1.y - p0.y
+        );
+
+        let mut hov_out = egui::FullOutput::default();
+        for f in 2..5 {
+            hov_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(f as f64 * 0.25),
+                    events: vec![egui::Event::PointerMoved(p1)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let step = step_now_playing_state(
+                        ctx,
+                        &theme,
+                        &state,
+                        None,
+                        YTM_IDLE_ACCENT,
+                        true,
+                        &mut trans,
+                    );
+                    let _ = render_now_playing_sheet(
+                        ctx,
+                        &theme,
+                        &state,
+                        &liked,
+                        &mut artwork,
+                        step,
+                        &mut tab,
+                        &[],
+                        &[],
+                        false,
+                        false,
+                        72.0,
+                        &trans,
+                        &mut np_bd,
+                        &mut win_actions,
+                        0.0,
+                    );
+                },
+            );
+        }
+        assert!(
+            !hov_out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Rect(r) => r.stroke != Stroke::NONE && r.rect.height() >= 50.0,
+                _ => false,
+            }),
+            "hovered Now Playing queue row must have zero border stroke"
+        );
+        assert!(
+            hov_out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Rect(r) => {
+                    (r.rect.width() - 4.0).abs() < 0.1
+                        && (r.rect.height() - 64.0).abs() < 0.5
+                        && r.fill == Color32::WHITE
+                }
+                _ => false,
+            }),
+            "active Now Playing queue row must keep 4px white left bar"
+        );
+    }
 }

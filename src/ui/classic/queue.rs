@@ -741,17 +741,6 @@ pub(crate) fn render_queue_track_row(
     if let Some(fill) = row_pill_fill_for_theme_with_look(theme, look, is_current, hover_t) {
         ui.painter().rect_filled(pill_rect, rounding, fill);
     }
-    if look.hover_scale > 1.001 && hover_t > 0.004 {
-        ui.painter().rect_stroke(
-            pill_rect,
-            rounding,
-            Stroke::new(
-                1.0_f32,
-                unorm_ink(theme.is_light, 0.08 * hover_t * ui.opacity()),
-            ),
-            egui::StrokeKind::Inside,
-        );
-    }
     if is_current && look.current_bar_px > 0.0 {
         paint_current_row_left_bar(
             ui.painter(),
@@ -1415,5 +1404,123 @@ mod tests {
             );
             assert_eq!(queue_drawer_surface(&t, false), (Color32::TRANSPARENT, Stroke::NONE));
         }
+    }
+
+    #[test]
+    fn better_ytm_queue_row_hover_is_borderless_with_6px_gap_and_4px_bar() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let tracks = six_tracks();
+        let state = sample_state(tracks);
+        let liked = HashSet::new();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::BetterYtm,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let mut width = 340.0;
+        let mut win_actions = WindowActions::default();
+
+        let settle_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_queue_drawer(
+                    ctx,
+                    &theme,
+                    &state,
+                    &liked,
+                    &mut artwork,
+                    true,
+                    0.0,
+                    &mut width,
+                    &mut win_actions,
+                );
+            },
+        );
+        let title_y = |out: &egui::FullOutput, label: &str| -> f32 {
+            out.shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos.y),
+                    _ => None,
+                })
+                .expect(label)
+        };
+        let y0 = title_y(&settle_out, "Queue Track 0");
+        let y1 = title_y(&settle_out, "Queue Track 1");
+        assert!(
+            ((y1 - y0) - (64.0 + 6.0)).abs() < 0.5,
+            "outer queue rows must have 6px vertical gap (stride 70), got {}",
+            y1 - y0
+        );
+
+        let hover_pt = pos2(1280.0 - 170.0, y1 + 18.0);
+        let mut hov_out = egui::FullOutput::default();
+        for t in [0.2_f64, 0.5] {
+            hov_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events: vec![egui::Event::PointerMoved(hover_pt)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = render_queue_drawer(
+                        ctx,
+                        &theme,
+                        &state,
+                        &liked,
+                        &mut artwork,
+                        true,
+                        0.0,
+                        &mut width,
+                        &mut win_actions,
+                    );
+                },
+            );
+        }
+        assert!(
+            !hov_out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Rect(r) => r.stroke != Stroke::NONE && r.rect.height() >= 50.0,
+                _ => false,
+            }),
+            "hovered queue row must have zero border stroke"
+        );
+        assert!(
+            hov_out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Rect(r) => {
+                    r.stroke == Stroke::NONE
+                        && (r.rect.height() - 66.0).abs() < 1.0
+                        && r.fill == crate::ui::color::unorm_white(theme.classic.row_look.hover_alpha)
+                }
+                _ => false,
+            }),
+            "Better-YTM hovered queue row must paint borderless translucent rect_filled"
+        );
+        assert!(
+            hov_out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Rect(r) => {
+                    (r.rect.width() - 4.0).abs() < 0.1
+                        && (r.rect.height() - 64.0).abs() < 0.5
+                        && r.fill == Color32::WHITE
+                }
+                _ => false,
+            }),
+            "active queue row must keep 4px white left bar"
+        );
     }
 }
