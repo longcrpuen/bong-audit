@@ -106,39 +106,35 @@ pub fn paint_hamburger_icon(painter: &Painter, center: Pos2, color: Color32) {
     vector::paint_icon(painter, IconKey::Hamburger, center, 19.0, color);
 }
 
-/// Animated 3-bar white equalizer indicator on playing track thumbnails.
+/// `ytm-rs` 3-bar dual-sine equalizer: bars ease between `rest` and the wave over 0.35 s.
 pub fn paint_equalizer_bars(ui: &Ui, id: Id, rect: Rect, is_playing: bool) {
-    let bars = 3usize;
-    let bar_w = (rect.width() * 0.16).clamp(2.2, 4.0);
-    let gap = (rect.width() * 0.12).clamp(2.0, 3.6);
-    let total_w = bars as f32 * bar_w + (bars - 1) as f32 * gap;
-    let start_x = rect.center().x - total_w * 0.5;
-    let bottom = rect.bottom() - rect.height() * 0.14;
-    let max_h = rect.height() * 0.72;
-    let time = ui.input(|i| i.time) as f32;
-    let opacity = ui.opacity();
-    let static_heights = [0.46_f32, 0.78_f32, 0.58_f32];
-
-    for (i, &static_h) in static_heights.iter().enumerate() {
-        let bar_id = id.with(("eq_bar", i));
-        let frac = if is_playing {
-            let phase = time * 6.5 + i as f32 * 1.65;
-            0.28 + 0.72 * (phase.sin() * 0.5 + 0.5)
-        } else {
-            ui.ctx().animate_value_with_time(bar_id, static_h, 0.08)
-        };
-        let h = (max_h * frac).max(3.0);
-        let x = start_x + i as f32 * (bar_w + gap);
-        let r = Rect::from_min_max(pos2(x, bottom - h), pos2(x + bar_w, bottom));
-        ui.painter().rect_filled(
-            r,
-            CornerRadius::same(1),
-            Color32::WHITE.gamma_multiply(opacity),
+    let ctx = ui.ctx();
+    let on = ctx.animate_bool_with_time(id.with("eq_on"), is_playing, 0.35);
+    let px = ctx.pixels_per_point();
+    let snap = |v: f32| (v * px).round() / px;
+    let bar_w = snap((rect.width() * 0.22).max(2.0));
+    let gap = snap(bar_w * 0.75);
+    let total = bar_w * 3.0 + gap * 2.0;
+    let left = snap(rect.center().x - total / 2.0);
+    let t = ui.input(|i| i.time) as f32;
+    let color = Color32::WHITE.gamma_multiply(ui.opacity());
+    const WAVES: [(f32, f32, f32); 3] = [(4.1, 2.3, 0.0), (3.3, 5.2, 1.9), (4.7, 2.9, 3.7)];
+    const REST: [f32; 3] = [0.35, 0.6, 0.45];
+    for (i, (a, b, off)) in WAVES.into_iter().enumerate() {
+        let wave = 0.5 + 0.3 * (t * a + off).sin() + 0.2 * (t * b + off * 1.7).sin();
+        let amp = REST[i] + (0.3 + 0.7 * wave.clamp(0.0, 1.0) - REST[i]) * on;
+        // Fractional height, unrounded rect: whole-pixel steps read as stutter on small bars.
+        let h = (rect.height() * amp).max(bar_w);
+        let x = left + i as f32 * (bar_w + gap);
+        let bottom = snap(rect.bottom());
+        let bar = Rect::from_min_max(pos2(x, bottom - h), pos2(x + bar_w, bottom));
+        ui.painter().add(
+            egui::epaint::RectShape::filled(bar, bar_w / 2.0, color).with_round_to_pixels(false),
         );
     }
 
     if is_playing {
-        ui.ctx().request_repaint_after(Duration::from_millis(83));
+        ctx.request_repaint_after(Duration::from_millis(83));
     }
 }
 

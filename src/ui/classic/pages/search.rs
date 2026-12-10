@@ -13,7 +13,7 @@ use crate::ui::classic::icons::{self, HeartAction};
 use crate::ui::classic::preset::CardPlayStyle;
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT};
 use crate::ui::classic::widgets::{
-    clickable_artist_label, empty_box, format_compact_count, paint_artwork_thumb,
+    clickable_artist_label, concentric_outer, empty_box, format_compact_count, paint_artwork_thumb,
     paint_artwork_thumb_at, paint_avatar, render_card_shelf, render_error_banner,
     render_shelf_header, render_skeleton_track_rows, render_skeleton_unified_search,
     render_track_context_menu_button, render_track_rows_slice, reset_vertical_scroll_state,
@@ -65,7 +65,7 @@ pub fn render_search_view(
         reset_vertical_scroll_state(ui, salt);
     }
 
-    let mut scroll = egui::ScrollArea::vertical()
+    let mut scroll = egui::ScrollArea::vertical().scroll_bar_rect(crate::ui::classic::widgets::scrollbar_rect_below_notch(ui))
         .id_salt(salt)
         .auto_shrink([false, false]);
     if reset_scroll {
@@ -326,8 +326,9 @@ fn render_top_result_section(
     } else {
         theme.panel_fill(theme.surface_container)
     };
-    ui.painter()
-        .rect_filled(card_rect, CornerRadius::same(18), bg);
+    let art_corner = CornerRadius::same(14);
+    let bg_corner = CornerRadius::same(concentric_outer(art_corner.nw, 18.0));
+    ui.painter().rect_filled(card_rect, bg_corner, bg);
 
     let mut secondary_interacted = false;
 
@@ -338,7 +339,6 @@ fn render_top_result_section(
             .layout(Layout::top_down(Align::Min)),
         |ui| {
             ui.set_max_width(inner.width());
-            let art_corner = CornerRadius::same(14);
             let (art_slot, _) = ui.allocate_exact_size(vec2(88.0, 88.0), Sense::empty());
             let scale_grow = (card_look.hover_scale - 1.0).max(0.0) * h;
             let art_rect = if scale_grow > 0.0005 {
@@ -679,10 +679,11 @@ fn render_playlists_shelf(
                                 theme.scaled_anim_secs(0.15),
                             );
                             let card_look = theme.classic.card_look;
+                            let art_corner = CornerRadius::same(theme.classic.cover_radius.min(16));
                             if h > 0.004 && card_look.hover_bg_alpha > 0.001 {
                                 ui.painter().rect_filled(
                                     card_rect,
-                                    CornerRadius::same(16),
+                                    CornerRadius::same(concentric_outer(art_corner.nw, 6.0)),
                                     unorm_ink(theme.is_light, card_look.hover_bg_alpha * h),
                                 );
                             }
@@ -694,7 +695,6 @@ fn render_playlists_shelf(
                                     .layout(Layout::top_down(Align::Min)),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.y = 3.0;
-                                    let art_corner = CornerRadius::same(theme.classic.cover_radius.min(16));
                                     let (art_slot, _) = ui.allocate_exact_size(vec2(128.0, 128.0), Sense::empty());
                                     let scale_grow = (card_look.hover_scale - 1.0).max(0.0) * h;
                                     let art_rect = if scale_grow > 0.0005 {
@@ -812,7 +812,7 @@ fn render_search_detail(
         reset_vertical_scroll_state(ui, salt);
     }
 
-    let mut scroll = egui::ScrollArea::vertical()
+    let mut scroll = egui::ScrollArea::vertical().scroll_bar_rect(crate::ui::classic::widgets::scrollbar_rect_below_notch(ui))
         .id_salt(salt)
         .auto_shrink([false, false]);
     if reset_scroll {

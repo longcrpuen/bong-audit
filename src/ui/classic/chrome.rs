@@ -25,20 +25,72 @@ pub const CLASSIC_BTN_W: f32 = 46.0;
 pub const CLASSIC_BTN_H: f32 = 32.0;
 pub const RAIL_COLLAPSED_W: f32 = 64.0;
 pub const RAIL_EXPANDED_W: f32 = 200.0;
-pub const NOTCH_FILL: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 107);
 const NAV_ITEM_H: f32 = 40.0;
-const NOTCH_H: f32 = 32.0;
+pub const NOTCH_H: f32 = 32.0;
 const NOTCH_BTN_W: f32 = 30.0;
 const NOTCH_BTN_H: f32 = 24.0;
 const NOTCH_TOP: f32 = 3.0;
 const NOTCH_GAP: f32 = 2.0;
 const NOTCH_PAD_EDGE: f32 = 3.0;
 const NOTCH_PAD_IN: f32 = 8.0;
-const NOTCH_FLARE: f32 = 8.0;
-const NOTCH_W: f32 = NOTCH_PAD_IN + NOTCH_BTN_W * 3.0 + NOTCH_GAP * 2.0 + NOTCH_PAD_EDGE;
+pub(crate) const NOTCH_FLARE: f32 = 8.0;
+const NOTCH_SEP: f32 = 7.0;
+/// Id of the window-controls notch `Area`; page items are its sublayer.
+pub(crate) const NOTCH_AREA_ID: &str = "bong_window_control_notch";
+pub(crate) const NOTCH_BUTTON_SIZE: egui::Vec2 = vec2(NOTCH_BTN_W, NOTCH_BTN_H);
+
+/// Vertical centre of the notch's buttons and items.
+pub(crate) fn notch_items_center_y(screen: Rect) -> f32 {
+    screen.top() + NOTCH_TOP + NOTCH_BTN_H * 0.5
+}
+const NOTCH_AVATAR: f32 = 24.0;
+const NOTCH_BUTTONS_W: f32 = NOTCH_BTN_W * 3.0 + NOTCH_GAP * 2.0;
+/// Main-shell notch: `[avatar | - [] x]`; Now Playing grows it with its own items.
+const NOTCH_W: f32 =
+    NOTCH_PAD_EDGE + NOTCH_BUTTONS_W + NOTCH_SEP + NOTCH_AVATAR + NOTCH_PAD_IN;
 pub const NOTCH_TOTAL_W: f32 = NOTCH_W + NOTCH_FLARE;
+
+/// Notch width for `items_w` of page items beside `- [] x` (none: just the buttons).
+pub(crate) fn notch_width(items_w: f32) -> f32 {
+    let items = if items_w > 0.0 { NOTCH_SEP + items_w } else { 0.0 };
+    NOTCH_PAD_EDGE + NOTCH_BUTTONS_W + items + NOTCH_PAD_IN
+}
+
+/// Notch body hanging from the window's top-right, its left edge on whole pixels.
+pub(crate) fn notch_body_rect(screen: Rect, items_w: f32, px: f32) -> Rect {
+    let snap = |v: f32| (v / px).round() * px;
+    Rect::from_min_max(
+        pos2(snap(screen.right() - notch_width(items_w)), screen.top()),
+        pos2(screen.right(), snap(screen.top() + NOTCH_H)),
+    )
+}
+
+/// Strict-UNORM notch fill: darker than the page, lighter on light themes.
+pub(crate) fn notch_fill(is_light: bool) -> Color32 {
+    if is_light { unorm_white(0.55) } else { unorm_black(0.42) }
+}
+
+/// Right edge of the notch's items area (left of the divider).
+pub(crate) fn notch_items_right(screen: Rect) -> f32 {
+    screen.right() - NOTCH_PAD_EDGE - NOTCH_BUTTONS_W - NOTCH_SEP
+}
+
+fn notch_items_id() -> egui::Id {
+    egui::Id::new("bong_notch_items_w")
+}
+
+/// A page (Now Playing) puts `w` points of its own items in the notch this pass,
+/// replacing the avatar slot; call before `render_window_controls`.
+pub(crate) fn set_notch_items_w(ctx: &egui::Context, w: f32) {
+    ctx.data_mut(|d| d.insert_temp(notch_items_id(), w));
+}
+
+/// Top of a right-edge scrollbar so it never runs under the window-controls notch.
+pub(crate) fn scrollbar_clear_top(area_top: f32, screen_top: f32) -> f32 {
+    area_top.max(screen_top + NOTCH_H + 2.0)
+}
 const NOTCH_CURVE: u8 = 14;
-const NOTCH_BUTTON_RADIUS: u8 = 7;
+pub(crate) const NOTCH_BUTTON_RADIUS: u8 = 7;
 const WINDOW_CORNER_RADIUS: u8 = 8;
 
 pub const NAV_MAIN_ITEMS: [(NavDestination, &str); 3] = [
@@ -442,11 +494,9 @@ pub fn render_window_controls(
             (p.y / px).round() * px + px * 0.5,
         )
     };
-    let notch_left = snap_scalar(screen.right() - NOTCH_W);
-    let notch_body = Rect::from_min_max(
-        pos2(notch_left, screen.top()),
-        pos2(screen.right(), snap_scalar(screen.top() + NOTCH_H)),
-    );
+    let page_items = ctx.data_mut(|d| d.remove_temp::<f32>(notch_items_id()));
+    let items_w = page_items.unwrap_or(NOTCH_AVATAR);
+    let notch_body = notch_body_rect(screen, items_w, px);
     let classic_rects = classic_titlebar_button_rects(screen);
 
     if theme.classic_titlebar {
@@ -465,11 +515,7 @@ pub fn render_window_controls(
             pos2(notch_area_left, screen.top()),
             pos2(screen.right(), notch_body.bottom()),
         );
-        let notch_gfx_painter = ctx.layer_painter(egui::LayerId::new(
-            Order::Foreground,
-            egui::Id::new("bong_window_control_notch_gfx"),
-        ));
-        egui::Area::new(egui::Id::new("bong_window_control_notch"))
+        egui::Area::new(egui::Id::new(NOTCH_AREA_ID))
             .order(Order::Foreground)
             .movable(false)
             .constrain(false)
@@ -478,12 +524,10 @@ pub fn render_window_controls(
             .show(ctx, |ui| {
                 ui.set_clip_rect(notch_area_rect);
                 let _ = ui.allocate_exact_size(notch_area_rect.size(), Sense::empty());
+                // Painted on the Area's own layer so page items (a sublayer) sit above it.
+                let notch_gfx_painter = ui.painter().clone();
 
-                let notch_fill = if theme.is_light {
-                    unorm_black(0.10)
-                } else {
-                    NOTCH_FILL
-                };
+                let notch_fill = notch_fill(theme.is_light);
                 let outer_ne_radius = if window_maximized {
                     0
                 } else {
@@ -504,7 +548,18 @@ pub fn render_window_controls(
                 );
                 notch_gfx_painter.rect_filled(notch_body, notch_radius, notch_fill);
 
-                let buttons_left = notch_body.left() + NOTCH_PAD_IN;
+                let divider_x = snap_scalar(notch_items_right(screen)) + NOTCH_SEP * 0.5;
+                let mid_y = screen.top() + NOTCH_TOP + NOTCH_BTN_H * 0.5;
+                notch_gfx_painter.vline(
+                    divider_x,
+                    mid_y - 7.0..=mid_y + 7.0,
+                    Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.18)),
+                );
+                if page_items.is_none() {
+                    paint_avatar_slot(ui, &notch_gfx_painter, theme, screen);
+                }
+
+                let buttons_left = notch_body.right() - NOTCH_PAD_EDGE - NOTCH_BUTTONS_W;
                 let btn_top = snap_scalar(screen.top() + NOTCH_TOP);
                 for idx in 0..3usize {
                     let x0 = snap_scalar(buttons_left + idx as f32 * (NOTCH_BTN_W + NOTCH_GAP));
@@ -584,6 +639,28 @@ pub fn render_window_controls(
                 }
             });
     }
+}
+
+/// Guest account slot (`24x24` circle) in the notch, ready for SoundCloud sign-in.
+fn paint_avatar_slot(ui: &mut egui::Ui, painter: &egui::Painter, theme: &BongTheme, screen: Rect) {
+    let right = notch_items_right(screen);
+    let rect = Rect::from_min_size(
+        pos2(right - NOTCH_AVATAR, screen.top() + NOTCH_TOP),
+        vec2(NOTCH_AVATAR, NOTCH_AVATAR),
+    );
+    let id = ui.make_persistent_id("bong_notch_avatar");
+    let resp = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_text("Tài khoản SoundCloud (Sắp hỗ trợ)");
+    let h = anim_bool_timed(ui.ctx(), id.with("h"), resp.hovered(), theme.scaled_anim_secs(0.12));
+    let c = rect.center();
+    painter.circle_filled(c, NOTCH_AVATAR * 0.5, unorm_ink(theme.is_light, 0.08 + 0.08 * h));
+    let fg = lerp_color(theme.on_surface_variant, theme.on_surface, h);
+    painter.circle_filled(c + vec2(0.0, -3.0), 3.4, fg);
+    // Shoulders: a circle clipped inside the avatar disc.
+    painter
+        .with_clip_rect(Rect::from_center_size(c, vec2(20.0, 20.0)))
+        .circle_filled(c + vec2(0.0, 9.0), 6.0, fg);
 }
 
 fn render_classic_window_buttons(
@@ -747,7 +824,7 @@ pub(crate) const START_NOTCH_W: f32 = NOTCH_PAD_EDGE + NOTCH_BTN_W + NOTCH_PAD_I
 pub(crate) fn paint_start_notch(painter: &egui::Painter, origin: Pos2, aa_px: f32) -> Rect {
     const SEGMENTS: usize = 12;
     let body = Rect::from_min_size(origin, vec2(START_NOTCH_W, NOTCH_H));
-    let fill = NOTCH_FILL;
+    let fill = notch_fill(false);
     let center = pos2(body.right() + NOTCH_FLARE, body.top() + NOTCH_FLARE);
     let aa = aa_px.max(0.75);
 
@@ -963,7 +1040,8 @@ pub(crate) fn render_nav_rail_measured(
 
             ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                 if theme.classic.player_bar_floating {
-                    ui.add_space(theme.page_bottom_spacer());
+                    // Just clear the floating bar: the full page spacer left a dead gap under "Cài đặt".
+                    ui.add_space((theme.page_bottom_spacer() - 16.0).max(0.0));
                 }
                 let (d, icon_center) = render_nav_item_row(
                     ui,
@@ -1444,6 +1522,41 @@ pub fn resize_dir_smoke(_dir: ResizeDirection) {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unified_notch_body_grows_with_items_and_stays_pinned_right() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
+        let px = 1.0;
+        let bare = notch_body_rect(screen, 0.0, px);
+        assert_eq!(bare.width(), notch_width(0.0));
+        assert_eq!(bare.height(), NOTCH_H);
+        assert_eq!(bare.right(), screen.right());
+        assert_eq!(bare.top(), screen.top());
+        let with_avatar = notch_body_rect(screen, NOTCH_AVATAR, px);
+        assert_eq!(with_avatar.width(), NOTCH_W);
+        assert_eq!(with_avatar.width() - bare.width(), NOTCH_SEP + NOTCH_AVATAR);
+        let wide = notch_body_rect(screen, 140.0, px);
+        assert!(wide.left() < with_avatar.left());
+        assert_eq!(wide.right(), screen.right());
+        // Items end left of the divider, which sits left of the window buttons.
+        assert_eq!(
+            notch_items_right(screen) + NOTCH_SEP + NOTCH_BUTTONS_W + NOTCH_PAD_EDGE,
+            screen.right()
+        );
+    }
+
+    #[test]
+    fn notch_fill_is_strict_unorm_for_dark_and_light() {
+        assert_eq!(notch_fill(false), unorm_black(0.42));
+        assert_eq!(notch_fill(true), unorm_white(0.55));
+    }
+
+    #[test]
+    fn scrollbar_top_clears_notch() {
+        assert!(scrollbar_clear_top(0.0, 0.0) >= NOTCH_H);
+        assert!(scrollbar_clear_top(10.0, 0.0) >= NOTCH_H);
+        assert_eq!(scrollbar_clear_top(200.0, 0.0), 200.0);
+    }
+
     use super::*;
     use crate::ui::fonts::configure_vietnamese_fonts;
     use crate::ui::window_frame::handle_edge_resize_hit_targets;

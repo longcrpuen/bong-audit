@@ -12,6 +12,7 @@ use egui::{
 
 use crate::ui::artwork::{ArtworkCache, is_default_avatar_url};
 use crate::ui::classic::arrive;
+use crate::ui::classic::chrome;
 use crate::ui::classic::icons::{self, HeartAction};
 use crate::ui::classic::preset::{CardPlayStyle, PresetId, RowLook};
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT};
@@ -569,6 +570,19 @@ pub fn row_pill_fill_for_theme(
     hover_t: f32,
 ) -> Option<Color32> {
     row_pill_fill_for_theme_with_look(theme, theme.classic.row_look, is_current, hover_t)
+}
+
+/// Concentric corners: a card's outer radius is its cover's radius plus the padding between.
+pub fn concentric_outer(inner: u8, padding: f32) -> u8 {
+    (f32::from(inner) + padding).round().clamp(0.0, 255.0) as u8
+}
+
+/// Scrollbar track for a vertical `ScrollArea` filling `ui`'s free space, kept below the
+/// window-controls notch (the scrollbar then never runs under the top-right buttons).
+pub fn scrollbar_rect_below_notch(ui: &Ui) -> Rect {
+    let area = ui.available_rect_before_wrap();
+    let top = chrome::scrollbar_clear_top(area.top(), ui.ctx().screen_rect().top());
+    Rect::from_min_max(pos2(area.left(), top.min(area.bottom())), area.max)
 }
 
 /// Last frame the playing bars were drawn on (frame pacing reads it).
@@ -1266,23 +1280,20 @@ pub fn render_square_track_card_ex(
             );
             let card_look = theme.classic.card_look;
             let (active_fill, active_title_col, _) = active_card_colors(theme);
+            let art_corner = CornerRadius::same(theme.classic.cover_radius.min(24));
+            let card_corner = CornerRadius::same(concentric_outer(art_corner.nw, 6.0));
             if is_active {
-                ui.painter().rect_filled(
-                    card_rect,
-                    CornerRadius::same(theme.classic.card_radius),
-                    active_fill,
-                );
+                ui.painter().rect_filled(card_rect, card_corner, active_fill);
             } else if h > 0.004 && card_look.hover_bg_alpha > 0.001 {
                 ui.painter().rect_filled(
                     card_rect,
-                    CornerRadius::same(theme.classic.card_radius),
+                    card_corner,
                     unorm_ink(theme.is_light, card_look.hover_bg_alpha * h),
                 );
             }
 
             let mut secondary_interacted = false;
             let inner = card_rect.shrink2(vec2(6.0, 6.0));
-            let art_corner = CornerRadius::same(theme.classic.cover_radius.min(24));
             let art_slot = Rect::from_min_size(inner.min, vec2(SQUARE_CARD_ART, SQUARE_CARD_ART));
             let scale_grow = (card_look.hover_scale - 1.0).max(0.0) * h;
             let art_rect = if scale_grow > 0.0005 {
@@ -2053,6 +2064,29 @@ fn _smoke_crossfade_import(_: CrossfadeStyle) {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn concentric_outer_is_inner_plus_padding() {
+        for (inner, pad) in [(6u8, 6.0f32), (12, 6.0), (14, 18.0), (24, 6.0), (0, 6.0)] {
+            assert_eq!(f32::from(concentric_outer(inner, pad)) - f32::from(inner), pad);
+        }
+    }
+
+    #[test]
+    fn scrollbar_rect_never_enters_notch_band() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let mut tops = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    tops.push(scrollbar_rect_below_notch(ui).top());
+                });
+            },
+        );
+        assert!(tops.iter().all(|t| *t >= chrome::NOTCH_H));
+    }
+
     use super::*;
     use crate::ui::classic::preset::{AppearanceConfig, PresetId};
     use crate::ui::classic::theme::ThemePreset;

@@ -37,7 +37,7 @@ pub fn render_explore_view(
         reset_vertical_scroll_state(ui, salt);
     }
 
-    let mut scroll = egui::ScrollArea::vertical()
+    let mut scroll = egui::ScrollArea::vertical().scroll_bar_rect(crate::ui::classic::widgets::scrollbar_rect_below_notch(ui))
         .id_salt(salt)
         .auto_shrink([false, false]);
     if reset_scroll {

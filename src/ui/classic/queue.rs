@@ -592,7 +592,7 @@ fn render_queue_drawer_contents(
             } else {
                 let autoscroll =
                     should_autoscroll_queue(ui.ctx(), "global_queue_scroll", state);
-                let scroll_out = egui::ScrollArea::vertical()
+                let scroll_out = egui::ScrollArea::vertical().scroll_bar_rect(crate::ui::classic::widgets::scrollbar_rect_below_notch(ui))
                     .id_salt("global_queue_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {

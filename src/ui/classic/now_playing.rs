@@ -11,8 +11,9 @@ use egui::{
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::backdrop::{CoverBackdrop, drift_uv, paint_backdrop_frame};
 use crate::ui::classic::chrome::{
-    CLASSIC_BTN_W, NOTCH_TOTAL_W, backdrop_scrim, paint_drift_glows, paint_start_notch,
-    titlebar_right_gap,
+    CLASSIC_BTN_W, NOTCH_AREA_ID, NOTCH_BUTTON_RADIUS, NOTCH_BUTTON_SIZE, NOTCH_FLARE,
+    NOTCH_TOTAL_W, backdrop_scrim, notch_items_center_y, notch_items_right, notch_width,
+    paint_drift_glows, paint_start_notch, set_notch_items_w, titlebar_right_gap,
 };
 use crate::ui::classic::icons;
 use crate::ui::classic::preset::{ClassicPreset, PresetId, TitleAlign};
@@ -640,7 +641,7 @@ pub fn render_now_playing_sheet(
                             );
                         }
                     } else {
-                        egui::ScrollArea::vertical()
+                        egui::ScrollArea::vertical().scroll_bar_rect(crate::ui::classic::widgets::scrollbar_rect_below_notch(ui))
                             .id_salt("now_playing_compact_scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
@@ -743,15 +744,46 @@ fn render_np_top_right_pill(
     window_fullscreen: bool,
     win_actions: &mut WindowActions,
 ) -> (f32, bool) {
-    let right_gap = titlebar_right_gap(screen, theme.classic_titlebar);
-    let pill_right = (panel_rect.right() - right_gap).max(drag_left + 44.0);
-    let pill_cy = panel_rect.top() + if theme.classic_titlebar { 22.0 } else { 18.0 };
-    let trigger_size = 30.0_f32;
+    let in_notch = !theme.classic_titlebar;
+    let pill_right = if in_notch {
+        notch_items_right(screen)
+    } else {
+        let right_gap = titlebar_right_gap(screen, theme.classic_titlebar);
+        (panel_rect.right() - right_gap).max(drag_left + 44.0)
+    };
+    let pill_cy = if in_notch {
+        notch_items_center_y(screen)
+    } else {
+        panel_rect.top() + 22.0
+    };
+    let trigger_dim = if in_notch { NOTCH_BUTTON_SIZE } else { vec2(30.0, 30.0) };
+    let trigger_size = trigger_dim.x;
     let trigger_rect = Rect::from_center_size(
         pos2(pill_right - trigger_size * 0.5, pill_cy),
-        vec2(trigger_size, trigger_size),
+        trigger_dim,
     );
+    // In the notch the items sit on a sublayer above it (no detached pill); classic
+    // title bars have no notch and keep the floating pill.
+    let items_layer = egui::LayerId::new(Order::Foreground, Id::new("bong_np_notch_items"));
+    let mut builder = UiBuilder::new().id_salt("bong_np_pill").max_rect(screen);
+    if in_notch {
+        let notch = egui::LayerId::new(Order::Foreground, Id::new(NOTCH_AREA_ID));
+        ui.ctx().set_sublayer(notch, items_layer);
+        builder = builder.layer_id(items_layer);
+    }
+    let mut items_ui = ui.new_child(builder);
+    if in_notch {
+        items_ui.set_clip_rect(screen);
+        items_ui.set_opacity(1.0);
+    }
+    let ui = &mut items_ui;
+    let near = |ui: &egui::Ui, r: Rect| {
+        ui.ctx()
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|p| r.contains(p))
+    };
     let style = np_pill_style(theme);
+    let chip_r = if in_notch { NOTCH_BUTTON_RADIUS } else { style.chip_radius };
 
     let strip_font = if theme.classic.id == PresetId::AppleMusicRefine {
         theme.semibold(12.5)
@@ -768,7 +800,7 @@ fn render_np_top_right_pill(
         strip_font,
         Color32::PLACEHOLDER,
     );
-    let chip_h = 26.0_f32;
+    let chip_h = if in_notch { NOTCH_BUTTON_SIZE.y - 2.0 } else { 26.0_f32 };
     let chip_pad_x = 10.0_f32;
     let up_w = up_galley.size().x.ceil() + chip_pad_x * 2.0;
     let rel_w = rel_galley.size().x.ceil() + chip_pad_x * 2.0;
@@ -791,13 +823,14 @@ fn render_np_top_right_pill(
 
     let expanded_near_rect = Rect::from_min_max(
         pos2((pill_right - expanded_w - 8.0).max(drag_left), pill_cy - 20.0),
-        pos2(pill_right + 6.0, pill_cy + 20.0),
+        pos2(pill_right + if in_notch { 2.0 } else { 6.0 }, pill_cy + 20.0),
     );
-    let rest_near_rect = trigger_rect.expand2(vec2(14.0, 10.0));
+    // Tight in the notch: a wider margin would reach the minimize button.
+    let rest_near_rect = trigger_rect.expand2(if in_notch { vec2(2.0, 4.0) } else { vec2(14.0, 10.0) });
     let pointer_near = if prev_open {
-        ui.rect_contains_pointer(expanded_near_rect)
+        near(ui, expanded_near_rect)
     } else {
-        ui.rect_contains_pointer(rest_near_rect)
+        near(ui, rest_near_rect)
     };
     let want_open = pointer_near || prev_focus;
     let raw_open = ui
@@ -815,7 +848,18 @@ fn render_np_top_right_pill(
     }
 
     let cur_w = trigger_size + (expanded_w - trigger_size) * open_t;
-    let pill_h = 34.0_f32;
+    if in_notch {
+        set_notch_items_w(ui.ctx(), cur_w);
+    }
+    // Left edge for the drag strip: the notch's curve in the notch, else the pill itself.
+    let drag_limit = |pill_left: f32| {
+        if in_notch {
+            screen.right() - notch_width(cur_w) - NOTCH_FLARE - 8.0
+        } else {
+            pill_left - 8.0
+        }
+    };
+    let pill_h = if in_notch { NOTCH_BUTTON_SIZE.y } else { 34.0_f32 };
     let pill_rect = Rect::from_min_max(
         pos2(pill_right - cur_w, pill_cy - pill_h * 0.5),
         pos2(pill_right, pill_cy + pill_h * 0.5),
@@ -832,13 +876,23 @@ fn render_np_top_right_pill(
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         any_focus |= trig_resp.has_focus();
-        ui.painter().rect(
-            trigger_rect,
-            CornerRadius::same(style.pill_radius),
-            style.pill_bg,
-            style.pill_stroke,
-            StrokeKind::Inside,
-        );
+        if in_notch {
+            if trig_resp.hovered() {
+                ui.painter().rect_filled(
+                    trigger_rect,
+                    CornerRadius::same(NOTCH_BUTTON_RADIUS),
+                    unorm_white(0.14),
+                );
+            }
+        } else {
+            ui.painter().rect(
+                trigger_rect,
+                CornerRadius::same(style.pill_radius),
+                style.pill_bg,
+                style.pill_stroke,
+                StrokeKind::Inside,
+            );
+        }
         icons::paint_more_horiz_icon(
             ui.painter(),
             trigger_rect.center(),
@@ -853,16 +907,18 @@ fn render_np_top_right_pill(
             d.insert_temp(prev_open_id, false);
             d.insert_temp(prev_focus_id, any_focus);
         });
-        return (trigger_rect.left() - 8.0, anim);
+        return (drag_limit(trigger_rect.left()), anim);
     }
 
-    ui.painter().rect(
-        pill_rect,
-        CornerRadius::same(style.pill_radius),
-        style.pill_bg,
-        style.pill_stroke,
-        StrokeKind::Inside,
-    );
+    if !in_notch {
+        ui.painter().rect(
+            pill_rect,
+            CornerRadius::same(style.pill_radius),
+            style.pill_bg,
+            style.pill_stroke,
+            StrokeKind::Inside,
+        );
+    }
 
     let content_alpha = ((open_t - 0.12) / 0.88).clamp(0.0, 1.0);
     if content_alpha > 0.02 {
@@ -884,7 +940,7 @@ fn render_np_top_right_pill(
             strip_ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             strip_ui.painter().rect_filled(
                 fs_rect,
-                CornerRadius::same(style.chip_radius),
+                CornerRadius::same(chip_r),
                 style.chip_hover_bg,
             );
         }
@@ -929,7 +985,7 @@ fn render_np_top_right_pill(
             };
             if fill != Color32::TRANSPARENT {
                 sui.painter()
-                    .rect_filled(r, CornerRadius::same(style.chip_radius), fill);
+                    .rect_filled(r, CornerRadius::same(chip_r), fill);
             }
             let fg = if selected {
                 style.active_fg
@@ -983,7 +1039,7 @@ fn render_np_top_right_pill(
         d.insert_temp(prev_open_id, true);
         d.insert_temp(prev_focus_id, any_focus);
     });
-    (pill_rect.left() - 8.0, anim)
+    (drag_limit(pill_rect.left()), anim)
 }
 
 /// Renders Now Playing artwork + title/artist cleanly with ZERO redundant circular buttons below artist.
@@ -1458,7 +1514,7 @@ fn render_up_next_panel(
             pos2(avail_rect.right(), cutoff_y.unwrap_or(avail_rect.bottom())),
         );
         let autoscroll = should_autoscroll_queue(ui.ctx(), "now_playing_up_next_scroll", state);
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::vertical().scroll_bar_rect(crate::ui::classic::widgets::scrollbar_rect_below_notch(ui))
             .id_salt("now_playing_up_next_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1618,7 +1674,7 @@ fn render_related_panel(
         pos2(avail_rect.right(), cutoff_y.unwrap_or(avail_rect.bottom())),
     );
 
-    egui::ScrollArea::vertical()
+    egui::ScrollArea::vertical().scroll_bar_rect(crate::ui::classic::widgets::scrollbar_rect_below_notch(ui))
         .id_salt("now_playing_related_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -2196,11 +2252,15 @@ mod tests {
                 _ => false,
             }));
 
-            // Hover near `⋯` (left of top-right notch): slides out "Tiếp theo" & "Liên quan".
-            let near_trigger = pos2(
-                screen.right() - titlebar_right_gap(screen, theme.classic_titlebar) - 15.0,
-                18.0,
-            );
+            // Hover on `⋯`: in the window-controls notch, or left of the classic buttons.
+            let near_trigger = if theme.classic_titlebar {
+                pos2(
+                    screen.right() - titlebar_right_gap(screen, theme.classic_titlebar) - 15.0,
+                    18.0,
+                )
+            } else {
+                pos2(notch_items_right(screen) - 15.0, notch_items_center_y(screen))
+            };
             let mut hov_out = egui::FullOutput::default();
             for f in 2..6 {
                 hov_out = ctx.run(
