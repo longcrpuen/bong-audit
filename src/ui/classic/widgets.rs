@@ -26,7 +26,7 @@ const SHELF_ANIM_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 pub(crate) const TRACK_ROW_GAP: f32 = 4.0;
 pub(crate) const TRACK_THUMB_PX: f32 = 40.0;
 pub const SQUARE_CARD_W: f32 = 156.0;
-pub const SQUARE_CARD_H: f32 = 198.0;
+pub const SQUARE_CARD_H: f32 = 204.0;
 pub const SQUARE_CARD_ART: f32 = 144.0;
 pub const SQUARE_CARD_GAP: f32 = 12.0;
 
@@ -908,7 +908,7 @@ fn render_track_row_core(
                 ui.add(
                     egui::Label::new(
                         RichText::new(format_duration_ms(duration_ms))
-                            .font(theme.mono(12.0))
+                            .font(theme.regular(12.0))
                             .color(theme.text_faint),
                     )
                     .selectable(false),
@@ -1237,7 +1237,7 @@ pub fn active_card_colors(theme: &BongTheme) -> (Color32, Color32, Color32) {
     )
 }
 
-/// Borderless square-cover card (`156x198`, `144x144` artwork, animated per-preset `CardLook`).
+/// Borderless square-cover card (`156x204`, `144x144` artwork, animated per-preset `CardLook`).
 #[allow(clippy::too_many_arguments)]
 pub fn render_square_track_card_ex(
     ui: &mut Ui,
@@ -1293,7 +1293,10 @@ pub fn render_square_track_card_ex(
             }
 
             let mut secondary_interacted = false;
-            let inner = card_rect.shrink2(vec2(6.0, 6.0));
+            let inner = Rect::from_min_max(
+                card_rect.min + vec2(6.0, 6.0),
+                card_rect.max - vec2(6.0, 12.0),
+            );
             let art_slot = Rect::from_min_size(inner.min, vec2(SQUARE_CARD_ART, SQUARE_CARD_ART));
             let scale_grow = (card_look.hover_scale - 1.0).max(0.0) * h;
             let art_rect = if scale_grow > 0.0005 {
@@ -1466,7 +1469,7 @@ pub fn render_square_track_card_ex(
     out
 }
 
-/// Borderless square-cover card (`156x198`, `144x144` artwork, zero accent borders).
+/// Borderless square-cover card (`156x204`, `144x144` artwork, zero accent borders).
 #[allow(clippy::too_many_arguments)]
 pub fn render_square_track_card(
     ui: &mut Ui,
@@ -2209,6 +2212,16 @@ mod tests {
             has_4px_bar,
             "Better-YTM active row must draw full-height 4px white left bar"
         );
+        let dur_is_regular = out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "02:00" => t
+                .galley
+                .job
+                .sections
+                .iter()
+                .all(|s| s.format.font_id == theme.regular(12.0)),
+            _ => false,
+        });
+        assert!(dur_is_regular, "track row duration must use theme.regular(12.0)");
 
         let fluent_theme = BongTheme::from_appearance(
             &AppearanceConfig {
@@ -2475,6 +2488,72 @@ mod tests {
             egui::Shape::Circle(c) => (c.radius - 16.0).abs() < 0.2 && c.fill == Color32::WHITE,
             _ => false,
         }));
+
+        // +6.0px bottom padding gives artist line breathing room above concentric bottom corners.
+        let amr = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::AppleMusicRefine,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let amr_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                events: vec![egui::Event::PointerMoved(hover_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        let _ = render_square_track_card_ex(
+                            ui,
+                            &amr,
+                            &mut artwork,
+                            "amr_card_pad",
+                            "Title",
+                            "Artist Line",
+                            None,
+                            false,
+                            false,
+                            false,
+                        );
+                    });
+            },
+        );
+        let expected_r = CornerRadius::same(concentric_outer(amr.classic.cover_radius.min(24), 6.0));
+        let card_rect = amr_out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if r.corner_radius == expected_r
+                        && (r.rect.height() - SQUARE_CARD_H).abs() < 0.5 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("AMR hover card rect with concentric corner radius");
+        let artist_bottom = amr_out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Artist Line" => {
+                    Some(t.pos.y + t.galley.size().y)
+                }
+                _ => None,
+            })
+            .expect("Artist Line text");
+        assert!(
+            card_rect.bottom() - artist_bottom >= 12.0,
+            "expected >=12px bottom breathing room, got {}",
+            card_rect.bottom() - artist_bottom
+        );
     }
 
     #[test]

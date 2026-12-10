@@ -227,10 +227,17 @@ impl CoverBackdrop {
             (None, false)
         };
 
+        // AMR's outer page_cover_alpha (0.45) already encodes `1.0 - page_dim`; skip scrim so it isn't double-dimmed.
+        let effective_scrim = if preset == PresetId::AppleMusicRefine && cover_alpha < 0.999 {
+            Color32::TRANSPARENT
+        } else {
+            scrim
+        };
+
         let next_visual = BackdropVisualKey {
             preset,
             surface,
-            scrim,
+            scrim: effective_scrim,
             cover_alpha: cover_alpha.clamp(0.0, 1.0),
             cover_url: next_tex_key.as_ref().map(|(u, _, _, _)| u.clone()),
             sat_bucket,
@@ -313,7 +320,7 @@ impl CoverBackdrop {
             cur: BackdropLayer {
                 tex: self.active_id(),
                 surface,
-                scrim,
+                scrim: effective_scrim,
                 cover_alpha: cover_alpha.clamp(0.0, 1.0),
             },
             blend,
@@ -370,8 +377,10 @@ fn paint_layer(painter: &egui::Painter, rect: Rect, layer: BackdropLayer, uv: Re
         if img_alpha > 0.001 {
             painter.image(tex, rect, uv, unorm_white(img_alpha));
         }
-        let scrim = unorm_tint(layer.scrim, (f32::from(layer.scrim.a()) / 255.0) * a);
-        painter.rect_filled(rect, egui::CornerRadius::ZERO, scrim);
+        if layer.scrim.a() > 0 {
+            let scrim = unorm_tint(layer.scrim, (f32::from(layer.scrim.a()) / 255.0) * a);
+            painter.rect_filled(rect, egui::CornerRadius::ZERO, scrim);
+        }
     }
 }
 
@@ -527,7 +536,7 @@ mod tests {
             true,
             Color32::BLACK,
             scrim,
-            0.14,
+            0.45,
             5.0,
             1.0,
         );
@@ -543,11 +552,84 @@ mod tests {
             true,
             Color32::BLACK,
             scrim,
-            0.14,
+            0.45,
             6.1,
             1.0,
         );
         assert!(!f5.animating);
+    }
+
+    #[test]
+    fn apple_music_refine_outer_backdrop_paints_cover_without_double_dimming() {
+        let ctx = egui::Context::default();
+        let small = crate::ui::artwork::downscale_32(&cover([220, 90, 90]));
+        let mut bd = CoverBackdrop::new("amr_page");
+        let page_scrim = unorm_tint(Color32::BLACK, 0.55);
+
+        let frame = bd.step(
+            &ctx,
+            PresetId::AppleMusicRefine,
+            true,
+            Some("amr_cover"),
+            Some(&small),
+            None,
+            0.5,
+            true,
+            Color32::BLACK,
+            page_scrim,
+            0.45,
+            0.0,
+            0.0,
+        );
+        assert_eq!(frame.cur.cover_alpha, 0.45);
+        assert_eq!(frame.cur.scrim, Color32::TRANSPARENT);
+        assert!(frame.cur.tex.is_some());
+
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                paint_backdrop_frame(&painter, screen, frame, drift_uv(0.0, 0.0, false));
+            },
+        );
+        let rect_fills: Vec<Color32> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r) if r.rect == screen => Some(r.fill),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rect_fills, vec![Color32::BLACK], "only base surface, no double-dim scrim");
+        assert!(out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Mesh(m) => {
+                m.texture_id == frame.cur.tex.unwrap()
+                    && m.vertices.iter().all(|v| v.color == unorm_white(0.45))
+            }
+            _ => false,
+        }));
+
+        // Now Playing (cover_alpha == 1.0) still keeps its np_dim scrim.
+        let np_frame = bd.step(
+            &ctx,
+            PresetId::AppleMusicRefine,
+            true,
+            Some("amr_cover"),
+            Some(&small),
+            None,
+            1.6,
+            true,
+            Color32::BLACK,
+            unorm_tint(Color32::BLACK, 0.57),
+            1.0,
+            1.0,
+            0.0,
+        );
+        assert_ne!(np_frame.cur.scrim, Color32::TRANSPARENT);
     }
 
     #[test]

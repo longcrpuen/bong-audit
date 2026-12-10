@@ -284,7 +284,7 @@ impl PresetId {
                 page_bg: PageBg::Static,
                 bg_saturation: 1.6,
                 page_saturation: Some(0.5),
-                page_cover_alpha: 0.14,
+                page_cover_alpha: 0.45,
                 page_contrast: 1.3,
                 page_scale: 1.6,
                 page_drift_glows: false,
@@ -1162,7 +1162,7 @@ mod tests {
             let s = other.spec();
             assert_eq!((s.page_contrast, s.page_scale), (1.0, 1.0), "{other:?}");
         }
-        assert!(amr.page_cover_alpha <= 0.14);
+        assert_eq!(amr.page_cover_alpha, 0.45);
         assert!(!amr.page_drift_glows);
         assert!(amr.all_bold);
         assert!(amr.accent_toggles);

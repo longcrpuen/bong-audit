@@ -931,7 +931,7 @@ pub(crate) fn render_queue_track_row(
                 ui.add(
                     egui::Label::new(
                         RichText::new(format_duration_ms(track.duration_ms))
-                            .font(theme.mono(12.0))
+                            .font(theme.regular(12.0))
                             .color(theme.text_faint),
                     )
                     .selectable(false),
@@ -1057,6 +1057,16 @@ mod tests {
         let row_bg = blend_over(expected_fill, theme.surface);
         assert!(wcag_contrast(theme.text_faint, row_bg) >= 3.0);
         assert!(wcag_contrast(theme.on_surface, row_bg) >= 4.5);
+        let dur_is_regular = out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "03:35" => t
+                .galley
+                .job
+                .sections
+                .iter()
+                .all(|s| s.format.font_id == theme.regular(12.0)),
+            _ => false,
+        });
+        assert!(dur_is_regular, "queue row duration must use theme.regular(12.0)");
     }
 
     fn six_tracks() -> Vec<Track> {

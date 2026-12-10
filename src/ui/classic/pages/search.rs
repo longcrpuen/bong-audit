@@ -453,7 +453,7 @@ fn render_top_result_section(
                 ui.add(
                     egui::Label::new(
                         RichText::new(format!("• {}", format_duration_ms(top.duration_ms)))
-                            .font(theme.mono(12.0))
+                            .font(theme.regular(12.0))
                             .color(theme.on_surface_variant),
                     )
                     .selectable(false),
@@ -1106,5 +1106,39 @@ mod tests {
             _ => false,
         });
         assert!(!accent_stroke);
+        let settled_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 800.0))),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_search_view(
+                        ui,
+                        &theme,
+                        &state,
+                        &search_state,
+                        false,
+                        &liked,
+                        &mut artwork,
+                        "ok",
+                        None,
+                        false,
+                        false,
+                    );
+                });
+            },
+        );
+        let top_dur_regular = settled_out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "• 03:20" => t
+                .galley
+                .job
+                .sections
+                .iter()
+                .all(|s| s.format.font_id == theme.regular(12.0)),
+            _ => false,
+        });
+        assert!(top_dur_regular, "search top duration must use theme.regular(12.0)");
     }
 }
