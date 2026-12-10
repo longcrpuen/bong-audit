@@ -348,13 +348,6 @@ pub fn render_floating_search_header(
                     };
                     ui.painter()
                         .rect_filled(header_rect, CornerRadius::ZERO, solid_fill);
-                    ui.painter().line_segment(
-                        [
-                            pos2(header_rect.left(), header_rect.bottom() - 0.5),
-                            pos2(header_rect.right(), header_rect.bottom() - 0.5),
-                        ],
-                        Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.06)),
-                    );
                 } else if theme.classic.top_bar_band.is_none() {
                     if let Some(glass) = theme.classic.top_bar_glass {
                         if theme.glass_on && !theme.is_light {
@@ -367,18 +360,6 @@ pub fn render_floating_search_header(
                         };
                         ui.painter()
                             .rect_filled(header_rect, CornerRadius::ZERO, tint);
-                        let hairline = if theme.is_light {
-                            unorm_ink(true, 0.08)
-                        } else {
-                            unorm_white(0.06)
-                        };
-                        ui.painter().line_segment(
-                            [
-                                pos2(header_rect.left(), header_rect.bottom() - 0.5),
-                                pos2(header_rect.right(), header_rect.bottom() - 0.5),
-                            ],
-                            Stroke::new(1.0_f32, hairline),
-                        );
                     }
                 }
 
@@ -1447,6 +1428,23 @@ pub(crate) fn paint_drift_glows(
     }
 }
 
+/// Light Mode white wash alpha over the full-brightness cover (`ytm-rs` `shell.rs:272-274`).
+pub const LIGHT_WASH_ALPHA: f32 = 212.0 / 255.0;
+
+/// `(scrim, cover_alpha, base_surface)` for the page backdrop. Light Mode on a cover preset paints
+/// the cover at full brightness under a clean white wash on `BG_LIGHT`; Dark Mode is unchanged.
+pub(crate) fn page_wash_params(
+    theme: &BongTheme,
+    wants_cover: bool,
+    base_surface: Color32,
+) -> (Color32, f32, Color32) {
+    if theme.is_light && wants_cover {
+        (unorm_white(LIGHT_WASH_ALPHA), 1.0, crate::ui::artwork::BG_LIGHT)
+    } else {
+        (backdrop_scrim(theme, theme.classic.page_dim), theme.classic.page_cover_alpha, base_surface)
+    }
+}
+
 /// Paints the flat preset surface, or the dual-texture `32x32` blurred cover backdrop (`page_bg` policy)
 /// with optional Mesh Drift on `Order::Background`. Returns `true` while crossfade is active.
 #[allow(clippy::too_many_arguments)]
@@ -1472,7 +1470,7 @@ pub fn paint_ambient_backdrop_ex(
         theme.surface
     };
     let wants_cover = theme.classic.cover_on_pages(theme.flat_bg);
-    let scrim = backdrop_scrim(theme, theme.classic.page_dim);
+    let (scrim, cover_alpha, base_surface) = page_wash_params(theme, wants_cover, base_surface);
     let crossfade_secs = theme.scaled_anim_secs(theme.classic.crossfade_secs);
     page_backdrop.set_contrast(theme.classic.page_contrast);
     let static_dark = matches!(theme.classic.page_bg, PageBg::Static) && !theme.is_light;
@@ -1488,7 +1486,7 @@ pub fn paint_ambient_backdrop_ex(
         theme.dim_bright,
         base_surface,
         scrim,
-        theme.classic.page_cover_alpha,
+        cover_alpha,
         now_secs,
         crossfade_secs,
     );
@@ -1668,6 +1666,32 @@ mod tests {
 
         let m = ambient_wash_mesh(Rect::from_min_size(Pos2::ZERO, vec2(10.0, 10.0)), Color32::RED);
         assert!(m.vertices.iter().all(|v| v.color.a() as f32 / 255.0 <= 0.14));
+    }
+
+    #[test]
+    fn light_mode_wash_is_full_cover_under_212_255_white_on_bg_light() {
+        use crate::ui::classic::preset::{AppearanceConfig, PresetId, ThemeMode};
+        assert_eq!(LIGHT_WASH_ALPHA, 212.0 / 255.0);
+        for id in PresetId::ALL {
+            let mk = |mode| {
+                BongTheme::from_appearance(
+                    &AppearanceConfig { preset: id, theme_mode: mode, ..Default::default() },
+                    None,
+                    Color32::WHITE,
+                    false,
+                )
+            };
+            let (light, dark) = (mk(ThemeMode::Light), mk(ThemeMode::Dark));
+            let wants = light.classic.cover_on_pages(false);
+            let (scrim, alpha, base) = page_wash_params(&light, wants, light.surface);
+            if wants {
+                assert_eq!((scrim, alpha, base), (unorm_white(LIGHT_WASH_ALPHA), 1.0, Color32::from_rgb(246, 244, 248)), "{id:?}");
+            } else {
+                assert_eq!(base, light.surface, "{id:?} solid stays solid");
+            }
+            let (_, d_alpha, d_base) = page_wash_params(&dark, wants, dark.surface);
+            assert_eq!((d_alpha, d_base), (dark.classic.page_cover_alpha, dark.surface));
+        }
     }
 
     #[test]

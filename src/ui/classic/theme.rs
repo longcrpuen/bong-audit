@@ -436,15 +436,19 @@ impl BongTheme {
         FontId::new(size, egui::FontFamily::Monospace)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn weighted(&self, weight: FontWeight, size: f32) -> FontId {
         match weight {
             FontWeight::Light => self.light(size),
             FontWeight::Regular => self.regular(size),
             FontWeight::Medium => self.medium(size),
             FontWeight::SemiBold => self.semibold(size),
-            FontWeight::Bold => self.bold(size),
+            FontWeight::Bold | FontWeight::ExtraBold => self.bold(size),
         }
+    }
+
+    /// Section / shelf heading font from the preset's `heading_px` + `heading_weight`.
+    pub fn heading_font(&self) -> FontId {
+        self.weighted(self.classic.heading_weight, self.classic.heading_px)
     }
 
     pub fn body_font(&self, size: f32) -> FontId {

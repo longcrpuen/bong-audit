@@ -9,7 +9,6 @@ pub const MAX_ARTWORK_TEXTURES: usize = 120;
 pub const ARTWORK_DIM: u32 = 128;
 pub const BACKDROP_DIM: usize = 32;
 pub const PALETTE_SAMPLE_SIZE: usize = 64;
-pub const VIVID_SCORE: f32 = 0.05;
 pub const BACKDROP_TINT: f32 = 0.45;
 pub const BACKDROP_TINT_LUMA: f32 = 110.0;
 const MAX_CONCURRENT_FETCHES: usize = 4;
@@ -236,105 +235,166 @@ pub fn is_vivid_color(c: Color32) -> bool {
     max.saturating_sub(min) >= 20
 }
 
-/// Hue-bucketed vividness palette extraction (`ytm-rs/src/art.rs` parity).
-/// Rejects dark compression noise so dark/neutral covers never get muddy tinted accents.
-pub fn extract_vivid_accent(image: &ColorImage) -> Color32 {
+/// Minimum share of sampled pixels a hue sector needs to qualify (`ytm-rs/src/art.rs` `VIVID_SHARE`).
+pub const VIVID_SHARE: f32 = 0.015;
+const SECTORS: usize = 12;
+/// Neutral cool slate used when no hue sector qualifies (grayscale / low-chroma selfies).
+const NEUTRAL_HUE: f32 = 250.0;
+const NEUTRAL_CHROMA: f32 = 0.025;
+/// Light Mode page base (`ytm-rs/src/theme.rs` `BG_LIGHT`, `#f6f4f8`).
+pub const BG_LIGHT: Color32 = Color32::from_rgb(246, 244, 248);
+
+/// Clean, muddy-hue-free palette derived from a cover (OKLCH scored).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoverPalette {
+    pub dark_surface_tint: Color32,
+    pub light_surface_tint: Color32,
+    /// Accent lifted for legibility on dark (`L >= 0.65`).
+    pub clean_accent: Color32,
+    /// Accent deepened for `>= 3:1` contrast on `BG_LIGHT`.
+    pub light_accent: Color32,
+}
+
+fn srgb_to_linear(v: f32) -> f32 {
+    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+fn linear_to_srgb(v: f32) -> f32 {
+    if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// sRGB (0..=255) -> OKLCH `(L, C, h_deg)`.
+pub fn rgb_to_oklch(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let (r, g, b) = (
+        srgb_to_linear(f32::from(r) / 255.0),
+        srgb_to_linear(f32::from(g) / 255.0),
+        srgb_to_linear(f32::from(b) / 255.0),
+    );
+    let l = (0.412_221_47 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    let ol = 0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s;
+    let oa = 1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s;
+    let ob = 0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s;
+    (ol, oa.hypot(ob), ob.atan2(oa).to_degrees().rem_euclid(360.0))
+}
+
+fn oklch_to_linear(l: f32, c: f32, h_deg: f32) -> [f32; 3] {
+    let (sin, cos) = h_deg.to_radians().sin_cos();
+    let (a, b) = (c * cos, c * sin);
+    let l_ = (l + 0.396_337_78 * a + 0.215_803_76 * b).powi(3);
+    let m_ = (l - 0.105_561_346 * a - 0.063_854_17 * b).powi(3);
+    let s_ = (l - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);
+    [
+        4.076_741_7 * l_ - 3.307_711_6 * m_ + 0.230_969_93 * s_,
+        -1.268_438 * l_ + 2.609_757_4 * m_ - 0.341_319_4 * s_,
+        -0.004_196_086 * l_ - 0.703_418_6 * m_ + 1.707_614_7 * s_,
+    ]
+}
+
+/// OKLCH -> sRGB, shrinking chroma until the colour is inside the sRGB gamut.
+pub fn oklch_to_color(l: f32, c: f32, h_deg: f32) -> Color32 {
+    let mut chroma = c.max(0.0);
+    let mut lin = oklch_to_linear(l, chroma, h_deg);
+    for _ in 0..24 {
+        if lin.iter().all(|v| (-0.001..=1.001).contains(v)) {
+            break;
+        }
+        chroma *= 0.92;
+        lin = oklch_to_linear(l, chroma, h_deg);
+    }
+    let [r, g, b] = lin.map(|v| (linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8);
+    Color32::from_rgb(r, g, b)
+}
+
+fn relative_luminance(c: Color32) -> f32 {
+    0.2126 * srgb_to_linear(f32::from(c.r()) / 255.0)
+        + 0.7152 * srgb_to_linear(f32::from(c.g()) / 255.0)
+        + 0.0722 * srgb_to_linear(f32::from(c.b()) / 255.0)
+}
+
+fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Builds the clamped palette outputs from a chosen hue and its average lightness / chroma.
+fn palette_from(h: f32, avg_l: f32, avg_c: f32, qualified: bool) -> CoverPalette {
+    let accent_c = if qualified { avg_c.clamp(0.08, 0.22) } else { NEUTRAL_CHROMA };
+    let clean_accent = oklch_to_color(avg_l.clamp(0.65, 0.85), accent_c, h);
+    let mut l = avg_l.clamp(0.40, 0.60);
+    let mut light_accent = oklch_to_color(l, accent_c, h);
+    while contrast_ratio(light_accent, BG_LIGHT) < 3.0 && l > 0.05 {
+        l -= 0.02;
+        light_accent = oklch_to_color(l, accent_c, h);
+    }
+    CoverPalette {
+        dark_surface_tint: oklch_to_color(
+            (avg_l * 0.3).clamp(0.15, 0.20),
+            (avg_c * 0.5).clamp(0.04, 0.08),
+            h,
+        ),
+        light_surface_tint: oklch_to_color(0.95, (avg_c * 0.2).clamp(0.015, 0.03), h),
+        clean_accent,
+        light_accent,
+    }
+}
+
+/// OKLCH hue-sector palette extraction tuned for SoundCloud selfies / tungsten photos:
+/// ignores near-black/white/gray, penalises muddy beige/skin hues (`35..75` deg, low chroma),
+/// and falls back to cool slate when no sector holds `VIVID_SHARE` of the sampled pixels.
+/// Returns `None` when the image has no opaque pixels.
+pub fn extract_cover_palette(image: &ColorImage) -> Option<CoverPalette> {
     let [w, h] = image.size;
     if w == 0 || h == 0 || image.pixels.is_empty() {
-        return Color32::from_rgb(0xFF, 0x30, 0x48);
+        return None;
     }
-
-    const BUCKETS: usize = 36;
-    let mut score_sum = [0.0_f32; BUCKETS];
-    let mut r_sum = [0.0_f32; BUCKETS];
-    let mut g_sum = [0.0_f32; BUCKETS];
-    let mut b_sum = [0.0_f32; BUCKETS];
-    let mut luma_sum = 0.0_f32;
-    let mut valid_count = 0u32;
-
-    let step_x = w.min(PALETTE_SAMPLE_SIZE);
-    let step_y = h.min(PALETTE_SAMPLE_SIZE);
+    let mut score = [0.0_f32; SECTORS];
+    let mut count = [0u32; SECTORS];
+    let (mut sum_l, mut sum_a, mut sum_b) = ([0.0_f32; SECTORS], [0.0_f32; SECTORS], [0.0_f32; SECTORS]);
+    let mut valid = 0u32;
+    let (step_x, step_y) = (w.min(PALETTE_SAMPLE_SIZE), h.min(PALETTE_SAMPLE_SIZE));
     for sy in 0..step_y {
         let y = sy * h / step_y;
         for sx in 0..step_x {
-            let x = sx * w / step_x;
-            let px = image.pixels[y * w + x];
+            let px = image.pixels[y * w + sx * w / step_x];
             if px.a() < 128 {
                 continue;
             }
-            let r = f32::from(px.r()) / 255.0;
-            let g = f32::from(px.g()) / 255.0;
-            let b = f32::from(px.b()) / 255.0;
-            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            luma_sum += luma;
-            valid_count += 1;
-
-            let max = r.max(g).max(b);
-            let min = r.min(g).min(b);
-            let delta = max - min;
-            if delta < 0.08 || max < 0.14 || luma < 0.08 || (luma > 0.94 && delta < 0.15) {
+            valid += 1;
+            let (l, c, hue) = rgb_to_oklch(px.r(), px.g(), px.b());
+            if !(0.12..=0.92).contains(&l) || c < 0.03 {
                 continue;
             }
-            let sat = delta / max.max(1e-4);
-            let luma_w = (1.0 - (luma - 0.50).abs() * 1.45).clamp(0.05, 1.0);
-            let score = delta * sat * max * luma_w;
-            if score < 0.02 {
-                continue;
-            }
-
-            let hue_6 = if (max - r).abs() <= 1e-5 {
-                ((g - b) / delta).rem_euclid(6.0)
-            } else if (max - g).abs() <= 1e-5 {
-                ((b - r) / delta) + 2.0
-            } else {
-                ((r - g) / delta) + 4.0
-            };
-            let bucket = ((hue_6 * (BUCKETS as f32 / 6.0)).floor() as usize) % BUCKETS;
-            score_sum[bucket] += score;
-            r_sum[bucket] += r * score;
-            g_sum[bucket] += g * score;
-            b_sum[bucket] += b * score;
+            let muddy = (35.0..75.0).contains(&hue) && c < 0.12;
+            let s = c * (1.0 - (l - 0.65).abs() * 1.2).clamp(0.1, 1.0) * if muddy { 0.25 } else { 1.0 };
+            let i = ((hue / 30.0) as usize).min(SECTORS - 1);
+            score[i] += s;
+            count[i] += 1;
+            sum_l[i] += l * s;
+            let (sin, cos) = hue.to_radians().sin_cos();
+            sum_a[i] += c * cos * s;
+            sum_b[i] += c * sin * s;
         }
     }
-
-    if valid_count == 0 {
-        return Color32::from_rgb(0xFF, 0x30, 0x48);
+    if valid == 0 {
+        return None;
     }
-
-    let mut best_bucket = 0usize;
-    let mut best_score = 0.0_f32;
-    let norm = valid_count as f32;
-    for i in 0..BUCKETS {
-        let prev = (i + BUCKETS - 1) % BUCKETS;
-        let next = (i + 1) % BUCKETS;
-        let smoothed = (0.25 * score_sum[prev] + score_sum[i] + 0.25 * score_sum[next]) / norm;
-        if smoothed > best_score {
-            best_score = smoothed;
-            best_bucket = i;
+    let best = (0..SECTORS)
+        .filter(|&i| count[i] as f32 / valid as f32 >= VIVID_SHARE && score[i] > 1e-6)
+        .max_by(|&a, &b| score[a].total_cmp(&score[b]));
+    Some(match best {
+        Some(i) => {
+            let (a, b) = (sum_a[i] / score[i], sum_b[i] / score[i]);
+            palette_from(b.atan2(a).to_degrees().rem_euclid(360.0), sum_l[i] / score[i], a.hypot(b), true)
         }
-    }
+        None => palette_from(NEUTRAL_HUE, 0.65, NEUTRAL_CHROMA, false),
+    })
+}
 
-    if best_score >= VIVID_SCORE && score_sum[best_bucket] > 1e-5 {
-        let w_sum = score_sum[best_bucket];
-        let mut r = (r_sum[best_bucket] / w_sum).clamp(0.0, 1.0);
-        let mut g = (g_sum[best_bucket] / w_sum).clamp(0.0, 1.0);
-        let mut b = (b_sum[best_bucket] / w_sum).clamp(0.0, 1.0);
-        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        if luma > 1e-3 && luma < 0.30 {
-            let lift = (0.30 / luma).clamp(1.0, 2.2);
-            r = (r * lift).min(1.0);
-            g = (g * lift).min(1.0);
-            b = (b * lift).min(1.0);
-        }
-        return Color32::from_rgb(
-            (r * 255.0).round() as u8,
-            (g * 255.0).round() as u8,
-            (b * 255.0).round() as u8,
-        );
-    }
-
-    let avg_g = ((luma_sum / norm) * 255.0).round().clamp(80.0, 210.0) as u8;
-    Color32::from_rgb(avg_g, avg_g, avg_g)
+/// Clean dark-mode accent for a cover (`YTM_IDLE_ACCENT`-style red when the image is empty).
+pub fn extract_vivid_accent(image: &ColorImage) -> Color32 {
+    extract_cover_palette(image).map_or(Color32::from_rgb(0xFF, 0x30, 0x48), |p| p.clean_accent)
 }
 
 async fn fetch_and_decode(http: &reqwest::Client, url: &str) -> Option<ColorImage> {
@@ -442,19 +502,16 @@ mod tests {
     #[test]
     fn hue_bucketed_palette_keeps_greyscale_neutral_rejects_dark_noise_and_picks_vivid() {
         let grey = ColorImage::new([64, 64], Color32::from_rgb(130, 130, 130));
-        let g_acc = extract_vivid_accent(&grey);
-        assert_eq!(g_acc.r(), g_acc.g());
-        assert_eq!(g_acc.g(), g_acc.b());
-        assert!(!is_vivid_color(g_acc));
+        // Grayscale / dark noise fall back to low-chroma cool slate, never a saturated or muddy hue.
+        let slate = |c: Color32| rgb_to_oklch(c.r(), c.g(), c.b()).1 < 0.05;
+        assert!(slate(extract_vivid_accent(&grey)));
 
         // 90% dark JPEG compression noise + 10% neutral grey must stay neutral, not muddy purple/brown.
         let mut dark_noise = ColorImage::new([64, 64], Color32::from_rgb(14, 6, 18));
         for px in dark_noise.pixels.iter_mut().take(400) {
             *px = Color32::from_rgb(42, 42, 42);
         }
-        let d_acc = extract_vivid_accent(&dark_noise);
-        assert_eq!(d_acc.r(), d_acc.g());
-        assert_eq!(d_acc.g(), d_acc.b());
+        assert!(slate(extract_vivid_accent(&dark_noise)));
 
         // 70% dark backdrop + 30% vivid cyan must select vivid cyan accent.
         let mut vivid = ColorImage::new([64, 64], Color32::from_rgb(16, 14, 20));
@@ -464,5 +521,45 @@ mod tests {
         let v_acc = extract_vivid_accent(&vivid);
         assert!(is_vivid_color(v_acc), "expected vivid accent, got {v_acc:?}");
         assert!(v_acc.b() > 160 && v_acc.g() > 140 && v_acc.r() < 90);
+    }
+
+    #[test]
+    fn oklch_roundtrips_and_picks_clean_hue_over_muddy_skin() {
+        for rgb in [[200u8, 40, 60], [30, 90, 220], [20, 200, 120]] {
+            let (l, c, h) = rgb_to_oklch(rgb[0], rgb[1], rgb[2]);
+            let back = oklch_to_color(l, c, h);
+            for (a, b) in [(back.r(), rgb[0]), (back.g(), rgb[1]), (back.b(), rgb[2])] {
+                assert!(a.abs_diff(b) <= 2, "{rgb:?} -> {back:?}");
+            }
+        }
+        // 60% beige skin tone + 12% cool indigo: indigo must win.
+        let mut img = ColorImage::new([64, 64], Color32::from_rgb(196, 160, 130));
+        for px in img.pixels.iter_mut().take(64 * 8) {
+            *px = Color32::from_rgb(70, 60, 220);
+        }
+        let (_, _, h) = rgb_to_oklch(70, 60, 220);
+        let acc = extract_vivid_accent(&img);
+        let (_, _, ah) = rgb_to_oklch(acc.r(), acc.g(), acc.b());
+        assert!((ah - h).abs() < 15.0, "accent hue {ah} should track indigo {h}");
+        // Pure grayscale -> neutral cool slate palette.
+        let p = extract_cover_palette(&ColorImage::new([64, 64], Color32::from_rgb(120, 120, 120))).unwrap();
+        let (_, c, h) = rgb_to_oklch(p.clean_accent.r(), p.clean_accent.g(), p.clean_accent.b());
+        assert!(c < 0.05 && (h - NEUTRAL_HUE).abs() < 25.0, "c={c} h={h}");
+    }
+
+    #[test]
+    fn palette_tints_respect_lightness_chroma_clamps_and_contrast() {
+        let mut img = ColorImage::new([64, 64], Color32::from_rgb(20, 200, 240));
+        img.pixels[0] = Color32::from_rgb(250, 30, 30);
+        let p = extract_cover_palette(&img).unwrap();
+        let (l, c, _) = rgb_to_oklch(p.dark_surface_tint.r(), p.dark_surface_tint.g(), p.dark_surface_tint.b());
+        assert!((0.14..=0.21).contains(&l) && (0.035..=0.085).contains(&c), "dark l={l} c={c}");
+        let (l, c, _) = rgb_to_oklch(p.light_surface_tint.r(), p.light_surface_tint.g(), p.light_surface_tint.b());
+        assert!((0.92..=0.97).contains(&l) && (0.01..=0.035).contains(&c), "light l={l} c={c}");
+        let (l, _, _) = rgb_to_oklch(p.clean_accent.r(), p.clean_accent.g(), p.clean_accent.b());
+        assert!(l >= 0.64, "accent l={l}");
+        assert!(contrast_ratio(p.light_accent, BG_LIGHT) >= 3.0);
+        assert_eq!(BG_LIGHT, Color32::from_rgb(0xf6, 0xf4, 0xf8));
+        assert!(extract_cover_palette(&ColorImage::new([4, 4], Color32::TRANSPARENT)).is_none());
     }
 }

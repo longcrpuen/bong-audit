@@ -1588,6 +1588,9 @@ fn stepper_circle_button(
     }
 }
 
+/// Vertical space above each section heading (`ytm-rs` `widgets.rs:2186`).
+pub const SHELF_HEADING_GAP: f32 = 26.0;
+
 pub fn render_shelf_header(
     ui: &mut Ui,
     theme: &BongTheme,
@@ -1598,7 +1601,7 @@ pub fn render_shelf_header(
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(title)
-                .font(theme.display(18.0))
+                .font(theme.heading_font())
                 .color(theme.on_surface),
         );
         if show_steppers {

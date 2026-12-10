@@ -5,7 +5,7 @@ use egui::Color32;
 use serde::{Deserialize, Serialize};
 
 use crate::ui::ThemeFamily;
-use crate::ui::fonts::{FontChoice, UiFontFamily};
+use crate::ui::fonts::{FontChoice, FontWeight, UiFontFamily};
 
 pub const YTM_IDLE_ACCENT: Color32 = Color32::from_rgb(0xFF, 0x30, 0x48);
 pub const FLUENT_FALLBACK_ACCENT: Color32 = Color32::from_rgb(0x60, 0xCD, 0xFF);
@@ -442,6 +442,8 @@ impl PresetId {
                 title_align: TitleAlign::Center,
                 title_px: 33.0,
                 title_bold: true,
+                heading_px: 26.0,
+                heading_weight: FontWeight::ExtraBold,
                 artist_px: 23.0,
                 card_radius: 10,
                 thumb_radius: 10,
@@ -552,6 +554,8 @@ impl PresetId {
                 search_border_alpha: 0.07,
                 search_radius: 16,
                 title_px: 28.0,
+                heading_px: 20.0,
+                heading_weight: FontWeight::SemiBold,
                 artist_px: 14.0,
                 bar_height: 80.0,
                 bar_alpha: 0.0,
@@ -723,6 +727,9 @@ pub struct ClassicPreset {
     pub title_align: TitleAlign,
     pub title_px: f32,
     pub title_bold: bool,
+    /// Home / shelf section heading size and weight (`ytm-rs` `preset.rs:1944`).
+    pub heading_px: f32,
+    pub heading_weight: FontWeight,
     pub all_bold: bool,
     pub artist_px: f32,
     pub artist_alpha: Option<f32>,
@@ -847,6 +854,8 @@ impl ClassicPreset {
             title_align: TitleAlign::Left,
             title_px: 26.0,
             title_bold: false,
+            heading_px: 24.0,
+            heading_weight: FontWeight::Bold,
             all_bold: false,
             artist_px: 16.0,
             artist_alpha: None,
@@ -1289,7 +1298,12 @@ mod tests {
         assert_eq!(spicy.queue_look.surface_alpha, 0.0);
         assert_eq!(spicy.font, UiFontFamily::Inter);
 
+        assert_eq!((spicy.heading_px, spicy.heading_weight), (26.0, FontWeight::ExtraBold));
+        for id in [PresetId::AppleMusicRefine, PresetId::BetterYtm, PresetId::Clarity] {
+            assert_eq!(id.spec().heading_px, 24.0, "{id:?}");
+        }
         let fluent = PresetId::Fluent.spec();
+        assert_eq!((fluent.heading_px, fluent.heading_weight), (20.0, FontWeight::SemiBold));
         assert_eq!(fluent.nav_style, NavStyle::LeftBar);
         assert!(fluent.top_bar_solid);
         assert_eq!(fluent.search_alpha, Some(0.06));

@@ -9,7 +9,7 @@ use crate::ui::classic::arrive;
 use crate::ui::classic::icons;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
-    HOME_GRID_COL_GAP, SQUARE_CARD_ART, SQUARE_CARD_GAP, SQUARE_CARD_H, SQUARE_CARD_W,
+    HOME_GRID_COL_GAP, SHELF_HEADING_GAP, SQUARE_CARD_ART, SQUARE_CARD_GAP, SQUARE_CARD_H, SQUARE_CARD_W,
     TRACK_ROW_GAP, apply_track_row_outcome, empty_box, render_card_shelf,
     render_compact_track_tile, render_shelf_header, render_skeleton_square_card_shelf,
     render_skeleton_track_grid, render_square_track_card_ex, reset_vertical_scroll_state,
@@ -50,12 +50,7 @@ pub fn render_home_view(
             .inner_margin(theme.content_margin())
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new("Trang chủ")
-                        .font(theme.display(24.0))
-                        .color(theme.on_surface),
-                );
-                ui.add_space(12.0);
+                ui.add_space(6.0);
 
                 let mut seen_ids = HashSet::new();
                 let deduped_recent: Vec<&PlayHistoryEntry> = history
@@ -165,13 +160,13 @@ pub fn render_home_view(
                     );
                 }
 
-                ui.add_space(20.0);
+                ui.add_space(SHELF_HEADING_GAP);
 
                 // Section 2: Gợi ý theo vibe
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Gợi ý theo vibe")
-                            .font(theme.display(18.0))
+                            .font(theme.heading_font())
                             .color(theme.on_surface),
                     );
                     if !home_recommendations.is_empty() {

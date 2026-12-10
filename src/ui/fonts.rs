@@ -39,6 +39,7 @@ pub enum FontWeight {
     Medium,
     SemiBold,
     Bold,
+    ExtraBold,
 }
 
 static INTER_LIGHT: &[u8] = include_bytes!("../../assets/fonts/Inter-Light.ttf");
