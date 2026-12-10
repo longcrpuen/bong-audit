@@ -15,6 +15,7 @@ const DRIFT_UV: f32 = 0.07;
 pub fn blur_saturate_32_tinted(
     small: &ColorImage,
     saturation: f32,
+    contrast: f32,
     dim_bright: bool,
     tint_accent: Option<Color32>,
 ) -> ColorImage {
@@ -85,6 +86,8 @@ pub fn blur_saturate_32_tinted(
                 }
             }
 
+            let k = |v: f32| (v - 128.0) * contrast + 128.0;
+            let (sr, sg, sb) = (k(sr), k(sg), k(sb));
             let f = |v: f32| v.clamp(0.0, 255.0).round() as u8;
             out.pixels[y * N + x] = Color32::from_rgb(f(sr), f(sg), f(sb));
         }
@@ -95,7 +98,7 @@ pub fn blur_saturate_32_tinted(
 /// 2-pass separable box blur (edge-clamped) + saturation + bright-luma cap on a `32x32` image.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn blur_saturate_32(small: &ColorImage, saturation: f32, dim_bright: bool) -> ColorImage {
-    blur_saturate_32_tinted(small, saturation, dim_bright, None)
+    blur_saturate_32_tinted(small, saturation, 1.0, dim_bright, None)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -137,6 +140,7 @@ pub struct CoverBackdrop {
     prev_layer: Option<BackdropLayer>,
     started_at: Option<f64>,
     duration_secs: f32,
+    contrast: f32,
     pub builds: u32,
 }
 
@@ -152,8 +156,14 @@ impl CoverBackdrop {
             prev_layer: None,
             started_at: None,
             duration_secs: 0.95,
+            contrast: 1.0,
             builds: 0,
         }
+    }
+
+    /// Page contrast baked into the next texture (`1.0` = neutral); part of the texture cache key.
+    pub fn set_contrast(&mut self, contrast: f32) {
+        self.contrast = contrast.clamp(0.5, 2.0);
     }
 
     pub fn active_id(&self) -> Option<egui::TextureId> {
@@ -186,7 +196,7 @@ impl CoverBackdrop {
         } else {
             None
         };
-        let sat_bucket = (saturation * 10.0).round() as u32;
+        let sat_bucket = (saturation * 10.0).round() as u32 + (self.contrast * 10.0).round() as u32 * 1000;
         let tint_key = (saturation >= 1.2)
             .then_some(tint_accent)
             .flatten()
@@ -245,7 +255,7 @@ impl CoverBackdrop {
                 if self.has_cur_cover {
                     self.active_slot = 1 - self.active_slot;
                 }
-                let img = blur_saturate_32_tinted(img_small, saturation, dim_bright, *tint);
+                let img = blur_saturate_32_tinted(img_small, saturation, self.contrast, dim_bright, *tint);
                 let opts = TextureOptions {
                     wrap_mode: TextureWrapMode::ClampToEdge,
                     ..TextureOptions::LINEAR
@@ -310,6 +320,11 @@ pub fn advance_bg_time(bg_time: &mut f64, dt_secs: f64, bg_speed: f32, active: b
         *bg_time += dt_secs.clamp(0.0, 0.1) * f64::from(bg_speed.max(0.0));
     }
     *bg_time
+}
+
+/// Crops `uv` to its centre `1/scale` (a `scale > 1` zoom-in; `1.0` is a no-op).
+pub fn zoom_uv(uv: Rect, scale: f32) -> Rect {
+    Rect::from_center_size(uv.center(), uv.size() / scale.max(1.0))
 }
 
 /// UV rect for the backdrop: full image when still, `1.18x` zoom + Lissajous pan when drifting.
@@ -525,12 +540,21 @@ mod tests {
     #[test]
     fn spicy_tinted_backdrop_lifts_dark_pixels_with_vivid_accent() {
         let dark = downscale_32(&cover([20, 20, 24]));
-        let untinted = blur_saturate_32_tinted(&dark, 3.0, true, None);
-        let tinted = blur_saturate_32_tinted(&dark, 3.0, true, Some(Color32::from_rgb(20, 210, 245)));
+        let untinted = blur_saturate_32_tinted(&dark, 3.0, 1.0, true, None);
+        let tinted = blur_saturate_32_tinted(&dark, 3.0, 1.0, true, Some(Color32::from_rgb(20, 210, 245)));
         let p_u = untinted.pixels[0];
         let p_t = tinted.pixels[0];
         assert!(p_t.b() > p_u.b() + 20, "expected vivid cyan lift, got {p_t:?} vs {p_u:?}");
         assert!(is_vivid_color(p_t));
+    }
+
+    #[test]
+    fn zoom_and_contrast_bake() {
+        assert_eq!(zoom_uv(Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), 1.6).size(), egui::vec2(0.625, 0.625));
+        let small = downscale_32(&cover([200, 60, 60]));
+        let flat = blur_saturate_32_tinted(&small, 1.0, 1.0, false, None).pixels[0];
+        let hard = blur_saturate_32_tinted(&small, 1.0, 1.3, false, None).pixels[0];
+        assert!(hard.r() > flat.r() && hard.g() < flat.g());
     }
 
     #[test]

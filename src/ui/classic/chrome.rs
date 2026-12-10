@@ -6,7 +6,7 @@ use egui::{
 };
 use winit::window::ResizeDirection;
 
-use crate::ui::classic::backdrop::{BackdropFrame, CoverBackdrop, drift_uv, paint_backdrop_frame};
+use crate::ui::classic::backdrop::{BackdropFrame, CoverBackdrop, drift_uv, paint_backdrop_frame, zoom_uv};
 use crate::ui::classic::icons;
 use crate::ui::classic::preset::{NavStyle, SidebarStyle, paint_frosted_glass};
 use crate::ui::classic::search_bar::{SEARCH_PILL_MIN_WIDTH, render_search_bar};
@@ -1457,6 +1457,7 @@ pub fn paint_ambient_backdrop_ex(
     let wants_cover = theme.classic.cover_on_pages(theme.flat_bg);
     let scrim = backdrop_scrim(theme, theme.classic.page_dim);
     let crossfade_secs = theme.scaled_anim_secs(theme.classic.crossfade_secs);
+    page_backdrop.set_contrast(theme.classic.page_contrast);
     let frame: BackdropFrame = page_backdrop.step(
         ctx,
         theme.classic.id,
@@ -1479,7 +1480,10 @@ pub fn paint_ambient_backdrop_ex(
     }
 
     let drifting = theme.anim_bg && theme.bg_speed > 0.0;
-    let uv = drift_uv(bg_time, theme.bg_speed, drifting && wants_cover);
+    let uv = zoom_uv(
+        drift_uv(bg_time, theme.bg_speed, drifting && wants_cover),
+        theme.classic.page_scale,
+    );
     paint_backdrop_frame(&painter, screen, frame, uv);
 
     if wants_cover && frame.cur.tex.is_some() {

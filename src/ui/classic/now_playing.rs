@@ -1638,6 +1638,12 @@ fn render_np_track_list_rows(
     }
 }
 
+/// Related tracks minus those already listed in `Tiếp theo`, so the two tabs never show the same rows.
+fn dedup_related(related: &[Track], queue: &[Track]) -> Vec<Track> {
+    let queued: HashSet<u64> = queue.iter().map(|t| t.id).collect();
+    related.iter().filter(|t| !queued.contains(&t.id)).cloned().collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_related_panel(
     ui: &mut egui::Ui,
@@ -1655,6 +1661,7 @@ fn render_related_panel(
     ui.set_width(panel_w.max(200.0));
     ui.set_height(panel_h.max(120.0));
 
+    let related_tracks = &dedup_related(related_tracks, &state.queue);
     let active_track = state
         .active_track
         .as_ref()
@@ -1788,6 +1795,22 @@ mod tests {
     use super::*;
     use crate::ui::classic::preset::{AppearanceConfig, PresetId, YTM_IDLE_ACCENT};
     use crate::ui::fonts::configure_vietnamese_fonts;
+
+    #[test]
+    fn related_excludes_tracks_already_in_upcoming_queue() {
+        let mk = |id: u64| Track {
+            id,
+            title: String::new(),
+            artist: String::new(),
+            duration_ms: 0,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: String::new(),
+            transcodings: Vec::new(),
+        };
+        let out = dedup_related(&[mk(1), mk(2), mk(3)], &[mk(2), mk(9)]);
+        assert_eq!(out.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 3]);
+    }
 
     #[test]
     fn now_playing_renders_zero_circular_action_buttons_under_artist_across_all_5_presets() {

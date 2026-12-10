@@ -313,22 +313,12 @@ pub fn build_font_definitions(family: UiFontFamily, all_bold: bool) -> FontDefin
     if all_bold {
         fonts
             .families
-            .insert(FontFamily::Proportional, semibold_chain.clone());
-        fonts
-            .families
-            .insert(FontFamily::Name("regular".into()), semibold_chain.clone());
-        fonts
-            .families
-            .insert(FontFamily::Name("light".into()), semibold_chain.clone());
-        fonts
-            .families
-            .insert(FontFamily::Name("medium".into()), semibold_chain.clone());
-        fonts
-            .families
-            .insert(FontFamily::Name("semibold".into()), semibold_chain);
-        fonts
-            .families
-            .insert(FontFamily::Name("bold".into()), bold_chain);
+            .insert(FontFamily::Proportional, bold_chain.clone());
+        for fam in ["regular", "light", "medium", "semibold", "bold"] {
+            fonts
+                .families
+                .insert(FontFamily::Name(fam.into()), bold_chain.clone());
+        }
         fonts
             .families
             .insert(FontFamily::Name("display".into()), display_chain.clone());
@@ -460,12 +450,12 @@ mod tests {
         }
 
         let bold_defs = build_font_definitions(UiFontFamily::Inter, true);
-        assert_eq!(bold_defs.families[&FontFamily::Proportional][0], "inter_semibold");
+        assert_eq!(bold_defs.families[&FontFamily::Proportional][0], "inter_extrabold");
         for fam in ["light", "regular", "medium", "semibold"] {
             assert_eq!(
                 bold_defs.families[&FontFamily::Name(fam.into())][0],
-                "inter_semibold",
-                "all_bold must map {fam} to inter_semibold"
+                "inter_extrabold",
+                "all_bold must map {fam} to the bold face"
             );
         }
         for fam in ["bold", "display", "extrabold"] {

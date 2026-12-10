@@ -285,9 +285,11 @@ impl PresetId {
                 bg_saturation: 1.6,
                 page_saturation: Some(0.5),
                 page_cover_alpha: 0.14,
+                page_contrast: 1.3,
+                page_scale: 1.6,
                 page_drift_glows: false,
                 page_dim: 0.55,
-                np_dim: 0.60,
+                np_dim: 0.57,
                 under_top: true,
                 page_top_inset: 72.0,
                 search_capsule: Some([0.88, 27.0]),
@@ -680,6 +682,8 @@ pub struct ClassicPreset {
     pub bg_saturation: f32,
     pub page_saturation: Option<f32>,
     pub page_cover_alpha: f32,
+    pub page_contrast: f32,
+    pub page_scale: f32,
     pub page_drift_glows: bool,
     pub page_dim: f32,
     pub np_dim: f32,
@@ -798,6 +802,8 @@ impl ClassicPreset {
             bg_saturation: 1.5,
             page_saturation: None,
             page_cover_alpha: 1.0,
+            page_contrast: 1.0,
+            page_scale: 1.0,
             page_drift_glows: true,
             page_dim: 0.72,
             np_dim: 0.62,
@@ -1148,6 +1154,13 @@ mod tests {
         assert!(amr.bar_alpha >= 0.85);
         assert_eq!(amr.progress_color, Some(Color32::WHITE));
         assert_eq!(amr.page_saturation, Some(0.5));
+        assert_eq!((amr.page_dim, amr.page_contrast, amr.page_scale, amr.np_dim), (0.55, 1.3, 1.6, 0.57));
+        assert_eq!((amr.bar_radius, amr.bar_height, amr.progress_inset), (50, 60.0, 60.0));
+        assert_eq!(amr.page_bg, PageBg::Static);
+        for other in [PresetId::BetterYtm, PresetId::Spicy, PresetId::Clarity, PresetId::Fluent] {
+            let s = other.spec();
+            assert_eq!((s.page_contrast, s.page_scale), (1.0, 1.0), "{other:?}");
+        }
         assert!(amr.page_cover_alpha <= 0.14);
         assert!(!amr.page_drift_glows);
         assert!(amr.all_bold);

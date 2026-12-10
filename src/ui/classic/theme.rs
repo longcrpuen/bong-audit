@@ -388,7 +388,7 @@ impl BongTheme {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn light(&self, size: f32) -> FontId {
         if self.classic.all_bold {
-            semibold(size)
+            bold(size)
         } else {
             light(size)
         }
@@ -396,7 +396,7 @@ impl BongTheme {
 
     pub fn regular(&self, size: f32) -> FontId {
         if self.classic.all_bold {
-            semibold(size)
+            bold(size)
         } else {
             regular(size)
         }
@@ -404,13 +404,16 @@ impl BongTheme {
 
     pub fn medium(&self, size: f32) -> FontId {
         if self.classic.all_bold {
-            semibold(size)
+            bold(size)
         } else {
             medium(size)
         }
     }
 
     pub fn semibold(&self, size: f32) -> FontId {
+        if self.classic.all_bold {
+            return bold(size);
+        }
         semibold(size)
     }
 
@@ -940,17 +943,17 @@ mod tests {
             Color32::WHITE,
             false,
         );
-        assert_eq!(amr.light(12.0), semibold(12.0));
-        assert_eq!(amr.regular(14.0), semibold(14.0));
-        assert_eq!(amr.medium(13.0), semibold(13.0));
-        assert_eq!(amr.semibold(15.0), semibold(15.0));
-        assert_eq!(amr.weighted(FontWeight::Light, 11.0), semibold(11.0));
-        assert_eq!(amr.weighted(FontWeight::Regular, 13.0), semibold(13.0));
-        assert_eq!(amr.weighted(FontWeight::Medium, 13.0), semibold(13.0));
-        assert_eq!(amr.weighted(FontWeight::SemiBold, 14.0), semibold(14.0));
+        assert_eq!(amr.light(12.0), bold(12.0));
+        assert_eq!(amr.regular(14.0), bold(14.0));
+        assert_eq!(amr.medium(13.0), bold(13.0));
+        assert_eq!(amr.semibold(15.0), bold(15.0));
+        assert_eq!(amr.weighted(FontWeight::Light, 11.0), bold(11.0));
+        assert_eq!(amr.weighted(FontWeight::Regular, 13.0), bold(13.0));
+        assert_eq!(amr.weighted(FontWeight::Medium, 13.0), bold(13.0));
+        assert_eq!(amr.weighted(FontWeight::SemiBold, 14.0), bold(14.0));
         assert_eq!(amr.weighted(FontWeight::Bold, 16.0), bold(16.0));
-        assert_eq!(amr.body_font(13.0), semibold(13.0));
-        assert_eq!(amr.ui_font(14.0), semibold(14.0));
+        assert_eq!(amr.body_font(13.0), bold(13.0));
+        assert_eq!(amr.ui_font(14.0), bold(14.0));
         assert_eq!(
             amr.mono(11.5),
             FontId::new(11.5, egui::FontFamily::Monospace)
@@ -959,9 +962,9 @@ mod tests {
         let ctx = egui::Context::default();
         amr.apply(&ctx);
         let style = ctx.style();
-        assert_eq!(style.text_styles[&TextStyle::Body], semibold(14.0));
-        assert_eq!(style.text_styles[&TextStyle::Small], semibold(12.0));
-        assert_eq!(style.text_styles[&TextStyle::Button], semibold(13.5));
+        assert_eq!(style.text_styles[&TextStyle::Body], bold(14.0));
+        assert_eq!(style.text_styles[&TextStyle::Small], bold(12.0));
+        assert_eq!(style.text_styles[&TextStyle::Button], bold(13.5));
         assert_eq!(
             style.text_styles[&TextStyle::Monospace],
             FontId::new(12.5, egui::FontFamily::Monospace)
