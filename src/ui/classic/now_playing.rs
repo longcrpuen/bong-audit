@@ -2,28 +2,31 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use bong::audio::AudioState;
+use bong::models::Track;
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Mesh, Order, Rect,
-    RichText, Sense, Shape, Stroke, UiBuilder, pos2, vec2,
+    RichText, Sense, Shape, Stroke, StrokeKind, UiBuilder, pos2, vec2,
 };
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::backdrop::{CoverBackdrop, drift_uv, paint_backdrop_frame};
 use crate::ui::classic::chrome::{
     CLASSIC_BTN_W, NOTCH_TOTAL_W, backdrop_scrim, paint_drift_glows, paint_start_notch,
+    titlebar_right_gap,
 };
 use crate::ui::classic::icons;
-use crate::ui::classic::preset::{ClassicPreset, TitleAlign};
+use crate::ui::classic::preset::{ClassicPreset, PresetId, TitleAlign};
 use crate::ui::classic::queue::{
     QUEUE_DISSOLVE_H, apply_queue_row_outcome, queue_effective_cutoff_y, queue_row_dissolve_alpha,
     queue_uses_bottom_fade, render_queue_track_row, should_autoscroll_queue,
 };
-use crate::ui::classic::theme::{BongTheme, ThemePreset};
-use crate::ui::classic::widgets::render_auto_vibe_row;
-use crate::ui::classic::widgets::TRACK_ROW_GAP;
+use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT, ThemePreset};
+use crate::ui::classic::widgets::{
+    TRACK_ROW_GAP, render_auto_vibe_row, render_skeleton_track_rows,
+};
 use crate::ui::color::{
     anim_bool_timed, attenuate_wash_color, ease_out_cubic, lerp_color, unorm_black, unorm_ink,
-    unorm_white,
+    unorm_tint, unorm_white,
 };
 use crate::ui::state::{ViewsActions, WindowActions};
 use crate::ui::window_frame::handle_drag_response;
@@ -34,6 +37,33 @@ pub const NOW_PLAYING_CROSSFADE_SECS: f32 = 0.55;
 const NOW_PLAYING_TOP_STRIP_H: f32 = 44.0;
 const NP_CONTENT_INSET_X: f32 = 36.0;
 const NP_COL_GAP: f32 = 28.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NpTab {
+    Art,
+    #[default]
+    UpNext,
+    Related,
+}
+
+impl NpTab {
+    pub const fn is_panel_open(self) -> bool {
+        !matches!(self, Self::Art)
+    }
+
+    pub const fn toggle(self, target: Self) -> Self {
+        if matches!(
+            (self, target),
+            (Self::UpNext, Self::UpNext)
+                | (Self::Related, Self::Related)
+                | (Self::Art, Self::Art)
+        ) {
+            Self::Art
+        } else {
+            target
+        }
+    }
+}
 
 pub(crate) fn np_col_width(content_w: f32) -> f32 {
     content_w * 0.42
@@ -257,16 +287,23 @@ pub fn render_now_playing_sheet(
     liked_ids: &HashSet<u64>,
     artwork: &mut ArtworkCache,
     step: NowPlayingStep,
-    np_queue_open: bool,
+    np_tab: &mut NpTab,
+    related_tracks: &[Track],
+    artist_tracks: &[Track],
+    related_loading: bool,
+    window_fullscreen: bool,
     player_bar_h: f32,
     transition: &NowPlayingTransition,
     np_backdrop: &mut CoverBackdrop,
     win_actions: &mut WindowActions,
-    bg_phase: f32,
+    bg_time: f64,
 ) -> (ViewsActions, bool, bool) {
     if !step.sheet_visible {
         return (ViewsActions::default(), false, false);
     }
+
+    let np_theme = theme.dark_for_now_playing();
+    let theme = &np_theme;
 
     let display_track = state
         .active_track
@@ -274,10 +311,11 @@ pub fn render_now_playing_sheet(
         .or(state.loading_track.as_ref());
     let cur_url = display_track.and_then(|tr| tr.artwork_url.as_deref());
 
+    let panel_open = np_tab.is_panel_open();
     let p = ctx
         .animate_bool_with_time(
             Id::new("np-panel"),
-            np_queue_open,
+            panel_open,
             theme.scaled_anim_secs(NOW_PLAYING_PANEL_ANIM_SECS),
         )
         .clamp(0.0, 1.0);
@@ -285,6 +323,17 @@ pub fn render_now_playing_sheet(
     if np_panel_animating {
         ctx.request_repaint_after(Duration::from_millis(16));
     }
+
+    let last_open_tab_id = Id::new("bong_np_last_open_tab");
+    if panel_open {
+        ctx.data_mut(|d| d.insert_temp(last_open_tab_id, *np_tab));
+    }
+    let display_panel_tab = if panel_open {
+        *np_tab
+    } else {
+        ctx.data(|d| d.get_temp::<NpTab>(last_open_tab_id))
+            .unwrap_or(NpTab::UpNext)
+    };
 
     let now_secs = ctx.input(|i| i.time);
     let cur_tex = cur_url.and_then(|u| artwork.get_or_request(ctx, u));
@@ -301,6 +350,7 @@ pub fn render_now_playing_sheet(
     let mut actions = ViewsActions::default();
     let mut close_requested = false;
     let mut np_bd_animating = false;
+    let mut pill_animating = false;
 
     let screen = ctx.screen_rect();
     let top = screen.top();
@@ -360,7 +410,7 @@ pub fn render_now_playing_sheet(
             }
 
             let drifting = theme.anim_bg && theme.bg_speed > 0.0;
-            let uv = drift_uv(bg_phase, theme.bg_speed, drifting && !theme.flat_bg);
+            let uv = drift_uv(bg_time, theme.bg_speed, drifting && !theme.flat_bg);
             paint_backdrop_frame(painter, backdrop, bd_frame, uv);
 
             if !theme.flat_bg && bd_frame.cur.tex.is_some() {
@@ -372,7 +422,7 @@ pub fn render_now_playing_sheet(
                         theme.is_light,
                     );
                     let glows = painter.with_clip_rect(backdrop);
-                    paint_drift_glows(&glows, backdrop, theme, wash, bg_phase);
+                    paint_drift_glows(&glows, backdrop, theme, wash, bg_time);
                 }
             } else if !theme.flat_bg && theme.classic.ambient_cover_sync {
                 let wash = attenuate_wash_color(
@@ -464,7 +514,20 @@ pub fn render_now_playing_sheet(
             } else {
                 NOTCH_TOTAL_W + 8.0
             };
-            let drag_right = (panel_rect.right() - right_reserve).max(drag_left);
+            let (pill_left_limit, p_anim) = render_np_top_right_pill(
+                ui,
+                theme,
+                screen,
+                panel_rect,
+                drag_left,
+                np_tab,
+                window_fullscreen,
+                win_actions,
+            );
+            pill_animating = p_anim;
+            let drag_right = (panel_rect.right() - right_reserve)
+                .min(pill_left_limit)
+                .max(drag_left);
             if drag_right > drag_left + 8.0 {
                 let drag_strip = Rect::from_min_max(
                     pos2(drag_left, panel_rect.top()),
@@ -502,7 +565,7 @@ pub fn render_now_playing_sheet(
                         let left_w = np_col_width(inner_rect.width());
                         let right_w = (inner_rect.width() - left_w - gap).max(0.0);
                         let glide = ease_out_cubic(p);
-                        let panel_vis = np_panel_visibility(p, np_queue_open);
+                        let panel_vis = np_panel_visibility(p, panel_open);
 
                         let col_panel =
                             Rect::from_min_size(inner_rect.min, vec2(left_w, content_h));
@@ -548,16 +611,31 @@ pub fn render_now_playing_sheet(
                                     .layout(Layout::top_down(Align::Min)),
                                 |rui| {
                                     rui.multiply_opacity(panel_vis);
-                                    render_up_next_panel(
-                                        rui,
-                                        theme,
-                                        state,
-                                        liked_ids,
-                                        artwork,
-                                        right_w,
-                                        content_h,
-                                        &mut actions,
-                                    );
+                                    match display_panel_tab {
+                                        NpTab::Related => render_related_panel(
+                                            rui,
+                                            theme,
+                                            state,
+                                            related_tracks,
+                                            artist_tracks,
+                                            related_loading,
+                                            liked_ids,
+                                            artwork,
+                                            right_w,
+                                            content_h,
+                                            &mut actions,
+                                        ),
+                                        NpTab::UpNext | NpTab::Art => render_up_next_panel(
+                                            rui,
+                                            theme,
+                                            state,
+                                            liked_ids,
+                                            artwork,
+                                            right_w,
+                                            content_h,
+                                            &mut actions,
+                                        ),
+                                    }
                                 },
                             );
                         }
@@ -589,8 +667,323 @@ pub fn render_now_playing_sheet(
     (
         actions,
         close_requested,
-        np_panel_animating || np_bd_animating,
+        np_panel_animating || np_bd_animating || pill_animating,
     )
+}
+
+#[derive(Clone, Copy)]
+struct NpPillStyle {
+    pill_radius: u8,
+    chip_radius: u8,
+    pill_bg: Color32,
+    pill_stroke: Stroke,
+    active_bg: Color32,
+    active_fg: Color32,
+    chip_hover_bg: Color32,
+}
+
+fn np_pill_style(theme: &BongTheme) -> NpPillStyle {
+    match theme.classic.id {
+        PresetId::BetterYtm => NpPillStyle {
+            pill_radius: 6,
+            chip_radius: 6,
+            pill_bg: unorm_black(0.45),
+            pill_stroke: Stroke::new(1.0_f32, unorm_white(0.10)),
+            active_bg: Color32::WHITE,
+            active_fg: TEXT_LIGHT,
+            chip_hover_bg: unorm_white(0.10),
+        },
+        PresetId::Spicy => NpPillStyle {
+            pill_radius: 16,
+            chip_radius: 12,
+            pill_bg: unorm_black(0.38),
+            pill_stroke: Stroke::new(1.0_f32, unorm_white(0.14)),
+            active_bg: unorm_white(0.22),
+            active_fg: Color32::WHITE,
+            chip_hover_bg: unorm_white(0.12),
+        },
+        PresetId::AppleMusicRefine => NpPillStyle {
+            pill_radius: 17,
+            chip_radius: 14,
+            pill_bg: unorm_tint(Color32::from_rgb(0x1E, 0x1E, 0x1E), 0.72),
+            pill_stroke: Stroke::new(1.0_f32, unorm_white(0.10)),
+            active_bg: Color32::from_rgb(0xFF, 0x30, 0x48),
+            active_fg: Color32::WHITE,
+            chip_hover_bg: unorm_white(0.12),
+        },
+        PresetId::Clarity => NpPillStyle {
+            pill_radius: 17,
+            chip_radius: 14,
+            pill_bg: unorm_tint(Color32::from_rgb(0x0E, 0x0E, 0x12), 0.82),
+            pill_stroke: Stroke::new(1.0_f32, unorm_white(0.12)),
+            active_bg: theme.primary,
+            active_fg: theme.on_primary,
+            chip_hover_bg: unorm_white(0.12),
+        },
+        PresetId::Fluent => NpPillStyle {
+            pill_radius: 4,
+            chip_radius: 4,
+            pill_bg: unorm_tint(Color32::from_rgb(0x28, 0x28, 0x28), 0.88),
+            pill_stroke: Stroke::new(1.0_f32, unorm_white(0.12)),
+            active_bg: theme.primary,
+            active_fg: theme.on_primary,
+            chip_hover_bg: unorm_white(0.08),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_np_top_right_pill(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    screen: Rect,
+    panel_rect: Rect,
+    drag_left: f32,
+    np_tab: &mut NpTab,
+    window_fullscreen: bool,
+    win_actions: &mut WindowActions,
+) -> (f32, bool) {
+    let right_gap = titlebar_right_gap(screen, theme.classic_titlebar);
+    let pill_right = (panel_rect.right() - right_gap).max(drag_left + 44.0);
+    let pill_cy = panel_rect.top() + if theme.classic_titlebar { 22.0 } else { 18.0 };
+    let trigger_size = 30.0_f32;
+    let trigger_rect = Rect::from_center_size(
+        pos2(pill_right - trigger_size * 0.5, pill_cy),
+        vec2(trigger_size, trigger_size),
+    );
+    let style = np_pill_style(theme);
+
+    let strip_font = if theme.classic.id == PresetId::AppleMusicRefine {
+        theme.semibold(12.5)
+    } else {
+        theme.medium(12.5)
+    };
+    let up_galley = ui.painter().layout_no_wrap(
+        "Tiếp theo".to_owned(),
+        strip_font.clone(),
+        Color32::PLACEHOLDER,
+    );
+    let rel_galley = ui.painter().layout_no_wrap(
+        "Liên quan".to_owned(),
+        strip_font,
+        Color32::PLACEHOLDER,
+    );
+    let chip_h = 26.0_f32;
+    let chip_pad_x = 10.0_f32;
+    let up_w = up_galley.size().x.ceil() + chip_pad_x * 2.0;
+    let rel_w = rel_galley.size().x.ceil() + chip_pad_x * 2.0;
+    let fs_w = 26.0_f32;
+    let gap = 4.0_f32;
+    let pad_l = 4.0_f32;
+    let expanded_w = (pad_l + fs_w + gap + up_w + gap + rel_w + gap + trigger_size + 2.0)
+        .min((pill_right - drag_left).max(trigger_size));
+
+    let prev_open_id = Id::new("bong_np_pill_prev_open");
+    let prev_focus_id = Id::new("bong_np_pill_prev_focus");
+    let prev_open = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(prev_open_id))
+        .unwrap_or(false);
+    let prev_focus = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(prev_focus_id))
+        .unwrap_or(false);
+
+    let expanded_near_rect = Rect::from_min_max(
+        pos2((pill_right - expanded_w - 8.0).max(drag_left), pill_cy - 20.0),
+        pos2(pill_right + 6.0, pill_cy + 20.0),
+    );
+    let rest_near_rect = trigger_rect.expand2(vec2(14.0, 10.0));
+    let pointer_near = if prev_open {
+        ui.rect_contains_pointer(expanded_near_rect)
+    } else {
+        ui.rect_contains_pointer(rest_near_rect)
+    };
+    let want_open = pointer_near || prev_focus;
+    let raw_open = ui
+        .ctx()
+        .animate_bool_with_time(
+            Id::new("bong_np_pill_open"),
+            want_open,
+            theme.scaled_anim_secs(0.20),
+        )
+        .clamp(0.0, 1.0);
+    let open_t = ease_out_cubic(raw_open);
+    let anim = raw_open > 0.0 && raw_open < 1.0;
+    if anim {
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
+    }
+
+    let cur_w = trigger_size + (expanded_w - trigger_size) * open_t;
+    let pill_h = 34.0_f32;
+    let pill_rect = Rect::from_min_max(
+        pos2(pill_right - cur_w, pill_cy - pill_h * 0.5),
+        pos2(pill_right, pill_cy + pill_h * 0.5),
+    );
+
+    let mut any_focus = false;
+    if open_t <= 0.005 {
+        let trig_resp = ui.interact(
+            trigger_rect,
+            ui.make_persistent_id("bong_np_more_pill_trigger"),
+            Sense::click(),
+        );
+        if trig_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        any_focus |= trig_resp.has_focus();
+        ui.painter().rect(
+            trigger_rect,
+            CornerRadius::same(style.pill_radius),
+            style.pill_bg,
+            style.pill_stroke,
+            StrokeKind::Inside,
+        );
+        icons::paint_more_horiz_icon(
+            ui.painter(),
+            trigger_rect.center(),
+            17.0,
+            if trig_resp.hovered() {
+                Color32::WHITE
+            } else {
+                theme.on_surface_variant
+            },
+        );
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(prev_open_id, false);
+            d.insert_temp(prev_focus_id, any_focus);
+        });
+        return (trigger_rect.left() - 8.0, anim);
+    }
+
+    ui.painter().rect(
+        pill_rect,
+        CornerRadius::same(style.pill_radius),
+        style.pill_bg,
+        style.pill_stroke,
+        StrokeKind::Inside,
+    );
+
+    let content_alpha = ((open_t - 0.12) / 0.88).clamp(0.0, 1.0);
+    if content_alpha > 0.02 {
+        let strip_rect = Rect::from_min_max(
+            pos2(pill_rect.left() + pad_l, pill_rect.top()),
+            pos2((trigger_rect.left() - gap).max(pill_rect.left() + pad_l), pill_rect.bottom()),
+        );
+        let mut strip_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(strip_rect)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        strip_ui.set_clip_rect(pill_rect);
+        strip_ui.multiply_opacity(content_alpha);
+        strip_ui.spacing_mut().item_spacing.x = gap;
+
+        let (fs_rect, fs_resp) = strip_ui.allocate_exact_size(vec2(fs_w, chip_h), Sense::click());
+        if fs_resp.hovered() {
+            strip_ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            strip_ui.painter().rect_filled(
+                fs_rect,
+                CornerRadius::same(style.chip_radius),
+                style.chip_hover_bg,
+            );
+        }
+        any_focus |= fs_resp.has_focus();
+        let fs_fg = if fs_resp.hovered() || window_fullscreen {
+            Color32::WHITE
+        } else {
+            theme.on_surface_variant
+        };
+        icons::paint_fullscreen_icon(
+            strip_ui.painter(),
+            fs_rect.center(),
+            15.0,
+            window_fullscreen,
+            fs_fg,
+        );
+        let fs_tip = if window_fullscreen {
+            "Thoát toàn màn hình"
+        } else {
+            "Toàn màn hình"
+        };
+        if fs_resp.on_hover_text(fs_tip).clicked() {
+            win_actions.toggle_fullscreen = true;
+        }
+
+        let mut render_tab_chip = |sui: &mut egui::Ui,
+                                   chip_w: f32,
+                                   galley: std::sync::Arc<egui::Galley>,
+                                   target: NpTab| {
+            let selected = *np_tab == target;
+            let (r, resp) = sui.allocate_exact_size(vec2(chip_w, chip_h), Sense::click());
+            if resp.hovered() {
+                sui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            any_focus |= resp.has_focus();
+            let fill = if selected {
+                style.active_bg
+            } else if resp.hovered() {
+                style.chip_hover_bg
+            } else {
+                Color32::TRANSPARENT
+            };
+            if fill != Color32::TRANSPARENT {
+                sui.painter()
+                    .rect_filled(r, CornerRadius::same(style.chip_radius), fill);
+            }
+            let fg = if selected {
+                style.active_fg
+            } else if resp.hovered() {
+                Color32::WHITE
+            } else {
+                theme.on_surface_variant
+            };
+            sui.painter()
+                .galley(r.center() - galley.size() * 0.5, galley, fg);
+            if resp.clicked() {
+                *np_tab = np_tab.toggle(target);
+            }
+        };
+
+        render_tab_chip(
+            &mut strip_ui,
+            rel_w,
+            rel_galley,
+            NpTab::Related,
+        );
+        render_tab_chip(
+            &mut strip_ui,
+            up_w,
+            up_galley,
+            NpTab::UpNext,
+        );
+    }
+
+    let trig_resp = ui.interact(
+        trigger_rect,
+        ui.make_persistent_id("bong_np_more_pill_trigger"),
+        Sense::click(),
+    );
+    if trig_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    any_focus |= trig_resp.has_focus();
+    icons::paint_more_horiz_icon(
+        ui.painter(),
+        trigger_rect.center(),
+        17.0,
+        if trig_resp.hovered() {
+            Color32::WHITE
+        } else {
+            theme.on_surface_variant
+        },
+    );
+
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(prev_open_id, true);
+        d.insert_temp(prev_focus_id, any_focus);
+    });
+    (pill_rect.left() - 8.0, anim)
 }
 
 /// Renders Now Playing artwork + title/artist cleanly with ZERO redundant circular buttons below artist.
@@ -1130,6 +1523,187 @@ fn render_up_next_panel(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_np_track_list_rows(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    tracks: &[Track],
+    id_salt: &str,
+    active_id: Option<u64>,
+    is_playing: bool,
+    liked_ids: &HashSet<u64>,
+    artwork: &mut ArtworkCache,
+    cutoff_y: Option<f32>,
+    actions: &mut ViewsActions,
+) {
+    ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
+    let row_w = ui.available_width();
+    let row_h = theme.classic.row_look.height;
+    for (idx, track) in tracks.iter().enumerate() {
+        let is_cur = active_id == Some(track.id);
+        let row_top = ui.cursor().min.y;
+        let row_alpha = cutoff_y.map_or(1.0, |cy| queue_row_dissolve_alpha(row_top, row_h, cy));
+        if row_alpha <= 0.004 {
+            ui.allocate_exact_size(vec2(row_w, row_h), Sense::empty());
+            continue;
+        }
+        ui.scope(|ui| {
+            if row_alpha < 0.999 {
+                ui.multiply_opacity(row_alpha);
+            }
+            let outcome = render_queue_track_row(
+                ui,
+                theme,
+                artwork,
+                (id_salt, idx, track.id),
+                track,
+                row_w,
+                is_cur,
+                is_playing,
+                liked_ids.contains(&track.id),
+                false,
+            );
+            if outcome.like_clicked {
+                actions.toggle_like = Some(track.clone());
+            }
+            if outcome.play_next_clicked {
+                actions.play_next = Some(track.clone());
+            }
+            if outcome.enqueue_clicked {
+                actions.enqueue = Some(track.clone());
+            }
+            if outcome.copy_url_clicked {
+                actions.copy_url = Some(track.permalink_url.clone());
+            }
+            if outcome.row_clicked {
+                actions.set_queue_and_play = Some((tracks.to_vec(), idx));
+            }
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_related_panel(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    state: &AudioState,
+    related_tracks: &[Track],
+    artist_tracks: &[Track],
+    related_loading: bool,
+    liked_ids: &HashSet<u64>,
+    artwork: &mut ArtworkCache,
+    panel_w: f32,
+    panel_h: f32,
+    actions: &mut ViewsActions,
+) {
+    ui.set_width(panel_w.max(200.0));
+    ui.set_height(panel_h.max(120.0));
+
+    let active_track = state
+        .active_track
+        .as_ref()
+        .or(state.loading_track.as_ref());
+    let active_id = active_track.map(|t| t.id);
+    let uses_fade = queue_uses_bottom_fade(theme);
+    let screen = ui.ctx().screen_rect();
+    let avail_rect = ui.available_rect_before_wrap();
+    let cutoff_y = if uses_fade {
+        let bar_cap = queue_effective_cutoff_y(screen, avail_rect, theme);
+        Some(bar_cap.map_or(avail_rect.bottom(), |b| avail_rect.bottom().min(b)))
+    } else {
+        None
+    };
+    let clip_bounds = Rect::from_min_max(
+        avail_rect.min,
+        pos2(avail_rect.right(), cutoff_y.unwrap_or(avail_rect.bottom())),
+    );
+
+    egui::ScrollArea::vertical()
+        .id_salt("now_playing_related_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(clip_bounds));
+            Frame::NONE
+                .inner_margin(Margin {
+                    left: 0,
+                    right: 14,
+                    top: 0,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Có thể bạn cũng thích")
+                            .font(theme.display(16.0))
+                            .color(theme.on_surface),
+                    );
+                    ui.add_space(8.0);
+
+                    if related_loading && related_tracks.is_empty() {
+                        render_skeleton_track_rows(ui, theme, 5);
+                    } else if related_tracks.is_empty() {
+                        Frame::new()
+                            .fill(unorm_ink(theme.is_light, 0.04))
+                            .corner_radius(CornerRadius::same(theme.classic.queue_look.radius))
+                            .stroke(Stroke::NONE)
+                            .inner_margin(Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width().max(120.0));
+                                ui.label(
+                                    RichText::new(if active_track.is_some() {
+                                        "Chưa tìm thấy bài hát liên quan."
+                                    } else {
+                                        "Phát một bài hát để xem gợi ý liên quan."
+                                    })
+                                    .font(theme.body_font(13.0))
+                                    .color(theme.on_surface_variant),
+                                );
+                            });
+                    } else {
+                        render_np_track_list_rows(
+                            ui,
+                            theme,
+                            related_tracks,
+                            "np_related_row",
+                            active_id,
+                            state.is_playing,
+                            liked_ids,
+                            artwork,
+                            cutoff_y,
+                            actions,
+                        );
+                    }
+
+                    if !artist_tracks.is_empty() {
+                        if let Some(active) = active_track {
+                            ui.add_space(16.0);
+                            ui.label(
+                                RichText::new(format!("Thêm từ {}", active.artist))
+                                    .font(theme.display(16.0))
+                                    .color(theme.on_surface),
+                            );
+                            ui.add_space(8.0);
+                            render_np_track_list_rows(
+                                ui,
+                                theme,
+                                artist_tracks,
+                                "np_artist_row",
+                                active_id,
+                                state.is_playing,
+                                liked_ids,
+                                artwork,
+                                cutoff_y,
+                                actions,
+                            );
+                        }
+                    }
+
+                    if uses_fade {
+                        ui.add_space(QUEUE_DISSOLVE_H + 12.0);
+                    }
+                });
+        });
+}
+
 pub fn np_backdrop_rect(panel_rect: Rect, player_bar_h: f32) -> Rect {
     Rect::from_min_max(
         panel_rect.min,
@@ -1230,6 +1804,7 @@ mod tests {
                             true,
                             &mut trans,
                         );
+                        let mut tab = NpTab::UpNext;
                         let _ = render_now_playing_sheet(
                             ctx,
                             &theme,
@@ -1237,7 +1812,11 @@ mod tests {
                             &liked,
                             &mut artwork,
                             step,
-                            true,
+                            &mut tab,
+                            &[],
+                            &[],
+                            false,
+                            false,
                             72.0,
                             &trans,
                             &mut np_bd,
@@ -1353,6 +1932,7 @@ mod tests {
                             true,
                             &mut trans,
                         );
+                        let mut tab = NpTab::Art;
                         let _ = render_now_playing_sheet(
                             ctx,
                             &theme,
@@ -1360,6 +1940,10 @@ mod tests {
                             &liked,
                             &mut artwork,
                             step,
+                            &mut tab,
+                            &[],
+                            &[],
+                            false,
                             false,
                             72.0,
                             &trans,
@@ -1456,6 +2040,219 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn np_tab_state_machine_and_collapsible_pill_work_across_all_5_presets() {
+        assert_eq!(NpTab::default(), NpTab::UpNext);
+        assert!(NpTab::UpNext.is_panel_open());
+        assert!(NpTab::Related.is_panel_open());
+        assert!(!NpTab::Art.is_panel_open());
+
+        assert_eq!(NpTab::UpNext.toggle(NpTab::UpNext), NpTab::Art);
+        assert_eq!(NpTab::Art.toggle(NpTab::UpNext), NpTab::UpNext);
+        assert_eq!(NpTab::UpNext.toggle(NpTab::Related), NpTab::Related);
+        assert_eq!(NpTab::Related.toggle(NpTab::Related), NpTab::Art);
+        assert_eq!(NpTab::Related.toggle(NpTab::UpNext), NpTab::UpNext);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let state = AudioState {
+            is_playing: false,
+            is_buffering: false,
+            is_crossfading: false,
+            next_ready: false,
+            position_ms: 0,
+            duration_ms: 180_000,
+            active_track: Some(Track {
+                id: 55,
+                title: "Main Track".into(),
+                artist: "Artist A".into(),
+                duration_ms: 180_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: "https://soundcloud.com/a/main".into(),
+                transcodings: Vec::new(),
+            }),
+            loading_track: None,
+            queue: Vec::new(),
+            queue_index: None,
+            crossfade_ms: 2500,
+            crossfade_style: CrossfadeStyle::Smooth,
+            repeat_mode: RepeatMode::Off,
+            shuffle_enabled: false,
+            volume: 0.8,
+            auto_radio_enabled: true,
+            generation_id: 1,
+            confirmed_generation_id: 1,
+            active_voices: 0,
+            last_error: None,
+        };
+        let related = vec![Track {
+            id: 56,
+            title: "Related Gem".into(),
+            artist: "Artist B".into(),
+            duration_ms: 190_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: "https://soundcloud.com/b/gem".into(),
+            transcodings: Vec::new(),
+        }];
+        let artist_more = vec![Track {
+            id: 57,
+            title: "Artist Second Track".into(),
+            artist: "Artist A".into(),
+            duration_ms: 210_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: "https://soundcloud.com/a/second".into(),
+            transcodings: Vec::new(),
+        }];
+        let liked = HashSet::new();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+
+        for preset in PresetId::ALL {
+            let ctx = egui::Context::default();
+            configure_vietnamese_fonts(&ctx);
+            // Light mode theme must still render Now Playing dark and keep white/high-contrast text.
+            let theme = BongTheme::from_appearance(
+                &AppearanceConfig {
+                    preset,
+                    theme_mode: crate::ui::classic::preset::ThemeMode::Light,
+                    ..Default::default()
+                },
+                None,
+                Color32::WHITE,
+                true,
+            );
+            let mut trans = NowPlayingTransition::default();
+            let mut np_bd = CoverBackdrop::new("np_pill_test");
+            let mut win_actions = WindowActions::default();
+            let mut tab = NpTab::Related;
+
+            // At rest: pill shows ONLY `⋯` (no "Tiếp theo" / "Liên quan" labels), while Related panel shows sections.
+            let mut rest_out = egui::FullOutput::default();
+            for f in 0..2 {
+                rest_out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(f as f64 * 0.1),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let step = step_now_playing_state(
+                            ctx,
+                            &theme,
+                            &state,
+                            None,
+                            YTM_IDLE_ACCENT,
+                            true,
+                            &mut trans,
+                        );
+                        let _ = render_now_playing_sheet(
+                            ctx,
+                            &theme,
+                            &state,
+                            &liked,
+                            &mut artwork,
+                            step,
+                            &mut tab,
+                            &related,
+                            &artist_more,
+                            false,
+                            false,
+                            72.0,
+                            &trans,
+                            &mut np_bd,
+                            &mut win_actions,
+                            0.0,
+                        );
+                    },
+                );
+            }
+            assert!(
+                !rest_out.shapes.iter().any(|cs| match &cs.shape {
+                    egui::Shape::Text(t) => {
+                        t.galley.job.text == "Tiếp theo" || t.galley.job.text == "Liên quan"
+                    }
+                    _ => false,
+                }),
+                "{preset:?} pill must stay collapsed at rest"
+            );
+            assert!(rest_out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Text(t) => t.galley.job.text == "Có thể bạn cũng thích",
+                _ => false,
+            }));
+            assert!(rest_out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Text(t) => t.galley.job.text == "Thêm từ Artist A",
+                _ => false,
+            }));
+            assert!(rest_out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Text(t) => t.galley.job.text == "Related Gem",
+                _ => false,
+            }));
+
+            // Hover near `⋯` (left of top-right notch): slides out "Tiếp theo" & "Liên quan".
+            let near_trigger = pos2(
+                screen.right() - titlebar_right_gap(screen, theme.classic_titlebar) - 15.0,
+                18.0,
+            );
+            let mut hov_out = egui::FullOutput::default();
+            for f in 2..6 {
+                hov_out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(f as f64 * 0.12),
+                        events: vec![egui::Event::PointerMoved(near_trigger)],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let step = step_now_playing_state(
+                            ctx,
+                            &theme,
+                            &state,
+                            None,
+                            YTM_IDLE_ACCENT,
+                            true,
+                            &mut trans,
+                        );
+                        let _ = render_now_playing_sheet(
+                            ctx,
+                            &theme,
+                            &state,
+                            &liked,
+                            &mut artwork,
+                            step,
+                            &mut tab,
+                            &related,
+                            &artist_more,
+                            false,
+                            false,
+                            72.0,
+                            &trans,
+                            &mut np_bd,
+                            &mut win_actions,
+                            0.0,
+                        );
+                    },
+                );
+            }
+            let x_of = |label: &str| {
+                hov_out.shapes.iter().find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos.x),
+                    _ => None,
+                })
+            };
+            let up_x = x_of("Tiếp theo").expect("{preset:?}: 'Tiếp theo' missing");
+            let rel_x = x_of("Liên quan").expect("{preset:?}: 'Liên quan' missing");
+            assert!(
+                up_x < rel_x,
+                "{preset:?}: expected 'Tiếp theo' ({up_x}) left of 'Liên quan' ({rel_x})"
+            );
         }
     }
 }

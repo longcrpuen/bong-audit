@@ -129,6 +129,71 @@ fn glass_blur_dims(sw: u32, sh: u32) -> (u32, u32) {
     ((sw / 4).max(1), (sh / 4).max(1))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GlassSubrect {
+    pub gx0: u32,
+    pub gy0: u32,
+    pub gx1: u32,
+    pub gy1: u32,
+    pub gw: u32,
+    pub gh: u32,
+    pub sx0: u32,
+    pub sy0: u32,
+    pub sx1: u32,
+    pub sy1: u32,
+    pub sw: u32,
+    pub sh: u32,
+    pub bw: u32,
+    pub bh: u32,
+}
+
+pub(crate) fn compute_glass_subrect(
+    rect: egui::Rect,
+    blur_px: f32,
+    ppp: f32,
+    screen_w: u32,
+    screen_h: u32,
+) -> Option<GlassSubrect> {
+    if screen_w == 0 || screen_h == 0 || !rect.is_finite() {
+        return None;
+    }
+    let gx0 = (rect.min.x * ppp).floor().clamp(0.0, screen_w as f32) as u32;
+    let gy0 = (rect.min.y * ppp).floor().clamp(0.0, screen_h as f32) as u32;
+    let gx1 = (rect.max.x * ppp).ceil().clamp(0.0, screen_w as f32) as u32;
+    let gy1 = (rect.max.y * ppp).ceil().clamp(0.0, screen_h as f32) as u32;
+    if gx1 <= gx0 || gy1 <= gy0 {
+        return None;
+    }
+    let gw = gx1 - gx0;
+    let gh = gy1 - gy0;
+    let pad = (blur_px.max(0.0) * ppp.max(0.1) * 1.5)
+        .ceil()
+        .clamp(8.0, 48.0) as u32;
+    let sx0 = gx0.saturating_sub(pad);
+    let sy0 = gy0.saturating_sub(pad);
+    let sx1 = (gx1 + pad).min(screen_w);
+    let sy1 = (gy1 + pad).min(screen_h);
+    let sw = sx1 - sx0;
+    let sh = sy1 - sy0;
+    let (bw, bh) = glass_blur_dims(sw, sh);
+    Some(GlassSubrect {
+        gx0,
+        gy0,
+        gx1,
+        gy1,
+        gw,
+        gh,
+        sx0,
+        sy0,
+        sx1,
+        sy1,
+        sw,
+        sh,
+        bw,
+        bh,
+    })
+}
+
 struct D3d11Texture {
     texture: ID3D11Texture2D,
     srv: ID3D11ShaderResourceView,
@@ -190,7 +255,6 @@ pub struct D3d11Renderer {
     nearest_sampler: ID3D11SamplerState,
     glass_targets: Option<GlassTargets>,
     glass_cache: Vec<CachedGlassSlot>,
-    texture_scene_bump: u64,
 
     vertex_buffer: Option<ID3D11Buffer>,
     vertex_capacity: usize,
@@ -408,7 +472,6 @@ impl D3d11Renderer {
                 nearest_sampler,
                 glass_targets: None,
                 glass_cache: Vec::new(),
-                texture_scene_bump: 0,
                 vertex_buffer: None,
                 vertex_capacity: 0,
                 index_buffer: None,
@@ -478,20 +541,13 @@ impl D3d11Renderer {
         scene_generation: u64,
     ) -> Result<(), D3d11Error> {
         if !textures_delta.set.is_empty() {
-            if textures_delta
-                .set
-                .iter()
-                .any(|(id, _)| *id != egui::TextureId::Managed(0))
-            {
-                self.texture_scene_bump = self.texture_scene_bump.wrapping_add(1);
-            }
             for (id, delta) in &textures_delta.set {
                 self.upload_texture(*id, delta)?;
             }
             self.scratch_rgba.clear();
             self.scratch_rgba.shrink_to(64 * 1024);
         }
-        let effective_gen = scene_generation.wrapping_add(self.texture_scene_bump);
+        let effective_gen = scene_generation;
 
         if self.width == 0 || self.height == 0 {
             for id in &textures_delta.free {
@@ -866,31 +922,25 @@ impl D3d11Renderer {
         let Some(back_buffer) = self.back_buffer.clone() else {
             return Ok(());
         };
-        let gx0 = (req.rect.min.x * ppp)
-            .floor()
-            .clamp(0.0, self.width as f32) as u32;
-        let gy0 = (req.rect.min.y * ppp)
-            .floor()
-            .clamp(0.0, self.height as f32) as u32;
-        let gx1 = (req.rect.max.x * ppp)
-            .ceil()
-            .clamp(0.0, self.width as f32) as u32;
-        let gy1 = (req.rect.max.y * ppp)
-            .ceil()
-            .clamp(0.0, self.height as f32) as u32;
-        if gx1 <= gx0 || gy1 <= gy0 {
+        let Some(sub) = compute_glass_subrect(req.rect, req.blur_px, ppp, self.width, self.height) else {
             return Ok(());
-        }
-        let gw = gx1 - gx0;
-        let gh = gy1 - gy0;
-        let pad = (req.blur_px * ppp * 1.5).ceil().clamp(8.0, 48.0) as u32;
-        let sx0 = gx0.saturating_sub(pad);
-        let sy0 = gy0.saturating_sub(pad);
-        let sx1 = (gx1 + pad).min(self.width);
-        let sy1 = (gy1 + pad).min(self.height);
-        let sw = sx1 - sx0;
-        let sh = sy1 - sy0;
-        let (bw, bh) = glass_blur_dims(sw, sh);
+        };
+        let GlassSubrect {
+            gx0,
+            gy0,
+            gx1,
+            gy1,
+            gw,
+            gh,
+            sx0,
+            sy0,
+            sx1,
+            sy1,
+            sw,
+            sh,
+            bw,
+            bh,
+        } = sub;
 
         let key = GlassCacheKey {
             slot: slot_idx,
@@ -1389,5 +1439,57 @@ mod tests {
         assert_eq!(k1, k2);
         k2.scene_generation = 8;
         assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn compute_glass_subrect_clamps_panel_rect_and_halo_to_screen_bounds() {
+        let sub = compute_glass_subrect(
+            egui::Rect::from_min_max(egui::pos2(16.0, 982.0), egui::pos2(1904.0, 1072.0)),
+            16.0,
+            1.0,
+            1920,
+            1080,
+        )
+        .expect("valid panel rect");
+        assert_eq!((sub.gx0, sub.gy0, sub.gx1, sub.gy1), (16, 982, 1904, 1072));
+        assert_eq!((sub.sx0, sub.sy0, sub.sx1, sub.sy1), (0, 958, 1920, 1080));
+        assert!(sub.sw * sub.sh < (1920 * 1080) / 5);
+        assert_eq!((sub.bw, sub.bh), (1920 / 4, 122 / 4));
+
+        let clipped = compute_glass_subrect(
+            egui::Rect::from_min_max(egui::pos2(-50.0, -20.0), egui::pos2(200.0, 40.0)),
+            10.0,
+            1.25,
+            1280,
+            720,
+        )
+        .expect("clipped rect");
+        assert_eq!(clipped.gx0, 0);
+        assert_eq!(clipped.gy0, 0);
+        assert_eq!(clipped.sx0, 0);
+        assert_eq!(clipped.sy0, 0);
+        assert_eq!(clipped.gx1, 250);
+        assert_eq!(clipped.gy1, 50);
+
+        assert_eq!(
+            compute_glass_subrect(
+                egui::Rect::from_min_max(egui::pos2(1300.0, 10.0), egui::pos2(1400.0, 60.0)),
+                10.0,
+                1.0,
+                1280,
+                720,
+            ),
+            None
+        );
+        assert_eq!(
+            compute_glass_subrect(
+                egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(10.0, 50.0)),
+                10.0,
+                1.0,
+                1280,
+                720,
+            ),
+            None
+        );
     }
 }

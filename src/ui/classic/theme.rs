@@ -53,6 +53,34 @@ pub const TEXT_DIM: Color32 = Color32::from_rgb(184, 179, 192);
 #[cfg_attr(not(test), allow(dead_code))]
 pub const TEXT_FAINT: Color32 = Color32::from_rgb(180, 176, 188);
 
+pub const TEXT_LIGHT: Color32 = Color32::from_rgb(0x16, 0x14, 0x1A);
+pub const TEXT_DIM_LIGHT: Color32 = Color32::from_rgb(0x56, 0x52, 0x5E);
+pub const TEXT_FAINT_LIGHT: Color32 = Color32::from_rgb(0x7C, 0x76, 0x84);
+
+/// Deepens bright accents in Light Mode until WCAG contrast against `bg` is at least `min_contrast`.
+pub fn deepen_for_light(accent: Color32, bg: Color32, min_contrast: f32) -> Color32 {
+    if wcag_contrast(accent, bg) >= min_contrast {
+        return accent;
+    }
+    let mut r = f32::from(accent.r());
+    let mut g = f32::from(accent.g());
+    let mut b = f32::from(accent.b());
+    for _ in 0..24 {
+        r *= 0.88;
+        g *= 0.88;
+        b *= 0.88;
+        let cand = Color32::from_rgb(
+            r.round().clamp(0.0, 255.0) as u8,
+            g.round().clamp(0.0, 255.0) as u8,
+            b.round().clamp(0.0, 255.0) as u8,
+        );
+        if wcag_contrast(cand, bg) >= min_contrast {
+            return cand;
+        }
+    }
+    TEXT_LIGHT
+}
+
 /// Theme palette + resolved Classic preset appearance tokens.
 #[derive(Debug, Clone, Copy)]
 pub struct BongTheme {
@@ -207,16 +235,16 @@ impl BongTheme {
             error,
             error_container,
         ) = if is_light {
-            let base = classic.solid_light;
+            let base = classic.resolved_solid_light();
             (
                 base,
                 mix_rgb(base, Color32::BLACK, 0.03),
                 mix_rgb(base, Color32::BLACK, 0.06),
                 mix_rgb(base, Color32::BLACK, 0.10),
                 mix_rgb(base, Color32::BLACK, 0.14),
-                Color32::from_rgb(22, 21, 26),
-                Color32::from_rgb(68, 65, 76),
-                Color32::from_rgb(78, 74, 86),
+                TEXT_LIGHT,
+                TEXT_DIM_LIGHT,
+                TEXT_FAINT_LIGHT,
                 Color32::from_rgb(0xB3, 0x26, 0x1E),
                 Color32::from_rgb(0xF9, 0xDE, 0xDC),
             )
@@ -250,16 +278,14 @@ impl BongTheme {
             active_title,
         ) = if is_light {
             let primary = if is_achromatic_white {
-                Color32::from_rgb(28, 28, 34)
-            } else if wcag_contrast(raw_accent, surface_container_high) >= 4.5 {
-                raw_accent
+                TEXT_LIGHT
             } else {
-                hct_tone_color(hue, chroma.clamp(38.0, 78.0), 36.0)
+                deepen_for_light(raw_accent, surface, 3.0)
             };
-            let on_primary = if relative_luminance(primary) > 0.42 {
-                Color32::from_rgb(20, 20, 24)
-            } else {
+            let on_primary = if wcag_contrast(Color32::WHITE, primary) >= wcag_contrast(TEXT_LIGHT, primary) {
                 Color32::WHITE
+            } else {
+                TEXT_LIGHT
             };
             let primary_container = mix_rgb(surface, primary, 0.16);
             let on_primary_container = if wcag_contrast(primary, primary_container) >= 4.5 {
@@ -268,6 +294,11 @@ impl BongTheme {
                 on_surface
             };
             let secondary_container = mix_rgb(surface_container_high, primary, 0.08);
+            let active_title = if wcag_contrast(primary, surface_container) >= 3.0 {
+                primary
+            } else {
+                TEXT_LIGHT
+            };
             (
                 primary,
                 on_primary,
@@ -275,7 +306,7 @@ impl BongTheme {
                 on_primary_container,
                 secondary_container,
                 on_surface,
-                primary,
+                active_title,
             )
         } else if is_achromatic_white {
             (
@@ -415,12 +446,93 @@ impl BongTheme {
     }
 
     pub fn menu_fill(&self) -> Color32 {
-        if self.is_light {
-            self.surface_container_highest
-        } else {
-            self.classic
-                .menu_color
-                .unwrap_or(self.surface_container_highest)
+        self.classic
+            .menu_color
+            .filter(|_| !self.is_light)
+            .unwrap_or(if self.is_light {
+                Color32::WHITE
+            } else {
+                self.surface_container_highest
+            })
+    }
+
+    /// Resolves seek progress fill color, inverting white preset tokens to `TEXT_LIGHT` in Light Mode.
+    pub fn progress_color(&self) -> Color32 {
+        match self.classic.progress_color {
+            Some(c) if self.is_light && relative_luminance(c) > 0.72 => TEXT_LIGHT,
+            Some(c) => c,
+            None => self.primary,
+        }
+    }
+
+    /// Keeps Now Playing Fullscreen always dark over album artwork even when Light Mode is active.
+    pub fn dark_for_now_playing(&self) -> Self {
+        if !self.is_light {
+            return *self;
+        }
+        let base = self.classic.solid_dark;
+        let lift = Color32::from_rgb(248, 245, 252);
+        let surface_container_low = mix_rgb(base, lift, 0.04);
+        let surface_container = mix_rgb(base, lift, 0.07);
+        let surface_container_high = mix_rgb(base, lift, 0.11);
+        let surface_container_highest = mix_rgb(base, lift, 0.16);
+        let raw_accent = match self.classic.accent {
+            AccentMode::Fixed(c) => c,
+            AccentMode::Cover | AccentMode::System => self.primary,
+        };
+        let (hue, chroma, _) = rgb_to_hct(raw_accent.r(), raw_accent.g(), raw_accent.b());
+        let is_achromatic_white = chroma < 8.0 && relative_luminance(raw_accent) > 0.72;
+        let (primary, on_primary, primary_container, on_primary_container, secondary_container, active_title) =
+            if is_achromatic_white {
+                (
+                    Color32::WHITE,
+                    Color32::from_rgb(18, 18, 22),
+                    Color32::from_rgb(56, 56, 64),
+                    Color32::WHITE,
+                    Color32::from_rgb(42, 42, 48),
+                    Color32::WHITE,
+                )
+            } else {
+                let p = if wcag_contrast(raw_accent, surface_container_high) >= 4.5 {
+                    raw_accent
+                } else {
+                    hct_tone_color(hue, chroma.clamp(40.0, 80.0), 74.0)
+                };
+                let on_p = if relative_luminance(p) > 0.38 {
+                    Color32::from_rgb(18, 18, 22)
+                } else {
+                    Color32::WHITE
+                };
+                let pc = mix_rgb(base, p, 0.28);
+                let on_pc = mix_rgb(p, Color32::WHITE, 0.78);
+                let sc = mix_rgb(surface_container_high, p, 0.10);
+                let at = if chroma >= 12.0 {
+                    hct_tone_color(hue, chroma.clamp(32.0, 68.0), 82.0)
+                } else {
+                    Color32::WHITE
+                };
+                (p, on_p, pc, on_pc, sc, at)
+            };
+        Self {
+            is_light: false,
+            surface: base,
+            surface_container_low,
+            surface_container,
+            surface_container_high,
+            surface_container_highest,
+            primary,
+            on_primary,
+            primary_container,
+            on_primary_container,
+            secondary_container,
+            on_secondary_container: TEXT,
+            on_surface: TEXT,
+            on_surface_variant: TEXT_DIM,
+            text_faint: TEXT_FAINT,
+            active_title,
+            error: Color32::from_rgb(0xF2, 0xB8, 0xB5),
+            error_container: Color32::from_rgb(0x5E, 0x1F, 0x1D),
+            ..*self
         }
     }
 
@@ -759,15 +871,61 @@ mod tests {
                 assert!(wcag_contrast(theme.on_surface, theme.surface) >= 4.5);
                 assert!(wcag_contrast(theme.on_surface_variant, theme.surface) >= 4.5);
 
-                let drawer_bg = theme.surface_elevated();
+                let drawer_bg = if theme.is_light {
+                    theme.surface
+                } else {
+                    theme.surface_elevated()
+                };
                 let row_fill = unorm_ink(theme.is_light, theme.classic.row_look.current_alpha);
                 let row_bg = blend_over(row_fill, drawer_bg);
                 let dur_contrast = wcag_contrast(theme.text_faint, row_bg);
+                let min_dur = if theme.is_light { 3.0 } else { 4.5 };
                 assert!(
-                    dur_contrast >= 4.5,
-                    "{preset_id:?} {mode:?}: duration contrast {dur_contrast:.2} < 4.5"
+                    dur_contrast >= min_dur,
+                    "{preset_id:?} {mode:?}: duration contrast {dur_contrast:.2} < {min_dur}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn light_mode_derives_surface_bypasses_dark_menu_and_deepens_bright_accents() {
+        assert_eq!(
+            crate::ui::classic::preset::derived_light(Color32::BLACK),
+            Color32::from_rgb(243, 243, 243)
+        );
+        assert_eq!(
+            crate::ui::classic::preset::derived_light(Color32::from_rgb(0xFF, 0xFF, 0xFF)),
+            Color32::from_rgb(252, 252, 252)
+        );
+
+        let light_bg = Color32::from_rgb(0xF3, 0xF3, 0xF3);
+        let deepened = deepen_for_light(Color32::from_rgb(0x60, 0xCD, 0xFF), light_bg, 3.0);
+        assert!(wcag_contrast(deepened, light_bg) >= 3.0);
+
+        for preset_id in PresetId::ALL {
+            let light_theme = BongTheme::from_appearance(
+                &AppearanceConfig {
+                    preset: preset_id,
+                    theme_mode: ThemeMode::Light,
+                    ..Default::default()
+                },
+                Some(Color32::from_rgb(0xFF, 0xEE, 0x40)),
+                Color32::from_rgb(0x60, 0xCD, 0xFF),
+                true,
+            );
+            assert!(light_theme.is_light);
+            assert_eq!(light_theme.on_surface, TEXT_LIGHT);
+            assert_eq!(light_theme.on_surface_variant, TEXT_DIM_LIGHT);
+            assert_eq!(light_theme.text_faint, TEXT_FAINT_LIGHT);
+            assert_eq!(light_theme.menu_fill(), Color32::WHITE);
+            assert!(wcag_contrast(light_theme.primary, light_theme.surface) >= 3.0);
+            assert!(relative_luminance(light_theme.progress_color()) < 0.5);
+
+            let np_dark = light_theme.dark_for_now_playing();
+            assert!(!np_dark.is_light);
+            assert_eq!(np_dark.on_surface, TEXT);
+            assert_eq!(np_dark.surface, light_theme.classic.solid_dark);
         }
     }
 

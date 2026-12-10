@@ -302,7 +302,7 @@ impl PresetId {
                 row_look: RowLook {
                     height: 56.0,
                     radius: 10,
-                    hover_alpha: 0.06,
+                    hover_alpha: 0.09,
                     current_alpha: 0.06,
                     current_bar_px: 0.0,
                     hover_scale: 1.0,
@@ -310,7 +310,7 @@ impl PresetId {
                 },
                 card_look: CardLook {
                     image_outline: 0.15,
-                    hover_bg_alpha: 0.0,
+                    hover_bg_alpha: 0.07,
                     ..CardLook::BASE
                 },
                 nav_item: NavItemLook {
@@ -433,6 +433,10 @@ impl PresetId {
                 artist_px: 23.0,
                 card_radius: 10,
                 cover_radius: 12,
+                row_look: RowLook {
+                    hover_alpha: 0.09,
+                    ..RowLook::BASE
+                },
                 card_look: CardLook {
                     hover_scale: 1.03,
                     hover_shadow: Some([6.0, 16.0, 0.30]),
@@ -502,6 +506,14 @@ impl PresetId {
                 disc_secs: Some(10.0),
                 sidebar: SidebarStyle::Glass,
                 cover_radius: 20,
+                row_look: RowLook {
+                    hover_alpha: 0.08,
+                    ..RowLook::BASE
+                },
+                card_look: CardLook {
+                    hover_bg_alpha: 0.07,
+                    ..CardLook::BASE
+                },
                 nav_item: NavItemLook {
                     hover_alpha: 0.12,
                     slide_px: 0.0,
@@ -518,7 +530,7 @@ impl PresetId {
                 id: Self::Fluent,
                 accent: AccentMode::System,
                 solid_dark: Color32::from_rgb(0x20, 0x20, 0x20),
-                solid_light: Color32::from_rgb(0xF3, 0xF3, 0xF3),
+                solid_light: Some(Color32::from_rgb(0xF3, 0xF3, 0xF3)),
                 menu_color: Some(Color32::from_rgb(0x2C, 0x2C, 0x2C)),
                 page_bg: PageBg::Solid,
                 top_bar_solid: true,
@@ -645,7 +657,7 @@ pub struct ClassicPreset {
     pub id: PresetId,
     pub accent: AccentMode,
     pub solid_dark: Color32,
-    pub solid_light: Color32,
+    pub solid_light: Option<Color32>,
     pub ambient_cover_sync: bool,
     pub bar_height: f32,
     pub bar_radius: u8,
@@ -723,7 +735,22 @@ pub struct ClassicPreset {
     pub font: UiFontFamily,
 }
 
+/// Derives a crisp Light Mode background color from a preset's dark surface (`243 + c * 9 / 255`).
+pub const fn derived_light(dark: Color32) -> Color32 {
+    const fn ch(c: u8) -> u8 {
+        (243 + (c as u32 * 9 / 255)) as u8
+    }
+    Color32::from_rgb(ch(dark.r()), ch(dark.g()), ch(dark.b()))
+}
+
 impl ClassicPreset {
+    pub const fn resolved_solid_light(&self) -> Color32 {
+        match self.solid_light {
+            Some(c) => c,
+            None => derived_light(self.solid_dark),
+        }
+    }
+
     pub const fn cover_on_pages(&self, flat_bg: bool) -> bool {
         !flat_bg && !matches!(self.page_bg, PageBg::Solid)
     }
@@ -748,7 +775,7 @@ impl ClassicPreset {
             id,
             accent: AccentMode::Cover,
             solid_dark: Color32::from_rgb(0x0C, 0x0A, 0x0E),
-            solid_light: Color32::from_rgb(0xF5, 0xF4, 0xF8),
+            solid_light: None,
             ambient_cover_sync: true,
             bar_height: 86.0,
             bar_radius: 18,
@@ -1224,7 +1251,8 @@ mod tests {
         assert!(fluent.bar_glass.is_none());
         assert_eq!(fluent.row_look.current_bar_px, 3.0);
         assert_eq!(fluent.solid_dark, Color32::from_rgb(0x20, 0x20, 0x20));
-        assert_eq!(fluent.solid_light, Color32::from_rgb(0xF3, 0xF3, 0xF3));
+        assert_eq!(fluent.solid_light, Some(Color32::from_rgb(0xF3, 0xF3, 0xF3)));
+        assert_eq!(fluent.resolved_solid_light(), Color32::from_rgb(0xF3, 0xF3, 0xF3));
         assert_eq!(fluent.font, UiFontFamily::SegoeUi);
     }
 

@@ -10,7 +10,7 @@ use crate::ui::classic::backdrop::{BackdropFrame, CoverBackdrop, drift_uv, paint
 use crate::ui::classic::icons;
 use crate::ui::classic::preset::{NavStyle, SidebarStyle, paint_frosted_glass};
 use crate::ui::classic::search_bar::{SEARCH_PILL_MIN_WIDTH, render_search_bar};
-use crate::ui::classic::theme::{BongTheme, ThemePreset};
+use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT, ThemePreset};
 use crate::ui::classic::vector::{self, IconKey};
 use crate::ui::color::{
     anim_bool_timed, attenuate_wash_color, hct_tone_color, lerp_color, rgb_to_hct, unorm_black,
@@ -217,19 +217,31 @@ pub fn render_floating_search_header(
                     handle_drag_response(&drag_left, actions);
                 }
 
-                if theme.glass_on {
+                if theme.glass_on && !theme.is_light {
                     if let Some(glass) = theme.classic.top_bar_glass {
                         paint_frosted_glass(ui.painter(), cap_rect, cap_radius, glass, 1.0);
                     }
                 }
+                let cap_r = CornerRadius::same(cap_radius.round().clamp(0.0, 255.0) as u8);
+                if theme.is_light {
+                    ui.painter().add(
+                        egui::epaint::Shadow {
+                            offset: [0, 4],
+                            blur: 14,
+                            spread: 0,
+                            color: unorm_black(0.10),
+                        }
+                        .as_shape(cap_rect, cap_r),
+                    );
+                }
                 let cap_fill = if theme.is_light {
-                    unorm_white(cap_alpha)
+                    unorm_white(0.94)
                 } else {
                     unorm_black(cap_alpha)
                 };
                 ui.painter().rect(
                     cap_rect,
-                    CornerRadius::same(cap_radius.round().clamp(0.0, 255.0) as u8),
+                    cap_r,
                     cap_fill,
                     Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)),
                     StrokeKind::Inside,
@@ -291,18 +303,18 @@ pub fn render_floating_search_header(
                     );
                 } else if theme.classic.top_bar_band.is_none() {
                     if let Some(glass) = theme.classic.top_bar_glass {
-                        if theme.glass_on {
+                        if theme.glass_on && !theme.is_light {
                             paint_frosted_glass(ui.painter(), header_rect, 0.0, glass, 1.0);
                         }
                         let tint = if theme.is_light {
-                            unorm_tint(theme.surface, 0.72)
+                            unorm_tint(Color32::WHITE, 0.94)
                         } else {
                             unorm_tint(Color32::from_rgb(0x0E, 0x0E, 0x12), 0.48)
                         };
                         ui.painter()
                             .rect_filled(header_rect, CornerRadius::ZERO, tint);
                         let hairline = if theme.is_light {
-                            unorm_ink(true, 0.06)
+                            unorm_ink(true, 0.08)
                         } else {
                             unorm_white(0.06)
                         };
@@ -1001,7 +1013,7 @@ fn render_nav_item_row(
 
     let radius = CornerRadius::same(theme.classic.nav_radius.min(10));
     let (ink, ink_fill) = if theme.is_light {
-        (Color32::WHITE, Color32::BLACK)
+        (Color32::WHITE, TEXT_LIGHT)
     } else {
         (Color32::BLACK, Color32::WHITE)
     };
@@ -1161,7 +1173,7 @@ pub fn paint_page_top_fade(
             panel_rect.left_top(),
             pos2(panel_rect.right(), panel_rect.top() + band_h),
         );
-        if theme.glass_on {
+        if theme.glass_on && !theme.is_light {
             if let Some(glass) = theme.classic.top_bar_glass {
                 paint_frosted_glass(painter, grad_rect, 0.0, glass, on);
             }
@@ -1177,7 +1189,7 @@ pub fn paint_page_top_fade(
             panel_rect.left_top(),
             pos2(panel_rect.right(), panel_rect.top() + TOP_BAR_HEIGHT),
         );
-        if theme.glass_on {
+        if theme.glass_on && !theme.is_light {
             if let Some(glass) = theme.classic.top_bar_glass {
                 paint_frosted_glass(painter, top_band, 0.0, glass, on);
             }
@@ -1222,7 +1234,7 @@ pub fn sidebar_fill(theme: &BongTheme) -> Color32 {
             } else if !theme.glass_on {
                 theme.surface_container_low
             } else if theme.is_light {
-                unorm_white(0.55)
+                unorm_white(0.70)
             } else {
                 let a = theme.classic.sidebar_alpha.unwrap_or(0.28);
                 unorm_black(a)
@@ -1253,7 +1265,7 @@ pub fn top_fade_color(theme: &BongTheme) -> Color32 {
 }
 
 pub fn ambient_wash_mesh(rect: Rect, accent: Color32) -> Mesh {
-    let c = |a| Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), a);
+    let c = |a: u8| unorm_tint(accent, f32::from(a) / 255.0);
     let mut mesh = Mesh::default();
     mesh.colored_vertex(rect.left_top(), c(35));
     mesh.colored_vertex(rect.right_top(), c(20));
@@ -1289,8 +1301,21 @@ fn paint_radial_drift_lobe(
 
 pub(crate) fn backdrop_scrim(theme: &BongTheme, dim: f32) -> Color32 {
     let a = crate::ui::classic::backdrop::scrim_alpha(dim, theme.bg_brightness);
-    let s = theme.surface;
-    Color32::from_rgba_unmultiplied(s.r(), s.g(), s.b(), (a * 255.0).round() as u8)
+    unorm_tint(theme.surface, a)
+}
+
+pub(crate) fn drift_lobe_center(
+    screen: Rect,
+    bx: f32,
+    by: f32,
+    offset: f32,
+    bg_time: f64,
+) -> Pos2 {
+    let phase = bg_time * 0.45;
+    let off = f64::from(offset);
+    let cx = screen.left() + screen.width() * (bx + 0.16 * ((phase + off).sin() as f32));
+    let cy = screen.top() + screen.height() * (by + 0.16 * ((phase * 0.78 + off * 1.3).cos() as f32));
+    pos2(cx, cy)
 }
 
 pub(crate) fn paint_drift_glows(
@@ -1298,7 +1323,7 @@ pub(crate) fn paint_drift_glows(
     screen: Rect,
     theme: &BongTheme,
     wash: Color32,
-    drift_phase: f32,
+    bg_time: f64,
 ) {
     let (hue, chroma, tone) = rgb_to_hct(wash.r(), wash.g(), wash.b());
     let lobe_chroma = chroma.clamp(24.0, 66.0);
@@ -1307,21 +1332,19 @@ pub(crate) fn paint_drift_glows(
     } else {
         tone.clamp(42.0, 68.0)
     };
-    let peak_alpha = if theme.is_light { 40 } else { 52 };
+    let peak_alpha = if theme.is_light { 40.0 / 255.0 } else { 52.0 / 255.0 };
     let lobes = [
         (0.28_f32, 0.30_f32, 0.0_f32, 0.0_f32, 0.42_f32),
         (0.74_f32, 0.26_f32, 2.1_f32, 26.0_f32, 0.38_f32),
         (0.54_f32, 0.72_f32, 4.2_f32, -28.0_f32, 0.44_f32),
     ];
     for (bx, by, offset, hue_shift, radius_frac) in lobes {
-        let cx = screen.left() + screen.width() * (bx + 0.16 * (drift_phase + offset).sin());
-        let cy = screen.top()
-            + screen.height() * (by + 0.16 * (drift_phase * 0.78 + offset * 1.3).cos());
+        let center = drift_lobe_center(screen, bx, by, offset, bg_time);
         let c = hct_tone_color(hue + hue_shift, lobe_chroma, lobe_tone);
-        let lobe_col = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), peak_alpha);
+        let lobe_col = unorm_tint(c, peak_alpha);
         paint_radial_drift_lobe(
             painter,
-            pos2(cx, cy),
+            center,
             screen.width() * radius_frac,
             screen.height() * radius_frac,
             lobe_col,
@@ -1337,7 +1360,7 @@ pub fn paint_ambient_backdrop_ex(
     theme: &BongTheme,
     cover_accent: Option<Color32>,
     raw_cover_accent: Option<Color32>,
-    drift_phase: f32,
+    bg_time: f64,
     cover_url: Option<&str>,
     small: Option<&egui::ColorImage>,
     page_backdrop: &mut CoverBackdrop,
@@ -1378,14 +1401,14 @@ pub fn paint_ambient_backdrop_ex(
     }
 
     let drifting = theme.anim_bg && theme.bg_speed > 0.0;
-    let uv = drift_uv(drift_phase, theme.bg_speed, drifting && wants_cover);
+    let uv = drift_uv(bg_time, theme.bg_speed, drifting && wants_cover);
     paint_backdrop_frame(&painter, screen, frame, uv);
 
     if wants_cover && frame.cur.tex.is_some() {
         if drifting && theme.classic.page_drift_glows {
             let raw = cover_accent.unwrap_or(theme.primary);
             let wash = attenuate_wash_color(raw, theme.dim_bright, theme.bg_brightness, theme.is_light);
-            paint_drift_glows(&painter, screen, theme, wash, drift_phase);
+            paint_drift_glows(&painter, screen, theme, wash, bg_time);
         }
         return frame.animating;
     }
@@ -1400,7 +1423,7 @@ pub fn paint_ambient_backdrop_ex(
             );
             painter.add(egui::Shape::mesh(ambient_wash_mesh(screen, wash)));
             if drifting {
-                paint_drift_glows(&painter, screen, theme, wash, drift_phase);
+                paint_drift_glows(&painter, screen, theme, wash, bg_time);
             }
         }
     }
@@ -1753,5 +1776,25 @@ mod tests {
 
         assert!(NAV_MAIN_ITEMS.iter().any(|(d, _)| *d == NavDestination::Explore));
         assert!(!NAV_MAIN_ITEMS.iter().any(|(d, _)| *d == NavDestination::Search));
+    }
+
+    #[test]
+    fn drift_lobe_center_is_continuous_across_tau_boundaries_and_long_durations() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let dt = 1.0 / 60.0;
+        let mut prev = drift_lobe_center(screen, 0.28, 0.30, 0.0, 0.0);
+        for i in 1..=2700 {
+            let t = i as f64 * dt;
+            let cur = drift_lobe_center(screen, 0.28, 0.30, 0.0, t);
+            assert!(
+                cur.distance(prev) < 4.0,
+                "lobe jumped {}px at t={t}",
+                cur.distance(prev)
+            );
+            prev = cur;
+        }
+        let p0 = drift_lobe_center(screen, 0.74, 0.26, 2.1, 36_000.0);
+        let p1 = drift_lobe_center(screen, 0.74, 0.26, 2.1, 36_000.0 + dt);
+        assert!(p0.distance(p1) < 4.0);
     }
 }

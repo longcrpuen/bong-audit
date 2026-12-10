@@ -7,7 +7,7 @@ use egui::{
 
 use crate::ui::classic::icons;
 use crate::ui::classic::theme::BongTheme;
-use crate::ui::color::unorm_ink;
+use crate::ui::color::{unorm_black, unorm_ink};
 use crate::ui::state::{ToastState, ToastUndoAction};
 
 /// Renders the bottom floating snackbar toast with optional `"Hoàn tác"` undo button.
@@ -92,7 +92,26 @@ pub fn render_toast(
         .show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(toast_size, Sense::hover());
             let rounding = CornerRadius::same(14);
-            toast_painter.rect_filled(rect, rounding, theme.menu_fill());
+            if theme.is_light {
+                toast_painter.add(
+                    egui::epaint::Shadow {
+                        offset: [0, 4],
+                        blur: 14,
+                        spread: 0,
+                        color: unorm_black(0.12),
+                    }
+                    .as_shape(rect, rounding),
+                );
+                toast_painter.rect(
+                    rect,
+                    rounding,
+                    theme.menu_fill(),
+                    Stroke::new(1.0_f32, unorm_black(0.08)),
+                    egui::StrokeKind::Inside,
+                );
+            } else {
+                toast_painter.rect_filled(rect, rounding, theme.menu_fill());
+            }
 
             let content_rect = rect.shrink2(vec2(pad_x, pad_y));
             ui.scope_builder(

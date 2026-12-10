@@ -16,6 +16,9 @@ pub enum IconKey {
     HeartOutline,
     HeartFilled,
     MoreVert,
+    MoreHoriz,
+    FullscreenEnter,
+    FullscreenExit,
     Home,
     Explore,
     Library,
@@ -75,6 +78,9 @@ fn lucide_glyph(key: IconKey) -> Option<char> {
         IconKey::SpeakerHigh => Some('\u{e1ab}'),
         IconKey::HeartOutline => Some('\u{e0f2}'),
         IconKey::MoreVert => Some('\u{e0b7}'),
+        IconKey::MoreHoriz
+        | IconKey::FullscreenEnter
+        | IconKey::FullscreenExit => None,
         IconKey::Home => Some('\u{e0f5}'),
         IconKey::Explore => Some('\u{e09b}'),
         IconKey::Library => Some('\u{e100}'),
@@ -166,6 +172,28 @@ fn layers_for(key: IconKey) -> &'static [SvgLayer] {
                 mode: PaintMode::Fill,
             },
         ],
+        IconKey::MoreHoriz => &[
+            SvgLayer {
+                path: "M 6 10.25 A 1.75 1.75 0 1 1 6 13.75 A 1.75 1.75 0 1 1 6 10.25 Z",
+                mode: PaintMode::Fill,
+            },
+            SvgLayer {
+                path: "M 12 10.25 A 1.75 1.75 0 1 1 12 13.75 A 1.75 1.75 0 1 1 12 10.25 Z",
+                mode: PaintMode::Fill,
+            },
+            SvgLayer {
+                path: "M 18 10.25 A 1.75 1.75 0 1 1 18 13.75 A 1.75 1.75 0 1 1 18 10.25 Z",
+                mode: PaintMode::Fill,
+            },
+        ],
+        IconKey::FullscreenEnter => &[SvgLayer {
+            path: "M 4 9 L 4 4 L 9 4 M 15 4 L 20 4 L 20 9 M 20 15 L 20 20 L 15 20 M 9 20 L 4 20 L 4 15",
+            mode: PaintMode::Stroke(1.9),
+        }],
+        IconKey::FullscreenExit => &[SvgLayer {
+            path: "M 9 4 L 9 9 L 4 9 M 15 4 L 15 9 L 20 9 M 15 20 L 15 15 L 20 15 M 9 20 L 9 15 L 4 15",
+            mode: PaintMode::Stroke(1.9),
+        }],
         IconKey::Home => &[SvgLayer {
             path: "M 3 10.5 L 12 3.5 L 21 10.5 M 5.5 9.5 L 5.5 20 L 10 20 L 10 14 L 14 14 L 14 20 L 18.5 20 L 18.5 9.5",
             mode: PaintMode::Stroke(1.9),

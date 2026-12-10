@@ -28,7 +28,7 @@ use crate::ui::classic::chrome::{
     paint_page_top_fade, render_floating_search_header, render_nav_rail, render_window_controls,
 };
 use crate::ui::classic::now_playing::{
-    NowPlayingTransition, render_now_playing_sheet, step_now_playing_state,
+    NowPlayingTransition, NpTab, render_now_playing_sheet, step_now_playing_state,
 };
 use crate::ui::classic::pages::{
     artist::render_artist_view, explore::render_explore_view, home::render_home_view,
@@ -60,6 +60,9 @@ pub struct ClassicFrameInput<'a> {
     pub history: &'a [PlayHistoryEntry],
     pub home_recommendations: &'a [Track],
     pub home_recs_loading: bool,
+    pub np_related_tracks: &'a [Track],
+    pub np_artist_tracks: &'a [Track],
+    pub np_related_loading: bool,
     pub explore_state: &'a ExploreState,
     pub search_state: &'a SearchState,
     pub artist_page: Option<&'a ArtistPageState>,
@@ -70,6 +73,7 @@ pub struct ClassicFrameInput<'a> {
     pub ram: ProcessMemoryMb,
     pub gpu_adapter_name: &'a str,
     pub window_maximized: bool,
+    pub window_fullscreen: bool,
     pub window_visible: bool,
     pub window_minimized: bool,
     pub theme_preset: ThemePreset,
@@ -95,7 +99,7 @@ pub struct ClassicShell {
     pub config_path: Option<PathBuf>,
     pub sys_accent: Color32,
     pub sys_light: bool,
-    pub bg_drift_phase: f32,
+    pub bg_time: f64,
     pub last_frame_at: Instant,
     pub applied_zoom: f32,
     pub last_theme_accent: Option<Color32>,
@@ -113,7 +117,7 @@ pub struct ClassicShell {
     pub now_playing_open: bool,
     pub prev_np_sheet_visible: bool,
     pub now_playing_animating: bool,
-    pub np_queue_open: bool,
+    pub np_tab: NpTab,
     pub np_transition: NowPlayingTransition,
     pub page_backdrop: CoverBackdrop,
     pub np_backdrop: CoverBackdrop,
@@ -135,7 +139,7 @@ pub struct ClassicShell {
     last_np_bd_builds: u32,
     last_scene_queue_open: bool,
     last_scene_np_open: bool,
-    last_scene_np_queue_open: bool,
+    last_scene_np_tab: NpTab,
     last_scene_search_gen: u64,
     last_scene_loading_mask: u8,
 }
@@ -160,7 +164,7 @@ impl ClassicShell {
             config_path,
             sys_accent,
             sys_light,
-            bg_drift_phase: 0.0,
+            bg_time: 0.0,
             last_frame_at: now,
             applied_zoom,
             last_theme_accent: None,
@@ -184,7 +188,7 @@ impl ClassicShell {
             now_playing_open: false,
             prev_np_sheet_visible: false,
             now_playing_animating: false,
-            np_queue_open: true,
+            np_tab: NpTab::UpNext,
             np_transition: NowPlayingTransition::default(),
             page_backdrop: CoverBackdrop::new("page-backdrop"),
             np_backdrop: CoverBackdrop::new("np-backdrop"),
@@ -206,7 +210,7 @@ impl ClassicShell {
             last_np_bd_builds: 0,
             last_scene_queue_open: false,
             last_scene_np_open: false,
-            last_scene_np_queue_open: true,
+            last_scene_np_tab: NpTab::UpNext,
             last_scene_search_gen: 0,
             last_scene_loading_mask: 0,
         }
@@ -369,8 +373,12 @@ impl ClassicShell {
                 window_minimized: input.window_minimized,
             });
         if self.bg_drift_active {
-            self.bg_drift_phase =
-                (self.bg_drift_phase + dt * 0.45 * self.theme.bg_speed) % std::f32::consts::TAU;
+            backdrop::advance_bg_time(
+                &mut self.bg_time,
+                f64::from(dt),
+                self.theme.bg_speed,
+                true,
+            );
         }
 
         self.disc_spin_active = should_spin_disc(
@@ -399,7 +407,7 @@ impl ClassicShell {
                 &self.theme,
                 Some(np_step.accent),
                 raw_cover_accent,
-                self.bg_drift_phase,
+                self.bg_time,
                 cover_url.as_deref(),
                 small_img.as_ref(),
                 &mut self.page_backdrop,
@@ -416,7 +424,7 @@ impl ClassicShell {
         // 1) Player Bar
         let bar_reserve_h = self.theme.player_bar_reserve_height();
         let queue_btn_active = if self.now_playing_open {
-            self.np_queue_open
+            self.np_tab == NpTab::UpNext
         } else {
             self.queue_drawer_open
         };
@@ -705,12 +713,16 @@ impl ClassicShell {
             input.liked_ids,
             input.artwork,
             np_step,
-            self.np_queue_open,
+            &mut self.np_tab,
+            input.np_related_tracks,
+            input.np_artist_tracks,
+            input.np_related_loading,
+            input.window_fullscreen,
             np_bottom_reserve,
             &self.np_transition,
             &mut self.np_backdrop,
             &mut out.win_actions,
-            self.bg_drift_phase,
+            self.bg_time,
         );
         self.now_playing_animating = np_step.slide_animating || np_extra_anim;
         self.backdrop_animating = page_bd_animating || np_step.accent_animating;
@@ -721,7 +733,12 @@ impl ClassicShell {
 
         out.toast_undo = render_toast(ctx, &self.theme, &mut self.toast, np_bottom_reserve, now);
 
-        render_window_controls(ctx, &self.theme, input.window_maximized, &mut out.win_actions);
+        let win_ctrl_theme = if np_step.slide_t > 0.5 {
+            self.theme.dark_for_now_playing()
+        } else {
+            self.theme
+        };
+        render_window_controls(ctx, &win_ctrl_theme, input.window_maximized, &mut out.win_actions);
         icons::render_unlike_hold_hint(ctx, &self.theme);
         handle_edge_resize_hit_targets(ctx, input.window_maximized, &mut out.win_actions);
 
@@ -756,7 +773,7 @@ impl ClassicShell {
             || self.np_backdrop.builds != self.last_np_bd_builds
             || self.queue_drawer_open != self.last_scene_queue_open
             || self.now_playing_open != self.last_scene_np_open
-            || self.np_queue_open != self.last_scene_np_queue_open
+            || self.np_tab != self.last_scene_np_tab
             || input.search_state.request_gen != self.last_scene_search_gen
             || loading_mask != self.last_scene_loading_mask;
         if scene_dirty {
@@ -769,7 +786,7 @@ impl ClassicShell {
             self.last_np_bd_builds = self.np_backdrop.builds;
             self.last_scene_queue_open = self.queue_drawer_open;
             self.last_scene_np_open = self.now_playing_open;
-            self.last_scene_np_queue_open = self.np_queue_open;
+            self.last_scene_np_tab = self.np_tab;
             self.last_scene_search_gen = input.search_state.request_gen;
             self.last_scene_loading_mask = loading_mask;
         }

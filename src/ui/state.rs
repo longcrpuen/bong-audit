@@ -68,6 +68,7 @@ pub struct MascotSlots {
 pub struct WindowActions {
     pub start_drag: bool,
     pub toggle_maximize: bool,
+    pub toggle_fullscreen: bool,
     pub minimize: bool,
     pub close: bool,
     pub start_resize: Option<ResizeDirection>,

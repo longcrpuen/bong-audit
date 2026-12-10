@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -18,6 +18,7 @@ use souvlaki::{
 use tokio_util::sync::CancellationToken;
 
 use crate::ui::artwork::ArtworkCache;
+use crate::ui::classic::now_playing::NpTab;
 #[cfg(test)]
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::theme::ThemePreset;
@@ -100,6 +101,13 @@ enum SearchOutcome {
     AutoVibeError {
         gen_id: u64,
     },
+    NowPlayingRelated {
+        seed_id: u64,
+        tracks: Vec<Track>,
+    },
+    NowPlayingRelatedError {
+        seed_id: u64,
+    },
     BackgroundPlayTrack(Track),
     Cancelled(u64),
     Error {
@@ -121,6 +129,7 @@ pub struct BongApp {
     pub shell: UiShell,
     window_visible: bool,
     window_minimized: bool,
+    window_fullscreen: bool,
     theme_preset: ThemePreset,
     wallpaper_path: Option<String>,
     wallpaper_backdrop: WallpaperBackdrop,
@@ -155,6 +164,10 @@ pub struct BongApp {
     auto_vibe_seed_id: Option<u64>,
     auto_vibe_loading: bool,
     auto_vibe_play_on_arrival: bool,
+    np_related_cache: HashMap<u64, Vec<Track>>,
+    np_related_order: VecDeque<u64>,
+    np_related_loading_for: Option<u64>,
+    np_related_cancel: Option<CancellationToken>,
     was_playing_last_frame: bool,
     last_playing_track_id: Option<u64>,
     ram: ProcessMemoryMb,
@@ -212,6 +225,7 @@ impl BongApp {
             shell,
             window_visible: true,
             window_minimized: false,
+            window_fullscreen: false,
             theme_preset,
             wallpaper_path,
             wallpaper_backdrop: WallpaperBackdrop::default(),
@@ -246,6 +260,10 @@ impl BongApp {
             auto_vibe_seed_id: None,
             auto_vibe_loading: false,
             auto_vibe_play_on_arrival: false,
+            np_related_cache: HashMap::new(),
+            np_related_order: VecDeque::new(),
+            np_related_loading_for: None,
+            np_related_cancel: None,
             was_playing_last_frame: false,
             last_playing_track_id: None,
             ram: read_process_memory_mb(),
@@ -263,6 +281,10 @@ impl BongApp {
     pub fn set_window_visibility(&mut self, visible: bool, minimized: bool) {
         self.window_visible = visible;
         self.window_minimized = minimized;
+    }
+
+    pub fn set_window_fullscreen(&mut self, fullscreen: bool) {
+        self.window_fullscreen = fullscreen;
     }
 
     pub fn apply_initial_ui(&self, ctx: &egui::Context) {
@@ -849,6 +871,118 @@ impl BongApp {
         self.auto_vibe_seed_id = None;
     }
 
+    fn insert_np_related_cache(&mut self, seed_id: u64, tracks: Vec<Track>) {
+        let mut seen = std::collections::HashSet::with_capacity(tracks.len());
+        let deduped: Vec<Track> = tracks
+            .into_iter()
+            .filter(|t| t.id != seed_id && seen.insert(t.id))
+            .collect();
+        if !self.np_related_cache.contains_key(&seed_id) {
+            if self.np_related_order.len() >= 16 {
+                if let Some(oldest) = self.np_related_order.pop_front() {
+                    self.np_related_cache.remove(&oldest);
+                }
+            }
+            self.np_related_order.push_back(seed_id);
+        }
+        self.np_related_cache.insert(seed_id, deduped);
+    }
+
+    fn maybe_fetch_np_related(&mut self, ctx: &egui::Context, state: &AudioState) {
+        let wants_related = {
+            let classic = self.shell.classic();
+            classic.now_playing_open && classic.np_tab == NpTab::Related
+        };
+        if !wants_related {
+            return;
+        }
+        let Some(seed_id) = state
+            .active_track
+            .as_ref()
+            .or(state.loading_track.as_ref())
+            .map(|t| t.id)
+        else {
+            return;
+        };
+        if self.np_related_cache.contains_key(&seed_id)
+            || self.np_related_loading_for == Some(seed_id)
+        {
+            return;
+        }
+        if let Some(prev) = self.np_related_cancel.take() {
+            prev.cancel();
+        }
+        let cancel = CancellationToken::new();
+        self.np_related_cancel = Some(cancel.clone());
+        self.np_related_loading_for = Some(seed_id);
+        let sc = self.sc.clone();
+        let tx = self.search_tx.clone();
+        let ctx_clone = ctx.clone();
+        self.rt.spawn(async move {
+            match sc.fetch_related_tracks(seed_id, 15, &cancel).await {
+                Ok(tracks) if !cancel.is_cancelled() => {
+                    let _ = tx.send(SearchOutcome::NowPlayingRelated { seed_id, tracks });
+                    ctx_clone.request_repaint();
+                }
+                _ => {
+                    if !cancel.is_cancelled() {
+                        let _ = tx.send(SearchOutcome::NowPlayingRelatedError { seed_id });
+                        ctx_clone.request_repaint();
+                    }
+                }
+            }
+        });
+    }
+
+    fn collect_np_artist_tracks(&self, active: &Track, related_tracks: &[Track]) -> Vec<Track> {
+        let target = active.artist.trim();
+        if target.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = HashSet::new();
+        seen.insert(active.id);
+        let mut out = Vec::new();
+        let mut push_if_match = |t: &Track| {
+            if out.len() < 10
+                && t.artist.trim().eq_ignore_ascii_case(target)
+                && seen.insert(t.id)
+            {
+                out.push(t.clone());
+            }
+        };
+        for t in related_tracks {
+            push_if_match(t);
+        }
+        if let Some(ref page) = self.artist_page {
+            for t in &page.tracks {
+                push_if_match(t);
+            }
+        }
+        for t in &self.home_recommendations {
+            push_if_match(t);
+        }
+        for t in &self.liked_tracks {
+            push_if_match(t);
+        }
+        for t in &self.search_state.results.tracks {
+            push_if_match(t);
+        }
+        for list in self.explore_state.tracks_by_vibe.values() {
+            for t in list {
+                push_if_match(t);
+            }
+        }
+        for entry in &self.history {
+            if out.len() >= 10 {
+                break;
+            }
+            if entry.artist.trim().eq_ignore_ascii_case(target) && seen.insert(entry.track_id) {
+                out.push(entry.to_track());
+            }
+        }
+        out
+    }
+
     fn spawn_auto_vibe_refill(
         &mut self,
         ctx: &egui::Context,
@@ -1062,6 +1196,7 @@ impl BongApp {
                     seed_id,
                     tracks,
                 } => {
+                    self.insert_np_related_cache(seed_id, tracks.clone());
                     if gen_id != self.auto_vibe_req_gen {
                         continue;
                     }
@@ -1136,6 +1271,19 @@ impl BongApp {
                         self.auto_vibe_loading = false;
                         self.auto_vibe_play_on_arrival = false;
                         self.auto_vibe_cancel = None;
+                    }
+                }
+                SearchOutcome::NowPlayingRelated { seed_id, tracks } => {
+                    if self.np_related_loading_for == Some(seed_id) {
+                        self.np_related_loading_for = None;
+                        self.np_related_cancel = None;
+                    }
+                    self.insert_np_related_cache(seed_id, tracks);
+                }
+                SearchOutcome::NowPlayingRelatedError { seed_id } => {
+                    if self.np_related_loading_for == Some(seed_id) {
+                        self.np_related_loading_for = None;
+                        self.np_related_cancel = None;
                     }
                 }
                 SearchOutcome::Error { gen_id, message } => {
@@ -1256,7 +1404,7 @@ impl BongApp {
         if actions.toggle_queue_drawer {
             let classic = self.shell.classic_mut();
             if classic.now_playing_open {
-                classic.np_queue_open = !classic.np_queue_open;
+                classic.np_tab = classic.np_tab.toggle(NpTab::UpNext);
             } else {
                 classic.queue_drawer_open = !classic.queue_drawer_open;
             }
@@ -1714,6 +1862,7 @@ impl BongApp {
 
         let mut state = self.engine.snapshot();
         self.handle_keyboard_shortcuts(ctx, &state);
+        self.maybe_fetch_np_related(ctx, &state);
         let key_seek_commit = {
             let latch = &mut self.shell.classic_mut().seek_latch;
             if let Some((target_ms, last_key_at)) = latch.pending_key_seek {
@@ -1764,6 +1913,19 @@ impl BongApp {
 
 
 
+        let active_for_np = state
+            .active_track
+            .as_ref()
+            .or(state.loading_track.as_ref());
+        let np_related_tracks = active_for_np
+            .and_then(|t| self.np_related_cache.get(&t.id))
+            .map_or(&[][..], Vec::as_slice);
+        let np_artist_tracks = active_for_np
+            .map(|t| self.collect_np_artist_tracks(t, np_related_tracks))
+            .unwrap_or_default();
+        let np_related_loading = active_for_np
+            .is_some_and(|t| self.np_related_loading_for == Some(t.id));
+
         let combined_search_err = self.error_msg.clone().or_else(|| state.last_error.clone());
         let frame_out = {
             let is_search = self.shell.classic().nav == NavDestination::Search;
@@ -1782,6 +1944,9 @@ impl BongApp {
                     history: &self.history,
                     home_recommendations: &self.home_recommendations,
                     home_recs_loading: self.home_recs_loading,
+                    np_related_tracks,
+                    np_artist_tracks: &np_artist_tracks,
+                    np_related_loading,
                     explore_state: &self.explore_state,
                     search_state: &self.search_state,
                     artist_page: self.artist_page.as_ref(),
@@ -1792,6 +1957,7 @@ impl BongApp {
                     ram: self.ram,
                     gpu_adapter_name: &self.gpu_adapter_name,
                     window_maximized,
+                    window_fullscreen: self.window_fullscreen,
                     window_visible: self.window_visible,
                     window_minimized: self.window_minimized,
                     theme_preset: self.theme_preset,
@@ -1871,7 +2037,7 @@ impl BongApp {
             artist_loading,
             home_recs_loading: self.home_recs_loading,
             explore_loading: self.explore_state.loading_vibe.is_some(),
-            auto_vibe_loading: self.auto_vibe_loading,
+            auto_vibe_loading: self.auto_vibe_loading || self.np_related_loading_for.is_some(),
             pending_seek: classic.seek_latch.pending_seek.is_some(),
             toast_remaining: classic.toast.remaining(now),
         });
@@ -3104,7 +3270,11 @@ mod tests {
 
         assert!(!app.shell.classic().queue_drawer_open);
         assert!(!app.shell.classic().now_playing_open);
-        assert!(app.shell.classic().np_queue_open, "integrated Now Playing queue defaults to open");
+        assert_eq!(
+            app.shell.classic().np_tab,
+            crate::ui::classic::now_playing::NpTab::UpNext,
+            "integrated Now Playing queue defaults to UpNext"
+        );
 
         // 1) Outside Now Playing: Queue button toggles side Queue Drawer.
         app.apply_player_actions(
@@ -3116,9 +3286,12 @@ mod tests {
             },
         );
         assert!(app.shell.classic().queue_drawer_open);
-        assert!(app.shell.classic().np_queue_open);
+        assert_eq!(
+            app.shell.classic().np_tab,
+            crate::ui::classic::now_playing::NpTab::UpNext
+        );
 
-        // 2) Opening Now Playing hides side Queue Drawer; Queue button now toggles `np_queue_open`.
+        // 2) Opening Now Playing hides side Queue Drawer; Queue button now toggles `np_tab`.
         app.apply_player_actions(
             &ctx,
             &state,
@@ -3138,7 +3311,11 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(!app.shell.classic().np_queue_open, "Queue button inside Now Playing must toggle np_queue_open");
+        assert_eq!(
+            app.shell.classic().np_tab,
+            crate::ui::classic::now_playing::NpTab::Art,
+            "Queue button inside Now Playing must toggle np_tab between UpNext and Art"
+        );
         assert!(!app.shell.classic().queue_drawer_open);
 
         // 3) Ctrl+K immediately closes Now Playing and requests Search input focus.

@@ -164,6 +164,25 @@ pub fn paint_more_vert_icon(painter: &Painter, center: Pos2, size: f32, color: C
     vector::paint_icon(painter, IconKey::MoreVert, center, size, color);
 }
 
+pub fn paint_more_horiz_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    vector::paint_icon(painter, IconKey::MoreHoriz, center, size, color);
+}
+
+pub fn paint_fullscreen_icon(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    is_fullscreen: bool,
+    color: Color32,
+) {
+    let key = if is_fullscreen {
+        IconKey::FullscreenExit
+    } else {
+        IconKey::FullscreenEnter
+    };
+    vector::paint_icon(painter, key, center, size, color);
+}
+
 pub fn paint_chevron_up_down_icon(
     painter: &Painter,
     center: Pos2,

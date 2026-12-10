@@ -319,6 +319,8 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     rt.app.smooth_scroll(),
                 );
                 let is_maximized = rt.window.is_maximized();
+                let is_fullscreen = rt.window.fullscreen().is_some();
+                rt.app.set_window_fullscreen(is_fullscreen);
                 let mut win_actions = ui::WindowActions::default();
                 let mut app_repaint: Option<Duration> = None;
 
@@ -339,6 +341,14 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                 }
                 if win_actions.minimize {
                     rt.window.set_minimized(true);
+                }
+                if win_actions.toggle_fullscreen {
+                    let next_fs = if is_fullscreen {
+                        None
+                    } else {
+                        Some(winit::window::Fullscreen::Borderless(None))
+                    };
+                    rt.window.set_fullscreen(next_fs);
                 }
                 if win_actions.toggle_maximize {
                     rt.window.set_maximized(!is_maximized);

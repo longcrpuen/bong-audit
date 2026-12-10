@@ -12,7 +12,7 @@ use crate::ui::classic::preset::{
     AccentMode, AccentSource, AppearanceConfig, BarLayout, FLUENT_FALLBACK_ACCENT, NavStyle,
     PlayButtonStyle, PresetId, ProgressPlacement, SidebarStyle, ThemeMode,
 };
-use crate::ui::classic::theme::BongTheme;
+use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT};
 use crate::ui::classic::widgets::{render_auto_vibe_row, reset_vertical_scroll_state};
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_white};
 use crate::ui::fonts::FontChoice;
@@ -473,7 +473,7 @@ fn render_preset_card(
         vec2((card_w - 16.0).max(60.0), preview_h),
     );
     let preview_bg = if theme.is_light {
-        spec.solid_light
+        spec.resolved_solid_light()
     } else {
         spec.solid_dark
     };
@@ -595,11 +595,13 @@ fn render_preset_card(
     let bar_col = if spec.bar_alpha <= 0.01 {
         Color32::TRANSPARENT
     } else {
-        spec.bar_color.unwrap_or(if theme.is_light {
-            unorm_black(0.10)
-        } else {
-            unorm_black(0.60)
-        })
+        spec.bar_color
+            .filter(|_| !theme.is_light)
+            .unwrap_or(if theme.is_light {
+                Color32::WHITE
+            } else {
+                unorm_black(0.60)
+            })
     };
     let bar_r = if spec.player_bar_floating {
         if spec.bar_radius >= 30 {
@@ -630,7 +632,11 @@ fn render_preset_card(
     }
 
     let prog_h = if spec.progress_px >= 6.0 { 3.0 } else { 1.8 };
-    let prog_col = spec.progress_color.unwrap_or(raw_preview_accent);
+    let prog_col = match spec.progress_color {
+        Some(c) if theme.is_light && crate::ui::color::relative_luminance(c) > 0.72 => TEXT_LIGHT,
+        Some(c) => c,
+        None => raw_preview_accent,
+    };
     let prog_inset = if spec.progress_inset > 1.0 {
         10.0
     } else if spec.player_bar_floating {

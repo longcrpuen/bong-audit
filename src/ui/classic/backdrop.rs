@@ -5,7 +5,7 @@ use egui::{Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, Textu
 
 use crate::ui::artwork::{BACKDROP_DIM, BACKDROP_TINT, BACKDROP_TINT_LUMA, is_vivid_color};
 use crate::ui::classic::preset::PresetId;
-use crate::ui::color::{ease_out_cubic, unorm_white};
+use crate::ui::color::{ease_out_cubic, unorm_tint, unorm_white};
 
 const BLUR_RADIUS: usize = 3;
 const DRIFT_ZOOM: f32 = 1.18;
@@ -304,16 +304,25 @@ pub fn scrim_alpha(dim: f32, bg_brightness: f32) -> f32 {
     (dim - (bg_brightness - 1.0) * 0.5).clamp(0.25, 0.95)
 }
 
+/// Advances monotonic `bg_time` in seconds without modulo/phase-wrap discontinuities.
+pub fn advance_bg_time(bg_time: &mut f64, dt_secs: f64, bg_speed: f32, active: bool) -> f64 {
+    if active && dt_secs.is_finite() && bg_speed.is_finite() {
+        *bg_time += dt_secs.clamp(0.0, 0.1) * f64::from(bg_speed.max(0.0));
+    }
+    *bg_time
+}
+
 /// UV rect for the backdrop: full image when still, `1.18x` zoom + Lissajous pan when drifting.
-pub fn drift_uv(phase: f32, speed: f32, drifting: bool) -> Rect {
+pub fn drift_uv(bg_time: f64, speed: f32, drifting: bool) -> Rect {
     if !drifting {
         return Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     }
+    let phase = bg_time * 0.45;
     let half = 0.5 / DRIFT_ZOOM;
     let amp = (DRIFT_UV * speed).min(0.5 - half);
     let c = pos2(
-        0.5 + amp * phase.sin(),
-        0.5 + amp * (phase * 0.8 + 1.0).cos(),
+        0.5 + amp * (phase.sin() as f32),
+        0.5 + amp * ((phase * 0.8 + 1.0).cos() as f32),
     );
     Rect::from_min_max(
         Pos2::new(c.x - half, c.y - half),
@@ -326,24 +335,14 @@ fn paint_layer(painter: &egui::Painter, rect: Rect, layer: BackdropLayer, uv: Re
     if a <= 0.001 {
         return;
     }
-    let surf = Color32::from_rgba_unmultiplied(
-        layer.surface.r(),
-        layer.surface.g(),
-        layer.surface.b(),
-        (a * 255.0).round() as u8,
-    );
+    let surf = unorm_tint(layer.surface, a);
     painter.rect_filled(rect, egui::CornerRadius::ZERO, surf);
     if let Some(tex) = layer.tex {
         let img_alpha = (layer.cover_alpha * a).clamp(0.0, 1.0);
         if img_alpha > 0.001 {
             painter.image(tex, rect, uv, unorm_white(img_alpha));
         }
-        let scrim = Color32::from_rgba_unmultiplied(
-            layer.scrim.r(),
-            layer.scrim.g(),
-            layer.scrim.b(),
-            (f32::from(layer.scrim.a()) * a).round().clamp(0.0, 255.0) as u8,
-        );
+        let scrim = unorm_tint(layer.scrim, (f32::from(layer.scrim.a()) / 255.0) * a);
         painter.rect_filled(rect, egui::CornerRadius::ZERO, scrim);
     }
 }
@@ -537,12 +536,40 @@ mod tests {
     #[test]
     fn drift_uv_stays_inside_image_and_moves() {
         let a = drift_uv(0.0, 1.0, true);
-        let b = drift_uv(1.5, 1.0, true);
+        let b = drift_uv(3.0, 1.0, true);
         assert_ne!(a, b);
         for p in [0.0, 1.0, 2.0, 3.0, 4.0, 5.0] {
             let r = drift_uv(p, 2.0, true);
             assert!(r.min.x >= 0.0 && r.min.y >= 0.0 && r.max.x <= 1.0 && r.max.y <= 1.0);
         }
         assert_eq!(drift_uv(1.0, 1.0, false).size(), egui::vec2(1.0, 1.0));
+    }
+
+    #[test]
+    fn bg_time_advances_monotonically_without_wrap_jump() {
+        let mut t = 0.0_f64;
+        let dt = 1.0 / 60.0;
+        let mut prev_uv = drift_uv(t, 1.5, true);
+        for _ in 0..3000 {
+            let next = advance_bg_time(&mut t, dt, 1.5, true);
+            assert!(next > 0.0);
+            let cur_uv = drift_uv(t, 1.5, true);
+            let step_dx = (cur_uv.min.x - prev_uv.min.x).abs();
+            let step_dy = (cur_uv.min.y - prev_uv.min.y).abs();
+            assert!(
+                step_dx < 0.005 && step_dy < 0.005,
+                "unexpected UV jump at t={t}: dx={step_dx}, dy={step_dy}"
+            );
+            prev_uv = cur_uv;
+        }
+        assert!((t - 50.0 * 1.5).abs() < 1e-6);
+
+        let frozen = advance_bg_time(&mut t, 0.1, 1.5, false);
+        assert_eq!(frozen, t);
+
+        let far_a = drift_uv(10_000.0, 1.0, true);
+        let far_b = drift_uv(10_000.0 + dt, 1.0, true);
+        assert!((far_b.min.x - far_a.min.x).abs() < 0.002);
+        assert!((far_b.min.y - far_a.min.y).abs() < 0.002);
     }
 }

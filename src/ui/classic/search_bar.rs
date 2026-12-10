@@ -256,7 +256,21 @@ pub fn render_search_bar(
                 Frame::new()
                     .fill(theme.menu_fill())
                     .corner_radius(CornerRadius::same(16))
-                    .stroke(Stroke::NONE)
+                    .stroke(if theme.is_light {
+                        Stroke::new(1.0_f32, unorm_black(0.08))
+                    } else {
+                        Stroke::NONE
+                    })
+                    .shadow(if theme.is_light {
+                        egui::epaint::Shadow {
+                            offset: [0, 6],
+                            blur: 18,
+                            spread: 0,
+                            color: unorm_black(0.14),
+                        }
+                    } else {
+                        egui::epaint::Shadow::NONE
+                    })
                     .inner_margin(Margin::same(6))
                     .show(ui, |ui| {
                         ui.set_width((popup_width - 12.0).max(180.0));

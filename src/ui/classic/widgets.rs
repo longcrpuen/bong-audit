@@ -14,12 +14,12 @@ use crate::ui::artwork::{ArtworkCache, is_default_avatar_url};
 use crate::ui::classic::arrive;
 use crate::ui::classic::icons::{self, HeartAction};
 use crate::ui::classic::preset::{CardPlayStyle, PresetId, RowLook};
-use crate::ui::classic::theme::BongTheme;
+use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT};
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink};
 use crate::ui::state::{ViewsActions, format_duration_ms};
 
 const ROW_MENU_MEMORY_KEY: &str = "bong_track_row_menu";
-const SKELETON_REPAINT_INTERVAL: Duration = Duration::from_millis(33);
+const SKELETON_REPAINT_INTERVAL: Duration = Duration::from_millis(66);
 const SHELF_ANIM_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 
 pub(crate) const TRACK_ROW_GAP: f32 = 4.0;
@@ -340,6 +340,27 @@ pub fn render_track_context_menu_button(
     button_size: Vec2,
     icon_size: f32,
 ) -> (bool, bool, bool, bool, bool) {
+    render_track_context_menu_button_tinted(
+        ui,
+        theme,
+        menu_id,
+        visible,
+        button_size,
+        icon_size,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_track_context_menu_button_tinted(
+    ui: &mut Ui,
+    theme: &BongTheme,
+    menu_id: Id,
+    visible: bool,
+    button_size: Vec2,
+    icon_size: f32,
+    fg_override: Option<Color32>,
+) -> (bool, bool, bool, bool, bool) {
     let mut play_next_clicked = false;
     let mut enqueue_clicked = false;
     let mut copy_url_clicked = false;
@@ -369,7 +390,9 @@ pub fn render_track_context_menu_button(
                 theme.surface_container_high,
             );
         }
-        let fg = if hovered || menu_open {
+        let fg = if let Some(col) = fg_override {
+            col
+        } else if hovered || menu_open {
             theme.on_surface
         } else {
             theme.on_surface_variant
@@ -406,7 +429,21 @@ pub fn render_track_context_menu_button(
                 Frame::new()
                     .fill(theme.menu_fill())
                     .corner_radius(CornerRadius::same(12))
-                    .stroke(Stroke::NONE)
+                    .stroke(if theme.is_light {
+                        Stroke::new(1.0_f32, unorm_black(0.08))
+                    } else {
+                        Stroke::NONE
+                    })
+                    .shadow(if theme.is_light {
+                        egui::epaint::Shadow {
+                            offset: [0, 6],
+                            blur: 18,
+                            spread: 0,
+                            color: unorm_black(0.14),
+                        }
+                    } else {
+                        egui::epaint::Shadow::NONE
+                    })
                     .inner_margin(Margin::same(6))
                     .show(ui, |ui| {
                         ui.set_width(menu_w - 12.0);
@@ -496,12 +533,15 @@ pub(crate) fn scaled_row_rect(row_rect: Rect, hover_scale: f32, hover_t: f32) ->
         return row_rect;
     }
     let t = hover_t.clamp(0.0, 1.0);
-    let pad_x = (row_rect.width() * s * 0.5).min(3.0);
+    let pad_x = (row_rect.width() * s * 0.5).clamp(3.0, 5.0);
     let inset_x = pad_x * (1.0 - t);
-    let dy = (row_rect.height() * s * 0.5).min(1.5) * t;
+    let dy = (row_rect.height() * s * 0.5).clamp(1.0, 2.0) * t;
     Rect::from_min_max(
         pos2(row_rect.left() + inset_x, row_rect.top() - dy),
-        pos2((row_rect.right() - inset_x).max(row_rect.left() + inset_x + 1.0), row_rect.bottom() + dy),
+        pos2(
+            (row_rect.right() - inset_x).max(row_rect.left() + inset_x + 1.0),
+            row_rect.bottom() + dy,
+        ),
     )
 }
 
@@ -634,6 +674,17 @@ fn render_track_row_core(
         ui.painter()
             .rect_filled(pill_rect, rounding, fill.gamma_multiply(ui.opacity()));
     }
+    if look.hover_scale > 1.001 && hover_t > 0.004 {
+        ui.painter().rect_stroke(
+            pill_rect,
+            rounding,
+            Stroke::new(
+                1.0_f32,
+                unorm_ink(theme.is_light, 0.08 * hover_t * ui.opacity()),
+            ),
+            StrokeKind::Inside,
+        );
+    }
     if is_active && look.current_bar_px > 0.0 {
         paint_current_row_left_bar(
             ui.painter(),
@@ -651,29 +702,28 @@ fn render_track_row_core(
     let mut like_clicked = false;
     let mut secondary_interacted = false;
 
-    let cy = row_rect.center().y;
+    let cy = pill_rect.center().y;
     let pad_x = 12.0_f32;
     let thumb_rounding = CornerRadius::same(theme.classic.thumb_radius);
+    let thumb_grow = if look.hover_scale > 1.001 {
+        art_dim * (look.hover_scale - 1.0) * 0.6 * hover_t
+    } else {
+        0.0
+    };
     let art_slot = Rect::from_min_size(
-        pos2(row_rect.left() + pad_x, cy - art_dim * 0.5),
+        pos2(pill_rect.left() + pad_x, cy - art_dim * 0.5),
         vec2(art_dim, art_dim),
     );
-    let mut art_rect = art_slot;
-    ui.scope_builder(
-        UiBuilder::new()
-            .max_rect(art_slot)
-            .layout(Layout::left_to_right(Align::Center)),
-        |ui| {
-            art_rect = paint_artwork_thumb(
-                ui,
-                artwork,
-                artwork_url,
-                title.chars().next(),
-                vec2(art_dim, art_dim),
-                thumb_rounding,
-                theme,
-            );
-        },
+    let art_rect = art_slot.expand(thumb_grow);
+    paint_artwork_thumb_at(
+        ui,
+        artwork,
+        artwork_url,
+        title.chars().next(),
+        art_rect,
+        thumb_rounding,
+        theme,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
     );
     paint_row_thumb_overlay(
         ui,
@@ -688,10 +738,10 @@ fn render_track_row_core(
     let right_controls_w = if show_duration { 118.0 } else { 66.0 };
     let right_rect = Rect::from_min_max(
         pos2(
-            (row_rect.right() - pad_x - right_controls_w).max(art_rect.right() + 14.0),
-            row_rect.top(),
+            (pill_rect.right() - pad_x - right_controls_w).max(art_rect.right() + 14.0),
+            pill_rect.top(),
         ),
-        pos2(row_rect.right() - pad_x, row_rect.bottom()),
+        pos2(pill_rect.right() - pad_x, pill_rect.bottom()),
     );
 
     let text_x = art_rect.right() + 14.0;
@@ -1203,171 +1253,165 @@ pub fn render_square_track_card_ex(
             let mut secondary_interacted = false;
             let inner = card_rect.shrink2(vec2(6.0, 6.0));
             let art_corner = CornerRadius::same(theme.classic.cover_radius.min(24));
-            ui.scope_builder(
-                UiBuilder::new()
-                    .max_rect(inner)
-                    .layout(Layout::top_down(Align::Min)),
-                |ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    let (art_slot, _) =
-                        ui.allocate_exact_size(vec2(SQUARE_CARD_ART, SQUARE_CARD_ART), Sense::empty());
-                    let scale_grow = (card_look.hover_scale - 1.0).max(0.0) * h;
-                    let art_rect = if scale_grow > 0.0005 {
-                        art_slot.expand(art_slot.width() * scale_grow * 0.5)
-                    } else {
-                        art_slot
-                    };
+            let art_slot = Rect::from_min_size(inner.min, vec2(SQUARE_CARD_ART, SQUARE_CARD_ART));
+            let scale_grow = (card_look.hover_scale - 1.0).max(0.0) * h;
+            let art_rect = if scale_grow > 0.0005 {
+                art_slot.expand(art_slot.width() * scale_grow * 0.5)
+            } else {
+                art_slot
+            };
 
-                    if h > 0.004 {
-                        if let Some([dy, blur, alpha]) = card_look.hover_shadow {
-                            ui.painter().add(
-                                egui::epaint::Shadow {
-                                    offset: [0, (dy * h).round() as i8],
-                                    blur: (blur * h).round().min(255.0) as u8,
-                                    spread: 0,
-                                    color: unorm_black(alpha * h),
-                                }
-                                .as_shape(art_rect, art_corner),
-                            );
+            if h > 0.004 {
+                if let Some([dy, blur, alpha]) = card_look.hover_shadow {
+                    ui.painter().add(
+                        egui::epaint::Shadow {
+                            offset: [0, (dy * h).round() as i8],
+                            blur: (blur * h).round().min(255.0) as u8,
+                            spread: 0,
+                            color: unorm_black(alpha * h),
                         }
-                    }
-
-                    let z = (card_look.image_zoom * 0.5 * h).clamp(0.0, 0.25);
-                    let uv = Rect::from_min_max(pos2(z, z), pos2(1.0 - z, 1.0 - z));
-                    paint_artwork_thumb_at(
-                        ui,
-                        artwork,
-                        artwork_url,
-                        title.chars().next(),
-                        art_rect,
-                        art_corner,
-                        theme,
-                        uv,
+                        .as_shape(art_rect, art_corner),
                     );
+                }
+            }
 
-                    if h > 0.004 && card_look.image_outline > 0.001 {
-                        ui.painter().rect_stroke(
-                            art_rect,
-                            art_corner,
-                            Stroke::new(1.0_f32, unorm_ink(theme.is_light, card_look.image_outline * h)),
-                            StrokeKind::Inside,
-                        );
-                    }
-
-                    if is_active {
-                        ui.painter()
-                            .rect_filled(art_rect, art_corner, unorm_black(0.47));
-                        let eq_rect = Rect::from_center_size(art_rect.center(), vec2(32.0, 28.0));
-                        icons::paint_equalizer_bars(ui, base_id.with("eq"), eq_rect, is_playing);
-                    } else if h > 0.004 {
-                        ui.painter().rect_filled(
-                            art_rect,
-                            art_corner,
-                            unorm_black(card_look.image_dim * h),
-                        );
-                        match card_look.play_style {
-                            CardPlayStyle::BareCenter => {
-                                icons::paint_play_icon(
-                                    ui.painter(),
-                                    art_rect.center(),
-                                    26.0,
-                                    Color32::WHITE.gamma_multiply(h),
-                                );
-                            }
-                            CardPlayStyle::CircleWhiteBlack => {
-                                let fab_center =
-                                    pos2(art_rect.right() - 22.0, art_rect.bottom() - 22.0);
-                                ui.painter().circle_filled(
-                                    fab_center,
-                                    16.0,
-                                    Color32::WHITE.gamma_multiply(h),
-                                );
-                                icons::paint_play_icon(
-                                    ui.painter(),
-                                    fab_center,
-                                    14.0,
-                                    Color32::BLACK.gamma_multiply(h),
-                                );
-                            }
-                            CardPlayStyle::PrimaryFab => {
-                                let fab_center =
-                                    pos2(art_rect.right() - 22.0, art_rect.bottom() - 22.0);
-                                ui.painter().circle_filled(
-                                    fab_center,
-                                    16.0,
-                                    theme.primary.gamma_multiply(h),
-                                );
-                                icons::paint_play_icon(
-                                    ui.painter(),
-                                    fab_center,
-                                    14.0,
-                                    theme.on_primary.gamma_multiply(h),
-                                );
-                            }
-                        }
-                    }
-
-                    if enable_context_menu && (pointer_in || is_row_menu_open(ui.ctx(), menu_id)) {
-                        let btn_rect = Rect::from_min_size(
-                            pos2(art_rect.right() - 32.0, art_rect.top() + 6.0),
-                            vec2(26.0, 26.0),
-                        );
-                        ui.painter()
-                            .circle_filled(btn_rect.center(), 13.0, unorm_black(0.55));
-                        let mut menu_pn = false;
-                        let mut menu_enq = false;
-                        let mut menu_copy = false;
-                        let mut menu_int = false;
-                        ui.scope_builder(
-                            UiBuilder::new()
-                                .max_rect(btn_rect)
-                                .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
-                            |ui| {
-                                let (pn, enq, copy, _, mi) = render_track_context_menu_button(
-                                    ui,
-                                    theme,
-                                    menu_id,
-                                    true,
-                                    vec2(26.0, 26.0),
-                                    15.0,
-                                );
-                                menu_pn = pn;
-                                menu_enq = enq;
-                                menu_copy = copy;
-                                menu_int = mi;
-                            },
-                        );
-                        out.play_next_clicked = menu_pn;
-                        out.enqueue_clicked = menu_enq;
-                        out.copy_url_clicked = menu_copy;
-                        if menu_int {
-                            secondary_interacted = true;
-                        }
-                    }
-
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(title)
-                                .font(theme.semibold(13.0))
-                                .color(if is_active {
-                                    active_title_col
-                                } else {
-                                    theme.on_surface
-                                }),
-                        )
-                        .truncate()
-                        .selectable(false),
-                    );
-                    let artist_resp = clickable_artist_label(ui, theme, artist, 11.5);
-                    if artist_resp.clicked() {
-                        out.artist_clicked = true;
-                        secondary_interacted = true;
-                    } else if artist_resp.hovered() || artist_resp.is_pointer_button_down_on() {
-                        secondary_interacted = true;
-                    }
-                },
+            let z = (card_look.image_zoom * 0.5 * h).clamp(0.0, 0.25);
+            let uv = Rect::from_min_max(pos2(z, z), pos2(1.0 - z, 1.0 - z));
+            paint_artwork_thumb_at(
+                ui,
+                artwork,
+                artwork_url,
+                title.chars().next(),
+                art_rect,
+                art_corner,
+                theme,
+                uv,
             );
+
+            if h > 0.004 && card_look.image_outline > 0.001 {
+                ui.painter().rect_stroke(
+                    art_rect,
+                    art_corner,
+                    Stroke::new(1.0_f32, unorm_ink(theme.is_light, card_look.image_outline * h)),
+                    StrokeKind::Inside,
+                );
+            }
+
+            if is_active {
+                ui.painter()
+                    .rect_filled(art_rect, art_corner, unorm_black(0.47));
+                let eq_rect = Rect::from_center_size(art_rect.center(), vec2(32.0, 28.0));
+                icons::paint_equalizer_bars(ui, base_id.with("eq"), eq_rect, is_playing);
+            } else if h > 0.004 {
+                ui.painter().rect_filled(
+                    art_rect,
+                    art_corner,
+                    unorm_black(card_look.image_dim * h),
+                );
+                match card_look.play_style {
+                    CardPlayStyle::BareCenter => {
+                        icons::paint_play_icon(
+                            ui.painter(),
+                            art_rect.center(),
+                            26.0,
+                            Color32::WHITE.gamma_multiply(h),
+                        );
+                    }
+                    CardPlayStyle::CircleWhiteBlack => {
+                        let fab_center =
+                            pos2(art_rect.right() - 22.0, art_rect.bottom() - 22.0);
+                        let (disc_col, icon_col) = if theme.is_light {
+                            (TEXT_LIGHT, Color32::WHITE)
+                        } else {
+                            (Color32::WHITE, Color32::BLACK)
+                        };
+                        ui.painter()
+                            .circle_filled(fab_center, 16.0, disc_col.gamma_multiply(h));
+                        icons::paint_play_icon(
+                            ui.painter(),
+                            fab_center,
+                            14.0,
+                            icon_col.gamma_multiply(h),
+                        );
+                    }
+                    CardPlayStyle::PrimaryFab => {
+                        let fab_center =
+                            pos2(art_rect.right() - 22.0, art_rect.bottom() - 22.0);
+                        ui.painter().circle_filled(
+                            fab_center,
+                            16.0,
+                            theme.primary.gamma_multiply(h),
+                        );
+                        icons::paint_play_icon(
+                            ui.painter(),
+                            fab_center,
+                            14.0,
+                            theme.on_primary.gamma_multiply(h),
+                        );
+                    }
+                }
+            }
+
+            if enable_context_menu && (pointer_in || is_row_menu_open(ui.ctx(), menu_id)) {
+                let btn_rect = Rect::from_min_size(
+                    pos2(art_rect.right() - 32.0, art_rect.top() + 6.0),
+                    vec2(26.0, 26.0),
+                );
+                ui.painter()
+                    .circle_filled(btn_rect.center(), 13.0, unorm_black(0.55));
+                let mut menu_ui = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(btn_rect)
+                        .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                );
+                let (menu_pn, menu_enq, menu_copy, _, menu_int) =
+                    render_track_context_menu_button_tinted(
+                        &mut menu_ui,
+                        theme,
+                        menu_id,
+                        true,
+                        vec2(26.0, 26.0),
+                        15.0,
+                        Some(Color32::WHITE),
+                    );
+                out.play_next_clicked = menu_pn;
+                out.enqueue_clicked = menu_enq;
+                out.copy_url_clicked = menu_copy;
+                if menu_int {
+                    secondary_interacted = true;
+                }
+            }
+
+            let meta_rect = Rect::from_min_max(
+                pos2(inner.left(), art_slot.bottom() + 6.0),
+                inner.max,
+            );
+            let mut meta_ui = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(meta_rect)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            meta_ui.spacing_mut().item_spacing.y = 3.0;
+            meta_ui.add(
+                egui::Label::new(
+                    RichText::new(title)
+                        .font(theme.semibold(13.0))
+                        .color(if is_active {
+                            active_title_col
+                        } else {
+                            theme.on_surface
+                        }),
+                )
+                .truncate()
+                .selectable(false),
+            );
+            let artist_resp = clickable_artist_label(&mut meta_ui, theme, artist, 11.5);
+            if artist_resp.clicked() {
+                out.artist_clicked = true;
+                secondary_interacted = true;
+            } else if artist_resp.hovered() || artist_resp.is_pointer_button_down_on() {
+                secondary_interacted = true;
+            }
 
             if !secondary_interacted && card_resp.clicked() {
                 out.clicked = true;
@@ -2261,5 +2305,104 @@ mod tests {
         );
         assert_eq!(format_compact_count(1_500), "1.5K");
         assert_eq!(format_compact_count(2_300_000), "2.3M");
+    }
+
+    #[test]
+    fn square_track_card_metadata_stays_locked_below_art_on_hover_with_context_menu() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::BetterYtm,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 320.0));
+
+        let rest_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        let _ = render_square_track_card_ex(
+                            ui,
+                            &theme,
+                            &mut artwork,
+                            "recent_card_lock",
+                            "Locked Title",
+                            "Locked Artist",
+                            None,
+                            false,
+                            false,
+                            true,
+                        );
+                    });
+            },
+        );
+
+        let title_y_at = |out: &egui::FullOutput| -> f32 {
+            out.shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == "Locked Title" => Some(t.pos.y),
+                    _ => None,
+                })
+                .expect("Locked Title text")
+        };
+        let rest_y = title_y_at(&rest_out);
+        assert!(rest_y >= SQUARE_CARD_ART + 6.0);
+
+        let hover_pos = pos2(70.0, 70.0);
+        let mut hover_out = egui::FullOutput::default();
+        for f in 1..=3 {
+            hover_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(f as f64 * 0.15),
+                    events: vec![egui::Event::PointerMoved(hover_pos)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            let _ = render_square_track_card_ex(
+                                ui,
+                                &theme,
+                                &mut artwork,
+                                "recent_card_lock",
+                                "Locked Title",
+                                "Locked Artist",
+                                None,
+                                false,
+                                false,
+                                true,
+                            );
+                        });
+                },
+            );
+        }
+        let hover_y = title_y_at(&hover_out);
+        assert!(
+            (hover_y - rest_y).abs() < 0.5,
+            "title Y shifted on hover: rest={rest_y}, hover={hover_y}"
+        );
+        assert!(hover_out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Circle(c) => (c.radius - 16.0).abs() < 0.2 && c.fill == Color32::WHITE,
+            _ => false,
+        }));
     }
 }

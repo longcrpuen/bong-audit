@@ -11,7 +11,7 @@ use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::arrive;
 use crate::ui::classic::icons::{self, HeartAction};
 use crate::ui::classic::preset::CardPlayStyle;
-use crate::ui::classic::theme::BongTheme;
+use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT};
 use crate::ui::classic::widgets::{
     clickable_artist_label, empty_box, format_compact_count, paint_artwork_thumb,
     paint_artwork_thumb_at, paint_avatar, render_card_shelf, render_error_banner,
@@ -396,16 +396,21 @@ fn render_top_result_section(
                         );
                     }
                     CardPlayStyle::CircleWhiteBlack => {
+                        let (disc_col, icon_col) = if theme.is_light {
+                            (TEXT_LIGHT, Color32::WHITE)
+                        } else {
+                            (Color32::WHITE, Color32::BLACK)
+                        };
                         ui.painter().circle_filled(
                             art_rect.center(),
                             17.0,
-                            Color32::WHITE.gamma_multiply(overlay_t),
+                            disc_col.gamma_multiply(overlay_t),
                         );
                         icons::paint_play_icon(
                             ui.painter(),
                             art_rect.center(),
                             15.0,
-                            Color32::BLACK.gamma_multiply(overlay_t),
+                            icon_col.gamma_multiply(overlay_t),
                         );
                     }
                     CardPlayStyle::PrimaryFab => {

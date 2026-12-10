@@ -14,9 +14,9 @@ use crate::ui::classic::icons::{self, HeartAction, VolumeIconLevel};
 use crate::ui::classic::preset::{
     BarLayout, ClassicPreset, PlayButtonStyle, ProgressPlacement, paint_frosted_glass,
 };
-use crate::ui::classic::theme::{BongTheme, ThemePreset};
+use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT, ThemePreset};
 use crate::ui::classic::widgets::paint_artwork_thumb;
-use crate::ui::color::{anim_bool_timed, unorm_ink, unorm_tint, unorm_white};
+use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_tint, unorm_white};
 use crate::ui::state::{MascotSlots, PlayerBarActions, SeekLatchState, format_duration_ms};
 
 pub const PLAYER_BAR_HEIGHT: f32 = 72.0;
@@ -239,13 +239,15 @@ fn step_seek_interaction(
     );
     let (track_rect, track_rounding) = calc_track_rect(hover_t);
 
-    let active_color = theme.classic.progress_color.unwrap_or(theme.primary);
+    let active_color = theme.progress_color();
 
     let painter = ui.painter();
     painter.rect_filled(
         track_rect,
         track_rounding,
-        if theme.classic.progress_color.is_some() && !theme.is_light {
+        if theme.is_light {
+            unorm_black(0.14)
+        } else if theme.classic.progress_color.is_some() {
             unorm_white(0.15)
         } else {
             theme.surface_container_highest
@@ -430,14 +432,24 @@ pub fn player_bar_fill(theme: &BongTheme, np_t: f32) -> Color32 {
     if theme.preset == ThemePreset::LinuxRice {
         return theme.panel_fill(theme.surface_container_low);
     }
-    if !theme.glass_on && theme.classic.bar_alpha > 0.0 {
-        return theme.classic.bar_color.unwrap_or(theme.surface_container);
+    if theme.is_light {
+        let light_base = if theme.classic.player_bar_floating {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(0xF6, 0xF4, 0xF8)
+        };
+        let a = if !theme.glass_on || theme.classic.bar_alpha >= 0.99 {
+            1.0
+        } else {
+            0.95
+        };
+        return unorm_tint(light_base, a);
     }
-    let base = theme.classic.bar_color.unwrap_or(if theme.is_light {
-        theme.surface_container_low
-    } else {
-        Color32::BLACK
-    });
+    let bar_color = theme.classic.bar_color.filter(|_| !theme.is_light);
+    if !theme.glass_on && theme.classic.bar_alpha > 0.0 {
+        return bar_color.unwrap_or(theme.surface_container);
+    }
+    let base = bar_color.unwrap_or(Color32::BLACK);
     let eff_alpha = match theme.classic.bar_alpha_np {
         Some(np_alpha) => {
             let t = np_t.clamp(0.0, 1.0);
@@ -504,7 +516,7 @@ pub fn render_player_bar(
     );
     if theme.classic.player_bar_floating {
         let [dy, blur, alpha] = theme.classic.bar_shadow.unwrap_or([6.0, 20.0, 0.36]);
-        let k = if theme.is_light { 0.35 } else { 1.0 };
+        let k = if theme.is_light { 0.42 } else { 1.0 };
         for (f, a) in [(1.0_f32, 0.55_f32), (0.45, 0.45)] {
             ui.painter().add(
                 egui::epaint::Shadow {
@@ -517,7 +529,7 @@ pub fn render_player_bar(
             );
         }
     }
-    if theme.glass_on {
+    if theme.glass_on && !theme.is_light {
         if let Some(glass) = theme.classic.bar_glass {
             let glass_op = if theme.classic.bar_alpha_np.is_some() {
                 1.0 - 0.35 * np_t.clamp(0.0, 1.0)
@@ -536,18 +548,24 @@ pub fn render_player_bar(
     ui.painter()
         .rect_filled(bar_rect, bar_rounding, player_bar_fill(theme, np_t));
     let (edge_col, no_edge) = bar_edge(theme, now_playing_open);
-    if !no_edge {
+    let draw_light_edge = theme.is_light && !(theme.classic.bar_np_no_edge && now_playing_open);
+    if !no_edge || draw_light_edge {
+        let stroke_col = if theme.is_light {
+            unorm_black(0.08)
+        } else {
+            edge_col
+        };
         if theme.classic.player_bar_floating {
             ui.painter().rect_stroke(
                 bar_rect,
                 bar_rounding,
-                Stroke::new(1.0_f32, edge_col),
+                Stroke::new(1.0_f32, stroke_col),
                 egui::StrokeKind::Inside,
             );
         } else {
             ui.painter().line_segment(
                 [bar_rect.left_top(), bar_rect.right_top()],
-                Stroke::new(1.0_f32, edge_col),
+                Stroke::new(1.0_f32, stroke_col),
             );
         }
     }
@@ -1106,7 +1124,21 @@ fn render_track_info_zone(
                     Frame::new()
                         .fill(theme.menu_fill())
                         .corner_radius(CornerRadius::same(12))
-                        .stroke(Stroke::NONE)
+                        .stroke(if theme.is_light {
+                            Stroke::new(1.0_f32, unorm_black(0.08))
+                        } else {
+                            Stroke::NONE
+                        })
+                        .shadow(if theme.is_light {
+                            egui::epaint::Shadow {
+                                offset: [0, 6],
+                                blur: 18,
+                                spread: 0,
+                                color: unorm_black(0.14),
+                            }
+                        } else {
+                            egui::epaint::Shadow::NONE
+                        })
                         .inner_margin(Margin::same(6))
                         .show(ui, |ui| {
                             ui.set_width(menu_w - 12.0);
@@ -1337,12 +1369,12 @@ fn render_transport_zone(
                 match theme.classic.play_button {
                     PlayButtonStyle::Filled => {
                         let fill = if theme.is_light {
-                            theme.on_surface
+                            TEXT_LIGHT
                         } else {
                             Color32::WHITE
                         };
                         let glyph = if theme.is_light {
-                            theme.surface
+                            Color32::WHITE
                         } else {
                             Color32::from_rgb(0x0C, 0x0A, 0x0E)
                         };
@@ -2173,6 +2205,75 @@ mod tests {
             assert_eq!(
                 has_glass_cb, expect_glass,
                 "{preset:?} player bar frosted glass callback expectation"
+            );
+        }
+    }
+
+    #[test]
+    fn light_mode_player_bar_ignores_dark_bar_color_and_disables_frosted_glass_across_all_5_presets() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let state = sample_audio_state();
+        let liked = HashSet::new();
+        let mut mascot_slots = MascotSlots::default();
+        let mut latch = SeekLatchState::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+
+        for preset in PresetId::ALL {
+            let ctx = egui::Context::default();
+            configure_vietnamese_fonts(&ctx);
+            let theme = BongTheme::from_appearance(
+                &AppearanceConfig {
+                    preset,
+                    theme_mode: crate::ui::classic::preset::ThemeMode::Light,
+                    glass_on: true,
+                    ..Default::default()
+                },
+                None,
+                Color32::WHITE,
+                true,
+            );
+            let fill = player_bar_fill(&theme, 0.0);
+            assert!(
+                crate::ui::color::relative_luminance(fill) > 0.70,
+                "{preset:?} Light Mode player bar fill {fill:?} must be bright (ignoring dark bar_color)"
+            );
+            assert!(
+                crate::ui::color::wcag_contrast(theme.on_surface, fill) >= 4.5,
+                "{preset:?} Light Mode player bar text must contrast against {fill:?}"
+            );
+
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_player_bar(
+                            ui,
+                            &theme,
+                            &state,
+                            &liked,
+                            &mut artwork,
+                            false,
+                            false,
+                            200.0,
+                            &mut mascot_slots,
+                            &mut latch,
+                        );
+                    });
+                },
+            );
+            let has_glass_cb = out.shapes.iter().any(|cs| {
+                matches!(&cs.shape, egui::Shape::Callback(cb) if cb.callback.is::<crate::ui::classic::preset::FrostedGlassRequest>())
+            });
+            assert!(
+                !has_glass_cb,
+                "{preset:?} Light Mode must not emit dark frosted glass callbacks on player bar"
             );
         }
     }
