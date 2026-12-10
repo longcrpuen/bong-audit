@@ -67,6 +67,8 @@ pub struct RowLook {
     pub current_bar_px: f32,
     pub hover_scale: f32,
     pub accent_playing_title: bool,
+    /// Black veil over a hovered row thumbnail so the white play triangle stays legible.
+    pub image_dim: f32,
 }
 
 impl RowLook {
@@ -78,6 +80,7 @@ impl RowLook {
         current_bar_px: 0.0,
         hover_scale: 1.0,
         accent_playing_title: false,
+        image_dim: 0.5,
     };
 }
 
@@ -309,6 +312,7 @@ impl PresetId {
                     current_bar_px: 0.0,
                     hover_scale: 1.0,
                     accent_playing_title: true,
+                    image_dim: 0.5,
                 },
                 card_look: CardLook {
                     image_outline: 0.15,
@@ -361,6 +365,7 @@ impl PresetId {
                 inline_progress_frac: 0.20,
                 sidebar: SidebarStyle::Solid,
                 nav_style: NavStyle::Inverse,
+                sidebar_border: 0.10,
                 nav_radius: 6,
                 cover_radius: 6,
                 card_radius: 6,
@@ -377,6 +382,7 @@ impl PresetId {
                     current_bar_px: 4.0,
                     hover_scale: 1.02,
                     accent_playing_title: false,
+                    image_dim: 0.5,
                 },
                 card_look: CardLook {
                     image_zoom: 0.04,
@@ -438,6 +444,7 @@ impl PresetId {
                 title_bold: true,
                 artist_px: 23.0,
                 card_radius: 10,
+                thumb_radius: 10,
                 cover_radius: 12,
                 row_look: RowLook {
                     hover_alpha: 0.09,
@@ -446,6 +453,7 @@ impl PresetId {
                 card_look: CardLook {
                     hover_scale: 1.03,
                     hover_shadow: Some([6.0, 16.0, 0.30]),
+                    image_dim: 0.50,
                     hover_bg_alpha: 0.0,
                     play_style: CardPlayStyle::BareCenter,
                     ..CardLook::BASE
@@ -483,7 +491,7 @@ impl PresetId {
                 bar_radius: 20,
                 bar_margin: [16.0, 5.0],
                 bar_shadow: Some([12.0, 40.0, 0.45]),
-                page_bg: PageBg::Same,
+                page_bg: PageBg::Static,
                 bg_saturation: 1.4,
                 page_saturation: Some(0.85),
                 page_cover_alpha: 0.38,
@@ -511,6 +519,9 @@ impl PresetId {
                 play_button: PlayButtonStyle::Bare,
                 disc_secs: Some(10.0),
                 sidebar: SidebarStyle::Glass,
+                sidebar_alpha: Some(0.55),
+                search_alpha: Some(0.55),
+                search_border_alpha: 0.08,
                 cover_radius: 20,
                 row_look: RowLook {
                     hover_alpha: 0.08,
@@ -538,12 +549,12 @@ impl PresetId {
                 page_bg: PageBg::Solid,
                 top_bar_solid: true,
                 search_alpha: Some(0.06),
-                search_border_alpha: 0.10,
-                search_radius: 6,
+                search_border_alpha: 0.07,
+                search_radius: 16,
                 title_px: 28.0,
                 artist_px: 14.0,
                 bar_height: 80.0,
-                bar_alpha: 1.0,
+                bar_alpha: 0.0,
                 bar_border: true,
                 sidebar: SidebarStyle::Transparent,
                 nav_style: NavStyle::LeftBar,
@@ -562,13 +573,14 @@ impl PresetId {
                     current_bar_px: 3.0,
                     hover_scale: 1.0,
                     accent_playing_title: false,
+                    image_dim: 0.5,
                 },
                 nav_item: NavItemLook {
                     hover_alpha: 0.06,
                     slide_px: 0.0,
                 },
-                card_fill: 0.04,
-                card_stroke: 0.06,
+                card_fill: 0.05,
+                card_stroke: 0.07,
                 card_look: CardLook {
                     hover_bg_alpha: 0.06,
                     ..CardLook::BASE
@@ -724,6 +736,8 @@ pub struct ClassicPreset {
     pub accent_toggles: bool,
     pub sidebar: SidebarStyle,
     pub nav_style: NavStyle,
+    /// Alpha of the 1px ink divider on the sidebar's right edge (`0.0` = none).
+    pub sidebar_border: f32,
     pub nav_radius: u8,
     pub accent_controls_default: bool,
     pub disc_secs: Option<f32>,
@@ -846,6 +860,7 @@ impl ClassicPreset {
             accent_toggles: false,
             sidebar: SidebarStyle::Glass,
             nav_style: NavStyle::Pill,
+            sidebar_border: 0.0,
             nav_radius: 10,
             accent_controls_default: false,
             disc_secs: None,
@@ -1278,9 +1293,9 @@ mod tests {
         assert_eq!(fluent.nav_style, NavStyle::LeftBar);
         assert!(fluent.top_bar_solid);
         assert_eq!(fluent.search_alpha, Some(0.06));
-        assert_eq!(fluent.search_border_alpha, 0.10);
-        assert_eq!(fluent.search_radius, 6);
-        assert_eq!(fluent.bar_alpha, 1.0);
+        assert_eq!(fluent.search_border_alpha, 0.07);
+        assert_eq!(fluent.search_radius, 16);
+        assert_eq!(fluent.bar_alpha, 0.0);
         assert!(fluent.top_bar_glass.is_none());
         assert!(fluent.bar_glass.is_none());
         assert_eq!(fluent.row_look.current_bar_px, 3.0);
@@ -1329,6 +1344,37 @@ mod tests {
         assert_eq!(parse("spicy-for-ytm"), PresetId::Spicy);
         for s in ["clarity-theme", "modern-player"] {
             assert_eq!(parse(s), PresetId::Clarity, "{s}");
+        }
+    }
+
+    #[test]
+    fn pass_2c_spicy_clarity_fluent_tokens_and_sidebar_border_and_row_image_dim() {
+        let spicy = PresetId::Spicy.spec();
+        assert_eq!((spicy.card_radius, spicy.thumb_radius), (10, 10));
+        assert_eq!(spicy.card_look.image_dim, 0.50);
+        assert_eq!(spicy.card_look.hover_scale, 1.03);
+        assert_eq!((spicy.card_fill, spicy.card_stroke), (0.0, 0.0));
+        assert_eq!(spicy.sidebar_alpha, Some(0.35));
+
+        let clarity = PresetId::Clarity.spec();
+        assert_eq!(clarity.page_bg, PageBg::Static);
+        assert_eq!(clarity.sidebar_alpha, Some(0.55));
+        assert_eq!(clarity.search_alpha, Some(0.55));
+        assert_eq!(clarity.search_border_alpha, 0.08);
+        assert_eq!((clarity.bar_height, clarity.bar_radius, clarity.bar_alpha), (92.0, 20, 0.86));
+        assert_eq!((clarity.card_fill, clarity.card_stroke), (0.0, 0.0));
+
+        let fluent = PresetId::Fluent.spec();
+        assert_eq!((fluent.card_fill, fluent.card_stroke), (0.05, 0.07));
+        assert_eq!(fluent.thumb_radius, 4);
+        for id in PresetId::ALL {
+            let s = id.spec();
+            assert_eq!(s.row_look.image_dim, 0.5, "{id:?}");
+            let want = if id == PresetId::BetterYtm { 0.10 } else { 0.0 };
+            assert_eq!(s.sidebar_border, want, "{id:?}");
+            if id != PresetId::Fluent {
+                assert_eq!((s.card_fill, s.card_stroke), (0.0, 0.0), "{id:?}");
+            }
         }
     }
 

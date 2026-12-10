@@ -614,6 +614,7 @@ pub fn skeleton_shown(ctx: &egui::Context) -> bool {
 }
 
 /// Paints `ytm-rs` 1:1 row thumbnail overlay.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_row_thumb_overlay(
     ui: &Ui,
     eq_id: Id,
@@ -622,13 +623,14 @@ pub(crate) fn paint_row_thumb_overlay(
     is_active: bool,
     is_playing: bool,
     hovered: bool,
+    hover_dim: f32,
 ) {
     let opacity = ui.opacity();
     if is_active {
         ui.painter().rect_filled(
             art_rect,
             rounding,
-            Color32::from_rgba_unmultiplied(0, 0, 0, 115).gamma_multiply(opacity),
+            unorm_black(0.45).gamma_multiply(opacity),
         );
         let eq_rect = art_rect.shrink(10.0);
         if ui.is_rect_visible(eq_rect) && opacity > 0.001 {
@@ -639,13 +641,13 @@ pub(crate) fn paint_row_thumb_overlay(
         ui.painter().rect_filled(
             art_rect,
             rounding,
-            Color32::from_rgba_unmultiplied(0, 0, 0, 128).gamma_multiply(opacity),
+            unorm_black(hover_dim).gamma_multiply(opacity),
         );
-        icons::paint_play_icon(
+        icons::paint_play_triangle(
             ui.painter(),
             art_rect.center(),
-            13.0,
-            Color32::WHITE.gamma_multiply(opacity),
+            7.0,
+            unorm_white(1.0).gamma_multiply(opacity),
         );
     }
 }
@@ -764,6 +766,7 @@ fn render_track_row_core(
         is_active,
         is_playing,
         pointer_in,
+        look.image_dim,
     );
 
     let right_controls_w = if show_duration { 118.0 } else { 66.0 };
@@ -2808,6 +2811,7 @@ mod tests {
                         true,
                         true,
                         false,
+                        0.5,
                     );
                 });
             },
@@ -2840,6 +2844,7 @@ mod tests {
                             true,
                             true,
                             false,
+                            0.5,
                         );
                     });
                 },

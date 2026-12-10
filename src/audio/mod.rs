@@ -369,6 +369,19 @@ impl EngineMutableState {
         self.next_generation
     }
 
+    /// `Some(track)` while the Player Bar shows a startup-restored track that never started playback
+    /// (generation 0, no pending/active load): Play must resolve + start it instead of unpausing.
+    fn idle_restored_track(&self) -> Option<Track> {
+        if self.snapshot.generation_id == 0
+            && self.pending_load.is_none()
+            && self.active_load.is_none()
+        {
+            self.snapshot.active_track.clone()
+        } else {
+            None
+        }
+    }
+
     fn cancel_prefetch(&mut self) {
         if let Some(pf) = self.prefetched_next.take() {
             if let Ok(mut guard) = pf.lock() {
@@ -1033,11 +1046,36 @@ impl AudioEngine {
             if st.snapshot.active_track.is_none() {
                 return;
             }
+            if let Some(track) = st.idle_restored_track() {
+                drop(st);
+                self.play_track_now(track);
+                return;
+            }
             st.desired_paused = !st.desired_paused;
             st.snapshot.is_playing = !st.desired_paused;
             st.desired_paused
         };
         send_mixer_cmd(&self.inner.cmd_tx, MixerCmd::SetPaused(new_paused));
+    }
+
+    /// Hydrates the Player Bar with `track` in paused idle-ready mode. No stream resolve, decode or
+    /// audio output happens until the user presses Play (`toggle_pause` / `set_paused(false)`).
+    pub fn restore_idle_track(&self, track: Track) {
+        let Ok(mut st) = self.inner.state.lock() else {
+            return;
+        };
+        if st.snapshot.active_track.is_some() || st.snapshot.generation_id != 0 {
+            return;
+        }
+        st.desired_paused = true;
+        st.snapshot.duration_ms = track.duration_ms;
+        st.snapshot.position_ms = 0;
+        st.snapshot.is_playing = false;
+        st.snapshot.queue = vec![track.clone()];
+        st.snapshot.queue_index = Some(0);
+        st.snapshot.active_track = Some(track);
+        drop(st);
+        notify_ui(&self.inner);
     }
 
     /// Explicitly pauses (`true`) or resumes (`false`) playback with a smooth cosine fade.
@@ -1046,6 +1084,13 @@ impl AudioEngine {
             let Ok(mut st) = self.inner.state.lock() else {
                 return;
             };
+            if !paused {
+                if let Some(track) = st.idle_restored_track() {
+                    drop(st);
+                    self.play_track_now(track);
+                    return;
+                }
+            }
             if st.snapshot.active_track.is_none() || st.desired_paused == paused {
                 return;
             }
@@ -1064,6 +1109,9 @@ impl AudioEngine {
             let Ok(st) = self.inner.state.lock() else {
                 return;
             };
+            if st.idle_restored_track().is_some() {
+                return;
+            }
             st.snapshot.active_track.clone().map(|t| {
                 let clamped = if t.duration_ms > 0 {
                     target_ms.min(t.duration_ms)
@@ -2572,6 +2620,49 @@ mod tests {
             wav.extend_from_slice(&pcm);
         }
         wav
+    }
+
+    #[test]
+    fn restored_idle_track_stays_silent_until_play_then_starts_playback() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+        rt.block_on(async {
+            let db = Db::open_in_memory().expect("in-memory db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed client_id");
+            let sc = ScClient::new(db.clone()).expect("sc client");
+            let engine =
+                AudioEngine::new_headless_for_test(sc, db, tokio::runtime::Handle::current(), 48_000);
+            let track = Track {
+                id: 42,
+                title: "Last Played".into(),
+                artist: "Bông".into(),
+                duration_ms: 180_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: "https://soundcloud.com/bong/last".into(),
+                transcodings: vec![],
+            };
+            engine.restore_idle_track(track);
+
+            let snap = engine.snapshot();
+            assert_eq!(snap.active_track.as_ref().map(|t| t.id), Some(42));
+            assert_eq!(snap.duration_ms, 180_000);
+            assert!(!snap.is_playing && !snap.is_buffering);
+            assert_eq!((snap.generation_id, snap.active_voices), (0, 0));
+
+            engine.seek(60_000);
+            assert_eq!(engine.snapshot().generation_id, 0, "seek must not load audio while idle");
+
+            engine.toggle_pause();
+            let snap = engine.snapshot();
+            assert!(snap.generation_id >= 1, "Play must start normal playback, not unpause");
+            assert!(snap.is_playing);
+            assert_eq!(snap.position_ms, 0);
+        });
     }
 
     #[test]

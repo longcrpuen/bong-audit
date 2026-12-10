@@ -207,6 +207,10 @@ impl BongApp {
         let liked_tracks = db.list_liked_tracks().unwrap_or_default();
         let liked_ids = liked_tracks.iter().map(|t| t.id).collect();
         let history = db.list_play_history(50).unwrap_or_default();
+        // Lazy restore: metadata only; audio starts when the user presses Play.
+        if let Some(last) = history.first() {
+            engine.restore_idle_track(last.to_track());
+        }
         let shell = UiShell::Classic(ClassicShell::new(config_path));
         let theme_preset = ThemePreset::BongWarm;
         let wallpaper_path = None;

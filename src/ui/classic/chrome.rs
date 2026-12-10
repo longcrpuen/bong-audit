@@ -936,6 +936,20 @@ pub(crate) fn render_nav_rail_measured(
             );
             geom.rail_rect = panel_full_rect;
 
+            if theme.classic.sidebar_border > 0.0 {
+                let edge_x = panel_full_rect.right().min(ctx.screen_rect().right()) - 0.5;
+                ui.painter().line_segment(
+                    [
+                        pos2(edge_x, panel_full_rect.top()),
+                        pos2(edge_x, panel_full_rect.bottom()),
+                    ],
+                    Stroke::new(
+                        1.0_f32,
+                        unorm_ink(theme.is_light, theme.classic.sidebar_border),
+                    ),
+                );
+            }
+
             if theme.classic.sidebar == SidebarStyle::Transparent {
                 let hairline = if theme.is_light {
                     unorm_black(0.06)
@@ -1113,10 +1127,11 @@ fn render_nav_item_row(
                 ui.painter().rect_filled(row_rect, radius, ink_fill);
             }
             NavStyle::LeftBar => {
+                let sel = if theme.is_light { 0.12 } else { 0.06 };
                 ui.painter()
-                    .rect_filled(row_rect, radius, unorm_ink(theme.is_light, 0.075));
+                    .rect_filled(row_rect, radius, unorm_ink(theme.is_light, sel));
                 let bar = Rect::from_center_size(
-                    pos2(row_rect.left() + 2.5, row_rect.center().y),
+                    pos2(row_rect.left() + 2.0, row_rect.center().y),
                     vec2(3.0, 16.0),
                 );
                 ui.painter()
@@ -1637,7 +1652,7 @@ mod tests {
             Color32::WHITE,
             false,
         );
-        assert_eq!(sidebar_fill(&clarity), unorm_black(0.28));
+        assert_eq!(sidebar_fill(&clarity), unorm_black(0.55));
         assert_eq!(central_fill(&clarity), Color32::TRANSPARENT);
         let amr = BongTheme::from_appearance(
             &crate::ui::classic::preset::AppearanceConfig {

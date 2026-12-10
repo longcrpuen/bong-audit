@@ -28,7 +28,9 @@ const QUEUE_DRAWER_ANIM_SECS: f32 = 0.30;
 pub(crate) const QUEUE_DISSOLVE_H: f32 = 40.0;
 
 pub(crate) fn queue_uses_bottom_fade(theme: &BongTheme) -> bool {
-    theme.classic.player_bar_floating || theme.classic.bar_alpha < 0.99
+    // A fully transparent docked bar (Fluent) paints nothing, so there is no slab to dissolve into.
+    theme.classic.player_bar_floating
+        || (theme.classic.bar_alpha > 0.0 && theme.classic.bar_alpha < 0.99)
 }
 
 pub(crate) fn queue_footer_top(screen: Rect, theme: &BongTheme) -> f32 {
@@ -782,6 +784,7 @@ pub(crate) fn render_queue_track_row(
         is_current,
         is_playing,
         pointer_in,
+        theme.classic.row_look.image_dim,
     );
 
     let slot_w = if pointer_in {
