@@ -10,6 +10,8 @@ use crate::ui::fonts::{FontChoice, FontWeight, UiFontFamily};
 pub const YTM_IDLE_ACCENT: Color32 = Color32::from_rgb(0xFF, 0x30, 0x48);
 pub const FLUENT_FALLBACK_ACCENT: Color32 = Color32::from_rgb(0x60, 0xCD, 0xFF);
 pub const QUEUE_DRAWER_DEFAULT_W: f32 = 340.0;
+/// Background / cover-sync crossfade (smooth cubic ease-in-out) shared by every preset.
+pub const BACKDROP_CROSSFADE_SECS: f32 = 1.5;
 pub const QUEUE_DRAWER_MIN_W: f32 = 260.0;
 pub const QUEUE_DRAWER_MAX_W: f32 = 520.0;
 
@@ -330,7 +332,7 @@ impl PresetId {
                     thumb_radius: 5,
                     ..QueueLook::BASE
                 },
-                crossfade_secs: 1.0,
+                crossfade_secs: BACKDROP_CROSSFADE_SECS,
                 font: UiFontFamily::Inter,
                 ..ClassicPreset::base(Self::AppleMusicRefine)
             },
@@ -408,7 +410,7 @@ impl PresetId {
                     side_pad: 12.0,
                     surface_alpha: 0.86,
                 },
-                crossfade_secs: 0.85,
+                crossfade_secs: BACKDROP_CROSSFADE_SECS,
                 font: UiFontFamily::Inter,
                 ..ClassicPreset::base(Self::BetterYtm)
             },
@@ -482,7 +484,7 @@ impl PresetId {
                     surface_alpha: 0.0,
                     ..QueueLook::BASE
                 },
-                crossfade_secs: 1.1,
+                crossfade_secs: BACKDROP_CROSSFADE_SECS,
                 font: UiFontFamily::Inter,
                 ..ClassicPreset::base(Self::Spicy)
             },
@@ -540,7 +542,7 @@ impl PresetId {
                     volume_on_hover: true,
                     ..ControlsLook::BASE
                 },
-                crossfade_secs: 0.95,
+                crossfade_secs: BACKDROP_CROSSFADE_SECS,
                 font: UiFontFamily::Inter,
                 ..ClassicPreset::base(Self::Clarity)
             },
@@ -593,7 +595,7 @@ impl PresetId {
                     hover_bg_alpha: 0.06,
                     ..CardLook::BASE
                 },
-                crossfade_secs: 0.85,
+                crossfade_secs: BACKDROP_CROSSFADE_SECS,
                 font: UiFontFamily::SegoeUi,
                 ..ClassicPreset::base(Self::Fluent)
             },
@@ -854,7 +856,7 @@ impl ClassicPreset {
             cover_play_px: 84.0,
             cover_play_bare: false,
             cover_hover_dim: 0.42,
-            crossfade_secs: 0.95,
+            crossfade_secs: BACKDROP_CROSSFADE_SECS,
             title_align: TitleAlign::Left,
             title_px: 26.0,
             title_bold: false,
@@ -1162,7 +1164,7 @@ mod tests {
             let spec = id.spec();
             assert_eq!(spec.id, id);
             assert!(spec.nav_radius <= 10);
-            assert!((0.8..=1.2).contains(&spec.crossfade_secs));
+            assert_eq!(spec.crossfade_secs, 1.5);
             assert_eq!(spec.scrollbar_width, 11.0);
         }
 

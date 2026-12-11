@@ -34,7 +34,7 @@ use crate::ui::window_frame::handle_drag_response;
 
 pub const NOW_PLAYING_ANIM_SECS: f32 = 0.4;
 pub const NOW_PLAYING_PANEL_ANIM_SECS: f32 = 0.6;
-pub const NOW_PLAYING_CROSSFADE_SECS: f32 = 0.55;
+pub const NOW_PLAYING_CROSSFADE_SECS: f32 = crate::ui::classic::preset::BACKDROP_CROSSFADE_SECS;
 const NOW_PLAYING_TOP_STRIP_H: f32 = 44.0;
 const NP_CONTENT_INSET_X: f32 = 36.0;
 const NP_COL_GAP: f32 = 28.0;
@@ -222,6 +222,21 @@ pub struct NowPlayingStep {
     pub accent: Color32,
     pub accent_blend: f32,
     pub accent_animating: bool,
+    /// Delayed `0..1` ramp for the top-left collapse button and top-right items.
+    pub ctrl_alpha: f32,
+}
+
+/// Fraction of the slide before the Now Playing top controls start fading in.
+const CTRL_FADE_START: f32 = 0.35;
+
+/// Delayed fade of Now Playing's top controls: `0` until `np_t = 0.35`, `1` at `np_t = 1`.
+pub fn np_ctrl_alpha(np_t: f32) -> f32 {
+    ((np_t - CTRL_FADE_START) / (1.0 - CTRL_FADE_START)).clamp(0.0, 1.0)
+}
+
+/// The sheet fully hides the page only once the slide has finished (`ytm-rs`: `np >= 1.0`).
+pub fn np_covers_page(np_t: f32) -> bool {
+    np_t >= 1.0
 }
 
 /// Steps Now Playing slide + accent crossfade BEFORE Search Bar visibility is decided (Bug 1 fix).
@@ -276,6 +291,7 @@ pub fn step_now_playing_state(
         accent,
         accent_blend,
         accent_animating,
+        ctrl_alpha: np_ctrl_alpha(slide_t),
     }
 }
 
@@ -457,27 +473,33 @@ pub fn render_now_playing_sheet(
                     close_hovered,
                     theme.scaled_anim_secs(0.15),
                 );
-                painter.circle_filled(
+                let mut cp = painter.clone();
+                cp.set_opacity(step.ctrl_alpha);
+                cp.circle_filled(
                     close_center,
                     17.0,
                     unorm_ink(theme.is_light, 0.06 + 0.09 * h),
                 );
                 icons::paint_chevron_up_down_icon(
-                    painter,
+                    &cp,
                     close_center,
                     16.0,
                     true,
                     lerp_color(theme.on_surface_variant, theme.on_surface, h),
                 );
-                if close_resp.on_hover_text("Thu gọn (Esc)").clicked() {
+                if close_resp.on_hover_text("Thu gọn (Esc)").clicked() && step.ctrl_alpha >= 0.5 {
                     close_requested = true;
                 }
                 close_rect.right() + 10.0
             } else {
-                let notch_painter = ctx.layer_painter(egui::LayerId::new(
-                    Order::Foreground,
-                    Id::new("bong_np_start_notch_gfx"),
-                ));
+                let notch_painter = {
+                    let mut p = ctx.layer_painter(egui::LayerId::new(
+                        Order::Foreground,
+                        Id::new("bong_np_start_notch_gfx"),
+                    ));
+                    p.set_opacity(step.ctrl_alpha);
+                    p
+                };
                 let notch_body = paint_start_notch(
                     &notch_painter,
                     pos2(screen.left(), screen.top()),
@@ -511,7 +533,7 @@ pub fn render_now_playing_sheet(
                     true,
                     lerp_color(theme.on_surface_variant, Color32::WHITE, h),
                 );
-                if close_resp.on_hover_text("Thu gọn (Esc)").clicked() {
+                if close_resp.on_hover_text("Thu gọn (Esc)").clicked() && step.ctrl_alpha >= 0.5 {
                     close_requested = true;
                 }
                 notch_body.right() + 8.0
@@ -530,6 +552,7 @@ pub fn render_now_playing_sheet(
                 drag_left,
                 np_tab,
                 window_fullscreen,
+                step.ctrl_alpha,
                 win_actions,
             );
             pill_animating = p_anim;
@@ -749,6 +772,7 @@ fn render_np_top_right_pill(
     drag_left: f32,
     np_tab: &mut NpTab,
     window_fullscreen: bool,
+    ctrl_alpha: f32,
     win_actions: &mut WindowActions,
 ) -> (f32, bool) {
     let in_notch = !theme.classic_titlebar;
@@ -781,8 +805,8 @@ fn render_np_top_right_pill(
     let mut items_ui = ui.new_child(builder);
     if in_notch {
         items_ui.set_clip_rect(screen);
-        items_ui.set_opacity(1.0);
     }
+    items_ui.set_opacity(ctrl_alpha);
     let ui = &mut items_ui;
     let near = |ui: &egui::Ui, r: Rect| {
         ui.ctx()
@@ -1797,6 +1821,16 @@ pub fn now_playing_wash_mesh(rect: Rect, accent: Color32) -> Mesh {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ctrl_alpha_ramps_late_and_page_covered_only_at_one() {
+        assert_eq!(np_ctrl_alpha(0.0), 0.0);
+        assert_eq!(np_ctrl_alpha(0.35), 0.0);
+        assert!((np_ctrl_alpha(0.675) - 0.5).abs() < 1e-5);
+        assert_eq!(np_ctrl_alpha(1.0), 1.0);
+        assert!(!np_covers_page(0.999) && np_covers_page(1.0));
+        assert_eq!(NOW_PLAYING_CROSSFADE_SECS, 1.5);
+    }
+
     use bong::models::{CrossfadeStyle, RepeatMode, Track};
 
     use super::*;

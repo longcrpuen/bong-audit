@@ -123,6 +123,15 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
+pub fn ease_in_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
 /// `ytm-rs` `anim_bool_timed` parity: egui's linear bool animation remapped through cubic ease-out.
 pub fn anim_bool_timed(ctx: &egui::Context, id: egui::Id, value: bool, secs: f32) -> f32 {
     ease_out_cubic(ctx.animate_bool_with_time(id, value, secs))

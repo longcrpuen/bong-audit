@@ -28,7 +28,7 @@ use crate::ui::classic::chrome::{
     paint_page_top_fade, render_floating_search_header, render_nav_rail, render_window_controls,
 };
 use crate::ui::classic::now_playing::{
-    NowPlayingTransition, NpTab, render_now_playing_sheet, step_now_playing_state,
+    NowPlayingTransition, NpTab, np_covers_page, render_now_playing_sheet, step_now_playing_state,
 };
 use crate::ui::classic::pages::{
     artist::render_artist_view, explore::render_explore_view, home::render_home_view,
@@ -370,7 +370,7 @@ impl ClassicShell {
             ctx.data_mut(|d| d.insert_temp(id, next));
         }
 
-        let np_opaque_fullscreen = np_step.sheet_visible && np_step.slide_t >= 0.999;
+        let np_opaque_fullscreen = np_step.sheet_visible && np_covers_page(np_step.slide_t);
 
         let mut page_bd_animating = false;
         if !np_opaque_fullscreen && input.theme_preset != ThemePreset::LinuxRice {
@@ -654,9 +654,10 @@ impl ClassicShell {
         };
 
         // Bug 1 fix: ONLY gate Search Header on `!np_step.sheet_visible` — NEVER on `accent_blend < 1.0`.
-        self.last_search_header_visible = !np_step.sheet_visible;
+        // Header stays under the sliding sheet until it fully covers the page (no frame-1 cut).
+        self.last_search_header_visible = !np_opaque_fullscreen;
         let mut header_reload_clicked = false;
-        let debounce_repaint = if !np_step.sheet_visible {
+        let debounce_repaint = if !np_opaque_fullscreen {
             let (search_action, reload_clicked, debounce_repaint) = render_floating_search_header(
                 ctx,
                 &self.theme,
@@ -711,7 +712,13 @@ impl ClassicShell {
         } else {
             self.theme
         };
-        render_window_controls(ctx, &win_ctrl_theme, input.window_maximized, &mut out.win_actions);
+        render_window_controls(
+            ctx,
+            &win_ctrl_theme,
+            input.window_maximized,
+            1.0 - np_step.ctrl_alpha,
+            &mut out.win_actions,
+        );
         icons::render_unlike_hold_hint(ctx, &self.theme);
         handle_edge_resize_hit_targets(ctx, input.window_maximized, &mut out.win_actions);
 

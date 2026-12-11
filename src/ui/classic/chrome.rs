@@ -466,6 +466,7 @@ pub fn render_window_controls(
     ctx: &egui::Context,
     theme: &BongTheme,
     window_maximized: bool,
+    shell_alpha: f32,
     actions: &mut WindowActions,
 ) {
     let screen = ctx.screen_rect();
@@ -538,8 +539,10 @@ pub fn render_window_controls(
                     mid_y - 7.0..=mid_y + 7.0,
                     Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.18)),
                 );
-                if page_items.is_none() {
-                    paint_avatar_slot(ui, &notch_gfx_painter, theme, screen);
+                if page_items.is_none() || shell_alpha < 1.0 {
+                    let mut avatar_painter = notch_gfx_painter.clone();
+                    avatar_painter.set_opacity(shell_alpha);
+                    paint_avatar_slot(ui, &avatar_painter, theme, screen);
                 }
 
                 let buttons_left = notch_body.right() - NOTCH_PAD_EDGE - NOTCH_BUTTONS_W;
@@ -1428,21 +1431,27 @@ pub(crate) fn paint_drift_glows(
     }
 }
 
-/// Light Mode white wash alpha over the full-brightness cover (`ytm-rs` `shell.rs:272-274`).
-pub const LIGHT_WASH_ALPHA: f32 = 240.0 / 255.0;
+/// Light Mode on a cover preset ignores the cover image entirely (SoundCloud art is often dark or
+/// muddy): a `#FAFAFC` canvas with a faint OKLCH tint of the cover that fades toward it.
+pub(crate) fn light_clean_backdrop(theme: &BongTheme, wants_cover: bool) -> bool {
+    theme.is_light && wants_cover
+}
 
-/// `(scrim, cover_alpha, base_surface)` for the page backdrop. Light Mode on a cover preset paints
-/// the cover at full brightness under a clean white wash on `BG_LIGHT`; Dark Mode is unchanged.
-pub(crate) fn page_wash_params(
-    theme: &BongTheme,
-    wants_cover: bool,
-    base_surface: Color32,
-) -> (Color32, f32, Color32) {
-    if theme.is_light && wants_cover {
-        (unorm_white(LIGHT_WASH_ALPHA), 1.0, crate::ui::artwork::BG_LIGHT)
-    } else {
-        (backdrop_scrim(theme, theme.classic.page_dim), theme.classic.page_cover_alpha, base_surface)
+/// Diagonal 2-stop overlay: transparent (the tinted surface shows) -> opaque `#FAFAFC`.
+pub(crate) fn light_gradient_mesh(rect: Rect) -> Mesh {
+    let mut mesh = Mesh::default();
+    let a = |t: f32| unorm_tint(crate::ui::artwork::LIGHT_BASE, t);
+    for (p, t) in [
+        (rect.left_top(), 0.0),
+        (rect.right_top(), 0.5),
+        (rect.right_bottom(), 1.0),
+        (rect.left_bottom(), 0.5),
+    ] {
+        mesh.colored_vertex(p, a(t));
     }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    mesh
 }
 
 /// Paints the flat preset surface, or the dual-texture `32x32` blurred cover backdrop (`page_bg` policy)
@@ -1470,7 +1479,14 @@ pub fn paint_ambient_backdrop_ex(
         theme.surface
     };
     let wants_cover = theme.classic.cover_on_pages(theme.flat_bg);
-    let (scrim, cover_alpha, base_surface) = page_wash_params(theme, wants_cover, base_surface);
+    let light_clean = light_clean_backdrop(theme, wants_cover);
+    let scrim = backdrop_scrim(theme, theme.classic.page_dim);
+    let cover_alpha = theme.classic.page_cover_alpha;
+    let base_surface = if light_clean {
+        crate::ui::artwork::light_tint_for_accent(raw_cover_accent)
+    } else {
+        base_surface
+    };
     let crossfade_secs = theme.scaled_anim_secs(theme.classic.crossfade_secs);
     page_backdrop.set_contrast(theme.classic.page_contrast);
     let static_dark = matches!(theme.classic.page_bg, PageBg::Static) && !theme.is_light;
@@ -1478,7 +1494,7 @@ pub fn paint_ambient_backdrop_ex(
     let frame: BackdropFrame = page_backdrop.step(
         ctx,
         theme.classic.id,
-        wants_cover,
+        wants_cover && !light_clean,
         cover_url,
         small,
         raw_cover_accent,
@@ -1502,6 +1518,11 @@ pub fn paint_ambient_backdrop_ex(
         theme.classic.page_scale,
     );
     paint_backdrop_frame(&painter, screen, frame, uv);
+
+    if light_clean {
+        painter.add(egui::Shape::mesh(light_gradient_mesh(screen)));
+        return frame.animating;
+    }
 
     if wants_cover && frame.cur.tex.is_some() {
         if drifting && theme.classic.page_drift_glows {
@@ -1544,10 +1565,9 @@ pub fn resize_dir_smoke(_dir: ResizeDirection) {}
 #[cfg(test)]
 mod tests {
     #[test]
-    fn light_wash_keeps_pitch_black_cover_off_white() {
-        // UNORM composite of full-brightness black cover under a white wash on BG_LIGHT.
-        let luma = LIGHT_WASH_ALPHA;
-        assert!(luma >= 0.91, "wash floor {luma}");
+    fn light_base_is_bright_even_for_pitch_black_cover() {
+        let t = crate::ui::artwork::light_tint_for_accent(Some(Color32::BLACK));
+        assert!(t.r() >= 240 && t.g() >= 240 && t.b() >= 240, "{t:?}");
     }
     #[test]
     fn unified_notch_body_grows_with_items_and_stays_pinned_right() {
@@ -1675,9 +1695,8 @@ mod tests {
     }
 
     #[test]
-    fn light_mode_wash_is_full_cover_under_240_255_white_on_bg_light() {
+    fn light_clean_backdrop_ignores_cover_and_keeps_solid_presets_solid() {
         use crate::ui::classic::preset::{AppearanceConfig, PresetId, ThemeMode};
-        assert_eq!(LIGHT_WASH_ALPHA, 240.0 / 255.0);
         for id in PresetId::ALL {
             let mk = |mode| {
                 BongTheme::from_appearance(
@@ -1689,15 +1708,12 @@ mod tests {
             };
             let (light, dark) = (mk(ThemeMode::Light), mk(ThemeMode::Dark));
             let wants = light.classic.cover_on_pages(false);
-            let (scrim, alpha, base) = page_wash_params(&light, wants, light.surface);
-            if wants {
-                assert_eq!((scrim, alpha, base), (unorm_white(LIGHT_WASH_ALPHA), 1.0, Color32::from_rgb(246, 244, 248)), "{id:?}");
-            } else {
-                assert_eq!(base, light.surface, "{id:?} solid stays solid");
-            }
-            let (_, d_alpha, d_base) = page_wash_params(&dark, wants, dark.surface);
-            assert_eq!((d_alpha, d_base), (dark.classic.page_cover_alpha, dark.surface));
+            assert_eq!(light_clean_backdrop(&light, wants), wants, "{id:?}");
+            assert!(!light_clean_backdrop(&dark, wants), "{id:?} dark keeps Kawarp");
         }
+        let m = light_gradient_mesh(Rect::from_min_size(Pos2::ZERO, vec2(10.0, 10.0)));
+        assert_eq!(m.vertices[0].color, Color32::TRANSPARENT);
+        assert_eq!(m.vertices[2].color, unorm_tint(crate::ui::artwork::LIGHT_BASE, 1.0));
     }
 
     #[test]
@@ -1742,7 +1758,7 @@ mod tests {
                     false,
                     &mut actions,
                 );
-                render_window_controls(ctx, &theme, false, &mut actions);
+                render_window_controls(ctx, &theme, false, 1.0, &mut actions);
                 handle_edge_resize_hit_targets(ctx, false, &mut actions);
             },
         );
@@ -1783,7 +1799,7 @@ mod tests {
                     false,
                     &mut actions,
                 );
-                render_window_controls(ctx, &theme, false, &mut actions);
+                render_window_controls(ctx, &theme, false, 1.0, &mut actions);
                 handle_edge_resize_hit_targets(ctx, false, &mut actions);
             },
         );

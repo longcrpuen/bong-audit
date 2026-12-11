@@ -47,3 +47,10 @@
   - R4: `LIGHT_WASH_ALPHA` 212/255 -> 240/255 (black cover -> luma 0.94).
   - R5: `bar_shadow` default `[0,24,0.45]` (AMR `[10,40,0.5]`, Clarity `[12,40,0.45]`); light-mode shadow strength 0.42 -> 0.75.
   - Not verified: visual check in the running app (slide-up layering behind bar, light page tone); `/ponytail-review` not run formally; `soften` extra blur passes skipped.
+
+- **Wave 4B Step 2D-fix2 (slow load root cause, smooth NP open, 1.5s crossfade, bright Light Mode):** commit in `git log`. Tests: **185** (63 lib + 122 bin); clippy `-D warnings` clean; release `bong.exe` = `11.28 MiB` (`11,827,712` B).
+  - R1: root cause = `ScClient::send_get` (`sc_api/mod.rs`) had only a connect timeout, so a stalled API/`client_id`-scrape/transcoding GET hung playback or Related indefinitely; added a 12s whole-request `REQUEST_TIMEOUT` (audio streams use their own requests, unaffected). Playback already never waited on related/history. `related` now prefetches in the background for the playing track (`related_fetch_target`, `app.rs`) with the existing 16-entry cache + in-flight dedup, so the Related tab is instant.
+  - R2: header/page stay rendered until `np_covers_page(np_t >= 1.0)`; NP collapse button + top-right items fade with `np_ctrl_alpha` (0 until 0.35, 1 at 1.0); notch avatar fades out with `1 - ctrl_alpha`.
+  - R3: `BACKDROP_CROSSFADE_SECS = 1.5` for all presets and NP accent, `ease_in_out_cubic`; repaint stops at blend 1.0.
+  - R4: Light Mode cover presets ignore the cover: `#FAFAFC` + OKLCH tint (`light_tint`, L 0.972, C 0.012-0.025) with a diagonal gradient to `#FAFAFC`. Dark/NP/Solid untouched.
+  - Not verified: visual check in the running app; related prefetch/timeout not exercised against live SoundCloud.

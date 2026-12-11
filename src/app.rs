@@ -890,26 +890,19 @@ impl BongApp {
     }
 
     fn maybe_fetch_np_related(&mut self, ctx: &egui::Context, state: &AudioState) {
-        let wants_related = {
+        let tab_open = {
             let classic = self.shell.classic();
             classic.now_playing_open && classic.np_tab == NpTab::Related
         };
-        if !wants_related {
-            return;
-        }
-        let Some(seed_id) = state
-            .active_track
-            .as_ref()
-            .or(state.loading_track.as_ref())
-            .map(|t| t.id)
-        else {
+        let Some(seed_id) = related_fetch_target(
+            tab_open,
+            state.active_track.as_ref().map(|t| t.id),
+            state.loading_track.as_ref().map(|t| t.id),
+            |id| self.np_related_cache.contains_key(&id),
+            self.np_related_loading_for,
+        ) else {
             return;
         };
-        if self.np_related_cache.contains_key(&seed_id)
-            || self.np_related_loading_for == Some(seed_id)
-        {
-            return;
-        }
         if let Some(prev) = self.np_related_cancel.take() {
             prev.cancel();
         }
@@ -2054,6 +2047,21 @@ impl BongApp {
     }
 }
 
+/// Picks the track whose `related` list should be fetched now, or `None` if cached/in flight.
+/// Prefetches for the *playing* track even with the Related tab closed (so opening it is instant),
+/// but only reaches for a still-loading track once the tab is actually open, so playback start
+/// never competes with secondary network work.
+fn related_fetch_target(
+    tab_open: bool,
+    active: Option<u64>,
+    loading: Option<u64>,
+    is_cached: impl Fn(u64) -> bool,
+    in_flight: Option<u64>,
+) -> Option<u64> {
+    let seed = if tab_open { active.or(loading) } else { active }?;
+    (!is_cached(seed) && in_flight != Some(seed)).then_some(seed)
+}
+
 fn active_scrub_bar_width_px(ctx: &egui::Context, classic: &ClassicShell) -> f32 {
     let ppp = ctx.pixels_per_point().max(0.5);
     let screen_w = ctx.screen_rect().width().max(1.0);
@@ -2415,6 +2423,19 @@ pub fn init_media_controls(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn related_target_prefetches_dedups_and_hits_cache() {
+        use super::related_fetch_target as t;
+        // Tab closed: prefetch for playing track only, never for a loading one.
+        assert_eq!(t(false, Some(1), Some(2), |_| false, None), Some(1));
+        assert_eq!(t(false, None, Some(2), |_| false, None), None);
+        // Tab open: loading track is fair game when nothing is active.
+        assert_eq!(t(true, None, Some(2), |_| false, None), Some(2));
+        // Cache hit and in-flight dedup.
+        assert_eq!(t(true, Some(1), None, |id| id == 1, None), None);
+        assert_eq!(t(false, Some(1), None, |_| false, Some(1)), None);
+    }
+
     use super::*;
     use crate::ui::classic::player_bar::{PLAYER_BAR_HEIGHT, render_player_bar, step_top_edge_seek_bar};
     use crate::ui::classic::queue::render_queue_drawer;

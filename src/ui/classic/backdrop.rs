@@ -5,7 +5,7 @@ use egui::{Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, Textu
 
 use crate::ui::artwork::{BACKDROP_DIM, BACKDROP_TINT, BACKDROP_TINT_LUMA, is_vivid_color};
 use crate::ui::classic::preset::PresetId;
-use crate::ui::color::{ease_out_cubic, unorm_tint, unorm_white};
+use crate::ui::color::{ease_in_out_cubic, unorm_tint, unorm_white};
 
 const BLUR_RADIUS: usize = 6;
 const BLUR_PASSES: usize = 3;
@@ -346,7 +346,7 @@ impl CoverBackdrop {
                     self.prev_layer = None;
                     (1.0, false)
                 } else {
-                    (ease_out_cubic(raw_t), true)
+                    (ease_in_out_cubic(raw_t), true)
                 }
             }
         } else {
@@ -468,6 +468,28 @@ mod tests {
         );
         assert_eq!(out.size, [64, 64]);
         assert!(out.pixels[0].r() > 40 && out.pixels[0].r() > out.pixels[0].b(), "black cover gains accent tint");
+    }
+
+    #[test]
+    fn backdrop_crossfade_is_1_5s_ease_in_out_and_completes() {
+        use crate::ui::classic::preset::BACKDROP_CROSSFADE_SECS;
+        use crate::ui::color::ease_in_out_cubic;
+        assert_eq!(BACKDROP_CROSSFADE_SECS, 1.5);
+        assert_eq!(ease_in_out_cubic(0.0), 0.0);
+        assert_eq!(ease_in_out_cubic(1.0), 1.0);
+        assert!((ease_in_out_cubic(0.5) - 0.5).abs() < 1e-6);
+        assert!(ease_in_out_cubic(0.25) < 0.25 && ease_in_out_cubic(0.75) > 0.75);
+        let ctx = egui::Context::default();
+        let mut bd = CoverBackdrop::new("t");
+        let step = |bd: &mut CoverBackdrop, c: Color32, now: f64| {
+            bd.step(&ctx, PresetId::AppleMusicRefine, false, None, None, None, 1.0, false, c, Color32::TRANSPARENT, 1.0, now, BACKDROP_CROSSFADE_SECS)
+        };
+        step(&mut bd, Color32::WHITE, 0.0);
+        assert!(step(&mut bd, Color32::BLACK, 1.0).animating);
+        let mid = step(&mut bd, Color32::BLACK, 1.75);
+        assert!(mid.animating && mid.blend > 0.4 && mid.blend < 0.6, "{}", mid.blend);
+        let done = step(&mut bd, Color32::BLACK, 2.5);
+        assert!(!done.animating && done.blend == 1.0, "halts repaints at 1.0");
     }
 
     #[test]

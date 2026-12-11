@@ -318,6 +318,22 @@ fn contrast_ratio(a: Color32, b: Color32) -> f32 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
+/// Light Mode page base: bright, clean `#FAFAFC` regardless of how dark the cover is.
+pub const LIGHT_BASE: Color32 = Color32::from_rgb(250, 250, 252);
+
+/// Whisper of cover colour for Light Mode: `L = 0.972` (in `0.96..=0.985`), `C` in `0.012..=0.025`.
+pub fn light_tint(avg_c: f32, h: f32) -> Color32 {
+    oklch_to_color(0.972, (avg_c * 0.2).clamp(0.012, 0.025), h)
+}
+
+/// Light Mode tint for a cover accent, or `LIGHT_BASE` when the cover has none.
+pub fn light_tint_for_accent(accent: Option<Color32>) -> Color32 {
+    accent.map_or(LIGHT_BASE, |a| {
+        let (_, c, h) = rgb_to_oklch(a.r(), a.g(), a.b());
+        light_tint(c, h)
+    })
+}
+
 /// Builds the clamped palette outputs from a chosen hue and its average lightness / chroma.
 fn palette_from(h: f32, avg_l: f32, avg_c: f32, qualified: bool) -> CoverPalette {
     let accent_c = if qualified { avg_c.clamp(0.08, 0.22) } else { NEUTRAL_CHROMA };
@@ -334,7 +350,7 @@ fn palette_from(h: f32, avg_l: f32, avg_c: f32, qualified: bool) -> CoverPalette
             (avg_c * 0.5).clamp(0.04, 0.08),
             h,
         ),
-        light_surface_tint: oklch_to_color(0.95, (avg_c * 0.2).clamp(0.015, 0.03), h),
+        light_surface_tint: light_tint(avg_c, h),
         clean_accent,
         light_accent,
     }
@@ -555,7 +571,14 @@ mod tests {
         let (l, c, _) = rgb_to_oklch(p.dark_surface_tint.r(), p.dark_surface_tint.g(), p.dark_surface_tint.b());
         assert!((0.14..=0.21).contains(&l) && (0.035..=0.085).contains(&c), "dark l={l} c={c}");
         let (l, c, _) = rgb_to_oklch(p.light_surface_tint.r(), p.light_surface_tint.g(), p.light_surface_tint.b());
-        assert!((0.92..=0.97).contains(&l) && (0.01..=0.035).contains(&c), "light l={l} c={c}");
+        assert!((0.96..=0.985).contains(&l) && (0.01..=0.027).contains(&c), "light l={l} c={c}");
+        for dark in [Color32::BLACK, Color32::from_rgb(40, 30, 25)] {
+            let t = light_tint_for_accent(Some(dark));
+            let (l, _, _) = rgb_to_oklch(t.r(), t.g(), t.b());
+            assert!(l >= 0.96, "tint stays bright for dark cover accent: {l}");
+        }
+        assert_eq!(light_tint_for_accent(None), LIGHT_BASE);
+        assert_eq!(LIGHT_BASE, Color32::from_rgb(250, 250, 252));
         let (l, _, _) = rgb_to_oklch(p.clean_accent.r(), p.clean_accent.g(), p.clean_accent.b());
         assert!(l >= 0.64, "accent l={l}");
         assert!(contrast_ratio(p.light_accent, BG_LIGHT) >= 3.0);

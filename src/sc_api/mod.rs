@@ -25,6 +25,9 @@ pub type SoundCloudClient = ScClient;
 const API_BASE: &str = "https://api-v2.soundcloud.com";
 const SOUNDCLOUD_HOME_URL: &str = "https://soundcloud.com";
 const MAX_ASSET_SCRIPTS_TO_SCAN: usize = 8;
+/// Whole-request cap for metadata/API GETs so a stalled endpoint fails fast instead of hanging
+/// playback or Related (the shared client only had a connect timeout). Not used for audio streams.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Debug, thiserror::Error)]
@@ -202,7 +205,7 @@ impl ScClient {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(ScError::Cancelled),
-            res = self.http.get(url).send() => Ok(res?),
+            res = self.http.get(url).timeout(REQUEST_TIMEOUT).send() => Ok(res?),
         }
     }
 
