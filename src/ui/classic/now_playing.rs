@@ -12,7 +12,7 @@ use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::backdrop::{CoverBackdrop, drift_uv, paint_backdrop_frame};
 use crate::ui::classic::chrome::{
     CLASSIC_BTN_W, NOTCH_AREA_ID, NOTCH_BUTTON_RADIUS, NOTCH_BUTTON_SIZE, NOTCH_FLARE,
-    NOTCH_TOTAL_W, backdrop_scrim, notch_items_center_y, notch_items_right, notch_width,
+    NOTCH_TOTAL_W, notch_items_center_y, notch_items_right, notch_width,
     paint_drift_glows, paint_start_notch, set_notch_items_w, titlebar_right_gap,
 };
 use crate::ui::classic::icons;
@@ -32,7 +32,7 @@ use crate::ui::color::{
 use crate::ui::state::{ViewsActions, WindowActions};
 use crate::ui::window_frame::handle_drag_response;
 
-pub const NOW_PLAYING_ANIM_SECS: f32 = 0.28;
+pub const NOW_PLAYING_ANIM_SECS: f32 = 0.4;
 pub const NOW_PLAYING_PANEL_ANIM_SECS: f32 = 0.6;
 pub const NOW_PLAYING_CROSSFADE_SECS: f32 = 0.55;
 const NOW_PLAYING_TOP_STRIP_H: f32 = 44.0;
@@ -388,7 +388,14 @@ pub fn render_now_playing_sheet(
             };
             let painter = ui.painter();
             let backdrop = np_backdrop_rect(panel_rect, player_bar_h);
-            let scrim = backdrop_scrim(theme, theme.classic.np_dim);
+            let cover_luma = small_img.as_ref().map_or(0.0, crate::ui::classic::backdrop::mean_luma);
+            let scrim_a = crate::ui::classic::backdrop::np_scrim_alpha(
+                theme.classic.np_dim,
+                cover_luma,
+                theme.dim_bright,
+                theme.bg_brightness,
+            );
+            let scrim = unorm_tint(theme.surface, scrim_a);
             let raw_tint = cur_url.and_then(|u| artwork.accent_color(u));
             let bd_frame = np_backdrop.step(
                 ctx,
@@ -398,7 +405,7 @@ pub fn render_now_playing_sheet(
                 small_img.as_ref(),
                 raw_tint,
                 theme.classic.bg_saturation,
-                theme.dim_bright,
+                false, // readable_dim in the scrim replaces the legacy per-pixel cap
                 base_fill,
                 scrim,
                 1.0,

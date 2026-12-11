@@ -39,3 +39,11 @@
   - R3: removed Home `"Trang chu"` title (6px top space); `ClassicPreset::heading_px/heading_weight` (24 Bold default, Spicy 26 ExtraBold, Fluent 20 SemiBold) drive `render_shelf_header` + Home vibe heading, 26px (`SHELF_HEADING_GAP`) above section 2.
   - R4: `artwork.rs` now has pure-Rust OKLCH extraction (`extract_cover_palette` -> `CoverPalette`): 12 hue sectors, `VIVID_SHARE 0.015`, muddy 35-75 deg low-chroma penalty 0.25x, neutral slate fallback (h250, C0.025), clamped dark/light surface tints, lifted/deepened accents; `extract_vivid_accent` returns `clean_accent` (feeds backdrop tint + ambient wash).
   - Not verified: visual check in the running app; `dark_surface_tint`/`light_surface_tint` are produced and tested but not yet consumed by a renderer (backdrop uses `clean_accent`); formal `/ponytail-review` was a self-review of the diff only. Next: Pass 2C-1 Clarity -> 2C-2 Fluent -> 2C-3 Spicy -> Step 3.
+
+- **Wave 4B Step 2D-fix1 (Kawarp backdrop, translucent NP bar, light wash, bar shadow):** commit in `git log` (`feat(ui): Step 2D-fix1 ...`). Tests: **182** (63 lib + 119 bin); check/clippy `-D warnings` clean. Release `bong.exe` = 11.28 MiB (11,826,176 B).
+  - R1: backdrop texture now `64x64` (`BACKDROP_DIM`), always Kawarp-tinted (dark pixels pulled by `0.45` toward `clean_accent` clamped to luma 110), 3 box-blur passes radius 6 (`backdrop.rs`). NP scrim = `np_scrim_alpha`: `np_dim` is a brightness multiplier eased by soft-knee `readable_dim` (knee 0.2, cap 0.3); legacy per-pixel bright cap disabled for NP. Better-YTM `np_dim 1.0`/sat 1.1, Fluent `0.6`/1.2.
+  - R2: `bar_alpha_np` renamed `bar_np_alpha` (Better-YTM `0.2`); `bar_np_no_edge` already honored.
+  - R3: `NOW_PLAYING_ANIM_SECS` 0.4s, shared with the player bar's animate id (was a mismatched 0.28 on the same id); repaint stops at 0/1.
+  - R4: `LIGHT_WASH_ALPHA` 212/255 -> 240/255 (black cover -> luma 0.94).
+  - R5: `bar_shadow` default `[0,24,0.45]` (AMR `[10,40,0.5]`, Clarity `[12,40,0.45]`); light-mode shadow strength 0.42 -> 0.75.
+  - Not verified: visual check in the running app (slide-up layering behind bar, light page tone); `/ponytail-review` not run formally; `soften` extra blur passes skipped.

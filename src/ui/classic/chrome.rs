@@ -1429,7 +1429,7 @@ pub(crate) fn paint_drift_glows(
 }
 
 /// Light Mode white wash alpha over the full-brightness cover (`ytm-rs` `shell.rs:272-274`).
-pub const LIGHT_WASH_ALPHA: f32 = 212.0 / 255.0;
+pub const LIGHT_WASH_ALPHA: f32 = 240.0 / 255.0;
 
 /// `(scrim, cover_alpha, base_surface)` for the page backdrop. Light Mode on a cover preset paints
 /// the cover at full brightness under a clean white wash on `BG_LIGHT`; Dark Mode is unchanged.
@@ -1543,6 +1543,12 @@ pub fn resize_dir_smoke(_dir: ResizeDirection) {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn light_wash_keeps_pitch_black_cover_off_white() {
+        // UNORM composite of full-brightness black cover under a white wash on BG_LIGHT.
+        let luma = LIGHT_WASH_ALPHA;
+        assert!(luma >= 0.91, "wash floor {luma}");
+    }
     #[test]
     fn unified_notch_body_grows_with_items_and_stays_pinned_right() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
@@ -1669,9 +1675,9 @@ mod tests {
     }
 
     #[test]
-    fn light_mode_wash_is_full_cover_under_212_255_white_on_bg_light() {
+    fn light_mode_wash_is_full_cover_under_240_255_white_on_bg_light() {
         use crate::ui::classic::preset::{AppearanceConfig, PresetId, ThemeMode};
-        assert_eq!(LIGHT_WASH_ALPHA, 212.0 / 255.0);
+        assert_eq!(LIGHT_WASH_ALPHA, 240.0 / 255.0);
         for id in PresetId::ALL {
             let mk = |mode| {
                 BongTheme::from_appearance(

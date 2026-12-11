@@ -261,7 +261,7 @@ impl PresetId {
                 bar_shadow: Some([10.0, 40.0, 0.50]),
                 bar_color: Some(Color32::from_rgb(0x1E, 0x1E, 0x1E)),
                 bar_alpha: 0.85,
-                bar_alpha_np: Some(0.85),
+                bar_np_alpha: Some(0.85),
                 top_bar_glass: Some(GlassSpec {
                     blur_px: 10.0,
                     saturate: 2.0,
@@ -336,6 +336,8 @@ impl PresetId {
             },
             Self::BetterYtm => ClassicPreset {
                 id: Self::BetterYtm,
+                np_dim: 1.0,
+                bg_saturation: 1.1,
                 accent: AccentMode::Fixed(Color32::WHITE),
                 solid_dark: Color32::from_rgb(0x03, 0x03, 0x03),
                 player_bar_floating: true,
@@ -344,7 +346,7 @@ impl PresetId {
                 bar_margin: [16.0, 8.0],
                 bar_color: Some(Color32::from_rgb(0x05, 0x05, 0x05)),
                 bar_alpha: 0.70,
-                bar_alpha_np: Some(0.25),
+                bar_np_alpha: Some(0.2),
                 bar_glass: Some(GlassSpec {
                     blur_px: 16.0,
                     saturate: 1.0,
@@ -544,6 +546,8 @@ impl PresetId {
             },
             Self::Fluent => ClassicPreset {
                 id: Self::Fluent,
+                np_dim: 0.6,
+                bg_saturation: 1.2,
                 accent: AccentMode::System,
                 solid_dark: Color32::from_rgb(0x20, 0x20, 0x20),
                 solid_light: Some(Color32::from_rgb(0xF3, 0xF3, 0xF3)),
@@ -688,7 +692,7 @@ pub struct ClassicPreset {
     pub bar_radius: u8,
     pub bar_alpha: f32,
     pub bar_color: Option<Color32>,
-    pub bar_alpha_np: Option<f32>,
+    pub bar_np_alpha: Option<f32>,
     pub top_bar_glass: Option<GlassSpec>,
     pub top_bar_solid: bool,
     pub bar_glass: Option<GlassSpec>,
@@ -815,7 +819,7 @@ impl ClassicPreset {
             bar_radius: 18,
             bar_alpha: 0.55,
             bar_color: None,
-            bar_alpha_np: None,
+            bar_np_alpha: None,
             top_bar_glass: None,
             top_bar_solid: false,
             bar_glass: None,
@@ -825,7 +829,7 @@ impl ClassicPreset {
             player_bar_floating: false,
             bar_max_px: None,
             bar_margin: [0.0, 0.0],
-            bar_shadow: None,
+            bar_shadow: Some([0.0, 24.0, 0.45]),
             bar_np_no_edge: false,
             sidebar_alpha: None,
             page_bg: PageBg::Same,
@@ -1222,7 +1226,7 @@ mod tests {
         assert_eq!(bytm.progress_placement, ProgressPlacement::AboveTransport);
         assert_eq!(bytm.nav_style, NavStyle::Inverse);
         assert_eq!(bytm.bar_alpha, 0.70);
-        assert_eq!(bytm.bar_alpha_np, Some(0.25));
+        assert_eq!(bytm.bar_np_alpha, Some(0.2));
         assert!(bytm.bar_glass.is_some());
         assert!(bytm.cover_controls);
         assert_eq!(bytm.cover_buttons, [42.0, 0.5, 1.2]);
@@ -1392,6 +1396,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn step_2d_fix1_bar_shadow_np_alpha_and_np_dim_tokens() {
+        let c = |id: PresetId| id.spec();
+        assert_eq!(c(PresetId::AppleMusicRefine).bar_shadow, Some([10.0, 40.0, 0.5]));
+        assert_eq!(c(PresetId::Clarity).bar_shadow, Some([12.0, 40.0, 0.45]));
+        assert_eq!(c(PresetId::Spicy).bar_shadow, Some([0.0, 24.0, 0.45]));
+        let bytm = c(PresetId::BetterYtm);
+        assert_eq!((bytm.bar_np_alpha, bytm.bar_np_no_edge), (Some(0.2), true));
+        assert_eq!((bytm.np_dim, bytm.bg_saturation), (1.0, 1.1));
+        assert_eq!(c(PresetId::Fluent).np_dim, 0.6);
+    }
     #[test]
     fn queue_drawer_width_clamps_and_persists_with_default() {
         let legacy: AppearanceConfig = serde_json::from_str("{}").expect("legacy json");

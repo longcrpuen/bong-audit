@@ -7,7 +7,7 @@ use tokio::sync::Semaphore;
 
 pub const MAX_ARTWORK_TEXTURES: usize = 120;
 pub const ARTWORK_DIM: u32 = 128;
-pub const BACKDROP_DIM: usize = 32;
+pub const BACKDROP_DIM: usize = 64;
 pub const PALETTE_SAMPLE_SIZE: usize = 64;
 pub const BACKDROP_TINT: f32 = 0.45;
 pub const BACKDROP_TINT_LUMA: f32 = 110.0;
@@ -25,8 +25,8 @@ pub fn is_default_avatar_url(url: &str) -> bool {
     url.contains("default_avatar")
 }
 
-/// Box-averages any cover image down to `32x32` (nearest-cell fallback for tiny inputs).
-pub fn downscale_32(src: &ColorImage) -> ColorImage {
+/// Box-averages any cover image down to `64x64` (nearest-cell fallback for tiny inputs).
+pub fn downscale_backdrop(src: &ColorImage) -> ColorImage {
     let [w, h] = src.size;
     let mut out = ColorImage::new([BACKDROP_DIM; 2], Color32::BLACK);
     if w == 0 || h == 0 {
@@ -58,7 +58,7 @@ pub fn downscale_32(src: &ColorImage) -> ColorImage {
 struct CachedArtwork {
     texture: TextureHandle,
     accent: Color32,
-    /// `32x32` box downscale (4 KB) feeding blurred page/Now Playing backdrops.
+    /// `64x64` box downscale (4 KB) feeding blurred page/Now Playing backdrops.
     small: ColorImage,
     last_used: u64,
 }
@@ -127,7 +127,7 @@ impl ArtworkCache {
         self.entries.get(url.trim()).map(|entry| entry.accent)
     }
 
-    /// Returns the cached `32x32` box-averaged image for `url` if already decoded.
+    /// Returns the cached `64x64` box-averaged image for `url` if already decoded.
     pub fn small_image(&self, url: &str) -> Option<&ColorImage> {
         self.entries.get(url.trim()).map(|entry| &entry.small)
     }
@@ -154,7 +154,7 @@ impl ArtworkCache {
         self.access_clock = self.access_clock.wrapping_add(1);
         let clock = self.access_clock;
         let accent = extract_vivid_accent(&image);
-        let small = downscale_32(&image);
+        let small = downscale_backdrop(&image);
         let tex_name = format!("art:{url}");
         let texture = ctx.load_texture(tex_name, image, TextureOptions::LINEAR);
         self.entries.insert(

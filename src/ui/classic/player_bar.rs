@@ -450,7 +450,7 @@ pub fn player_bar_fill(theme: &BongTheme, np_t: f32) -> Color32 {
         return bar_color.unwrap_or(theme.surface_container);
     }
     let base = bar_color.unwrap_or(Color32::BLACK);
-    let eff_alpha = match theme.classic.bar_alpha_np {
+    let eff_alpha = match theme.classic.bar_np_alpha {
         Some(np_alpha) => {
             let t = np_t.clamp(0.0, 1.0);
             (theme.classic.bar_alpha + (np_alpha - theme.classic.bar_alpha) * t).clamp(0.0, 1.0)
@@ -459,7 +459,7 @@ pub fn player_bar_fill(theme: &BongTheme, np_t: f32) -> Color32 {
     };
     let final_alpha = if eff_alpha <= 1.0 / 255.0 {
         0.0
-    } else if theme.classic.bar_alpha_np.is_some() {
+    } else if theme.classic.bar_np_alpha.is_some() {
         eff_alpha
     } else {
         (eff_alpha - (25.0 / 255.0) * np_t.clamp(0.0, 1.0)).clamp(0.0, 1.0)
@@ -512,11 +512,11 @@ pub fn render_player_bar(
     let np_t = ui.ctx().animate_bool_with_time(
         Id::new("now-playing-overlay"),
         now_playing_open,
-        theme.scaled_anim_secs(0.28),
+        theme.scaled_anim_secs(super::now_playing::NOW_PLAYING_ANIM_SECS),
     );
     if theme.classic.player_bar_floating {
-        let [dy, blur, alpha] = theme.classic.bar_shadow.unwrap_or([6.0, 20.0, 0.36]);
-        let k = if theme.is_light { 0.42 } else { 1.0 };
+        let [dy, blur, alpha] = theme.classic.bar_shadow.unwrap_or([0.0, 24.0, 0.45]);
+        let k = if theme.is_light { 0.75 } else { 1.0 };
         for (f, a) in [(1.0_f32, 0.55_f32), (0.45, 0.45)] {
             ui.painter().add(
                 egui::epaint::Shadow {
@@ -531,7 +531,7 @@ pub fn render_player_bar(
     }
     if theme.glass_on && !theme.is_light {
         if let Some(glass) = theme.classic.bar_glass {
-            let glass_op = if theme.classic.bar_alpha_np.is_some() {
+            let glass_op = if theme.classic.bar_np_alpha.is_some() {
                 1.0 - 0.35 * np_t.clamp(0.0, 1.0)
             } else {
                 1.0
@@ -1779,7 +1779,7 @@ mod tests {
         );
         assert!(bar_edge(&bytm, true).1);
         assert_eq!(player_bar_fill(&bytm, 0.0).a(), (0.70_f32 * 255.0).round() as u8);
-        assert_eq!(player_bar_fill(&bytm, 1.0).a(), (0.25_f32 * 255.0).round() as u8);
+        assert_eq!(player_bar_fill(&bytm, 1.0).a(), (0.2_f32 * 255.0).round() as u8);
 
         let spicy = BongTheme::from_appearance(
             &AppearanceConfig {

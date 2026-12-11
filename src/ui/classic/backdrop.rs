@@ -1,4 +1,4 @@
-//! Dual-texture `32x32` ping-pong cover backdrop (~8 KB VRAM total) with smooth ease-out-cubic
+//! Dual-texture `64x64` ping-pong cover backdrop (~32 KB VRAM total) with smooth ease-out-cubic
 //! crossfading across first track start, track switches, and preset switches — 0% idle CPU.
 
 use egui::{Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, TextureWrapMode, pos2};
@@ -7,14 +7,64 @@ use crate::ui::artwork::{BACKDROP_DIM, BACKDROP_TINT, BACKDROP_TINT_LUMA, is_viv
 use crate::ui::classic::preset::PresetId;
 use crate::ui::color::{ease_out_cubic, unorm_tint, unorm_white};
 
-const BLUR_RADIUS: usize = 3;
+const BLUR_RADIUS: usize = 6;
+const BLUR_PASSES: usize = 3;
 const DRIFT_ZOOM: f32 = 1.18;
 const DRIFT_UV: f32 = 0.07;
 /// Minimum luma lifted into a `Static` page backdrop so dark covers stay tinted, not pure black.
 pub const STATIC_LUMA_FLOOR: f32 = 56.0;
 
-/// 2-pass separable box blur + saturation + bright-luma cap + optional vivid accent tint.
-pub fn blur_saturate_32_tinted(
+/// Kawarp tint pass (`ytm-rs` `art.rs`): pulls near-black pixels toward `tint` by `BACKDROP_TINT * strength`.
+pub fn kawarp_tint(px: &mut [[f32; 3]], tint: [f32; 3], strength: f32) {
+    for p in px {
+        let luma = (0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]) / 255.0;
+        let t = (luma / 0.5).clamp(0.0, 1.0);
+        let dark = 1.0 - t * t * (3.0 - 2.0 * t);
+        let pull = dark * BACKDROP_TINT * strength;
+        for c in 0..3 {
+            p[c] += (tint[c] - p[c]) * pull;
+        }
+    }
+}
+
+/// Accent dimmed to at most `BACKDROP_TINT_LUMA` so the tint never glows brighter than the sleeve.
+pub fn kawarp_tint_target(acc: Color32) -> [f32; 3] {
+    let mut t = [f32::from(acc.r()), f32::from(acc.g()), f32::from(acc.b())];
+    let luma = 0.299 * t[0] + 0.587 * t[1] + 0.114 * t[2];
+    if luma > BACKDROP_TINT_LUMA {
+        t = t.map(|v| v * BACKDROP_TINT_LUMA / luma);
+    }
+    t
+}
+
+/// One separable, edge-clamped box blur pass over an `n x n` image.
+fn box_blur(src: &[[f32; 3]], n: usize, radius: usize) -> Vec<[f32; 3]> {
+    let win = (2 * radius + 1) as f32;
+    let pass = |inp: &[[f32; 3]], horizontal: bool| -> Vec<[f32; 3]> {
+        let mut out = vec![[0.0_f32; 3]; n * n];
+        for y in 0..n {
+            for x in 0..n {
+                let mut s = [0.0_f32; 3];
+                for k in 0..=2 * radius {
+                    let (xx, yy) = if horizontal {
+                        ((x + k).saturating_sub(radius).min(n - 1), y)
+                    } else {
+                        (x, (y + k).saturating_sub(radius).min(n - 1))
+                    };
+                    let q = inp[yy * n + xx];
+                    s = [s[0] + q[0], s[1] + q[1], s[2] + q[2]];
+                }
+                out[y * n + x] = s.map(|v| v / win);
+            }
+        }
+        out
+    };
+    pass(&pass(src, true), false)
+}
+
+/// Kawarp backdrop: tint dark pixels toward the accent, 3 wide box-blur passes, then saturation,
+/// contrast, luma floor and the optional legacy bright-luma cap, on a `64x64` image.
+pub fn blur_saturate_backdrop_tinted(
     small: &ColorImage,
     saturation: f32,
     contrast: f32,
@@ -23,87 +73,75 @@ pub fn blur_saturate_32_tinted(
     tint_accent: Option<Color32>,
 ) -> ColorImage {
     const N: usize = BACKDROP_DIM;
-    let mut a = [[0.0_f32; 3]; N * N];
-    for (dst, p) in a.iter_mut().zip(&small.pixels) {
-        *dst = [f32::from(p.r()), f32::from(p.g()), f32::from(p.b())];
+    let mut px: Vec<[f32; 3]> = small
+        .pixels
+        .iter()
+        .map(|p| [f32::from(p.r()), f32::from(p.g()), f32::from(p.b())])
+        .collect();
+    px.resize(N * N, [0.0; 3]);
+    if let Some(acc) = tint_accent.filter(|c| is_vivid_color(*c)) {
+        kawarp_tint(&mut px, kawarp_tint_target(acc), 1.0);
     }
-    let win = (2 * BLUR_RADIUS + 1) as f32;
-    let mut b = a;
-    for y in 0..N {
-        for x in 0..N {
-            let mut s = [0.0_f32; 3];
-            for k in 0..=2 * BLUR_RADIUS {
-                let xx = (x + k).saturating_sub(BLUR_RADIUS).min(N - 1);
-                for (c, v) in s.iter_mut().enumerate() {
-                    *v += a[y * N + xx][c];
-                }
-            }
-            b[y * N + x] = s.map(|v| v / win);
-        }
+    for _ in 0..BLUR_PASSES {
+        px = box_blur(&px, N, BLUR_RADIUS);
     }
-    let mut out = ColorImage::new([N, N], Color32::BLACK);
     let sat = saturation.clamp(0.0, 4.0);
-    let tint_rgb = tint_accent.filter(|c| is_vivid_color(*c)).map(|acc| {
-        let ar = f32::from(acc.r());
-        let ag = f32::from(acc.g());
-        let ab = f32::from(acc.b());
-        let acc_luma = (0.2126 * ar + 0.7152 * ag + 0.0722 * ab).max(1.0);
-        let scale = (BACKDROP_TINT_LUMA / acc_luma).clamp(0.5, 2.5);
-        [
-            (ar * scale).min(255.0),
-            (ag * scale).min(255.0),
-            (ab * scale).min(255.0),
-        ]
-    });
-
-    for y in 0..N {
-        for x in 0..N {
-            let mut s = [0.0_f32; 3];
-            for k in 0..=2 * BLUR_RADIUS {
-                let yy = (y + k).saturating_sub(BLUR_RADIUS).min(N - 1);
-                for (c, v) in s.iter_mut().enumerate() {
-                    *v += b[yy * N + x][c];
-                }
-            }
-            let [mut r, mut g, mut bl] = s.map(|v| v / win);
-            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
-            if dim_bright && luma > 128.0 {
-                let cap = (128.0 / luma).clamp(0.45, 1.0);
-                r *= cap;
-                g *= cap;
-                bl *= cap;
-            }
-            let luma2 = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
-            let mut sr = luma2 + (r - luma2) * sat;
-            let mut sg = luma2 + (g - luma2) * sat;
-            let mut sb = luma2 + (bl - luma2) * sat;
-
-            if sat >= 1.2 {
-                if let Some([tr, tg, tb]) = tint_rgb {
-                    let dark_boost = ((BACKDROP_TINT_LUMA - luma2) / BACKDROP_TINT_LUMA).clamp(0.25, 1.0);
-                    let mix_t = (BACKDROP_TINT * dark_boost).clamp(0.0, 0.55);
-                    let inv = 1.0 - mix_t;
-                    sr = sr * inv + tr * mix_t;
-                    sg = sg * inv + tg * mix_t;
-                    sb = sb * inv + tb * mix_t;
-                }
-            }
-
-            let k = |v: f32| (v - 128.0) * contrast + 128.0;
-            let (sr, sg, sb) = (k(sr), k(sg), k(sb));
-            let lift = (luma_floor - (0.2126 * sr + 0.7152 * sg + 0.0722 * sb)).max(0.0);
-            let (sr, sg, sb) = (sr + lift, sg + lift, sb + lift);
-            let f = |v: f32| v.clamp(0.0, 255.0).round() as u8;
-            out.pixels[y * N + x] = Color32::from_rgb(f(sr), f(sg), f(sb));
+    let mut out = ColorImage::new([N, N], Color32::BLACK);
+    for (dst, [mut r, mut g, mut bl]) in out.pixels.iter_mut().zip(px) {
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+        if dim_bright && luma > 128.0 {
+            let cap = (128.0 / luma).clamp(0.45, 1.0);
+            r *= cap;
+            g *= cap;
+            bl *= cap;
         }
+        let luma2 = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+        let k = |v: f32| ((luma2 + (v - luma2) * sat) - 128.0) * contrast + 128.0;
+        let (sr, sg, sb) = (k(r), k(g), k(bl));
+        let lift = (luma_floor - (0.2126 * sr + 0.7152 * sg + 0.0722 * sb)).max(0.0);
+        let f = |v: f32| (v + lift).clamp(0.0, 255.0).round() as u8;
+        *dst = Color32::from_rgb(f(sr), f(sg), f(sb));
     }
     out
 }
 
-/// 2-pass separable box blur (edge-clamped) + saturation + bright-luma cap on a `32x32` image.
+/// Mean luma (`0..1`) of a cover.
+pub fn mean_luma(img: &ColorImage) -> f32 {
+    let n = img.pixels.len().max(1) as f32;
+    img.pixels
+        .iter()
+        .map(|p| (0.299 * f32::from(p.r()) + 0.587 * f32::from(p.g()) + 0.114 * f32::from(p.b())) / 255.0)
+        .sum::<f32>()
+        / n
+}
+
+const READABLE_KNEE: f32 = 0.2;
+const READABLE_CAP: f32 = 0.3;
+
+/// Soft-knee dim factor (`ytm-rs` `readable_dim`): `1.0` up to the knee, then eases the shown
+/// brightness toward `READABLE_CAP` so bright covers keep white text readable without crushing colour.
+pub fn readable_dim(shown: f32) -> f32 {
+    if !shown.is_finite() || shown <= READABLE_KNEE {
+        return 1.0;
+    }
+    let room = READABLE_CAP - READABLE_KNEE;
+    (READABLE_KNEE + room * (1.0 - (-(shown - READABLE_KNEE) / room).exp())) / shown
+}
+
+/// Now Playing scrim alpha: `np_dim` is a brightness multiplier (`ytm-rs`), optionally eased by
+/// [`readable_dim`] for bright covers; `bg_brightness` shifts it like the page scrim.
+pub fn np_scrim_alpha(np_dim: f32, cover_luma: f32, readable: bool, bg_brightness: f32) -> f32 {
+    let mut keep = np_dim.clamp(0.0, 1.0);
+    if readable {
+        keep *= readable_dim(cover_luma * keep);
+    }
+    (1.0 - keep * bg_brightness.clamp(0.2, 1.5)).clamp(0.0, 0.95)
+}
+
+/// Test helper: plain blur + saturation, no tint/contrast/floor.
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn blur_saturate_32(small: &ColorImage, saturation: f32, dim_bright: bool) -> ColorImage {
-    blur_saturate_32_tinted(small, saturation, 1.0, 0.0, dim_bright, None)
+pub fn blur_saturate_backdrop(small: &ColorImage, saturation: f32, dim_bright: bool) -> ColorImage {
+    blur_saturate_backdrop_tinted(small, saturation, 1.0, 0.0, dim_bright, None)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,7 +171,7 @@ pub struct BackdropFrame {
     pub animating: bool,
 }
 
-/// Dual-texture ping-pong `32x32` backdrop crossfader.
+/// Dual-texture ping-pong `64x64` backdrop crossfader.
 /// Stops requesting repaints as soon as `blend >= 1.0`.
 pub struct CoverBackdrop {
     name: &'static str,
@@ -275,7 +313,7 @@ impl CoverBackdrop {
                 if self.has_cur_cover {
                     self.active_slot = 1 - self.active_slot;
                 }
-                let img = blur_saturate_32_tinted(img_small, saturation, self.contrast, self.luma_floor, dim_bright, *tint);
+                let img = blur_saturate_backdrop_tinted(img_small, saturation, self.contrast, self.luma_floor, dim_bright, *tint);
                 let opts = TextureOptions {
                     wrap_mode: TextureWrapMode::ClampToEdge,
                     ..TextureOptions::LINEAR
@@ -397,7 +435,7 @@ pub fn paint_backdrop_frame(painter: &egui::Painter, rect: Rect, frame: Backdrop
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::artwork::downscale_32;
+    use crate::ui::artwork::downscale_backdrop;
 
     fn cover(rgb: [u8; 3]) -> ColorImage {
         let mut img = ColorImage::new([128, 128], Color32::BLACK);
@@ -412,20 +450,55 @@ mod tests {
     }
 
     #[test]
-    fn blur_is_32x32_deterministic_and_dims_overly_bright_covers() {
-        let small = downscale_32(&cover([250, 250, 250]));
-        assert_eq!(small.size, [32, 32]);
-        let dimmed = blur_saturate_32(&small, 1.0, true);
-        let raw = blur_saturate_32(&small, 1.0, false);
+    fn kawarp_tints_dark_pixels_toward_dimmed_accent_and_blurs_64x64() {
+        let tint = kawarp_tint_target(Color32::from_rgb(250, 240, 40));
+        let luma = 0.299 * tint[0] + 0.587 * tint[1] + 0.114 * tint[2];
+        assert!((luma - BACKDROP_TINT_LUMA).abs() < 0.5, "tint luma clamped to 110, got {luma}");
+        let mut px = vec![[0.0_f32; 3], [255.0; 3]];
+        kawarp_tint(&mut px, tint, 1.0);
+        assert!((px[0][0] - tint[0] * BACKDROP_TINT).abs() < 0.01, "black pulled by exactly TINT");
+        assert_eq!(px[1], [255.0; 3], "bright pixels untouched");
+        let out = blur_saturate_backdrop_tinted(
+            &ColorImage::new([BACKDROP_DIM; 2], Color32::BLACK),
+            1.0,
+            1.0,
+            0.0,
+            false,
+            Some(Color32::from_rgb(220, 30, 40)),
+        );
+        assert_eq!(out.size, [64, 64]);
+        assert!(out.pixels[0].r() > 40 && out.pixels[0].r() > out.pixels[0].b(), "black cover gains accent tint");
+    }
+
+    #[test]
+    fn readable_dim_soft_knee_and_np_scrim() {
+        assert_eq!(readable_dim(0.0), 1.0);
+        assert_eq!(readable_dim(0.2), 1.0);
+        assert_eq!(readable_dim(f32::NAN), 1.0);
+        for shown in [0.25_f32, 0.5, 0.8, 1.0] {
+            let eased = readable_dim(shown) * shown;
+            assert!(eased > 0.2 && eased < 0.3, "{shown} eased to {eased}");
+        }
+        assert_eq!(np_scrim_alpha(1.0, 0.1, true, 1.0), 0.0, "Better-YTM dark cover: no scrim");
+        let a = np_scrim_alpha(0.57, 0.1, true, 1.0);
+        assert!((a - 0.43).abs() < 1e-4);
+        assert!(np_scrim_alpha(1.0, 0.9, true, 1.0) > 0.6, "bright cover eased down");
+    }
+    #[test]
+    fn blur_is_64x64_deterministic_and_dims_overly_bright_covers() {
+        let small = downscale_backdrop(&cover([250, 250, 250]));
+        assert_eq!(small.size, [64, 64]);
+        let dimmed = blur_saturate_backdrop(&small, 1.0, true);
+        let raw = blur_saturate_backdrop(&small, 1.0, false);
         assert!(dimmed.pixels[0].r() < raw.pixels[0].r());
-        assert_eq!(dimmed.pixels, blur_saturate_32(&small, 1.0, true).pixels);
+        assert_eq!(dimmed.pixels, blur_saturate_backdrop(&small, 1.0, true).pixels);
     }
 
     #[test]
     fn dual_texture_backdrop_crossfades_on_first_track_track_switch_and_preset_switch_and_stops_idle() {
         let ctx = egui::Context::default();
-        let small_a = downscale_32(&cover([220, 60, 80]));
-        let small_b = downscale_32(&cover([40, 140, 240]));
+        let small_a = downscale_backdrop(&cover([220, 60, 80]));
+        let small_b = downscale_backdrop(&cover([40, 140, 240]));
         let mut bd = CoverBackdrop::new("test");
         let scrim = Color32::from_black_alpha(180);
 
@@ -562,7 +635,7 @@ mod tests {
     #[test]
     fn apple_music_refine_outer_backdrop_paints_cover_without_double_dimming() {
         let ctx = egui::Context::default();
-        let small = crate::ui::artwork::downscale_32(&cover([220, 90, 90]));
+        let small = crate::ui::artwork::downscale_backdrop(&cover([220, 90, 90]));
         let mut bd = CoverBackdrop::new("amr_page");
         let page_scrim = unorm_tint(Color32::BLACK, 0.55);
 
@@ -634,9 +707,9 @@ mod tests {
 
     #[test]
     fn spicy_tinted_backdrop_lifts_dark_pixels_with_vivid_accent() {
-        let dark = downscale_32(&cover([20, 20, 24]));
-        let untinted = blur_saturate_32_tinted(&dark, 3.0, 1.0, 0.0, true, None);
-        let tinted = blur_saturate_32_tinted(&dark, 3.0, 1.0, 0.0, true, Some(Color32::from_rgb(20, 210, 245)));
+        let dark = downscale_backdrop(&cover([20, 20, 24]));
+        let untinted = blur_saturate_backdrop_tinted(&dark, 3.0, 1.0, 0.0, true, None);
+        let tinted = blur_saturate_backdrop_tinted(&dark, 3.0, 1.0, 0.0, true, Some(Color32::from_rgb(20, 210, 245)));
         let p_u = untinted.pixels[0];
         let p_t = tinted.pixels[0];
         assert!(p_t.b() > p_u.b() + 20, "expected vivid cyan lift, got {p_t:?} vs {p_u:?}");
@@ -645,9 +718,9 @@ mod tests {
 
     #[test]
     fn luma_floor_lifts_black_covers_only_when_set() {
-        let small = downscale_32(&cover([0, 0, 0]));
-        let off = blur_saturate_32_tinted(&small, 1.0, 1.0, 0.0, false, None).pixels[0];
-        let on = blur_saturate_32_tinted(&small, 1.0, 1.0, STATIC_LUMA_FLOOR, false, None).pixels[0];
+        let small = downscale_backdrop(&cover([0, 0, 0]));
+        let off = blur_saturate_backdrop_tinted(&small, 1.0, 1.0, 0.0, false, None).pixels[0];
+        let on = blur_saturate_backdrop_tinted(&small, 1.0, 1.0, STATIC_LUMA_FLOOR, false, None).pixels[0];
         assert_eq!(off, Color32::BLACK);
         assert!(on.r() >= 55 && on.g() >= 55 && on.b() >= 55, "{on:?}");
     }
@@ -655,9 +728,9 @@ mod tests {
     #[test]
     fn zoom_and_contrast_bake() {
         assert_eq!(zoom_uv(Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), 1.6).size(), egui::vec2(0.625, 0.625));
-        let small = downscale_32(&cover([200, 60, 60]));
-        let flat = blur_saturate_32_tinted(&small, 1.0, 1.0, 0.0, false, None).pixels[0];
-        let hard = blur_saturate_32_tinted(&small, 1.0, 1.3, 0.0, false, None).pixels[0];
+        let small = downscale_backdrop(&cover([200, 60, 60]));
+        let flat = blur_saturate_backdrop_tinted(&small, 1.0, 1.0, 0.0, false, None).pixels[0];
+        let hard = blur_saturate_backdrop_tinted(&small, 1.0, 1.3, 0.0, false, None).pixels[0];
         assert!(hard.r() > flat.r() && hard.g() < flat.g());
     }
 
