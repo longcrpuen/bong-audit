@@ -210,19 +210,66 @@ pub(crate) fn top_bar_frost_layout(
     (frosted, fade, scrolled)
 }
 
+fn append_vgradient_rows(
+    mesh: &mut Mesh,
+    rect: Rect,
+    top_col: Color32,
+    bot_col: Color32,
+    has_prev_row: bool,
+) {
+    const STEPS: usize = 8;
+    let lerp_premul = |a: Color32, b: Color32, t: f32| {
+        let inv = 1.0 - t;
+        Color32::from_rgba_premultiplied(
+            (f32::from(a.r()) * inv + f32::from(b.r()) * t).round() as u8,
+            (f32::from(a.g()) * inv + f32::from(b.g()) * t).round() as u8,
+            (f32::from(a.b()) * inv + f32::from(b.b()) * t).round() as u8,
+            (f32::from(a.a()) * inv + f32::from(b.a()) * t).round() as u8,
+        )
+    };
+    let start_idx = mesh.vertices.len() as u32;
+    for i in 0..=STEPS {
+        let t = i as f32 / STEPS as f32;
+        let s = t * t * (3.0 - 2.0 * t);
+        let y = rect.top() + rect.height() * t;
+        let c = lerp_premul(top_col, bot_col, s);
+        mesh.colored_vertex(pos2(rect.left(), y), c);
+        mesh.colored_vertex(pos2(rect.right(), y), c);
+    }
+    let pairs = if has_prev_row { STEPS + 1 } else { STEPS };
+    let base0 = if has_prev_row {
+        start_idx - 2
+    } else {
+        start_idx
+    };
+    for i in 0..pairs as u32 {
+        let b = base0 + i * 2;
+        mesh.add_triangle(b, b + 1, b + 2);
+        mesh.add_triangle(b + 1, b + 3, b + 2);
+    }
+}
+
 fn fade_out_down(painter: &egui::Painter, rect: Rect, fade: f32, color: Color32) {
     if color.a() == 0 {
         return;
     }
     let from = (rect.bottom() - fade).max(rect.top());
-    if from > rect.top() {
-        painter.rect_filled(rect.with_max_y(from), CornerRadius::ZERO, color);
+    // Emit one contiguous mesh (solid top band + smoothstep fade sharing the `from` row)
+    // so egui's RectShape AA feathering never creates a double-blended seam at `from` or `rect.top()`.
+    let mut mesh = Mesh::default();
+    let has_solid = from > rect.top();
+    if has_solid {
+        mesh.colored_vertex(pos2(rect.left(), rect.top()), color);
+        mesh.colored_vertex(pos2(rect.right(), rect.top()), color);
     }
-    painter.add(egui::Shape::mesh(smooth_vgradient(
+    append_vgradient_rows(
+        &mut mesh,
         rect.with_min_y(from),
         color,
         Color32::TRANSPARENT,
-    )));
+        has_solid,
+    );
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1282,30 +1329,8 @@ pub fn top_fade_alpha(page_scrolled: f32) -> f32 {
 }
 
 pub fn smooth_vgradient(rect: Rect, top_col: Color32, bot_col: Color32) -> Mesh {
-    const STEPS: usize = 8;
     let mut mesh = Mesh::default();
-    let lerp_premul = |a: Color32, b: Color32, t: f32| {
-        let inv = 1.0 - t;
-        Color32::from_rgba_premultiplied(
-            (f32::from(a.r()) * inv + f32::from(b.r()) * t).round() as u8,
-            (f32::from(a.g()) * inv + f32::from(b.g()) * t).round() as u8,
-            (f32::from(a.b()) * inv + f32::from(b.b()) * t).round() as u8,
-            (f32::from(a.a()) * inv + f32::from(b.a()) * t).round() as u8,
-        )
-    };
-    for i in 0..=STEPS {
-        let t = i as f32 / STEPS as f32;
-        let s = t * t * (3.0 - 2.0 * t);
-        let y = rect.top() + rect.height() * t;
-        let c = lerp_premul(top_col, bot_col, s);
-        mesh.colored_vertex(pos2(rect.left(), y), c);
-        mesh.colored_vertex(pos2(rect.right(), y), c);
-    }
-    for i in 0..STEPS as u32 {
-        let b = i * 2;
-        mesh.add_triangle(b, b + 1, b + 2);
-        mesh.add_triangle(b + 1, b + 3, b + 2);
-    }
+    append_vgradient_rows(&mut mesh, rect, top_col, bot_col, false);
     mesh
 }
 
@@ -2184,84 +2209,135 @@ mod tests {
     }
 
     #[test]
-    fn clarity_dark_header_emits_no_frost_at_zero_scroll_and_tight_frost_when_scrolled() {
+    fn clarity_dark_and_light_header_flush_top_no_seam_when_scrolled() {
         use crate::ui::classic::preset::{AppearanceConfig, FrostedGlassRequest, PresetId, ThemeMode};
 
-        let ctx = egui::Context::default();
-        configure_vietnamese_fonts(&ctx);
-        let theme = BongTheme::from_appearance(
-            &AppearanceConfig {
-                preset: PresetId::Clarity,
-                theme_mode: ThemeMode::Dark,
-                ..Default::default()
-            },
-            None,
-            Color32::WHITE,
-            false,
-        );
-        theme.apply(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let content_rect = Rect::from_min_max(pos2(200.0, 0.0), pos2(1280.0, 800.0));
-        let mut search_state = SearchBarState::default();
-        let mut actions = WindowActions::default();
 
-        let render_at = |scroll: f32, search_state: &mut SearchBarState, actions: &mut WindowActions| {
-            ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(screen),
+        for (mode, expect_frost, expected_shade) in [
+            (ThemeMode::Dark, true, unorm_black(0.55)),
+            (ThemeMode::Light, false, unorm_white(0.94)),
+        ] {
+            let ctx = egui::Context::default();
+            configure_vietnamese_fonts(&ctx);
+            let theme = BongTheme::from_appearance(
+                &AppearanceConfig {
+                    preset: PresetId::Clarity,
+                    theme_mode: mode,
                     ..Default::default()
                 },
-                |ctx| {
-                    let _ = render_floating_search_header(
-                        ctx,
-                        &theme,
-                        content_rect,
-                        search_state,
-                        false,
-                        scroll,
-                        actions,
-                    );
-                },
-            )
-        };
+                None,
+                Color32::WHITE,
+                mode == ThemeMode::Light,
+            );
+            theme.apply(&ctx);
+            let mut search_state = SearchBarState::default();
+            let mut actions = WindowActions::default();
 
-        let out0 = render_at(0.0, &mut search_state, &mut actions);
-        let header_frost_0 = out0.shapes.iter().filter(|cs| match &cs.shape {
-            egui::Shape::Callback(cb) => cb
-                .callback
-                .downcast_ref::<FrostedGlassRequest>()
-                .is_some_and(|r| r.rect.top() <= 1.0 && r.rect.width() > 500.0),
-            _ => false,
-        }).count();
-        let header_shade_0 = out0.shapes.iter().filter(|cs| match &cs.shape {
-            egui::Shape::Rect(r) => r.rect.top() <= 1.0 && r.rect.width() > 500.0,
-            egui::Shape::Mesh(m) => m.vertices.first().is_some_and(|v| v.pos.y <= 20.0 && v.pos.x >= 200.0),
-            _ => false,
-        }).count();
-        assert_eq!(header_frost_0, 0);
-        assert_eq!(header_shade_0, 0);
+            let mut render_at = |scroll: f32| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = render_floating_search_header(
+                            ctx,
+                            &theme,
+                            content_rect,
+                            &mut search_state,
+                            false,
+                            scroll,
+                            &mut actions,
+                        );
+                    },
+                )
+            };
 
-        let out120 = render_at(120.0, &mut search_state, &mut actions);
-        let frost = out120
-            .shapes
-            .iter()
-            .find_map(|cs| match &cs.shape {
+            let out0 = render_at(0.0);
+            let header_frost_0 = out0
+                .shapes
+                .iter()
+                .filter(|cs| match &cs.shape {
+                    egui::Shape::Callback(cb) => cb
+                        .callback
+                        .downcast_ref::<FrostedGlassRequest>()
+                        .is_some_and(|r| r.rect.top() <= 1.0 && r.rect.width() > 500.0),
+                    _ => false,
+                })
+                .count();
+            let header_shade_0 = out0
+                .shapes
+                .iter()
+                .filter(|cs| match &cs.shape {
+                    egui::Shape::Rect(r) => r.rect.top() <= 1.0 && r.rect.width() > 500.0,
+                    egui::Shape::Mesh(m) => {
+                        m.vertices.first().is_some_and(|v| v.pos.y <= 20.0 && v.pos.x >= 200.0)
+                    }
+                    _ => false,
+                })
+                .count();
+            assert_eq!(header_frost_0, 0);
+            assert_eq!(header_shade_0, 0);
+
+            let out120 = render_at(120.0);
+            let frost = out120.shapes.iter().find_map(|cs| match &cs.shape {
                 egui::Shape::Callback(cb) => cb
                     .callback
                     .downcast_ref::<FrostedGlassRequest>()
                     .filter(|r| r.rect.top() <= 1.0 && r.rect.width() > 500.0)
                     .copied(),
                 _ => None,
-            })
-            .expect("Clarity Dark header frost at scroll 120.0");
-        assert!((frost.rect.height() - 48.0).abs() < 0.5);
-        assert!(frost.contained);
-        assert_eq!(frost.fade, 34.0);
-        assert_eq!(frost.opacity, 1.0);
-        assert!(out120.shapes.iter().any(|cs| match &cs.shape {
-            egui::Shape::Mesh(m) => m.vertices.len() >= 18
-                && (m.vertices.last().map_or(0.0, |v| v.pos.y) - 48.0).abs() < 0.5,
-            _ => false,
-        }));
+            });
+            if expect_frost {
+                let frost = frost.expect("Clarity Dark header frost at scroll 120.0");
+                assert_eq!(frost.rect.top(), screen.top());
+                assert!((frost.rect.bottom() - 48.0).abs() < 0.01);
+                assert!(frost.contained);
+                assert_eq!(frost.fade, 34.0);
+                assert_eq!(frost.feather, 0.0);
+                assert_eq!(frost.opacity, 1.0);
+            } else {
+                assert!(frost.is_none(), "Light mode must emit zero frosted glass pass");
+            }
+
+            // Shade must be a single contiguous mesh flush with y=0.0 -> y=48.0 (zero AA Rect overlap seam at y=14.0).
+            let rect_shades = out120
+                .shapes
+                .iter()
+                .filter(|cs| match &cs.shape {
+                    egui::Shape::Rect(r) => r.rect.top() <= 1.0 && r.rect.width() > 500.0,
+                    _ => false,
+                })
+                .count();
+            assert_eq!(rect_shades, 0, "{mode:?}: shade must not split Rect + Mesh at y=14px");
+
+            let mesh = out120
+                .shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Mesh(m)
+                        if m.vertices.len() >= 18
+                            && m.vertices.first().is_some_and(|v| v.pos.x >= 200.0) =>
+                    {
+                        Some(m)
+                    }
+                    _ => None,
+                })
+                .expect("Clarity header shade mesh at scroll 120.0");
+            assert_eq!(mesh.vertices[0].pos.y, screen.top());
+            assert_eq!(mesh.vertices[0].color, expected_shade);
+            assert!((mesh.vertices[2].pos.y - 14.0).abs() < 0.01);
+            assert_eq!(mesh.vertices[2].color, expected_shade);
+            assert!((mesh.vertices.last().map_or(0.0, |v| v.pos.y) - 48.0).abs() < 0.01);
+            assert_eq!(mesh.vertices.last().map(|v| v.color), Some(Color32::TRANSPARENT));
+            for pair in mesh.vertices.as_chunks::<2>().0.windows(2) {
+                assert!(
+                    pair[0][0].color.a() >= pair[1][0].color.a(),
+                    "{mode:?}: shade alpha must decrease monotonically without seam"
+                );
+            }
+        }
     }
 }

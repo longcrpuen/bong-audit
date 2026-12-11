@@ -35,6 +35,7 @@ use crate::ui::window_frame::handle_drag_response;
 
 pub const NOW_PLAYING_ANIM_SECS: f32 = 0.4;
 pub const NOW_PLAYING_PANEL_ANIM_SECS: f32 = 0.6;
+pub const NOW_PLAYING_TAB_ANIM_SECS: f32 = 0.45;
 pub const NOW_PLAYING_CROSSFADE_SECS: f32 = crate::ui::classic::preset::BACKDROP_CROSSFADE_SECS;
 const NOW_PLAYING_TOP_STRIP_H: f32 = 44.0;
 const NP_CONTENT_INSET_X: f32 = 36.0;
@@ -124,6 +125,17 @@ pub fn np_panel_visibility(p: f32, np_queue_open: bool) -> f32 {
         ease_out_cubic(((p - 0.3) / 0.7).clamp(0.0, 1.0))
     } else {
         1.0 - ease_out_cubic(((1.0 - p) / 0.45).clamp(0.0, 1.0))
+    }
+}
+
+pub fn np_tab_transition_frame(w: f32, active: bool) -> (f32, f32) {
+    let w = w.clamp(0.0, 1.0);
+    if active {
+        let vis = ease_out_cubic(((w - 0.35) / 0.65).clamp(0.0, 1.0));
+        (vis, 18.0 * (1.0 - vis))
+    } else {
+        let x = ((w - 0.45) / 0.55).clamp(0.0, 1.0);
+        (x * x * (3.0 - 2.0 * x), 0.0)
     }
 }
 
@@ -382,6 +394,7 @@ pub fn render_now_playing_sheet(
     let mut close_requested = false;
     let mut np_bd_animating = false;
     let mut pill_animating = false;
+    let mut np_tab_animating = false;
 
     let screen = ctx.screen_rect();
     let top = screen.top();
@@ -678,39 +691,62 @@ pub fn render_now_playing_sheet(
                             );
                             let right_rect =
                                 right_base.translate(vec2(28.0 * (1.0 - panel_vis), 0.0));
-                            ui.scope_builder(
-                                UiBuilder::new()
-                                    .max_rect(right_rect)
-                                    .layout(Layout::top_down(Align::Min)),
-                                |rui| {
-                                    rui.multiply_opacity(panel_vis);
-                                    match display_panel_tab {
-                                        NpTab::Related => render_related_panel(
-                                            rui,
-                                            theme,
-                                            state,
-                                            related_tracks,
-                                            artist_tracks,
-                                            related_loading,
-                                            liked_ids,
-                                            artwork,
-                                            right_w,
-                                            content_h,
-                                            &mut actions,
-                                        ),
-                                        NpTab::UpNext | NpTab::Art => render_up_next_panel(
-                                            rui,
-                                            theme,
-                                            state,
-                                            liked_ids,
-                                            artwork,
-                                            right_w,
-                                            content_h,
-                                            &mut actions,
-                                        ),
-                                    }
-                                },
-                            );
+                            let tab_secs = theme.scaled_anim_secs(NOW_PLAYING_TAB_ANIM_SECS);
+                            let parent_clip = ui.clip_rect();
+                            for (tab, key) in [
+                                (NpTab::UpNext, "np-tab-upnext"),
+                                (NpTab::Related, "np-tab-related"),
+                            ] {
+                                let is_active = display_panel_tab == tab;
+                                let w = ctx
+                                    .animate_bool_with_time(Id::new(key), is_active, tab_secs)
+                                    .clamp(0.0, 1.0);
+                                if w > 0.0 && w < 1.0 {
+                                    np_tab_animating = true;
+                                    ctx.request_repaint_after(Duration::from_millis(16));
+                                }
+                                let (vis, rise) = np_tab_transition_frame(w, is_active);
+                                if vis <= 0.001 {
+                                    continue;
+                                }
+                                let r = right_rect.translate(vec2(0.0, rise));
+                                let mut rui = ui.new_child(
+                                    UiBuilder::new()
+                                        .max_rect(r)
+                                        .layout(Layout::top_down(Align::Min)),
+                                );
+                                rui.set_clip_rect(right_rect.intersect(parent_clip));
+                                rui.multiply_opacity(panel_vis * vis);
+                                match tab {
+                                    NpTab::Related => render_related_panel(
+                                        &mut rui,
+                                        theme,
+                                        state,
+                                        related_tracks,
+                                        artist_tracks,
+                                        related_loading,
+                                        liked_ids,
+                                        artwork,
+                                        right_w,
+                                        content_h,
+                                        &mut actions,
+                                    ),
+                                    NpTab::UpNext | NpTab::Art => render_up_next_panel(
+                                        &mut rui,
+                                        theme,
+                                        state,
+                                        liked_ids,
+                                        artwork,
+                                        right_w,
+                                        content_h,
+                                        &mut actions,
+                                    ),
+                                }
+                            }
+                        } else if !panel_open {
+                            for key in ["np-tab-upnext", "np-tab-related"] {
+                                ctx.animate_bool_with_time(Id::new(key), false, 0.0);
+                            }
                         }
                     } else {
                         egui::ScrollArea::vertical().scroll_bar_rect(crate::ui::classic::widgets::scrollbar_rect_below_notch(ui))
@@ -740,7 +776,7 @@ pub fn render_now_playing_sheet(
     (
         actions,
         close_requested,
-        np_panel_animating || np_bd_animating || pill_animating,
+        np_panel_animating || np_bd_animating || pill_animating || np_tab_animating,
     )
 }
 
@@ -3203,6 +3239,227 @@ mod tests {
         assert!((trans_w - NOTCH_ACTION_SLOT_W).abs() < 0.01);
         assert_eq!(
             out_trans.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+    }
+
+    #[test]
+    fn np_tab_transition_curve_matches_ytm_rs_and_settles_to_zero_idle_repaints() {
+        // Incoming curve: delayed until w=0.35, then ease_out + 18px upward slide.
+        assert_eq!(np_tab_transition_frame(0.0, true), (0.0, 18.0));
+        assert_eq!(np_tab_transition_frame(0.35, true), (0.0, 18.0));
+        let (mid_in_vis, mid_in_rise) = np_tab_transition_frame(0.675, true);
+        assert!((mid_in_vis - 0.875).abs() < 1e-4);
+        assert!((mid_in_rise - 18.0 * 0.125).abs() < 1e-3);
+        assert_eq!(np_tab_transition_frame(1.0, true), (1.0, 0.0));
+
+        // Outgoing curve: fades cleanly over the first 55% (w=1.0 -> 0.45) with zero rise.
+        assert_eq!(np_tab_transition_frame(1.0, false), (1.0, 0.0));
+        let (mid_out_vis, mid_out_rise) = np_tab_transition_frame(0.725, false);
+        assert!((mid_out_vis - 0.5).abs() < 1e-4);
+        assert_eq!(mid_out_rise, 0.0);
+        assert_eq!(np_tab_transition_frame(0.45, false), (0.0, 0.0));
+        assert_eq!(np_tab_transition_frame(0.0, false), (0.0, 0.0));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let track = Track {
+            id: 77,
+            title: "NP Tab Track".into(),
+            artist: "Artist X".into(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: "https://soundcloud.com/x/77".into(),
+            transcodings: Vec::new(),
+        };
+        let state = AudioState {
+            is_playing: false,
+            is_buffering: false,
+            is_crossfading: false,
+            next_ready: false,
+            position_ms: 0,
+            duration_ms: 180_000,
+            active_track: Some(track.clone()),
+            loading_track: None,
+            queue: vec![track],
+            queue_index: Some(0),
+            crossfade_ms: 2500,
+            crossfade_style: CrossfadeStyle::Smooth,
+            repeat_mode: RepeatMode::Off,
+            shuffle_enabled: false,
+            volume: 0.8,
+            auto_radio_enabled: true,
+            generation_id: 1,
+            confirmed_generation_id: 1,
+            active_voices: 0,
+            last_error: None,
+        };
+        let related = vec![Track {
+            id: 78,
+            title: "Related Song".into(),
+            artist: "Artist Y".into(),
+            duration_ms: 200_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: "https://soundcloud.com/y/78".into(),
+            transcodings: Vec::new(),
+        }];
+        let liked = HashSet::new();
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::Clarity,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        theme.apply(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut trans = NowPlayingTransition::default();
+        let mut np_bd = CoverBackdrop::new("np_tab_anim_test");
+        let mut win_actions = WindowActions::default();
+        let mut tab = NpTab::UpNext;
+
+        let mut step_at = |t: f64, tab: &mut NpTab| {
+            let mut anim = false;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let step = step_now_playing_state(
+                        ctx,
+                        &theme,
+                        &state,
+                        None,
+                        YTM_IDLE_ACCENT,
+                        true,
+                        &mut trans,
+                    );
+                    let (_, _, extra_anim) = render_now_playing_sheet(
+                        ctx,
+                        &theme,
+                        &state,
+                        &liked,
+                        &mut artwork,
+                        step,
+                        tab,
+                        &related,
+                        &[],
+                        false,
+                        false,
+                        72.0,
+                        &trans,
+                        &mut np_bd,
+                        &mut win_actions,
+                        0.0,
+                    );
+                    anim = step.slide_animating || step.accent_animating || extra_anim;
+                },
+            );
+            (out, anim)
+        };
+
+        let y_of = |out: &egui::FullOutput, label: &str| -> Option<f32> {
+            out.shapes.iter().find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.job.text == label && t.pos.x > 500.0 => {
+                    Some(t.pos.y)
+                }
+                _ => None,
+            })
+        };
+
+        // Settle initial Now Playing open + accent crossfade (1.5s) on UpNext.
+        let _ = step_at(0.0, &mut tab);
+        let _ = step_at(1.60, &mut tab);
+        let (out_idle, anim_idle) = step_at(1.65, &mut tab);
+        assert!(!anim_idle);
+        assert_eq!(
+            out_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+        let settled_up_y = y_of(&out_idle, "NP Tab Track").expect("UpNext track row");
+
+        // Switch UpNext -> Related: mid-transition (t + 0.25s) shows Related rising upward.
+        tab = NpTab::Related;
+        let (_, anim_sw) = step_at(1.80, &mut tab);
+        assert!(anim_sw);
+        let (out_mid_rel, anim_mid_rel) = step_at(2.05, &mut tab);
+        assert!(anim_mid_rel);
+        let mid_rel_y = y_of(&out_mid_rel, "Có thể bạn cũng thích").expect("Related heading mid");
+
+        // Settle Related after 0.45s -> rise reaches 0 and repaints halt immediately.
+        let (out_done_rel, anim_done_rel) = step_at(2.30, &mut tab);
+        assert!(!anim_done_rel);
+        let settled_rel_y =
+            y_of(&out_done_rel, "Có thể bạn cũng thích").expect("Related heading settled");
+        assert!(
+            mid_rel_y > settled_rel_y + 0.5,
+            "Related must slide upward during fade-in ({mid_rel_y} > {settled_rel_y})"
+        );
+        let (out_idle_rel, anim_idle_rel) = step_at(2.35, &mut tab);
+        assert!(!anim_idle_rel);
+        assert_eq!(
+            out_idle_rel.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+
+        // Switch Related -> UpNext: UpNext rises upward while Related fades out, then settles idle.
+        tab = NpTab::UpNext;
+        let (_, anim_back) = step_at(2.50, &mut tab);
+        assert!(anim_back);
+        let (out_mid_up, anim_mid_up) = step_at(2.75, &mut tab);
+        assert!(anim_mid_up);
+        let mid_up_y = y_of(&out_mid_up, "NP Tab Track").expect("UpNext track mid");
+        assert!(
+            mid_up_y > settled_up_y + 0.5,
+            "UpNext must slide upward during fade-in ({mid_up_y} > {settled_up_y})"
+        );
+        let (_, anim_done_up) = step_at(3.00, &mut tab);
+        assert!(!anim_done_up);
+        let (out_idle_up, anim_idle_up) = step_at(3.05, &mut tab);
+        assert!(!anim_idle_up);
+        assert_eq!(
+            out_idle_up.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+
+        // Close to Art (none), settle, then open Related from none -> animates smoothly and halts.
+        tab = NpTab::Art;
+        let _ = step_at(3.15, &mut tab);
+        let _ = step_at(3.80, &mut tab);
+        let (out_art_idle, anim_art_idle) = step_at(3.85, &mut tab);
+        assert!(!anim_art_idle);
+        assert_eq!(
+            out_art_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+
+        tab = NpTab::Related;
+        let _ = step_at(3.90, &mut tab);
+        let (out_from_none_mid, anim_from_none_mid) = step_at(4.15, &mut tab);
+        assert!(anim_from_none_mid);
+        let mid_from_none_y = y_of(&out_from_none_mid, "Có thể bạn cũng thích")
+            .expect("Related heading opening from Art");
+        assert!(
+            mid_from_none_y > settled_rel_y + 0.5,
+            "Opening Related from Art must slide upward ({mid_from_none_y} > {settled_rel_y})"
+        );
+        let (_, anim_from_none_done) = step_at(4.55, &mut tab);
+        assert!(!anim_from_none_done);
+        let (out_from_none_idle, anim_from_none_idle) = step_at(4.60, &mut tab);
+        assert!(!anim_from_none_idle);
+        assert_eq!(
+            out_from_none_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
             Duration::MAX
         );
     }
