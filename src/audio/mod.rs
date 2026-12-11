@@ -14,7 +14,7 @@ use ringbuf::traits::{Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::audio::decoder::{
     PREFETCH_COMPRESSED_BUFFER_BYTES, TrackStreamSession, prefetch_hls_seek_target,
@@ -25,6 +25,7 @@ use crate::audio::mixer::{
     MultiVoiceMixer, OUTRO_SILENCE_THRESHOLD_LINEAR, PAUSE_FADE_MS, RAPID_SKIP_CROSSFADE_MS,
     SEEK_CROSSFADE_MS, Voice,
 };
+use crate::audio::resampler::StereoResampler;
 use crate::db::Db;
 use crate::models::Track;
 pub use crate::models::{CrossfadeStyle, RepeatMode};
@@ -39,6 +40,8 @@ const SEEK_CANCEL_DELAY_MS: u64 = 110;
 const OUTRO_SILENCE_HOLD: Duration = Duration::from_millis(400);
 const RELATED_FETCH_LIMIT: usize = 15;
 const RELATED_FETCH_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+const DEVICE_CHECK: Duration = Duration::from_secs(1);
+const IDLE_CLOSE: Duration = Duration::from_secs(10);
 
 /// Snapshot of process Private Working Set, total Working Set, and Private Commit Charge in MiB.
 #[derive(Debug, Clone, Copy, Default)]
@@ -361,6 +364,7 @@ struct EngineMutableState {
     last_switch_at: Option<Instant>,
     outro_silence_started_at: Option<Instant>,
     logged_playback_mem_gen: u64,
+    host_active_reported: bool,
 }
 
 impl EngineMutableState {
@@ -411,9 +415,10 @@ struct EngineInner {
     cmd_tx: Mutex<HeapProd<MixerCmd>>,
     state: Mutex<EngineMutableState>,
     audio_thread_error: Arc<Mutex<Option<String>>>,
+    host_paused_request: Arc<AtomicBool>,
     monitor_cancel: CancellationToken,
-    host_shutdown: Mutex<Option<mpsc::SyncSender<()>>>,
-    ui_wakeup: Mutex<Option<UiWakeupCallback>>,
+    host_tx: Mutex<Option<mpsc::Sender<AudioHostCmd>>>,
+    ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>>,
 }
 
 impl Drop for EngineInner {
@@ -432,9 +437,9 @@ impl Drop for EngineInner {
             }
             st.active_session = None;
         }
-        if let Ok(mut tx_opt) = self.host_shutdown.lock() {
+        if let Ok(mut tx_opt) = self.host_tx.lock() {
             if let Some(tx) = tx_opt.take() {
-                let _ = tx.send(());
+                let _ = tx.send(AudioHostCmd::Shutdown);
             }
         }
     }
@@ -447,8 +452,8 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    /// Creates a new `AudioEngine`, opens a single persistent `cpal` output stream, and starts
-    /// the background playback monitor loop.
+    /// Creates a new `AudioEngine`, initializes the lazy `cpal` audio host thread (without
+    /// opening an output stream until playback starts), and starts the playback monitor loop.
     pub fn new(sc: ScClient, db: Db, rt: tokio::runtime::Handle) -> Self {
         let crossfade_ms = db
             .get_crossfade_ms()
@@ -464,12 +469,16 @@ impl AudioEngine {
         let (cmd_tx, cmd_rx) = cmd_rb.split();
         let telemetry = Arc::new(MixerTelemetry::new());
         let audio_thread_error = Arc::new(Mutex::new(None));
+        let host_paused_request = Arc::new(AtomicBool::new(false));
+        let ui_wakeup = Arc::new(Mutex::new(None));
 
-        let (sample_rate, init_error, shutdown_tx) = spawn_persistent_audio_host(
+        let (sample_rate, init_error, host_tx) = spawn_persistent_audio_host(
             cmd_rx,
             Arc::clone(&telemetry),
             volume,
             Arc::clone(&audio_thread_error),
+            Arc::clone(&host_paused_request),
+            Arc::clone(&ui_wakeup),
         );
 
         Self::from_parts(
@@ -486,8 +495,10 @@ impl AudioEngine {
             telemetry,
             cmd_tx,
             audio_thread_error,
+            host_paused_request,
+            ui_wakeup,
             init_error,
-            shutdown_tx,
+            host_tx,
         )
     }
 
@@ -517,8 +528,10 @@ impl AudioEngine {
         let (cmd_tx, cmd_rx) = cmd_rb.split();
         let telemetry = Arc::new(MixerTelemetry::new());
         let audio_thread_error = Arc::new(Mutex::new(None));
+        let host_paused_request = Arc::new(AtomicBool::new(false));
+        let ui_wakeup = Arc::new(Mutex::new(None));
         let rate = sample_rate.max(8_000);
-        let shutdown_tx =
+        let host_tx =
             spawn_headless_audio_host_for_test(rate, cmd_rx, Arc::clone(&telemetry), volume);
 
         Self::from_parts(
@@ -535,8 +548,10 @@ impl AudioEngine {
             telemetry,
             cmd_tx,
             audio_thread_error,
+            host_paused_request,
+            ui_wakeup,
             None,
-            shutdown_tx,
+            host_tx,
         )
     }
 
@@ -555,8 +570,10 @@ impl AudioEngine {
         telemetry: Arc<MixerTelemetry>,
         cmd_tx: HeapProd<MixerCmd>,
         audio_thread_error: Arc<Mutex<Option<String>>>,
+        host_paused_request: Arc<AtomicBool>,
+        ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>>,
         init_error: Option<String>,
-        shutdown_tx: Option<mpsc::SyncSender<()>>,
+        host_tx: Option<mpsc::Sender<AudioHostCmd>>,
     ) -> Self {
         let snapshot = AudioState {
             is_playing: false,
@@ -602,11 +619,13 @@ impl AudioEngine {
                 last_switch_at: None,
                 outro_silence_started_at: None,
                 logged_playback_mem_gen: 0,
+                host_active_reported: false,
             }),
             audio_thread_error,
+            host_paused_request,
             monitor_cancel: CancellationToken::new(),
-            host_shutdown: Mutex::new(shutdown_tx),
-            ui_wakeup: Mutex::new(None),
+            host_tx: Mutex::new(host_tx),
+            ui_wakeup,
         });
 
         spawn_monitor_loop(Arc::clone(&inner), &rt);
@@ -781,6 +800,9 @@ impl AudioEngine {
         };
         st.outro_silence_started_at = None;
         st.desired_paused = false;
+        self.inner
+            .host_paused_request
+            .store(false, Ordering::Release);
         if has_outgoing_deck {
             // Keep `active_track` and `position_ms` tracking outgoing Deck A until Deck B commits.
             st.snapshot.loading_track = Some(target_track.clone());
@@ -1053,8 +1075,17 @@ impl AudioEngine {
             }
             st.desired_paused = !st.desired_paused;
             st.snapshot.is_playing = !st.desired_paused;
+            st.host_active_reported = !st.desired_paused;
             st.desired_paused
         };
+        if !new_paused {
+            self.inner
+                .host_paused_request
+                .store(false, Ordering::Release);
+            send_host_cmd(&self.inner.host_tx, AudioHostCmd::EnsureStream);
+        } else {
+            send_host_cmd(&self.inner.host_tx, AudioHostCmd::SetPlaybackActive(false));
+        }
         send_mixer_cmd(&self.inner.cmd_tx, MixerCmd::SetPaused(new_paused));
     }
 
@@ -1096,9 +1127,18 @@ impl AudioEngine {
             }
             st.desired_paused = paused;
             st.snapshot.is_playing = !paused;
+            st.host_active_reported = !paused;
             true
         };
         if should_send {
+            if !paused {
+                self.inner
+                    .host_paused_request
+                    .store(false, Ordering::Release);
+                send_host_cmd(&self.inner.host_tx, AudioHostCmd::EnsureStream);
+            } else {
+                send_host_cmd(&self.inner.host_tx, AudioHostCmd::SetPlaybackActive(false));
+            }
             send_mixer_cmd(&self.inner.cmd_tx, MixerCmd::SetPaused(paused));
         }
     }
@@ -1349,6 +1389,9 @@ impl AudioEngine {
 
             if !preserve_paused_state {
                 st.desired_paused = false;
+                self.inner
+                    .host_paused_request
+                    .store(false, Ordering::Release);
             }
             if has_outgoing_deck {
                 st.snapshot.loading_track = Some(track.clone());
@@ -1421,7 +1464,7 @@ impl AudioEngine {
             Ok(pair) => pair,
             Err(err_msg) => {
                 if !cancel.is_cancelled() {
-                    let prev_active = {
+                    let (prev_active, clear_host_active) = {
                         let Ok(mut st) = self.inner.state.lock() else {
                             return;
                         };
@@ -1432,9 +1475,12 @@ impl AudioEngine {
                             st.snapshot.is_buffering = false;
                             st.snapshot.is_playing = false;
                             st.snapshot.last_error = Some(err_msg);
-                            st.active_load.take()
+                            let prev = st.active_load.take();
+                            let clear = st.host_active_reported;
+                            st.host_active_reported = false;
+                            (prev, clear)
                         } else {
-                            None
+                            (None, false)
                         }
                     };
                     if let Some(prev) = prev_active {
@@ -1449,6 +1495,9 @@ impl AudioEngine {
                             tokio::time::sleep(Duration::from_millis(delay)).await;
                             prev.cancel.cancel();
                         });
+                    }
+                    if clear_host_active {
+                        send_host_cmd(&self.inner.host_tx, AudioHostCmd::SetPlaybackActive(false));
                     }
                     notify_ui(&self.inner);
                 }
@@ -1487,6 +1536,7 @@ impl AudioEngine {
                 cancel.cancel();
                 return;
             };
+            let _ = sync_state_from_telemetry(&self.inner, &mut st);
             if cancel.is_cancelled() || st.snapshot.generation_id != new_gen {
                 cancel.cancel();
                 return;
@@ -1519,9 +1569,16 @@ impl AudioEngine {
                 st.snapshot.crossfade_ms,
                 st.snapshot.crossfade_style,
             );
-            (prev, !st.desired_paused, params)
+            let active_now = !st.desired_paused;
+            if active_now {
+                st.host_active_reported = true;
+            }
+            (prev, active_now, params)
         };
 
+        if unpause_mixer {
+            send_host_cmd(&self.inner.host_tx, AudioHostCmd::EnsureStream);
+        }
         send_mixer_cmd(
             &self.inner.cmd_tx,
             MixerCmd::AutoMixTo {
@@ -1558,14 +1615,25 @@ impl AudioEngine {
     }
 }
 
-fn notify_ui(inner: &EngineInner) {
-    let cb = inner
-        .ui_wakeup
+fn notify_ui_cb(ui_wakeup: &Mutex<Option<UiWakeupCallback>>) {
+    let cb = ui_wakeup
         .lock()
         .ok()
         .and_then(|guard| guard.as_ref().cloned());
     if let Some(wakeup) = cb {
         wakeup();
+    }
+}
+
+fn notify_ui(inner: &EngineInner) {
+    notify_ui_cb(&inner.ui_wakeup);
+}
+
+fn send_host_cmd(host_tx: &Mutex<Option<mpsc::Sender<AudioHostCmd>>>, cmd: AudioHostCmd) {
+    if let Ok(guard) = host_tx.lock() {
+        if let Some(ref tx) = *guard {
+            let _ = tx.send(cmd);
+        }
     }
 }
 
@@ -1603,6 +1671,13 @@ fn sync_state_from_telemetry(
 ) -> Option<(u64, usize)> {
     let mut should_notify_ui = false;
     let mut mem_checkpoint = None;
+
+    if inner.host_paused_request.swap(false, Ordering::AcqRel) {
+        st.desired_paused = true;
+        st.snapshot.is_playing = false;
+        st.host_active_reported = false;
+        should_notify_ui = true;
+    }
 
     if let Ok(mut err_guard) = inner.audio_thread_error.lock() {
         if let Some(err_msg) = err_guard.take() {
@@ -2087,6 +2162,7 @@ fn try_trigger_prefetched_transition(
         voice: Box<Voice>,
         params: AutoMixParams,
         unpause_mixer: bool,
+        ensure_stream: bool,
         prev_cancel: Option<CancellationToken>,
     }
 
@@ -2172,6 +2248,9 @@ fn try_trigger_prefetched_transition(
 
         if !is_auto_advance {
             st.desired_paused = false;
+            inner.host_paused_request.store(false, Ordering::Release);
+        } else {
+            let _ = sync_state_from_telemetry(inner, &mut st);
         }
         let kind = if is_auto_advance {
             TransitionKind::AutoAdvance
@@ -2196,16 +2275,24 @@ fn try_trigger_prefetched_transition(
         st.snapshot.is_buffering = false;
         st.snapshot.is_playing = !st.desired_paused;
         st.snapshot.last_error = None;
+        let ensure_stream = !st.desired_paused;
+        if ensure_stream {
+            st.host_active_reported = true;
+        }
 
         ArmedHandoff {
             track: target_track,
             voice,
             params,
             unpause_mixer: !is_auto_advance && !st.desired_paused,
+            ensure_stream,
             prev_cancel,
         }
     };
 
+    if handoff.ensure_stream {
+        send_host_cmd(&inner.host_tx, AudioHostCmd::EnsureStream);
+    }
     send_mixer_cmd(
         &inner.cmd_tx,
         MixerCmd::AutoMixTo {
@@ -2328,6 +2415,14 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
                     st.snapshot.is_playing = false;
                     st.snapshot.is_crossfading = false;
                 }
+                if !st.snapshot.is_playing
+                    && st.active_load.is_none()
+                    && st.pending_load.is_none()
+                    && st.host_active_reported
+                {
+                    st.host_active_reported = false;
+                    send_host_cmd(&inner.host_tx, AudioHostCmd::SetPlaybackActive(false));
+                }
                 let should_auto_radio = !active_voice_finished
                     && st.snapshot.auto_radio_enabled
                     && st.active_load.is_some()
@@ -2402,14 +2497,422 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
     }
 }
 
+enum AudioHostCmd {
+    EnsureStream,
+    SetPlaybackActive(bool),
+    DeviceLost,
+    Shutdown,
+}
+
+#[allow(dead_code)]
+struct OpenedDeviceInfo {
+    id: String,
+    sample_rate: u32,
+    channels: u16,
+}
+
+trait AudioOutputBackend {
+    fn default_device_id(&mut self) -> Option<String>;
+    fn open_default_device(
+        &mut self,
+        mixer_slot: &Arc<Mutex<Option<MultiVoiceMixer>>>,
+        lost: &Arc<AtomicBool>,
+        host_tx: &mpsc::Sender<AudioHostCmd>,
+    ) -> Result<OpenedDeviceInfo, String>;
+    fn close_device(&mut self);
+    fn is_open(&self) -> bool;
+}
+
+/// Caps surround output devices to stereo so the Windows mixer spreads stereo cleanly.
+#[inline]
+fn output_channels(default_channels: u16) -> u16 {
+    default_channels.min(2)
+}
+
+/// Returns a stable, leak-free identifier for `d` across repeated polling on Windows WASAPI.
+fn device_id(d: &cpal::Device) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use cpal::platform::DeviceInner;
+        static KNOWN: Mutex<Vec<(cpal::Device, String)>> = Mutex::new(Vec::new());
+        let same = |a: &cpal::Device, b: &cpal::Device| match (a.as_inner(), b.as_inner()) {
+            (DeviceInner::Wasapi(a), DeviceInner::Wasapi(b)) => a == b,
+            #[allow(unreachable_patterns)]
+            _ => false,
+        };
+        let mut known = KNOWN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, id)) = known.iter().find(|(k, _)| same(k, d)) {
+            return Some(id.clone());
+        }
+        let id = format!("wasapi-{}", known.len());
+        if matches!(d.as_inner(), DeviceInner::Wasapi(_)) {
+            known.push((d.clone(), id.clone()));
+        }
+        Some(id)
+    }
+    #[cfg(not(windows))]
+    d.name().ok()
+}
+
+struct MixerSlotGuard {
+    slot: Arc<Mutex<Option<MultiVoiceMixer>>>,
+    mixer: Option<MultiVoiceMixer>,
+}
+
+impl Drop for MixerSlotGuard {
+    fn drop(&mut self) {
+        if let Some(mixer) = self.mixer.take() {
+            if let Ok(mut guard) = self.slot.lock() {
+                *guard = Some(mixer);
+            }
+        }
+    }
+}
+
+fn take_mixer_from_slot(
+    slot: &Arc<Mutex<Option<MultiVoiceMixer>>>,
+) -> Result<MultiVoiceMixer, String> {
+    let waited = Instant::now();
+    loop {
+        if let Ok(mut guard) = slot.lock() {
+            if let Some(mixer) = guard.take() {
+                return Ok(mixer);
+            }
+        } else {
+            return Err("audio mixer slot lock poisoned".to_string());
+        }
+        if waited.elapsed() > Duration::from_secs(1) {
+            return Err("audio mixer still held by previous output stream".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+struct AudioHostController<B: AudioOutputBackend> {
+    backend: B,
+    mixer_slot: Arc<Mutex<Option<MultiVoiceMixer>>>,
+    host_tx: mpsc::Sender<AudioHostCmd>,
+    audio_thread_error: Arc<Mutex<Option<String>>>,
+    host_paused_request: Arc<AtomicBool>,
+    ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>>,
+    active_device_id: Option<String>,
+    playing: bool,
+    lost: Arc<AtomicBool>,
+    checked_at: Instant,
+    idle_since: Option<Instant>,
+}
+
+impl<B: AudioOutputBackend> AudioHostController<B> {
+    fn new(
+        backend: B,
+        mixer_slot: Arc<Mutex<Option<MultiVoiceMixer>>>,
+        host_tx: mpsc::Sender<AudioHostCmd>,
+        audio_thread_error: Arc<Mutex<Option<String>>>,
+        host_paused_request: Arc<AtomicBool>,
+        ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>>,
+    ) -> Self {
+        Self {
+            backend,
+            mixer_slot,
+            host_tx,
+            audio_thread_error,
+            host_paused_request,
+            ui_wakeup,
+            active_device_id: None,
+            playing: false,
+            lost: Arc::new(AtomicBool::new(false)),
+            checked_at: Instant::now(),
+            idle_since: None,
+        }
+    }
+
+    fn open_stream(&mut self) -> bool {
+        self.checked_at = Instant::now();
+        self.backend.close_device();
+        self.active_device_id = None;
+        self.lost.store(false, Ordering::Relaxed);
+        match self
+            .backend
+            .open_default_device(&self.mixer_slot, &self.lost, &self.host_tx)
+        {
+            Ok(info) => {
+                self.active_device_id = Some(info.id);
+                true
+            }
+            Err(err_msg) => {
+                warn!("cpal output stream open failed: {err_msg}");
+                if let Ok(mut guard) = self.audio_thread_error.lock() {
+                    *guard = Some(err_msg);
+                }
+                notify_ui_cb(&self.ui_wakeup);
+                false
+            }
+        }
+    }
+
+    fn default_changed(&mut self) -> bool {
+        self.checked_at = Instant::now();
+        let want = self.backend.default_device_id();
+        want.is_some() && want != self.active_device_id
+    }
+
+    fn pause_from_device_lost(&mut self) {
+        if let Ok(mut guard) = self.mixer_slot.lock() {
+            if let Some(mixer) = guard.as_mut() {
+                mixer.pause_immediately();
+            }
+        }
+        self.playing = false;
+        self.idle_since = Some(Instant::now());
+        self.host_paused_request.store(true, Ordering::Release);
+        notify_ui_cb(&self.ui_wakeup);
+    }
+
+    fn handle_command(&mut self, cmd: AudioHostCmd) -> bool {
+        match cmd {
+            AudioHostCmd::EnsureStream => {
+                self.playing = true;
+                self.idle_since = None;
+                if !self.backend.is_open() || self.default_changed() {
+                    self.open_stream();
+                }
+                true
+            }
+            AudioHostCmd::SetPlaybackActive(active) => {
+                self.playing = active;
+                if active {
+                    self.idle_since = None;
+                } else if self.idle_since.is_none() {
+                    self.idle_since = Some(Instant::now());
+                }
+                true
+            }
+            AudioHostCmd::DeviceLost => {
+                let was_id = self.active_device_id.clone();
+                let was_playing = self.playing;
+                self.backend.close_device();
+                self.active_device_id = None;
+                let next_id = self.backend.default_device_id();
+                let disappeared = was_playing && next_id != was_id;
+                if disappeared {
+                    info!(
+                        "audio: output device disappeared ({was_id:?} -> {next_id:?}), pausing playback"
+                    );
+                    self.pause_from_device_lost();
+                }
+                if next_id.is_some() {
+                    let opened = self.open_stream();
+                    if was_playing && !disappeared && (!opened || self.active_device_id != was_id) {
+                        info!("audio: output device failed to recover ({was_id:?}), pausing playback");
+                        self.pause_from_device_lost();
+                    }
+                }
+                true
+            }
+            AudioHostCmd::Shutdown => {
+                self.backend.close_device();
+                self.active_device_id = None;
+                false
+            }
+        }
+    }
+
+    fn handle_poll_tick(&mut self) {
+        if self.playing
+            && self.checked_at.elapsed() >= DEVICE_CHECK
+            && !self.lost.load(Ordering::Relaxed)
+            && ((!self.backend.is_open() && self.backend.default_device_id().is_some())
+                || self.default_changed())
+        {
+            self.open_stream();
+        }
+        if self.playing {
+            self.idle_since = None;
+        } else if self.backend.is_open()
+            && self.idle_since.get_or_insert_with(Instant::now).elapsed() >= IDLE_CLOSE
+        {
+            info!("audio: idle for {:?}, releasing output device", IDLE_CLOSE);
+            self.backend.close_device();
+            self.active_device_id = None;
+        }
+    }
+
+    fn next_timeout(&self) -> Duration {
+        if self.playing {
+            DEVICE_CHECK
+                .saturating_sub(self.checked_at.elapsed())
+                .max(Duration::from_millis(10))
+        } else if self.backend.is_open() {
+            match self.idle_since {
+                Some(since) => IDLE_CLOSE
+                    .saturating_sub(since.elapsed())
+                    .max(Duration::from_millis(10)),
+                None => IDLE_CLOSE,
+            }
+        } else {
+            Duration::from_secs(3600)
+        }
+    }
+}
+
+struct CpalAudioBackend {
+    stream: Option<cpal::Stream>,
+}
+
+impl CpalAudioBackend {
+    fn new() -> Self {
+        Self { stream: None }
+    }
+
+    fn probe_default_sample_rate() -> u32 {
+        cpal::default_host()
+            .default_output_device()
+            .and_then(|d| d.default_output_config().ok())
+            .map(|c| c.sample_rate().0.max(1))
+            .unwrap_or(48_000)
+    }
+}
+
+impl AudioOutputBackend for CpalAudioBackend {
+    fn default_device_id(&mut self) -> Option<String> {
+        cpal::default_host()
+            .default_output_device()
+            .and_then(|d| device_id(&d))
+    }
+
+    fn open_default_device(
+        &mut self,
+        mixer_slot: &Arc<Mutex<Option<MultiVoiceMixer>>>,
+        lost: &Arc<AtomicBool>,
+        host_tx: &mpsc::Sender<AudioHostCmd>,
+    ) -> Result<OpenedDeviceInfo, String> {
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .ok_or_else(|| "no default audio output device found".to_string())?;
+        let id =
+            device_id(&device).ok_or_else(|| "failed to resolve output device id".to_string())?;
+
+        let supported_config = device
+            .default_output_config()
+            .map_err(|e| format!("failed to query default output config: {e}"))?;
+
+        let sample_format = supported_config.sample_format();
+        let default_config: StreamConfig = supported_config.into();
+        let default_channels = default_config.channels.max(1);
+        let wanted_channels = output_channels(default_channels).max(1);
+
+        let try_open = |cfg: &StreamConfig| -> Result<cpal::Stream, String> {
+            let mixer = take_mixer_from_slot(mixer_slot)?;
+            let guard = MixerSlotGuard {
+                slot: Arc::clone(mixer_slot),
+                mixer: Some(mixer),
+            };
+            let lost_cb = Arc::clone(lost);
+            let tx_cb = host_tx.clone();
+            let err_fn = move |err: cpal::StreamError| {
+                warn!("audio output stream error: {err}");
+                if !lost_cb.swap(true, Ordering::Relaxed) {
+                    let _ = tx_cb.send(AudioHostCmd::DeviceLost);
+                }
+            };
+            let stream = match sample_format {
+                SampleFormat::F32 => build_typed_stream::<f32>(&device, cfg, guard, err_fn)?,
+                SampleFormat::I16 => build_typed_stream::<i16>(&device, cfg, guard, err_fn)?,
+                SampleFormat::U16 => build_typed_stream::<u16>(&device, cfg, guard, err_fn)?,
+                SampleFormat::I32 => build_typed_stream::<i32>(&device, cfg, guard, err_fn)?,
+                SampleFormat::U8 => build_typed_stream::<u8>(&device, cfg, guard, err_fn)?,
+                other => {
+                    return Err(format!("unsupported audio output sample format: {other:?}"));
+                }
+            };
+            stream
+                .play()
+                .map_err(|e| format!("failed to start audio output stream: {e}"))?;
+            Ok(stream)
+        };
+
+        let (stream, used_channels) = if wanted_channels != default_channels {
+            let stereo_cfg = StreamConfig {
+                channels: wanted_channels,
+                sample_rate: default_config.sample_rate,
+                buffer_size: default_config.buffer_size,
+            };
+            match try_open(&stereo_cfg) {
+                Ok(s) => {
+                    info!("audio: {default_channels}-channel output device opened as stereo");
+                    (s, wanted_channels)
+                }
+                Err(stereo_err) => {
+                    warn!(
+                        "audio: stereo open failed on {default_channels}-ch device ({stereo_err}); falling back to default config"
+                    );
+                    (try_open(&default_config)?, default_channels)
+                }
+            }
+        } else {
+            (try_open(&default_config)?, default_channels)
+        };
+
+        let sample_rate = default_config.sample_rate.0.max(1);
+        info!(
+            "audio: opened output device {:?} at {} Hz, {} channels, {:?}",
+            id, sample_rate, used_channels, sample_format
+        );
+        self.stream = Some(stream);
+        Ok(OpenedDeviceInfo {
+            id,
+            sample_rate,
+            channels: used_channels,
+        })
+    }
+
+    fn close_device(&mut self) {
+        self.stream = None;
+    }
+
+    fn is_open(&self) -> bool {
+        self.stream.is_some()
+    }
+}
+
+fn run_audio_host_loop<B: AudioOutputBackend>(
+    mut controller: AudioHostController<B>,
+    host_rx: mpsc::Receiver<AudioHostCmd>,
+) {
+    loop {
+        let timeout = controller.next_timeout();
+        match host_rx.recv_timeout(timeout) {
+            Ok(cmd) => {
+                if !controller.handle_command(cmd) {
+                    break;
+                }
+                while let Ok(next_cmd) = host_rx.try_recv() {
+                    if !controller.handle_command(next_cmd) {
+                        return;
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                controller.backend.close_device();
+                break;
+            }
+        }
+        controller.handle_poll_tick();
+    }
+}
+
 #[cfg(test)]
 fn spawn_headless_audio_host_for_test(
     sample_rate: u32,
     cmd_rx: HeapCons<MixerCmd>,
     telemetry: Arc<MixerTelemetry>,
     initial_volume: f32,
-) -> Option<mpsc::SyncSender<()>> {
-    let (shutdown_tx, shutdown_rx) = mpsc::sync_channel::<()>(1);
+) -> Option<mpsc::Sender<AudioHostCmd>> {
+    let (host_tx, host_rx) = mpsc::channel::<AudioHostCmd>();
     let block_frames = (sample_rate as usize / 100).max(64);
 
     let res = std::thread::Builder::new()
@@ -2419,16 +2922,16 @@ fn spawn_headless_audio_host_for_test(
             let mut mixer = MultiVoiceMixer::new(sample_rate, cmd_rx, telemetry, initial_volume);
             let mut scratch = vec![0.0_f32; block_frames * 2];
             loop {
-                match shutdown_rx.recv_timeout(Duration::from_millis(10)) {
-                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                match host_rx.recv_timeout(Duration::from_millis(10)) {
+                    Ok(AudioHostCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {
                         mixer.process(&mut scratch);
                     }
                 }
             }
         });
 
-    res.ok().map(|_| shutdown_tx)
+    res.ok().map(|_| host_tx)
 }
 
 fn spawn_persistent_audio_host(
@@ -2436,25 +2939,31 @@ fn spawn_persistent_audio_host(
     telemetry: Arc<MixerTelemetry>,
     initial_volume: f32,
     audio_thread_error: Arc<Mutex<Option<String>>>,
-) -> (u32, Option<String>, Option<mpsc::SyncSender<()>>) {
+    host_paused_request: Arc<AtomicBool>,
+    ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>>,
+) -> (u32, Option<String>, Option<mpsc::Sender<AudioHostCmd>>) {
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
-    let (shutdown_tx, shutdown_rx) = mpsc::sync_channel::<()>(1);
+    let (host_tx, host_rx) = mpsc::channel::<AudioHostCmd>();
+    let thread_host_tx = host_tx.clone();
 
     let spawn_res = std::thread::Builder::new()
         .name("bong-audio-host".to_string())
         .stack_size(AUDIO_HOST_STACK_BYTES)
         .spawn(move || {
-            match open_output_stream(cmd_rx, telemetry, initial_volume, Arc::clone(&audio_thread_error)) {
-                Ok((rate, stream)) => {
-                    let _ = init_tx.send(Ok(rate));
-                    let _ = shutdown_rx.recv();
-                    drop(stream);
-                }
-                Err(err_msg) => {
-                    error!("cpal output stream initialization failed: {err_msg}");
-                    let _ = init_tx.send(Err(err_msg));
-                }
-            }
+            let sample_rate = CpalAudioBackend::probe_default_sample_rate();
+            let mixer = MultiVoiceMixer::new(sample_rate, cmd_rx, telemetry, initial_volume);
+            let mixer_slot = Arc::new(Mutex::new(Some(mixer)));
+            let _ = init_tx.send(Ok(sample_rate));
+
+            let controller = AudioHostController::new(
+                CpalAudioBackend::new(),
+                mixer_slot,
+                thread_host_tx,
+                audio_thread_error,
+                host_paused_request,
+                ui_wakeup,
+            );
+            run_audio_host_loop(controller, host_rx);
         });
 
     if let Err(err) = spawn_res {
@@ -2466,7 +2975,7 @@ fn spawn_persistent_audio_host(
     }
 
     match init_rx.recv() {
-        Ok(Ok(rate)) => (rate, None, Some(shutdown_tx)),
+        Ok(Ok(rate)) => (rate, None, Some(host_tx)),
         Ok(Err(err_msg)) => (48_000, Some(err_msg), None),
         Err(_) => (
             48_000,
@@ -2476,65 +2985,100 @@ fn spawn_persistent_audio_host(
     }
 }
 
-fn open_output_stream(
-    cmd_rx: HeapCons<MixerCmd>,
-    telemetry: Arc<MixerTelemetry>,
-    initial_volume: f32,
-    audio_thread_error: Arc<Mutex<Option<String>>>,
-) -> Result<(u32, cpal::Stream), String> {
-    let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .ok_or_else(|| "no default audio output device found".to_string())?;
+struct StreamResampleState {
+    resampler: Option<StereoResampler>,
+    device_rate: u32,
+    mixer_scratch: Vec<f32>,
+    resampled_scratch: Vec<f32>,
+    pending_stereo: Vec<f32>,
+}
 
-    let supported_config = device
-        .default_output_config()
-        .map_err(|e| format!("failed to query default output config: {e}"))?;
-
-    let sample_format = supported_config.sample_format();
-    let config: StreamConfig = supported_config.into();
-    let sample_rate = config.sample_rate.0.max(1);
-    let mixer = MultiVoiceMixer::new(sample_rate, cmd_rx, telemetry, initial_volume);
-
-    let stream = match sample_format {
-        SampleFormat::F32 => build_typed_stream::<f32>(&device, &config, mixer, audio_thread_error)?,
-        SampleFormat::I16 => build_typed_stream::<i16>(&device, &config, mixer, audio_thread_error)?,
-        SampleFormat::U16 => build_typed_stream::<u16>(&device, &config, mixer, audio_thread_error)?,
-        other => {
-            return Err(format!("unsupported audio output sample format: {other:?}"));
+impl StreamResampleState {
+    fn new(mixer_rate: u32, device_rate: u32) -> Self {
+        let safe_device_rate = device_rate.max(1);
+        let resampler = (safe_device_rate != mixer_rate)
+            .then(|| StereoResampler::new(mixer_rate, 2, safe_device_rate));
+        let pending_stereo = if resampler.is_some() {
+            Vec::with_capacity(4096 * 2)
+        } else {
+            Vec::new()
+        };
+        Self {
+            resampler,
+            device_rate: safe_device_rate,
+            mixer_scratch: Vec::new(),
+            resampled_scratch: Vec::new(),
+            pending_stereo,
         }
-    };
+    }
 
-    stream
-        .play()
-        .map_err(|e| format!("failed to start audio output stream: {e}"))?;
-
-    Ok((sample_rate, stream))
+    fn render_stereo(
+        &mut self,
+        mixer: &mut MultiVoiceMixer,
+        needed_samples: usize,
+        stereo_scratch: &mut Vec<f32>,
+    ) {
+        if stereo_scratch.len() < needed_samples {
+            stereo_scratch.resize(needed_samples, 0.0_f32);
+        }
+        let Some(resampler) = self.resampler.as_mut() else {
+            mixer.process(&mut stereo_scratch[..needed_samples]);
+            return;
+        };
+        let mixer_rate = mixer.sample_rate().max(1);
+        let ratio_pad = ((mixer_rate / self.device_rate) as usize).max(4) + 4;
+        while self.pending_stereo.len() < needed_samples {
+            let missing_frames = (needed_samples - self.pending_stereo.len()) / 2;
+            let src_frames = ((missing_frames as u64 * u64::from(mixer_rate))
+                / u64::from(self.device_rate))
+            .max(1) as usize
+                + ratio_pad;
+            let src_samples = src_frames * 2;
+            if self.mixer_scratch.len() < src_samples {
+                self.mixer_scratch.resize(src_samples, 0.0_f32);
+            }
+            mixer.process(&mut self.mixer_scratch[..src_samples]);
+            resampler.process(
+                &self.mixer_scratch[..src_samples],
+                &mut self.resampled_scratch,
+            );
+            self.pending_stereo
+                .extend_from_slice(&self.resampled_scratch);
+        }
+        stereo_scratch[..needed_samples].copy_from_slice(&self.pending_stereo[..needed_samples]);
+        self.pending_stereo.drain(..needed_samples);
+    }
 }
 
 fn build_typed_stream<T>(
     device: &cpal::Device,
     config: &StreamConfig,
-    mut mixer: MultiVoiceMixer,
-    audio_thread_error: Arc<Mutex<Option<String>>>,
+    mut mixer_guard: MixerSlotGuard,
+    error_callback: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<cpal::Stream, String>
 where
     T: SizedSample + FromSample<f32>,
 {
     let channels = usize::from(config.channels).max(1);
+    let device_rate = config.sample_rate.0.max(1);
+    let mixer_rate = mixer_guard
+        .mixer
+        .as_ref()
+        .map_or(device_rate, MultiVoiceMixer::sample_rate);
+    let mut resample_state = StreamResampleState::new(mixer_rate, device_rate);
     let mut stereo_scratch = vec![0.0_f32; 4096 * 2];
 
     device
         .build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                let Some(mixer) = mixer_guard.mixer.as_mut() else {
+                    data.fill(T::EQUILIBRIUM);
+                    return;
+                };
                 let frames = data.len() / channels;
                 let needed = frames * 2;
-                if stereo_scratch.len() < needed {
-                    stereo_scratch.resize(needed, 0.0_f32);
-                }
-
-                mixer.process(&mut stereo_scratch[..needed]);
+                resample_state.render_stereo(mixer, needed, &mut stereo_scratch);
 
                 match channels {
                     2 => {
@@ -2570,11 +3114,7 @@ where
                     }
                 }
             },
-            move |err| {
-                if let Ok(mut guard) = audio_thread_error.lock() {
-                    *guard = Some(format!("audio output stream error: {err}"));
-                }
-            },
+            error_callback,
             None,
         )
         .map_err(|e| format!("failed to build output stream: {e}"))
@@ -3901,5 +4441,396 @@ mod tests {
             let expected_idx = (playing_id_at_4 - 1) as usize;
             assert_eq!(snap_final.queue_index, Some(expected_idx));
         });
+    }
+
+    struct MockAudioBackend {
+        default_id: Arc<Mutex<Option<String>>>,
+        default_queries: Arc<AtomicUsize>,
+        open_count: Arc<AtomicUsize>,
+        close_count: Arc<AtomicUsize>,
+        fail_open: Arc<AtomicBool>,
+        opened_id: Option<String>,
+        held_guard: Option<MixerSlotGuard>,
+        lost_flag: Option<Arc<AtomicBool>>,
+        host_tx: Option<mpsc::Sender<AudioHostCmd>>,
+    }
+
+    impl MockAudioBackend {
+        fn new(initial_default: Option<&str>) -> Self {
+            Self {
+                default_id: Arc::new(Mutex::new(initial_default.map(str::to_owned))),
+                default_queries: Arc::new(AtomicUsize::new(0)),
+                open_count: Arc::new(AtomicUsize::new(0)),
+                close_count: Arc::new(AtomicUsize::new(0)),
+                fail_open: Arc::new(AtomicBool::new(false)),
+                opened_id: None,
+                held_guard: None,
+                lost_flag: None,
+                host_tx: None,
+            }
+        }
+
+        fn trigger_stream_error(&self) {
+            if let (Some(lost), Some(tx)) = (&self.lost_flag, &self.host_tx) {
+                if !lost.swap(true, Ordering::Relaxed) {
+                    let _ = tx.send(AudioHostCmd::DeviceLost);
+                }
+            }
+        }
+    }
+
+    impl AudioOutputBackend for MockAudioBackend {
+        fn default_device_id(&mut self) -> Option<String> {
+            self.default_queries.fetch_add(1, Ordering::SeqCst);
+            self.default_id.lock().expect("mock default lock").clone()
+        }
+
+        fn open_default_device(
+            &mut self,
+            mixer_slot: &Arc<Mutex<Option<MultiVoiceMixer>>>,
+            lost: &Arc<AtomicBool>,
+            host_tx: &mpsc::Sender<AudioHostCmd>,
+        ) -> Result<OpenedDeviceInfo, String> {
+            if self.fail_open.load(Ordering::SeqCst) {
+                return Err("mock open failed".to_string());
+            }
+            let id = self
+                .default_id
+                .lock()
+                .expect("mock default lock")
+                .clone()
+                .ok_or_else(|| "no mock output device".to_string())?;
+            let mixer = take_mixer_from_slot(mixer_slot)?;
+            self.held_guard = Some(MixerSlotGuard {
+                slot: Arc::clone(mixer_slot),
+                mixer: Some(mixer),
+            });
+            self.opened_id = Some(id.clone());
+            self.lost_flag = Some(Arc::clone(lost));
+            self.host_tx = Some(host_tx.clone());
+            self.open_count.fetch_add(1, Ordering::SeqCst);
+            Ok(OpenedDeviceInfo {
+                id,
+                sample_rate: 48_000,
+                channels: 2,
+            })
+        }
+
+        fn close_device(&mut self) {
+            if self.opened_id.take().is_some() {
+                self.close_count.fetch_add(1, Ordering::SeqCst);
+            }
+            self.held_guard = None;
+        }
+
+        fn is_open(&self) -> bool {
+            self.opened_id.is_some()
+        }
+    }
+
+    struct TestHostHarness {
+        ctrl: AudioHostController<MockAudioBackend>,
+        host_rx: mpsc::Receiver<AudioHostCmd>,
+        mixer_slot: Arc<Mutex<Option<MultiVoiceMixer>>>,
+        cmd_tx: HeapProd<MixerCmd>,
+        telemetry: Arc<MixerTelemetry>,
+        paused_req: Arc<AtomicBool>,
+        wakeup_hits: Arc<AtomicUsize>,
+    }
+
+    fn make_test_host_controller(initial_default: Option<&str>) -> TestHostHarness {
+        let cmd_rb = HeapRb::<MixerCmd>::new(16);
+        let (cmd_tx, cmd_rx) = cmd_rb.split();
+        let telemetry = Arc::new(MixerTelemetry::new());
+        let mixer = MultiVoiceMixer::new(48_000, cmd_rx, Arc::clone(&telemetry), 1.0);
+        let mixer_slot = Arc::new(Mutex::new(Some(mixer)));
+        let (host_tx, host_rx) = mpsc::channel();
+        let audio_thread_error = Arc::new(Mutex::new(None));
+        let host_paused_request = Arc::new(AtomicBool::new(false));
+        let wakeup_hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&wakeup_hits);
+        let ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>> =
+            Arc::new(Mutex::new(Some(Arc::new(move || {
+                hits_cb.fetch_add(1, Ordering::SeqCst);
+            }))));
+
+        let ctrl = AudioHostController::new(
+            MockAudioBackend::new(initial_default),
+            Arc::clone(&mixer_slot),
+            host_tx,
+            audio_thread_error,
+            Arc::clone(&host_paused_request),
+            ui_wakeup,
+        );
+        TestHostHarness {
+            ctrl,
+            host_rx,
+            mixer_slot,
+            cmd_tx,
+            telemetry,
+            paused_req: host_paused_request,
+            wakeup_hits,
+        }
+    }
+
+    #[test]
+    fn stereo_channel_capping_clamps_surround_to_two() {
+        assert_eq!(output_channels(1), 1);
+        assert_eq!(output_channels(2), 2);
+        assert_eq!(output_channels(6), 2);
+        assert_eq!(output_channels(8), 2);
+    }
+
+    #[test]
+    fn default_device_change_detection_polls_only_while_playing_and_checks_on_resume() {
+        let TestHostHarness {
+            mut ctrl,
+            mixer_slot,
+            ..
+        } = make_test_host_controller(Some("speakers"));
+
+        // Lazy startup: no stream opened yet and paused poll tick must never query devices.
+        assert!(!ctrl.backend.is_open());
+        assert_eq!(ctrl.backend.open_count.load(Ordering::SeqCst), 0);
+        ctrl.handle_poll_tick();
+        assert_eq!(ctrl.backend.default_queries.load(Ordering::SeqCst), 0);
+        assert_eq!(ctrl.next_timeout(), Duration::from_secs(3600));
+
+        // Play starts -> EnsureStream opens immediately on current default ("speakers").
+        assert!(ctrl.handle_command(AudioHostCmd::EnsureStream));
+        assert!(ctrl.backend.is_open());
+        assert_eq!(ctrl.active_device_id.as_deref(), Some("speakers"));
+        assert_eq!(ctrl.backend.open_count.load(Ordering::SeqCst), 1);
+
+        // Same default after DEVICE_CHECK elapsed -> no hot-swap.
+        ctrl.checked_at = Instant::now() - DEVICE_CHECK - Duration::from_millis(50);
+        let queries_before = ctrl.backend.default_queries.load(Ordering::SeqCst);
+        ctrl.handle_poll_tick();
+        assert_eq!(
+            ctrl.backend.default_queries.load(Ordering::SeqCst),
+            queries_before + 1
+        );
+        assert_eq!(ctrl.backend.open_count.load(Ordering::SeqCst), 1);
+        assert_eq!(ctrl.active_device_id.as_deref(), Some("speakers"));
+
+        // Default changes to "headphones" while playing -> hot-swap triggered, mixer preserved, stays playing!
+        *ctrl.backend.default_id.lock().expect("mock default") = Some("headphones".to_string());
+        ctrl.checked_at = Instant::now() - DEVICE_CHECK - Duration::from_millis(50);
+        ctrl.handle_poll_tick();
+        assert_eq!(ctrl.backend.open_count.load(Ordering::SeqCst), 2);
+        assert_eq!(ctrl.active_device_id.as_deref(), Some("headphones"));
+        assert!(ctrl.playing);
+        assert!(ctrl.backend.held_guard.is_some());
+        assert!(mixer_slot.lock().expect("slot").is_none());
+
+        // Pause -> periodic ticks must NOT poll default_output_device() even after DEVICE_CHECK.
+        assert!(ctrl.handle_command(AudioHostCmd::SetPlaybackActive(false)));
+        let queries_when_paused = ctrl.backend.default_queries.load(Ordering::SeqCst);
+        *ctrl.backend.default_id.lock().expect("mock default") = Some("usb-dac".to_string());
+        ctrl.checked_at = Instant::now() - DEVICE_CHECK - Duration::from_millis(50);
+        ctrl.handle_poll_tick();
+        assert_eq!(
+            ctrl.backend.default_queries.load(Ordering::SeqCst),
+            queries_when_paused,
+            "must never poll default output device while paused"
+        );
+        assert_eq!(ctrl.active_device_id.as_deref(), Some("headphones"));
+
+        // Resume -> EnsureStream immediately detects "usb-dac" and swaps before playback resumes.
+        assert!(ctrl.handle_command(AudioHostCmd::EnsureStream));
+        assert_eq!(ctrl.backend.open_count.load(Ordering::SeqCst), 3);
+        assert_eq!(ctrl.active_device_id.as_deref(), Some("usb-dac"));
+        assert!(ctrl.playing);
+
+        // Pause for >= IDLE_CLOSE -> stream is released and mixer returns to slot; 0% idle sleep after.
+        assert!(ctrl.handle_command(AudioHostCmd::SetPlaybackActive(false)));
+        ctrl.idle_since = Some(Instant::now() - IDLE_CLOSE - Duration::from_millis(50));
+        ctrl.handle_poll_tick();
+        assert!(!ctrl.backend.is_open());
+        assert!(ctrl.active_device_id.is_none());
+        assert!(mixer_slot.lock().expect("slot").is_some());
+        assert_eq!(ctrl.next_timeout(), Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn device_lost_pauses_on_disappeared_device_and_continues_on_same_device_or_manual_switch() {
+        // 1. Headphones unplugged while playing -> Windows falls back to speakers -> pauses cleanly!
+        let TestHostHarness {
+            mut ctrl,
+            host_rx,
+            mut cmd_tx,
+            telemetry: tel,
+            paused_req,
+            wakeup_hits: wake,
+            ..
+        } = make_test_host_controller(Some("headphones"));
+
+        // Seed mixer with an active DC voice so we verify pause_immediately zeroes output.
+        let rb = HeapRb::<f32>::new(4096);
+        let (mut prod, cons) = rb.split();
+        prod.push_slice(&vec![0.5_f32; 2048]);
+        let v = Box::new(Voice::new(1, cons, Arc::new(AtomicBool::new(false)), 0, 5_000));
+        assert!(cmd_tx.try_push(MixerCmd::AddVoice { voice: v, fade_in_ms: 0 }).is_ok());
+
+        assert!(ctrl.handle_command(AudioHostCmd::EnsureStream));
+        {
+            let guard = ctrl.backend.held_guard.as_mut().expect("held mixer");
+            let mixer = guard.mixer.as_mut().expect("mixer");
+            let mut warmup = vec![0.0_f32; 480 * 2];
+            mixer.process(&mut warmup);
+            assert!(warmup[warmup.len() - 2] > 0.4);
+        }
+
+        // Simulate headphones unplugged: default switches to speakers AND err_fn fires twice (debounced).
+        *ctrl.backend.default_id.lock().expect("mock default") = Some("speakers".to_string());
+        ctrl.backend.trigger_stream_error();
+        ctrl.backend.trigger_stream_error();
+        assert!(ctrl.lost.load(Ordering::Relaxed));
+
+        // While DeviceLost is pending, DEVICE_CHECK must NOT hot-swap ahead of DeviceLost.
+        ctrl.checked_at = Instant::now() - DEVICE_CHECK - Duration::from_millis(50);
+        let opens_before_lost = ctrl.backend.open_count.load(Ordering::SeqCst);
+        ctrl.handle_poll_tick();
+        assert_eq!(ctrl.backend.open_count.load(Ordering::SeqCst), opens_before_lost);
+
+        // Only 1 DeviceLost command was queued despite 2 error callbacks.
+        let cmd = host_rx.try_recv().expect("expected debounced DeviceLost");
+        assert!(matches!(cmd, AudioHostCmd::DeviceLost));
+        assert!(host_rx.try_recv().is_err());
+
+        assert!(ctrl.handle_command(cmd));
+        assert!(!ctrl.playing, "disappeared device must pause playback cleanly");
+        assert!(paused_req.load(Ordering::Acquire));
+        assert!(tel.is_master_paused.load(Ordering::Relaxed));
+        assert!(wake.load(Ordering::SeqCst) >= 1);
+        assert!(!ctrl.lost.load(Ordering::Relaxed));
+
+        // Fallback speakers stream (if open while paused) must output pure silence (0.0) so nothing blasts!
+        if let Some(guard) = ctrl.backend.held_guard.as_mut() {
+            let mixer = guard.mixer.as_mut().expect("mixer");
+            let mut after_lost = vec![0.0_f32; 480 * 2];
+            mixer.process(&mut after_lost);
+            assert!(after_lost.iter().all(|&s| s == 0.0));
+        }
+
+        // 2. Last device unplugged (None available) while playing -> pauses cleanly with no open stream.
+        *ctrl.backend.default_id.lock().expect("mock default") = Some("headphones".to_string());
+        assert!(ctrl.handle_command(AudioHostCmd::EnsureStream));
+        *ctrl.backend.default_id.lock().expect("mock default") = None;
+        ctrl.backend.trigger_stream_error();
+        let cmd2 = host_rx.try_recv().expect("DeviceLost");
+        assert!(ctrl.handle_command(cmd2));
+        assert!(!ctrl.playing);
+        assert!(!ctrl.backend.is_open());
+
+        // 3. Same device transient hiccup -> recovers and stays playing.
+        *ctrl.backend.default_id.lock().expect("mock default") = Some("headphones".to_string());
+        assert!(ctrl.handle_command(AudioHostCmd::EnsureStream));
+        paused_req.store(false, Ordering::Release);
+        ctrl.backend.trigger_stream_error();
+        let cmd3 = host_rx.try_recv().expect("DeviceLost");
+        assert!(ctrl.handle_command(cmd3));
+        assert!(ctrl.playing, "transient hiccup on same device must stay playing");
+        assert!(!paused_req.load(Ordering::Acquire));
+        assert_eq!(ctrl.active_device_id.as_deref(), Some("headphones"));
+
+        // 4. Manual Windows default switch while playing -> stays playing on new device.
+        *ctrl.backend.default_id.lock().expect("mock default") = Some("speakers".to_string());
+        ctrl.checked_at = Instant::now() - DEVICE_CHECK - Duration::from_millis(50);
+        ctrl.handle_poll_tick();
+        assert!(ctrl.playing, "manual default switch must stay playing");
+        assert!(!paused_req.load(Ordering::Acquire));
+        assert_eq!(ctrl.active_device_id.as_deref(), Some("speakers"));
+    }
+
+    #[test]
+    fn host_paused_request_syncs_audio_engine_snapshot_to_paused() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+        rt.block_on(async {
+            let db = Db::open_in_memory().expect("in-memory db");
+            let sc = ScClient::new(db.clone()).expect("sc client");
+            let engine =
+                AudioEngine::new_headless_for_test(sc, db, tokio::runtime::Handle::current(), 48_000);
+            let track = Track {
+                id: 99,
+                title: "Headphone Track".into(),
+                artist: "Bông".into(),
+                duration_ms: 120_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: "https://soundcloud.com/bong/99".into(),
+                transcodings: vec![],
+            };
+            {
+                let mut st = engine.inner.state.lock().expect("state lock");
+                st.snapshot.active_track = Some(track);
+                st.snapshot.is_playing = true;
+                st.desired_paused = false;
+            }
+            engine
+                .inner
+                .host_paused_request
+                .store(true, Ordering::Release);
+
+            let snap = engine.snapshot();
+            assert!(!snap.is_playing, "snapshot must reflect DeviceLost pause");
+            assert!(
+                engine.inner.state.lock().expect("state").desired_paused,
+                "desired_paused must be synced to true"
+            );
+        });
+    }
+
+    #[test]
+    fn sample_rate_mismatch_resamples_mixer_output_cleanly_without_reloading_voice() {
+        let cmd_rb = HeapRb::<MixerCmd>::new(8);
+        let (mut cmd_tx, cmd_rx) = cmd_rb.split();
+        let telemetry = Arc::new(MixerTelemetry::new());
+        let mut mixer = MultiVoiceMixer::new(48_000, cmd_rx, telemetry, 1.0);
+
+        let rb = HeapRb::<f32>::new(48_000 * 2 + 16);
+        let (mut prod, cons) = rb.split();
+        let mut sine = Vec::with_capacity(48_000 * 2);
+        for i in 0..48_000 {
+            let s = ((std::f64::consts::TAU * 440.0 * (i as f64)) / 48_000.0).sin() as f32 * 0.5;
+            sine.push(s);
+            sine.push(s);
+        }
+        prod.push_slice(&sine);
+        let v = Box::new(Voice::new(1, cons, Arc::new(AtomicBool::new(true)), 0, 1_000));
+        assert!(cmd_tx.try_push(MixerCmd::AddVoice { voice: v, fade_in_ms: 0 }).is_ok());
+
+        // Hot-swapped onto a 44.1 kHz output device while mixer runs at 48 kHz.
+        let mut resample_state = StreamResampleState::new(48_000, 44_100);
+        let mut stereo_scratch = Vec::new();
+
+        for _ in 0..10 {
+            resample_state.render_stereo(
+                &mut mixer,
+                441 * 2, // 10 ms at 44.1 kHz
+                &mut stereo_scratch,
+            );
+            assert_eq!(stereo_scratch.len(), 441 * 2);
+        }
+        let rms: f32 = (stereo_scratch.iter().map(|s| s * s).sum::<f32>()
+            / (stereo_scratch.len() as f32))
+            .sqrt();
+        assert!(rms > 0.25 && rms < 0.45, "unexpected resampled RMS: {rms}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_device_id_is_stable_across_repeated_queries() {
+        let host = cpal::default_host();
+        if let Some(dev) = host.default_output_device() {
+            let id1 = device_id(&dev);
+            let id2 = device_id(&dev);
+            assert!(id1.is_some());
+            assert_eq!(id1, id2);
+        }
     }
 }

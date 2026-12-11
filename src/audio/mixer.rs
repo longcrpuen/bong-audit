@@ -937,6 +937,25 @@ impl MultiVoiceMixer {
         }
     }
 
+    /// Returns the mixer's internal processing sample rate in Hz.
+    #[inline]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Immediately pauses at zero gain and clears lookahead delay so switching away from
+    /// a lost output device never leaks audio onto a fallback endpoint.
+    pub fn pause_immediately(&mut self) {
+        self.paused_target = true;
+        self.pause_gain = 0.0;
+        self.voices
+            .retain(|v| !matches!(v.fade, VoiceFadeState::FadeOut { .. }));
+        self.limiter.reset();
+        self.telemetry
+            .is_master_paused
+            .store(true, Ordering::Relaxed);
+    }
+
     #[inline]
     fn ms_to_frames(&self, ms: u32) -> u64 {
         (u64::from(ms) * u64::from(self.sample_rate)) / 1000
