@@ -1713,31 +1713,29 @@ pub fn render_horizontal_shelf(
     }
 }
 
-fn pulse_tonal_color(ui: &Ui, theme: &BongTheme, phase_shift: f32, soft: bool) -> Color32 {
-    let t = ui.input(|i| i.time) as f32;
-    let wave = ((t * 2.8 - phase_shift).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-    let low = if soft {
-        theme.panel_fill(theme.surface_container_low)
-    } else {
-        theme.panel_fill(theme.surface_container)
-    };
-    let high = if soft {
-        theme.panel_fill(theme.surface_container_high)
-    } else {
-        theme.panel_fill(theme.surface_container_highest)
-    };
-    let k = wave * 0.75;
-    let inv = 1.0 - k;
-    Color32::from_rgba_unmultiplied(
-        (f32::from(low.r()) * inv + f32::from(high.r()) * k).round() as u8,
-        (f32::from(low.g()) * inv + f32::from(high.g()) * k).round() as u8,
-        (f32::from(low.b()) * inv + f32::from(high.b()) * k).round() as u8,
-        (f32::from(low.a()) * inv + f32::from(high.a()) * k).round() as u8,
-    )
+pub fn shimmer_band(ui: &Ui, theme: &BongTheme, r: Rect, radius: f32, time: f64) {
+    let phase = ((time * 0.8) % 1.6) as f32 - 0.3;
+    let x = r.left() + (r.width() + 400.0) * phase - 200.0;
+    let band = Rect::from_min_max(
+        pos2((x - 120.0).max(r.left()), r.top()),
+        pos2((x + 120.0).min(r.right()), r.bottom()),
+    );
+    if band.width() > 0.0 {
+        let cr = CornerRadius::same(radius.round().clamp(0.0, 255.0) as u8);
+        ui.painter()
+            .rect_filled(band, cr, unorm_ink(theme.is_light, 0.04));
+    }
 }
 
-fn schedule_loading_shimmer(ui: &Ui) {
-    if ui.is_rect_visible(ui.max_rect()) && ui.opacity() > 0.001 {
+fn paint_skeleton_block(ui: &Ui, theme: &BongTheme, r: Rect, radius: f32, time: f64) {
+    let cr = CornerRadius::same(radius.round().clamp(0.0, 255.0) as u8);
+    ui.painter()
+        .rect_filled(r, cr, unorm_ink(theme.is_light, 0.06));
+    shimmer_band(ui, theme, r, radius, time);
+}
+
+fn mark_skeleton_shown(ui: &Ui, rendered_rect: Rect) {
+    if ui.is_rect_visible(rendered_rect) && ui.opacity() > 0.001 {
         let now = ui.ctx().cumulative_pass_nr();
         ui.ctx().data_mut(|d| d.insert_temp(skeleton_id(), now));
         ui.ctx().request_repaint_after(SKELETON_REPAINT_INTERVAL);
@@ -1752,72 +1750,71 @@ pub fn render_skeleton_square_card_shelf(
     art_dim: f32,
     max_cards: usize,
 ) {
-    schedule_loading_shimmer(ui);
+    let time = ui.input(|i| i.time);
     let gap = 12.0_f32;
     let (whole_count, _) = whole_card_shelf_viewport(ui.available_width(), card_w, gap);
     let fit_count = whole_count.clamp(1, max_cards);
 
-    ui.horizontal(|ui| {
+    let shelf_resp = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         for idx in 0..fit_count {
-            let phase = idx as f32 * 0.42;
             let (card_rect, _) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::hover());
+            if !ui.is_rect_visible(card_rect) {
+                continue;
+            }
             let pad_x = ((card_w - art_dim) * 0.5).max(4.0);
             let art_rect = Rect::from_min_size(
                 pos2(card_rect.left() + pad_x, card_rect.top() + 4.0),
                 vec2(art_dim, art_dim),
             );
-            let p = ui.painter();
-            p.rect_filled(
-                art_rect,
-                CornerRadius::same(14),
-                pulse_tonal_color(ui, theme, phase, false),
-            );
+            paint_skeleton_block(ui, theme, art_rect, 8.0, time);
 
             let title_w = art_dim * if idx % 2 == 0 { 0.78 } else { 0.64 };
             let title_rect = Rect::from_min_size(
                 pos2(art_rect.left(), art_rect.bottom() + 10.0),
                 vec2(title_w, 12.0),
             );
-            p.rect_filled(
-                title_rect,
-                CornerRadius::same(6),
-                pulse_tonal_color(ui, theme, phase + 0.2, false),
-            );
+            paint_skeleton_block(ui, theme, title_rect, 6.0, time);
 
             let sub_w = art_dim * if idx % 2 == 0 { 0.52 } else { 0.44 };
             let sub_rect = Rect::from_min_size(
                 pos2(art_rect.left(), title_rect.bottom() + 7.0),
                 vec2(sub_w, 10.0),
             );
-            p.rect_filled(
-                sub_rect,
-                CornerRadius::same(5),
-                pulse_tonal_color(ui, theme, phase + 0.35, true),
-            );
+            paint_skeleton_block(ui, theme, sub_rect, 4.0, time);
         }
     });
+    mark_skeleton_shown(ui, shelf_resp.response.rect);
 }
 
 pub fn render_skeleton_artist_shelf(ui: &mut Ui, theme: &BongTheme, max_cards: usize) {
-    schedule_loading_shimmer(ui);
+    let time = ui.input(|i| i.time);
     let card_w = 124.0_f32;
     let card_h = 168.0_f32;
     let gap = 12.0_f32;
     let (whole_count, _) = whole_card_shelf_viewport(ui.available_width(), card_w, gap);
     let fit_count = whole_count.clamp(1, max_cards);
 
-    ui.horizontal(|ui| {
+    let shelf_resp = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         for idx in 0..fit_count {
-            let phase = idx as f32 * 0.38;
             let (card_rect, _) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::hover());
+            if !ui.is_rect_visible(card_rect) {
+                continue;
+            }
             let avatar_center = pos2(card_rect.center().x, card_rect.top() + 58.0);
-            let p = ui.painter();
-            p.circle_filled(
+            let avatar_r = 48.0_f32;
+            let avatar_rect = Rect::from_center_size(avatar_center, Vec2::splat(avatar_r * 2.0));
+            let phase = ((time * 0.8) % 1.6) as f32 - 0.3;
+            let x = avatar_rect.left() + (avatar_rect.width() + 400.0) * phase - 200.0;
+            let band_left = (x - 120.0).max(avatar_rect.left());
+            let band_right = (x + 120.0).min(avatar_rect.right());
+            let sweep_cover =
+                ((band_right - band_left).max(0.0) / avatar_rect.width().max(1.0)).clamp(0.0, 1.0);
+            ui.painter().circle_filled(
                 avatar_center,
-                48.0,
-                pulse_tonal_color(ui, theme, phase, false),
+                avatar_r,
+                unorm_ink(theme.is_light, 0.06 + 0.04 * sweep_cover),
             );
 
             let name_w = if idx % 2 == 0 { 78.0 } else { 64.0 };
@@ -1825,27 +1822,20 @@ pub fn render_skeleton_artist_shelf(ui: &mut Ui, theme: &BongTheme, max_cards: u
                 pos2(card_rect.center().x, card_rect.top() + 120.0),
                 vec2(name_w, 12.0),
             );
-            p.rect_filled(
-                name_rect,
-                CornerRadius::same(6),
-                pulse_tonal_color(ui, theme, phase + 0.18, false),
-            );
+            paint_skeleton_block(ui, theme, name_rect, 6.0, time);
 
             let meta_rect = Rect::from_center_size(
                 pos2(card_rect.center().x, card_rect.top() + 138.0),
                 vec2(52.0, 9.5),
             );
-            p.rect_filled(
-                meta_rect,
-                CornerRadius::same(5),
-                pulse_tonal_color(ui, theme, phase + 0.32, true),
-            );
+            paint_skeleton_block(ui, theme, meta_rect, 4.0, time);
         }
     });
+    mark_skeleton_shown(ui, shelf_resp.response.rect);
 }
 
 pub fn render_skeleton_track_grid(ui: &mut Ui, theme: &BongTheme, rows: usize) {
-    schedule_loading_shimmer(ui);
+    let time = ui.input(|i| i.time);
     let avail_w = ui.available_width();
     let gap = HOME_GRID_COL_GAP;
     let cols = if avail_w >= 820.0 {
@@ -1859,25 +1849,22 @@ pub fn render_skeleton_track_grid(ui: &mut Ui, theme: &BongTheme, rows: usize) {
         .floor()
         .max(180.0);
 
-    ui.vertical(|ui| {
+    let grid_resp = ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
         for r in 0..rows {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for c in 0..cols {
                     let idx = r * cols + c;
-                    let phase = idx as f32 * 0.32;
                     let (tile_rect, _) = ui.allocate_exact_size(vec2(tile_w, 56.0), Sense::hover());
-                    let p = ui.painter();
+                    if !ui.is_rect_visible(tile_rect) {
+                        continue;
+                    }
                     let art_rect = Rect::from_min_size(
                         pos2(tile_rect.left() + 10.0, tile_rect.center().y - 23.0),
                         vec2(46.0, 46.0),
                     );
-                    p.rect_filled(
-                        art_rect,
-                        CornerRadius::same(8),
-                        pulse_tonal_color(ui, theme, phase, false),
-                    );
+                    paint_skeleton_block(ui, theme, art_rect, 8.0, time);
 
                     let text_avail = (tile_rect.right() - art_rect.right() - 28.0).max(72.0);
                     let title_ratio = [0.74_f32, 0.60, 0.82, 0.66][idx % 4];
@@ -1890,40 +1877,32 @@ pub fn render_skeleton_track_grid(ui: &mut Ui, theme: &BongTheme, rows: usize) {
                         pos2(art_rect.right() + 10.0, tile_rect.center().y + 4.0),
                         vec2(text_avail * sub_ratio, 9.5),
                     );
-                    p.rect_filled(
-                        title_rect,
-                        CornerRadius::same(6),
-                        pulse_tonal_color(ui, theme, phase + 0.16, false),
-                    );
-                    p.rect_filled(
-                        sub_rect,
-                        CornerRadius::same(5),
-                        pulse_tonal_color(ui, theme, phase + 0.30, true),
-                    );
+                    paint_skeleton_block(ui, theme, title_rect, 6.0, time);
+                    paint_skeleton_block(ui, theme, sub_rect, 4.0, time);
                 }
             });
         }
     });
+    mark_skeleton_shown(ui, grid_resp.response.rect);
 }
 
 pub fn render_skeleton_track_rows(ui: &mut Ui, theme: &BongTheme, count: usize) {
-    schedule_loading_shimmer(ui);
+    let time = ui.input(|i| i.time);
     let row_w = ui.available_width().max(180.0);
     ui.spacing_mut().item_spacing.y = 2.0;
 
+    let mut bounds = Rect::NOTHING;
     for idx in 0..count {
-        let phase = idx as f32 * 0.28;
         let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, 54.0), Sense::hover());
-        let p = ui.painter();
+        bounds = bounds.union(row_rect);
+        if !ui.is_rect_visible(row_rect) {
+            continue;
+        }
         let art_rect = Rect::from_min_size(
             pos2(row_rect.left() + 10.0, row_rect.center().y - 21.0),
             vec2(42.0, 42.0),
         );
-        p.rect_filled(
-            art_rect,
-            CornerRadius::same(8),
-            pulse_tonal_color(ui, theme, phase, false),
-        );
+        paint_skeleton_block(ui, theme, art_rect, 8.0, time);
 
         let text_span = (row_rect.width() - 150.0).max(80.0);
         let title_ratio = [0.44_f32, 0.58, 0.37, 0.51][idx % 4];
@@ -1936,33 +1915,24 @@ pub fn render_skeleton_track_rows(ui: &mut Ui, theme: &BongTheme, count: usize) 
             pos2(art_rect.right() + 10.0, row_rect.center().y + 4.0),
             vec2(text_span * artist_ratio, 10.0),
         );
-        p.rect_filled(
-            title_rect,
-            CornerRadius::same(6),
-            pulse_tonal_color(ui, theme, phase + 0.15, false),
-        );
-        p.rect_filled(
-            artist_rect,
-            CornerRadius::same(5),
-            pulse_tonal_color(ui, theme, phase + 0.28, true),
-        );
+        paint_skeleton_block(ui, theme, title_rect, 6.0, time);
+        paint_skeleton_block(ui, theme, artist_rect, 4.0, time);
 
         if row_rect.width() >= 280.0 {
             let dur_rect = Rect::from_min_size(
                 pos2(row_rect.right() - 52.0, row_rect.center().y - 5.5),
                 vec2(38.0, 11.0),
             );
-            p.rect_filled(
-                dur_rect,
-                CornerRadius::same(5),
-                pulse_tonal_color(ui, theme, phase + 0.35, true),
-            );
+            paint_skeleton_block(ui, theme, dur_rect, 4.0, time);
         }
+    }
+    if bounds.is_positive() {
+        mark_skeleton_shown(ui, bounds);
     }
 }
 
 pub fn render_skeleton_unified_search(ui: &mut Ui, theme: &BongTheme) {
-    schedule_loading_shimmer(ui);
+    let time = ui.input(|i| i.time);
     let avail_w = ui.available_width();
     let split = avail_w >= 680.0;
     let gap = 14.0_f32;
@@ -1975,19 +1945,18 @@ pub fn render_skeleton_unified_search(ui: &mut Ui, theme: &BongTheme) {
         );
         ui.add_space(8.0);
         let (card_rect, _) = ui.allocate_exact_size(vec2(width, 196.0), Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(
+        mark_skeleton_shown(ui, card_rect);
+        if !ui.is_rect_visible(card_rect) {
+            return;
+        }
+        ui.painter().rect_filled(
             card_rect,
             CornerRadius::same(18),
             theme.panel_fill(theme.surface_container_low),
         );
         let inner = card_rect.shrink2(vec2(16.0, 14.0));
         let art_rect = Rect::from_min_size(inner.min, vec2(88.0, 88.0));
-        p.rect_filled(
-            art_rect,
-            CornerRadius::same(14),
-            pulse_tonal_color(ui, theme, 0.0, false),
-        );
+        paint_skeleton_block(ui, theme, art_rect, 8.0, time);
         let title_rect = Rect::from_min_size(
             pos2(inner.left(), art_rect.bottom() + 10.0),
             vec2((inner.width() * 0.64).max(110.0), 15.0),
@@ -2000,21 +1969,9 @@ pub fn render_skeleton_unified_search(ui: &mut Ui, theme: &BongTheme) {
             pos2(inner.left(), sub_rect.bottom() + 10.0),
             vec2(96.0, 26.0),
         );
-        p.rect_filled(
-            title_rect,
-            CornerRadius::same(7),
-            pulse_tonal_color(ui, theme, 0.18, false),
-        );
-        p.rect_filled(
-            sub_rect,
-            CornerRadius::same(5),
-            pulse_tonal_color(ui, theme, 0.30, true),
-        );
-        p.rect_filled(
-            pill_rect,
-            CornerRadius::same(13),
-            pulse_tonal_color(ui, theme, 0.42, false),
-        );
+        paint_skeleton_block(ui, theme, title_rect, 6.0, time);
+        paint_skeleton_block(ui, theme, sub_rect, 4.0, time);
+        paint_skeleton_block(ui, theme, pill_rect, 8.0, time);
     };
 
     if split {
@@ -2858,5 +2815,134 @@ mod tests {
             Duration::MAX,
             "off-screen equalizer must request zero repaints"
         );
+    }
+
+    #[test]
+    fn skeleton_shimmer_uses_unorm_ink_6_percent_radii_8_6_4_and_gates_66ms_repaints() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+
+        for is_light in [false, true] {
+            let ctx = egui::Context::default();
+            configure_vietnamese_fonts(&ctx);
+            let theme = BongTheme::from_appearance(
+                &AppearanceConfig {
+                    preset: PresetId::Clarity,
+                    theme_mode: if is_light {
+                        crate::ui::classic::preset::ThemeMode::Light
+                    } else {
+                        crate::ui::classic::preset::ThemeMode::Dark
+                    },
+                    ..Default::default()
+                },
+                None,
+                Color32::WHITE,
+                is_light,
+            );
+            // Warm up Pass 0 with an empty panel so egui settles initial layout without priming a timer,
+            // then pick t=1.0s (phase = 0.5) so shimmer_band centers over the rendered rects.
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(0.9),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |_ui| {});
+                },
+            );
+            let vis_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(1.0),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            render_skeleton_track_rows(ui, &theme, 2);
+                        });
+                },
+            );
+            assert!(skeleton_shown(&ctx));
+            let vis_delay = vis_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert!(
+                vis_delay <= SKELETON_REPAINT_INTERVAL && vis_delay >= Duration::from_millis(40),
+                "expected ~66ms (15 FPS) repaint while skeleton is visible, got {vis_delay:?}"
+            );
+
+            let base_ink = unorm_ink(is_light, 0.06);
+            let band_ink = unorm_ink(is_light, 0.04);
+            let base_rects: Vec<_> = vis_out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Rect(r) if r.fill == base_ink => Some(r.corner_radius),
+                    _ => None,
+                })
+                .collect();
+            assert!(base_rects.contains(&CornerRadius::same(8)));
+            assert!(base_rects.contains(&CornerRadius::same(6)));
+            assert!(base_rects.contains(&CornerRadius::same(4)));
+            assert!(
+                vis_out.shapes.iter().any(|cs| match &cs.shape {
+                    egui::Shape::Rect(r) => r.fill == band_ink && r.rect.width() > 0.0,
+                    _ => false,
+                }),
+                "shimmer_band must paint unorm_ink(is_light={is_light}, 0.04) sweep"
+            );
+
+            // Offscreen (clipped out) -> 0 repaints and !skeleton_shown.
+            let mut off_out = egui::FullOutput::default();
+            for step in 1..=3 {
+                off_out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(1.0 + f64::from(step) * 0.1),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(Frame::NONE)
+                            .show(ctx, |ui| {
+                                ui.set_clip_rect(Rect::from_min_size(Pos2::ZERO, vec2(100.0, 40.0)));
+                                ui.add_space(200.0);
+                                render_skeleton_square_card_shelf(ui, &theme, 142.0, 204.0, 128.0, 4);
+                            });
+                    },
+                );
+            }
+            assert!(!skeleton_shown(&ctx));
+            assert_eq!(
+                off_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                Duration::MAX
+            );
+
+            // Loaded content (no skeleton rendered) -> 0 repaints and !skeleton_shown.
+            let mut loaded_out = egui::FullOutput::default();
+            for step in 1..=3 {
+                loaded_out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(1.5 + f64::from(step) * 0.1),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(Frame::NONE)
+                            .show(ctx, |ui| {
+                                ui.label("Loaded content");
+                            });
+                    },
+                );
+            }
+            assert!(!skeleton_shown(&ctx));
+            assert_eq!(
+                loaded_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                Duration::MAX
+            );
+        }
     }
 }

@@ -185,6 +185,8 @@ pub struct CoverBackdrop {
     duration_secs: f32,
     contrast: f32,
     luma_floor: f32,
+    last_light: Option<bool>,
+    pending_light: Option<bool>,
     pub builds: u32,
 }
 
@@ -202,8 +204,15 @@ impl CoverBackdrop {
             duration_secs: 0.95,
             contrast: 1.0,
             luma_floor: 0.0,
+            last_light: None,
+            pending_light: None,
             builds: 0,
         }
+    }
+
+    /// Synchronizes Light/Dark mode; flipping mode snaps immediately without crossfade.
+    pub fn set_light(&mut self, is_light: bool) {
+        self.pending_light = Some(is_light);
     }
 
     /// Page contrast baked into the next texture (`1.0` = neutral); part of the texture cache key.
@@ -241,6 +250,15 @@ impl CoverBackdrop {
         now_secs: f64,
         crossfade_secs: f32,
     ) -> BackdropFrame {
+        let cur_light = self.pending_light.unwrap_or(false);
+        let light_changed = self.last_light.is_some_and(|prev| prev != cur_light);
+        self.last_light = Some(cur_light);
+        if light_changed {
+            self.prev_layer = None;
+            self.started_at = None;
+            self.cur_visual = None;
+        }
+
         let trimmed_url = if wants_cover {
             cover_url.map(str::trim).filter(|u| !u.is_empty())
         } else {
@@ -794,5 +812,98 @@ mod tests {
         let far_b = drift_uv(10_000.0 + dt, 1.0, true);
         assert!((far_b.min.x - far_a.min.x).abs() < 0.002);
         assert!((far_b.min.y - far_a.min.y).abs() < 0.002);
+    }
+
+    #[test]
+    fn set_light_snaps_instantly_even_mid_crossfade_while_track_change_fades() {
+        use crate::ui::classic::preset::BACKDROP_CROSSFADE_SECS;
+        use crate::ui::color::unorm_black;
+
+        let ctx = egui::Context::default();
+        let small_a = downscale_backdrop(&cover([220, 60, 80]));
+        let small_b = downscale_backdrop(&cover([40, 140, 240]));
+        let mut bd = CoverBackdrop::new("light_snap");
+        let scrim = unorm_black(0.65);
+
+        bd.set_light(false);
+        let f0 = bd.step(
+            &ctx,
+            PresetId::AppleMusicRefine,
+            true,
+            Some("a"),
+            Some(&small_a),
+            None,
+            0.5,
+            true,
+            Color32::from_rgb(0x0C, 0x0A, 0x0E),
+            scrim,
+            0.45,
+            0.0,
+            BACKDROP_CROSSFADE_SECS,
+        );
+        assert_eq!(f0.blend, 1.0);
+        assert!(!f0.animating);
+
+        // Track change within the same mode starts a 1.5s crossfade.
+        bd.set_light(false);
+        let f_mid = bd.step(
+            &ctx,
+            PresetId::AppleMusicRefine,
+            true,
+            Some("b"),
+            Some(&small_b),
+            None,
+            0.5,
+            true,
+            Color32::from_rgb(0x0C, 0x0A, 0x0E),
+            scrim,
+            0.45,
+            1.0,
+            BACKDROP_CROSSFADE_SECS,
+        );
+        assert!(f_mid.animating);
+        assert!(f_mid.prev.is_some());
+
+        // Mid-crossfade Light flip snaps immediately with no prev layer.
+        bd.set_light(true);
+        let f_light = bd.step(
+            &ctx,
+            PresetId::AppleMusicRefine,
+            false,
+            Some("b"),
+            Some(&small_b),
+            None,
+            0.5,
+            true,
+            Color32::from_rgb(0xF6, 0xF4, 0xF8),
+            Color32::TRANSPARENT,
+            1.0,
+            1.2,
+            BACKDROP_CROSSFADE_SECS,
+        );
+        assert_eq!(f_light.blend, 1.0);
+        assert!(!f_light.animating);
+        assert!(f_light.prev.is_none());
+
+        // Flipping back to Dark also snaps immediately.
+        bd.set_light(false);
+        let f_dark = bd.step(
+            &ctx,
+            PresetId::AppleMusicRefine,
+            true,
+            Some("b"),
+            Some(&small_b),
+            None,
+            0.5,
+            true,
+            Color32::from_rgb(0x0C, 0x0A, 0x0E),
+            scrim,
+            0.45,
+            2.0,
+            BACKDROP_CROSSFADE_SECS,
+        );
+        assert_eq!(f_dark.blend, 1.0);
+        assert!(!f_dark.animating);
+        assert!(f_dark.prev.is_none());
     }
 }

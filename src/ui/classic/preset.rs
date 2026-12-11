@@ -34,6 +34,9 @@ pub struct FrostedGlassRequest {
     pub saturate: f32,
     pub contrast: f32,
     pub opacity: f32,
+    pub contained: bool,
+    pub fade: f32,
+    pub feather: f32,
 }
 
 pub fn paint_frosted_glass(
@@ -42,6 +45,20 @@ pub fn paint_frosted_glass(
     corner_radius: f32,
     glass: GlassSpec,
     opacity: f32,
+) {
+    paint_frosted_glass_ex(painter, rect, corner_radius, glass, opacity, false, 0.0, 0.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_frosted_glass_ex(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    corner_radius: f32,
+    glass: GlassSpec,
+    opacity: f32,
+    contained: bool,
+    fade: f32,
+    feather: f32,
 ) {
     let op = opacity.clamp(0.0, 1.0);
     if op <= 0.005 || rect.width() <= 1.0 || rect.height() <= 1.0 {
@@ -56,6 +73,9 @@ pub fn paint_frosted_glass(
             saturate: glass.saturate.max(0.0),
             contrast: glass.contrast.max(0.0),
             opacity: op,
+            contained,
+            fade: fade.max(0.0),
+            feather: feather.max(0.0),
         }),
     }));
 }
@@ -495,7 +515,8 @@ impl PresetId {
             Self::Clarity => ClassicPreset {
                 id: Self::Clarity,
                 accent: AccentMode::Fixed(Color32::from_rgb(0x1D, 0xB9, 0x54)),
-                solid_dark: Color32::from_rgb(0x08, 0x0A, 0x12),
+                solid_dark: Color32::from_rgb(0x0C, 0x0A, 0x0E),
+                solid_light: Some(Color32::from_rgb(0xF6, 0xF4, 0xF8)),
                 text_dim_dark: Some(Color32::from_rgb(0xB3, 0xB3, 0xB3)),
                 player_bar_floating: true,
                 bar_height: 92.0,
@@ -505,12 +526,9 @@ impl PresetId {
                 bar_shadow: Some([12.0, 40.0, 0.45]),
                 bar_border_alpha: Some(0.08),
                 bar_light_alpha: Some(0.92),
-                page_bg: PageBg::Static,
+                page_bg: PageBg::Solid,
                 bg_saturation: 1.5,
-                page_saturation: Some(1.35),
-                page_cover_alpha: 0.72,
                 page_drift_glows: false,
-                page_dim: 0.72,
                 np_dim: 0.25,
                 under_top: true,
                 bar_color: Some(Color32::from_rgb(0x0E, 0x0E, 0x12)),
@@ -1360,9 +1378,13 @@ mod tests {
         let clarity = PresetId::Clarity.spec();
         assert!(clarity.player_bar_floating);
         assert!(clarity.under_top);
+        assert_eq!(clarity.page_bg, PageBg::Solid);
+        assert!(!clarity.cover_on_pages(false));
+        assert_eq!(clarity.solid_dark, Color32::from_rgb(0x0C, 0x0A, 0x0E));
+        assert_eq!(clarity.resolved_solid_light(), Color32::from_rgb(0xF6, 0xF4, 0xF8));
         assert_eq!(clarity.bg_saturation, 1.5);
-        assert_eq!(clarity.page_saturation, Some(1.35));
-        assert_eq!(clarity.page_cover_alpha, 0.72);
+        assert_eq!(clarity.page_saturation, None);
+        assert_eq!(clarity.page_cover_alpha, 1.0);
         assert_eq!(clarity.page_dim, 0.72);
         assert_eq!(clarity.np_dim, 0.25);
         assert_eq!(clarity.page_luma_floor, 0.0);
@@ -1510,7 +1532,10 @@ mod tests {
         assert_eq!(spicy.sidebar_alpha, Some(0.35));
 
         let clarity = PresetId::Clarity.spec();
-        assert_eq!(clarity.page_bg, PageBg::Static);
+        assert_eq!(clarity.page_bg, PageBg::Solid);
+        assert!(!clarity.cover_on_pages(false));
+        assert_eq!(clarity.solid_dark, Color32::from_rgb(0x0C, 0x0A, 0x0E));
+        assert_eq!(clarity.resolved_solid_light(), Color32::from_rgb(0xF6, 0xF4, 0xF8));
         assert_eq!(clarity.sidebar_alpha, Some(0.55));
         assert_eq!(clarity.search_alpha, Some(0.55));
         assert_eq!(clarity.search_border_alpha, 0.08);

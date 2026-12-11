@@ -496,7 +496,7 @@ impl ClassicShell {
 
         // 3) Full-bleed Nav Rail & CentralPanel (culled when opaque Fullscreen Now Playing covers 100%)
         let mut central_panel_rect = ctx.screen_rect();
-        let view_actions = if !np_opaque_fullscreen {
+        let (view_actions, page_scrolled) = if !np_opaque_fullscreen {
             let prev_rail_expanded = self.rail_expanded;
             let (nav_switched, go_home) = render_nav_rail(
                 ctx,
@@ -554,7 +554,7 @@ impl ClassicShell {
             }
 
             let reset_scroll = std::mem::take(&mut self.pending_scroll_reset);
-            let (actions, scroll_id) = egui::CentralPanel::default()
+            let (actions, page_scrolled, scroll_id) = egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
                         .fill(central_fill(&self.theme))
@@ -654,13 +654,13 @@ impl ClassicShell {
                     };
 
                     paint_page_top_fade(ui.painter(), panel_rect, &self.theme, page_scrolled);
-                    (actions, scroll_id)
+                    (actions, page_scrolled, scroll_id)
                 })
                 .inner;
             self.last_vertical_scroll_id = Some(scroll_id);
-            actions
+            (actions, page_scrolled)
         } else {
-            ViewsActions::default()
+            (ViewsActions::default(), 0.0)
         };
 
         // Bug 1 fix: ONLY gate Search Header on `!np_step.sheet_visible` — NEVER on `accent_blend < 1.0`.
@@ -674,6 +674,7 @@ impl ClassicShell {
                 central_panel_rect,
                 &mut self.search_bar,
                 input.is_searching,
+                page_scrolled,
                 &mut out.win_actions,
             );
             header_reload_clicked = reload_clicked;

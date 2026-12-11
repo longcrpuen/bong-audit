@@ -10,7 +10,9 @@ use crate::ui::classic::backdrop::{
     BackdropFrame, CoverBackdrop, drift_uv, paint_backdrop_frame, zoom_uv,
 };
 use crate::ui::classic::icons;
-use crate::ui::classic::preset::{NavStyle, PageBg, SidebarStyle, paint_frosted_glass};
+use crate::ui::classic::preset::{
+    NavStyle, PageBg, SidebarStyle, paint_frosted_glass, paint_frosted_glass_ex,
+};
 use crate::ui::classic::search_bar::{SEARCH_PILL_MIN_WIDTH, render_search_bar};
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT, ThemePreset};
 use crate::ui::classic::vector::{self, IconKey};
@@ -190,6 +192,39 @@ fn render_reload_button(ui: &mut egui::Ui, theme: &BongTheme, hover_pill: Color3
     .clicked()
 }
 
+pub(crate) fn top_bar_frost_layout(
+    header_rect: Rect,
+    search_h: f32,
+    page_scrolled: f32,
+) -> (Rect, f32, f32) {
+    let h = search_h.max(42.0);
+    let frosted = Rect::from_min_max(
+        header_rect.left_top(),
+        pos2(
+            header_rect.right(),
+            (header_rect.top() + h + 6.0).min(header_rect.bottom()),
+        ),
+    );
+    let fade = (h * 0.8).round();
+    let scrolled = (page_scrolled / 40.0).clamp(0.0, 1.0);
+    (frosted, fade, scrolled)
+}
+
+fn fade_out_down(painter: &egui::Painter, rect: Rect, fade: f32, color: Color32) {
+    if color.a() == 0 {
+        return;
+    }
+    let from = (rect.bottom() - fade).max(rect.top());
+    if from > rect.top() {
+        painter.rect_filled(rect.with_max_y(from), CornerRadius::ZERO, color);
+    }
+    painter.add(egui::Shape::mesh(smooth_vgradient(
+        rect.with_min_y(from),
+        color,
+        Color32::TRANSPARENT,
+    )));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_floating_search_header(
     ctx: &egui::Context,
@@ -197,6 +232,7 @@ pub fn render_floating_search_header(
     content_rect: Rect,
     search_state: &mut SearchBarState,
     is_searching: bool,
+    page_scrolled: f32,
     actions: &mut WindowActions,
 ) -> (SearchBarAction, bool, Option<Duration>) {
     let mut search_action = SearchBarAction::None;
@@ -368,16 +404,31 @@ pub fn render_floating_search_header(
                         .rect_filled(header_rect, CornerRadius::ZERO, solid_fill);
                 } else if theme.classic.top_bar_band.is_none() {
                     if let Some(glass) = theme.classic.top_bar_glass {
-                        if theme.glass_on && !theme.is_light {
-                            paint_frosted_glass(ui.painter(), header_rect, 0.0, glass, 1.0);
+                        let (frosted, fade, scrolled) = top_bar_frost_layout(
+                            header_rect,
+                            crate::ui::classic::search_bar::SEARCH_PILL_HEIGHT,
+                            page_scrolled,
+                        );
+                        if scrolled > 0.001 {
+                            if theme.glass_on && !theme.is_light {
+                                paint_frosted_glass_ex(
+                                    ui.painter(),
+                                    frosted,
+                                    0.0,
+                                    glass,
+                                    scrolled,
+                                    true,
+                                    fade,
+                                    0.0,
+                                );
+                            }
+                            let shade = if theme.is_light {
+                                unorm_white(0.94 * scrolled)
+                            } else {
+                                unorm_black(0.55 * scrolled)
+                            };
+                            fade_out_down(ui.painter(), frosted, fade, shade);
                         }
-                        let tint = if theme.is_light {
-                            unorm_tint(Color32::WHITE, 0.94)
-                        } else {
-                            unorm_tint(Color32::from_rgb(0x0E, 0x0E, 0x12), 0.48)
-                        };
-                        ui.painter()
-                            .rect_filled(header_rect, CornerRadius::ZERO, tint);
                     }
                 }
 
@@ -1283,7 +1334,16 @@ pub fn paint_page_top_fade(
         );
         if theme.glass_on && !theme.is_light {
             if let Some(glass) = theme.classic.top_bar_glass {
-                paint_frosted_glass(painter, grad_rect, 0.0, glass, on);
+                paint_frosted_glass_ex(
+                    painter,
+                    grad_rect,
+                    0.0,
+                    glass,
+                    on,
+                    true,
+                    (42.0_f32 * 0.8).round(),
+                    0.0,
+                );
             }
         }
         painter.add(egui::Shape::mesh(smooth_vgradient(
@@ -1524,6 +1584,7 @@ pub fn paint_ambient_backdrop_ex(
         0.0
     };
     page_backdrop.set_luma_floor(luma_floor);
+    page_backdrop.set_light(theme.is_light);
     let frame: BackdropFrame = page_backdrop.step(
         ctx,
         theme.classic.id,
@@ -1796,6 +1857,7 @@ mod tests {
                     central_rect,
                     &mut search_state,
                     false,
+                    0.0,
                     &mut actions,
                 );
                 render_window_controls(ctx, &theme, false, 1.0, &mut actions);
@@ -1837,6 +1899,7 @@ mod tests {
                     central_rect,
                     &mut search_state,
                     false,
+                    0.0,
                     &mut actions,
                 );
                 render_window_controls(ctx, &theme, false, 1.0, &mut actions);
@@ -1882,6 +1945,7 @@ mod tests {
                         content_rect,
                         &mut search_state,
                         false,
+                        120.0,
                         &mut actions,
                     );
                     assert!(!reload);
@@ -1935,6 +1999,7 @@ mod tests {
                     content_rect,
                     &mut search_state,
                     false,
+                    120.0,
                     &mut actions,
                 );
                 clicked_reload = reload;
@@ -2048,8 +2113,14 @@ mod tests {
         assert_eq!(sidebar_fill(&dark), unorm_black(0.55));
         assert_eq!(dark.classic.page_luma_floor, 0.0);
         assert!((dark.classic.nav_item.selected_alpha - 0.10).abs() < 1e-6);
+        assert_eq!(dark.classic.page_bg, PageBg::Solid);
+        assert_eq!(dark.classic.solid_dark, Color32::from_rgb(0x0C, 0x0A, 0x0E));
+        assert_eq!(
+            dark.classic.resolved_solid_light(),
+            Color32::from_rgb(0xF6, 0xF4, 0xF8)
+        );
         let dark_wants_cover = dark.classic.cover_on_pages(dark.flat_bg);
-        assert!(dark_wants_cover);
+        assert!(!dark_wants_cover);
         assert!(!light_clean_backdrop(&dark, dark_wants_cover));
 
         let light = BongTheme::from_appearance(
@@ -2064,8 +2135,8 @@ mod tests {
         );
         assert_eq!(sidebar_fill(&light), unorm_white(0.70));
         let light_wants_cover = light.classic.cover_on_pages(light.flat_bg);
-        assert!(light_wants_cover);
-        assert!(light_clean_backdrop(&light, light_wants_cover));
+        assert!(!light_wants_cover);
+        assert!(!light_clean_backdrop(&light, light_wants_cover));
         assert_eq!(
             crate::ui::artwork::LIGHT_BASE,
             Color32::from_rgb(0xFA, 0xFA, 0xFC)
@@ -2079,5 +2150,118 @@ mod tests {
             grad.vertices[2].color,
             unorm_tint(Color32::from_rgb(0xFA, 0xFA, 0xFC), 1.0)
         );
+    }
+
+    #[test]
+    fn top_bar_frost_layout_is_tight_and_scroll_gated() {
+        let header = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, TOP_BAR_HEIGHT));
+        let (frosted0, fade0, op0) = top_bar_frost_layout(
+            header,
+            crate::ui::classic::search_bar::SEARCH_PILL_HEIGHT,
+            0.0,
+        );
+        assert_eq!(frosted0.height(), 48.0);
+        assert_eq!(fade0, 34.0);
+        assert_eq!(op0, 0.0);
+
+        let (frosted120, fade120, op120) = top_bar_frost_layout(
+            header,
+            crate::ui::classic::search_bar::SEARCH_PILL_HEIGHT,
+            120.0,
+        );
+        assert_eq!(frosted120.height(), 48.0);
+        assert_eq!(fade120, 34.0);
+        assert_eq!(op120, 1.0);
+
+        let (tall, tall_fade, mid_op) = top_bar_frost_layout(
+            Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 120.0)),
+            50.0,
+            20.0,
+        );
+        assert_eq!(tall.height(), 56.0);
+        assert_eq!(tall_fade, 40.0);
+        assert!((mid_op - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn clarity_dark_header_emits_no_frost_at_zero_scroll_and_tight_frost_when_scrolled() {
+        use crate::ui::classic::preset::{AppearanceConfig, FrostedGlassRequest, PresetId, ThemeMode};
+
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::Clarity,
+                theme_mode: ThemeMode::Dark,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        theme.apply(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let content_rect = Rect::from_min_max(pos2(200.0, 0.0), pos2(1280.0, 800.0));
+        let mut search_state = SearchBarState::default();
+        let mut actions = WindowActions::default();
+
+        let render_at = |scroll: f32, search_state: &mut SearchBarState, actions: &mut WindowActions| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = render_floating_search_header(
+                        ctx,
+                        &theme,
+                        content_rect,
+                        search_state,
+                        false,
+                        scroll,
+                        actions,
+                    );
+                },
+            )
+        };
+
+        let out0 = render_at(0.0, &mut search_state, &mut actions);
+        let header_frost_0 = out0.shapes.iter().filter(|cs| match &cs.shape {
+            egui::Shape::Callback(cb) => cb
+                .callback
+                .downcast_ref::<FrostedGlassRequest>()
+                .is_some_and(|r| r.rect.top() <= 1.0 && r.rect.width() > 500.0),
+            _ => false,
+        }).count();
+        let header_shade_0 = out0.shapes.iter().filter(|cs| match &cs.shape {
+            egui::Shape::Rect(r) => r.rect.top() <= 1.0 && r.rect.width() > 500.0,
+            egui::Shape::Mesh(m) => m.vertices.first().is_some_and(|v| v.pos.y <= 20.0 && v.pos.x >= 200.0),
+            _ => false,
+        }).count();
+        assert_eq!(header_frost_0, 0);
+        assert_eq!(header_shade_0, 0);
+
+        let out120 = render_at(120.0, &mut search_state, &mut actions);
+        let frost = out120
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Callback(cb) => cb
+                    .callback
+                    .downcast_ref::<FrostedGlassRequest>()
+                    .filter(|r| r.rect.top() <= 1.0 && r.rect.width() > 500.0)
+                    .copied(),
+                _ => None,
+            })
+            .expect("Clarity Dark header frost at scroll 120.0");
+        assert!((frost.rect.height() - 48.0).abs() < 0.5);
+        assert!(frost.contained);
+        assert_eq!(frost.fade, 34.0);
+        assert_eq!(frost.opacity, 1.0);
+        assert!(out120.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Mesh(m) => m.vertices.len() >= 18
+                && (m.vertices.last().map_or(0.0, |v| v.pos.y) - 48.0).abs() < 0.5,
+            _ => false,
+        }));
     }
 }

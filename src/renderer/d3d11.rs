@@ -905,7 +905,12 @@ impl D3d11Renderer {
                                 req,
                                 scissor,
                                 ppp,
-                                KawaseEdges::default(),
+                                KawaseEdges {
+                                    contained: req.contained,
+                                    fade: req.fade,
+                                    feather: req.feather,
+                                    bright: 1.0,
+                                },
                             )?;
                             if has_mesh_draws {
                                 self.bind_egui_pipeline(&rtv, &full_viewport);

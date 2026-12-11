@@ -280,7 +280,8 @@ impl BongTheme {
             let primary = if is_achromatic_white {
                 TEXT_LIGHT
             } else {
-                deepen_for_light(raw_accent, surface, 3.0)
+                // Darken against surface_container (darker than surface) so active row titles keep >= 3.0 contrast on both.
+                deepen_for_light(raw_accent, surface_container, 3.0)
             };
             let on_primary = if wcag_contrast(Color32::WHITE, primary) >= wcag_contrast(TEXT_LIGHT, primary) {
                 Color32::WHITE
@@ -1100,8 +1101,15 @@ mod tests {
             false,
         );
         assert!(!dark.is_light);
+        assert_eq!(dark.classic.page_bg, crate::ui::classic::preset::PageBg::Solid);
+        assert!(!dark.classic.cover_on_pages(false));
+        assert_eq!(dark.classic.solid_dark, Color32::from_rgb(0x0C, 0x0A, 0x0E));
+        assert_eq!(
+            dark.classic.resolved_solid_light(),
+            Color32::from_rgb(0xF6, 0xF4, 0xF8)
+        );
         assert_eq!(dark.primary, spotify_green);
-        assert_eq!(dark.surface, Color32::from_rgb(0x08, 0x0A, 0x12));
+        assert_eq!(dark.surface, Color32::from_rgb(0x0C, 0x0A, 0x0E));
         assert!(dark.surface.b() > dark.surface.r());
         assert_eq!(dark.on_surface_variant, Color32::from_rgb(0xB3, 0xB3, 0xB3));
         assert_eq!(dark.menu_fill(), Color32::from_rgb(0x0E, 0x0E, 0x12));
@@ -1118,6 +1126,7 @@ mod tests {
             true,
         );
         assert!(light.is_light);
+        assert_eq!(light.surface, Color32::from_rgb(0xF6, 0xF4, 0xF8));
         assert_eq!(light.on_surface, TEXT_LIGHT);
         assert_eq!(light.on_surface_variant, TEXT_DIM_LIGHT);
         assert_eq!(light.menu_fill(), Color32::WHITE);

@@ -805,6 +805,17 @@ fn np_pill_style(theme: &BongTheme) -> NpPillStyle {
     }
 }
 
+fn step_np_notch_extras_targets(
+    can_expand: bool,
+    want: bool,
+    prev_shown: f32,
+    cur_t: f32,
+) -> (bool, bool) {
+    let t_target = can_expand && (want || prev_shown > 0.0);
+    let shown_target = can_expand && want && cur_t >= 1.0;
+    (t_target, shown_target)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_np_top_right_pill(
     ui: &mut egui::Ui,
@@ -886,16 +897,11 @@ fn render_np_top_right_pill(
     let expanded_w = (pad_l + fs_w + gap + up_w + gap + rel_w + gap + trigger_size + 2.0)
         .min((pill_right - drag_left).max(trigger_size));
 
-    let prev_open_id = Id::new("bong_np_pill_prev_open");
-    let prev_focus_id = Id::new("bong_np_pill_prev_focus");
-    let prev_open = ui
+    let state_id = Id::new("bong_np_pill_state");
+    let (prev_open, prev_focus, prev_shown) = ui
         .ctx()
-        .data(|d| d.get_temp::<bool>(prev_open_id))
-        .unwrap_or(false);
-    let prev_focus = ui
-        .ctx()
-        .data(|d| d.get_temp::<bool>(prev_focus_id))
-        .unwrap_or(false);
+        .data(|d| d.get_temp::<(bool, bool, f32)>(state_id))
+        .unwrap_or((false, false, 0.0));
 
     let expanded_near_rect = Rect::from_min_max(
         pos2((pill_right - expanded_w - 8.0).max(drag_left), pill_cy - 20.0),
@@ -913,25 +919,42 @@ fn render_np_top_right_pill(
     } else {
         false
     };
-    let want_open = can_expand && (pointer_near || prev_focus);
-    let raw_open = ui
+    let want = can_expand && (pointer_near || prev_focus);
+    let (t_target, _) = step_np_notch_extras_targets(can_expand, want, prev_shown, 0.0);
+    let raw_t = ui
         .ctx()
         .animate_bool_with_time(
             Id::new("bong_np_pill_open"),
-            want_open,
+            t_target,
             if can_expand {
-                theme.scaled_anim_secs(0.20)
+                theme.scaled_anim_secs(0.16)
             } else {
                 0.0
             },
         )
         .clamp(0.0, 1.0);
-    let open_t = if can_expand {
-        ease_out_cubic(raw_open)
-    } else {
-        0.0
-    };
-    let anim = can_expand && raw_open > 0.0 && raw_open < 1.0;
+    let (_, shown_target) = step_np_notch_extras_targets(can_expand, want, prev_shown, raw_t);
+    let raw_shown = ui
+        .ctx()
+        .animate_bool_with_time(
+            Id::new("bong_np_pill_shown"),
+            shown_target,
+            if can_expand {
+                theme.scaled_anim_secs(0.12)
+            } else {
+                0.0
+            },
+        )
+        .clamp(0.0, 1.0);
+    let t = if can_expand { raw_t } else { 0.0 };
+    let shown = if can_expand { raw_shown } else { 0.0 };
+    let open_t = if can_expand { ease_out_cubic(t) } else { 0.0 };
+    let anim = can_expand
+        && ((raw_t > 0.0 && raw_t < 1.0)
+            || (shown > 0.0 && shown < 1.0)
+            || (t_target != (raw_t >= 1.0))
+            || ((want || shown > 0.0) != (raw_t >= 1.0))
+            || ((want && raw_t >= 1.0) != (shown >= 1.0)));
     if anim {
         ui.ctx().request_repaint_after(Duration::from_millis(16));
     }
@@ -955,7 +978,7 @@ fn render_np_top_right_pill(
     );
 
     let mut any_focus = false;
-    if open_t <= 0.005 {
+    if t <= 0.005 {
         let trig_resp = ui.interact(
             trigger_rect,
             ui.make_persistent_id("bong_np_more_pill_trigger"),
@@ -992,8 +1015,7 @@ fn render_np_top_right_pill(
         );
         icons::paint_more_horiz_icon(ui.painter(), trigger_rect.center(), 17.0, icon_fg);
         ui.ctx().data_mut(|d| {
-            d.insert_temp(prev_open_id, false);
-            d.insert_temp(prev_focus_id, any_focus);
+            d.insert_temp(state_id, (false, any_focus, shown));
         });
         return (drag_limit(trigger_rect.left()), anim);
     }
@@ -1008,8 +1030,7 @@ fn render_np_top_right_pill(
         );
     }
 
-    let content_alpha = ((open_t - 0.12) / 0.88).clamp(0.0, 1.0);
-    if content_alpha > 0.02 {
+    if shown > 0.005 {
         let strip_rect = Rect::from_min_max(
             pos2(pill_rect.left() + pad_l, pill_rect.top()),
             pos2((trigger_rect.left() - gap).max(pill_rect.left() + pad_l), pill_rect.bottom()),
@@ -1020,7 +1041,7 @@ fn render_np_top_right_pill(
                 .layout(Layout::right_to_left(Align::Center)),
         );
         strip_ui.set_clip_rect(pill_rect);
-        strip_ui.multiply_opacity(content_alpha);
+        strip_ui.multiply_opacity(shown);
         strip_ui.spacing_mut().item_spacing.x = gap;
 
         let (fs_rect, fs_resp) = strip_ui.allocate_exact_size(vec2(fs_w, chip_h), Sense::click());
@@ -1124,8 +1145,7 @@ fn render_np_top_right_pill(
     );
 
     ui.ctx().data_mut(|d| {
-        d.insert_temp(prev_open_id, true);
-        d.insert_temp(prev_focus_id, any_focus);
+        d.insert_temp(state_id, (true, any_focus, shown));
     });
     (drag_limit(pill_rect.left()), anim)
 }
@@ -2766,6 +2786,7 @@ mod tests {
                             central_rect,
                             &mut search,
                             false,
+                            0.0,
                             &mut win_actions,
                         );
                     }
@@ -2988,5 +3009,201 @@ mod tests {
                 assert!(has_more_icon, "Phase 2 (np_t={slide_t}) must draw ⋯ at exact slot_center");
             }
         }
+    }
+
+    #[test]
+    fn step_np_notch_extras_targets_enforces_two_stage_order() {
+        // Blocked while Now Playing is not covering the page.
+        assert_eq!(step_np_notch_extras_targets(false, true, 0.0, 1.0), (false, false));
+        assert_eq!(step_np_notch_extras_targets(false, false, 1.0, 1.0), (false, false));
+
+        // Opening: Stage 1 expands first; chips stay hidden until cur_t >= 1.0.
+        assert_eq!(step_np_notch_extras_targets(true, true, 0.0, 0.0), (true, false));
+        assert_eq!(step_np_notch_extras_targets(true, true, 0.0, 0.99), (true, false));
+        assert_eq!(step_np_notch_extras_targets(true, true, 0.0, 1.0), (true, true));
+
+        // Closing: chips fade out first while width stays expanded (prev_shown > 0.0).
+        assert_eq!(step_np_notch_extras_targets(true, false, 0.5, 1.0), (true, false));
+        // Once chips finish fading out (prev_shown == 0.0), Stage 1 collapses.
+        assert_eq!(step_np_notch_extras_targets(true, false, 0.0, 1.0), (false, false));
+    }
+
+    #[test]
+    fn np_notch_extras_two_stage_animation_and_locked_width_when_transitioning() {
+        use crate::ui::classic::chrome::notch_action_slot_rect;
+
+        let theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::AppleMusicRefine,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        theme.apply(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+        let trigger_center = notch_action_slot_rect(screen).center();
+        let away_pos = pos2(120.0, 400.0);
+
+        let mut tab = NpTab::UpNext;
+        let mut win_actions = WindowActions::default();
+
+        let mut last_pointer: Option<egui::Pos2> = None;
+        let mut step_pill = |time: f64, pointer: egui::Pos2, slide_t: f32| -> (egui::FullOutput, f32, bool, f32) {
+            let mut drag_limit = 0.0_f32;
+            let mut anim = false;
+            let mut items_w = 0.0_f32;
+            let events = if last_pointer == Some(pointer) {
+                Vec::new()
+            } else {
+                last_pointer = Some(pointer);
+                vec![egui::Event::PointerMoved(pointer)]
+            };
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            let (dl, a) = render_np_top_right_pill(
+                                ui,
+                                &theme,
+                                screen,
+                                screen,
+                                0.0,
+                                &mut tab,
+                                false,
+                                slide_t,
+                                1.0,
+                                &mut win_actions,
+                            );
+                            drag_limit = dl;
+                            anim = a;
+                        });
+                    items_w = ctx
+                        .data(|d| d.get_temp::<f32>(Id::new("bong_notch_items_w")))
+                        .unwrap_or(0.0);
+                    crate::ui::classic::chrome::render_window_controls(
+                        ctx,
+                        &theme,
+                        false,
+                        0.0,
+                        &mut win_actions,
+                    );
+                },
+            );
+            (out, drag_limit, anim, items_w)
+        };
+
+        let has_up_next_label = |out: &egui::FullOutput| -> bool {
+            out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Text(t) => t.galley.job.text == "Tiếp theo",
+                _ => false,
+            })
+        };
+
+        // 0. Settled closed (after egui initial layout warmup) -> zero repaints.
+        let _ = step_pill(0.0, away_pos, 1.0);
+        let _ = step_pill(0.03, away_pos, 1.0);
+        let (out0, rest_drag, anim0, items_w0) = step_pill(0.06, away_pos, 1.0);
+        assert!(!anim0);
+        assert_eq!(
+            out0.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+        assert!((items_w0 - NOTCH_ACTION_SLOT_W).abs() < 0.01);
+
+        // 1. Hover trigger -> Stage 1 (0.16s) opens width first while chips remain hidden.
+        let (_, _, anim1, _) = step_pill(0.10, trigger_center, 1.0);
+        assert!(anim1);
+        let (out_mid_open, mid_open_drag, anim_mid_open, mid_open_w) =
+            step_pill(0.18, trigger_center, 1.0);
+        assert!(anim_mid_open);
+        assert!(mid_open_w > NOTCH_ACTION_SLOT_W + 10.0);
+        assert!(mid_open_drag < rest_drag);
+        assert!(
+            !has_up_next_label(&out_mid_open),
+            "chips must NOT appear during Stage 1 width expansion"
+        );
+
+        // 2. Stage 1 reaches 1.0 (at +0.16s, stepped smoothly) -> Stage 2 (0.12s) fades chips in.
+        let _ = step_pill(0.24, trigger_center, 1.0);
+        let (_, full_open_drag, anim_s1_done, _) = step_pill(0.26, trigger_center, 1.0);
+        assert!(anim_s1_done);
+        let (out_mid_fade_in, _, anim_mid_fade_in, _) = step_pill(0.32, trigger_center, 1.0);
+        assert!(anim_mid_fade_in);
+        assert!(
+            has_up_next_label(&out_mid_fade_in),
+            "chips must fade in during Stage 2 after width reaches 1.0"
+        );
+
+        // 3. Settled open (>0.16s + 0.12s) -> anim == false and zero repaints once layout settles.
+        let (_, _, anim_settled_open, _) = step_pill(0.42, trigger_center, 1.0);
+        assert!(!anim_settled_open);
+        let (out_settled_open, _, anim_settled_open2, _) = step_pill(0.45, trigger_center, 1.0);
+        assert!(!anim_settled_open2);
+        assert_eq!(
+            out_settled_open.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+
+        // 4. Leave hover -> Stage 2 (0.12s) fades chips out while width stays locked open.
+        let (_, _, anim_close_start, _) = step_pill(0.50, away_pos, 1.0);
+        assert!(anim_close_start);
+        let (out_mid_fade_out, mid_fade_out_drag, anim_mid_fade_out, _) =
+            step_pill(0.56, away_pos, 1.0);
+        assert!(anim_mid_fade_out);
+        assert!(has_up_next_label(&out_mid_fade_out));
+        assert!(
+            (mid_fade_out_drag - full_open_drag).abs() < 0.01,
+            "width must stay fully expanded while chips fade out"
+        );
+
+        // 5. Stage 2 reaches 0.0 (>0.12s) -> Stage 1 (0.16s) shrinks width back.
+        let (out_s2_done, _, anim_s2_done, _) = step_pill(0.63, away_pos, 1.0);
+        assert!(anim_s2_done, "must keep animating into Stage 1 shrink");
+        assert!(!has_up_next_label(&out_s2_done));
+        let (_, _, anim_s1_close_start, _) = step_pill(0.65, away_pos, 1.0);
+        assert!(anim_s1_close_start);
+        let (out_mid_shrink, mid_shrink_drag, anim_mid_shrink, _) =
+            step_pill(0.72, away_pos, 1.0);
+        assert!(anim_mid_shrink);
+        assert!(!has_up_next_label(&out_mid_shrink));
+        assert!(mid_shrink_drag > full_open_drag && mid_shrink_drag < rest_drag);
+
+        // 6. Settled closed (>0.12s + 0.16s) -> anim == false and zero repaints once layout settles.
+        let (_, _, anim_settled_closed, _) = step_pill(0.84, away_pos, 1.0);
+        assert!(!anim_settled_closed);
+        let (out_settled_closed, settled_drag, anim_settled_closed2, settled_w) =
+            step_pill(0.87, away_pos, 1.0);
+        assert!(!anim_settled_closed2);
+        assert_eq!(
+            out_settled_closed.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+        assert!((settled_drag - rest_drag).abs() < 0.01);
+        assert!((settled_w - NOTCH_ACTION_SLOT_W).abs() < 0.01);
+
+        // 7. When !np_covers_page(slide_t), width stays locked to NOTCH_ACTION_SLOT_W even on hover.
+        let _ = step_pill(0.90, trigger_center, 0.90);
+        let _ = step_pill(0.93, trigger_center, 0.90);
+        let (out_trans, trans_drag, anim_trans, trans_w) =
+            step_pill(0.96, trigger_center, 0.90);
+        assert!(!anim_trans);
+        assert!(!has_up_next_label(&out_trans));
+        assert!((trans_drag - rest_drag).abs() < 0.01);
+        assert!((trans_w - NOTCH_ACTION_SLOT_W).abs() < 0.01);
+        assert_eq!(
+            out_trans.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
     }
 }
