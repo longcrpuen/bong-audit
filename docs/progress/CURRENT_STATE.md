@@ -54,3 +54,8 @@
   - R3: `BACKDROP_CROSSFADE_SECS = 1.5` for all presets and NP accent, `ease_in_out_cubic`; repaint stops at blend 1.0.
   - R4: Light Mode cover presets ignore the cover: `#FAFAFC` + OKLCH tint (`light_tint`, L 0.972, C 0.012-0.025) with a diagonal gradient to `#FAFAFC`. Dark/NP/Solid untouched.
   - Not verified: visual check in the running app; related prefetch/timeout not exercised against live SoundCloud.
+
+- **Wave 4B Step 2D-fix3 (NP z-order + zero-jitter notch 2-phase dissolve):** commit in `git log`. Tests: **187** (63 lib + 124 bin); clippy `-D warnings` clean; release `bong.exe` = `11.28 MiB` (`11,827,200` B).
+  - R1: `bong_floating_search_header` (`chrome.rs`) moved from `Order::Middle` to `Order::Background` sublayer of `LayerId::background()`, enforcing `main page/sidebar/search header` (`Order::Background`) < `Now Playing sheet` (`Order::Middle`) < `Player Bar` <= `Window Controls & bong_np_start_notch` (`Order::Foreground`).
+  - R2: locked top-right notch action slot (`NOTCH_ACTION_SLOT_W = 24.0`, `notch_action_slot_rect`) and disabled `Area::fade_in` on `NOTCH_AREA_ID`; replaced overlapping cross-fade with sequential 2-phase UNORM dissolve (`np_avatar_alpha` for `np_t < 0.5`, `np_ctrl_alpha` for `np_t >= 0.5`), locking `⋯` collapsed while `np_t < 1.0`.
+  - Not verified: visual check in the running app; `bong.old.exe` left in `target\release` (running exe was locked).

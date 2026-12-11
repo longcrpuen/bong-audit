@@ -15,8 +15,8 @@ use crate::ui::classic::search_bar::{SEARCH_PILL_MIN_WIDTH, render_search_bar};
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT, ThemePreset};
 use crate::ui::classic::vector::{self, IconKey};
 use crate::ui::color::{
-    anim_bool_timed, attenuate_wash_color, hct_tone_color, lerp_color, rgb_to_hct, unorm_black,
-    unorm_ink, unorm_tint, unorm_white,
+    anim_bool_timed, attenuate_wash_color, hct_tone_color, lerp_color, mix_rgb, rgb_to_hct,
+    unorm_black, unorm_ink, unorm_tint, unorm_white,
 };
 use crate::ui::state::{MascotSlots, NavDestination, SearchBarAction, SearchBarState, WindowActions};
 use crate::ui::window_frame::handle_drag_response;
@@ -45,12 +45,25 @@ pub(crate) const NOTCH_BUTTON_SIZE: egui::Vec2 = vec2(NOTCH_BTN_W, NOTCH_BTN_H);
 pub(crate) fn notch_items_center_y(screen: Rect) -> f32 {
     screen.top() + NOTCH_TOP + NOTCH_BTN_H * 0.5
 }
+/// Fixed width of the left action slot in the top-right notch (`Avatar` in shell, `⋯` in NP).
+/// Locked to `NOTCH_AVATAR` (`24px`) so notch width (`136px`) and slot center never shift.
+pub(crate) const NOTCH_ACTION_SLOT_W: f32 = NOTCH_AVATAR;
 const NOTCH_AVATAR: f32 = 24.0;
 const NOTCH_BUTTONS_W: f32 = NOTCH_BTN_W * 3.0 + NOTCH_GAP * 2.0;
-/// Main-shell notch: `[avatar | - [] x]`; Now Playing grows it with its own items.
+/// Main-shell notch: `[avatar | - [] x]`; Now Playing expands it on hover when settled.
 const NOTCH_W: f32 =
-    NOTCH_PAD_EDGE + NOTCH_BUTTONS_W + NOTCH_SEP + NOTCH_AVATAR + NOTCH_PAD_IN;
+    NOTCH_PAD_EDGE + NOTCH_BUTTONS_W + NOTCH_SEP + NOTCH_ACTION_SLOT_W + NOTCH_PAD_IN;
 pub const NOTCH_TOTAL_W: f32 = NOTCH_W + NOTCH_FLARE;
+
+/// Fixed `24x24` slot rect shared by shell `Avatar` and Now Playing `⋯` inside the notch.
+pub(crate) fn notch_action_slot_rect(screen: Rect) -> Rect {
+    let right = notch_items_right(screen);
+    let cy = notch_items_center_y(screen);
+    Rect::from_center_size(
+        pos2(right - NOTCH_ACTION_SLOT_W * 0.5, cy),
+        vec2(NOTCH_ACTION_SLOT_W, NOTCH_AVATAR),
+    )
+}
 
 /// Notch width for `items_w` of page items beside `- [] x` (none: just the buttons).
 pub(crate) fn notch_width(items_w: f32) -> f32 {
@@ -207,8 +220,13 @@ pub fn render_floating_search_header(
     let left_edge = (header_left + 24.0).min(controls_clearance_right.max(header_left));
     let right_edge = controls_clearance_right.max(left_edge);
 
-    egui::Area::new(egui::Id::new("bong_floating_search_header"))
-        .order(Order::Middle)
+    let header_layer = egui::LayerId::new(
+        Order::Background,
+        egui::Id::new("bong_floating_search_header"),
+    );
+    ctx.set_sublayer(egui::LayerId::background(), header_layer);
+    egui::Area::new(header_layer.id)
+        .order(Order::Background)
         .movable(false)
         .constrain(false)
         .fade_in(false)
@@ -466,9 +484,10 @@ pub fn render_window_controls(
     ctx: &egui::Context,
     theme: &BongTheme,
     window_maximized: bool,
-    shell_alpha: f32,
+    avatar_alpha: f32,
     actions: &mut WindowActions,
 ) {
+    let avatar_alpha = avatar_alpha.clamp(0.0, 1.0);
     let screen = ctx.screen_rect();
     let px = 1.0 / ctx.pixels_per_point().max(1.0);
     let snap_scalar = |v: f32| (v / px).round() * px;
@@ -479,7 +498,7 @@ pub fn render_window_controls(
         )
     };
     let page_items = ctx.data_mut(|d| d.remove_temp::<f32>(notch_items_id()));
-    let items_w = page_items.unwrap_or(NOTCH_AVATAR);
+    let items_w = page_items.unwrap_or(NOTCH_ACTION_SLOT_W);
     let notch_body = notch_body_rect(screen, items_w, px);
     let classic_rects = classic_titlebar_button_rects(screen);
 
@@ -503,6 +522,7 @@ pub fn render_window_controls(
             .order(Order::Foreground)
             .movable(false)
             .constrain(false)
+            .fade_in(false)
             .default_size(notch_area_rect.size())
             .fixed_pos(notch_area_rect.min)
             .show(ctx, |ui| {
@@ -539,10 +559,8 @@ pub fn render_window_controls(
                     mid_y - 7.0..=mid_y + 7.0,
                     Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.18)),
                 );
-                if page_items.is_none() || shell_alpha < 1.0 {
-                    let mut avatar_painter = notch_gfx_painter.clone();
-                    avatar_painter.set_opacity(shell_alpha);
-                    paint_avatar_slot(ui, &avatar_painter, theme, screen);
+                if avatar_alpha > 0.0 && page_items.is_none() {
+                    paint_avatar_slot(ui, &notch_gfx_painter, theme, screen, avatar_alpha);
                 }
 
                 let buttons_left = notch_body.right() - NOTCH_PAD_EDGE - NOTCH_BUTTONS_W;
@@ -627,21 +645,27 @@ pub fn render_window_controls(
     }
 }
 
-/// Guest account slot (`24x24` circle) in the notch, ready for SoundCloud sign-in.
-fn paint_avatar_slot(ui: &mut egui::Ui, painter: &egui::Painter, theme: &BongTheme, screen: Rect) {
-    let right = notch_items_right(screen);
-    let rect = Rect::from_min_size(
-        pos2(right - NOTCH_AVATAR, screen.top() + NOTCH_TOP),
-        vec2(NOTCH_AVATAR, NOTCH_AVATAR),
-    );
+/// Guest account slot (`24x24` disc centered in the locked `30x24` notch slot).
+fn paint_avatar_slot(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    theme: &BongTheme,
+    screen: Rect,
+    alpha: f32,
+) {
+    let rect = notch_action_slot_rect(screen);
     let id = ui.make_persistent_id("bong_notch_avatar");
     let resp = ui
         .interact(rect, id, Sense::click())
         .on_hover_text("Tài khoản SoundCloud (Sắp hỗ trợ)");
     let h = anim_bool_timed(ui.ctx(), id.with("h"), resp.hovered(), theme.scaled_anim_secs(0.12));
     let c = rect.center();
-    painter.circle_filled(c, NOTCH_AVATAR * 0.5, unorm_ink(theme.is_light, 0.08 + 0.08 * h));
-    let fg = lerp_color(theme.on_surface_variant, theme.on_surface, h);
+    painter.circle_filled(
+        c,
+        NOTCH_AVATAR * 0.5,
+        unorm_ink(theme.is_light, (0.08 + 0.08 * h) * alpha),
+    );
+    let fg = unorm_tint(mix_rgb(theme.on_surface_variant, theme.on_surface, h), alpha);
     painter.circle_filled(c + vec2(0.0, -3.0), 3.4, fg);
     // Shoulders: a circle clipped inside the avatar disc.
     painter
@@ -807,10 +831,15 @@ fn paint_notch_top_left_fillet(
 
 pub(crate) const START_NOTCH_W: f32 = NOTCH_PAD_EDGE + NOTCH_BTN_W + NOTCH_PAD_IN;
 
-pub(crate) fn paint_start_notch(painter: &egui::Painter, origin: Pos2, aa_px: f32) -> Rect {
+pub(crate) fn paint_start_notch(
+    painter: &egui::Painter,
+    origin: Pos2,
+    aa_px: f32,
+    alpha: f32,
+) -> Rect {
     const SEGMENTS: usize = 12;
     let body = Rect::from_min_size(origin, vec2(START_NOTCH_W, NOTCH_H));
-    let fill = notch_fill(false);
+    let fill = unorm_black(0.42 * alpha.clamp(0.0, 1.0));
     let center = pos2(body.right() + NOTCH_FLARE, body.top() + NOTCH_FLARE);
     let aa = aa_px.max(0.75);
 
@@ -1578,9 +1607,16 @@ mod tests {
         assert_eq!(bare.height(), NOTCH_H);
         assert_eq!(bare.right(), screen.right());
         assert_eq!(bare.top(), screen.top());
-        let with_avatar = notch_body_rect(screen, NOTCH_AVATAR, px);
+        let with_avatar = notch_body_rect(screen, NOTCH_ACTION_SLOT_W, px);
         assert_eq!(with_avatar.width(), NOTCH_W);
-        assert_eq!(with_avatar.width() - bare.width(), NOTCH_SEP + NOTCH_AVATAR);
+        assert_eq!(
+            with_avatar.width() - bare.width(),
+            NOTCH_SEP + NOTCH_ACTION_SLOT_W
+        );
+        let slot = notch_action_slot_rect(screen);
+        assert_eq!(slot.width(), NOTCH_ACTION_SLOT_W);
+        assert_eq!(slot.height(), NOTCH_AVATAR);
+        assert_eq!(slot.center().x, notch_items_right(screen) - NOTCH_ACTION_SLOT_W * 0.5);
         let wide = notch_body_rect(screen, 140.0, px);
         assert!(wide.left() < with_avatar.left());
         assert_eq!(wide.right(), screen.right());

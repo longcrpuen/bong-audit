@@ -11,9 +11,10 @@ use egui::{
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::backdrop::{CoverBackdrop, drift_uv, paint_backdrop_frame};
 use crate::ui::classic::chrome::{
-    CLASSIC_BTN_W, NOTCH_AREA_ID, NOTCH_BUTTON_RADIUS, NOTCH_BUTTON_SIZE, NOTCH_FLARE,
-    NOTCH_TOTAL_W, notch_items_center_y, notch_items_right, notch_width,
-    paint_drift_glows, paint_start_notch, set_notch_items_w, titlebar_right_gap,
+    CLASSIC_BTN_W, NOTCH_ACTION_SLOT_W, NOTCH_AREA_ID, NOTCH_BUTTON_RADIUS, NOTCH_BUTTON_SIZE,
+    NOTCH_FLARE, NOTCH_H, NOTCH_TOTAL_W, START_NOTCH_W, notch_action_slot_rect,
+    notch_items_center_y, notch_items_right, notch_width, paint_drift_glows, paint_start_notch,
+    set_notch_items_w, titlebar_right_gap,
 };
 use crate::ui::classic::icons;
 use crate::ui::classic::preset::{ClassicPreset, PresetId, TitleAlign};
@@ -26,8 +27,8 @@ use crate::ui::classic::widgets::{
     TRACK_ROW_GAP, render_auto_vibe_row, render_skeleton_track_rows,
 };
 use crate::ui::color::{
-    anim_bool_timed, attenuate_wash_color, ease_out_cubic, lerp_color, unorm_black, unorm_ink,
-    unorm_tint, unorm_white,
+    anim_bool_timed, attenuate_wash_color, ease_out_cubic, lerp_color, mix_rgb, unorm_black,
+    unorm_ink, unorm_tint, unorm_white,
 };
 use crate::ui::state::{ViewsActions, WindowActions};
 use crate::ui::window_frame::handle_drag_response;
@@ -222,16 +223,28 @@ pub struct NowPlayingStep {
     pub accent: Color32,
     pub accent_blend: f32,
     pub accent_animating: bool,
-    /// Delayed `0..1` ramp for the top-left collapse button and top-right items.
+    /// Phase 1 (`np_t < 0.5`): `1 -> 0` fade-out for shell notch Avatar (`0.0` for `np_t >= 0.5`).
+    pub avatar_alpha: f32,
+    /// Phase 2 (`np_t >= 0.5`): `0 -> 1` fade-in for Now Playing `⋯` and `∨` (`0.0` for `np_t < 0.5`).
     pub ctrl_alpha: f32,
 }
 
-/// Fraction of the slide before the Now Playing top controls start fading in.
-const CTRL_FADE_START: f32 = 0.35;
+/// Phase 1 (`np_t < 0.5`): shell Avatar fades out (`1 -> 0`); strictly `0.0` for `np_t >= 0.5`.
+pub fn np_avatar_alpha(np_t: f32) -> f32 {
+    if np_t >= 0.5 {
+        0.0
+    } else {
+        (1.0 - np_t * 2.0).clamp(0.0, 1.0)
+    }
+}
 
-/// Delayed fade of Now Playing's top controls: `0` until `np_t = 0.35`, `1` at `np_t = 1`.
+/// Phase 2 (`np_t >= 0.5`): Now Playing `⋯` and top-left `∨` fade in (`0 -> 1`); strictly `0.0` for `np_t < 0.5`.
 pub fn np_ctrl_alpha(np_t: f32) -> f32 {
-    ((np_t - CTRL_FADE_START) / (1.0 - CTRL_FADE_START)).clamp(0.0, 1.0)
+    if np_t < 0.5 {
+        0.0
+    } else {
+        ((np_t - 0.5) * 2.0).clamp(0.0, 1.0)
+    }
 }
 
 /// The sheet fully hides the page only once the slide has finished (`ytm-rs`: `np >= 1.0`).
@@ -291,6 +304,7 @@ pub fn step_now_playing_state(
         accent,
         accent_blend,
         accent_animating,
+        avatar_alpha: np_avatar_alpha(slide_t),
         ctrl_alpha: np_ctrl_alpha(slide_t),
     }
 }
@@ -458,85 +472,108 @@ pub fn render_now_playing_sheet(
                 painter.add(Shape::mesh(now_playing_wash_mesh(backdrop, wash)));
             }
 
-            let drag_left = if theme.classic_titlebar {
-                let close_center = pos2(panel_rect.left() + 34.0, panel_rect.top() + 28.0);
-                let close_rect = Rect::from_center_size(close_center, vec2(34.0, 34.0));
-                let close_id = ui.make_persistent_id("bong_np_classic_close");
-                let close_resp = ui.interact(close_rect, close_id, Sense::click());
-                let close_hovered = close_resp.hovered();
-                if close_hovered {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                let h = anim_bool_timed(
-                    ctx,
-                    close_id.with("hov"),
-                    close_hovered,
-                    theme.scaled_anim_secs(0.15),
-                );
-                let mut cp = painter.clone();
-                cp.set_opacity(step.ctrl_alpha);
-                cp.circle_filled(
-                    close_center,
-                    17.0,
-                    unorm_ink(theme.is_light, 0.06 + 0.09 * h),
-                );
-                icons::paint_chevron_up_down_icon(
-                    &cp,
-                    close_center,
-                    16.0,
-                    true,
-                    lerp_color(theme.on_surface_variant, theme.on_surface, h),
-                );
-                if close_resp.on_hover_text("Thu gọn (Esc)").clicked() && step.ctrl_alpha >= 0.5 {
-                    close_requested = true;
-                }
-                close_rect.right() + 10.0
-            } else {
-                let notch_painter = {
-                    let mut p = ctx.layer_painter(egui::LayerId::new(
+            let drag_left = if step.ctrl_alpha > 0.0 {
+                if theme.classic_titlebar {
+                    let close_center = pos2(panel_rect.left() + 34.0, panel_rect.top() + 28.0);
+                    let close_rect = Rect::from_center_size(close_center, vec2(34.0, 34.0));
+                    let close_id = ui.make_persistent_id("bong_np_classic_close");
+                    let close_resp = ui.interact(close_rect, close_id, Sense::click());
+                    let close_hovered = close_resp.hovered();
+                    if close_hovered {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let h = anim_bool_timed(
+                        ctx,
+                        close_id.with("hov"),
+                        close_hovered,
+                        theme.scaled_anim_secs(0.15),
+                    );
+                    painter.circle_filled(
+                        close_center,
+                        17.0,
+                        unorm_ink(theme.is_light, (0.06 + 0.09 * h) * step.ctrl_alpha),
+                    );
+                    let chev_fg = unorm_tint(
+                        mix_rgb(theme.on_surface_variant, theme.on_surface, h),
+                        step.ctrl_alpha,
+                    );
+                    icons::paint_chevron_up_down_icon(painter, close_center, 16.0, true, chev_fg);
+                    if close_resp.on_hover_text("Thu gọn (Esc)").clicked()
+                        && step.ctrl_alpha >= 0.5
+                    {
+                        close_requested = true;
+                    }
+                    close_rect.right() + 10.0
+                } else {
+                    let start_area_rect = Rect::from_min_size(
+                        screen.left_top(),
+                        vec2(START_NOTCH_W + NOTCH_FLARE + 2.0, NOTCH_H),
+                    );
+                    let gfx = ctx.layer_painter(egui::LayerId::new(
                         Order::Foreground,
                         Id::new("bong_np_start_notch_gfx"),
                     ));
-                    p.set_opacity(step.ctrl_alpha);
-                    p
-                };
-                let notch_body = paint_start_notch(
-                    &notch_painter,
-                    pos2(screen.left(), screen.top()),
-                    1.0 / ctx.pixels_per_point(),
-                );
-                let close_pill_rect = Rect::from_min_size(
-                    pos2(screen.left() + 3.0, screen.top() + 3.0),
-                    vec2(30.0, 24.0),
-                );
-                let close_id = ui.make_persistent_id("bong_np_top_left_close");
-                let close_resp = ui.interact(close_pill_rect, close_id, Sense::click());
-                let close_hovered = close_resp.hovered();
-                if close_hovered {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    let notch_body = paint_start_notch(
+                        &gfx,
+                        screen.left_top(),
+                        1.0 / ctx.pixels_per_point().max(1.0),
+                        step.ctrl_alpha,
+                    );
+                    let close_pill_rect = Rect::from_min_size(
+                        pos2(screen.left() + 3.0, screen.top() + 3.0),
+                        NOTCH_BUTTON_SIZE,
+                    );
+                    let mut close_hovered = false;
+                    let mut close_clicked = false;
+                    let close_id = ui.make_persistent_id("bong_np_top_left_close");
+                    egui::Area::new(Id::new("bong_np_start_notch"))
+                        .order(Order::Foreground)
+                        .movable(false)
+                        .constrain(false)
+                        .fade_in(false)
+                        .fixed_pos(start_area_rect.min)
+                        .default_size(start_area_rect.size())
+                        .show(ctx, |nui| {
+                            nui.set_clip_rect(start_area_rect);
+                            let _ = nui.allocate_exact_size(start_area_rect.size(), Sense::empty());
+                            let close_resp = nui.interact(close_pill_rect, close_id, Sense::click());
+                            close_hovered = close_resp.hovered();
+                            if close_hovered {
+                                nui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            close_clicked = close_resp.on_hover_text("Thu gọn (Esc)").clicked();
+                        });
+                    let h = anim_bool_timed(
+                        ctx,
+                        close_id.with("hov"),
+                        close_hovered,
+                        theme.scaled_anim_secs(0.15),
+                    );
+                    if h > 0.001 {
+                        gfx.rect_filled(
+                            close_pill_rect,
+                            CornerRadius::same(7),
+                            unorm_white(0.14 * h * step.ctrl_alpha),
+                        );
+                    }
+                    let chev_fg = unorm_tint(
+                        mix_rgb(theme.on_surface_variant, Color32::WHITE, h),
+                        step.ctrl_alpha,
+                    );
+                    icons::paint_chevron_up_down_icon(
+                        &gfx,
+                        close_pill_rect.center(),
+                        16.0,
+                        true,
+                        chev_fg,
+                    );
+                    if close_clicked && step.ctrl_alpha >= 0.5 {
+                        close_requested = true;
+                    }
+                    notch_body.right() + 8.0
                 }
-                let h = anim_bool_timed(
-                    ctx,
-                    close_id.with("hov"),
-                    close_hovered,
-                    theme.scaled_anim_secs(0.15),
-                );
-                notch_painter.rect_filled(
-                    close_pill_rect,
-                    CornerRadius::same(7),
-                    unorm_white(0.14 * h),
-                );
-                icons::paint_chevron_up_down_icon(
-                    &notch_painter,
-                    close_pill_rect.center(),
-                    16.0,
-                    true,
-                    lerp_color(theme.on_surface_variant, Color32::WHITE, h),
-                );
-                if close_resp.on_hover_text("Thu gọn (Esc)").clicked() && step.ctrl_alpha >= 0.5 {
-                    close_requested = true;
-                }
-                notch_body.right() + 8.0
+            } else {
+                panel_rect.left()
             };
 
             let right_reserve = if theme.classic_titlebar {
@@ -544,17 +581,22 @@ pub fn render_now_playing_sheet(
             } else {
                 NOTCH_TOTAL_W + 8.0
             };
-            let (pill_left_limit, p_anim) = render_np_top_right_pill(
-                ui,
-                theme,
-                screen,
-                panel_rect,
-                drag_left,
-                np_tab,
-                window_fullscreen,
-                step.ctrl_alpha,
-                win_actions,
-            );
+            let (pill_left_limit, p_anim) = if step.ctrl_alpha > 0.0 {
+                render_np_top_right_pill(
+                    ui,
+                    theme,
+                    screen,
+                    panel_rect,
+                    drag_left,
+                    np_tab,
+                    window_fullscreen,
+                    step.slide_t,
+                    step.ctrl_alpha,
+                    win_actions,
+                )
+            } else {
+                (panel_rect.right() - right_reserve, false)
+            };
             pill_animating = p_anim;
             let drag_right = (panel_rect.right() - right_reserve)
                 .min(pill_left_limit)
@@ -772,6 +814,7 @@ fn render_np_top_right_pill(
     drag_left: f32,
     np_tab: &mut NpTab,
     window_fullscreen: bool,
+    slide_t: f32,
     ctrl_alpha: f32,
     win_actions: &mut WindowActions,
 ) -> (f32, bool) {
@@ -787,12 +830,15 @@ fn render_np_top_right_pill(
     } else {
         panel_rect.top() + 22.0
     };
-    let trigger_dim = if in_notch { NOTCH_BUTTON_SIZE } else { vec2(30.0, 30.0) };
-    let trigger_size = trigger_dim.x;
-    let trigger_rect = Rect::from_center_size(
-        pos2(pill_right - trigger_size * 0.5, pill_cy),
-        trigger_dim,
-    );
+    let trigger_size = if in_notch { NOTCH_ACTION_SLOT_W } else { 30.0 };
+    let trigger_rect = if in_notch {
+        notch_action_slot_rect(screen)
+    } else {
+        Rect::from_center_size(
+            pos2(pill_right - trigger_size * 0.5, pill_cy),
+            vec2(30.0, 30.0),
+        )
+    };
     // In the notch the items sit on a sublayer above it (no detached pill); classic
     // title bars have no notch and keep the floating pill.
     let items_layer = egui::LayerId::new(Order::Foreground, Id::new("bong_np_notch_items"));
@@ -806,7 +852,6 @@ fn render_np_top_right_pill(
     if in_notch {
         items_ui.set_clip_rect(screen);
     }
-    items_ui.set_opacity(ctrl_alpha);
     let ui = &mut items_ui;
     let near = |ui: &egui::Ui, r: Rect| {
         ui.ctx()
@@ -858,22 +903,35 @@ fn render_np_top_right_pill(
     );
     // Tight in the notch: a wider margin would reach the minimize button.
     let rest_near_rect = trigger_rect.expand2(if in_notch { vec2(2.0, 4.0) } else { vec2(14.0, 10.0) });
-    let pointer_near = if prev_open {
-        near(ui, expanded_near_rect)
+    let can_expand = np_covers_page(slide_t);
+    let pointer_near = if can_expand {
+        if prev_open {
+            near(ui, expanded_near_rect)
+        } else {
+            near(ui, rest_near_rect)
+        }
     } else {
-        near(ui, rest_near_rect)
+        false
     };
-    let want_open = pointer_near || prev_focus;
+    let want_open = can_expand && (pointer_near || prev_focus);
     let raw_open = ui
         .ctx()
         .animate_bool_with_time(
             Id::new("bong_np_pill_open"),
             want_open,
-            theme.scaled_anim_secs(0.20),
+            if can_expand {
+                theme.scaled_anim_secs(0.20)
+            } else {
+                0.0
+            },
         )
         .clamp(0.0, 1.0);
-    let open_t = ease_out_cubic(raw_open);
-    let anim = raw_open > 0.0 && raw_open < 1.0;
+    let open_t = if can_expand {
+        ease_out_cubic(raw_open)
+    } else {
+        0.0
+    };
+    let anim = can_expand && raw_open > 0.0 && raw_open < 1.0;
     if anim {
         ui.ctx().request_repaint_after(Duration::from_millis(16));
     }
@@ -912,28 +970,27 @@ fn render_np_top_right_pill(
                 ui.painter().rect_filled(
                     trigger_rect,
                     CornerRadius::same(NOTCH_BUTTON_RADIUS),
-                    unorm_white(0.14),
+                    unorm_white(0.14 * ctrl_alpha),
                 );
             }
         } else {
             ui.painter().rect(
                 trigger_rect,
                 CornerRadius::same(style.pill_radius),
-                style.pill_bg,
-                style.pill_stroke,
+                unorm_tint(style.pill_bg, ctrl_alpha),
+                Stroke::new(style.pill_stroke.width, unorm_white(0.12 * ctrl_alpha)),
                 StrokeKind::Inside,
             );
         }
-        icons::paint_more_horiz_icon(
-            ui.painter(),
-            trigger_rect.center(),
-            17.0,
+        let icon_fg = unorm_tint(
             if trig_resp.hovered() {
                 Color32::WHITE
             } else {
                 theme.on_surface_variant
             },
+            ctrl_alpha,
         );
+        icons::paint_more_horiz_icon(ui.painter(), trigger_rect.center(), 17.0, icon_fg);
         ui.ctx().data_mut(|d| {
             d.insert_temp(prev_open_id, false);
             d.insert_temp(prev_focus_id, any_focus);
@@ -1822,11 +1879,35 @@ pub fn now_playing_wash_mesh(rect: Rect, accent: Color32) -> Mesh {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn ctrl_alpha_ramps_late_and_page_covered_only_at_one() {
+    fn two_phase_sequential_alpha_has_zero_overlap_and_page_covers_at_one() {
+        // Phase 1 (np_t < 0.5): Avatar fades out 1 -> 0; ctrl_alpha strictly 0.
+        assert_eq!(np_avatar_alpha(0.0), 1.0);
         assert_eq!(np_ctrl_alpha(0.0), 0.0);
-        assert_eq!(np_ctrl_alpha(0.35), 0.0);
-        assert!((np_ctrl_alpha(0.675) - 0.5).abs() < 1e-5);
+        assert!((np_avatar_alpha(0.25) - 0.5).abs() < 1e-5);
+        assert_eq!(np_ctrl_alpha(0.25), 0.0);
+        assert!(np_avatar_alpha(0.49) > 0.0);
+        assert_eq!(np_ctrl_alpha(0.49), 0.0);
+
+        // Midpoint (np_t == 0.5): neither visible.
+        assert_eq!(np_avatar_alpha(0.5), 0.0);
+        assert_eq!(np_ctrl_alpha(0.5), 0.0);
+
+        // Phase 2 (np_t >= 0.5): ⋯ / ∨ fade in 0 -> 1; avatar_alpha strictly 0.
+        assert_eq!(np_avatar_alpha(0.75), 0.0);
+        assert!((np_ctrl_alpha(0.75) - 0.5).abs() < 1e-5);
+        assert_eq!(np_avatar_alpha(1.0), 0.0);
         assert_eq!(np_ctrl_alpha(1.0), 1.0);
+
+        for i in 0..=100 {
+            let np_t = i as f32 / 100.0;
+            let av = np_avatar_alpha(np_t);
+            let ct = np_ctrl_alpha(np_t);
+            assert!(
+                !(av > 0.0 && ct > 0.0),
+                "Avatar ({av}) and NP controls ({ct}) must never overlap at np_t={np_t}"
+            );
+        }
+
         assert!(!np_covers_page(0.999) && np_covers_page(1.0));
         assert_eq!(NOW_PLAYING_CROSSFADE_SECS, 1.5);
     }
@@ -2555,5 +2636,357 @@ mod tests {
             }),
             "active Now Playing queue row must keep 4px white left bar"
         );
+    }
+
+    #[test]
+    fn np_search_header_stays_strictly_below_now_playing_sheet_in_layer_order() {
+        use crate::ui::classic::chrome::{
+            render_floating_search_header, render_nav_rail, render_window_controls,
+        };
+        use crate::ui::classic::player_bar::{compute_floating_bar_rect, render_player_bar};
+        use crate::ui::state::{MascotSlots, NavDestination, SearchBarState, SeekLatchState};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let state = AudioState {
+            is_playing: false,
+            is_buffering: false,
+            is_crossfading: false,
+            next_ready: false,
+            position_ms: 0,
+            duration_ms: 0,
+            active_track: None,
+            loading_track: None,
+            queue: Vec::new(),
+            queue_index: None,
+            crossfade_ms: 2500,
+            crossfade_style: CrossfadeStyle::Smooth,
+            repeat_mode: RepeatMode::Off,
+            shuffle_enabled: false,
+            volume: 0.8,
+            auto_radio_enabled: true,
+            generation_id: 0,
+            confirmed_generation_id: 0,
+            active_voices: 0,
+            last_error: None,
+        };
+        let liked = HashSet::new();
+        let theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::AppleMusicRefine,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        theme.apply(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut rail_expanded = false;
+        let mut nav = NavDestination::Home;
+        let mut mascot = MascotSlots::default();
+        let mut search = SearchBarState::default();
+        let mut win_actions = WindowActions::default();
+        let mut seek_latch = SeekLatchState::default();
+        let mut tab = NpTab::UpNext;
+        let trans = NowPlayingTransition::default();
+        let mut np_bd = CoverBackdrop::new("np_zorder_test");
+
+        let mut run_frame = |time: f64, slide_t: f32, click_search: bool| {
+            let events = if click_search {
+                vec![
+                    egui::Event::PointerMoved(pos2(640.0, 34.0)),
+                    egui::Event::PointerButton {
+                        pos: pos2(640.0, 34.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                    egui::Event::PointerButton {
+                        pos: pos2(640.0, 34.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Default::default(),
+                    },
+                ]
+            } else {
+                Vec::new()
+            };
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let bar_rect = compute_floating_bar_rect(screen, &theme.classic);
+                    egui::Area::new(Id::new("bong_player_bar_layer"))
+                        .order(Order::Foreground)
+                        .fixed_pos(bar_rect.min)
+                        .default_size(bar_rect.size())
+                        .constrain(false)
+                        .fade_in(false)
+                        .show(ctx, |ui| {
+                            let _ = render_player_bar(
+                                ui,
+                                &theme,
+                                &state,
+                                &liked,
+                                &mut artwork,
+                                false,
+                                slide_t > 0.0,
+                                64.0,
+                                &mut mascot,
+                                &mut seek_latch,
+                            );
+                        });
+                    let mut central_rect = screen;
+                    if !np_covers_page(slide_t) {
+                        let _ = render_nav_rail(
+                            ctx,
+                            &theme,
+                            64.0,
+                            &mut rail_expanded,
+                            &mut nav,
+                            &mut mascot,
+                            &mut win_actions,
+                        );
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            central_rect = ui.max_rect();
+                        });
+                        let _ = render_floating_search_header(
+                            ctx,
+                            &theme,
+                            central_rect,
+                            &mut search,
+                            false,
+                            &mut win_actions,
+                        );
+                    }
+                    let step = NowPlayingStep {
+                        slide_t,
+                        sheet_visible: slide_t > 0.0,
+                        slide_animating: slide_t > 0.0 && slide_t < 1.0,
+                        accent: YTM_IDLE_ACCENT,
+                        accent_blend: 1.0,
+                        accent_animating: false,
+                        avatar_alpha: np_avatar_alpha(slide_t),
+                        ctrl_alpha: np_ctrl_alpha(slide_t),
+                    };
+                    let _ = render_now_playing_sheet(
+                        ctx,
+                        &theme,
+                        &state,
+                        &liked,
+                        &mut artwork,
+                        step,
+                        &mut tab,
+                        &[],
+                        &[],
+                        false,
+                        false,
+                        72.0,
+                        &trans,
+                        &mut np_bd,
+                        &mut win_actions,
+                        0.0,
+                    );
+                    render_window_controls(ctx, &theme, false, step.avatar_alpha, &mut win_actions);
+                },
+            )
+        };
+
+        // 1) Click search bar while NP is closed (triggers move_to_top on search header Area),
+        // 2) open NP mid-slide, 3) settle at 1.0 (culls search header), 4) re-open search on close (0.75).
+        let _ = run_frame(0.0, 0.0, true);
+        let _ = run_frame(0.1, 0.65, false);
+        let _ = run_frame(0.2, 1.0, false);
+        let _ = run_frame(0.3, 0.75, false);
+
+        let order: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
+        let bg_id = egui::LayerId::background();
+        let search_id = egui::LayerId::new(Order::Background, Id::new("bong_floating_search_header"));
+        let np_id = egui::LayerId::new(Order::Middle, Id::new("bong_now_playing_overlay"));
+        let bar_id = egui::LayerId::new(Order::Foreground, Id::new("bong_player_bar_layer"));
+        let notch_id = egui::LayerId::new(Order::Foreground, Id::new(NOTCH_AREA_ID));
+        let start_notch_id = egui::LayerId::new(Order::Foreground, Id::new("bong_np_start_notch"));
+
+        let idx = |id: egui::LayerId| {
+            order
+                .iter()
+                .position(|l| *l == id)
+                .unwrap_or_else(|| panic!("missing layer {id:?} in {order:?}"))
+        };
+        assert!(idx(bg_id) < idx(search_id), "search header must sit above main page/sidebar");
+        assert!(
+            idx(search_id) < idx(np_id),
+            "search header ({:?}) must stay strictly below Now Playing sheet ({:?})",
+            idx(search_id),
+            idx(np_id)
+        );
+        assert!(idx(np_id) < idx(bar_id), "Now Playing must sit below Player Bar");
+        assert!(idx(bar_id) < idx(notch_id), "Player Bar <= Window Controls notch");
+        assert!(idx(bar_id) < idx(start_notch_id), "Player Bar <= NP collapse pill");
+    }
+
+    #[test]
+    fn np_notch_width_locked_and_two_phase_controls_never_overlap_across_transition() {
+        use crate::ui::classic::chrome::{
+            notch_action_slot_rect, render_window_controls,
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let state = AudioState {
+            is_playing: false,
+            is_buffering: false,
+            is_crossfading: false,
+            next_ready: false,
+            position_ms: 0,
+            duration_ms: 0,
+            active_track: None,
+            loading_track: None,
+            queue: Vec::new(),
+            queue_index: None,
+            crossfade_ms: 2500,
+            crossfade_style: CrossfadeStyle::Smooth,
+            repeat_mode: RepeatMode::Off,
+            shuffle_enabled: false,
+            volume: 0.8,
+            auto_radio_enabled: true,
+            generation_id: 0,
+            confirmed_generation_id: 0,
+            active_voices: 0,
+            last_error: None,
+        };
+        let liked = HashSet::new();
+        let theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::AppleMusicRefine,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        theme.apply(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+        let slot_center = notch_action_slot_rect(screen).center();
+        let mut tab = NpTab::UpNext;
+        let trans = NowPlayingTransition::default();
+        let mut np_bd = CoverBackdrop::new("np_notch_phase_test");
+        let mut win_actions = WindowActions::default();
+
+        let mut render_at = |t_idx: usize, slide_t: f32| -> egui::FullOutput {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t_idx as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let step = NowPlayingStep {
+                        slide_t,
+                        sheet_visible: slide_t > 0.0,
+                        slide_animating: slide_t > 0.0 && slide_t < 1.0,
+                        accent: YTM_IDLE_ACCENT,
+                        accent_blend: 1.0,
+                        accent_animating: false,
+                        avatar_alpha: np_avatar_alpha(slide_t),
+                        ctrl_alpha: np_ctrl_alpha(slide_t),
+                    };
+                    let _ = render_now_playing_sheet(
+                        ctx,
+                        &theme,
+                        &state,
+                        &liked,
+                        &mut artwork,
+                        step,
+                        &mut tab,
+                        &[],
+                        &[],
+                        false,
+                        false,
+                        72.0,
+                        &trans,
+                        &mut np_bd,
+                        &mut win_actions,
+                        0.0,
+                    );
+                    render_window_controls(ctx, &theme, false, step.avatar_alpha, &mut win_actions);
+                },
+            )
+        };
+
+        // Warm up one frame so egui's initial Area sizing pass completes before inspecting shapes.
+        let _ = render_at(0, 0.0);
+
+        let mut expected_notch_w: Option<f32> = None;
+        for (i, &slide_t) in [0.0_f32, 0.25, 0.49, 0.5, 0.75, 1.0].iter().enumerate() {
+            let out = render_at(i + 1, slide_t);
+            let notch_rect = ctx
+                .memory(|m| m.area_rect(Id::new(NOTCH_AREA_ID)))
+                .expect("notch area rect");
+            if let Some(w) = expected_notch_w {
+                assert!(
+                    (notch_rect.width() - w).abs() < 0.01,
+                    "notch width shifted at np_t={slide_t}: got {}, expected {w}",
+                    notch_rect.width()
+                );
+            } else {
+                expected_notch_w = Some(notch_rect.width());
+            }
+
+            let has_avatar_disc = out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Circle(c) => {
+                    (c.radius - 12.0).abs() < 0.1 && c.center.distance(slot_center) < 0.1
+                }
+                _ => false,
+            });
+            let has_collapse_chev = out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Text(t) => t.pos.x < 40.0 && t.pos.y < 32.0,
+                egui::Shape::Mesh(m) => m
+                    .vertices
+                    .iter()
+                    .all(|v| v.pos.x < 40.0 && v.pos.y < 32.0),
+                _ => false,
+            });
+            let slot_rect = notch_action_slot_rect(screen);
+            let has_more_icon = out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Text(t) => {
+                    let center = t.pos + t.galley.size() * 0.5;
+                    center.distance(slot_center) < 1.5
+                }
+                egui::Shape::Mesh(m) => {
+                    m.vertices.iter().all(|v| slot_rect.expand(4.0).contains(v.pos))
+                }
+                _ => false,
+            });
+
+            if slide_t < 0.5 {
+                assert!(has_avatar_disc, "Phase 1 (np_t={slide_t}) must draw Avatar at slot_center");
+                assert!(!has_collapse_chev, "Phase 1 (np_t={slide_t}) must NOT draw top-left ∨");
+                assert!(!has_more_icon, "Phase 1 (np_t={slide_t}) must NOT draw ⋯");
+            } else if (slide_t - 0.5).abs() < 1e-6 {
+                assert!(!has_avatar_disc, "midpoint 0.5 must NOT draw Avatar");
+                assert!(!has_collapse_chev, "midpoint 0.5 must NOT draw top-left ∨");
+                assert!(!has_more_icon, "midpoint 0.5 must NOT draw ⋯");
+            } else {
+                assert!(!has_avatar_disc, "Phase 2 (np_t={slide_t}) must NOT draw Avatar");
+                assert!(has_collapse_chev, "Phase 2 (np_t={slide_t}) must draw top-left ∨");
+                assert!(has_more_icon, "Phase 2 (np_t={slide_t}) must draw ⋯ at exact slot_center");
+            }
+        }
     }
 }

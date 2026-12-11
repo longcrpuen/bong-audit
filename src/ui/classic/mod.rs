@@ -707,7 +707,7 @@ impl ClassicShell {
 
         out.toast_undo = render_toast(ctx, &self.theme, &mut self.toast, np_bottom_reserve, now);
 
-        let win_ctrl_theme = if np_step.slide_t > 0.5 {
+        let win_ctrl_theme = if np_step.slide_t >= 0.5 {
             self.theme.dark_for_now_playing()
         } else {
             self.theme
@@ -716,7 +716,7 @@ impl ClassicShell {
             ctx,
             &win_ctrl_theme,
             input.window_maximized,
-            1.0 - np_step.ctrl_alpha,
+            np_step.avatar_alpha,
             &mut out.win_actions,
         );
         icons::render_unlike_hold_hint(ctx, &self.theme);
