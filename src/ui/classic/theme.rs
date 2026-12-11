@@ -6,7 +6,7 @@ use crate::ui::classic::preset::{
     YTM_IDLE_ACCENT,
 };
 use crate::ui::color::{
-    hct_tone_color, mix_rgb, relative_luminance, rgb_to_hct, unorm_tint, wcag_contrast,
+    hct_tone_color, mix_rgb, relative_luminance, rgb_to_hct, unorm_ink, unorm_tint, wcag_contrast,
 };
 use crate::ui::fonts::{FontWeight, bold, light, medium, regular, semibold};
 
@@ -258,7 +258,7 @@ impl BongTheme {
                 mix_rgb(base, lift, 0.11),
                 mix_rgb(base, lift, 0.16),
                 TEXT,
-                TEXT_DIM,
+                classic.text_dim_dark.unwrap_or(TEXT_DIM),
                 TEXT_FAINT,
                 Color32::from_rgb(0xF2, 0xB8, 0xB5),
                 Color32::from_rgb(0x5E, 0x1F, 0x1D),
@@ -470,6 +470,19 @@ impl BongTheme {
             })
     }
 
+    pub fn menu_stroke(&self) -> Stroke {
+        let a = if self.is_light {
+            self.classic.menu_border_alpha.max(0.08)
+        } else {
+            self.classic.menu_border_alpha
+        };
+        if a > 0.0 {
+            Stroke::new(1.0_f32, unorm_ink(self.is_light, a))
+        } else {
+            Stroke::NONE
+        }
+    }
+
     /// Resolves seek progress fill color, inverting white preset tokens to `TEXT_LIGHT` in Light Mode.
     pub fn progress_color(&self) -> Color32 {
         match self.classic.progress_color {
@@ -541,7 +554,7 @@ impl BongTheme {
             secondary_container,
             on_secondary_container: TEXT,
             on_surface: TEXT,
-            on_surface_variant: TEXT_DIM,
+            on_surface_variant: self.classic.text_dim_dark.unwrap_or(TEXT_DIM),
             text_faint: TEXT_FAINT,
             active_title,
             error: Color32::from_rgb(0xF2, 0xB8, 0xB5),
@@ -1070,5 +1083,50 @@ mod tests {
             },
         );
         assert!(switch_back_clicked);
+    }
+
+    #[test]
+    fn clarity_dark_and_light_theme_tokens_and_green_playing_titles() {
+        let spotify_green = Color32::from_rgb(0x1D, 0xB9, 0x54);
+        let warm_brown = Color32::from_rgb(180, 100, 40);
+        let dark = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::Clarity,
+                theme_mode: ThemeMode::Dark,
+                ..Default::default()
+            },
+            Some(warm_brown),
+            Color32::from_rgb(0x60, 0xCD, 0xFF),
+            false,
+        );
+        assert!(!dark.is_light);
+        assert_eq!(dark.primary, spotify_green);
+        assert_eq!(dark.surface, Color32::from_rgb(0x08, 0x0A, 0x12));
+        assert!(dark.surface.b() > dark.surface.r());
+        assert_eq!(dark.on_surface_variant, Color32::from_rgb(0xB3, 0xB3, 0xB3));
+        assert_eq!(dark.menu_fill(), Color32::from_rgb(0x0E, 0x0E, 0x12));
+        assert_eq!(dark.active_row_title_color(Some(warm_brown)), spotify_green);
+
+        let light = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::Clarity,
+                theme_mode: ThemeMode::Light,
+                ..Default::default()
+            },
+            Some(warm_brown),
+            Color32::from_rgb(0x60, 0xCD, 0xFF),
+            true,
+        );
+        assert!(light.is_light);
+        assert_eq!(light.on_surface, TEXT_LIGHT);
+        assert_eq!(light.on_surface_variant, TEXT_DIM_LIGHT);
+        assert_eq!(light.menu_fill(), Color32::WHITE);
+        assert_eq!(light.progress_color(), TEXT_LIGHT);
+        assert!(wcag_contrast(light.primary, light.surface) >= 3.0);
+        assert!(wcag_contrast(light.active_row_title_color(None), light.surface_container) >= 3.0);
+        assert_eq!(
+            light.dark_for_now_playing().on_surface_variant,
+            Color32::from_rgb(0xB3, 0xB3, 0xB3)
+        );
     }
 }

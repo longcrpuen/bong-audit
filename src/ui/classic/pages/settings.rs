@@ -1371,7 +1371,7 @@ fn classic_section_card(
     theme: &BongTheme,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
-    let radius = CornerRadius::same(theme.classic.card_radius.max(12));
+    let radius = CornerRadius::same(theme.classic.panel_radius.max(theme.classic.card_radius));
     Frame::new()
         .fill(unorm_ink(theme.is_light, 0.05))
         .corner_radius(radius)

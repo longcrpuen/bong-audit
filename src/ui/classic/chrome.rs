@@ -7,7 +7,7 @@ use egui::{
 use winit::window::ResizeDirection;
 
 use crate::ui::classic::backdrop::{
-    BackdropFrame, CoverBackdrop, STATIC_LUMA_FLOOR, drift_uv, paint_backdrop_frame, zoom_uv,
+    BackdropFrame, CoverBackdrop, drift_uv, paint_backdrop_frame, zoom_uv,
 };
 use crate::ui::classic::icons;
 use crate::ui::classic::preset::{NavStyle, PageBg, SidebarStyle, paint_frosted_glass};
@@ -1109,7 +1109,7 @@ fn render_nav_item_row(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let neutral_active = unorm_ink(theme.is_light, 0.09);
+    let neutral_active = unorm_ink(theme.is_light, theme.classic.nav_item.selected_alpha);
     let nh = anim_bool_timed(
         ui.ctx(),
         resp.id.with("nh"),
@@ -1518,8 +1518,12 @@ pub fn paint_ambient_backdrop_ex(
     };
     let crossfade_secs = theme.scaled_anim_secs(theme.classic.crossfade_secs);
     page_backdrop.set_contrast(theme.classic.page_contrast);
-    let static_dark = matches!(theme.classic.page_bg, PageBg::Static) && !theme.is_light;
-    page_backdrop.set_luma_floor(if static_dark { STATIC_LUMA_FLOOR } else { 0.0 });
+    let luma_floor = if matches!(theme.classic.page_bg, PageBg::Static) && !theme.is_light {
+        theme.classic.page_luma_floor
+    } else {
+        0.0
+    };
+    page_backdrop.set_luma_floor(luma_floor);
     let frame: BackdropFrame = page_backdrop.step(
         ctx,
         theme.classic.id,
@@ -2025,5 +2029,55 @@ mod tests {
         let p0 = drift_lobe_center(screen, 0.74, 0.26, 2.1, 36_000.0);
         let p1 = drift_lobe_center(screen, 0.74, 0.26, 2.1, 36_000.0 + dt);
         assert!(p0.distance(p1) < 4.0);
+    }
+
+    #[test]
+    fn clarity_dark_and_light_sidebar_fill_luma_floor_and_clean_backdrop() {
+        use crate::ui::classic::preset::{AppearanceConfig, PresetId, ThemeMode};
+
+        let dark = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::Clarity,
+                theme_mode: ThemeMode::Dark,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        assert_eq!(sidebar_fill(&dark), unorm_black(0.55));
+        assert_eq!(dark.classic.page_luma_floor, 0.0);
+        assert!((dark.classic.nav_item.selected_alpha - 0.10).abs() < 1e-6);
+        let dark_wants_cover = dark.classic.cover_on_pages(dark.flat_bg);
+        assert!(dark_wants_cover);
+        assert!(!light_clean_backdrop(&dark, dark_wants_cover));
+
+        let light = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::Clarity,
+                theme_mode: ThemeMode::Light,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            true,
+        );
+        assert_eq!(sidebar_fill(&light), unorm_white(0.70));
+        let light_wants_cover = light.classic.cover_on_pages(light.flat_bg);
+        assert!(light_wants_cover);
+        assert!(light_clean_backdrop(&light, light_wants_cover));
+        assert_eq!(
+            crate::ui::artwork::LIGHT_BASE,
+            Color32::from_rgb(0xFA, 0xFA, 0xFC)
+        );
+        let tint = crate::ui::artwork::light_tint_for_accent(Some(Color32::from_rgb(0x1D, 0xB9, 0x54)));
+        assert!(tint.r() >= 220 && tint.g() >= 230 && tint.b() >= 220, "{tint:?}");
+        assert_ne!(tint, crate::ui::artwork::LIGHT_BASE);
+        let grad = light_gradient_mesh(Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0)));
+        assert_eq!(grad.vertices[0].color, Color32::TRANSPARENT);
+        assert_eq!(
+            grad.vertices[2].color,
+            unorm_tint(Color32::from_rgb(0xFA, 0xFA, 0xFC), 1.0)
+        );
     }
 }

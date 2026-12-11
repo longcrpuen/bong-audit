@@ -5,9 +5,10 @@ use egui::{
     Stroke, UiBuilder, vec2,
 };
 
+use crate::ui::classic::preset::paint_frosted_glass;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::vector::{self, IconKey};
-use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_white};
+use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_tint, unorm_white};
 use crate::ui::state::{
     SEARCH_DEBOUNCE_MS, SearchBarAction, SearchBarState, looks_like_soundcloud_url,
 };
@@ -29,9 +30,22 @@ pub fn render_search_bar(
 
     let max_w = theme.classic.search_max_px.max(SEARCH_PILL_MAX_WIDTH);
     let pill_w = width.clamp(160.0, max_w);
-    let where_bg = ui.painter().add(Shape::Noop);
     let (bar_rect, pill_resp) =
         ui.allocate_exact_size(vec2(pill_w, SEARCH_PILL_HEIGHT), Sense::click());
+    if let Some(glass) = theme
+        .classic
+        .search_glass
+        .filter(|_| theme.glass_on && !theme.is_light)
+    {
+        paint_frosted_glass(
+            ui.painter(),
+            bar_rect,
+            f32::from(theme.classic.search_radius),
+            glass,
+            1.0,
+        );
+    }
+    let where_bg = ui.painter().add(Shape::Noop);
     if pill_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Text);
     }
@@ -196,6 +210,21 @@ pub fn render_search_bar(
     let pill_fill = if let Some(a) = theme.classic.search_alpha {
         if a <= 0.001 {
             Color32::TRANSPARENT
+        } else if let Some(dark_col) = theme.classic.search_color {
+            if theme.is_light {
+                unorm_black(if pill_focused || pill_resp.hovered() {
+                    0.10
+                } else {
+                    0.06
+                })
+            } else {
+                let eff = if pill_focused || pill_resp.hovered() {
+                    (a + 0.05).min(1.0)
+                } else {
+                    a
+                };
+                unorm_tint(dark_col, eff)
+            }
         } else {
             let eff = if pill_focused || pill_resp.hovered() {
                 (a + 0.04).min(1.0)
@@ -249,18 +278,35 @@ pub fn render_search_bar(
         let popup_pos = egui::pos2(bar_rect.left(), bar_rect.bottom() + 6.0);
         let popup_width = bar_rect.width();
         let items = state.suggestions.clone();
-        let area_resp = egui::Area::new(egui::Id::new("bong_search_suggestions_dropdown"))
+        let drop_id = egui::Id::new("bong_search_suggestions_dropdown");
+        let drop_r = if theme.classic.search_drop_alpha.is_some() {
+            theme.classic.menu_radius
+        } else {
+            16
+        };
+        let area_resp = egui::Area::new(drop_id)
             .order(egui::Order::Foreground)
+            .fade_in(false)
             .fixed_pos(popup_pos)
             .show(ctx, |ui| {
+                if let (Some(glass), Some(prev_rect)) = (
+                    theme
+                        .classic
+                        .search_drop_glass
+                        .filter(|_| theme.glass_on && !theme.is_light),
+                    ui.ctx().memory(|m| m.area_rect(drop_id)),
+                ) {
+                    paint_frosted_glass(ui.painter(), prev_rect, f32::from(drop_r), glass, 1.0);
+                }
+                let drop_fill = theme
+                    .classic
+                    .search_drop_alpha
+                    .filter(|_| !theme.is_light && theme.glass_on)
+                    .map_or_else(|| theme.menu_fill(), |drop_a| unorm_tint(theme.menu_fill(), drop_a));
                 Frame::new()
-                    .fill(theme.menu_fill())
-                    .corner_radius(CornerRadius::same(16))
-                    .stroke(if theme.is_light {
-                        Stroke::new(1.0_f32, unorm_black(0.08))
-                    } else {
-                        Stroke::NONE
-                    })
+                    .fill(drop_fill)
+                    .corner_radius(CornerRadius::same(drop_r))
+                    .stroke(theme.menu_stroke())
                     .shadow(if theme.is_light {
                         egui::epaint::Shadow {
                             offset: [0, 6],
@@ -391,5 +437,165 @@ mod tests {
             .expect("search bar pill rect");
         assert_eq!(pill.stroke, Stroke::NONE);
         assert_eq!(pill.fill, unorm_white(0.10));
+    }
+
+    #[test]
+    fn clarity_search_bar_allows_700px_and_tints_dark_without_light_mode_bleed() {
+        use crate::ui::classic::preset::{AppearanceConfig, PresetId, ThemeMode};
+
+        let dark_col = Color32::from_rgb(0x0E, 0x0E, 0x12);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 600.0));
+        let run_bar = |ctx: &egui::Context, theme: &BongTheme, state: &mut SearchBarState| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::TopBottomPanel::top("test_clarity_header")
+                        .exact_height(58.0)
+                        .show_separator_line(false)
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let _ = render_search_bar(ui, ctx, theme, state, false, 760.0);
+                            });
+                        });
+                },
+            )
+        };
+
+        let dark_ctx = egui::Context::default();
+        configure_vietnamese_fonts(&dark_ctx);
+        let dark_theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::Clarity,
+                theme_mode: ThemeMode::Dark,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        dark_theme.apply(&dark_ctx);
+        let mut dark_state = SearchBarState::default();
+        let _ = run_bar(&dark_ctx, &dark_theme, &mut dark_state);
+        dark_state.suggestions = vec!["Lo-fi chill".to_owned(), "Synthwave".to_owned()];
+        dark_state.suggestions_open = true;
+        let _ = run_bar(&dark_ctx, &dark_theme, &mut dark_state);
+        let dark_out = run_bar(&dark_ctx, &dark_theme, &mut dark_state);
+
+        let glass_idx = dark_out
+            .shapes
+            .iter()
+            .position(|cs| matches!(&cs.shape, egui::Shape::Callback(_)))
+            .expect("Clarity dark search bar frosted glass callback");
+        let (pill_idx, dark_pill) = dark_out
+            .shapes
+            .iter()
+            .enumerate()
+            .find_map(|(i, cs)| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if (r.rect.height() - SEARCH_PILL_HEIGHT).abs() < 0.5
+                        && (r.rect.width() - 700.0).abs() < 0.5 =>
+                {
+                    Some((i, r))
+                }
+                _ => None,
+            })
+            .expect("Clarity dark 700px search pill");
+        assert!(glass_idx < pill_idx, "frosted glass must paint behind pill fill");
+        assert_eq!(dark_pill.fill, unorm_tint(dark_col, 0.55));
+        assert_eq!(dark_pill.stroke, Stroke::new(1.0_f32, unorm_white(0.08)));
+
+        let dark_drop = dark_out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if r.corner_radius == CornerRadius::same(14) && r.stroke != Stroke::NONE =>
+                {
+                    Some(r)
+                }
+                _ => None,
+            })
+            .expect("Clarity dark 14px search dropdown");
+        assert_eq!(dark_drop.fill, unorm_tint(dark_col, 0.55));
+        assert_eq!(dark_drop.stroke, Stroke::new(1.0_f32, unorm_white(0.08)));
+
+        let light_ctx = egui::Context::default();
+        configure_vietnamese_fonts(&light_ctx);
+        let light_theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::Clarity,
+                theme_mode: ThemeMode::Light,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            true,
+        );
+        light_theme.apply(&light_ctx);
+        let mut light_state = SearchBarState::default();
+        let _ = run_bar(&light_ctx, &light_theme, &mut light_state);
+        light_state.suggestions = vec!["Lo-fi chill".to_owned(), "Synthwave".to_owned()];
+        light_state.suggestions_open = true;
+        let _ = run_bar(&light_ctx, &light_theme, &mut light_state);
+        let light_out = run_bar(&light_ctx, &light_theme, &mut light_state);
+
+        assert!(
+            !light_out
+                .shapes
+                .iter()
+                .any(|cs| matches!(&cs.shape, egui::Shape::Callback(_))),
+            "Light Mode must not emit dark frosted glass callbacks"
+        );
+        let light_pill = light_out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if (r.rect.height() - SEARCH_PILL_HEIGHT).abs() < 0.5
+                        && (r.rect.width() - 700.0).abs() < 0.5 =>
+                {
+                    Some(r)
+                }
+                _ => None,
+            })
+            .expect("Clarity light 700px search pill");
+        assert_eq!(light_pill.fill, unorm_black(0.06));
+        assert_eq!(light_pill.stroke, Stroke::new(1.0_f32, unorm_black(0.08)));
+
+        fn collect_rects<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::RectShape>) {
+            match shape {
+                egui::Shape::Rect(r) => out.push(r),
+                egui::Shape::Vec(items) => {
+                    for s in items {
+                        collect_rects(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut light_rects = Vec::new();
+        for cs in &light_out.shapes {
+            collect_rects(&cs.shape, &mut light_rects);
+        }
+
+        let light_drop = light_rects
+            .iter()
+            .copied()
+            .find(|r| r.corner_radius == CornerRadius::same(14) && r.stroke != Stroke::NONE)
+            .expect("Clarity light 14px search dropdown");
+        assert_eq!(light_drop.fill, Color32::WHITE);
+        assert_eq!(light_drop.stroke, Stroke::new(1.0_f32, unorm_black(0.08)));
+
+        let dark_tint = unorm_tint(dark_col, 0.55);
+        assert!(
+            !light_rects
+                .iter()
+                .any(|r| r.fill == dark_tint || r.fill == dark_col),
+            "Light Mode must have zero #0e0e12 dark bleed"
+        );
     }
 }

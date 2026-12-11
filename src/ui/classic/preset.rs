@@ -120,12 +120,14 @@ impl CardLook {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NavItemLook {
     pub hover_alpha: f32,
+    pub selected_alpha: f32,
     pub slide_px: f32,
 }
 
 impl NavItemLook {
     pub const BASE: Self = Self {
         hover_alpha: 0.06,
+        selected_alpha: 0.09,
         slide_px: 0.0,
     };
 }
@@ -292,6 +294,7 @@ impl PresetId {
                 page_cover_alpha: 0.45,
                 page_contrast: 1.3,
                 page_scale: 1.6,
+                page_luma_floor: crate::ui::classic::backdrop::STATIC_LUMA_FLOOR,
                 page_drift_glows: false,
                 page_dim: 0.55,
                 np_dim: 0.57,
@@ -322,7 +325,7 @@ impl PresetId {
                 },
                 nav_item: NavItemLook {
                     hover_alpha: 0.08,
-                    slide_px: 0.0,
+                    ..NavItemLook::BASE
                 },
                 menu_look: MenuLook {
                     hover_alpha: 0.12,
@@ -398,6 +401,7 @@ impl PresetId {
                 nav_item: NavItemLook {
                     hover_alpha: 0.10,
                     slide_px: 4.0,
+                    ..NavItemLook::BASE
                 },
                 controls: ControlsLook {
                     play_hover_scale: 1.10,
@@ -466,7 +470,7 @@ impl PresetId {
                 },
                 nav_item: NavItemLook {
                     hover_alpha: 0.08,
-                    slide_px: 0.0,
+                    ..NavItemLook::BASE
                 },
                 controls: ControlsLook {
                     hover_scale: 1.08,
@@ -491,19 +495,23 @@ impl PresetId {
             Self::Clarity => ClassicPreset {
                 id: Self::Clarity,
                 accent: AccentMode::Fixed(Color32::from_rgb(0x1D, 0xB9, 0x54)),
-                solid_dark: Color32::from_rgb(0x0C, 0x0A, 0x0E),
+                solid_dark: Color32::from_rgb(0x08, 0x0A, 0x12),
+                text_dim_dark: Some(Color32::from_rgb(0xB3, 0xB3, 0xB3)),
                 player_bar_floating: true,
                 bar_height: 92.0,
                 bar_radius: 20,
                 bar_margin: [16.0, 5.0],
+                bar_pad: Some([22.0, 8.0]),
                 bar_shadow: Some([12.0, 40.0, 0.45]),
+                bar_border_alpha: Some(0.08),
+                bar_light_alpha: Some(0.92),
                 page_bg: PageBg::Static,
-                bg_saturation: 1.4,
-                page_saturation: Some(0.85),
-                page_cover_alpha: 0.38,
+                bg_saturation: 1.5,
+                page_saturation: Some(1.35),
+                page_cover_alpha: 0.72,
                 page_drift_glows: false,
-                page_dim: 0.84,
-                np_dim: 0.64,
+                page_dim: 0.72,
+                np_dim: 0.25,
                 under_top: true,
                 bar_color: Some(Color32::from_rgb(0x0E, 0x0E, 0x12)),
                 bar_alpha: 0.86,
@@ -517,30 +525,69 @@ impl PresetId {
                     saturate: 1.5,
                     contrast: 1.0,
                 }),
+                search_glass: Some(GlassSpec {
+                    blur_px: 24.0,
+                    saturate: 1.0,
+                    contrast: 1.0,
+                }),
+                search_drop_glass: Some(GlassSpec {
+                    blur_px: 24.0,
+                    saturate: 1.5,
+                    contrast: 1.0,
+                }),
                 menu_color: Some(Color32::from_rgb(0x0E, 0x0E, 0x12)),
+                panel_radius: 20,
+                menu_radius: 14,
+                menu_border_alpha: 0.08,
                 bar_layout: BarLayout::Standard,
                 progress_placement: ProgressPlacement::BottomEdge,
                 progress_px: 4.0,
                 progress_color: Some(Color32::WHITE),
+                progress_track_alpha: 0.14,
+                progress_alpha: 0.96,
+                progress_thumb: true,
+                progress_thumb_px: 5.0,
                 play_button: PlayButtonStyle::Bare,
+                transport_gap: Some(0.85),
+                time_at: TimeAt::UnderTransport,
+                time_alpha: Some(0.65),
+                thumb_px: Some(56.0),
+                thumb_radius: 4,
+                bar_title_px: 14.0,
+                bar_byline_px: 12.0,
+                bar_byline_alpha: Some(0.70),
                 disc_secs: Some(10.0),
+                disc_slide_secs: 0.7,
                 sidebar: SidebarStyle::Glass,
                 sidebar_alpha: Some(0.55),
+                search_max_px: 700.0,
                 search_alpha: Some(0.55),
                 search_border_alpha: 0.08,
+                search_color: Some(Color32::from_rgb(0x0E, 0x0E, 0x12)),
+                search_drop_alpha: Some(0.55),
                 cover_radius: 20,
                 row_look: RowLook {
                     hover_alpha: 0.08,
+                    accent_playing_title: true,
                     ..RowLook::BASE
                 },
                 card_look: CardLook::BASE,
                 nav_item: NavItemLook {
                     hover_alpha: 0.12,
+                    selected_alpha: 0.10,
                     slide_px: 0.0,
                 },
                 controls: ControlsLook {
                     volume_on_hover: true,
                     ..ControlsLook::BASE
+                },
+                menu_look: MenuLook {
+                    hover_alpha: 0.12,
+                    item_slide: 0.0,
+                },
+                queue_look: QueueLook {
+                    radius: 20,
+                    ..QueueLook::BASE
                 },
                 crossfade_secs: BACKDROP_CROSSFADE_SECS,
                 font: UiFontFamily::Inter,
@@ -587,7 +634,7 @@ impl PresetId {
                 },
                 nav_item: NavItemLook {
                     hover_alpha: 0.06,
-                    slide_px: 0.0,
+                    ..NavItemLook::BASE
                 },
                 card_fill: 0.05,
                 card_stroke: 0.07,
@@ -650,6 +697,13 @@ pub enum PlayButtonStyle {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimeAt {
+    #[default]
+    Right,
+    UnderTransport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SidebarStyle {
     #[default]
     Glass,
@@ -689,21 +743,27 @@ pub struct ClassicPreset {
     pub accent: AccentMode,
     pub solid_dark: Color32,
     pub solid_light: Option<Color32>,
+    pub text_dim_dark: Option<Color32>,
     pub ambient_cover_sync: bool,
     pub bar_height: f32,
     pub bar_radius: u8,
     pub bar_alpha: f32,
+    pub bar_light_alpha: Option<f32>,
     pub bar_color: Option<Color32>,
     pub bar_np_alpha: Option<f32>,
     pub top_bar_glass: Option<GlassSpec>,
     pub top_bar_solid: bool,
     pub bar_glass: Option<GlassSpec>,
+    pub search_glass: Option<GlassSpec>,
+    pub search_drop_glass: Option<GlassSpec>,
     pub menu_color: Option<Color32>,
     pub bar_layout: BarLayout,
     pub bar_border: bool,
+    pub bar_border_alpha: Option<f32>,
     pub player_bar_floating: bool,
     pub bar_max_px: Option<f32>,
     pub bar_margin: [f32; 2],
+    pub bar_pad: Option<[f32; 2]>,
     pub bar_shadow: Option<[f32; 3]>,
     pub bar_np_no_edge: bool,
     pub sidebar_alpha: Option<f32>,
@@ -713,6 +773,7 @@ pub struct ClassicPreset {
     pub page_cover_alpha: f32,
     pub page_contrast: f32,
     pub page_scale: f32,
+    pub page_luma_floor: f32,
     pub page_drift_glows: bool,
     pub page_dim: f32,
     pub np_dim: f32,
@@ -723,6 +784,8 @@ pub struct ClassicPreset {
     pub search_capsule_px: f32,
     pub search_max_px: f32,
     pub search_alpha: Option<f32>,
+    pub search_color: Option<Color32>,
+    pub search_drop_alpha: Option<f32>,
     pub cover_controls: bool,
     pub cover_progress: bool,
     pub cover_buttons: [f32; 3],
@@ -744,8 +807,19 @@ pub struct ClassicPreset {
     pub progress_inset: f32,
     pub inline_progress_frac: f32,
     pub progress_color: Option<Color32>,
+    pub progress_track_alpha: f32,
+    pub progress_alpha: f32,
+    pub progress_thumb: bool,
+    pub progress_thumb_px: f32,
     pub play_button: PlayButtonStyle,
     pub play_scale: f32,
+    pub transport_gap: Option<f32>,
+    pub time_at: TimeAt,
+    pub time_alpha: Option<f32>,
+    pub thumb_px: Option<f32>,
+    pub bar_title_px: f32,
+    pub bar_byline_px: f32,
+    pub bar_byline_alpha: Option<f32>,
     pub accent_toggles: bool,
     pub sidebar: SidebarStyle,
     pub nav_style: NavStyle,
@@ -754,10 +828,13 @@ pub struct ClassicPreset {
     pub nav_radius: u8,
     pub accent_controls_default: bool,
     pub disc_secs: Option<f32>,
+    pub disc_slide_secs: f32,
     pub cover_radius: u8,
     pub card_radius: u8,
     pub thumb_radius: u8,
-    pub chrome_radius: u8,
+    pub panel_radius: u8,
+    pub menu_radius: u8,
+    pub menu_border_alpha: f32,
     pub search_radius: u8,
     pub search_border_alpha: f32,
     pub row_radius: u8,
@@ -816,21 +893,27 @@ impl ClassicPreset {
             accent: AccentMode::Cover,
             solid_dark: Color32::from_rgb(0x0C, 0x0A, 0x0E),
             solid_light: None,
+            text_dim_dark: None,
             ambient_cover_sync: true,
             bar_height: 86.0,
             bar_radius: 18,
             bar_alpha: 0.55,
+            bar_light_alpha: None,
             bar_color: None,
             bar_np_alpha: None,
             top_bar_glass: None,
             top_bar_solid: false,
             bar_glass: None,
+            search_glass: None,
+            search_drop_glass: None,
             menu_color: None,
             bar_layout: BarLayout::Standard,
             bar_border: false,
+            bar_border_alpha: None,
             player_bar_floating: false,
             bar_max_px: None,
             bar_margin: [0.0, 0.0],
+            bar_pad: None,
             bar_shadow: Some([0.0, 24.0, 0.45]),
             bar_np_no_edge: false,
             sidebar_alpha: None,
@@ -840,6 +923,7 @@ impl ClassicPreset {
             page_cover_alpha: 1.0,
             page_contrast: 1.0,
             page_scale: 1.0,
+            page_luma_floor: 0.0,
             page_drift_glows: true,
             page_dim: 0.72,
             np_dim: 0.62,
@@ -850,6 +934,8 @@ impl ClassicPreset {
             search_capsule_px: 0.0,
             search_max_px: 520.0,
             search_alpha: None,
+            search_color: None,
+            search_drop_alpha: None,
             cover_controls: false,
             cover_progress: false,
             cover_buttons: [42.0, 0.5, 1.2],
@@ -870,8 +956,19 @@ impl ClassicPreset {
             progress_inset: 0.0,
             inline_progress_frac: 0.44,
             progress_color: None,
+            progress_track_alpha: 0.15,
+            progress_alpha: 1.0,
+            progress_thumb: true,
+            progress_thumb_px: 6.2,
             play_button: PlayButtonStyle::Filled,
             play_scale: 1.0,
+            transport_gap: None,
+            time_at: TimeAt::Right,
+            time_alpha: None,
+            thumb_px: None,
+            bar_title_px: 13.5,
+            bar_byline_px: 12.0,
+            bar_byline_alpha: None,
             accent_toggles: false,
             sidebar: SidebarStyle::Glass,
             nav_style: NavStyle::Pill,
@@ -879,10 +976,13 @@ impl ClassicPreset {
             nav_radius: 10,
             accent_controls_default: false,
             disc_secs: None,
+            disc_slide_secs: 0.0,
             cover_radius: 12,
             card_radius: 8,
             thumb_radius: 5,
-            chrome_radius: 12,
+            panel_radius: 12,
+            menu_radius: 12,
+            menu_border_alpha: 0.0,
             search_radius: 21,
             search_border_alpha: 0.0,
             row_radius: 14,
@@ -1260,23 +1360,56 @@ mod tests {
         let clarity = PresetId::Clarity.spec();
         assert!(clarity.player_bar_floating);
         assert!(clarity.under_top);
-        assert_eq!(clarity.page_saturation, Some(0.85));
-        assert_eq!(clarity.page_cover_alpha, 0.38);
-        assert_eq!(clarity.page_dim, 0.84);
+        assert_eq!(clarity.bg_saturation, 1.5);
+        assert_eq!(clarity.page_saturation, Some(1.35));
+        assert_eq!(clarity.page_cover_alpha, 0.72);
+        assert_eq!(clarity.page_dim, 0.72);
+        assert_eq!(clarity.np_dim, 0.25);
+        assert_eq!(clarity.page_luma_floor, 0.0);
         assert!(!clarity.page_drift_glows);
         assert_eq!(clarity.play_button, PlayButtonStyle::Bare);
         assert_eq!(clarity.bar_height, 92.0);
+        assert_eq!(clarity.bar_radius, 20);
         assert_eq!(clarity.bar_margin, [16.0, 5.0]);
+        assert_eq!(clarity.bar_pad, Some([22.0, 8.0]));
+        assert_eq!(clarity.bar_border_alpha, Some(0.08));
+        assert_eq!(clarity.bar_light_alpha, Some(0.92));
         assert!(clarity.top_bar_glass.is_some());
         assert!(clarity.bar_glass.is_some());
+        assert!(clarity.search_glass.is_some());
+        assert!(clarity.search_drop_glass.is_some());
         assert_eq!(clarity.nav_item.hover_alpha, 0.12);
+        assert_eq!(clarity.nav_item.selected_alpha, 0.10);
         assert!(clarity.controls.volume_on_hover);
+        assert_eq!(clarity.progress_placement, ProgressPlacement::BottomEdge);
+        assert_eq!(clarity.progress_px, 4.0);
         assert_eq!(clarity.progress_color, Some(Color32::WHITE));
+        assert_eq!(clarity.progress_track_alpha, 0.14);
+        assert_eq!(clarity.progress_alpha, 0.96);
+        assert!(clarity.progress_thumb);
+        assert_eq!(clarity.progress_thumb_px, 5.0);
+        assert_eq!(clarity.transport_gap, Some(0.85));
+        assert_eq!(clarity.time_at, TimeAt::UnderTransport);
+        assert_eq!(clarity.time_alpha, Some(0.65));
+        assert_eq!(clarity.thumb_px, Some(56.0));
+        assert_eq!(clarity.thumb_radius, 4);
+        assert_eq!(clarity.bar_title_px, 14.0);
+        assert_eq!(clarity.bar_byline_px, 12.0);
+        assert_eq!(clarity.bar_byline_alpha, Some(0.70));
+        assert_eq!(clarity.cover_radius, 20);
+        assert_eq!(clarity.panel_radius, 20);
+        assert_eq!(clarity.menu_radius, 14);
+        assert_eq!(clarity.menu_border_alpha, 0.08);
+        assert_eq!(clarity.search_max_px, 700.0);
+        assert_eq!(clarity.search_color, Some(Color32::from_rgb(0x0E, 0x0E, 0x12)));
+        assert_eq!(clarity.search_drop_alpha, Some(0.55));
+        assert!(clarity.row_look.accent_playing_title);
         assert_eq!(
             clarity.accent,
             AccentMode::Fixed(Color32::from_rgb(0x1D, 0xB9, 0x54))
         );
         assert_eq!(clarity.disc_secs, Some(10.0));
+        assert_eq!(clarity.disc_slide_secs, 0.7);
         assert_eq!(clarity.font, UiFontFamily::Inter);
 
         let spicy = PresetId::Spicy.spec();
@@ -1466,5 +1599,43 @@ mod tests {
         s.sanitize();
         assert_eq!(s.ui_zoom, 1.5);
         assert_eq!(s.bg_speed, 0.0);
+    }
+
+    #[test]
+    fn clarity_2c1_new_fields_leave_sibling_presets_on_stock_defaults() {
+        for sib in [
+            PresetId::AppleMusicRefine,
+            PresetId::BetterYtm,
+            PresetId::Spicy,
+            PresetId::Fluent,
+        ] {
+            let s = sib.spec();
+            assert_eq!(s.disc_secs, None, "{sib:?}");
+            assert_eq!(s.disc_slide_secs, 0.0, "{sib:?}");
+            assert_eq!(s.time_at, TimeAt::Right, "{sib:?}");
+            assert_eq!(s.time_alpha, None, "{sib:?}");
+            assert_eq!(s.transport_gap, None, "{sib:?}");
+            assert_eq!(s.bar_pad, None, "{sib:?}");
+            assert_eq!(s.bar_border_alpha, None, "{sib:?}");
+            assert_eq!(s.bar_light_alpha, None, "{sib:?}");
+            assert_eq!(s.thumb_px, None, "{sib:?}");
+            assert_eq!(s.bar_title_px, 13.5, "{sib:?}");
+            assert_eq!(s.bar_byline_px, 12.0, "{sib:?}");
+            assert_eq!(s.bar_byline_alpha, None, "{sib:?}");
+            assert_eq!(s.progress_track_alpha, 0.15, "{sib:?}");
+            assert_eq!(s.progress_alpha, 1.0, "{sib:?}");
+            assert_eq!(s.progress_thumb_px, 6.2, "{sib:?}");
+            assert_eq!(s.panel_radius, 12, "{sib:?}");
+            assert_eq!(s.menu_radius, 12, "{sib:?}");
+            assert_eq!(s.menu_border_alpha, 0.0, "{sib:?}");
+            assert_eq!(s.nav_item.selected_alpha, 0.09, "{sib:?}");
+            assert_eq!(s.search_color, None, "{sib:?}");
+            assert_eq!(s.search_drop_alpha, None, "{sib:?}");
+            assert_eq!(s.text_dim_dark, None, "{sib:?}");
+        }
+        assert_eq!(
+            PresetId::AppleMusicRefine.spec().page_luma_floor,
+            crate::ui::classic::backdrop::STATIC_LUMA_FLOOR
+        );
     }
 }

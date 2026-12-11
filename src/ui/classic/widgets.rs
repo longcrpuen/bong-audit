@@ -428,14 +428,10 @@ pub fn render_track_context_menu_button_tinted(
             .order(egui::Order::Foreground)
             .fixed_pos(pos2(x, y))
             .show(ui.ctx(), |ui| {
-                Frame::new()
-                    .fill(theme.menu_fill())
-                    .corner_radius(CornerRadius::same(12))
-                    .stroke(if theme.is_light {
-                        Stroke::new(1.0_f32, unorm_black(0.08))
-                    } else {
-                        Stroke::NONE
-                    })
+        Frame::new()
+            .fill(theme.menu_fill())
+            .corner_radius(CornerRadius::same(theme.classic.menu_radius))
+            .stroke(theme.menu_stroke())
                     .shadow(if theme.is_light {
                         egui::epaint::Shadow {
                             offset: [0, 6],

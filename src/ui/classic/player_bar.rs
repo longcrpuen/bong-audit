@@ -12,7 +12,7 @@ use egui::{
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::icons::{self, HeartAction, VolumeIconLevel};
 use crate::ui::classic::preset::{
-    BarLayout, ClassicPreset, PlayButtonStyle, ProgressPlacement, paint_frosted_glass,
+    BarLayout, ClassicPreset, PlayButtonStyle, ProgressPlacement, TimeAt, paint_frosted_glass,
 };
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT, ThemePreset};
 use crate::ui::classic::widgets::paint_artwork_thumb;
@@ -21,6 +21,7 @@ use crate::ui::state::{MascotSlots, PlayerBarActions, SeekLatchState, format_dur
 
 pub const PLAYER_BAR_HEIGHT: f32 = 72.0;
 pub const DISC_ANGLE_KEY: &str = "bong_clarity_disc_angle";
+pub const DISC_SLIDE_ANIM_KEY: &str = "bong_clarity_disc_sliding";
 pub const SEEK_LATCH_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const VOLUME_MUTE_THRESHOLD: f32 = 0.005;
 const SEEK_HIT_HEIGHT: f32 = 12.0;
@@ -239,7 +240,7 @@ fn step_seek_interaction(
     );
     let (track_rect, track_rounding) = calc_track_rect(hover_t);
 
-    let active_color = theme.progress_color();
+    let active_color = unorm_tint(theme.progress_color(), theme.classic.progress_alpha);
 
     let painter = ui.painter();
     painter.rect_filled(
@@ -248,7 +249,7 @@ fn step_seek_interaction(
         if theme.is_light {
             unorm_black(0.14)
         } else if theme.classic.progress_color.is_some() {
-            unorm_white(0.15)
+            unorm_white(theme.classic.progress_track_alpha)
         } else {
             theme.surface_container_highest
         },
@@ -262,16 +263,18 @@ fn step_seek_interaction(
         painter.rect_filled(active_rect, track_rounding, active_color);
     }
 
-    let show_knob = has_track && (theme.seek_knob_always || hover_t > 0.02);
+    let show_knob =
+        has_track && theme.classic.progress_thumb && (theme.seek_knob_always || hover_t > 0.02);
     if show_knob {
-        let knob_r = if theme.seek_knob_always {
-            5.2 + 1.2 * hover_t
-        } else {
-            6.2 * hover_t
-        };
+        let k = if theme.seek_knob_always { 1.0 } else { hover_t };
+        let knob_r = theme.classic.progress_thumb_px * k;
         let knob_y = track_rect.center().y;
-        let clamped_x = thumb_x.clamp(left + knob_r, (right - knob_r).max(left));
-        painter.circle_filled(pos2(clamped_x, knob_y), knob_r, active_color);
+        let knob_x = if theme.classic.player_bar_floating {
+            thumb_x
+        } else {
+            thumb_x.clamp(left + knob_r, (right - knob_r).max(left))
+        };
+        painter.circle_filled(pos2(knob_x, knob_y), knob_r, active_color);
     }
 
     if hovered_or_down {
@@ -420,12 +423,18 @@ pub fn inline_center_stack(bar_w: f32, center_rect: Rect, frac: f32) -> (Rect, R
     (time_rect, seek_slot)
 }
 
-/// Strictly honors `bar_border` and `bar_np_no_edge`: returns `(col, suppressed)`.
-/// When enabled, uses true UNORM `0.06` (`unorm_white(0.06)` Dark / `unorm_black(0.06)` Light).
+/// Strictly honors `bar_border`, `bar_border_alpha`, and `bar_np_no_edge`: returns `(col, suppressed)`.
 pub fn bar_edge(theme: &BongTheme, now_playing_open: bool) -> (Color32, bool) {
-    let col = unorm_ink(theme.is_light, 0.06);
-    let suppressed = !theme.classic.bar_border || (theme.classic.bar_np_no_edge && now_playing_open);
-    (col, suppressed)
+    if let Some(a) = theme.classic.bar_border_alpha {
+        let col = unorm_ink(theme.is_light, a);
+        let suppressed = a <= 0.0 || (theme.classic.bar_np_no_edge && now_playing_open);
+        (col, suppressed)
+    } else {
+        let col = unorm_ink(theme.is_light, 0.06);
+        let suppressed =
+            !theme.classic.bar_border || (theme.classic.bar_np_no_edge && now_playing_open);
+        (col, suppressed)
+    }
 }
 
 pub fn player_bar_fill(theme: &BongTheme, np_t: f32) -> Color32 {
@@ -441,7 +450,7 @@ pub fn player_bar_fill(theme: &BongTheme, np_t: f32) -> Color32 {
         let a = if !theme.glass_on || theme.classic.bar_alpha >= 0.99 {
             1.0
         } else {
-            0.95
+            theme.classic.bar_light_alpha.unwrap_or(0.95)
         };
         return unorm_tint(light_base, a);
     }
@@ -548,10 +557,12 @@ pub fn render_player_bar(
     ui.painter()
         .rect_filled(bar_rect, bar_rounding, player_bar_fill(theme, np_t));
     let (edge_col, no_edge) = bar_edge(theme, now_playing_open);
-    let draw_light_edge = theme.is_light && !(theme.classic.bar_np_no_edge && now_playing_open);
+    let draw_light_edge = theme.is_light
+        && theme.classic.bar_border_alpha.is_none_or(|a| a > 0.0)
+        && !(theme.classic.bar_np_no_edge && now_playing_open);
     if !no_edge || draw_light_edge {
         let stroke_col = if theme.is_light {
-            unorm_black(0.08)
+            unorm_black(theme.classic.bar_border_alpha.unwrap_or(0.08))
         } else {
             edge_col
         };
@@ -575,7 +586,7 @@ pub fn render_player_bar(
     let uses_edge_seek = theme.classic.progress_placement != ProgressPlacement::AboveTransport;
     let display_ms = if uses_edge_seek {
         let inset = theme.classic.progress_inset.max(if theme.classic.player_bar_floating {
-            f32::from(theme.classic.bar_radius) * 0.55
+            f32::from(theme.classic.bar_radius).min(bar_rect.height() * 0.5)
         } else {
             0.0
         });
@@ -617,33 +628,66 @@ pub fn render_player_bar(
         Sense::click(),
     );
 
-    let top_pad = if theme.classic.progress_placement == ProgressPlacement::TopEdge {
-        theme.classic.progress_px.max(5.0)
+    let row_rect = if let Some([px, py]) = theme.classic.bar_pad {
+        Rect::from_min_max(
+            pos2(bar_rect.left() + px, bar_rect.top() + py),
+            pos2(bar_rect.right() - px, bar_rect.bottom()),
+        )
     } else {
-        2.0
+        let top_pad = if theme.classic.progress_placement == ProgressPlacement::TopEdge {
+            theme.classic.progress_px.max(5.0)
+        } else {
+            2.0
+        };
+        let bot_pad = if theme.classic.progress_placement == ProgressPlacement::BottomEdge {
+            theme.classic.progress_px.max(5.0)
+        } else {
+            2.0
+        };
+        let pad_x = if theme.classic.player_bar_floating && theme.classic.bar_radius >= 30 {
+            26.0
+        } else {
+            22.0
+        };
+        Rect::from_min_max(
+            pos2(bar_rect.left() + pad_x, bar_rect.top() + top_pad),
+            pos2(bar_rect.right() - pad_x, bar_rect.bottom() - bot_pad),
+        )
     };
-    let bot_pad = if theme.classic.progress_placement == ProgressPlacement::BottomEdge {
-        theme.classic.progress_px.max(5.0)
-    } else {
-        2.0
-    };
-    let pad_x = if theme.classic.player_bar_floating && theme.classic.bar_radius >= 30 {
-        26.0
-    } else {
-        22.0
-    };
-    let row_rect = Rect::from_min_max(
-        pos2(bar_rect.left() + pad_x, bar_rect.top() + top_pad),
-        pos2(bar_rect.right() - pad_x, bar_rect.bottom() - bot_pad),
-    );
     let row_w = row_rect.width().max(320.0);
+    let dot_floor = bar_rect.bottom()
+        - 5.0
+        - if theme.classic.progress_placement == ProgressPlacement::BottomEdge {
+            theme.classic.progress_px
+        } else {
+            0.0
+        };
+    let show_right_time = theme.classic.time_at != TimeAt::UnderTransport;
 
     match theme.classic.bar_layout {
         BarLayout::Standard => {
-            let center_w = 220.0_f32.min((row_w * 0.34).max(214.0));
+            let center_w = if let Some(g) = theme.classic.transport_gap {
+                (34.0
+                    + 38.0
+                    + 46.0 * theme.classic.play_scale
+                    + 38.0
+                    + 34.0
+                    + 64.0 * g
+                    + 16.0)
+                    .min(row_w * 0.45)
+            } else {
+                220.0_f32.min((row_w * 0.34).max(214.0))
+            };
+            let right_reserve = if theme.classic.controls.volume_on_hover
+                && theme.classic.time_at == TimeAt::UnderTransport
+            {
+                128.0
+            } else {
+                220.0
+            };
             let center_left = (bar_rect.center().x - center_w * 0.5).clamp(
                 row_rect.left() + 170.0,
-                (row_rect.right() - center_w - 220.0).max(row_rect.left()),
+                (row_rect.right() - center_w - right_reserve).max(row_rect.left()),
             );
             let center_rect = Rect::from_min_max(
                 pos2(center_left, row_rect.top()),
@@ -675,14 +719,25 @@ pub fn render_player_bar(
                 false,
                 &mut actions,
             );
-            render_transport_zone(ui, theme, state, has_track, center_rect, &mut actions);
+            render_transport_zone(
+                ui,
+                theme,
+                state,
+                has_track,
+                display_ms,
+                dot_floor,
+                center_rect,
+                &mut actions,
+            );
             render_right_controls_zone(
                 ui,
                 theme,
                 state,
                 has_track,
                 display_ms,
-                true,
+                show_right_time,
+                bar_rect.top(),
+                dot_floor,
                 right_rect,
                 queue_drawer_open,
                 now_playing_open,
@@ -708,7 +763,16 @@ pub fn render_player_bar(
                 pos2((center_rect.right() + 12.0).min(row_rect.right() - 80.0), row_rect.top()),
                 row_rect.max,
             );
-            render_transport_zone(ui, theme, state, has_track, left_rect, &mut actions);
+            render_transport_zone(
+                ui,
+                theme,
+                state,
+                has_track,
+                display_ms,
+                dot_floor,
+                left_rect,
+                &mut actions,
+            );
             render_track_info_zone(
                 ui,
                 theme,
@@ -727,7 +791,9 @@ pub fn render_player_bar(
                 state,
                 has_track,
                 display_ms,
-                true,
+                show_right_time,
+                bar_rect.top(),
+                dot_floor,
                 right_rect,
                 queue_drawer_open,
                 now_playing_open,
@@ -807,7 +873,16 @@ pub fn render_player_bar(
                 pos2(center_rect.left(), seek_slot.bottom() + 2.0),
                 center_rect.max,
             );
-            render_transport_zone(ui, theme, state, has_track, transport_rect, &mut actions);
+            render_transport_zone(
+                ui,
+                theme,
+                state,
+                has_track,
+                inline_ms,
+                dot_floor,
+                transport_rect,
+                &mut actions,
+            );
             render_right_controls_zone(
                 ui,
                 theme,
@@ -815,6 +890,8 @@ pub fn render_player_bar(
                 has_track,
                 inline_ms,
                 false,
+                bar_rect.top(),
+                dot_floor,
                 right_rect,
                 queue_drawer_open,
                 now_playing_open,
@@ -852,13 +929,17 @@ fn render_track_info_zone(
     actions: &mut PlayerBarActions,
 ) {
     let mid_y = zone_rect.center().y;
-    let art_dim = if large_art {
+    let art_dim = if let Some(px) = theme.classic.thumb_px {
+        px.clamp(28.0, (zone_rect.height() - 4.0).max(28.0))
+    } else if large_art {
         (zone_rect.height() - 12.0).clamp(44.0, 60.0)
     } else {
         (zone_rect.height() - 14.0).clamp(36.0, 44.0)
     };
     let art_corner = CornerRadius::same(if large_art {
         theme.classic.cover_radius
+    } else if theme.classic.thumb_px.is_some() {
+        theme.classic.thumb_radius
     } else {
         theme.classic.thumb_radius.max(5)
     });
@@ -871,16 +952,29 @@ fn render_track_info_zone(
         };
         let p = ui.painter();
         let tw = p
-            .layout_no_wrap(t.to_owned(), theme.semibold(13.5), theme.on_surface)
+            .layout_no_wrap(
+                t.to_owned(),
+                theme.semibold(theme.classic.bar_title_px),
+                theme.on_surface,
+            )
             .size()
             .x
             .min(280.0);
         let sw = p
-            .layout_no_wrap(s.to_owned(), theme.body_font(12.0), theme.on_surface)
+            .layout_no_wrap(
+                s.to_owned(),
+                theme.body_font(theme.classic.bar_byline_px),
+                theme.on_surface,
+            )
             .size()
             .x
             .min(280.0);
-        let group = art_dim + 12.0 + tw.max(sw) + actions_reserve;
+        let disc_gap = if theme.classic.disc_secs.is_some() {
+            14.0 + art_dim * 0.46
+        } else {
+            12.0
+        };
+        let group = art_dim + disc_gap + tw.max(sw) + actions_reserve;
         ((zone_rect.width() - group) * 0.5).max(0.0)
     } else {
         0.0
@@ -895,14 +989,41 @@ fn render_track_info_zone(
         .or(state.loading_track.as_ref());
     let mut art_rect = art_slot;
     let disc_peek = if theme.classic.disc_secs.is_some() {
-        let r = art_dim * 0.46;
-        let angle: f32 = ui
-            .ctx()
-            .data(|d| d.get_temp(Id::new(DISC_ANGLE_KEY)))
-            .unwrap_or(0.0);
-        paint_mini_disc(ui.painter(), pos2(art_slot.right() - r * 0.1, mid_y), r, angle);
-        r * 0.9
+        let disc_playing = state.is_playing && art_track.is_some();
+        let slide_secs = if theme.classic.disc_slide_secs > 0.0 {
+            theme.scaled_anim_secs(theme.classic.disc_slide_secs)
+        } else {
+            0.0
+        };
+        let raw_out = if slide_secs > 0.0 {
+            ui.ctx().animate_bool_with_time(
+                Id::new("bong_clarity_disc_out"),
+                disc_playing,
+                slide_secs,
+            )
+        } else if disc_playing {
+            1.0
+        } else {
+            0.0
+        };
+        let target_out = if disc_playing { 1.0 } else { 0.0 };
+        let sliding = slide_secs > 0.0 && (raw_out - target_out).abs() > 0.0005;
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::new(DISC_SLIDE_ANIM_KEY), sliding));
+        let out = crate::ui::color::ease_in_out_cubic(raw_out);
+        if art_track.is_some() && out > 0.001 {
+            let r = art_dim * 0.46;
+            let c = art_slot.center().lerp(art_slot.right_center(), out);
+            let angle: f32 = ui
+                .ctx()
+                .data(|d| d.get_temp(Id::new(DISC_ANGLE_KEY)))
+                .unwrap_or(0.0);
+            paint_mini_disc(ui.painter(), c, r, art_dim, angle);
+        }
+        art_dim * 0.46
     } else {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::new(DISC_SLIDE_ANIM_KEY), false));
         0.0
     };
     ui.scope_builder(
@@ -938,7 +1059,12 @@ fn render_track_info_zone(
         actions.toggle_now_playing = true;
     }
 
-    let text_left = (art_rect.right() + 12.0 + disc_peek).min(zone_rect.right());
+    let text_gap = if theme.classic.disc_secs.is_some() {
+        14.0 + disc_peek
+    } else {
+        12.0
+    };
+    let text_left = (art_rect.right() + text_gap).min(zone_rect.right());
     let max_text_w = (zone_rect.right() - text_left - actions_reserve - left_pad).clamp(64.0, 280.0);
 
     let (title_text, title_color, sub_text, sub_font_sz, artist_target) =
@@ -947,7 +1073,7 @@ fn render_track_info_zone(
                 track.title.as_str(),
                 theme.on_surface,
                 track.artist.as_str(),
-                12.0_f32,
+                theme.classic.bar_byline_px,
                 Some((track.artist.clone(), track.permalink_url.clone())),
             )
         } else if let Some(ref loading) = state.loading_track {
@@ -955,7 +1081,7 @@ fn render_track_info_zone(
                 loading.title.as_str(),
                 theme.on_surface,
                 loading.artist.as_str(),
-                12.0_f32,
+                theme.classic.bar_byline_px,
                 Some((loading.artist.clone(), loading.permalink_url.clone())),
             )
         } else {
@@ -970,7 +1096,7 @@ fn render_track_info_zone(
 
     let mut title_job = egui::text::LayoutJob::simple_singleline(
         title_text.to_owned(),
-        theme.semibold(13.5),
+        theme.semibold(theme.classic.bar_title_px),
         title_color,
     );
     title_job.wrap = egui::text::TextWrapping {
@@ -982,7 +1108,15 @@ fn render_track_info_zone(
     let title_galley = ui.painter().layout_job(title_job);
 
     let artist_base = if state.active_track.is_some() || state.loading_track.is_some() {
-        theme.byline_color()
+        if let Some(a) = theme.classic.bar_byline_alpha {
+            if theme.is_light {
+                unorm_tint(theme.on_surface, a)
+            } else {
+                unorm_tint(theme.on_surface_variant, a)
+            }
+        } else {
+            theme.byline_color()
+        }
     } else {
         theme.on_surface_variant
     };
@@ -1120,12 +1254,8 @@ fn render_track_info_zone(
                 .show(ui.ctx(), |ui| {
                     Frame::new()
                         .fill(theme.menu_fill())
-                        .corner_radius(CornerRadius::same(12))
-                        .stroke(if theme.is_light {
-                            Stroke::new(1.0_f32, unorm_black(0.08))
-                        } else {
-                            Stroke::NONE
-                        })
+                        .corner_radius(CornerRadius::same(theme.classic.menu_radius))
+                        .stroke(theme.menu_stroke())
                         .shadow(if theme.is_light {
                             egui::epaint::Shadow {
                                 offset: [0, 6],
@@ -1216,16 +1346,16 @@ fn render_track_info_zone(
     }
 }
 
-fn paint_mini_disc(painter: &egui::Painter, c: Pos2, r: f32, angle: f32) {
-    painter.circle_filled(c, r, Color32::from_rgb(0x12, 0x12, 0x14));
-    for k in [0.86_f32, 0.72, 0.58] {
-        painter.circle_stroke(c, r * k, Stroke::new(0.8_f32, unorm_white(0.07)));
+fn paint_mini_disc(painter: &egui::Painter, c: Pos2, r: f32, art_dim: f32, angle: f32) {
+    painter.circle_filled(c, r, Color32::from_gray(18));
+    for k in [0.82_f32, 0.64] {
+        painter.circle_stroke(c, r * k, Stroke::new(0.75_f32, unorm_white(0.07)));
     }
-    painter.circle_stroke(c, r, Stroke::new(1.0_f32, unorm_white(0.14)));
-    painter.circle_filled(c, r * 0.32, Color32::from_gray(0xE6));
-    let dir = egui::Vec2::angled(angle);
-    painter.circle_filled(c + dir * r * 0.18, r * 0.07, Color32::from_gray(0x30));
-    painter.circle_filled(c, r * 0.06, Color32::from_rgb(0x12, 0x12, 0x14));
+    painter.circle_stroke(c, r, Stroke::new(1.0_f32, unorm_white(0.25)));
+    painter.circle_filled(c, art_dim * 0.14, unorm_white(0.92));
+    painter.circle_filled(c, 1.8, Color32::from_gray(18));
+    let dot = c + vec2(angle.cos(), angle.sin()) * (art_dim * 0.28);
+    painter.circle_filled(dot, 1.6, unorm_white(0.50));
 }
 
 fn scaled_control_icon_button(
@@ -1257,11 +1387,14 @@ fn scaled_control_icon_button(
     resp.on_hover_text(tooltip)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_transport_zone(
     ui: &mut egui::Ui,
     theme: &BongTheme,
     state: &AudioState,
     has_track: bool,
+    display_ms: u64,
+    dot_floor: f32,
     zone_rect: Rect,
     actions: &mut PlayerBarActions,
 ) {
@@ -1271,20 +1404,35 @@ fn render_transport_zone(
     } else {
         theme.on_surface
     };
+    let play_scale = theme.classic.play_scale;
+    let play_dim = 46.0 * play_scale;
+    let spacing_x = theme.classic.transport_gap.map_or(6.0, |g| 16.0 * g);
+    let time_under = theme.classic.time_at == TimeAt::UnderTransport;
+    let btn_cy = if time_under {
+        zone_rect.center().y - 9.0
+    } else {
+        zone_rect.center().y
+    };
+    let buttons_rect = if time_under {
+        Rect::from_min_max(
+            pos2(zone_rect.left(), (btn_cy - play_dim * 0.5).max(zone_rect.top())),
+            pos2(zone_rect.right(), (btn_cy + play_dim * 0.5).min(zone_rect.bottom())),
+        )
+    } else {
+        zone_rect
+    };
 
     ui.scope_builder(
         UiBuilder::new()
-            .max_rect(zone_rect)
+            .max_rect(buttons_rect)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let play_scale = theme.classic.play_scale;
-            let play_dim = 46.0 * play_scale;
-            let controls_w = 34.0 + 38.0 + play_dim + 38.0 + 34.0 + 4.0 * 6.0;
+            ui.spacing_mut().item_spacing.x = spacing_x;
+            let controls_w = 34.0 + 38.0 + play_dim + 38.0 + 34.0 + 4.0 * spacing_x;
             let lead = if matches!(theme.classic.bar_layout, BarLayout::SongMiddle) {
                 0.0
             } else {
-                ((zone_rect.width() - controls_w) * 0.5).max(0.0)
+                ((buttons_rect.width() - controls_w) * 0.5).max(0.0)
             };
             if lead > 0.0 {
                 ui.add_space(lead);
@@ -1312,8 +1460,8 @@ fn render_transport_zone(
                     };
                     icons::paint_shuffle_icon(painter, center, 18.0 * scale, fg);
                     if state.shuffle_enabled {
-                        let dot_y = (center.y + 19.0).min(zone_rect.bottom() - 2.5);
-                        painter.circle_filled(pos2(center.x, dot_y), 2.0, active_fg);
+                        let dot_y = (center.y + 19.0).min(dot_floor);
+                        painter.circle_filled(pos2(center.x, dot_y), 2.0, theme.primary);
                     }
                 },
             )
@@ -1457,8 +1605,8 @@ fn render_transport_zone(
                         fg,
                     );
                     if repeat_active {
-                        let dot_y = (center.y + 19.0).min(zone_rect.bottom() - 2.5);
-                        painter.circle_filled(pos2(center.x, dot_y), 2.0, active_fg);
+                        let dot_y = (center.y + 19.0).min(dot_floor);
+                        painter.circle_filled(pos2(center.x, dot_y), 2.0, theme.primary);
                     }
                 },
             )
@@ -1468,6 +1616,27 @@ fn render_transport_zone(
             }
         },
     );
+
+    if time_under {
+        let cur_ms = if has_track { display_ms } else { 0 };
+        let ta = theme.classic.time_alpha.unwrap_or(1.0);
+        let time_col = if theme.is_light {
+            unorm_tint(theme.on_surface, ta)
+        } else {
+            unorm_tint(theme.on_surface_variant, ta)
+        };
+        ui.painter().text(
+            pos2(buttons_rect.center().x, btn_cy + 21.0),
+            egui::Align2::CENTER_TOP,
+            format!(
+                "{} / {}",
+                format_duration_ms(cur_ms),
+                format_duration_ms(state.duration_ms)
+            ),
+            theme.medium(13.0),
+            time_col,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1478,6 +1647,8 @@ fn render_right_controls_zone(
     has_track: bool,
     display_ms: u64,
     show_time: bool,
+    bar_top: f32,
+    dot_floor: f32,
     right_rect: Rect,
     queue_drawer_open: bool,
     now_playing_open: bool,
@@ -1524,6 +1695,10 @@ fn render_right_controls_zone(
                         now_playing_open,
                         fg,
                     );
+                    if now_playing_open {
+                        let dot_y = (center.y + 19.0).min(dot_floor);
+                        painter.circle_filled(pos2(center.x, dot_y), 2.0, theme.primary);
+                    }
                 },
             )
             .clicked()
@@ -1553,6 +1728,10 @@ fn render_right_controls_zone(
                         theme.classic.id,
                         fg,
                     );
+                    if queue_drawer_open {
+                        let dot_y = (center.y + 19.0).min(dot_floor);
+                        painter.circle_filled(pos2(center.x, dot_y), 2.0, theme.primary);
+                    }
                 },
             )
             .clicked()
@@ -1560,53 +1739,19 @@ fn render_right_controls_zone(
                 actions.toggle_queue_drawer = true;
             }
 
-            let vol_zone_id = Id::new("bong_bar_vol_zone");
-            let vol_drag_id = Id::new("bong_bar_vol_drag");
-            let mut slider_rect = Rect::NOTHING;
-            let mut slider_dragging = false;
-            let slider_w = if theme.classic.controls.volume_on_hover {
-                let prev_zone = ui.ctx().data(|d| d.get_temp::<Rect>(vol_zone_id));
-                let prev_drag = ui
-                    .ctx()
-                    .data(|d| d.get_temp::<bool>(vol_drag_id))
-                    .unwrap_or(false);
-                let want = prev_drag
-                    || prev_zone.is_some_and(|r| ui.rect_contains_pointer(r.expand(6.0)));
-                let hov_t = anim_bool_timed(
-                    ui.ctx(),
-                    Id::new("bong_bar_vol_hov"),
-                    want,
-                    theme.scaled_anim_secs(0.16),
+            if !theme.classic.controls.volume_on_hover {
+                let mut vol_pct = (state.volume * 100.0).round();
+                let s_resp = paint_slim_slider(
+                    ui,
+                    Id::new("bong_bar_vol_slider"),
+                    &mut vol_pct,
+                    0.0..=100.0,
+                    78.0,
+                    theme,
                 );
-                78.0 * hov_t
-            } else {
-                78.0
-            };
-            if slider_w > 1.5 {
-                let opacity = if theme.classic.controls.volume_on_hover {
-                    (slider_w / 78.0).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                ui.scope(|ui| {
-                    if opacity < 0.999 {
-                        ui.multiply_opacity(opacity);
-                    }
-                    let mut vol_pct = (state.volume * 100.0).round();
-                    let s_resp = paint_slim_slider(
-                        ui,
-                        Id::new("bong_bar_vol_slider"),
-                        &mut vol_pct,
-                        0.0..=100.0,
-                        slider_w,
-                        theme,
-                    );
-                    slider_rect = s_resp.rect;
-                    slider_dragging = s_resp.dragged();
-                    if s_resp.changed() {
-                        actions.set_volume = Some((vol_pct / 100.0).clamp(0.0, 1.0));
-                    }
-                });
+                if s_resp.changed() {
+                    actions.set_volume = Some((vol_pct / 100.0).clamp(0.0, 1.0));
+                }
             }
 
             let vol_level = volume_icon_level(state.volume);
@@ -1633,15 +1778,98 @@ fn render_right_controls_zone(
                 },
             );
             if theme.classic.controls.volume_on_hover {
-                let zone = if slider_rect != Rect::NOTHING {
-                    mute_resp.rect.union(slider_rect)
-                } else {
-                    mute_resp.rect
-                };
-                ui.ctx().data_mut(|d| {
-                    d.insert_temp(vol_zone_id, zone);
-                    d.insert_temp(vol_drag_id, slider_dragging);
-                });
+                let screen = ui.ctx().screen_rect();
+                let pop_w = 140.0_f32;
+                let pop_h = 40.0_f32;
+                let pop_cx = mute_resp.rect.center().x.clamp(
+                    screen.left() + pop_w * 0.5 + 8.0,
+                    (screen.right() - pop_w * 0.5 - 8.0).max(screen.left() + pop_w * 0.5),
+                );
+                let pop_rect = Rect::from_center_size(
+                    pos2(pop_cx, (bar_top - 26.0).max(screen.top() + pop_h * 0.5 + 4.0)),
+                    vec2(pop_w, pop_h),
+                );
+                let pop_state_id = Id::new("bong_bar_vol_pop_state");
+                let (was_open, was_dragging) = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<(bool, bool)>(pop_state_id))
+                    .unwrap_or((false, false));
+                let pointer_in = ui
+                    .ctx()
+                    .input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()))
+                    .is_some_and(|p| pop_rect.union(mute_resp.rect).expand(6.0).contains(p));
+                let open = mute_resp.hovered() || (was_open && (pointer_in || was_dragging));
+                if mute_resp.hovered() || (open && pointer_in) {
+                    let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+                    if wheel.abs() > 0.1 {
+                        actions.set_volume = Some((state.volume + wheel * 0.0025).clamp(0.0, 1.0));
+                    }
+                }
+                let pop_a = anim_bool_timed(
+                    ui.ctx(),
+                    Id::new("bong_bar_vol_pop_a"),
+                    open,
+                    theme.scaled_anim_secs(0.12),
+                );
+                let mut now_dragging = false;
+                if pop_a > 0.004 {
+                    egui::Area::new(Id::new("bong_bar_vol_popup"))
+                        .order(Order::Tooltip)
+                        .fade_in(false)
+                        .fixed_pos(pop_rect.min)
+                        .interactable(open)
+                        .show(ui.ctx(), |ui| {
+                            ui.multiply_opacity(pop_a);
+                            let (bg_rect, _) =
+                                ui.allocate_exact_size(vec2(pop_w, pop_h), Sense::hover());
+                            let rounding = CornerRadius::same(20);
+                            if theme.is_light {
+                                ui.painter().add(
+                                    egui::epaint::Shadow {
+                                        offset: [0, 6],
+                                        blur: 18,
+                                        spread: 0,
+                                        color: unorm_black(0.14),
+                                    }
+                                    .as_shape(bg_rect, rounding),
+                                );
+                            }
+                            ui.painter().rect_filled(bg_rect, rounding, theme.menu_fill());
+                            ui.painter().rect_stroke(
+                                bg_rect,
+                                rounding,
+                                Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)),
+                                egui::StrokeKind::Inside,
+                            );
+                            let slider_w = pop_w - 32.0;
+                            let slider_slot =
+                                Rect::from_center_size(bg_rect.center(), vec2(slider_w, 22.0));
+                            ui.scope_builder(
+                                UiBuilder::new()
+                                    .max_rect(slider_slot)
+                                    .layout(Layout::left_to_right(Align::Center)),
+                                |ui| {
+                                    let mut vol_pct = (state.volume * 100.0).round();
+                                    let s_resp = paint_slim_slider(
+                                        ui,
+                                        Id::new("bong_bar_vol_popup_slider"),
+                                        &mut vol_pct,
+                                        0.0..=100.0,
+                                        slider_w,
+                                        theme,
+                                    );
+                                    now_dragging =
+                                        s_resp.dragged() || s_resp.is_pointer_button_down_on();
+                                    if s_resp.changed() {
+                                        actions.set_volume =
+                                            Some((vol_pct / 100.0).clamp(0.0, 1.0));
+                                    }
+                                },
+                            );
+                        });
+                }
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(pop_state_id, (open, now_dragging)));
             }
             if mute_resp.clicked() {
                 let mem_id = Id::new("bong_bar_prev_volume");
@@ -2273,5 +2501,233 @@ mod tests {
                 "{preset:?} Light Mode must not emit dark frosted glass callbacks on player bar"
             );
         }
+    }
+
+    #[test]
+    fn clarity_player_bar_1_to_1_layout_vinyl_disc_idle_halt_and_light_mode() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let clarity_spec = PresetId::Clarity.spec();
+        let float_rect = compute_floating_bar_rect(screen, &clarity_spec);
+        assert_eq!(float_rect.height(), 92.0);
+        assert_eq!(float_rect.left(), 16.0);
+        assert_eq!(float_rect.right(), 1264.0);
+        assert_eq!(float_rect.bottom(), 795.0);
+
+        let dark_theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::Clarity,
+                theme_mode: crate::ui::classic::preset::ThemeMode::Dark,
+                glass_on: true,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        assert_eq!(
+            player_bar_fill(&dark_theme, 0.0),
+            unorm_tint(Color32::from_rgb(0x0E, 0x0E, 0x12), 0.86)
+        );
+        assert_eq!(bar_edge(&dark_theme, false), (unorm_white(0.08), false));
+
+        let light_theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::Clarity,
+                theme_mode: crate::ui::classic::preset::ThemeMode::Light,
+                glass_on: true,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            true,
+        );
+        let light_fill = player_bar_fill(&light_theme, 0.0);
+        assert_eq!(light_fill, unorm_tint(Color32::WHITE, 0.92));
+        assert_eq!(bar_edge(&light_theme, false), (unorm_black(0.08), false));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let liked = HashSet::new();
+        let mut mascot_slots = MascotSlots::default();
+        let mut latch = SeekLatchState::default();
+
+        // 1) UnderTransport centered time text + 3 #1db954 green active dots (Shuffle, Queue, NP)
+        let ctx_layout = egui::Context::default();
+        configure_vietnamese_fonts(&ctx_layout);
+        let mut active_state = sample_audio_state();
+        active_state.position_ms = 65_000;
+        active_state.duration_ms = 180_000;
+        active_state.shuffle_enabled = true;
+        active_state.is_playing = true;
+        let layout_out = ctx_layout.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_player_bar(
+                        ui,
+                        &dark_theme,
+                        &active_state,
+                        &liked,
+                        &mut artwork,
+                        true,
+                        true,
+                        200.0,
+                        &mut mascot_slots,
+                        &mut latch,
+                    );
+                });
+            },
+        );
+
+        let time_shapes: Vec<&egui::epaint::TextShape> = layout_out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.job.text.contains("01:05 / 03:00") => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            time_shapes.len(),
+            1,
+            "Clarity UnderTransport time must render once (not duplicated in right cluster)"
+        );
+        let time_cx = time_shapes[0].pos.x + time_shapes[0].galley.size().x * 0.5;
+        assert!(
+            (time_cx - screen.center().x).abs() < 4.0,
+            "Clarity UnderTransport time center X ({time_cx}) must align with bar center ({})",
+            screen.center().x
+        );
+
+        let clarity_green = Color32::from_rgb(0x1D, 0xB9, 0x54);
+        let green_dots: Vec<Pos2> = layout_out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Circle(c)
+                    if (c.radius - 2.0).abs() < 0.05 && c.fill == clarity_green =>
+                {
+                    Some(c.center)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            green_dots.len(),
+            3,
+            "expected 3 #1db954 green indicator dots (Shuffle, Queue, Now Playing), got {green_dots:?}"
+        );
+        assert_eq!(
+            green_dots.iter().filter(|p| p.x < screen.center().x).count(),
+            1
+        );
+        assert_eq!(
+            green_dots
+                .iter()
+                .filter(|p| p.x > screen.center().x + 200.0)
+                .count(),
+            2
+        );
+
+        // 2) Vinyl disc 0.7s slide-out on play & slide-in to DISC_SLIDE_ANIM_KEY == false on pause
+        let ctx_disc = egui::Context::default();
+        configure_vietnamese_fonts(&ctx_disc);
+        let mut disc_state = sample_audio_state();
+        disc_state.is_playing = false;
+        let expected_disc_r = 56.0 * 0.46;
+
+        let mut run_disc_frame = |t: f64, playing: bool| -> (egui::FullOutput, bool) {
+            disc_state.is_playing = playing;
+            let out = ctx_disc.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_player_bar(
+                            ui,
+                            &dark_theme,
+                            &disc_state,
+                            &liked,
+                            &mut artwork,
+                            false,
+                            false,
+                            200.0,
+                            &mut mascot_slots,
+                            &mut latch,
+                        );
+                    });
+                },
+            );
+            let sliding = ctx_disc
+                .data(|d| d.get_temp::<bool>(Id::new(DISC_SLIDE_ANIM_KEY)))
+                .unwrap_or(false);
+            (out, sliding)
+        };
+
+        let (idle_out, idle_sliding) = run_disc_frame(0.0, false);
+        assert!(!idle_sliding);
+        assert!(
+            !idle_out.shapes.iter().any(|cs| matches!(
+                &cs.shape,
+                egui::Shape::Circle(c) if (c.radius - expected_disc_r).abs() < 0.1
+            )),
+            "paused resting Clarity bar must keep vinyl disc tucked behind sleeve"
+        );
+
+        // Start playback: slides out over 0.7s and settles at sleeve right edge (16 + 22 + 56 = 94.0)
+        let (_, start_sliding) = run_disc_frame(0.1, true);
+        assert!(start_sliding);
+        let (mid_out, mid_sliding) = run_disc_frame(0.45, true);
+        assert!(mid_sliding);
+        let mid_disc_x = mid_out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Circle(c) if (c.radius - expected_disc_r).abs() < 0.1 => {
+                    Some(c.center.x)
+                }
+                _ => None,
+            })
+            .expect("vinyl disc painted mid-slide");
+        assert!(mid_disc_x > 66.0 && mid_disc_x < 94.0);
+
+        let (settled_play_out, settled_play_sliding) = run_disc_frame(1.0, true);
+        assert!(!settled_play_sliding);
+        let full_disc_x = settled_play_out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Circle(c) if (c.radius - expected_disc_r).abs() < 0.1 => {
+                    Some(c.center.x)
+                }
+                _ => None,
+            })
+            .expect("vinyl disc painted at full peek");
+        assert!((full_disc_x - 94.0).abs() < 0.5);
+
+        // Pause playback: slides back in over 0.7s, then halts completely (DISC_SLIDE_ANIM_KEY == false)
+        let (_, pause_start_sliding) = run_disc_frame(1.1, false);
+        assert!(pause_start_sliding);
+        let (_, pause_mid_sliding) = run_disc_frame(1.45, false);
+        assert!(pause_mid_sliding);
+        let (settled_pause_out, settled_pause_sliding) = run_disc_frame(2.0, false);
+        assert!(!settled_pause_sliding);
+        assert!(
+            !settled_pause_out.shapes.iter().any(|cs| matches!(
+                &cs.shape,
+                egui::Shape::Circle(c) if (c.radius - expected_disc_r).abs() < 0.1
+            )),
+            "settled paused Clarity bar must stop painting vinyl disc"
+        );
     }
 }

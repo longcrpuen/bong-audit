@@ -34,7 +34,9 @@ use crate::ui::classic::pages::{
     artist::render_artist_view, explore::render_explore_view, home::render_home_view,
     library::render_library_view, search::render_search_view, settings::render_settings_view,
 };
-use crate::ui::classic::player_bar::{DISC_ANGLE_KEY, compute_floating_bar_rect, render_player_bar};
+use crate::ui::classic::player_bar::{
+    DISC_ANGLE_KEY, DISC_SLIDE_ANIM_KEY, compute_floating_bar_rect, render_player_bar,
+};
 use crate::ui::classic::preset::{
     AppearanceConfig, BgAnimGuardInput, read_windows_accent_color,
     read_windows_apps_use_light_theme, should_animate_bg, should_spin_disc,
@@ -124,6 +126,7 @@ pub struct ClassicShell {
     pub backdrop_animating: bool,
     pub bg_drift_active: bool,
     pub disc_spin_active: bool,
+    pub disc_slide_animating: bool,
     pub toast: ToastState,
     pub search_bar: SearchBarState,
     pub seek_latch: SeekLatchState,
@@ -183,6 +186,7 @@ impl ClassicShell {
             backdrop_animating: false,
             bg_drift_active: false,
             disc_spin_active: false,
+            disc_slide_animating: false,
             toast: ToastState::default(),
             search_bar: SearchBarState::default(),
             seek_latch: SeekLatchState::default(),
@@ -268,6 +272,7 @@ impl ClassicShell {
             || self.queue_drawer_animating
             || self.now_playing_animating
             || self.backdrop_animating
+            || self.disc_slide_animating
     }
 
     pub fn take_tab_changed(&mut self) -> bool {
@@ -458,6 +463,11 @@ impl ClassicShell {
                 })
                 .inner
         };
+        self.disc_slide_animating = input.window_visible
+            && !input.window_minimized
+            && ctx
+                .data(|d| d.get_temp::<bool>(Id::new(DISC_SLIDE_ANIM_KEY)))
+                .unwrap_or(false);
 
         // 2) Full-height Drag-Resizable Side Queue Drawer
         let drawer_bottom_reserve = if self.theme.classic.player_bar_floating {
