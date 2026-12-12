@@ -743,6 +743,7 @@ mod tests {
                     protocol: StreamProtocol::Hls,
                     mime_type: "audio/ogg; codecs=\"opus\"".to_string(),
                     quality: "hq".to_string(),
+                    preset: Some("opus_0_0".to_string()),
                     snipped: false,
                 },
                 Transcoding {
@@ -750,6 +751,7 @@ mod tests {
                     protocol: StreamProtocol::Progressive,
                     mime_type: "audio/mpeg".to_string(),
                     quality: "sq".to_string(),
+                    preset: Some("mp3_0_0".to_string()),
                     snipped: false,
                 },
             ],

@@ -1967,7 +1967,7 @@ mod tests {
                 transcodings: Vec::new(),
             }),
             loading_track: None,
-            queue: Vec::new(),
+            queue: Vec::new().into(),
             queue_index: None,
             crossfade_ms: 2500,
             crossfade_style: CrossfadeStyle::Smooth,

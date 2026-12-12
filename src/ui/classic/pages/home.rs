@@ -297,7 +297,7 @@ mod tests {
             duration_ms: 180_000,
             active_track: Some(recs[0].clone()),
             loading_track: None,
-            queue: recs.clone(),
+            queue: recs.clone().into(),
             queue_index: Some(0),
             crossfade_ms: 2500,
             crossfade_style: CrossfadeStyle::Smooth,

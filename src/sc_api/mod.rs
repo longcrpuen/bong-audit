@@ -25,15 +25,18 @@ pub type SoundCloudClient = ScClient;
 const API_BASE: &str = "https://api-v2.soundcloud.com";
 const SOUNDCLOUD_HOME_URL: &str = "https://soundcloud.com";
 const MAX_ASSET_SCRIPTS_TO_SCAN: usize = 8;
-/// Whole-request cap for metadata/API GETs so a stalled endpoint fails fast instead of hanging
-/// playback or Related (the shared client only had a connect timeout). Not used for audio streams.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+/// Tight connect/API/chunk timeouts so stalled endpoints fail fast and cannot hang switches.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const CHUNK_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScError {
     #[error("HTTP request failed: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("Request timed out")]
+    Timeout,
     #[error("JSON parse error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("Failed to discover SoundCloud client_id")]
@@ -53,10 +56,13 @@ pub enum ScError {
 #[derive(Clone)]
 pub struct ScClient {
     http: reqwest::Client,
+    artwork_http: reqwest::Client,
     db: Db,
     api_base: String,
     client_id: Arc<RwLock<Option<String>>>,
     refresh_lock: Arc<Mutex<()>>,
+    #[cfg(test)]
+    test_refresh_client_id: Option<String>,
 }
 
 impl ScClient {
@@ -72,28 +78,48 @@ impl ScClient {
         Self::new_with_base(db, api_base.into())
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_refresh_client_id(mut self, id: impl Into<String>) -> Self {
+        self.test_refresh_client_id = Some(id.into());
+        self
+    }
+
     fn new_with_base(db: Db, api_base: String) -> Result<Self, ScError> {
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
-            .connect_timeout(Duration::from_secs(15))
+            .connect_timeout(CONNECT_TIMEOUT)
             .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(4)
+            .pool_max_idle_per_host(12)
             .http2_keep_alive_interval(Duration::from_secs(20))
             .http2_keep_alive_while_idle(true)
             .tcp_keepalive(Duration::from_secs(30))
             .build()?;
 
+        let artwork_http = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .build()?;
+
         Ok(Self {
             http,
+            artwork_http,
             db,
             api_base,
             client_id: Arc::new(RwLock::new(None)),
             refresh_lock: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            test_refresh_client_id: None,
         })
     }
 
     pub fn http_client(&self) -> &reqwest::Client {
         &self.http
+    }
+
+    pub fn artwork_http_client(&self) -> &reqwest::Client {
+        &self.artwork_http
     }
 
     pub async fn get_client_id(&self, cancel: &CancellationToken) -> Result<String, ScError> {
@@ -131,6 +157,13 @@ impl ScClient {
         &self,
         cancel: &CancellationToken,
     ) -> Result<String, ScError> {
+        #[cfg(test)]
+        if let Some(ref found) = self.test_refresh_client_id {
+            *self.client_id.write().await = Some(found.clone());
+            self.db.set_cached_client_id(found)?;
+            return Ok(found.clone());
+        }
+
         let home_url = reqwest::Url::parse(SOUNDCLOUD_HOME_URL).map_err(|_| ScError::InvalidUrl)?;
         let home_resp = self.send_get(home_url, cancel).await?;
         if !home_resp.status().is_success() {
@@ -205,7 +238,12 @@ impl ScClient {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(ScError::Cancelled),
-            res = self.http.get(url).timeout(REQUEST_TIMEOUT).send() => Ok(res?),
+            res = tokio::time::timeout(API_REQUEST_TIMEOUT, self.http.get(url).send()) => {
+                match res {
+                    Ok(inner) => Ok(inner?),
+                    Err(_) => Err(ScError::Timeout),
+                }
+            }
         }
     }
 
@@ -683,8 +721,27 @@ impl ScClient {
         let client_id = self.get_client_id(cancel).await?;
         let url = build_url_with_client_id(&transcoding.url, &[], &client_id)?;
         let resp = self.send_get(url, cancel).await?;
-        let status = resp.status();
 
+        let resp = if matches!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            match self.refresh_client_id(&client_id, cancel).await {
+                Ok(fresh_id) => {
+                    let retry_url = build_url_with_client_id(&transcoding.url, &[], &fresh_id)?;
+                    self.send_get(retry_url, cancel).await?
+                }
+                Err(ScError::Cancelled) => return Err(ScError::Cancelled),
+                Err(err) => {
+                    warn!("client_id refresh failed on {}: {err}", resp.status());
+                    return Ok(None);
+                }
+            }
+        } else {
+            resp
+        };
+
+        let status = resp.status();
         if matches!(
             status,
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
@@ -707,6 +764,7 @@ impl ScClient {
             url: parsed.url,
             protocol: transcoding.protocol,
             mime_type: transcoding.mime_type.clone(),
+            preset: transcoding.preset.clone(),
             is_preview: transcoding.snipped,
         }))
     }
@@ -845,16 +903,25 @@ fn build_url_with_client_id(
 }
 
 async fn read_bytes(
-    resp: reqwest::Response,
+    mut resp: reqwest::Response,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, ScError> {
     if cancel.is_cancelled() {
         return Err(ScError::Cancelled);
     }
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(ScError::Cancelled),
-        res = resp.bytes() => Ok(res?.to_vec()),
+    let mut buf = Vec::with_capacity(resp.content_length().unwrap_or(0) as usize);
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ScError::Cancelled),
+            res = tokio::time::timeout(CHUNK_STALL_TIMEOUT, resp.chunk()) => res,
+        };
+        match next {
+            Ok(Ok(Some(chunk))) => buf.extend_from_slice(&chunk),
+            Ok(Ok(None)) => return Ok(buf),
+            Ok(Err(err)) => return Err(ScError::Http(err)),
+            Err(_) => return Err(ScError::Timeout),
+        }
     }
 }
 
@@ -1071,6 +1138,8 @@ struct ApiTranscoding {
     format: Option<ApiTranscodingFormat>,
     #[serde(default)]
     quality: Option<String>,
+    #[serde(default)]
+    preset: Option<String>,
 }
 
 impl ApiTranscoding {
@@ -1087,6 +1156,7 @@ impl ApiTranscoding {
             protocol,
             mime_type: format.mime_type,
             quality: self.quality.unwrap_or_default(),
+            preset: self.preset,
             snipped: self.snipped,
         })
     }
@@ -1498,6 +1568,174 @@ mod tests {
                 recs.iter().map(|t| t.id).collect::<Vec<_>>(),
                 vec![202, 201, 203]
             );
+
+            srv_cancel.cancel();
+        });
+    }
+
+    #[test]
+    fn deserializes_transcoding_preset_and_refreshes_client_id_on_401_and_403() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let track_json = r#"{
+            "id": 77,
+            "title": "Preset Track",
+            "user": { "id": 1, "username": "Artist" },
+            "duration": 180000,
+            "permalink_url": "https://soundcloud.com/a/77",
+            "media": {
+                "transcodings": [
+                    {
+                        "url": "https://api-v2.soundcloud.com/media/77/aac",
+                        "snipped": false,
+                        "quality": "sq",
+                        "preset": "aac_160k",
+                        "format": { "protocol": "hls", "mime_type": "audio/mp4; codecs=\"mp4a.40.2\"" }
+                    }
+                ]
+            }
+        }"#;
+        let api_track: ApiTrack = serde_json::from_str(track_json).expect("api track");
+        let track = api_track.into_track().expect("track");
+        assert_eq!(track.transcodings[0].preset.as_deref(), Some("aac_160k"));
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock server");
+            let addr = listener.local_addr().expect("addr");
+            let srv_cancel = CancellationToken::new();
+            let srv_cancel_bg = srv_cancel.clone();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_srv = Arc::clone(&hits);
+
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    let hits_c = Arc::clone(&hits_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            hits_c.fetch_add(1, Ordering::SeqCst);
+
+                            let (status, body) = if path.starts_with("/t401") {
+                                if path.contains("client_id=FreshClientIdAfterRefresh00001") {
+                                    ("200 OK", r#"{"url":"https://cdn.example.com/ok_401.m3u8"}"#)
+                                } else {
+                                    ("401 Unauthorized", "{}")
+                                }
+                            } else if path.starts_with("/t403") {
+                                if path.contains("client_id=FreshClientIdAfterRefresh00002") {
+                                    ("200 OK", r#"{"url":"https://cdn.example.com/ok_403.m3u8"}"#)
+                                } else {
+                                    ("403 Forbidden", "{}")
+                                }
+                            } else {
+                                ("403 Forbidden", "{}")
+                            };
+
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            if sock.write_all(resp.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let cancel = CancellationToken::new();
+
+            // 1. 401 -> refresh_client_id -> retry once -> 200 OK
+            let db1 = Db::open_in_memory().expect("db1");
+            db1.set_cached_client_id("StaleClientIdToken1234567890abcd")
+                .expect("seed");
+            let sc1 = ScClient::new_with_api_base(db1.clone(), format!("http://{addr}"))
+                .expect("sc1")
+                .with_test_refresh_client_id("FreshClientIdAfterRefresh00001");
+            let t401 = Transcoding {
+                url: format!("http://{addr}/t401"),
+                protocol: StreamProtocol::Hls,
+                mime_type: r#"audio/mp4; codecs="mp4a.40.2""#.into(),
+                quality: "sq".into(),
+                preset: Some("aac_160k".into()),
+                snipped: false,
+            };
+            let info1 = sc1
+                .resolve_transcoding_stream_url(&t401, &cancel)
+                .await
+                .expect("401 resolve ok")
+                .expect("should succeed after refresh");
+            assert_eq!(info1.url, "https://cdn.example.com/ok_401.m3u8");
+            assert_eq!(info1.preset.as_deref(), Some("aac_160k"));
+            assert_eq!(
+                db1.get_cached_client_id(CLIENT_ID_TTL_SECS).unwrap().as_deref(),
+                Some("FreshClientIdAfterRefresh00001")
+            );
+
+            // 2. 403 -> refresh_client_id -> retry once -> 200 OK
+            let db2 = Db::open_in_memory().expect("db2");
+            db2.set_cached_client_id("StaleClientIdToken1234567890efgh")
+                .expect("seed");
+            let sc2 = ScClient::new_with_api_base(db2, format!("http://{addr}"))
+                .expect("sc2")
+                .with_test_refresh_client_id("FreshClientIdAfterRefresh00002");
+            let t403 = Transcoding {
+                url: format!("http://{addr}/t403"),
+                protocol: StreamProtocol::Hls,
+                mime_type: r#"audio/mp4; codecs="mp4a.40.2""#.into(),
+                quality: "sq".into(),
+                preset: Some("aac_160k".into()),
+                snipped: false,
+            };
+            let info2 = sc2
+                .resolve_transcoding_stream_url(&t403, &cancel)
+                .await
+                .expect("403 resolve ok")
+                .expect("should succeed after refresh");
+            assert_eq!(info2.url, "https://cdn.example.com/ok_403.m3u8");
+
+            // 3. Still 403 after single retry -> Ok(None) without looping
+            let hits_before = hits.load(Ordering::SeqCst);
+            let t_fail = Transcoding {
+                url: format!("http://{addr}/t_always_403"),
+                protocol: StreamProtocol::Hls,
+                mime_type: "audio/mpeg".into(),
+                quality: "sq".into(),
+                preset: Some("mp3_0_0".into()),
+                snipped: false,
+            };
+            let info3 = sc2
+                .resolve_transcoding_stream_url(&t_fail, &cancel)
+                .await
+                .expect("persistent 403 yields Ok(None)");
+            assert!(info3.is_none());
+            assert_eq!(hits.load(Ordering::SeqCst) - hits_before, 2);
 
             srv_cancel.cancel();
         });

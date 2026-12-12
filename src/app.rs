@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use tokio::sync::mpsc as tokio_mpsc;
+
 use bong::audio::{AudioEngine, AudioState, ProcessMemoryMb, read_process_memory_mb};
 use bong::db::Db;
 use bong::models::{
@@ -122,8 +124,67 @@ struct SuggestOutcome {
     suggestions: Vec<String>,
 }
 
+type DbUiJob = Box<dyn FnOnce(&Db) + Send>;
+
+enum BgOutcome {
+    LikedLoaded(Result<Vec<Track>, String>),
+    HistoryLoaded(Result<Vec<PlayHistoryEntry>, String>),
+    LikeToggleFailed(String),
+    RamSampled(ProcessMemoryMb),
+}
+
+struct OwnedSmtcMetadata {
+    title: Option<String>,
+    artist: Option<String>,
+    duration: Option<Duration>,
+    cover_url: Option<String>,
+}
+
+struct SmtcCmd {
+    metadata: Option<OwnedSmtcMetadata>,
+    playback: Option<MediaPlayback>,
+}
+
+fn spawn_smtc_worker(media_controls: Option<MediaControls>) -> Option<mpsc::Sender<SmtcCmd>> {
+    let mut controls = media_controls?;
+    let (tx, rx) = mpsc::channel::<SmtcCmd>();
+    let spawned = std::thread::Builder::new()
+        .name("bong-smtc".to_string())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            while let Ok(mut cmd) = rx.recv() {
+                while let Ok(next) = rx.try_recv() {
+                    if next.metadata.is_some() {
+                        cmd.metadata = next.metadata;
+                    }
+                    if next.playback.is_some() {
+                        cmd.playback = next.playback;
+                    }
+                }
+                if let Some(m) = cmd.metadata {
+                    let _ = controls.set_metadata(MediaMetadata {
+                        title: m.title.as_deref(),
+                        artist: m.artist.as_deref(),
+                        album: None,
+                        duration: m.duration,
+                        cover_url: m.cover_url.as_deref(),
+                    });
+                }
+                if let Some(playback) = cmd.playback {
+                    let _ = controls.set_playback(playback);
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => Some(tx),
+        Err(err) => {
+            tracing::warn!("Failed to spawn SMTC worker thread: {err}");
+            None
+        }
+    }
+}
+
 pub struct BongApp {
-    rt: tokio::runtime::Runtime,
     db: Db,
     sc: ScClient,
     engine: AudioEngine,
@@ -158,8 +219,12 @@ pub struct BongApp {
     suggest_tx: mpsc::Sender<SuggestOutcome>,
     suggest_rx: mpsc::Receiver<SuggestOutcome>,
     history_backfill_started: bool,
-    history_backfill_tx: mpsc::Sender<usize>,
-    history_backfill_rx: mpsc::Receiver<usize>,
+    history_backfill_tx: mpsc::Sender<Vec<PlayHistoryEntry>>,
+    history_backfill_rx: mpsc::Receiver<Vec<PlayHistoryEntry>>,
+    db_ui_tx: tokio_mpsc::UnboundedSender<DbUiJob>,
+    bg_tx: mpsc::Sender<BgOutcome>,
+    bg_rx: mpsc::Receiver<BgOutcome>,
+    ram_sampling_in_flight: bool,
     auto_vibe_cancel: Option<CancellationToken>,
     auto_vibe_req_gen: u64,
     auto_vibe_seed_id: Option<u64>,
@@ -175,11 +240,13 @@ pub struct BongApp {
     last_ram_sample: Instant,
     last_history_gen: u64,
     gpu_adapter_name: String,
-    media_controls: Option<MediaControls>,
+    smtc_tx: Option<mpsc::Sender<SmtcCmd>>,
     smtc_track_id: Option<u64>,
     smtc_status: SmtcPlaybackStatus,
     smtc_last_pos_ms: u64,
     smtc_last_sync: Instant,
+    // Keep runtime last so workers/channels drop before runtime shutdown waits.
+    rt: tokio::runtime::Runtime,
 }
 
 impl BongApp {
@@ -215,10 +282,20 @@ impl BongApp {
         let theme_preset = ThemePreset::BongWarm;
         let wallpaper_path = None;
 
-        let artwork = ArtworkCache::new(sc.http_client().clone(), rt.handle().clone());
+        let artwork = ArtworkCache::new(sc.artwork_http_client().clone(), rt.handle().clone());
         let (search_tx, search_rx) = mpsc::channel();
         let (suggest_tx, suggest_rx) = mpsc::channel();
         let (history_backfill_tx, history_backfill_rx) = mpsc::channel();
+        let (bg_tx, bg_rx) = mpsc::channel();
+        let (db_ui_tx, mut db_ui_rx) = tokio_mpsc::unbounded_channel::<DbUiJob>();
+        let db_worker = db.clone();
+        rt.spawn(async move {
+            while let Some(job) = db_ui_rx.recv().await {
+                let db_bg = db_worker.clone();
+                let _ = tokio::task::spawn_blocking(move || job(&db_bg)).await;
+            }
+        });
+        let smtc_tx = spawn_smtc_worker(media_controls);
         let now = Instant::now();
         let explore_state = ExploreState::default();
 
@@ -260,6 +337,10 @@ impl BongApp {
             history_backfill_started: false,
             history_backfill_tx,
             history_backfill_rx,
+            db_ui_tx,
+            bg_tx,
+            bg_rx,
+            ram_sampling_in_flight: false,
             auto_vibe_cancel: None,
             auto_vibe_req_gen: 0,
             auto_vibe_seed_id: None,
@@ -275,7 +356,7 @@ impl BongApp {
             last_ram_sample: now,
             last_history_gen: 0,
             gpu_adapter_name,
-            media_controls,
+            smtc_tx,
             smtc_track_id: None,
             smtc_status: SmtcPlaybackStatus::Stopped,
             smtc_last_pos_ms: 0,
@@ -312,21 +393,38 @@ impl BongApp {
         self.shell.take_tab_changed()
     }
 
-    fn refresh_liked(&mut self) {
-        match self.db.list_liked_tracks() {
-            Ok(tracks) => {
-                self.liked_ids = tracks.iter().map(|t| t.id).collect();
-                self.liked_tracks = tracks;
-            }
-            Err(err) => self.error_msg = Some(format!("Không tải được bài đã thích: {err}")),
-        }
+    fn refresh_liked(&self, ctx: &egui::Context) {
+        let bg_tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+        let _ = self.db_ui_tx.send(Box::new(move |db| {
+            let res = db.list_liked_tracks().map_err(|err| err.to_string());
+            let _ = bg_tx.send(BgOutcome::LikedLoaded(res));
+            repaint_ctx.request_repaint();
+        }));
     }
 
-    fn refresh_history(&mut self) {
-        match self.db.list_play_history(50) {
-            Ok(entries) => self.history = entries,
-            Err(err) => self.error_msg = Some(format!("Không tải được lịch sử: {err}")),
+    fn refresh_history(&self, ctx: &egui::Context) {
+        let bg_tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+        let _ = self.db_ui_tx.send(Box::new(move |db| {
+            let res = db.list_play_history(50).map_err(|err| err.to_string());
+            let _ = bg_tx.send(BgOutcome::HistoryLoaded(res));
+            repaint_ctx.request_repaint();
+        }));
+    }
+
+    fn spawn_ram_sample(&mut self, ctx: &egui::Context) {
+        if self.ram_sampling_in_flight {
+            return;
         }
+        self.ram_sampling_in_flight = true;
+        let bg_tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let sample = read_process_memory_mb();
+            let _ = bg_tx.send(BgOutcome::RamSampled(sample));
+            repaint_ctx.request_repaint();
+        });
     }
 
     fn maybe_start_history_backfill(&mut self, ctx: &egui::Context) {
@@ -334,27 +432,39 @@ impl BongApp {
             return;
         }
         self.history_backfill_started = true;
-        let missing_ids = self.db.list_history_ids_missing_metadata(50).unwrap_or_default();
-        if missing_ids.is_empty() {
-            return;
-        }
         let cancel = CancellationToken::new();
         let sc = self.sc.clone();
         let db = self.db.clone();
         let tx = self.history_backfill_tx.clone();
         let ctx_bg = ctx.clone();
         self.rt.spawn(async move {
+            let db_ids = db.clone();
+            let missing_ids =
+                tokio::task::spawn_blocking(move || db_ids.list_history_ids_missing_metadata(50))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+            if missing_ids.is_empty() {
+                return;
+            }
             match sc.fetch_tracks_by_ids(&missing_ids, &cancel).await {
                 Ok(tracks) if !tracks.is_empty() => {
-                    let db_res =
-                        tokio::task::spawn_blocking(move || db.backfill_history_metadata(&tracks))
-                            .await;
+                    let db_res = tokio::task::spawn_blocking(move || {
+                        let updated = db.backfill_history_metadata(&tracks)?;
+                        if updated > 0 {
+                            Ok(Some(db.list_play_history(50)?))
+                        } else {
+                            Ok::<_, bong::db::DbError>(None)
+                        }
+                    })
+                    .await;
                     match db_res {
-                        Ok(Ok(updated)) if updated > 0 => {
-                            let _ = tx.send(updated);
+                        Ok(Ok(Some(entries))) => {
+                            let _ = tx.send(entries);
                             ctx_bg.request_repaint();
                         }
-                        Ok(Ok(_)) => {}
+                        Ok(Ok(None)) => {}
                         Ok(Err(err)) => {
                             tracing::warn!("history metadata backfill DB update failed: {err}");
                         }
@@ -454,34 +564,54 @@ impl BongApp {
         });
     }
 
-    fn toggle_like_track_with_toast(&mut self, track: &Track, show_toast: bool) {
+    fn toggle_like_track_with_toast(
+        &mut self,
+        ctx: &egui::Context,
+        track: &Track,
+        show_toast: bool,
+    ) {
         let was_liked = self.liked_ids.contains(&track.id);
-        match self.db.toggle_like(track) {
-            Ok(now_liked) => {
-                if now_liked {
-                    self.liked_ids.insert(track.id);
-                } else {
-                    self.liked_ids.remove(&track.id);
+        let now_liked = !was_liked;
+        if now_liked {
+            self.liked_ids.insert(track.id);
+            self.liked_tracks.retain(|t| t.id != track.id);
+            self.liked_tracks.insert(0, track.clone());
+        } else {
+            self.liked_ids.remove(&track.id);
+            self.liked_tracks.retain(|t| t.id != track.id);
+        }
+        if show_toast {
+            let msg = if now_liked {
+                format!("Đã thích \"{}\"", track.title)
+            } else {
+                "Đã bỏ khỏi bài hát đã thích".to_string()
+            };
+            self.shell.classic_mut().toast.show(
+                msg,
+                Some(ToastUndoAction::RestoreLike {
+                    track: track.clone(),
+                    was_liked,
+                }),
+                Instant::now(),
+            );
+        }
+        let track_db = track.clone();
+        let bg_tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+        let _ = self.db_ui_tx.send(Box::new(move |db| {
+            match db.toggle_like(&track_db) {
+                Ok(_) => {
+                    let res = db.list_liked_tracks().map_err(|e| e.to_string());
+                    let _ = bg_tx.send(BgOutcome::LikedLoaded(res));
                 }
-                self.refresh_liked();
-                if show_toast {
-                    let msg = if now_liked {
-                        format!("Đã thích \"{}\"", track.title)
-                    } else {
-                        "Đã bỏ khỏi bài hát đã thích".to_string()
-                    };
-                    self.shell.classic_mut().toast.show(
-                        msg,
-                        Some(ToastUndoAction::RestoreLike {
-                            track: track.clone(),
-                            was_liked,
-                        }),
-                        Instant::now(),
-                    );
+                Err(err) => {
+                    let _ = bg_tx.send(BgOutcome::LikeToggleFailed(err.to_string()));
+                    let res = db.list_liked_tracks().map_err(|e| e.to_string());
+                    let _ = bg_tx.send(BgOutcome::LikedLoaded(res));
                 }
             }
-            Err(err) => self.error_msg = Some(format!("Không cập nhật được thích: {err}")),
-        }
+            repaint_ctx.request_repaint();
+        }));
     }
 
     #[cfg(test)]
@@ -1307,9 +1437,32 @@ impl BongApp {
             search_bar.suggestion_selected = None;
         }
 
-        while let Ok(updated) = self.history_backfill_rx.try_recv() {
-            if updated > 0 {
-                self.refresh_history();
+        while let Ok(entries) = self.history_backfill_rx.try_recv() {
+            self.history = entries;
+        }
+
+        while let Ok(bg) = self.bg_rx.try_recv() {
+            match bg {
+                BgOutcome::LikedLoaded(Ok(tracks)) => {
+                    self.liked_ids = tracks.iter().map(|t| t.id).collect();
+                    self.liked_tracks = tracks;
+                }
+                BgOutcome::LikedLoaded(Err(err)) => {
+                    self.error_msg = Some(format!("Không tải được bài đã thích: {err}"));
+                }
+                BgOutcome::HistoryLoaded(Ok(entries)) => {
+                    self.history = entries;
+                }
+                BgOutcome::HistoryLoaded(Err(err)) => {
+                    self.error_msg = Some(format!("Không tải được lịch sử: {err}"));
+                }
+                BgOutcome::LikeToggleFailed(err) => {
+                    self.error_msg = Some(format!("Không cập nhật được thích: {err}"));
+                }
+                BgOutcome::RamSampled(ram) => {
+                    self.ram = ram;
+                    self.ram_sampling_in_flight = false;
+                }
             }
         }
     }
@@ -1368,7 +1521,7 @@ impl BongApp {
             self.engine.set_volume(vol);
         }
         if let Some(track) = actions.toggle_like_track {
-            self.toggle_like_track_with_toast(&track, true);
+            self.toggle_like_track_with_toast(ctx, &track, true);
         }
         if let Some((artist_name, permalink)) = actions.open_artist {
             self.open_artist_page_by_name(ctx, artist_name, permalink);
@@ -1486,7 +1639,7 @@ impl BongApp {
                 .show("Đã sao chép liên kết SoundCloud", None, Instant::now());
         }
         if let Some(track) = actions.toggle_like {
-            self.toggle_like_track_with_toast(&track, true);
+            self.toggle_like_track_with_toast(ctx, &track, true);
             queue_mutated = true;
         }
         if let Some(idx) = actions.play_queue_index {
@@ -1530,7 +1683,7 @@ impl BongApp {
             }
         }
         if actions.refresh_history {
-            self.refresh_history();
+            self.refresh_history(ctx);
         }
         if let Some(sub) = actions.switch_library_subtab {
             {
@@ -1541,8 +1694,8 @@ impl BongApp {
                 classic.tab_changed_this_frame = true;
             }
             match sub {
-                LibrarySubTab::Liked => self.refresh_liked(),
-                LibrarySubTab::History => self.refresh_history(),
+                LibrarySubTab::Liked => self.refresh_liked(ctx),
+                LibrarySubTab::History => self.refresh_history(ctx),
             }
         }
         if let Some(vibe_id) = actions.select_explore_vibe {
@@ -1630,7 +1783,7 @@ impl BongApp {
         if actions.reload_page {
             match self.shell.classic().nav {
                 NavDestination::Home => {
-                    self.refresh_history();
+                    self.refresh_history(ctx);
                     self.home_recs_started = false;
                     self.home_recs_loading = false;
                     self.maybe_start_home_recommendations(ctx);
@@ -1641,8 +1794,8 @@ impl BongApp {
                     self.select_explore_vibe(ctx, vibe_id);
                 }
                 NavDestination::Library => {
-                    self.refresh_history();
-                    self.refresh_liked();
+                    self.refresh_history(ctx);
+                    self.refresh_liked(ctx);
                 }
                 NavDestination::Search => {
                     let q = self.search_state.last_query.clone();
@@ -1656,8 +1809,8 @@ impl BongApp {
                     }
                 }
                 NavDestination::Settings => {
-                    self.refresh_history();
-                    self.refresh_liked();
+                    self.refresh_history(ctx);
+                    self.refresh_liked(ctx);
                 }
             }
             ctx.request_repaint();
@@ -1780,23 +1933,23 @@ impl BongApp {
     }
 
     fn sync_smtc(&mut self, state: &AudioState) {
-        let Some(ref mut controls) = self.media_controls else {
+        let Some(ref smtc_tx) = self.smtc_tx else {
             return;
         };
 
         let cur_track_id = state.active_track.as_ref().map(|t| t.id);
         let track_changed = cur_track_id != self.smtc_track_id;
+        let mut metadata = None;
         if track_changed {
             self.smtc_track_id = cur_track_id;
             if let Some(ref track) = state.active_track {
                 let duration =
                     (track.duration_ms > 0).then(|| Duration::from_millis(track.duration_ms));
-                let _ = controls.set_metadata(MediaMetadata {
-                    title: Some(&track.title),
-                    artist: Some(&track.artist),
-                    album: None,
+                metadata = Some(OwnedSmtcMetadata {
+                    title: Some(track.title.clone()),
+                    artist: Some(track.artist.clone()),
                     duration,
-                    cover_url: track.artwork_url.as_deref(),
+                    cover_url: track.artwork_url.clone(),
                 });
             }
         }
@@ -1817,18 +1970,22 @@ impl BongApp {
         };
         let pos_jumped = state.position_ms.abs_diff(expected_pos) > 2_000;
 
+        let mut playback = None;
         if track_changed || desired_status != self.smtc_status || pos_jumped {
             self.smtc_status = desired_status;
             self.smtc_last_pos_ms = state.position_ms;
             self.smtc_last_sync = Instant::now();
 
             let progress = Some(MediaPosition(Duration::from_millis(state.position_ms)));
-            let playback = match desired_status {
+            playback = Some(match desired_status {
                 SmtcPlaybackStatus::Stopped => MediaPlayback::Stopped,
                 SmtcPlaybackStatus::Playing => MediaPlayback::Playing { progress },
                 SmtcPlaybackStatus::Paused => MediaPlayback::Paused { progress },
-            };
-            let _ = controls.set_playback(playback);
+            });
+        }
+
+        if metadata.is_some() || playback.is_some() {
+            let _ = smtc_tx.send(SmtcCmd { metadata, playback });
         }
     }
 
@@ -1850,13 +2007,10 @@ impl BongApp {
         if self.shell.classic().nav == NavDestination::Settings
             && self.last_ram_sample.elapsed() >= Duration::from_secs(2)
         {
-            self.ram = read_process_memory_mb();
             self.last_ram_sample = now;
+            self.spawn_ram_sample(ctx);
         }
 
-        let mut state = self.engine.snapshot();
-        self.handle_keyboard_shortcuts(ctx, &state);
-        self.maybe_fetch_np_related(ctx, &state);
         let key_seek_commit = {
             let latch = &mut self.shell.classic_mut().seek_latch;
             if let Some((target_ms, last_key_at)) = latch.pending_key_seek {
@@ -1873,7 +2027,9 @@ impl BongApp {
         if let Some(target_ms) = key_seek_commit {
             self.engine.seek(target_ms);
         }
-        state = self.engine.snapshot();
+        let state = self.engine.snapshot();
+        self.handle_keyboard_shortcuts(ctx, &state);
+        self.maybe_fetch_np_related(ctx, &state);
         if self.was_playing_last_frame
             && !state.is_playing
             && !state.is_buffering
@@ -1899,7 +2055,7 @@ impl BongApp {
 
         if state.generation_id != self.last_history_gen && state.active_track.is_some() {
             self.last_history_gen = state.generation_id;
-            self.refresh_history();
+            self.refresh_history(ctx);
             if self.home_recommendations.is_empty() {
                 self.home_recs_started = false;
             }
@@ -1965,15 +2121,16 @@ impl BongApp {
         if let Some(dest) = frame_out.nav_switched {
             match dest {
                 NavDestination::Home | NavDestination::Library => {
-                    self.refresh_history();
-                    self.refresh_liked();
+                    self.refresh_history(ctx);
+                    self.refresh_liked(ctx);
                 }
                 NavDestination::Explore => {
                     let vibe_id = self.explore_state.selected_vibe_id;
                     self.select_explore_vibe(ctx, vibe_id);
                 }
                 NavDestination::Settings => {
-                    self.ram = read_process_memory_mb();
+                    self.last_ram_sample = now;
+                    self.spawn_ram_sample(ctx);
                 }
                 NavDestination::Search | NavDestination::Artist => {}
             }
@@ -1994,7 +2151,7 @@ impl BongApp {
 
         if let Some(ToastUndoAction::RestoreLike { track, was_liked }) = frame_out.toast_undo {
             if self.liked_ids.contains(&track.id) != was_liked {
-                self.toggle_like_track_with_toast(&track, false);
+                self.toggle_like_track_with_toast(ctx, &track, false);
             }
             ctx.request_repaint();
         }
@@ -2634,7 +2791,7 @@ mod tests {
             duration_ms: 100_000,
             active_track: Some(dummy_track),
             loading_track: None,
-            queue: Vec::new(),
+            queue: Vec::new().into(),
             queue_index: Some(0),
             crossfade_ms: 3_500,
             crossfade_style: bong::audio::CrossfadeStyle::Smooth,
@@ -2841,7 +2998,7 @@ mod tests {
             duration_ms: 180_000,
             active_track: Some(sample_track(10, "Track One")),
             loading_track: None,
-            queue: vec![sample_track(11, "Queued Track")],
+            queue: vec![sample_track(11, "Queued Track")].into(),
             queue_index: Some(0),
             crossfade_ms: 3_500,
             crossfade_style: bong::audio::CrossfadeStyle::Smooth,
@@ -3243,7 +3400,7 @@ mod tests {
             duration_ms: 180_000,
             active_track: Some(seed.clone()),
             loading_track: None,
-            queue: vec![seed.clone()],
+            queue: vec![seed.clone()].into(),
             queue_index: Some(0),
             crossfade_ms: 0,
             crossfade_style: bong::models::CrossfadeStyle::Smooth,
@@ -3321,7 +3478,7 @@ mod tests {
         // 3) On-demand Next when queue was cleared and refill hasn't arrived yet auto-plays first track on arrival.
         app.engine.clear_queue();
         let cleared_state = AudioState {
-            queue: Vec::new(),
+            queue: Vec::new().into(),
             queue_index: None,
             active_track: Some(rel_a.clone()),
             ..playing_state

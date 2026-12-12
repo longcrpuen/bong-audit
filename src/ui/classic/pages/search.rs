@@ -1059,7 +1059,7 @@ mod tests {
             duration_ms: 200_000,
             active_track: Some(top),
             loading_track: None,
-            queue: Vec::new(),
+            queue: Vec::new().into(),
             queue_index: None,
             crossfade_ms: 2500,
             crossfade_style: CrossfadeStyle::Smooth,

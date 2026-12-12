@@ -962,7 +962,7 @@ mod tests {
             duration_ms: 180_000,
             active_track: tracks.first().cloned(),
             loading_track: None,
-            queue: tracks,
+            queue: tracks.into(),
             queue_index: Some(0),
             crossfade_ms: 2500,
             crossfade_style: CrossfadeStyle::Smooth,

@@ -4,7 +4,7 @@ pub mod mixer;
 pub mod resampler;
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -12,13 +12,13 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 use ringbuf::traits::{Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc as tokio_mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::audio::decoder::{
     PREFETCH_COMPRESSED_BUFFER_BYTES, TrackStreamSession, prefetch_hls_seek_target,
-    start_track_decoder_with_fallback_bounded, start_track_decoder_with_options,
+    start_track_decoder_with_options,
 };
 use crate::audio::mixer::{
     MANUAL_SWITCH_MAX_MS, MAX_LEADING_SILENCE_TRIM_MS, MICRO_RAMP_MS, MixerCmd, MixerTelemetry,
@@ -36,7 +36,6 @@ const MAX_CROSSFADE_MS: u32 = 12_000;
 const AUDIO_HOST_STACK_BYTES: usize = 256 * 1024;
 const PREFETCH_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const RAPID_SKIP_WINDOW: Duration = Duration::from_millis(600);
-const SEEK_CANCEL_DELAY_MS: u64 = 110;
 const OUTRO_SILENCE_HOLD: Duration = Duration::from_millis(400);
 const RELATED_FETCH_LIMIT: usize = 15;
 const RELATED_FETCH_RETRY_BACKOFF: Duration = Duration::from_secs(30);
@@ -146,7 +145,7 @@ pub struct AudioState {
     pub duration_ms: u64,
     pub active_track: Option<Track>,
     pub loading_track: Option<Track>,
-    pub queue: Vec<Track>,
+    pub queue: Arc<[Track]>,
     pub queue_index: Option<usize>,
     pub crossfade_ms: u32,
     pub crossfade_style: CrossfadeStyle,
@@ -203,13 +202,13 @@ fn compute_automix_params(
                 AutoMixParams {
                     crossfade_ms: MICRO_RAMP_MS,
                     style: CrossfadeStyle::Smooth,
-                    loudness_match: true,
+                    loudness_match: false,
                 }
             } else {
                 AutoMixParams {
                     crossfade_ms: user_crossfade_ms.clamp(MICRO_RAMP_MS, 8_000),
                     style,
-                    loudness_match: true,
+                    loudness_match: false,
                 }
             }
         }
@@ -218,19 +217,19 @@ fn compute_automix_params(
                 AutoMixParams {
                     crossfade_ms: RAPID_SKIP_CROSSFADE_MS,
                     style: CrossfadeStyle::Smooth,
-                    loudness_match: true,
+                    loudness_match: false,
                 }
             } else if user_crossfade_ms == 0 {
                 AutoMixParams {
                     crossfade_ms: MICRO_RAMP_MS,
                     style: CrossfadeStyle::Smooth,
-                    loudness_match: true,
+                    loudness_match: false,
                 }
             } else {
                 AutoMixParams {
                     crossfade_ms: user_crossfade_ms.clamp(MICRO_RAMP_MS, MANUAL_SWITCH_MAX_MS),
                     style,
-                    loudness_match: true,
+                    loudness_match: false,
                 }
             }
         }
@@ -338,9 +337,37 @@ struct ClaimedArmingPrefetch {
     track: Track,
     new_gen: u64,
     cancel: CancellationToken,
+    pf_cancel: CancellationToken,
     ready_notify: Arc<Notify>,
     pf_arc: Arc<Mutex<PrefetchedDeck>>,
     is_rapid_skip: bool,
+}
+
+enum DbWriteCmd {
+    SetCrossfadeMs(u32),
+    SetCrossfadeStyle(CrossfadeStyle),
+    SetRepeatMode(RepeatMode),
+    SetShuffleEnabled(bool),
+    SetVolume(f32),
+    SetAutoRadioEnabled(bool),
+    RecordPlay(Track),
+    #[cfg(test)]
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+struct FillingGuard(Arc<AtomicUsize>);
+
+impl FillingGuard {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for FillingGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct RelatedFetchState {
@@ -365,6 +392,7 @@ struct EngineMutableState {
     outro_silence_started_at: Option<Instant>,
     logged_playback_mem_gen: u64,
     host_active_reported: bool,
+    last_synced_sample_rate: u32,
 }
 
 impl EngineMutableState {
@@ -409,8 +437,10 @@ type UiWakeupCallback = Arc<dyn Fn() + Send + Sync>;
 struct EngineInner {
     sc: ScClient,
     db: Mutex<Db>,
+    db_tx: tokio_mpsc::UnboundedSender<DbWriteCmd>,
     rt: tokio::runtime::Handle,
-    sample_rate: u32,
+    sample_rate: Arc<AtomicU32>,
+    active_filling_count: Arc<AtomicUsize>,
     telemetry: Arc<MixerTelemetry>,
     cmd_tx: Mutex<HeapProd<MixerCmd>>,
     state: Mutex<EngineMutableState>,
@@ -419,6 +449,12 @@ struct EngineInner {
     monitor_cancel: CancellationToken,
     host_tx: Mutex<Option<mpsc::Sender<AudioHostCmd>>>,
     ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>>,
+}
+
+impl EngineInner {
+    fn current_sample_rate(&self) -> u32 {
+        self.sample_rate.load(Ordering::Acquire).max(1)
+    }
 }
 
 impl Drop for EngineInner {
@@ -472,10 +508,12 @@ impl AudioEngine {
         let host_paused_request = Arc::new(AtomicBool::new(false));
         let ui_wakeup = Arc::new(Mutex::new(None));
 
+        let active_sample_rate = Arc::new(AtomicU32::new(48_000));
         let (sample_rate, init_error, host_tx) = spawn_persistent_audio_host(
             cmd_rx,
             Arc::clone(&telemetry),
             volume,
+            Arc::clone(&active_sample_rate),
             Arc::clone(&audio_thread_error),
             Arc::clone(&host_paused_request),
             Arc::clone(&ui_wakeup),
@@ -485,6 +523,7 @@ impl AudioEngine {
             sc,
             db,
             rt,
+            active_sample_rate,
             sample_rate,
             crossfade_ms,
             crossfade_style,
@@ -531,6 +570,7 @@ impl AudioEngine {
         let host_paused_request = Arc::new(AtomicBool::new(false));
         let ui_wakeup = Arc::new(Mutex::new(None));
         let rate = sample_rate.max(8_000);
+        let active_sample_rate = Arc::new(AtomicU32::new(rate));
         let host_tx =
             spawn_headless_audio_host_for_test(rate, cmd_rx, Arc::clone(&telemetry), volume);
 
@@ -538,6 +578,7 @@ impl AudioEngine {
             sc,
             db,
             rt,
+            active_sample_rate,
             rate,
             crossfade_ms,
             crossfade_style,
@@ -560,6 +601,7 @@ impl AudioEngine {
         sc: ScClient,
         db: Db,
         rt: tokio::runtime::Handle,
+        sample_rate_atomic: Arc<AtomicU32>,
         sample_rate: u32,
         crossfade_ms: u32,
         crossfade_style: CrossfadeStyle,
@@ -584,7 +626,7 @@ impl AudioEngine {
             duration_ms: 0,
             active_track: None,
             loading_track: None,
-            queue: Vec::new(),
+            queue: Arc::from([]),
             queue_index: None,
             crossfade_ms,
             crossfade_style,
@@ -598,11 +640,14 @@ impl AudioEngine {
             last_error: init_error,
         };
 
+        let (db_tx, mut db_rx) = tokio_mpsc::unbounded_channel::<DbWriteCmd>();
         let inner = Arc::new(EngineInner {
             sc,
             db: Mutex::new(db),
+            db_tx,
             rt: rt.clone(),
-            sample_rate,
+            sample_rate: sample_rate_atomic,
+            active_filling_count: Arc::new(AtomicUsize::new(0)),
             telemetry,
             cmd_tx: Mutex::new(cmd_tx),
             state: Mutex::new(EngineMutableState {
@@ -620,12 +665,53 @@ impl AudioEngine {
                 outro_silence_started_at: None,
                 logged_playback_mem_gen: 0,
                 host_active_reported: false,
+                last_synced_sample_rate: sample_rate,
             }),
             audio_thread_error,
             host_paused_request,
             monitor_cancel: CancellationToken::new(),
             host_tx: Mutex::new(host_tx),
             ui_wakeup,
+        });
+
+        let db_worker_inner = Arc::downgrade(&inner);
+        rt.spawn(async move {
+            while let Some(mut cmd) = db_rx.recv().await {
+                // Coalesce rapid volume slider drags so SQLite only writes the latest volume.
+                let mut batch = Vec::new();
+                #[cfg(test)]
+                let mut flush_waiters = Vec::new();
+                while let Ok(next) = db_rx.try_recv() {
+                    match (&cmd, &next) {
+                        (DbWriteCmd::SetVolume(_), DbWriteCmd::SetVolume(_)) => {
+                            cmd = next;
+                        }
+                        #[cfg(test)]
+                        (_, DbWriteCmd::Flush(_)) => {
+                            if let DbWriteCmd::Flush(tx) = next {
+                                flush_waiters.push(tx);
+                            }
+                        }
+                        _ => {
+                            batch.push(cmd);
+                            cmd = next;
+                        }
+                    }
+                }
+                batch.push(cmd);
+                if let Some(strong) = db_worker_inner.upgrade() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for item in batch {
+                            apply_db_write_cmd(&strong.db, item);
+                        }
+                    })
+                    .await;
+                }
+                #[cfg(test)]
+                for waiter in flush_waiters {
+                    let _ = waiter.send(());
+                }
+            }
         });
 
         spawn_monitor_loop(Arc::clone(&inner), &rt);
@@ -661,7 +747,7 @@ impl AudioEngine {
     /// Replaces the queue with `track` and transitions smoothly into it once ready.
     pub fn play_track_now(&self, track: Track) {
         if let Ok(mut st) = self.inner.state.lock() {
-            st.snapshot.queue = vec![track.clone()];
+            st.snapshot.queue = Arc::from([track.clone()]);
             st.snapshot.queue_index = Some(0);
             st.unshuffled_queue = if st.snapshot.shuffle_enabled {
                 Some(vec![track.clone()])
@@ -718,10 +804,25 @@ impl AudioEngine {
                         ArmingOutcome::Fallback => break,
                         ArmingOutcome::Wait => {
                             tokio::select! {
-                                _ = claimed.cancel.cancelled() => return,
+                                _ = claimed.cancel.cancelled() => {
+                                    claimed.pf_cancel.cancel();
+                                    return;
+                                }
                                 _ = notified => {}
                             }
                         }
+                    }
+                }
+
+                // Cancel linked prefetch worker on fallback or re-skip so it never orphans.
+                claimed.pf_cancel.cancel();
+                if let Ok(mut st) = inner.state.lock() {
+                    if st
+                        .prefetched_next
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &claimed.pf_arc))
+                    {
+                        st.cancel_prefetch();
                     }
                 }
 
@@ -765,7 +866,7 @@ impl AudioEngine {
         let target_track = st.snapshot.queue.get(index)?.clone();
         let pf_arc = st.prefetched_next.as_ref().map(Arc::clone)?;
 
-        let ready_notify = {
+        let (ready_notify, pf_cancel) = {
             let Ok(guard) = pf_arc.lock() else {
                 return None;
             };
@@ -773,13 +874,19 @@ impl AudioEngine {
                 return None;
             }
             match &guard.stage {
-                PrefetchStage::Arming { ready_notify } => Arc::clone(ready_notify),
+                PrefetchStage::Arming { ready_notify } => {
+                    (Arc::clone(ready_notify), guard.cancel.clone())
+                }
                 _ => return None,
             }
         };
 
         if let Some(prev_pending) = st.pending_load.take() {
             prev_pending.cancel.cancel();
+        }
+        // Immediately stop in-flight downloads for the outgoing active track on rapid skip.
+        if let Some(ref active) = st.active_load {
+            active.cancel.cancel();
         }
         let now = Instant::now();
         let is_rapid_skip = st
@@ -822,6 +929,7 @@ impl AudioEngine {
             track: target_track,
             new_gen,
             cancel,
+            pf_cancel,
             ready_notify,
             pf_arc,
             is_rapid_skip,
@@ -877,7 +985,7 @@ impl AudioEngine {
                     st.unshuffled_queue = None;
                 }
                 let next_id = ordered.get(clamped_idx + 1).map(|t| t.id);
-                st.snapshot.queue = ordered;
+                st.snapshot.queue = Arc::from(ordered);
                 st.snapshot.queue_index = Some(clamped_idx);
                 let keep_prefetch = next_id.is_some_and(|nid| {
                     st.prefetched_next.as_ref().is_some_and(|pf| {
@@ -919,7 +1027,7 @@ impl AudioEngine {
                         st.unshuffled_queue = None;
                     }
                     let track = ordered[clamped_idx].clone();
-                    st.snapshot.queue = ordered;
+                    st.snapshot.queue = Arc::from(ordered);
                     st.snapshot.queue_index = Some(clamped_idx);
                     QueueSwitchOutcome::StartNew(track)
                 }
@@ -953,7 +1061,9 @@ impl AudioEngine {
             if let Some(ref mut orig) = st.unshuffled_queue {
                 orig.push(track.clone());
             }
-            st.snapshot.queue.push(track);
+            let mut next_q = st.snapshot.queue.to_vec();
+            next_q.push(track);
+            st.snapshot.queue = Arc::from(next_q);
         }
         maybe_schedule_prefetch(&self.inner);
     }
@@ -968,7 +1078,9 @@ impl AudioEngine {
                 return;
             }
             let removed_id = st.snapshot.queue[index].id;
-            st.snapshot.queue.remove(index);
+            let mut next_q = st.snapshot.queue.to_vec();
+            next_q.remove(index);
+            st.snapshot.queue = Arc::from(next_q);
             if let Some(ref mut orig) = st.unshuffled_queue {
                 if let Some(pos) = orig.iter().position(|t| t.id == removed_id) {
                     orig.remove(pos);
@@ -991,7 +1103,7 @@ impl AudioEngine {
     /// Clears the playback queue and cancels any pending next-track prefetch.
     pub fn clear_queue(&self) {
         if let Ok(mut st) = self.inner.state.lock() {
-            st.snapshot.queue.clear();
+            st.snapshot.queue = Arc::from([]);
             st.snapshot.queue_index = None;
             st.unshuffled_queue = None;
             st.cancel_prefetch();
@@ -1102,7 +1214,7 @@ impl AudioEngine {
         st.snapshot.duration_ms = track.duration_ms;
         st.snapshot.position_ms = 0;
         st.snapshot.is_playing = false;
-        st.snapshot.queue = vec![track.clone()];
+        st.snapshot.queue = Arc::from([track.clone()]);
         st.snapshot.queue_index = Some(0);
         st.snapshot.active_track = Some(track);
         drop(st);
@@ -1173,11 +1285,7 @@ impl AudioEngine {
         if let Ok(mut st) = self.inner.state.lock() {
             st.snapshot.crossfade_ms = clamped;
         }
-        if let Ok(db) = self.inner.db.lock() {
-            if let Err(err) = db.set_crossfade_ms(clamped) {
-                warn!("failed to persist crossfade_ms={clamped}: {err}");
-            }
-        }
+        let _ = self.inner.db_tx.send(DbWriteCmd::SetCrossfadeMs(clamped));
     }
 
     /// Sets and persists the active [`CrossfadeStyle`] (`Linear`, `Smooth`, or `BassSwap`).
@@ -1185,11 +1293,7 @@ impl AudioEngine {
         if let Ok(mut st) = self.inner.state.lock() {
             st.snapshot.crossfade_style = style;
         }
-        if let Ok(db) = self.inner.db.lock() {
-            if let Err(err) = db.set_crossfade_style(style) {
-                warn!("failed to persist crossfade_style={}: {err}", style.as_str());
-            }
-        }
+        let _ = self.inner.db_tx.send(DbWriteCmd::SetCrossfadeStyle(style));
         notify_ui(&self.inner);
     }
 
@@ -1201,11 +1305,7 @@ impl AudioEngine {
                 st.cancel_prefetch();
             }
         }
-        if let Ok(db) = self.inner.db.lock() {
-            if let Err(err) = db.set_repeat_mode(mode) {
-                warn!("failed to persist repeat_mode={}: {err}", mode.as_str());
-            }
-        }
+        let _ = self.inner.db_tx.send(DbWriteCmd::SetRepeatMode(mode));
         maybe_schedule_prefetch(&self.inner);
         notify_ui(&self.inner);
     }
@@ -1229,15 +1329,17 @@ impl AudioEngine {
             st.snapshot.shuffle_enabled = enabled;
             if enabled {
                 if st.unshuffled_queue.is_none() && !st.snapshot.queue.is_empty() {
-                    st.unshuffled_queue = Some(st.snapshot.queue.clone());
+                    let mut shuffled = st.snapshot.queue.to_vec();
+                    st.unshuffled_queue = Some(shuffled.clone());
                     if let Some(cur) = st.snapshot.queue_index {
-                        let anchor_id = st.snapshot.queue.get(cur).map_or(0, |t| t.id);
-                        if cur + 1 < st.snapshot.queue.len() {
-                            deterministic_shuffle_slice(&mut st.snapshot.queue[cur + 1..], anchor_id);
+                        let anchor_id = shuffled.get(cur).map_or(0, |t| t.id);
+                        if cur + 1 < shuffled.len() {
+                            deterministic_shuffle_slice(&mut shuffled[cur + 1..], anchor_id);
                         }
                     } else {
-                        deterministic_shuffle_slice(&mut st.snapshot.queue, 0);
+                        deterministic_shuffle_slice(&mut shuffled, 0);
                     }
+                    st.snapshot.queue = Arc::from(shuffled);
                     st.cancel_prefetch();
                 }
             } else if let Some(orig) = st.unshuffled_queue.take() {
@@ -1246,17 +1348,13 @@ impl AudioEngine {
                     .queue_index
                     .and_then(|idx| st.snapshot.queue.get(idx).map(|t| t.id))
                     .or_else(|| st.snapshot.active_track.as_ref().map(|t| t.id));
-                st.snapshot.queue = orig;
                 st.snapshot.queue_index =
-                    cur_id.and_then(|id| st.snapshot.queue.iter().position(|t| t.id == id));
+                    cur_id.and_then(|id| orig.iter().position(|t| t.id == id));
+                st.snapshot.queue = Arc::from(orig);
                 st.cancel_prefetch();
             }
         }
-        if let Ok(db) = self.inner.db.lock() {
-            if let Err(err) = db.set_shuffle_enabled(enabled) {
-                warn!("failed to persist shuffle_enabled={enabled}: {err}");
-            }
-        }
+        let _ = self.inner.db_tx.send(DbWriteCmd::SetShuffleEnabled(enabled));
         maybe_schedule_prefetch(&self.inner);
         notify_ui(&self.inner);
     }
@@ -1268,11 +1366,7 @@ impl AudioEngine {
             st.snapshot.volume = clamped;
         }
         send_mixer_cmd(&self.inner.cmd_tx, MixerCmd::SetVolume(clamped));
-        if let Ok(db) = self.inner.db.lock() {
-            if let Err(err) = db.set_volume(clamped) {
-                warn!("failed to persist volume={clamped}: {err}");
-            }
-        }
+        let _ = self.inner.db_tx.send(DbWriteCmd::SetVolume(clamped));
     }
 
     /// Enables or disables Vibe Auto-Queue (`/tracks/{id}/related` radio) and persists the setting.
@@ -1285,14 +1379,21 @@ impl AudioEngine {
                 }
             }
         }
-        if let Ok(db) = self.inner.db.lock() {
-            if let Err(err) = db.set_auto_radio_enabled(enabled) {
-                warn!("failed to persist auto_radio_enabled={enabled}: {err}");
-            }
-        }
+        let _ = self
+            .inner
+            .db_tx
+            .send(DbWriteCmd::SetAutoRadioEnabled(enabled));
         notify_ui(&self.inner);
         if enabled {
             maybe_schedule_prefetch(&self.inner);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn flush_db_writes(&self) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.inner.db_tx.send(DbWriteCmd::Flush(tx)).is_ok() {
+            let _ = rx.await;
         }
     }
 
@@ -1309,7 +1410,7 @@ impl AudioEngine {
                     duration_ms: 0,
                     active_track: None,
                     loading_track: None,
-                    queue: Vec::new(),
+                    queue: Arc::from([]),
                     queue_index: None,
                     crossfade_ms: DEFAULT_CROSSFADE_MS,
                     crossfade_style: CrossfadeStyle::Smooth,
@@ -1327,7 +1428,7 @@ impl AudioEngine {
             (st.snapshot.clone(), mem_cp)
         };
         if let Some((gen_id, voices)) = mem_checkpoint {
-            log_playback_memory_checkpoint(gen_id, voices);
+            log_playback_memory_checkpoint_async(&self.inner.rt, gen_id, voices);
         }
         snap
     }
@@ -1350,6 +1451,11 @@ impl AudioEngine {
 
             if let Some(prev_pending) = st.pending_load.take() {
                 prev_pending.cancel.cancel();
+            }
+            if !is_seek {
+                if let Some(ref active) = st.active_load {
+                    active.cancel.cancel();
+                }
             }
 
             if st
@@ -1413,11 +1519,13 @@ impl AudioEngine {
         };
 
         if new_gen == 5 {
-            let mem = read_process_memory_mb();
-            info!(
-                "Memory snapshot at Gen 5 (rapid skip check): PrivateWS={:.1} MB, WS={:.1} MB, Commit={:.1} MB",
-                mem.private_working_set_mb, mem.working_set_mb, mem.private_commit_mb
-            );
+            self.inner.rt.spawn_blocking(|| {
+                let mem = read_process_memory_mb();
+                info!(
+                    "Memory snapshot at Gen 5 (rapid skip check): PrivateWS={:.1} MB, WS={:.1} MB, Commit={:.1} MB",
+                    mem.private_working_set_mb, mem.working_set_mb, mem.private_commit_mb
+                );
+            });
         }
 
         let engine = self.clone();
@@ -1440,6 +1548,7 @@ impl AudioEngine {
         let is_seek = kind == TransitionKind::Seek;
         let preserve_paused_state = is_seek || kind == TransitionKind::AutoAdvance;
         let record_history = !is_seek;
+        let target_rate = self.inner.current_sample_rate();
         let cached_session = self.inner.state.lock().ok().and_then(|st| {
             st.active_session
                 .as_ref()
@@ -1447,22 +1556,28 @@ impl AudioEngine {
                 .cloned()
         });
 
+        let filling_guard = FillingGuard::acquire(&self.inner.active_filling_count);
         let (session, decoded) = match start_track_decoder_with_options(
             self.inner.sc.clone(),
             &self.inner.rt,
             &track,
             new_gen,
             seek_ms,
-            self.inner.sample_rate,
+            target_rate,
             cached_session,
             crate::audio::decoder::MAX_COMPRESSED_BUFFER_BYTES,
             is_seek,
+            None,
             cancel.clone(),
         )
         .await
         {
-            Ok(pair) => pair,
+            Ok(pair) => {
+                drop(filling_guard);
+                pair
+            }
             Err(err_msg) => {
+                drop(filling_guard);
                 if !cancel.is_cancelled() {
                     let (prev_active, clear_host_active) = {
                         let Ok(mut st) = self.inner.state.lock() else {
@@ -1490,11 +1605,7 @@ impl AudioEngine {
                                 fade_out_ms: PAUSE_FADE_MS,
                             },
                         );
-                        let delay = u64::from(PAUSE_FADE_MS) + 100;
-                        self.inner.rt.spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(delay)).await;
-                            prev.cancel.cancel();
-                        });
+                        prev.cancel.cancel();
                     }
                     if clear_host_active {
                         send_host_cmd(&self.inner.host_tx, AudioHostCmd::SetPlaybackActive(false));
@@ -1505,18 +1616,26 @@ impl AudioEngine {
             }
         };
 
-        let mut voice = Box::new(Voice::new(
-            new_gen,
-            decoded.pcm_rx,
-            decoded.eof,
-            decoded.start_offset_frames,
-            track.duration_ms,
-        ));
+        let mut voice = Box::new(
+            Voice::new(
+                new_gen,
+                decoded.pcm_rx,
+                decoded.eof,
+                decoded.start_offset_frames,
+                track.duration_ms,
+            )
+            .with_sample_rate(target_rate),
+        );
 
-        if !is_seek && seek_ms == 0 {
+        let should_trim_crossfade = kind == TransitionKind::AutoAdvance
+            && seek_ms == 0
+            && self.inner.state.lock().is_ok_and(|st| {
+                st.snapshot.crossfade_ms > 0 && st.active_load.is_some()
+            });
+        if should_trim_crossfade {
             prepare_incoming_voice_post_silence(
                 &mut voice,
-                self.inner.sample_rate,
+                target_rate,
                 40,
                 1200,
                 &cancel,
@@ -1525,11 +1644,10 @@ impl AudioEngine {
             if cancel.is_cancelled() {
                 return;
             }
-            voice.prescan_incoming_loudness(self.inner.sample_rate);
         }
 
         let trimmed_pos_ms =
-            (voice.start_offset_frames * 1000) / u64::from(self.inner.sample_rate.max(1));
+            (voice.start_offset_frames * 1000) / u64::from(target_rate.max(1));
 
         let (prev_active, unpause_mixer, params) = {
             let Ok(mut st) = self.inner.state.lock() else {
@@ -1593,21 +1711,21 @@ impl AudioEngine {
         }
 
         if let Some(prev) = prev_active {
-            let delay = if is_seek {
-                SEEK_CANCEL_DELAY_MS
+            if kind == TransitionKind::AutoAdvance && params.crossfade_ms > 4_000 {
+                let delay = u64::from(params.crossfade_ms - 3_500);
+                self.inner.rt.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    prev.cancel.cancel();
+                });
             } else {
-                u64::from(params.crossfade_ms) + 150
-            };
-            self.inner.rt.spawn(async move {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
                 prev.cancel.cancel();
-            });
+            }
         }
 
         notify_ui(&self.inner);
 
         if record_history {
-            record_play_async(Arc::clone(&self.inner), track);
+            record_play_async(&self.inner, track);
         }
         if !is_seek {
             maybe_schedule_prefetch(&self.inner);
@@ -1637,23 +1755,69 @@ fn send_host_cmd(host_tx: &Mutex<Option<mpsc::Sender<AudioHostCmd>>>, cmd: Audio
     }
 }
 
-fn log_playback_memory_checkpoint(tel_gen: u64, active_voices: usize) {
-    let mem = read_process_memory_mb();
-    info!(
-        "[RAM Checkpoint D] Active playback (gen={}, voices={}): PrivateWS={:.1} MB, WS={:.1} MB, Commit={:.1} MB",
-        tel_gen, active_voices, mem.private_working_set_mb, mem.working_set_mb, mem.private_commit_mb
-    );
+fn log_playback_memory_checkpoint_async(
+    rt: &tokio::runtime::Handle,
+    tel_gen: u64,
+    active_voices: usize,
+) {
+    rt.spawn_blocking(move || {
+        let mem = read_process_memory_mb();
+        info!(
+            "[RAM Checkpoint D] Active playback (gen={}, voices={}): PrivateWS={:.1} MB, WS={:.1} MB, Commit={:.1} MB",
+            tel_gen, active_voices, mem.private_working_set_mb, mem.working_set_mb, mem.private_commit_mb
+        );
+    });
 }
 
-fn record_play_async(inner: Arc<EngineInner>, track: Track) {
-    let inner_bg = Arc::clone(&inner);
-    inner.rt.spawn_blocking(move || {
-        if let Ok(db) = inner_bg.db.lock() {
+fn apply_db_write_cmd(db_mutex: &Mutex<Db>, cmd: DbWriteCmd) {
+    let Ok(db) = db_mutex.lock() else {
+        return;
+    };
+    match cmd {
+        DbWriteCmd::SetCrossfadeMs(ms) => {
+            if let Err(err) = db.set_crossfade_ms(ms) {
+                warn!("failed to persist crossfade_ms={ms}: {err}");
+            }
+        }
+        DbWriteCmd::SetCrossfadeStyle(style) => {
+            if let Err(err) = db.set_crossfade_style(style) {
+                warn!("failed to persist crossfade_style={}: {err}", style.as_str());
+            }
+        }
+        DbWriteCmd::SetRepeatMode(mode) => {
+            if let Err(err) = db.set_repeat_mode(mode) {
+                warn!("failed to persist repeat_mode={}: {err}", mode.as_str());
+            }
+        }
+        DbWriteCmd::SetShuffleEnabled(enabled) => {
+            if let Err(err) = db.set_shuffle_enabled(enabled) {
+                warn!("failed to persist shuffle_enabled={enabled}: {err}");
+            }
+        }
+        DbWriteCmd::SetVolume(vol) => {
+            if let Err(err) = db.set_volume(vol) {
+                warn!("failed to persist volume={vol}: {err}");
+            }
+        }
+        DbWriteCmd::SetAutoRadioEnabled(enabled) => {
+            if let Err(err) = db.set_auto_radio_enabled(enabled) {
+                warn!("failed to persist auto_radio_enabled={enabled}: {err}");
+            }
+        }
+        DbWriteCmd::RecordPlay(track) => {
             if let Err(err) = db.record_play(&track) {
                 warn!("failed to record play history: {err}");
             }
         }
-    });
+        #[cfg(test)]
+        DbWriteCmd::Flush(tx) => {
+            let _ = tx.send(());
+        }
+    }
+}
+
+fn record_play_async(inner: &EngineInner, track: Track) {
+    let _ = inner.db_tx.send(DbWriteCmd::RecordPlay(track));
 }
 
 fn send_mixer_cmd(cmd_tx: &Mutex<HeapProd<MixerCmd>>, cmd: MixerCmd) {
@@ -1903,7 +2067,9 @@ fn spawn_auto_radio_related_fetch(inner: &Arc<EngineInner>, seed_id: u64, cancel
                         if let Some(ref mut orig) = st.unshuffled_queue {
                             orig.extend(new_tracks.clone());
                         }
-                        st.snapshot.queue.extend(new_tracks);
+                        let mut next_q = st.snapshot.queue.to_vec();
+                        next_q.extend(new_tracks);
+                        st.snapshot.queue = Arc::from(next_q);
                         true
                     }
                 }
@@ -2056,15 +2222,18 @@ fn maybe_schedule_prefetch(inner: &Arc<EngineInner>) {
     };
     let inner_bg = Arc::clone(inner);
     inner.rt.spawn(async move {
-        let verified = start_track_decoder_with_fallback_bounded(
+        let target_rate = inner_bg.current_sample_rate();
+        let verified = start_track_decoder_with_options(
             inner_bg.sc.clone(),
             &inner_bg.rt,
             &track,
             0,
             0,
-            inner_bg.sample_rate,
+            target_rate,
             None,
             PREFETCH_COMPRESSED_BUFFER_BYTES,
+            false,
+            Some(Arc::clone(&inner_bg.active_filling_count)),
             cancel.clone(),
         )
         .await;
@@ -2076,30 +2245,16 @@ fn maybe_schedule_prefetch(inner: &Arc<EngineInner>) {
 
         match verified {
             Ok((session, decoded)) => {
-                let mut voice = Box::new(Voice::new(
-                    0,
-                    decoded.pcm_rx,
-                    decoded.eof,
-                    decoded.start_offset_frames,
-                    track.duration_ms,
-                ));
-
-                // Trim leading < -45 dBFS silence (up to 2.5s) and pre-roll >= 800ms for RMS pre-scan
-                // into Deck B's 4-second ring buffer.
-                prepare_incoming_voice_post_silence(
-                    &mut voice,
-                    inner_bg.sample_rate,
-                    800,
-                    1200,
-                    &cancel,
-                )
-                .await;
-
-                if cancel.is_cancelled() {
-                    ready_notify.notify_waiters();
-                    return;
-                }
-                voice.prescan_incoming_loudness(inner_bg.sample_rate);
+                let voice = Box::new(
+                    Voice::new(
+                        0,
+                        decoded.pcm_rx,
+                        decoded.eof,
+                        decoded.start_offset_frames,
+                        track.duration_ms,
+                    )
+                    .with_sample_rate(target_rate),
+                );
 
                 // Always acquire `inner_bg.state` BEFORE `pf` to preserve global lock order.
                 let mut armed_ok = false;
@@ -2263,8 +2418,15 @@ fn try_trigger_prefetched_transition(
             st.snapshot.crossfade_ms,
             st.snapshot.crossfade_style,
         );
-        let start_pos_ms =
-            (voice.start_offset_frames * 1000) / u64::from(inner.sample_rate.max(1));
+        let voice_rate = if voice.sample_rate > 0 {
+            voice.sample_rate
+        } else {
+            inner.current_sample_rate()
+        };
+        if is_auto_advance && params.crossfade_ms > MICRO_RAMP_MS {
+            voice.skip_leading_silence(voice_rate, MAX_LEADING_SILENCE_TRIM_MS);
+        }
+        let start_pos_ms = (voice.start_offset_frames * 1000) / u64::from(voice_rate.max(1));
 
         st.snapshot.active_track = Some(target_track.clone());
         st.snapshot.loading_track = None;
@@ -2307,15 +2469,19 @@ fn try_trigger_prefetched_transition(
     }
 
     if let Some(prev_cancel) = handoff.prev_cancel {
-        let delay = u64::from(handoff.params.crossfade_ms) + 180;
-        inner.rt.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
+        if is_auto_advance && handoff.params.crossfade_ms > 4_000 {
+            let delay = u64::from(handoff.params.crossfade_ms - 3_500);
+            inner.rt.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                prev_cancel.cancel();
+            });
+        } else {
             prev_cancel.cancel();
-        });
+        }
     }
 
     notify_ui(inner);
-    record_play_async(Arc::clone(inner), handoff.track);
+    record_play_async(inner, handoff.track);
     maybe_schedule_prefetch(inner);
     true
 }
@@ -2326,6 +2492,10 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
             notify: bool,
         },
         EnsurePrefetch,
+        ReconfigureSampleRate {
+            track: Track,
+            pos_ms: u64,
+        },
         AutoAdvance {
             next_idx: usize,
             next_track: Track,
@@ -2339,7 +2509,27 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
         };
         let mem_checkpoint = sync_state_from_telemetry(inner, &mut st);
 
-        let act = if st.snapshot.active_track.is_none() || st.pending_load.is_some() {
+        let cur_rate = inner.current_sample_rate();
+        let rate_changed = cur_rate != st.last_synced_sample_rate;
+        if rate_changed {
+            st.last_synced_sample_rate = cur_rate;
+            st.cancel_prefetch();
+        }
+
+        let act = if rate_changed
+            && st.active_load.is_some()
+            && st.pending_load.is_none()
+            && !st.snapshot.is_buffering
+        {
+            if let Some(track) = st.snapshot.active_track.clone() {
+                TickAction::ReconfigureSampleRate {
+                    track,
+                    pos_ms: st.snapshot.position_ms,
+                }
+            } else {
+                TickAction::None { notify: false }
+            }
+        } else if st.snapshot.active_track.is_none() || st.pending_load.is_some() {
             TickAction::None { notify: false }
         } else if st.desired_paused {
             st.outro_silence_started_at = None;
@@ -2448,7 +2638,7 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
     };
 
     if let Some((gen_id, voices)) = mem_checkpoint {
-        log_playback_memory_checkpoint(gen_id, voices);
+        log_playback_memory_checkpoint_async(&inner.rt, gen_id, voices);
     }
 
     match action {
@@ -2459,6 +2649,12 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
         }
         TickAction::EnsurePrefetch => {
             maybe_schedule_prefetch(inner);
+        }
+        TickAction::ReconfigureSampleRate { track, pos_ms } => {
+            let engine = AudioEngine {
+                inner: Arc::clone(inner),
+            };
+            engine.start_track_playback(track, pos_ms, TransitionKind::Seek);
         }
         TickAction::AutoAdvance {
             next_idx,
@@ -2594,6 +2790,7 @@ struct AudioHostController<B: AudioOutputBackend> {
     backend: B,
     mixer_slot: Arc<Mutex<Option<MultiVoiceMixer>>>,
     host_tx: mpsc::Sender<AudioHostCmd>,
+    active_sample_rate: Arc<AtomicU32>,
     audio_thread_error: Arc<Mutex<Option<String>>>,
     host_paused_request: Arc<AtomicBool>,
     ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>>,
@@ -2609,6 +2806,7 @@ impl<B: AudioOutputBackend> AudioHostController<B> {
         backend: B,
         mixer_slot: Arc<Mutex<Option<MultiVoiceMixer>>>,
         host_tx: mpsc::Sender<AudioHostCmd>,
+        active_sample_rate: Arc<AtomicU32>,
         audio_thread_error: Arc<Mutex<Option<String>>>,
         host_paused_request: Arc<AtomicBool>,
         ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>>,
@@ -2617,6 +2815,7 @@ impl<B: AudioOutputBackend> AudioHostController<B> {
             backend,
             mixer_slot,
             host_tx,
+            active_sample_rate,
             audio_thread_error,
             host_paused_request,
             ui_wakeup,
@@ -2639,6 +2838,8 @@ impl<B: AudioOutputBackend> AudioHostController<B> {
         {
             Ok(info) => {
                 self.active_device_id = Some(info.id);
+                self.active_sample_rate
+                    .store(info.sample_rate.max(1), Ordering::Relaxed);
                 true
             }
             Err(err_msg) => {
@@ -2801,11 +3002,15 @@ impl AudioOutputBackend for CpalAudioBackend {
 
         let sample_format = supported_config.sample_format();
         let default_config: StreamConfig = supported_config.into();
+        let device_rate = default_config.sample_rate.0.max(1);
         let default_channels = default_config.channels.max(1);
         let wanted_channels = output_channels(default_channels).max(1);
 
         let try_open = |cfg: &StreamConfig| -> Result<cpal::Stream, String> {
-            let mixer = take_mixer_from_slot(mixer_slot)?;
+            let mut mixer = take_mixer_from_slot(mixer_slot)?;
+            if mixer.active_voice_count() == 0 && mixer.sample_rate() != device_rate {
+                mixer.reconfigure_sample_rate(device_rate);
+            }
             let guard = MixerSlotGuard {
                 slot: Arc::clone(mixer_slot),
                 mixer: Some(mixer),
@@ -2938,6 +3143,7 @@ fn spawn_persistent_audio_host(
     cmd_rx: HeapCons<MixerCmd>,
     telemetry: Arc<MixerTelemetry>,
     initial_volume: f32,
+    active_sample_rate: Arc<AtomicU32>,
     audio_thread_error: Arc<Mutex<Option<String>>>,
     host_paused_request: Arc<AtomicBool>,
     ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>>,
@@ -2951,6 +3157,7 @@ fn spawn_persistent_audio_host(
         .stack_size(AUDIO_HOST_STACK_BYTES)
         .spawn(move || {
             let sample_rate = CpalAudioBackend::probe_default_sample_rate();
+            active_sample_rate.store(sample_rate.max(1), Ordering::Relaxed);
             let mixer = MultiVoiceMixer::new(sample_rate, cmd_rx, telemetry, initial_volume);
             let mixer_slot = Arc::new(Mutex::new(Some(mixer)));
             let _ = init_tx.send(Ok(sample_rate));
@@ -2959,6 +3166,7 @@ fn spawn_persistent_audio_host(
                 CpalAudioBackend::new(),
                 mixer_slot,
                 thread_host_tx,
+                active_sample_rate,
                 audio_thread_error,
                 host_paused_request,
                 ui_wakeup,
@@ -2987,6 +3195,7 @@ fn spawn_persistent_audio_host(
 
 struct StreamResampleState {
     resampler: Option<StereoResampler>,
+    last_mixer_rate: u32,
     device_rate: u32,
     mixer_scratch: Vec<f32>,
     resampled_scratch: Vec<f32>,
@@ -2996,8 +3205,9 @@ struct StreamResampleState {
 impl StreamResampleState {
     fn new(mixer_rate: u32, device_rate: u32) -> Self {
         let safe_device_rate = device_rate.max(1);
-        let resampler = (safe_device_rate != mixer_rate)
-            .then(|| StereoResampler::new(mixer_rate, 2, safe_device_rate));
+        let safe_mixer_rate = mixer_rate.max(1);
+        let resampler = (safe_device_rate != safe_mixer_rate)
+            .then(|| StereoResampler::new(safe_mixer_rate, 2, safe_device_rate));
         let pending_stereo = if resampler.is_some() {
             Vec::with_capacity(4096 * 2)
         } else {
@@ -3005,6 +3215,7 @@ impl StreamResampleState {
         };
         Self {
             resampler,
+            last_mixer_rate: safe_mixer_rate,
             device_rate: safe_device_rate,
             mixer_scratch: Vec::new(),
             resampled_scratch: Vec::new(),
@@ -3021,11 +3232,24 @@ impl StreamResampleState {
         if stereo_scratch.len() < needed_samples {
             stereo_scratch.resize(needed_samples, 0.0_f32);
         }
+        mixer.drain_commands();
+        let mixer_rate = mixer.sample_rate().max(1);
+        if mixer_rate == self.device_rate {
+            self.resampler = None;
+            self.pending_stereo.clear();
+            self.last_mixer_rate = mixer_rate;
+            mixer.process(&mut stereo_scratch[..needed_samples]);
+            return;
+        }
+        if self.resampler.is_none() || self.last_mixer_rate != mixer_rate {
+            self.pending_stereo.clear();
+            self.resampler = Some(StereoResampler::new(mixer_rate, 2, self.device_rate));
+            self.last_mixer_rate = mixer_rate;
+        }
         let Some(resampler) = self.resampler.as_mut() else {
             mixer.process(&mut stereo_scratch[..needed_samples]);
             return;
         };
-        let mixer_rate = mixer.sample_rate().max(1);
         let ratio_pad = ((mixer_rate / self.device_rate) as usize).max(4) + 4;
         while self.pending_stereo.len() < needed_samples {
             let missing_frames = (needed_samples - self.pending_stereo.len()) / 2;
@@ -3316,6 +3540,7 @@ mod tests {
                         mime_type: "audio/wav".into(),
                         quality: "sq".into(),
                         snipped: false,
+                        preset: None,
                     }],
                 })
                 .collect();
@@ -3362,10 +3587,9 @@ mod tests {
                 1,
                 "0ms Next must reuse armed Deck B with zero network wait"
             );
-            assert!(
-                snap_after_next.position_ms >= 330,
-                "armed Deck B must trim 350ms leading < -45 dBFS silence, got position_ms={}",
-                snap_after_next.position_ms
+            assert_eq!(
+                snap_after_next.position_ms, 0,
+                "manual Next must not chop leading silence at 0ms"
             );
 
             // Confirm simultaneous dual-deck overlap (2 active voices) on the real-time mixer
@@ -3540,6 +3764,7 @@ mod tests {
                     mime_type: "audio/wav".into(),
                     quality: "sq".into(),
                     snipped: false,
+                    preset: None,
                 }],
             };
             let track2 = Track {
@@ -3556,6 +3781,7 @@ mod tests {
                     mime_type: "audio/wav".into(),
                     quality: "sq".into(),
                     snipped: false,
+                    preset: None,
                 }],
             };
 
@@ -3722,7 +3948,6 @@ mod tests {
             CrossfadeStyle::BassSwap,
         );
         assert_eq!(pseek.crossfade_ms, 75);
-        assert_eq!(SEEK_CANCEL_DELAY_MS, 110);
         assert_eq!(pseek.style, CrossfadeStyle::Smooth);
         assert!(!pseek.loudness_match);
     }
@@ -3814,6 +4039,7 @@ mod tests {
                     mime_type: "audio/wav".into(),
                     quality: "sq".into(),
                     snipped: false,
+                    preset: None,
                 }],
             };
 
@@ -3966,6 +4192,7 @@ mod tests {
                     mime_type: "audio/wav".into(),
                     quality: "sq".into(),
                     snipped: false,
+                    preset: None,
                 }],
             };
 
@@ -4178,6 +4405,7 @@ mod tests {
                     mime_type: "audio/wav".into(),
                     quality: "sq".into(),
                     snipped: false,
+                    preset: None,
                 }],
             };
 
@@ -4307,10 +4535,12 @@ mod tests {
                     mime_type: "audio/wav".into(),
                     quality: "sq".into(),
                     snipped: false,
+                    preset: None,
                 }],
             };
 
             assert_eq!(engine.toggle_repeat_mode(), RepeatMode::All);
+            engine.flush_db_writes().await;
             assert_eq!(db.get_repeat_mode().unwrap(), RepeatMode::All);
             assert_eq!(db.get_crossfade_style().unwrap(), CrossfadeStyle::Linear);
 
@@ -4395,6 +4625,7 @@ mod tests {
 
             engine.set_queue_and_play(tracks, 2); // Currently on track 3 (index 2)
             engine.set_shuffle_enabled(true);
+            engine.flush_db_writes().await;
             assert!(db.get_shuffle_enabled().unwrap());
 
             let snap_shuf = engine.snapshot();
@@ -4432,6 +4663,7 @@ mod tests {
                 st.snapshot.active_track = Some(snap_shuf2.queue[4].clone());
             }
             engine.set_shuffle_enabled(false);
+            engine.flush_db_writes().await;
             assert!(!db.get_shuffle_enabled().unwrap());
             let snap_final = engine.snapshot();
             assert_eq!(
@@ -4445,6 +4677,7 @@ mod tests {
 
     struct MockAudioBackend {
         default_id: Arc<Mutex<Option<String>>>,
+        default_rate: Arc<AtomicU32>,
         default_queries: Arc<AtomicUsize>,
         open_count: Arc<AtomicUsize>,
         close_count: Arc<AtomicUsize>,
@@ -4459,6 +4692,7 @@ mod tests {
         fn new(initial_default: Option<&str>) -> Self {
             Self {
                 default_id: Arc::new(Mutex::new(initial_default.map(str::to_owned))),
+                default_rate: Arc::new(AtomicU32::new(48_000)),
                 default_queries: Arc::new(AtomicUsize::new(0)),
                 open_count: Arc::new(AtomicUsize::new(0)),
                 close_count: Arc::new(AtomicUsize::new(0)),
@@ -4500,7 +4734,11 @@ mod tests {
                 .expect("mock default lock")
                 .clone()
                 .ok_or_else(|| "no mock output device".to_string())?;
-            let mixer = take_mixer_from_slot(mixer_slot)?;
+            let rate = self.default_rate.load(Ordering::Relaxed).max(1);
+            let mut mixer = take_mixer_from_slot(mixer_slot)?;
+            if mixer.active_voice_count() == 0 && mixer.sample_rate() != rate {
+                mixer.reconfigure_sample_rate(rate);
+            }
             self.held_guard = Some(MixerSlotGuard {
                 slot: Arc::clone(mixer_slot),
                 mixer: Some(mixer),
@@ -4511,7 +4749,7 @@ mod tests {
             self.open_count.fetch_add(1, Ordering::SeqCst);
             Ok(OpenedDeviceInfo {
                 id,
-                sample_rate: 48_000,
+                sample_rate: rate,
                 channels: 2,
             })
         }
@@ -4536,6 +4774,7 @@ mod tests {
         telemetry: Arc<MixerTelemetry>,
         paused_req: Arc<AtomicBool>,
         wakeup_hits: Arc<AtomicUsize>,
+        active_sample_rate: Arc<AtomicU32>,
     }
 
     fn make_test_host_controller(initial_default: Option<&str>) -> TestHostHarness {
@@ -4545,6 +4784,7 @@ mod tests {
         let mixer = MultiVoiceMixer::new(48_000, cmd_rx, Arc::clone(&telemetry), 1.0);
         let mixer_slot = Arc::new(Mutex::new(Some(mixer)));
         let (host_tx, host_rx) = mpsc::channel();
+        let active_sample_rate = Arc::new(AtomicU32::new(48_000));
         let audio_thread_error = Arc::new(Mutex::new(None));
         let host_paused_request = Arc::new(AtomicBool::new(false));
         let wakeup_hits = Arc::new(AtomicUsize::new(0));
@@ -4558,6 +4798,7 @@ mod tests {
             MockAudioBackend::new(initial_default),
             Arc::clone(&mixer_slot),
             host_tx,
+            Arc::clone(&active_sample_rate),
             audio_thread_error,
             Arc::clone(&host_paused_request),
             ui_wakeup,
@@ -4570,6 +4811,7 @@ mod tests {
             telemetry,
             paused_req: host_paused_request,
             wakeup_hits,
+            active_sample_rate,
         }
     }
 
@@ -4820,6 +5062,309 @@ mod tests {
             / (stereo_scratch.len() as f32))
             .sqrt();
         assert!(rms > 0.25 && rms < 0.45, "unexpected resampled RMS: {rms}");
+    }
+
+    #[test]
+    fn wasapi_hot_swap_updates_active_rate_and_bypasses_resampler() {
+        let mut h = make_test_host_controller(Some("dev-48k"));
+        assert!(h.ctrl.handle_command(AudioHostCmd::SetPlaybackActive(true)));
+        assert_eq!(h.active_sample_rate.load(Ordering::Relaxed), 48_000);
+
+        // Hot-swap default device to 44.1 kHz while mixer has no active voices.
+        h.ctrl.backend.default_rate.store(44_100, Ordering::Relaxed);
+        *h.ctrl.backend.default_id.lock().unwrap() = Some("dev-44k".to_string());
+        h.ctrl.backend.trigger_stream_error();
+        assert!(h.ctrl.handle_command(AudioHostCmd::DeviceLost));
+        assert_eq!(h.active_sample_rate.load(Ordering::Relaxed), 44_100);
+
+        let mixer_rate = h
+            .ctrl
+            .backend
+            .held_guard
+            .as_ref()
+            .and_then(|g| g.mixer.as_ref())
+            .map(MultiVoiceMixer::sample_rate);
+        assert_eq!(
+            mixer_rate,
+            Some(44_100),
+            "idle mixer must reconfigure to new WASAPI native sample rate without 44.1->48->44.1"
+        );
+
+        // Also verify StreamResampleState bypasses resampling once a native-rate voice arrives.
+        let cmd_rb = HeapRb::<MixerCmd>::new(8);
+        let (mut cmd_tx, cmd_rx) = cmd_rb.split();
+        let tel = Arc::new(MixerTelemetry::new());
+        let mut mixer = MultiVoiceMixer::new(48_000, cmd_rx, tel, 1.0);
+        let mut resample_state = StreamResampleState::new(48_000, 44_100);
+        assert!(resample_state.resampler.is_some());
+
+        let rb = HeapRb::<f32>::new(1024);
+        let (mut prod, cons) = rb.split();
+        prod.push_slice(&vec![0.25_f32; 512]);
+        let voice = Box::new(
+            Voice::new(1, cons, Arc::new(AtomicBool::new(false)), 0, 1_000)
+                .with_sample_rate(44_100),
+        );
+        assert!(cmd_tx.try_push(MixerCmd::AddVoice { voice, fade_in_ms: 0 }).is_ok());
+
+        let mut scratch = Vec::new();
+        resample_state.render_stereo(&mut mixer, 256, &mut scratch);
+        assert!(
+            resample_state.resampler.is_none(),
+            "native 44.1kHz voice on 44.1kHz device must bypass resampler cleanly"
+        );
+        assert_eq!(mixer.sample_rate(), 44_100);
+    }
+
+    #[test]
+    fn rapid_skip_immediately_cancels_superseded_load_and_plays_latest() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let wav_track2 = Arc::new(make_test_wav_48k(0, 48_000 * 2, 440.0));
+            let srv_cancel = CancellationToken::new();
+            let srv_cancel_bg = srv_cancel.clone();
+
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    let wav = Arc::clone(&wav_track2);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if path.starts_with("/api/track_1") {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                break;
+                            } else if path.starts_with("/api/track_2") {
+                                let body = format!(r#"{{"url":"http://{addr}/media/2.wav"}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if path.starts_with("/media/2.wav") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                                    wav.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&wav).await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed client_id");
+            let sc = ScClient::new(db.clone()).expect("sc");
+            let engine = AudioEngine::new_headless_for_test(sc, db, rt.handle().clone(), 48_000);
+
+            let make_track = |id: u64| Track {
+                id,
+                title: format!("Rapid {id}"),
+                artist: "Bông".into(),
+                duration_ms: 2_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: format!("https://soundcloud.com/bong/r-{id}"),
+                transcodings: vec![Transcoding {
+                    url: format!("http://{addr}/api/track_{id}"),
+                    protocol: StreamProtocol::Progressive,
+                    mime_type: "audio/wav".into(),
+                    quality: "sq".into(),
+                    snipped: false,
+                    preset: None,
+                }],
+            };
+
+            engine.play_track_now(make_track(1));
+            let track1_cancel = {
+                let st = engine.inner.state.lock().expect("state lock");
+                st.pending_load
+                    .as_ref()
+                    .map(|l| l.cancel.clone())
+                    .or_else(|| st.active_load.as_ref().map(|l| l.cancel.clone()))
+            };
+            let track1_cancel = track1_cancel.expect("track 1 pending or active load handle");
+            assert!(!track1_cancel.is_cancelled());
+
+            engine.play_track_now(make_track(2));
+            assert!(
+                track1_cancel.is_cancelled(),
+                "manual rapid skip must cancel superseded track load immediately"
+            );
+
+            let mut played_2 = false;
+            for _ in 0..80 {
+                let snap = engine.snapshot();
+                if snap.active_track.as_ref().map(|t| t.id) == Some(2) && !snap.is_buffering {
+                    played_2 = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            srv_cancel.cancel();
+            assert!(played_2, "latest track 2 did not finish loading promptly");
+        });
+    }
+
+    #[test]
+    fn manual_play_preserves_leading_silence_while_autoadvance_trims_crossfade() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            // Track 1: 700ms audible tone; Track 2: 450ms leading < -60 dBFS silence + 1200ms tone.
+            let wav1 = Arc::new(make_test_wav_48k(0, 48 * 700, 330.0));
+            let wav2 = Arc::new(make_test_wav_48k(48 * 450, 48 * 1200, 550.0));
+            let srv_cancel = CancellationToken::new();
+            let srv_cancel_bg = srv_cancel.clone();
+
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    let wav1 = Arc::clone(&wav1);
+                    let wav2 = Arc::clone(&wav2);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if let Some(rest) = path.strip_prefix("/api/track_") {
+                                let id_str = rest.split('?').next().unwrap_or("1");
+                                let body =
+                                    format!(r#"{{"url":"http://{addr}/media/{id_str}.wav"}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if let Some(rest) = path.strip_prefix("/media/") {
+                                let payload = if rest.starts_with("2.") { &wav2 } else { &wav1 };
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                                    payload.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(payload).await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed client_id");
+            let sc = ScClient::new(db.clone()).expect("sc");
+            let engine = AudioEngine::new_headless_for_test(sc, db, rt.handle().clone(), 48_000);
+            engine.set_crossfade_ms(300);
+
+            let make_track = |id: u64, duration_ms: u64| Track {
+                id,
+                title: format!("Silence {id}"),
+                artist: "Bông".into(),
+                duration_ms,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: format!("https://soundcloud.com/bong/s-{id}"),
+                transcodings: vec![Transcoding {
+                    url: format!("http://{addr}/api/track_{id}"),
+                    protocol: StreamProtocol::Progressive,
+                    mime_type: "audio/wav".into(),
+                    quality: "sq".into(),
+                    snipped: false,
+                    preset: None,
+                }],
+            };
+
+            let t1 = make_track(1, 700);
+            let t2 = make_track(2, 1650);
+
+            // Manual play on Track 2 (450ms leading silence) must NOT chop its intro.
+            engine.play_track_now(t2.clone());
+            let mut manual_offset = None;
+            for _ in 0..80 {
+                let snap = engine.snapshot();
+                if snap.active_track.as_ref().map(|t| t.id) == Some(2) && !snap.is_buffering {
+                    let st = engine.inner.state.lock().expect("state");
+                    manual_offset = Some(st.snapshot.position_ms);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(
+                manual_offset.is_some_and(|ms| ms < 100),
+                "manual play must start from 0ms without trimming intro, got {manual_offset:?}"
+            );
+
+            // AutoAdvance into Track 2 with crossfade active MUST trim the 450ms leading silence.
+            engine.set_queue_and_play(vec![t1, t2], 0);
+            let mut auto_advanced_trimmed = false;
+            for _ in 0..120 {
+                let snap = engine.snapshot();
+                if snap.active_track.as_ref().map(|t| t.id) == Some(2)
+                    && !snap.is_buffering
+                    && snap.position_ms >= 350
+                {
+                    auto_advanced_trimmed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            srv_cancel.cancel();
+            assert!(
+                auto_advanced_trimmed,
+                "AutoAdvance crossfade should trim < -60 dBFS leading silence"
+            );
+        });
     }
 
     #[cfg(windows)]

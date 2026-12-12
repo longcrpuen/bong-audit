@@ -13,6 +13,8 @@ pub struct Transcoding {
     pub protocol: StreamProtocol,
     pub mime_type: String,
     pub quality: String,
+    #[serde(default)]
+    pub preset: Option<String>,
     pub snipped: bool,
 }
 
@@ -108,6 +110,7 @@ pub struct StreamInfo {
     pub url: String,
     pub protocol: StreamProtocol,
     pub mime_type: String,
+    pub preset: Option<String>,
     pub is_preview: bool,
 }
 
