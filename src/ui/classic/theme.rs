@@ -433,8 +433,9 @@ impl BongTheme {
             .map_or(self.on_surface_variant, |a| self.on_surface.gamma_multiply(a))
     }
 
+    /// ytm-rs-ref has no monospace UI text: numeric readouts use the preset's own UI weight.
     pub fn mono(&self, size: f32) -> FontId {
-        FontId::new(size, egui::FontFamily::Monospace)
+        self.medium(size)
     }
 
     pub fn weighted(&self, weight: FontWeight, size: f32) -> FontId {
@@ -979,10 +980,7 @@ mod tests {
         assert_eq!(amr.weighted(FontWeight::Bold, 16.0), bold(16.0));
         assert_eq!(amr.body_font(13.0), bold(13.0));
         assert_eq!(amr.ui_font(14.0), bold(14.0));
-        assert_eq!(
-            amr.mono(11.5),
-            FontId::new(11.5, egui::FontFamily::Monospace)
-        );
+        assert_eq!(amr.mono(11.5), bold(11.5));
 
         let ctx = egui::Context::default();
         amr.apply(&ctx);
@@ -990,10 +988,7 @@ mod tests {
         assert_eq!(style.text_styles[&TextStyle::Body], bold(14.0));
         assert_eq!(style.text_styles[&TextStyle::Small], bold(12.0));
         assert_eq!(style.text_styles[&TextStyle::Button], bold(13.5));
-        assert_eq!(
-            style.text_styles[&TextStyle::Monospace],
-            FontId::new(12.5, egui::FontFamily::Monospace)
-        );
+        assert_eq!(style.text_styles[&TextStyle::Monospace], bold(12.5));
 
         let bytm = BongTheme::from_appearance(
             &AppearanceConfig {

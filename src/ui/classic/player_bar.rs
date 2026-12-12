@@ -287,7 +287,7 @@ fn step_seek_interaction(
             let tip_text = format_duration_ms(hover_ms);
             let tip_layer = egui::LayerId::new(egui::Order::Tooltip, Id::new("bong_seek_hover_tip"));
             let tip_painter = ui.ctx().layer_painter(tip_layer);
-            let font = theme.mono(10.5);
+            let font = theme.semibold(11.5);
             let galley = tip_painter.layout_no_wrap(tip_text, font, theme.on_surface);
             let pill_size = galley.size() + vec2(10.0, 4.0);
             let screen = ui.ctx().screen_rect();
@@ -336,7 +336,8 @@ pub fn step_top_edge_seek_bar(
         ui,
         seek_id,
         hit_rect,
-        None,
+        // Whole bar: a bottom-edge track sits under the transport time readout.
+        Some(bar_rect),
         left,
         right,
         has_track,

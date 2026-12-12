@@ -847,6 +847,8 @@ pub struct MixerTelemetry {
     pub is_crossfading: AtomicBool,
     pub active_voice_eof: AtomicBool,
     pub active_voice_rms_bits: AtomicU32,
+    /// Decoded audio left in the primary voice once its decoder hit EOF, as `ms + 1`; 0 = still decoding.
+    pub active_voice_tail_ms_plus1: AtomicU64,
 }
 
 impl MixerTelemetry {
@@ -1186,6 +1188,14 @@ impl MultiVoiceMixer {
             self.telemetry
                 .active_voice_eof
                 .store(drained_eof, Ordering::Relaxed);
+            let tail = if primary.eof.load(Ordering::Relaxed) {
+                (primary.pcm_rx.occupied_len() as u64 / 2) * 1000 / u64::from(self.sample_rate) + 1
+            } else {
+                0
+            };
+            self.telemetry
+                .active_voice_tail_ms_plus1
+                .store(tail, Ordering::Relaxed);
             self.telemetry
                 .active_voice_rms_bits
                 .store(primary.loudness.unweighted_rms().to_bits(), Ordering::Relaxed);
@@ -1409,6 +1419,43 @@ mod tests {
         }
 
         assert!(max_step < 0.12, "unexpected jump during crossfade: {max_step}");
+    }
+
+    #[test]
+    fn auto_advance_overlaps_two_voices_across_whole_window() {
+        let rate = 48_000u32;
+        let (mut cmd_tx, cmd_rx) = HeapRb::<MixerCmd>::new(32).split();
+        let tel = Arc::new(MixerTelemetry::new());
+        let mut mixer = MultiVoiceMixer::new(rate, cmd_rx, Arc::clone(&tel), 1.0);
+
+        // Outgoing track has exactly 1 s of audio left; incoming enters with a 1 s equal-power fade.
+        let out = make_dc_voice(1, rate as usize * 3, 0.5);
+        assert!(cmd_tx.try_push(MixerCmd::AddVoice { voice: out, fade_in_ms: 0 }).is_ok());
+        let mut warm = vec![0.0_f32; 480 * 2];
+        mixer.process(&mut warm);
+        assert_eq!(mixer.active_voice_count(), 1);
+
+        let inc = make_dc_voice(2, rate as usize * 3, 0.5);
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::AutoMixTo {
+                    voice: inc,
+                    crossfade_ms: 1_000,
+                    style: CrossfadeStyle::Smooth,
+                    loudness_match: false,
+                })
+                .is_ok()
+        );
+        // 10 x 80 ms blocks stay strictly inside the 1 s window: both voices must be alive.
+        for b in 0..10 {
+            let mut block = vec![0.0_f32; (rate as usize * 80 / 1000) * 2];
+            mixer.process(&mut block);
+            assert_eq!(mixer.active_voice_count(), 2, "overlap lost at block {b}");
+            assert_eq!(tel.active_voice_count.load(Ordering::Relaxed), 2);
+        }
+        let mut tail = vec![0.0_f32; (rate as usize / 4) * 2];
+        mixer.process(&mut tail);
+        assert_eq!(mixer.active_voice_count(), 1, "outgoing must drop once faded out");
     }
 
     #[test]

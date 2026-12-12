@@ -2779,6 +2779,7 @@ mod tests {
     #[test]
     fn seek_slider_click_and_drag_latch_prevents_jump_back_until_confirmed_or_timeout() {
         let ctx = egui::Context::default();
+        crate::ui::fonts::install_fonts(&ctx, Default::default(), false);
         let theme = BongTheme::from_preset(ThemePreset::BongWarm);
         let dummy_track = sample_track(42, "Seek Latch Test");
 
