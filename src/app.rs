@@ -236,6 +236,7 @@ pub struct BongApp {
     np_related_cancel: Option<CancellationToken>,
     was_playing_last_frame: bool,
     last_playing_track_id: Option<u64>,
+    last_active_track_id: Option<u64>,
     ram: ProcessMemoryMb,
     last_ram_sample: Instant,
     last_history_gen: u64,
@@ -352,6 +353,7 @@ impl BongApp {
             np_related_cancel: None,
             was_playing_last_frame: false,
             last_playing_track_id: None,
+            last_active_track_id: None,
             ram: read_process_memory_mb(),
             last_ram_sample: now,
             last_history_gen: 0,
@@ -1607,6 +1609,7 @@ impl BongApp {
         let mut queue_mutated = false;
 
         if let Some((tracks, idx)) = actions.set_queue_and_play {
+            self.shell.classic_mut().seek_latch.clear();
             self.cancel_auto_vibe_refill();
             self.engine.set_queue_and_play(tracks, idx);
             queue_mutated = true;
@@ -1651,6 +1654,7 @@ impl BongApp {
             queue_mutated = true;
         }
         if let Some(idx) = actions.play_queue_index {
+            self.shell.classic_mut().seek_latch.clear();
             self.engine.play_queue_index(idx);
             queue_mutated = true;
         }
@@ -1670,6 +1674,7 @@ impl BongApp {
             queue_mutated = true;
         }
         if let Some(entry) = actions.play_history_entry {
+            self.shell.classic_mut().seek_latch.clear();
             if let Some(q_idx) = state.queue.iter().position(|t| t.id == entry.track_id) {
                 self.engine.play_queue_index(q_idx);
                 queue_mutated = true;
@@ -2036,6 +2041,12 @@ impl BongApp {
             self.engine.seek(target_ms);
         }
         let state = self.engine.snapshot();
+        // Clear any stale seek latch the exact frame the audible active track changes (Auto-Advance or manual).
+        let current_active_id = state.active_track.as_ref().map(|t| t.id);
+        if current_active_id != self.last_active_track_id {
+            self.last_active_track_id = current_active_id;
+            self.shell.classic_mut().seek_latch.clear();
+        }
         self.handle_keyboard_shortcuts(ctx, &state);
         self.maybe_fetch_np_related(ctx, &state);
         if self.was_playing_last_frame
@@ -2061,7 +2072,10 @@ impl BongApp {
         }
         self.sync_smtc(&state);
 
-        if state.generation_id != self.last_history_gen && state.active_track.is_some() {
+        if state.generation_id != self.last_history_gen
+            && state.active_track.is_some()
+            && state.loading_track.is_none()
+        {
             self.last_history_gen = state.generation_id;
             self.refresh_history(ctx);
             if self.home_recommendations.is_empty() {

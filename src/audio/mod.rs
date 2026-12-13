@@ -21,9 +21,9 @@ use crate::audio::decoder::{
     start_track_decoder_with_options,
 };
 use crate::audio::mixer::{
-    MANUAL_SWITCH_MAX_MS, MAX_LEADING_SILENCE_TRIM_MS, MICRO_RAMP_MS, MixerCmd, MixerTelemetry,
-    MultiVoiceMixer, OUTRO_SILENCE_THRESHOLD_LINEAR, PAUSE_FADE_MS, RAPID_SKIP_CROSSFADE_MS,
-    SEEK_CROSSFADE_MS, Voice,
+    DECLICK_FADE_MS, FadeCurve, MANUAL_SWITCH_CROSSFADE_MS, MAX_LEADING_SILENCE_TRIM_MS, MixerCmd,
+    MixerTelemetry, MultiVoiceMixer, OUTRO_SILENCE_THRESHOLD_LINEAR, OUTRO_WINDOW_MAX_MS,
+    OUTRO_WINDOW_MIN_MS, PAUSE_FADE_MS, RAPID_SKIP_CROSSFADE_MS, SEEK_CROSSFADE_MS, Voice,
 };
 use crate::audio::resampler::StereoResampler;
 use crate::db::Db;
@@ -38,7 +38,7 @@ const PREFETCH_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const RAPID_SKIP_WINDOW: Duration = Duration::from_millis(600);
 /// Deck B ignores the active-fill yield guard once this close (plus crossfade) to the end.
 const PREFETCH_URGENT_LEAD_MS: u64 = 30_000;
-const OUTRO_SILENCE_HOLD: Duration = Duration::from_millis(400);
+const OUTRO_SILENCE_HOLD: Duration = Duration::from_millis(350);
 const RELATED_FETCH_LIMIT: usize = 15;
 const RELATED_FETCH_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const DEVICE_CHECK: Duration = Duration::from_secs(1);
@@ -183,7 +183,8 @@ enum TransitionGate {
 #[derive(Debug, Clone, Copy)]
 struct AutoMixParams {
     crossfade_ms: u32,
-    style: CrossfadeStyle,
+    curve: FadeCurve,
+    bass_swap: bool,
     loudness_match: bool,
 }
 
@@ -191,50 +192,108 @@ fn compute_automix_params(
     kind: TransitionKind,
     is_rapid_skip: bool,
     user_crossfade_ms: u32,
-    style: CrossfadeStyle,
 ) -> AutoMixParams {
     match kind {
         TransitionKind::Seek => AutoMixParams {
             crossfade_ms: SEEK_CROSSFADE_MS,
-            style: CrossfadeStyle::Smooth,
+            curve: FadeCurve::EqualPower,
+            bass_swap: false,
             loudness_match: false,
         },
         TransitionKind::AutoAdvance => {
             if user_crossfade_ms == 0 {
                 AutoMixParams {
-                    crossfade_ms: MICRO_RAMP_MS,
-                    style: CrossfadeStyle::Smooth,
+                    crossfade_ms: DECLICK_FADE_MS,
+                    curve: FadeCurve::EqualPower,
+                    bass_swap: false,
                     loudness_match: false,
                 }
             } else {
                 AutoMixParams {
-                    crossfade_ms: user_crossfade_ms.clamp(MICRO_RAMP_MS, 8_000),
-                    style,
-                    loudness_match: false,
+                    crossfade_ms: user_crossfade_ms.clamp(DECLICK_FADE_MS, 8_000),
+                    curve: FadeCurve::AsymmetricS,
+                    bass_swap: true,
+                    loudness_match: true,
                 }
             }
         }
         TransitionKind::ManualSwitch => {
-            if is_rapid_skip {
+            if user_crossfade_ms == 0 {
                 AutoMixParams {
-                    crossfade_ms: RAPID_SKIP_CROSSFADE_MS,
-                    style: CrossfadeStyle::Smooth,
+                    crossfade_ms: DECLICK_FADE_MS,
+                    curve: FadeCurve::EqualPower,
+                    bass_swap: false,
                     loudness_match: false,
                 }
-            } else if user_crossfade_ms == 0 {
+            } else if is_rapid_skip {
                 AutoMixParams {
-                    crossfade_ms: MICRO_RAMP_MS,
-                    style: CrossfadeStyle::Smooth,
+                    crossfade_ms: RAPID_SKIP_CROSSFADE_MS,
+                    curve: FadeCurve::EqualPower,
+                    bass_swap: false,
                     loudness_match: false,
                 }
             } else {
                 AutoMixParams {
-                    crossfade_ms: user_crossfade_ms.clamp(MICRO_RAMP_MS, MANUAL_SWITCH_MAX_MS),
-                    style,
+                    crossfade_ms: MANUAL_SWITCH_CROSSFADE_MS,
+                    curve: FadeCurve::EqualPower,
+                    bass_swap: false,
                     loudness_match: false,
                 }
             }
         }
+    }
+}
+
+/// Returns the bounded Smart Outro monitoring window (`8–15 s`) for a given `crossfade_ms`.
+fn smart_outro_window_ms(crossfade_ms: u32) -> u64 {
+    u64::from(crossfade_ms)
+        .saturating_add(OUTRO_WINDOW_MIN_MS)
+        .clamp(OUTRO_WINDOW_MIN_MS, OUTRO_WINDOW_MAX_MS)
+}
+
+/// Returns `true` when the active track is inside the bounded Smart Outro window (`8–15 s`
+/// from track end, past midpoint) and its trailing RMS falls below `-35 dBFS`.
+fn is_in_smart_outro_trigger(
+    crossfade_ms: u32,
+    duration_ms: u64,
+    pos_ms: u64,
+    tail_ms_plus1: u64,
+    active_rms: f32,
+) -> bool {
+    if crossfade_ms == 0 || duration_ms <= 2_000 || pos_ms < duration_ms / 2 {
+        return false;
+    }
+    let meta_rem = duration_ms.saturating_sub(pos_ms);
+    let effective_rem = if tail_ms_plus1 > 0 {
+        meta_rem.min(tail_ms_plus1 - 1)
+    } else {
+        meta_rem
+    };
+    effective_rem <= smart_outro_window_ms(crossfade_ms)
+        && active_rms < OUTRO_SILENCE_THRESHOLD_LINEAR
+}
+
+/// Cancels the superseded outgoing decoder once its crossfade tail has finished (or immediately
+/// when paused / 0 ms / engine shutting down) so outgoing voices never starve mid-crossfade
+/// and never linger past shutdown.
+fn cancel_outgoing_after_fade(
+    rt: &tokio::runtime::Handle,
+    shutdown: CancellationToken,
+    prev_cancel: CancellationToken,
+    fade_ms: u32,
+    paused: bool,
+) {
+    if paused || fade_ms == 0 {
+        prev_cancel.cancel();
+    } else {
+        let delay_ms = u64::from(fade_ms).saturating_add(120);
+        rt.spawn(async move {
+            tokio::select! {
+                _ = shutdown.cancelled() => {}
+                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+            }
+            prev_cancel.cancel();
+        });
     }
 }
 
@@ -382,6 +441,9 @@ struct RelatedFetchState {
 struct EngineMutableState {
     snapshot: AudioState,
     unshuffled_queue: Option<Vec<Track>>,
+    /// Target queue index held while Deck B buffers behind audible Deck A so the UI queue
+    /// highlight stays synced with `active_track` until Deck B commits to the mixer.
+    pending_queue_index: Option<usize>,
     next_generation: u64,
     desired_paused: bool,
     pending_load: Option<PendingLoad>,
@@ -401,6 +463,12 @@ impl EngineMutableState {
     fn next_generation_id(&mut self) -> u64 {
         self.next_generation = self.next_generation.saturating_add(1);
         self.next_generation
+    }
+
+    /// Active navigation index for `next()` / `prev()` so rapid skips step cleanly from any
+    /// in-flight target index without prematurely moving the visible queue highlight.
+    fn nav_queue_index(&self) -> Option<usize> {
+        self.pending_queue_index.or(self.snapshot.queue_index)
     }
 
     /// `Some(track)` while the Player Bar shows a startup-restored track that never started playback
@@ -655,6 +723,7 @@ impl AudioEngine {
             state: Mutex::new(EngineMutableState {
                 snapshot,
                 unshuffled_queue: None,
+                pending_queue_index: None,
                 next_generation: 0,
                 desired_paused: false,
                 pending_load: None,
@@ -751,13 +820,14 @@ impl AudioEngine {
         if let Ok(mut st) = self.inner.state.lock() {
             st.snapshot.queue = Arc::from([track.clone()]);
             st.snapshot.queue_index = Some(0);
+            st.pending_queue_index = None;
             st.unshuffled_queue = if st.snapshot.shuffle_enabled {
                 Some(vec![track.clone()])
             } else {
                 None
             };
         }
-        self.start_track_playback(track, 0, TransitionKind::ManualSwitch);
+        self.start_track_playback(track, 0, TransitionKind::ManualSwitch, Some(0));
     }
 
     /// Plays the track at `index` in the current queue; promotes armed or in-flight arming Deck B without restarting.
@@ -849,16 +919,15 @@ impl AudioEngine {
         }
 
         let track = {
-            let Ok(mut st) = self.inner.state.lock() else {
+            let Ok(st) = self.inner.state.lock() else {
                 return;
             };
             let Some(t) = st.snapshot.queue.get(index).cloned() else {
                 return;
             };
-            st.snapshot.queue_index = Some(index);
             t
         };
-        self.start_track_playback(track, 0, TransitionKind::ManualSwitch);
+        self.start_track_playback(track, 0, TransitionKind::ManualSwitch, Some(index));
     }
 
     fn try_claim_arming_prefetch(&self, index: usize) -> Option<ClaimedArmingPrefetch> {
@@ -886,10 +955,6 @@ impl AudioEngine {
         if let Some(prev_pending) = st.pending_load.take() {
             prev_pending.cancel.cancel();
         }
-        // Immediately stop in-flight downloads for the outgoing active track on rapid skip.
-        if let Some(ref active) = st.active_load {
-            active.cancel.cancel();
-        }
         let now = Instant::now();
         let is_rapid_skip = st
             .last_switch_at
@@ -913,15 +978,17 @@ impl AudioEngine {
             .host_paused_request
             .store(false, Ordering::Release);
         if has_outgoing_deck {
-            // Keep `active_track` and `position_ms` tracking outgoing Deck A until Deck B commits.
+            // Keep `active_track`, `queue_index`, and `position_ms` synced to Deck A until Deck B commits.
             st.snapshot.loading_track = Some(target_track.clone());
+            st.pending_queue_index = Some(index);
         } else {
             st.snapshot.active_track = Some(target_track.clone());
             st.snapshot.loading_track = Some(target_track.clone());
+            st.snapshot.queue_index = Some(index);
+            st.pending_queue_index = None;
             st.snapshot.duration_ms = target_track.duration_ms;
             st.snapshot.position_ms = 0;
         }
-        st.snapshot.queue_index = Some(index);
         st.snapshot.is_playing = true;
         st.snapshot.is_buffering = true;
         st.snapshot.generation_id = new_gen;
@@ -1029,8 +1096,16 @@ impl AudioEngine {
                         st.unshuffled_queue = None;
                     }
                     let track = ordered[clamped_idx].clone();
+                    let has_outgoing_deck =
+                        st.active_load.is_some() && st.snapshot.active_track.is_some();
                     st.snapshot.queue = Arc::from(ordered);
-                    st.snapshot.queue_index = Some(clamped_idx);
+                    if has_outgoing_deck {
+                        st.snapshot.queue_index = None;
+                        st.pending_queue_index = Some(clamped_idx);
+                    } else {
+                        st.snapshot.queue_index = Some(clamped_idx);
+                        st.pending_queue_index = None;
+                    }
                     QueueSwitchOutcome::StartNew(track)
                 }
             }
@@ -1052,7 +1127,12 @@ impl AudioEngine {
                 self.play_queue_index(actual_idx);
             }
             QueueSwitchOutcome::StartNew(track) => {
-                self.start_track_playback(track, 0, TransitionKind::ManualSwitch);
+                self.start_track_playback(
+                    track,
+                    0,
+                    TransitionKind::ManualSwitch,
+                    Some(clamped_idx),
+                );
             }
         }
     }
@@ -1097,6 +1177,15 @@ impl AudioEngine {
                     st.snapshot.queue_index = Some(cur.min(st.snapshot.queue.len() - 1));
                 }
             }
+            if let Some(p_idx) = st.pending_queue_index {
+                if st.snapshot.queue.is_empty() {
+                    st.pending_queue_index = None;
+                } else if index < p_idx {
+                    st.pending_queue_index = Some(p_idx - 1);
+                } else if index == p_idx {
+                    st.pending_queue_index = Some(p_idx.min(st.snapshot.queue.len() - 1));
+                }
+            }
             st.cancel_prefetch();
         }
         maybe_schedule_prefetch(&self.inner);
@@ -1107,6 +1196,7 @@ impl AudioEngine {
         if let Ok(mut st) = self.inner.state.lock() {
             st.snapshot.queue = Arc::from([]);
             st.snapshot.queue_index = None;
+            st.pending_queue_index = None;
             st.unshuffled_queue = None;
             st.cancel_prefetch();
             if let Some(rf) = st.related_fetch.take() {
@@ -1115,7 +1205,7 @@ impl AudioEngine {
         }
     }
 
-    /// Skips to the next track in the queue with a smooth crossfade transition.
+    /// Skips to the next track in the queue with a smooth symmetric crossfade transition.
     pub fn next(&self) {
         let next_idx = {
             let Ok(st) = self.inner.state.lock() else {
@@ -1123,7 +1213,7 @@ impl AudioEngine {
             };
             resolve_next_queue_index(
                 st.snapshot.queue.len(),
-                st.snapshot.queue_index,
+                st.nav_queue_index(),
                 st.snapshot.repeat_mode,
                 true,
             )
@@ -1133,13 +1223,17 @@ impl AudioEngine {
         }
     }
 
-    /// Restarts the current track if past 3 seconds, or skips to the previous track in the queue.
+    /// Restarts the current track (with bidirectional seek micro-crossfade) if past 3 seconds,
+    /// or skips to the previous track in the queue with a symmetric crossfade.
     pub fn prev(&self) {
         let action = {
             let Ok(st) = self.inner.state.lock() else {
                 return;
             };
-            let pos = if self.inner.telemetry.active_generation.load(Ordering::Relaxed)
+            let switching_tracks = st.snapshot.loading_track.is_some();
+            let pos = if switching_tracks {
+                0
+            } else if self.inner.telemetry.active_generation.load(Ordering::Relaxed)
                 == st.snapshot.generation_id
             {
                 self.inner.telemetry.position_ms.load(Ordering::Relaxed)
@@ -1148,7 +1242,7 @@ impl AudioEngine {
             };
             if pos > 3000 {
                 Some(Ok(0u64))
-            } else if let Some(idx) = st.snapshot.queue_index {
+            } else if let Some(idx) = st.nav_queue_index() {
                 if idx > 0 {
                     Some(Err(idx - 1))
                 } else if st.snapshot.repeat_mode == RepeatMode::All && st.snapshot.queue.len() > 1
@@ -1257,7 +1351,7 @@ impl AudioEngine {
         }
     }
 
-    /// Seeks the active track to `target_ms` using the cached stream/segment session and a ~100ms crossfade.
+    /// Seeks the active track to `target_ms` using the cached stream/segment session and a ~32ms micro-crossfade.
     pub fn seek(&self, target_ms: u64) {
         let track_and_clamped = {
             let Ok(st) = self.inner.state.lock() else {
@@ -1277,7 +1371,7 @@ impl AudioEngine {
         };
 
         if let Some((track, clamped_ms)) = track_and_clamped {
-            self.start_track_playback(track, clamped_ms, TransitionKind::Seek);
+            self.start_track_playback(track, clamped_ms, TransitionKind::Seek, None);
         }
     }
 
@@ -1342,6 +1436,7 @@ impl AudioEngine {
                         deterministic_shuffle_slice(&mut shuffled, 0);
                     }
                     st.snapshot.queue = Arc::from(shuffled);
+                    st.pending_queue_index = None;
                     st.cancel_prefetch();
                 }
             } else if let Some(orig) = st.unshuffled_queue.take() {
@@ -1352,6 +1447,7 @@ impl AudioEngine {
                     .or_else(|| st.snapshot.active_track.as_ref().map(|t| t.id));
                 st.snapshot.queue_index =
                     cur_id.and_then(|id| orig.iter().position(|t| t.id == id));
+                st.pending_queue_index = None;
                 st.snapshot.queue = Arc::from(orig);
                 st.cancel_prefetch();
             }
@@ -1446,7 +1542,13 @@ impl AudioEngine {
         snap
     }
 
-    fn start_track_playback(&self, track: Track, seek_ms: u64, kind: TransitionKind) {
+    fn start_track_playback(
+        &self,
+        track: Track,
+        seek_ms: u64,
+        kind: TransitionKind,
+        target_queue_index: Option<usize>,
+    ) {
         let is_seek = kind == TransitionKind::Seek;
         let preserve_paused_state = is_seek || kind == TransitionKind::AutoAdvance;
 
@@ -1464,11 +1566,6 @@ impl AudioEngine {
 
             if let Some(prev_pending) = st.pending_load.take() {
                 prev_pending.cancel.cancel();
-            }
-            if !is_seek {
-                if let Some(ref active) = st.active_load {
-                    active.cancel.cancel();
-                }
             }
 
             if st
@@ -1490,8 +1587,8 @@ impl AudioEngine {
                 false
             };
 
-            // Zero-Gap Transition Gate: Deck A remains at 100% gain (and keeps `active_track`
-            // + `position_ms` updating in snapshot) while Deck B buffers into `loading_track`.
+            // Zero-Gap Transition Gate: Deck A remains at 100% gain (and keeps `active_track`,
+            // `queue_index`, and `position_ms` synced in snapshot) while Deck B buffers into `loading_track`.
             let has_outgoing_deck =
                 !is_seek && st.active_load.is_some() && st.snapshot.active_track.is_some();
             st.transition_gate = TransitionGate::PreparingIncoming {
@@ -1514,13 +1611,19 @@ impl AudioEngine {
             }
             if has_outgoing_deck {
                 st.snapshot.loading_track = Some(track.clone());
+                st.pending_queue_index = target_queue_index;
             } else if !is_seek {
                 st.snapshot.active_track = Some(track.clone());
                 st.snapshot.loading_track = Some(track.clone());
+                if let Some(q_idx) = target_queue_index {
+                    st.snapshot.queue_index = Some(q_idx);
+                }
+                st.pending_queue_index = None;
                 st.snapshot.duration_ms = track.duration_ms;
                 st.snapshot.position_ms = seek_ms;
             } else {
                 st.snapshot.loading_track = None;
+                st.pending_queue_index = None;
                 st.snapshot.position_ms = seek_ms;
             }
             st.snapshot.is_playing = !st.desired_paused;
@@ -1598,6 +1701,7 @@ impl AudioEngine {
                         };
                         if st.snapshot.generation_id == new_gen {
                             st.pending_load = None;
+                            st.pending_queue_index = None;
                             st.transition_gate = TransitionGate::Idle;
                             st.snapshot.loading_track = None;
                             st.snapshot.is_buffering = false;
@@ -1689,20 +1793,23 @@ impl AudioEngine {
             });
             st.snapshot.active_track = Some(track.clone());
             st.snapshot.loading_track = None;
+            if let Some(q_idx) = st.pending_queue_index.take() {
+                if q_idx < st.snapshot.queue.len() {
+                    st.snapshot.queue_index = Some(q_idx);
+                }
+            }
             st.snapshot.duration_ms = track.duration_ms;
             if !is_seek {
                 st.snapshot.position_ms = trimmed_pos_ms;
             }
             st.snapshot.is_buffering = false;
-            let params = compute_automix_params(
-                kind,
-                is_rapid_skip,
-                st.snapshot.crossfade_ms,
-                st.snapshot.crossfade_style,
-            );
+            let params = compute_automix_params(kind, is_rapid_skip, st.snapshot.crossfade_ms);
             let active_now = !st.desired_paused;
             if active_now {
                 st.host_active_reported = true;
+            }
+            if active_now && prev.is_some() && params.crossfade_ms > 0 {
+                st.snapshot.is_crossfading = true;
             }
             (prev, active_now, params)
         };
@@ -1715,7 +1822,8 @@ impl AudioEngine {
             MixerCmd::AutoMixTo {
                 voice,
                 crossfade_ms: params.crossfade_ms,
-                style: params.style,
+                curve: params.curve,
+                bass_swap: params.bass_swap,
                 loudness_match: params.loudness_match,
             },
         );
@@ -1724,15 +1832,13 @@ impl AudioEngine {
         }
 
         if let Some(prev) = prev_active {
-            if kind == TransitionKind::AutoAdvance && params.crossfade_ms > 4_000 {
-                let delay = u64::from(params.crossfade_ms - 3_500);
-                self.inner.rt.spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
-                    prev.cancel.cancel();
-                });
-            } else {
-                prev.cancel.cancel();
-            }
+            cancel_outgoing_after_fade(
+                &self.inner.rt,
+                self.inner.monitor_cancel.clone(),
+                prev.cancel,
+                params.crossfade_ms,
+                !unpause_mixer,
+            );
         }
 
         notify_ui(&self.inner);
@@ -2436,18 +2542,13 @@ fn try_trigger_prefetched_transition(
         } else {
             TransitionKind::ManualSwitch
         };
-        let params = compute_automix_params(
-            kind,
-            is_rapid_skip,
-            st.snapshot.crossfade_ms,
-            st.snapshot.crossfade_style,
-        );
+        let params = compute_automix_params(kind, is_rapid_skip, st.snapshot.crossfade_ms);
         let voice_rate = if voice.sample_rate > 0 {
             voice.sample_rate
         } else {
             inner.current_sample_rate()
         };
-        if is_auto_advance && params.crossfade_ms > MICRO_RAMP_MS {
+        if is_auto_advance && params.crossfade_ms > DECLICK_FADE_MS {
             voice.skip_leading_silence(voice_rate, MAX_LEADING_SILENCE_TRIM_MS);
         }
         let start_pos_ms = (voice.start_offset_frames * 1000) / u64::from(voice_rate.max(1));
@@ -2455,6 +2556,7 @@ fn try_trigger_prefetched_transition(
         st.snapshot.active_track = Some(target_track.clone());
         st.snapshot.loading_track = None;
         st.snapshot.queue_index = Some(target_idx);
+        st.pending_queue_index = None;
         st.snapshot.duration_ms = target_track.duration_ms;
         st.snapshot.position_ms = start_pos_ms;
         st.snapshot.generation_id = new_gen;
@@ -2464,6 +2566,9 @@ fn try_trigger_prefetched_transition(
         let ensure_stream = !st.desired_paused;
         if ensure_stream {
             st.host_active_reported = true;
+            if prev_cancel.is_some() && params.crossfade_ms > 0 {
+                st.snapshot.is_crossfading = true;
+            }
         }
 
         ArmedHandoff {
@@ -2484,7 +2589,8 @@ fn try_trigger_prefetched_transition(
         MixerCmd::AutoMixTo {
             voice: handoff.voice,
             crossfade_ms: handoff.params.crossfade_ms,
-            style: handoff.params.style,
+            curve: handoff.params.curve,
+            bass_swap: handoff.params.bass_swap,
             loudness_match: handoff.params.loudness_match,
         },
     );
@@ -2493,15 +2599,13 @@ fn try_trigger_prefetched_transition(
     }
 
     if let Some(prev_cancel) = handoff.prev_cancel {
-        if is_auto_advance && handoff.params.crossfade_ms > 4_000 {
-            let delay = u64::from(handoff.params.crossfade_ms - 3_500);
-            inner.rt.spawn(async move {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-                prev_cancel.cancel();
-            });
-        } else {
-            prev_cancel.cancel();
-        }
+        cancel_outgoing_after_fade(
+            &inner.rt,
+            inner.monitor_cancel.clone(),
+            prev_cancel,
+            handoff.params.crossfade_ms,
+            !handoff.ensure_stream,
+        );
     }
 
     notify_ui(inner);
@@ -2611,12 +2715,16 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
                     && pos_ms > 0
                     && remaining_ms <= u64::from(crossfade_ms));
 
-            let near_eof = duration_ms > 0
-                && tel_gen == cur_gen
+            let smart_outro_below_threshold = tel_gen == cur_gen
                 && active_voices > 0
-                && pos_ms > 1_000
-                && remaining_ms <= u64::from(crossfade_ms).saturating_add(12_000);
-            let outro_silence_hit = if near_eof && active_rms < OUTRO_SILENCE_THRESHOLD_LINEAR {
+                && is_in_smart_outro_trigger(
+                    crossfade_ms,
+                    duration_ms,
+                    pos_ms,
+                    tail_ms_plus1,
+                    active_rms,
+                );
+            let outro_silence_hit = if smart_outro_below_threshold {
                 let started = st.outro_silence_started_at.get_or_insert_with(Instant::now);
                 started.elapsed() >= OUTRO_SILENCE_HOLD
             } else {
@@ -2690,7 +2798,7 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
             let engine = AudioEngine {
                 inner: Arc::clone(inner),
             };
-            engine.start_track_playback(track, pos_ms, TransitionKind::Seek);
+            engine.start_track_playback(track, pos_ms, TransitionKind::Seek, None);
         }
         TickAction::AutoAdvance {
             next_idx,
@@ -2718,13 +2826,10 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
                 return;
             }
 
-            if let Ok(mut st) = inner.state.lock() {
-                st.snapshot.queue_index = Some(next_idx);
-            }
             let engine = AudioEngine {
                 inner: Arc::clone(inner),
             };
-            engine.start_track_playback(next_track, 0, TransitionKind::AutoAdvance);
+            engine.start_track_playback(next_track, 0, TransitionKind::AutoAdvance, Some(next_idx));
         }
     }
 }
@@ -3904,91 +4009,240 @@ mod tests {
     }
 
     #[test]
-    fn automix_params_respect_user_slider_on_manual_and_auto_transitions() {
-        // Manual switch with Auto-Mix slider = 0 -> 20ms anti-click floor, Smooth
-        let p0 = compute_automix_params(
-            TransitionKind::ManualSwitch,
-            false,
-            0,
-            CrossfadeStyle::BassSwap,
-        );
-        assert_eq!(p0.crossfade_ms, MICRO_RAMP_MS);
-        assert_eq!(p0.style, CrossfadeStyle::Smooth);
+    fn automix_params_respect_4way_crossfade_pro_profiles() {
+        // 1. Manual switch with Auto-Mix disabled (0ms) -> clean 30ms de-click EqualPower
+        let p0 = compute_automix_params(TransitionKind::ManualSwitch, false, 0);
+        assert_eq!(p0.crossfade_ms, DECLICK_FADE_MS);
+        assert!((25..=40).contains(&p0.crossfade_ms));
+        assert_eq!(p0.curve, FadeCurve::EqualPower);
+        assert!(!p0.bass_swap);
+        assert!(!p0.loudness_match);
 
-        // Manual switch with 1500ms -> full 1500ms preserving requested CrossfadeStyle
-        let p1500 = compute_automix_params(
-            TransitionKind::ManualSwitch,
-            false,
-            1500,
-            CrossfadeStyle::BassSwap,
-        );
-        assert_eq!(p1500.crossfade_ms, 1500);
-        assert_eq!(p1500.style, CrossfadeStyle::BassSwap);
+        // 2. Manual switch with crossfade enabled -> symmetric 400ms (in 300-500ms) EqualPower
+        for user_ms in [500, 1500, 3500, 7500] {
+            let pm = compute_automix_params(TransitionKind::ManualSwitch, false, user_ms);
+            assert_eq!(pm.crossfade_ms, MANUAL_SWITCH_CROSSFADE_MS);
+            assert!((300..=500).contains(&pm.crossfade_ms));
+            assert_eq!(pm.curve, FadeCurve::EqualPower);
+            assert!(!pm.bass_swap);
+            assert!(!pm.loudness_match);
+        }
 
-        // Manual switch with 3500ms -> full 3500ms (since MANUAL_SWITCH_MAX_MS == 4000ms)
-        let p3500 = compute_automix_params(
-            TransitionKind::ManualSwitch,
-            false,
-            3500,
-            CrossfadeStyle::Linear,
-        );
-        assert_eq!(p3500.crossfade_ms, 3500);
-        assert_eq!(MANUAL_SWITCH_MAX_MS, 4_000);
-        assert_eq!(p3500.style, CrossfadeStyle::Linear);
-
-        // Manual switch with 7500ms -> capped cleanly at MANUAL_SWITCH_MAX_MS (4000ms)
-        let p7500 = compute_automix_params(
-            TransitionKind::ManualSwitch,
-            false,
-            7500,
-            CrossfadeStyle::Smooth,
-        );
-        assert_eq!(p7500.crossfade_ms, MANUAL_SWITCH_MAX_MS);
-        assert_eq!(p7500.style, CrossfadeStyle::Smooth);
-
-        // Rapid consecutive skip (< 600ms) -> snappy 250ms, Smooth
-        let prapid = compute_automix_params(
-            TransitionKind::ManualSwitch,
-            true,
-            6000,
-            CrossfadeStyle::BassSwap,
-        );
+        // 3. Rapid consecutive skip (< 600ms) -> snappy 120ms EqualPower
+        let prapid = compute_automix_params(TransitionKind::ManualSwitch, true, 6000);
         assert_eq!(prapid.crossfade_ms, RAPID_SKIP_CROSSFADE_MS);
-        assert_eq!(prapid.style, CrossfadeStyle::Smooth);
+        assert_eq!(prapid.curve, FadeCurve::EqualPower);
+        assert!(!prapid.bass_swap);
 
-        // Natural auto-advance -> full slider up to 8000ms, 0ms uses 20ms Smooth floor
-        let pauto = compute_automix_params(
-            TransitionKind::AutoAdvance,
-            false,
-            8000,
-            CrossfadeStyle::BassSwap,
-        );
+        // 4. Auto-Advance Crossfade Pro -> Asymmetric S-curve + 120 Hz Bass-Swap + Static Loudness Match
+        let pauto = compute_automix_params(TransitionKind::AutoAdvance, false, 8000);
         assert_eq!(pauto.crossfade_ms, 8000);
-        assert_eq!(pauto.style, CrossfadeStyle::BassSwap);
+        assert_eq!(pauto.curve, FadeCurve::AsymmetricS);
+        assert!(pauto.bass_swap);
+        assert!(pauto.loudness_match);
 
-        let pauto_zero = compute_automix_params(
-            TransitionKind::AutoAdvance,
-            false,
-            0,
-            CrossfadeStyle::BassSwap,
-        );
-        assert_eq!(pauto_zero.crossfade_ms, MICRO_RAMP_MS);
-        assert_eq!(pauto_zero.style, CrossfadeStyle::Smooth);
+        let pauto_zero = compute_automix_params(TransitionKind::AutoAdvance, false, 0);
+        assert_eq!(pauto_zero.crossfade_ms, DECLICK_FADE_MS);
+        assert_eq!(pauto_zero.curve, FadeCurve::EqualPower);
+        assert!(!pauto_zero.bass_swap);
+        assert!(!pauto_zero.loudness_match);
 
-        // Seek -> 75ms crossfade, 110ms outgoing cancel delay, no loudness match
-        let pseek = compute_automix_params(
-            TransitionKind::Seek,
-            false,
-            3500,
-            CrossfadeStyle::BassSwap,
-        );
-        assert_eq!(pseek.crossfade_ms, 75);
-        assert_eq!(pseek.style, CrossfadeStyle::Smooth);
+        // 5. Bidirectional Seek -> 32ms (25-40ms) EqualPower, no bass-swap, no loudness match
+        let pseek = compute_automix_params(TransitionKind::Seek, false, 3500);
+        assert_eq!(pseek.crossfade_ms, SEEK_CROSSFADE_MS);
+        assert!((25..=40).contains(&pseek.crossfade_ms));
+        assert_eq!(pseek.curve, FadeCurve::EqualPower);
+        assert!(!pseek.bass_swap);
         assert!(!pseek.loudness_match);
     }
 
     #[test]
-    fn backward_seek_holds_deck_a_uninterrupted_and_crossfades_75ms() {
+    fn smart_outro_triggers_below_minus_35dbfs_inside_bounded_window_only() {
+        assert_eq!(smart_outro_window_ms(500), 8_500);
+        assert_eq!(smart_outro_window_ms(3_500), 11_500);
+        assert_eq!(smart_outro_window_ms(8_000), 15_000);
+
+        // Quiet breakdown mid-track (90s remaining) must NEVER trigger Smart Outro.
+        assert!(!is_in_smart_outro_trigger(3_500, 180_000, 90_000, 0, 0.005));
+        // Quiet intro in first half of a short track must NEVER trigger.
+        assert!(!is_in_smart_outro_trigger(3_500, 12_000, 2_000, 0, 0.005));
+        // Inside 11.5s outro window, loud music (-20 dBFS = 0.10) must NOT trigger early.
+        assert!(!is_in_smart_outro_trigger(3_500, 180_000, 171_000, 0, 0.10));
+        // Inside 11.5s outro window, trailing signal below -35 dBFS (~0.01778) MUST trigger early!
+        assert!(is_in_smart_outro_trigger(3_500, 180_000, 171_000, 0, 0.015));
+        // Disabled crossfade (0 ms) does not early-trigger AutoMix outro.
+        assert!(!is_in_smart_outro_trigger(0, 180_000, 171_000, 0, 0.005));
+    }
+
+    #[test]
+    fn symmetric_manual_prev_next_crossfade_and_exact_ui_track_switch_sync() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let wav = Arc::new(make_test_wav_48k(0, 48_000 * 4, 440.0));
+            let gate_open = Arc::new(AtomicBool::new(true));
+            let gate_notify = Arc::new(tokio::sync::Notify::new());
+            let srv_cancel = CancellationToken::new();
+
+            let srv_cancel_bg = srv_cancel.clone();
+            let wav_c = Arc::clone(&wav);
+            let gate_open_c = Arc::clone(&gate_open);
+            let gate_notify_c = Arc::clone(&gate_notify);
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else { break };
+                    let wav_c = Arc::clone(&wav_c);
+                    let gate_open_c = Arc::clone(&gate_open_c);
+                    let gate_notify_c = Arc::clone(&gate_notify_c);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 { break; }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if let Some(rest) = path.strip_prefix("/api/t_") {
+                                let id_str = rest.split('?').next().unwrap_or("1");
+                                if id_str == "2" {
+                                    while !gate_open_c.load(Ordering::Acquire) {
+                                        gate_notify_c.notified().await;
+                                    }
+                                }
+                                let body = format!(r#"{{"url":"http://{addr}/media/{id_str}.wav"}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if path.starts_with("/media/") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                                    wav_c.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&wav_c).await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed client_id");
+            let sc = ScClient::new(db.clone()).expect("sc");
+            let engine = AudioEngine::new_headless_for_test(sc, db, rt.handle().clone(), 48_000);
+            engine.set_crossfade_ms(3_500);
+
+            let make_track = |id: u64| Track {
+                id,
+                title: format!("Sync {id}"),
+                artist: "Bông".into(),
+                duration_ms: 4_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: format!("https://soundcloud.com/bong/sync-{id}"),
+                transcodings: vec![Transcoding {
+                    url: format!("http://{addr}/api/t_{id}"),
+                    protocol: StreamProtocol::Progressive,
+                    mime_type: "audio/wav".into(),
+                    quality: "sq".into(),
+                    snipped: false,
+                    preset: None,
+                }],
+            };
+
+            // Gate track 2 BEFORE setting queue so prefetch/load waits while track 1 plays.
+            gate_open.store(false, Ordering::Release);
+            engine.set_queue_and_play(vec![make_track(1), make_track(2)], 0);
+
+            let mut t1_ready = false;
+            for _ in 0..80 {
+                let s = engine.snapshot();
+                if !s.is_buffering && s.active_voices == 1 && s.active_track.as_ref().map(|t| t.id) == Some(1) {
+                    t1_ready = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(t1_ready, "Track 1 failed to start");
+
+            // Press Next while Track 2 is gated: UI active_track AND queue_index MUST stay on Track 1!
+            engine.next();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let pre_commit = engine.snapshot();
+            assert_eq!(pre_commit.active_track.as_ref().map(|t| t.id), Some(1));
+            assert_eq!(
+                pre_commit.queue_index,
+                Some(0),
+                "queue_index must stay synced to Deck A until Deck B begins audible playback"
+            );
+            assert_eq!(pre_commit.loading_track.as_ref().map(|t| t.id), Some(2));
+            assert_eq!(pre_commit.active_voices, 1);
+
+            // Release Track 2 -> UI active_track + queue_index switch atomically as Track 2 enters
+            // audible playback while Track 1 smoothly fades out in background (active_voices == 2).
+            gate_open.store(true, Ordering::Release);
+            gate_notify.notify_waiters();
+            let mut saw_synced_overlap = false;
+            for _ in 0..100 {
+                let s = engine.snapshot();
+                if !s.is_buffering
+                    && s.active_track.as_ref().map(|t| t.id) == Some(2)
+                    && s.queue_index == Some(1)
+                    && s.is_crossfading
+                    && s.active_voices >= 2
+                {
+                    saw_synced_overlap = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                saw_synced_overlap,
+                "UI active_track/queue_index must advance at exact moment incoming overlaps outgoing"
+            );
+
+            // Wait briefly (< 3000ms) then press Prev -> symmetric backward manual switch crossfade back to Track 1!
+            engine.prev();
+            let mut saw_prev_overlap = false;
+            for _ in 0..100 {
+                let s = engine.snapshot();
+                if !s.is_buffering
+                    && s.active_track.as_ref().map(|t| t.id) == Some(1)
+                    && s.queue_index == Some(0)
+                    && s.is_crossfading
+                    && s.active_voices >= 2
+                {
+                    saw_prev_overlap = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            srv_cancel.cancel();
+            assert!(
+                saw_prev_overlap,
+                "Prev must trigger symmetric manual track-switch crossfade with UI sync"
+            );
+        });
+    }
+
+    #[test]
+    fn backward_seek_holds_deck_a_uninterrupted_and_crossfades_32ms() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()

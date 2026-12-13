@@ -2839,7 +2839,7 @@ fn decode_stream_loop(
         initial_src_rate,
         skip_ms,
     );
-    let ready_ms = if is_seek { 20usize } else { 40usize };
+    let ready_ms = if is_seek { 35usize } else { 40usize };
     let min_ready_samples = (((dst_sample_rate as usize) * ready_ms) / 1000)
         .saturating_mul(2)
         .clamp(2, PCM_RINGBUF_SAMPLES / 4);
