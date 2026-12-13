@@ -28,12 +28,13 @@ use crate::audio::mixer::{
 use crate::audio::resampler::StereoResampler;
 use crate::db::Db;
 use crate::models::Track;
-pub use crate::models::{CrossfadeStyle, RepeatMode};
+pub use crate::models::{CrossfadeStyle, MAX_CROSSFADE_MS, RepeatMode};
 use crate::sc_api::ScClient;
 
 const DEFAULT_CROSSFADE_MS: u32 = 3500;
-const MAX_CROSSFADE_MS: u32 = 12_000;
 const MANUAL_SWITCH_MAX_CROSSFADE_MS: u32 = 1_500;
+/// Cap Auto-Mix overlap to `<= 40%` of track duration so short tracks never trigger prematurely.
+const SHORT_TRACK_MAX_CROSSFADE_PCT: u64 = 40;
 const AUDIO_HOST_STACK_BYTES: usize = 256 * 1024;
 const PREFETCH_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const RAPID_SKIP_WINDOW: Duration = Duration::from_millis(600);
@@ -188,11 +189,35 @@ struct AutoMixParams {
     loudness_match: bool,
 }
 
+fn effective_transition_duration_ms(outgoing_duration_ms: u64, incoming_duration_ms: u64) -> u64 {
+    match (outgoing_duration_ms, incoming_duration_ms) {
+        (0, b) => b,
+        (a, 0) => a,
+        (a, b) => a.min(b),
+    }
+}
+
+fn max_crossfade_for_track_duration(track_duration_ms: u64) -> u32 {
+    if track_duration_ms == 0 {
+        MAX_CROSSFADE_MS
+    } else {
+        ((track_duration_ms * SHORT_TRACK_MAX_CROSSFADE_PCT) / 100)
+            .min(u64::from(MAX_CROSSFADE_MS)) as u32
+    }
+}
+
+/// Clamps Auto-Mix duration to `<= MAX_CROSSFADE_MS` (`20_000 ms`) and `<= 40%` of `track_duration_ms`
+/// so short tracks never trigger invalid or negative start points.
+fn clamp_crossfade_for_track_duration(user_crossfade_ms: u32, track_duration_ms: u64) -> u32 {
+    user_crossfade_ms.min(max_crossfade_for_track_duration(track_duration_ms))
+}
+
 fn compute_automix_params(
     kind: TransitionKind,
     is_rapid_skip: bool,
     user_crossfade_ms: u32,
     style: CrossfadeStyle,
+    track_duration_ms: u64,
 ) -> AutoMixParams {
     match kind {
         TransitionKind::Seek => AutoMixParams {
@@ -201,15 +226,18 @@ fn compute_automix_params(
             loudness_match: false,
         },
         TransitionKind::AutoAdvance => {
-            if user_crossfade_ms == 0 {
+            let max_for_track = max_crossfade_for_track_duration(track_duration_ms);
+            let capped = user_crossfade_ms.min(max_for_track);
+            if capped == 0 {
                 AutoMixParams {
                     crossfade_ms: 0,
                     style: CrossfadeStyle::Smooth,
                     loudness_match: false,
                 }
             } else {
+                let min_floor = MICRO_RAMP_MS.min(max_for_track);
                 AutoMixParams {
-                    crossfade_ms: user_crossfade_ms.clamp(MICRO_RAMP_MS, MAX_CROSSFADE_MS),
+                    crossfade_ms: capped.max(min_floor),
                     style,
                     loudness_match: false,
                 }
@@ -1381,7 +1409,7 @@ impl AudioEngine {
         let _ = self.inner.db_tx.send(DbWriteCmd::SetCrossfadeMs(clamped));
     }
 
-    /// Sets and persists the active [`CrossfadeStyle`] (`Linear`, `Smooth`, or `BassSwap`).
+    /// Sets and persists the active [`CrossfadeStyle`] (`AutoDj`, `Smooth`, or `Linear`).
     pub fn set_crossfade_style(&self, style: CrossfadeStyle) {
         if let Ok(mut st) = self.inner.state.lock() {
             st.snapshot.crossfade_style = style;
@@ -1519,7 +1547,7 @@ impl AudioEngine {
                     queue: Arc::from([]),
                     queue_index: None,
                     crossfade_ms: DEFAULT_CROSSFADE_MS,
-                    crossfade_style: CrossfadeStyle::Smooth,
+                    crossfade_style: CrossfadeStyle::default(),
                     repeat_mode: RepeatMode::Off,
                     shuffle_enabled: false,
                     volume: 1.0,
@@ -1795,6 +1823,7 @@ impl AudioEngine {
                     st.snapshot.queue_index = Some(q_idx);
                 }
             }
+            let prev_duration_ms = st.snapshot.duration_ms;
             st.snapshot.duration_ms = track.duration_ms;
             if !is_seek {
                 st.snapshot.position_ms = trimmed_pos_ms;
@@ -1805,6 +1834,7 @@ impl AudioEngine {
                 is_rapid_skip,
                 st.snapshot.crossfade_ms,
                 st.snapshot.crossfade_style,
+                effective_transition_duration_ms(prev_duration_ms, track.duration_ms),
             );
             let active_now = !st.desired_paused;
             if active_now {
@@ -2548,6 +2578,7 @@ fn try_trigger_prefetched_transition(
             is_rapid_skip,
             st.snapshot.crossfade_ms,
             st.snapshot.crossfade_style,
+            effective_transition_duration_ms(st.snapshot.duration_ms, target_track.duration_ms),
         );
         let voice_rate = if voice.sample_rate > 0 {
             voice.sample_rate
@@ -2697,13 +2728,19 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
                     .map(|t| (next_idx, t))
             });
 
+            let next_duration_ms = next_entry.as_ref().map_or(0, |(_, t)| t.duration_ms);
+            let effective_crossfade_ms = clamp_crossfade_for_track_duration(
+                crossfade_ms,
+                effective_transition_duration_ms(duration_ms, next_duration_ms),
+            );
+
             let active_voice_finished = tel_gen == cur_gen
                 && active_voices == 0
                 && !st.snapshot.is_buffering
                 && tel_eof;
 
             // Decoded tail covers metadata-vs-decoded duration drift: once the decoder hit EOF,
-            // start the overlap when only `crossfade_ms` of real audio remains.
+            // start the overlap when only `effective_crossfade_ms` of real audio remains.
             let tail_ms_plus1 = inner
                 .telemetry
                 .active_voice_tail_ms_plus1
@@ -2712,20 +2749,23 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
                 && tel_gen == cur_gen
                 && active_voices > 0
                 && pos_ms > 0
-                && tail_ms_plus1 - 1 <= u64::from(crossfade_ms);
+                && tail_ms_plus1 - 1 <= u64::from(effective_crossfade_ms);
             let crossfade_window_hit = decoded_tail_hit
                 || (duration_ms > 0
                     && tel_gen == cur_gen
                     && active_voices > 0
                     && pos_ms > 0
-                    && remaining_ms <= u64::from(crossfade_ms));
+                    && remaining_ms <= u64::from(effective_crossfade_ms));
 
-            let near_eof = crossfade_ms > 0
+            let outro_lead_ms = u64::from(effective_crossfade_ms)
+                .saturating_add(12_000)
+                .min(duration_ms / 2);
+            let near_eof = effective_crossfade_ms > 0
                 && duration_ms > 0
                 && tel_gen == cur_gen
                 && active_voices > 0
                 && pos_ms > 1_000
-                && remaining_ms <= u64::from(crossfade_ms).saturating_add(12_000);
+                && remaining_ms <= outro_lead_ms;
             let outro_silence_hit = if near_eof && active_rms < OUTRO_SILENCE_THRESHOLD_LINEAR {
                 let started = st.outro_silence_started_at.get_or_insert_with(Instant::now);
                 started.elapsed() >= OUTRO_SILENCE_HOLD
@@ -4012,9 +4052,11 @@ mod tests {
 
     #[test]
     fn automix_params_respect_user_duration_and_style_on_auto_and_manual() {
+        let long_track_ms = 180_000;
+
         // 1. Disabled Auto-Mix (0ms) -> 0ms instant cut (mixer enforces 20ms anti-click internally)
         for kind in [TransitionKind::AutoAdvance, TransitionKind::ManualSwitch] {
-            let p0 = compute_automix_params(kind, false, 0, CrossfadeStyle::BassSwap);
+            let p0 = compute_automix_params(kind, false, 0, CrossfadeStyle::AutoDj, long_track_ms);
             assert_eq!(p0.crossfade_ms, 0);
             assert_eq!(p0.style, CrossfadeStyle::Smooth);
             assert!(!p0.loudness_match);
@@ -4024,27 +4066,69 @@ mod tests {
             true,
             0,
             CrossfadeStyle::Linear,
+            long_track_ms,
         );
         assert_eq!(prapid0.crossfade_ms, 0);
 
-        // 2. AutoAdvance honors full user duration (up to 12_000ms, e.g. 9_000ms) and all 3 styles.
+        // 2. AutoAdvance honors full user duration up to 20_000ms on normal tracks and all 3 styles.
+        assert_eq!(MAX_CROSSFADE_MS, 20_000);
         for style in [
-            CrossfadeStyle::Linear,
+            CrossfadeStyle::AutoDj,
             CrossfadeStyle::Smooth,
-            CrossfadeStyle::BassSwap,
+            CrossfadeStyle::Linear,
         ] {
-            for user_ms in [500, 800, 3_500, 9_000, 12_000] {
-                let p = compute_automix_params(TransitionKind::AutoAdvance, false, user_ms, style);
+            for user_ms in [500, 800, 3_500, 9_000, 12_000, 16_000, 20_000] {
+                let p = compute_automix_params(
+                    TransitionKind::AutoAdvance,
+                    false,
+                    user_ms,
+                    style,
+                    long_track_ms,
+                );
                 assert_eq!(p.crossfade_ms, user_ms, "AutoAdvance must honor {user_ms}ms");
                 assert_eq!(p.style, style, "AutoAdvance must honor {style:?}");
                 assert!(!p.loudness_match);
             }
-            let p_cap = compute_automix_params(TransitionKind::AutoAdvance, false, 20_000, style);
+            let p_cap = compute_automix_params(
+                TransitionKind::AutoAdvance,
+                false,
+                25_000,
+                style,
+                long_track_ms,
+            );
             assert_eq!(p_cap.crossfade_ms, MAX_CROSSFADE_MS);
             assert_eq!(p_cap.style, style);
 
-            // ManualSwitch (Next / Prev / Click / Prev restart to 00:00) caps at 1_500ms while
-            // honoring shorter durations (e.g. 800ms) and the selected CrossfadeStyle.
+            // Short-track overlap cap (<= 40% of track duration): never triggers premature/negative start.
+            let p_30s = compute_automix_params(
+                TransitionKind::AutoAdvance,
+                false,
+                20_000,
+                style,
+                30_000,
+            );
+            assert_eq!(p_30s.crossfade_ms, 12_000, "30s track caps 20s Auto-Mix at 40% (12s)");
+
+            let p_10s = compute_automix_params(
+                TransitionKind::AutoAdvance,
+                false,
+                20_000,
+                style,
+                10_000,
+            );
+            assert_eq!(p_10s.crossfade_ms, 4_000, "10s track caps 20s Auto-Mix at 40% (4s)");
+
+            let p_asym = compute_automix_params(
+                TransitionKind::AutoAdvance,
+                false,
+                20_000,
+                style,
+                effective_transition_duration_ms(180_000, 10_000),
+            );
+            assert_eq!(p_asym.crossfade_ms, 4_000, "asymmetric short incoming caps at 40%");
+
+            // ManualSwitch (Next / Prev / Click / Prev restart to 00:00) preserves 1_500ms cap.
+            assert_eq!(MANUAL_SWITCH_MAX_CROSSFADE_MS, 1_500);
             for (user_ms, expected_ms) in [
                 (500, 500),
                 (800, 800),
@@ -4054,7 +4138,13 @@ mod tests {
                 (12_000, MANUAL_SWITCH_MAX_CROSSFADE_MS),
                 (20_000, MANUAL_SWITCH_MAX_CROSSFADE_MS),
             ] {
-                let p = compute_automix_params(TransitionKind::ManualSwitch, false, user_ms, style);
+                let p = compute_automix_params(
+                    TransitionKind::ManualSwitch,
+                    false,
+                    user_ms,
+                    style,
+                    long_track_ms,
+                );
                 assert_eq!(
                     p.crossfade_ms, expected_ms,
                     "ManualSwitch with user_ms={user_ms} must resolve to {expected_ms}ms"
@@ -4068,8 +4158,9 @@ mod tests {
         let prapid = compute_automix_params(
             TransitionKind::ManualSwitch,
             true,
-            9_000,
-            CrossfadeStyle::BassSwap,
+            20_000,
+            CrossfadeStyle::AutoDj,
+            long_track_ms,
         );
         assert_eq!(prapid.crossfade_ms, RAPID_SKIP_CROSSFADE_MS);
         assert_eq!(prapid.style, CrossfadeStyle::Smooth);
@@ -4079,21 +4170,24 @@ mod tests {
             true,
             100,
             CrossfadeStyle::Linear,
+            long_track_ms,
         );
         assert_eq!(prapid_short.crossfade_ms, 100);
         assert_eq!(prapid_short.style, CrossfadeStyle::Smooth);
 
-        // 4. Bidirectional Seek -> 200ms Smooth crossfade, no loudness match
+        // 4. Bidirectional Seek -> 200ms Smooth crossfade, Pause fade preserved at 25ms.
         let pseek = compute_automix_params(
             TransitionKind::Seek,
             false,
-            9_000,
-            CrossfadeStyle::BassSwap,
+            20_000,
+            CrossfadeStyle::AutoDj,
+            long_track_ms,
         );
         assert_eq!(pseek.crossfade_ms, SEEK_CROSSFADE_MS);
         assert_eq!(pseek.crossfade_ms, 200);
         assert_eq!(pseek.style, CrossfadeStyle::Smooth);
         assert!(!pseek.loudness_match);
+        assert_eq!(PAUSE_FADE_MS, 25);
     }
 
     #[test]
@@ -4168,9 +4262,9 @@ mod tests {
                 .expect("seed client_id");
             let sc = ScClient::new(db.clone()).expect("sc");
             let engine = AudioEngine::new_headless_for_test(sc, db, rt.handle().clone(), 48_000);
-            // Configure 1,200 ms + BassSwap (> 400 ms old manual override) to verify full duration is honored.
+            // Configure 1,200 ms + AutoDj (> 400 ms old manual override) to verify full duration is honored.
             engine.set_crossfade_ms(1_200);
-            engine.set_crossfade_style(CrossfadeStyle::BassSwap);
+            engine.set_crossfade_style(CrossfadeStyle::AutoDj);
 
             let make_track = |id: u64| Track {
                 id,

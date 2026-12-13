@@ -1,5 +1,5 @@
 use bong::audio::{AudioState, ProcessMemoryMb};
-use bong::models::CrossfadeStyle;
+use bong::models::{CrossfadeStyle, MAX_CROSSFADE_MS};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect, RichText, Sense,
     Stroke, StrokeKind, pos2, vec2,
@@ -1111,29 +1111,35 @@ fn render_audio_column(
                     .color(theme.on_surface),
             );
             ui.label(
-                RichText::new("Thời lượng chồng âm giữa hai bài hát (0 - 8000 ms).")
+                RichText::new("Thời lượng chồng âm giữa hai bài hát (0 - 20s).")
                     .font(theme.regular(12.0))
                     .color(theme.on_surface_variant),
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let mut xfade_f = state.crossfade_ms.min(8_000) as f32;
+                let mut display_ms = state.crossfade_ms.min(MAX_CROSSFADE_MS);
+                let mut xfade_f = display_ms as f32;
                 let slider_w = (ui.available_width() - 78.0).clamp(110.0, 260.0);
                 if paint_slim_slider(
                     ui,
                     Id::new("bong_settings_xfade_slider"),
                     &mut xfade_f,
-                    0.0..=8000.0,
+                    0.0..=(MAX_CROSSFADE_MS as f32),
                     slider_w,
                     theme,
                 )
                 .changed()
                 {
-                    actions.set_crossfade_ms = Some(xfade_f.round() as u32);
+                    let snapped = ((xfade_f / 100.0).round() as u32)
+                        .saturating_mul(100)
+                        .min(MAX_CROSSFADE_MS);
+                    display_ms = snapped;
+                    actions.set_crossfade_ms = Some(snapped);
                 }
+                let display_text = format_crossfade_ms(display_ms);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!("{} ms", xfade_f.round() as u32))
+                        RichText::new(display_text)
                             .font(theme.mono(12.5))
                             .color(theme.primary),
                     );
@@ -1155,9 +1161,9 @@ fn render_audio_column(
             ui.add_space(6.0);
 
             let styles = [
+                (CrossfadeStyle::AutoDj, "Auto DJ", "LR4 230 Hz"),
+                (CrossfadeStyle::Smooth, "Smooth", "S-Curve êm"),
                 (CrossfadeStyle::Linear, "Linear", "Tuyến tính"),
-                (CrossfadeStyle::Smooth, "Smooth", "Cos/Sin êm"),
-                (CrossfadeStyle::BassSwap, "BassSwap", "DJ LR4 230 Hz"),
             ];
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
@@ -1263,6 +1269,14 @@ fn render_audio_column(
             }
         });
     });
+}
+
+fn format_crossfade_ms(ms: u32) -> String {
+    if ms < 1_000 {
+        format!("{ms} ms")
+    } else {
+        format!("{:.1}s", (ms as f32) / 1_000.0)
+    }
 }
 
 fn render_system_column(
@@ -1379,8 +1393,8 @@ mod tests {
             loading_track: None,
             queue: Vec::new().into(),
             queue_index: None,
-            crossfade_ms: 2500,
-            crossfade_style: CrossfadeStyle::Smooth,
+            crossfade_ms: 20_000,
+            crossfade_style: CrossfadeStyle::AutoDj,
             repeat_mode: bong::models::RepeatMode::Off,
             shuffle_enabled: false,
             volume: 0.8,
@@ -1428,6 +1442,15 @@ mod tests {
             egui::Shape::Text(t) => t.galley.job.text.contains("Hệ giao diện"),
             _ => false,
         }));
+        for expected in ["Auto DJ", "Smooth", "S-Curve êm", "Linear", "Tuyến tính", "20.0s"] {
+            assert!(
+                out.shapes.iter().any(|cs| match &cs.shape {
+                    egui::Shape::Text(t) => t.galley.job.text.contains(expected),
+                    _ => false,
+                }),
+                "settings audio section must render '{expected}'"
+            );
+        }
         assert!(!out.shapes.iter().any(|cs| match &cs.shape {
             egui::Shape::Text(t) => t.galley.job.text.contains("Plus Jakarta Sans")
                 || t.galley.job.text.contains("Font 4-weight"),

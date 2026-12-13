@@ -114,29 +114,35 @@ pub struct StreamInfo {
     pub is_preview: bool,
 }
 
+/// Maximum Auto-Mix crossfade duration in milliseconds (`20s`).
+pub const MAX_CROSSFADE_MS: u32 = 20_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CrossfadeStyle {
-    Linear,
     #[default]
+    #[serde(alias = "bass_swap")]
+    AutoDj,
     Smooth,
-    BassSwap,
+    Linear,
 }
 
 impl CrossfadeStyle {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Linear => "linear",
+            Self::AutoDj => "auto_dj",
             Self::Smooth => "smooth",
-            Self::BassSwap => "bass_swap",
+            Self::Linear => "linear",
         }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "linear" => Some(Self::Linear),
+            "auto_dj" | "autodj" | "auto-dj" | "bass_swap" | "bassswap" | "bass-swap" => {
+                Some(Self::AutoDj)
+            }
             "smooth" => Some(Self::Smooth),
-            "bass_swap" | "bassswap" | "bass-swap" => Some(Self::BassSwap),
+            "linear" => Some(Self::Linear),
             _ => None,
         }
     }

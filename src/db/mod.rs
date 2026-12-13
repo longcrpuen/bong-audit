@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::models::{
-    CrossfadeStyle, LocalPlaylistSummary, PlayHistoryEntry, RepeatMode, Track, Transcoding,
+    CrossfadeStyle, LocalPlaylistSummary, MAX_CROSSFADE_MS, PlayHistoryEntry, RepeatMode, Track,
+    Transcoding,
 };
 
 const DEFAULT_CROSSFADE_MS: u32 = 3500;
@@ -567,6 +568,7 @@ impl Db {
         match self.get_setting(KEY_CROSSFADE_MS)? {
             Some(value) => value
                 .parse::<u32>()
+                .map(|ms| ms.min(MAX_CROSSFADE_MS))
                 .map_err(|_| DbError::InvalidSetting {
                     key: KEY_CROSSFADE_MS.to_string(),
                     value,
@@ -576,7 +578,8 @@ impl Db {
     }
 
     pub fn set_crossfade_ms(&self, ms: u32) -> Result<(), DbError> {
-        self.set_setting(KEY_CROSSFADE_MS, &ms.to_string())
+        let clamped = ms.min(MAX_CROSSFADE_MS);
+        self.set_setting(KEY_CROSSFADE_MS, &clamped.to_string())
     }
 
     pub fn get_volume(&self) -> Result<f32, DbError> {
@@ -634,7 +637,7 @@ impl Db {
                 key: KEY_CROSSFADE_STYLE.to_string(),
                 value,
             }),
-            None => Ok(CrossfadeStyle::Smooth),
+            None => Ok(CrossfadeStyle::default()),
         }
     }
 
@@ -1041,6 +1044,12 @@ mod tests {
 
         db.set_crossfade_ms(4000).unwrap();
         assert_eq!(db.get_crossfade_ms().unwrap(), 4000);
+        db.set_crossfade_ms(20_000).unwrap();
+        assert_eq!(db.get_crossfade_ms().unwrap(), 20_000);
+        db.set_crossfade_ms(25_000).unwrap();
+        assert_eq!(db.get_crossfade_ms().unwrap(), MAX_CROSSFADE_MS);
+        db.set_setting("crossfade_ms", "30000").unwrap();
+        assert_eq!(db.get_crossfade_ms().unwrap(), MAX_CROSSFADE_MS);
 
         db.set_volume(0.65).unwrap();
         assert!((db.get_volume().unwrap() - 0.65).abs() < f32::EPSILON);
@@ -1079,18 +1088,22 @@ mod tests {
     #[test]
     fn settings_crossfade_style_repeat_and_shuffle_roundtrip() {
         let db = Db::open_in_memory().unwrap();
-        assert_eq!(db.get_crossfade_style().unwrap(), CrossfadeStyle::Smooth);
+        assert_eq!(db.get_crossfade_style().unwrap(), CrossfadeStyle::AutoDj);
         assert_eq!(db.get_repeat_mode().unwrap(), RepeatMode::Off);
         assert!(!db.get_shuffle_enabled().unwrap());
 
         for style in [
             CrossfadeStyle::Linear,
-            CrossfadeStyle::BassSwap,
+            CrossfadeStyle::AutoDj,
             CrossfadeStyle::Smooth,
         ] {
             db.set_crossfade_style(style).unwrap();
             assert_eq!(db.get_crossfade_style().unwrap(), style);
         }
+
+        // Backwards-compatible legacy value deserialization.
+        db.set_setting("crossfade_style", "bass_swap").unwrap();
+        assert_eq!(db.get_crossfade_style().unwrap(), CrossfadeStyle::AutoDj);
 
         for mode in [RepeatMode::All, RepeatMode::One, RepeatMode::Off] {
             db.set_repeat_mode(mode).unwrap();

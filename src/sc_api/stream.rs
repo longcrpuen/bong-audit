@@ -33,11 +33,12 @@ pub fn is_encrypted_transcoding(t: &Transcoding) -> bool {
 /// 0. `aac_160k` (160 kbps AAC-LC HLS) or HQ AAC-LC
 /// 1. `mp3` (128 kbps progressive before HLS)
 /// 2. `opus_0_0` (64 kbps Ogg/Opus HLS)
-/// 3. Other AAC-LC (excluding `aac_96k` & HE-AAC)
+/// 3. Other `audio/mp4` AAC-LC (excluding `aac_96k`, ABR, & HE-AAC)
 /// 4. fMP4 Opus
 /// 5. `aac_96k`
-/// 6. HE-AAC (`mp4a.40.5` / `mp4a.40.29`) — last-resort only
-/// 7. Other / encrypted formats
+/// 6. `abr_sq` / `audio/mpegurl` adaptive playlists
+/// 7. HE-AAC (`mp4a.40.5` / `mp4a.40.29`) — last-resort only
+/// 8. Other / encrypted formats
 pub fn rank_transcodings(transcodings: &[Transcoding]) -> Vec<&Transcoding> {
     let mut ranked: Vec<&Transcoding> = transcodings.iter().collect();
     ranked.sort_by_key(|t| transcoding_rank(t));
@@ -47,14 +48,23 @@ pub fn rank_transcodings(transcodings: &[Transcoding]) -> Vec<&Transcoding> {
 fn transcoding_rank(t: &Transcoding) -> (u8, u8, u8, u8) {
     let snipped_rank = u8::from(t.snipped);
     let mime = t.mime_type.to_ascii_lowercase();
-    let is_mpeg = mime.contains("mpeg") || mime.contains("mp3");
-    let is_aac_lc = (mime.contains("mp4a") || mime.contains("aac") || mime.contains("mp4"))
+    let is_mpegurl = mime.contains("mpegurl") || mime.contains("m3u8");
+    let is_mpeg = !is_mpegurl && (mime.contains("mpeg") || mime.contains("mp3"));
+    let is_abr = t
+        .preset
+        .as_deref()
+        .is_some_and(|p| p.to_ascii_lowercase().starts_with("abr"));
+    let is_aac_lc = !is_mpegurl
+        && !is_abr
+        && (mime.contains("mp4a") || mime.contains("aac") || mime.contains("mp4"))
         && !mime.contains("opus")
         && !is_he_aac_candidate(&t.mime_type, t.preset.as_deref());
 
     let format_rank = if is_encrypted_transcoding(t) {
-        7
+        8
     } else if is_he_aac_candidate(&t.mime_type, t.preset.as_deref()) {
+        7
+    } else if is_abr || is_mpegurl {
         6
     } else if let Some(preset) = t.preset.as_deref() {
         let p = preset.to_ascii_lowercase();
@@ -75,7 +85,7 @@ fn transcoding_rank(t: &Transcoding) -> (u8, u8, u8, u8) {
         } else if mime.contains("opus") {
             4
         } else {
-            7
+            8
         }
     } else if is_aac_lc && t.quality.eq_ignore_ascii_case("hq") {
         0
@@ -88,7 +98,7 @@ fn transcoding_rank(t: &Transcoding) -> (u8, u8, u8, u8) {
     } else if mime.contains("opus") {
         4
     } else {
-        7
+        8
     };
 
     let quality_rank = match t.quality.to_ascii_lowercase().as_str() {
@@ -312,6 +322,54 @@ mod tests {
         assert_eq!(ranked[2], aac_lc);
         assert_eq!(ranked[3], fmp4_opus);
         assert_eq!(ranked[4], he_aac);
+    }
+
+    #[test]
+    fn ranks_aac_160k_and_audio_mp4_strictly_ahead_of_abr_sq_and_none_mpegurl() {
+        let abr_sq = mk(
+            StreamProtocol::Hls,
+            "audio/mpegurl",
+            "sq",
+            Some("abr_sq"),
+            false,
+        );
+        let none_preset_mpegurl = mk(StreamProtocol::Hls, "audio/mpegurl", "sq", None, false);
+        let literal_none_mpegurl = mk(
+            StreamProtocol::Hls,
+            "audio/mpegurl",
+            "hq",
+            Some("none"),
+            false,
+        );
+        let plain_mp4 = mk(
+            StreamProtocol::Hls,
+            r#"audio/mp4; codecs="mp4a.40.2""#,
+            "sq",
+            None,
+            false,
+        );
+        let aac_160 = mk(
+            StreamProtocol::Hls,
+            r#"audio/mp4; codecs="mp4a.40.2""#,
+            "sq",
+            Some("aac_160k"),
+            false,
+        );
+
+        let input = vec![
+            abr_sq.clone(),
+            none_preset_mpegurl.clone(),
+            literal_none_mpegurl.clone(),
+            plain_mp4.clone(),
+            aac_160.clone(),
+        ];
+
+        let ranked: Vec<Transcoding> = rank_transcodings(&input).into_iter().cloned().collect();
+        assert_eq!(ranked[0], aac_160);
+        assert_eq!(ranked[1], plain_mp4);
+        assert!(ranked[2..].contains(&abr_sq));
+        assert!(ranked[2..].contains(&none_preset_mpegurl));
+        assert!(ranked[2..].contains(&literal_none_mpegurl));
     }
 
     #[test]
