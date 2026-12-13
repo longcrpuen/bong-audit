@@ -16,11 +16,13 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BOX,
     D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_ALWAYS,
     D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_CULL_NONE, D3D11_FILL_SOLID,
-    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_INPUT_ELEMENT_DESC,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_FLOAT32_MAX,
+    D3D11_INPUT_ELEMENT_DESC,
     D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT, D3D11_QUERY_DESC, D3D11_QUERY_TIMESTAMP,
     D3D11_QUERY_TIMESTAMP_DISJOINT, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
-    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
+    D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+    D3D11_SHADER_RESOURCE_VIEW_DESC,
     D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_SRV,
     D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
     D3D11_VIEWPORT, D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
@@ -2359,10 +2361,11 @@ impl D3d11Renderer {
             }
         }
 
+        let gen_mips = should_generate_mipmaps(delta, width_u32, height_u32, nearest);
         let tex_desc = D3D11_TEXTURE2D_DESC {
             Width: width_u32,
             Height: height_u32,
-            MipLevels: 1,
+            MipLevels: if gen_mips { 0 } else { 1 },
             ArraySize: 1,
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
             SampleDesc: DXGI_SAMPLE_DESC {
@@ -2370,36 +2373,62 @@ impl D3d11Renderer {
                 Quality: 0,
             },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            BindFlags: if gen_mips {
+                (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32
+            } else {
+                D3D11_BIND_SHADER_RESOURCE.0 as u32
+            },
             CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        let init_data = D3D11_SUBRESOURCE_DATA {
-            pSysMem: self.scratch_rgba.as_ptr().cast(),
-            SysMemPitch: row_pitch,
-            SysMemSlicePitch: 0,
+            MiscFlags: if gen_mips {
+                D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32
+            } else {
+                0
+            },
         };
 
         let mut texture: Option<ID3D11Texture2D> = None;
         let mut srv: Option<ID3D11ShaderResourceView> = None;
         // SAFETY: Initial texture data matches `Width * Height * 4` bytes with exact `SysMemPitch`.
         unsafe {
-            self.device
-                .CreateTexture2D(&tex_desc, Some(&init_data), Some(&mut texture))?;
-            let texture_obj = texture.ok_or(D3d11Error::EmptySwapChain)?;
+            let texture_obj = if gen_mips {
+                self.device
+                    .CreateTexture2D(&tex_desc, None, Some(&mut texture))?;
+                let tex = texture.ok_or(D3d11Error::EmptySwapChain)?;
+                self.context.UpdateSubresource(
+                    &tex,
+                    0,
+                    None,
+                    self.scratch_rgba.as_ptr().cast(),
+                    row_pitch,
+                    0,
+                );
+                tex
+            } else {
+                let init_data = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: self.scratch_rgba.as_ptr().cast(),
+                    SysMemPitch: row_pitch,
+                    SysMemSlicePitch: 0,
+                };
+                self.device
+                    .CreateTexture2D(&tex_desc, Some(&init_data), Some(&mut texture))?;
+                texture.ok_or(D3d11Error::EmptySwapChain)?
+            };
             let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
                 ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
                     Texture2D: D3D11_TEX2D_SRV {
                         MostDetailedMip: 0,
-                        MipLevels: 1,
+                        MipLevels: if gen_mips { u32::MAX } else { 1 },
                     },
                 },
             };
             self.device
                 .CreateShaderResourceView(&texture_obj, Some(&srv_desc), Some(&mut srv))?;
             let srv_obj = srv.ok_or(D3d11Error::EmptySwapChain)?;
+            if gen_mips {
+                self.context.GenerateMips(&srv_obj);
+            }
             self.textures.insert(
                 id,
                 D3d11Texture {
@@ -2414,6 +2443,19 @@ impl D3d11Renderer {
 
         Ok(())
     }
+}
+
+fn should_generate_mipmaps(
+    delta: &egui::epaint::ImageDelta,
+    w: u32,
+    h: u32,
+    nearest: bool,
+) -> bool {
+    delta.pos.is_none()
+        && matches!(delta.image, egui::ImageData::Color(_))
+        && w >= 128
+        && h >= 128
+        && !nearest
 }
 
 unsafe fn create_dynamic_cb(
@@ -2526,7 +2568,7 @@ unsafe fn create_sampler(
         ComparisonFunc: D3D11_COMPARISON_ALWAYS,
         BorderColor: [0.0; 4],
         MinLOD: 0.0,
-        MaxLOD: f32::MAX,
+        MaxLOD: D3D11_FLOAT32_MAX,
     };
     let mut sampler: Option<ID3D11SamplerState> = None;
     unsafe {
@@ -3547,6 +3589,120 @@ mod tests {
                 drop(renderer);
                 let _ = DestroyWindow(hwnd);
             }
+        }
+    }
+
+    #[test]
+    fn should_generate_mipmaps_predicate_filters_album_art_only() {
+        let color_full = |w: usize, h: usize| {
+            egui::epaint::ImageDelta::full(
+                egui::ImageData::Color(std::sync::Arc::new(egui::ColorImage::new(
+                    [w, h],
+                    egui::Color32::WHITE,
+                ))),
+                egui::TextureOptions::LINEAR,
+            )
+        };
+        let color_partial = egui::epaint::ImageDelta::partial(
+            [0, 0],
+            egui::ImageData::Color(std::sync::Arc::new(egui::ColorImage::new(
+                [128, 128],
+                egui::Color32::WHITE,
+            ))),
+            egui::TextureOptions::LINEAR,
+        );
+        let font_full = egui::epaint::ImageDelta::full(
+            egui::ImageData::Font(egui::FontImage::new([256, 256])),
+            egui::TextureOptions::LINEAR,
+        );
+
+        assert!(should_generate_mipmaps(&color_full(128, 128), 128, 128, false));
+        assert!(should_generate_mipmaps(&color_full(500, 500), 500, 500, false));
+        assert!(!should_generate_mipmaps(&color_full(128, 128), 128, 128, true));
+        assert!(!should_generate_mipmaps(&color_full(127, 128), 127, 128, false));
+        assert!(!should_generate_mipmaps(&color_full(128, 127), 128, 127, false));
+        assert!(!should_generate_mipmaps(&color_full(64, 64), 64, 64, false));
+        assert!(!should_generate_mipmaps(&color_partial, 128, 128, false));
+        assert!(!should_generate_mipmaps(&font_full, 256, 256, false));
+    }
+
+    #[test]
+    fn d3d11_device_generates_hardware_mipmaps_for_128x128_texture() {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+        unsafe {
+            let mut device: Option<ID3D11Device> = None;
+            let mut context: Option<ID3D11DeviceContext> = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_SINGLETHREADED,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .expect("WARP D3D11 device");
+            let dev = device.expect("device instance");
+            let ctx = context.expect("immediate context");
+
+            let tex_desc = D3D11_TEXTURE2D_DESC {
+                Width: 128,
+                Height: 128,
+                MipLevels: 0,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            dev.CreateTexture2D(&tex_desc, None, Some(&mut tex))
+                .expect("CreateTexture2D with MipLevels=0 and GENERATE_MIPS");
+            let tex = tex.expect("mipmapped texture");
+
+            let mut actual_tex_desc = D3D11_TEXTURE2D_DESC::default();
+            tex.GetDesc(&mut actual_tex_desc);
+            assert_eq!(actual_tex_desc.MipLevels, 8, "128x128 full mip chain has 8 levels");
+
+            let rgba = vec![0x80u8; 128 * 128 * 4];
+            ctx.UpdateSubresource(&tex, 0, None, rgba.as_ptr().cast(), 128 * 4, 0);
+
+            let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: u32::MAX,
+                    },
+                },
+            };
+            let mut srv: Option<ID3D11ShaderResourceView> = None;
+            dev.CreateShaderResourceView(&tex, Some(&srv_desc), Some(&mut srv))
+                .expect("CreateShaderResourceView with MipLevels=u32::MAX");
+            let srv = srv.expect("mipmapped SRV");
+
+            let mut actual_srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC::default();
+            srv.GetDesc(&mut actual_srv_desc);
+            assert_eq!(actual_srv_desc.Anonymous.Texture2D.MostDetailedMip, 0);
+            assert_eq!(actual_srv_desc.Anonymous.Texture2D.MipLevels, 8);
+
+            ctx.GenerateMips(&srv);
+
+            let sampler = create_sampler(&dev, D3D11_FILTER_MIN_MAG_MIP_LINEAR)
+                .expect("trilinear mip sampler");
+            let mut samp_desc = D3D11_SAMPLER_DESC::default();
+            sampler.GetDesc(&mut samp_desc);
+            assert_eq!(samp_desc.Filter, D3D11_FILTER_MIN_MAG_MIP_LINEAR);
+            assert_eq!(samp_desc.MinLOD, 0.0);
+            assert_eq!(samp_desc.MaxLOD, D3D11_FLOAT32_MAX);
         }
     }
 }

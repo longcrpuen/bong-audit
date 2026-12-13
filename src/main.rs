@@ -104,13 +104,15 @@ pub(crate) fn compute_is_hidden(
     window_occluded: bool,
     is_minimized: bool,
     is_visible: bool,
+    zero_sized: bool,
 ) -> bool {
-    window_occluded || is_minimized || !is_visible
+    window_occluded || is_minimized || !is_visible || zero_sized
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VisibilityGate {
     pub window_occluded: bool,
+    pub zero_sized: bool,
     pub is_hidden: bool,
 }
 
@@ -120,9 +122,11 @@ impl VisibilityGate {
         window_occluded: bool,
         is_minimized: bool,
         is_visible: bool,
+        zero_sized: bool,
     ) -> VisibilityTransition {
         self.window_occluded = window_occluded;
-        let now_hidden = compute_is_hidden(window_occluded, is_minimized, is_visible);
+        self.zero_sized = zero_sized;
+        let now_hidden = compute_is_hidden(window_occluded, is_minimized, is_visible, zero_sized);
         let prev = self.is_hidden;
         self.is_hidden = now_hidden;
         match (prev, now_hidden) {
@@ -134,9 +138,19 @@ impl VisibilityGate {
     }
 
     fn sync_window(&mut self, window: &Window) -> VisibilityTransition {
+        let size = window.inner_size();
+        self.sync_window_with_size(window, (size.width, size.height))
+    }
+
+    fn sync_window_with_size(
+        &mut self,
+        window: &Window,
+        size: (u32, u32),
+    ) -> VisibilityTransition {
         let minimized = window.is_minimized().unwrap_or(false);
         let visible = window.is_visible().unwrap_or(true);
-        self.update(self.window_occluded, minimized, visible)
+        let zero_sized = size.0 == 0 || size.1 == 0;
+        self.update(self.window_occluded, minimized, visible, zero_sized)
     }
 }
 
@@ -183,12 +197,13 @@ fn select_pace_mode(
     active_ui: bool,
     playing_or_ambient: bool,
     had_kawarp: bool,
+    window_focused: bool,
 ) -> PaceMode {
     if scroll_active {
         PaceMode::Scroll
     } else if active_ui {
         PaceMode::Ui
-    } else if playing_or_ambient && had_kawarp {
+    } else if playing_or_ambient && had_kawarp && window_focused {
         PaceMode::Shader
     } else if playing_or_ambient {
         PaceMode::Seekbar
@@ -390,12 +405,47 @@ struct BongShellApp {
     next_repaint_at: Option<Instant>,
     trimmed_for_idle: bool,
     vis_gate: VisibilityGate,
+    window_focused: bool,
     pending_resize: Option<(u32, u32)>,
     force_immediate_redraw: bool,
     pacer: FramePacer,
 }
 
 impl BongShellApp {
+    fn enter_hidden(&mut self, force_trim: bool) {
+        self.next_repaint_at = None;
+        self.force_immediate_redraw = false;
+        self.pacer.mode = PaceMode::Paused;
+        self.pacer.pending_input_frame = false;
+        self.pacer.input_driven_frame = false;
+        #[cfg(windows)]
+        if let Some(ref mut rt) = self.runtime {
+            rt.renderer.set_hidden(true);
+            if force_trim || !self.trimmed_for_idle {
+                rt.renderer.trim();
+                self.trimmed_for_idle = true;
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = force_trim;
+    }
+
+    fn exit_hidden(&mut self) {
+        if let Some(ref mut rt) = self.runtime {
+            #[cfg(windows)]
+            rt.renderer.set_hidden(false);
+            if let Some((w, h)) = self.pending_resize.take() {
+                #[cfg(windows)]
+                if let Err(err) = rt.renderer.resize(w, h) {
+                    tracing::warn!("D3D11 resize on restore failed: {err}");
+                }
+            }
+            self.next_repaint_at = None;
+            self.force_immediate_redraw = true;
+            rt.window.request_redraw();
+        }
+    }
+
     fn schedule_repaint_at(&mut self, target: Instant) {
         if self.vis_gate.is_hidden {
             self.next_repaint_at = None;
@@ -438,6 +488,7 @@ impl BongShellApp {
     fn request_paced_redraw(&mut self) {
         if self.vis_gate.is_hidden {
             self.next_repaint_at = None;
+            self.force_immediate_redraw = false;
             return;
         }
         if self.force_immediate_redraw {
@@ -578,6 +629,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
 
         window.set_visible(true);
         self.vis_gate = VisibilityGate::default();
+        self.window_focused = true;
         self.force_immediate_redraw = true;
         window.request_redraw();
 
@@ -593,12 +645,27 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
-        if self.runtime.is_none() {
+        let Some(transition) = self
+            .runtime
+            .as_ref()
+            .map(|rt| self.vis_gate.sync_window(&rt.window))
+        else {
             return;
-        }
-        if self.vis_gate.is_hidden {
-            self.next_repaint_at = None;
-            return;
+        };
+        match transition {
+            VisibilityTransition::BecameHidden => {
+                self.enter_hidden(true);
+                return;
+            }
+            VisibilityTransition::StillHidden => {
+                self.enter_hidden(false);
+                return;
+            }
+            VisibilityTransition::Restored => {
+                self.exit_hidden();
+                return;
+            }
+            VisibilityTransition::Visible => {}
         }
         match event {
             UserEvent::RequestRepaint => {
@@ -629,10 +696,11 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         window_id: WindowId,
         event: WindowEvent,
     ) {
-        let Some(ref mut rt) = self.runtime else {
-            return;
-        };
-        if rt.window.id() != window_id {
+        if self
+            .runtime
+            .as_ref()
+            .is_none_or(|rt| rt.window.id() != window_id)
+        {
             return;
         }
 
@@ -640,48 +708,55 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             event_loop.exit();
             return;
         }
+        if let WindowEvent::Focused(focused) = event {
+            self.window_focused = focused;
+        }
         if let WindowEvent::Occluded(occluded) = event {
             self.vis_gate.window_occluded = occluded;
         }
-        if let WindowEvent::Resized(new_size) = event {
-            self.pending_resize = Some((new_size.width, new_size.height));
-        }
+        let resize_dims = if let WindowEvent::Resized(new_size) = event {
+            if new_size.width > 0 && new_size.height > 0 {
+                self.pending_resize = Some((new_size.width, new_size.height));
+            }
+            Some((new_size.width, new_size.height))
+        } else {
+            None
+        };
 
-        let transition = self.vis_gate.sync_window(&rt.window);
-        let minimized = rt.window.is_minimized().unwrap_or(false);
-        let visible = rt.window.is_visible().unwrap_or(true);
-        rt.app
-            .set_window_visibility(!self.vis_gate.window_occluded && visible, minimized);
+        let transition = {
+            let rt = self.runtime.as_mut().expect("runtime checked above");
+            let transition = match resize_dims {
+                Some(dims) => self.vis_gate.sync_window_with_size(&rt.window, dims),
+                None => self.vis_gate.sync_window(&rt.window),
+            };
+            let minimized = rt.window.is_minimized().unwrap_or(false) || self.vis_gate.zero_sized;
+            let visible = rt.window.is_visible().unwrap_or(true);
+            rt.app
+                .set_window_visibility(!self.vis_gate.window_occluded && visible, minimized);
+            transition
+        };
 
         match transition {
-            VisibilityTransition::BecameHidden | VisibilityTransition::StillHidden => {
-                self.next_repaint_at = None;
-                self.force_immediate_redraw = false;
-                self.pacer.mode = PaceMode::Paused;
-                self.pacer.pending_input_frame = false;
-                self.pacer.input_driven_frame = false;
-                #[cfg(windows)]
-                rt.renderer.set_hidden(true);
+            VisibilityTransition::BecameHidden => {
+                self.enter_hidden(true);
+                return;
+            }
+            VisibilityTransition::StillHidden => {
+                self.enter_hidden(false);
                 return;
             }
             VisibilityTransition::Restored => {
-                #[cfg(windows)]
-                rt.renderer.set_hidden(false);
-                if let Some((w, h)) = self.pending_resize.take() {
-                    #[cfg(windows)]
-                    if let Err(err) = rt.renderer.resize(w, h) {
-                        tracing::warn!("D3D11 resize on restore failed: {err}");
-                    }
-                }
-                self.next_repaint_at = None;
-                self.force_immediate_redraw = true;
-                rt.window.request_redraw();
+                self.exit_hidden();
                 if matches!(event, WindowEvent::Occluded(false)) {
                     return;
                 }
             }
             VisibilityTransition::Visible => {}
         }
+
+        let Some(ref mut rt) = self.runtime else {
+            return;
+        };
 
         let resp = rt.egui_state.on_window_event(&rt.window, &event);
         let mut need_paced_redraw =
@@ -770,15 +845,10 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                         self.vis_gate.window_occluded,
                         true,
                         rt.window.is_visible().unwrap_or(true),
+                        self.vis_gate.zero_sized,
                     );
                     rt.app.set_window_visibility(false, true);
-                    #[cfg(windows)]
-                    rt.renderer.set_hidden(true);
-                    self.pacer.mode = PaceMode::Paused;
-                    self.pacer.pending_input_frame = false;
-                    self.pacer.input_driven_frame = false;
-                    self.force_immediate_redraw = false;
-                    self.next_repaint_at = None;
+                    self.enter_hidden(true);
                     return;
                 }
                 if win_actions.toggle_fullscreen {
@@ -811,6 +881,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     active_ui,
                     playing_or_ambient,
                     prev_had_kawarp,
+                    self.window_focused,
                 );
 
                 let ppp = full_output.pixels_per_point;
@@ -833,6 +904,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                         active_ui,
                         playing_or_ambient,
                         rt.renderer.last_frame_had_kawarp(),
+                        self.window_focused,
                     );
                 }
 
@@ -858,38 +930,35 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(transition) = self
+            .runtime
+            .as_ref()
+            .map(|rt| self.vis_gate.sync_window(&rt.window))
+        else {
+            return;
+        };
+        match transition {
+            VisibilityTransition::Restored => {
+                self.exit_hidden();
+                event_loop.set_control_flow(ControlFlow::Wait);
+                return;
+            }
+            VisibilityTransition::BecameHidden => {
+                self.enter_hidden(true);
+                event_loop.set_control_flow(ControlFlow::Wait);
+                return;
+            }
+            VisibilityTransition::StillHidden => {
+                self.enter_hidden(false);
+                event_loop.set_control_flow(ControlFlow::Wait);
+                return;
+            }
+            VisibilityTransition::Visible => {}
+        }
+
         let Some(ref mut rt) = self.runtime else {
             return;
         };
-        let transition = self.vis_gate.sync_window(&rt.window);
-        if transition == VisibilityTransition::Restored {
-            #[cfg(windows)]
-            rt.renderer.set_hidden(false);
-            if let Some((w, h)) = self.pending_resize.take() {
-                #[cfg(windows)]
-                if let Err(err) = rt.renderer.resize(w, h) {
-                    tracing::warn!("D3D11 resize on restore failed: {err}");
-                }
-            }
-            self.next_repaint_at = None;
-            self.force_immediate_redraw = true;
-            rt.window.request_redraw();
-            event_loop.set_control_flow(ControlFlow::Wait);
-            return;
-        }
-        if self.vis_gate.is_hidden {
-            self.next_repaint_at = None;
-            self.pacer.mode = PaceMode::Paused;
-            #[cfg(windows)]
-            rt.renderer.set_hidden(true);
-            if !self.trimmed_for_idle {
-                #[cfg(windows)]
-                rt.renderer.trim();
-                self.trimmed_for_idle = true;
-            }
-            event_loop.set_control_flow(ControlFlow::Wait);
-            return;
-        }
 
         if let Some(deadline) = self.next_repaint_at {
             if Instant::now() >= deadline {
@@ -997,6 +1066,7 @@ fn main() {
         next_repaint_at: None,
         trimmed_for_idle: false,
         vis_gate: VisibilityGate::default(),
+        window_focused: true,
         pending_resize: None,
         force_immediate_redraw: false,
         pacer: FramePacer::new(Instant::now()),
@@ -1015,71 +1085,96 @@ mod tests {
     fn visibility_gate_halts_while_occluded_or_minimized_and_wakes_on_restore() {
         let mut gate = VisibilityGate::default();
         assert!(!gate.is_hidden);
-        assert_eq!(gate.update(false, false, true), VisibilityTransition::Visible);
+        assert_eq!(
+            gate.update(false, false, true, false),
+            VisibilityTransition::Visible
+        );
 
         // Fullscreen game occludes window -> BecameHidden.
         assert_eq!(
-            gate.update(true, false, true),
+            gate.update(true, false, true, false),
             VisibilityTransition::BecameHidden
         );
         assert!(gate.is_hidden);
         assert_eq!(
-            gate.update(true, false, true),
+            gate.update(true, false, true, false),
             VisibilityTransition::StillHidden
         );
 
         // Minimized while occluded stays hidden; un-occluding while still minimized must NOT wake early.
         assert_eq!(
-            gate.update(true, true, true),
+            gate.update(true, true, true, false),
             VisibilityTransition::StillHidden
         );
         assert_eq!(
-            gate.update(false, true, true),
+            gate.update(false, true, true, false),
             VisibilityTransition::StillHidden
         );
         assert!(gate.is_hidden);
 
         // Restoring window transitions true -> false once (`Restored`).
         assert_eq!(
-            gate.update(false, false, true),
+            gate.update(false, false, true, false),
+            VisibilityTransition::Restored
+        );
+        assert!(!gate.is_hidden);
+
+        // Zero-sized resize (`Resized(0, 0)`) halts immediately and wakes on non-zero restore.
+        assert_eq!(
+            gate.update(false, false, true, true),
+            VisibilityTransition::BecameHidden
+        );
+        assert!(gate.is_hidden);
+        assert_eq!(
+            gate.update(false, false, true, false),
             VisibilityTransition::Restored
         );
         assert!(!gate.is_hidden);
 
         // Explicit window hide (`!is_visible`) also halts and wakes on show.
         assert_eq!(
-            gate.update(false, false, false),
+            gate.update(false, false, false, false),
             VisibilityTransition::BecameHidden
         );
         assert!(gate.is_hidden);
         assert_eq!(
-            gate.update(false, false, true),
+            gate.update(false, false, true, false),
             VisibilityTransition::Restored
         );
 
-        // Shell repaint timer scheduling is 100% suppressed while hidden.
+        // Shell repaint timer scheduling and RequestRepaint redraws are 100% suppressed while hidden.
         let now = Instant::now();
         let mut shell = BongShellApp {
             pending: None,
             runtime: None,
-            next_repaint_at: None,
+            next_repaint_at: Some(now + Duration::from_millis(16)),
             trimmed_for_idle: false,
             vis_gate: VisibilityGate {
                 window_occluded: true,
+                zero_sized: false,
                 is_hidden: true,
             },
+            window_focused: true,
             pending_resize: None,
-            force_immediate_redraw: false,
+            force_immediate_redraw: true,
             pacer: FramePacer::new(now),
         };
+        shell.enter_hidden(true);
+        assert_eq!(shell.pacer.mode, PaceMode::Paused);
+        assert_eq!(FramePacer::fps(144.0, shell.pacer.mode), 0.0);
+        assert_eq!(shell.next_repaint_at, None);
+        assert!(!shell.force_immediate_redraw);
+
         shell.schedule_repaint(Duration::from_millis(16));
+        shell.request_paced_redraw();
         assert_eq!(
             shell.next_repaint_at, None,
-            "hidden window must suppress all timed WaitUntil wakeups"
+            "hidden window must suppress all timed WaitUntil wakeups and background RequestRepaint redraws"
         );
+        assert!(!shell.force_immediate_redraw);
 
         assert_eq!(
-            shell.vis_gate.update(false, false, true),
+            shell.vis_gate.update(false, false, true, false),
             VisibilityTransition::Restored
         );
         shell.schedule_repaint_at(now + Duration::from_millis(500));
@@ -1102,14 +1197,15 @@ mod tests {
             assert_eq!(FramePacer::fps(hz, Paused), 0.0);
         }
 
-        // Mode selection: Shader ONLY when playing/ambient AND Kawarp was rendered;
-        // otherwise Seekbar while playing, and Paused (0 FPS) when idle.
-        assert_eq!(select_pace_mode(true, true, true, true), Scroll);
-        assert_eq!(select_pace_mode(false, true, true, true), Ui);
-        assert_eq!(select_pace_mode(false, false, true, true), Shader);
-        assert_eq!(select_pace_mode(false, false, true, false), Seekbar);
-        assert_eq!(select_pace_mode(false, false, false, true), Paused);
-        assert_eq!(select_pace_mode(false, false, false, false), Paused);
+        // Mode selection: Shader ONLY when focused AND playing/ambient AND Kawarp was rendered;
+        // unfocused playback drops to Seekbar (4 FPS), and idle is Paused (0 FPS).
+        assert_eq!(select_pace_mode(true, true, true, true, true), Scroll);
+        assert_eq!(select_pace_mode(false, true, true, true, true), Ui);
+        assert_eq!(select_pace_mode(false, false, true, true, true), Shader);
+        assert_eq!(select_pace_mode(false, false, true, true, false), Seekbar);
+        assert_eq!(select_pace_mode(false, false, true, false, true), Seekbar);
+        assert_eq!(select_pace_mode(false, false, false, true, true), Paused);
+        assert_eq!(select_pace_mode(false, false, false, false, false), Paused);
 
         let t0 = Instant::now();
         let mut pacer = FramePacer::new(t0);
@@ -1149,8 +1245,78 @@ mod tests {
 
         // Paused / minimized / occluded = 0 FPS: the visibility gate drops every redraw.
         let mut gate = VisibilityGate::default();
-        gate.update(true, false, true);
+        gate.update(true, false, true, false);
         assert!(gate.is_hidden);
+    }
+
+    #[test]
+    fn unfocused_throttles_shader_to_seekbar_and_focus_restores_shader_immediately() {
+        use PaceMode::{Paused, Seekbar, Shader, Ui};
+
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new(t0);
+        pacer.monitor_hz = 144.0;
+        pacer.mark_frame_start(t0);
+
+        // Focused with Kawarp active -> Shader (18 FPS).
+        let mut window_focused = true;
+        pacer.mode = select_pace_mode(false, false, true, true, window_focused);
+        assert_eq!(pacer.mode, Shader);
+        assert_eq!(FramePacer::fps(144.0, pacer.mode), 18.0);
+
+        // WindowEvent::Focused(false) -> drops to Seekbar (4 FPS / 250 ms).
+        window_focused = false;
+        pacer.mode = select_pace_mode(false, false, true, true, window_focused);
+        assert_eq!(pacer.mode, Seekbar);
+        assert_eq!(FramePacer::fps(144.0, pacer.mode), 4.0);
+        assert_eq!(pacer.gap_for(pacer.mode), Duration::from_millis(250));
+
+        // WindowEvent::Focused(true) wakes immediately (0 ms Discrete) and restores Shader (18 FPS).
+        let mut next_repaint_at = Some(t0 + Duration::from_millis(250));
+        let mut force_immediate_redraw = false;
+        let kind = DirectInputKind::from_window_event(&WindowEvent::Focused(true))
+            .expect("Focused(true) is discrete");
+        assert_eq!(kind, DirectInputKind::Discrete);
+        assert!(BongShellApp::apply_direct_input(
+            &mut pacer,
+            &mut next_repaint_at,
+            &mut force_immediate_redraw,
+            kind,
+            t0 + Duration::from_millis(5),
+        ));
+        assert_eq!(pacer.mode, Ui);
+        assert_eq!(next_repaint_at, None);
+        assert!(force_immediate_redraw);
+
+        window_focused = true;
+        pacer.mode = select_pace_mode(false, false, true, true, window_focused);
+        assert_eq!(pacer.mode, Shader);
+        assert_eq!(FramePacer::fps(144.0, pacer.mode), 18.0);
+
+        // Minimized/hidden overrides everything to Paused (0 FPS) and suppresses RequestRepaint.
+        let mut shell = BongShellApp {
+            pending: None,
+            runtime: None,
+            next_repaint_at: Some(t0 + Duration::from_millis(55)),
+            trimmed_for_idle: false,
+            vis_gate: VisibilityGate::default(),
+            window_focused: true,
+            pending_resize: None,
+            force_immediate_redraw: true,
+            pacer,
+        };
+        assert_eq!(
+            shell.vis_gate.update(false, true, true, false),
+            VisibilityTransition::BecameHidden
+        );
+        shell.enter_hidden(true);
+        assert_eq!(shell.pacer.mode, Paused);
+        assert_eq!(FramePacer::fps(144.0, shell.pacer.mode), 0.0);
+        assert_eq!(shell.next_repaint_at, None);
+        assert!(!shell.force_immediate_redraw);
+        shell.request_paced_redraw();
+        assert_eq!(shell.next_repaint_at, None);
+        assert!(!shell.force_immediate_redraw);
     }
 
     #[test]
@@ -1168,6 +1334,7 @@ mod tests {
                 next_repaint_at: Some(now + Duration::from_millis(deadline_ms)),
                 trimmed_for_idle: false,
                 vis_gate: VisibilityGate::default(),
+                window_focused: true,
                 pending_resize: None,
                 force_immediate_redraw: false,
                 pacer,
