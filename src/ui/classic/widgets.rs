@@ -29,22 +29,85 @@ const SKELETON_REPAINT_INTERVAL: Duration = Duration::from_millis(66);
 pub(crate) const TRACK_ROW_GAP: f32 = 6.0;
 pub(crate) const HOME_GRID_COL_GAP: f32 = 20.0;
 pub(crate) const TRACK_THUMB_PX: f32 = 40.0;
-pub const SQUARE_CARD_W: f32 = 156.0;
-pub const SQUARE_CARD_H: f32 = 204.0;
 pub const SQUARE_CARD_ART: f32 = 144.0;
 pub const SQUARE_CARD_GAP: f32 = 12.0;
+pub const SQUARE_CARD_BOX_PAD: f32 = 6.0;
+pub const SQUARE_CARD_TITLE_GAP: f32 = 10.0;
+pub const SQUARE_CARD_ARTIST_GAP: f32 = 4.0;
+pub const SQUARE_CARD_TITLE_FONT_PX: f32 = 13.0;
+pub const SQUARE_CARD_ARTIST_FONT_PX: f32 = 11.5;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SquareCardMetrics {
+    pub pad_x: f32,
+    pub pad_top: f32,
+    pub pad_bottom: f32,
+    pub img_size: f32,
+    pub title_gap: f32,
+    pub title_line_h: f32,
+    pub artist_gap: f32,
+    pub artist_line_h: f32,
+    pub card_w: f32,
+    pub card_h: f32,
+}
+
+pub fn square_card_metrics(ctx: &egui::Context, theme: &BongTheme) -> SquareCardMetrics {
+    let has_outer_box = theme.classic.card_fill > 0.0 || theme.classic.card_stroke > 0.0;
+    let card_pad = if has_outer_box { SQUARE_CARD_BOX_PAD } else { 0.0 };
+    let pad_top = card_pad;
+    // Extra 2px on boxed presets clears the 1px inside stroke + descenders symmetrically with top pad.
+    let pad_bottom = if has_outer_box { card_pad + 2.0 } else { 6.0 };
+    let (title_line_h, artist_line_h) = ctx.fonts(|f| {
+        let th = f.row_height(&theme.semibold(SQUARE_CARD_TITLE_FONT_PX)).ceil();
+        let ah = f
+            .row_height(&theme.body_font(SQUARE_CARD_ARTIST_FONT_PX))
+            .max(SQUARE_CARD_ARTIST_FONT_PX + 2.0)
+            .ceil();
+        (th, ah)
+    });
+    let img_size = SQUARE_CARD_ART;
+    let title_gap = SQUARE_CARD_TITLE_GAP;
+    let artist_gap = SQUARE_CARD_ARTIST_GAP;
+    let card_w = img_size + card_pad * 2.0;
+    let card_h = pad_top
+        + img_size
+        + title_gap
+        + 2.0 * title_line_h
+        + artist_gap
+        + artist_line_h
+        + pad_bottom;
+    SquareCardMetrics {
+        pad_x: card_pad,
+        pad_top,
+        pad_bottom,
+        img_size,
+        title_gap,
+        title_line_h,
+        artist_gap,
+        artist_line_h,
+        card_w,
+        card_h,
+    }
+}
 
 #[inline]
-pub fn square_card_size(theme: &BongTheme) -> Vec2 {
-    let has_outer_box = theme.classic.card_fill > 0.0 || theme.classic.card_stroke > 0.0;
-    let pad = if has_outer_box { 6.0 } else { 0.0 };
-    let card_w = SQUARE_CARD_ART + pad * 2.0;
-    let card_h = if has_outer_box {
-        SQUARE_CARD_H + 8.0
-    } else {
-        SQUARE_CARD_H
-    };
-    vec2(card_w, card_h)
+pub fn square_card_size(ctx: &egui::Context, theme: &BongTheme) -> Vec2 {
+    let m = square_card_metrics(ctx, theme);
+    vec2(m.card_w, m.card_h)
+}
+
+fn collapse_line_breaks(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains(['\r', '\n']) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for part in s.split(['\r', '\n']).map(str::trim).filter(|p| !p.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -187,9 +250,11 @@ pub fn clickable_artist_label_colored(
     rest_color: Color32,
 ) -> egui::Response {
     let max_w = ui.available_width().max(24.0);
+    let clean_artist = collapse_line_breaks(artist);
+    let font_id = theme.body_font(font_size);
     let mut job = egui::text::LayoutJob::simple_singleline(
-        artist.to_owned(),
-        theme.body_font(font_size),
+        clean_artist.into_owned(),
+        font_id.clone(),
         rest_color,
     );
     job.wrap = egui::text::TextWrapping {
@@ -199,7 +264,11 @@ pub fn clickable_artist_label_colored(
         overflow_character: Some('…'),
     };
     let galley = ui.painter().layout_job(job);
-    let size = vec2(galley.size().x.min(max_w), galley.size().y.max(font_size + 2.0));
+    let line_h = ui
+        .fonts(|f| f.row_height(&font_id))
+        .max(font_size + 2.0)
+        .ceil();
+    let size = vec2(galley.size().x.min(max_w), line_h);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hovered = resp.hovered();
     if hovered {
@@ -1238,14 +1307,9 @@ pub fn render_square_track_card_ex(
     let menu_id = base_id.with("card_menu");
     let mut out = SquareCardOutcome::default();
 
-    let has_outer_box = theme.classic.card_fill > 0.0 || theme.classic.card_stroke > 0.0;
-    let pad = if has_outer_box { 6.0 } else { 0.0 };
-    let card_w = SQUARE_CARD_ART + pad * 2.0;
-    let card_h = if has_outer_box {
-        SQUARE_CARD_H + 8.0
-    } else {
-        SQUARE_CARD_H
-    };
+    let m = square_card_metrics(ui.ctx(), theme);
+    let card_w = m.card_w;
+    let card_h = m.card_h;
 
     let expected_rect = Rect::from_min_size(ui.cursor().min, vec2(card_w, card_h));
     if !ui.is_rect_visible(expected_rect) {
@@ -1282,7 +1346,7 @@ pub fn render_square_track_card_ex(
             let card_look = theme.classic.card_look;
             let (active_fill, active_title_col, _) = active_card_colors(theme);
             let art_corner = CornerRadius::same(theme.classic.cover_radius.min(24));
-            let card_corner = CornerRadius::same(concentric_outer(art_corner.nw, pad));
+            let card_corner = CornerRadius::same(concentric_outer(art_corner.nw, m.pad_x));
 
             if theme.classic.card_fill > 0.0 {
                 let fill = if is_active {
@@ -1305,8 +1369,8 @@ pub fn render_square_track_card_ex(
 
             let mut secondary_interacted = false;
             let art_slot = Rect::from_min_size(
-                card_rect.min + vec2(pad, pad),
-                vec2(SQUARE_CARD_ART, SQUARE_CARD_ART),
+                card_rect.min + vec2(m.pad_x, m.pad_top),
+                vec2(m.img_size, m.img_size),
             );
             let scale_grow = (card_look.hover_scale - 1.0).max(0.0) * h;
             let img = if scale_grow > 0.0005 {
@@ -1462,26 +1526,35 @@ pub fn render_square_track_card_ex(
                 theme.on_surface
             };
             let text_left = art_slot.left();
-            let text_w = SQUARE_CARD_ART;
-            let mut title_job = egui::text::LayoutJob::simple(
-                title.to_owned(),
-                theme.semibold(13.0),
-                title_color,
-                text_w,
-            );
-            title_job.wrap = egui::text::TextWrapping {
-                max_width: text_w,
-                max_rows: 2,
-                break_anywhere: false,
-                overflow_character: Some('…'),
+            let text_w = m.img_size;
+            let clean_title = collapse_line_breaks(title).into_owned();
+            let title_font = theme.semibold(SQUARE_CARD_TITLE_FONT_PX);
+            let make_title_job = |break_anywhere: bool| {
+                let mut job = egui::text::LayoutJob::simple(
+                    clean_title.clone(),
+                    title_font.clone(),
+                    title_color,
+                    text_w,
+                );
+                job.wrap = egui::text::TextWrapping {
+                    max_width: text_w,
+                    max_rows: 2,
+                    break_anywhere,
+                    overflow_character: Some('…'),
+                };
+                job
             };
-            let title_galley = ui.painter().layout_job(title_job);
-            let title_h = title_galley.size().y;
-            let title_pos = pos2(text_left, img.bottom() + 10.0);
+            let mut title_galley = ui.painter().layout_job(make_title_job(false));
+            if title_galley.size().x > text_w + 0.5 {
+                title_galley = ui.painter().layout_job(make_title_job(true));
+            }
+            let title_h = title_galley.size().y.min(2.0 * m.title_line_h);
+            let title_pos = pos2(text_left, art_slot.bottom() + m.title_gap);
             ui.painter().galley(title_pos, title_galley, title_color);
 
-            let sub_y = img.bottom() + 14.0 + title_h;
-            let artist_rect = Rect::from_min_size(pos2(text_left, sub_y), vec2(text_w, 18.0));
+            let sub_y = title_pos.y + title_h + m.artist_gap;
+            let artist_rect =
+                Rect::from_min_size(pos2(text_left, sub_y), vec2(text_w, m.artist_line_h));
             let mut artist_ui = ui.new_child(
                 UiBuilder::new()
                     .max_rect(artist_rect)
@@ -1491,7 +1564,7 @@ pub fn render_square_track_card_ex(
                 &mut artist_ui,
                 theme,
                 artist,
-                11.5,
+                SQUARE_CARD_ARTIST_FONT_PX,
                 theme.card_subtitle_color(),
             );
             if artist_resp.clicked() {
@@ -1598,9 +1671,14 @@ pub fn render_skeleton_square_card_shelf(
             if !ui.is_rect_visible(card_rect) {
                 continue;
             }
-            let pad_x = ((card_w - art_dim) * 0.5).max(4.0);
+            let pad_x = ((card_w - art_dim) * 0.5).max(0.0);
+            let pad_top = if theme.classic.card_fill > 0.0 || theme.classic.card_stroke > 0.0 {
+                SQUARE_CARD_BOX_PAD
+            } else {
+                0.0
+            };
             let art_rect = Rect::from_min_size(
-                pos2(card_rect.left() + pad_x, card_rect.top() + 4.0),
+                pos2(card_rect.left() + pad_x, card_rect.top() + pad_top),
                 vec2(art_dim, art_dim),
             );
             paint_skeleton_block(ui, theme, art_rect, 8.0, time);
@@ -2475,11 +2553,12 @@ mod tests {
                             );
                         });
                 });
+                let ft_sz = square_card_size(&ctx, &ft);
                 let has_outer_box = f_out.shapes.iter().any(|cs| match &cs.shape {
                     egui::Shape::Rect(r) => {
-                        r.rect.width() <= SQUARE_CARD_W + 2.0
-                            && r.rect.height() >= SQUARE_CARD_H - 1.0
-                            && r.rect.height() <= SQUARE_CARD_H + 16.0
+                        r.rect.width() <= ft_sz.x + 14.0
+                            && r.rect.height() >= ft_sz.y - 12.0
+                            && r.rect.height() <= ft_sz.y + 24.0
                     }
                     _ => false,
                 });
@@ -2566,11 +2645,12 @@ mod tests {
             fluent.classic.cover_radius.min(24),
             6.0,
         ));
+        let fl_sz = square_card_size(&ctx, &fluent);
         let has_fluent_fill = fl_out.shapes.iter().any(|cs| match &cs.shape {
             egui::Shape::Rect(r) => {
                 r.corner_radius == expected_r
-                    && r.rect.height() >= SQUARE_CARD_H - 1.0
-                    && r.rect.width() <= SQUARE_CARD_W + 2.0
+                    && (r.rect.height() - fl_sz.y).abs() < 1.0
+                    && (r.rect.width() - fl_sz.x).abs() < 1.0
                     && r.fill == unorm_white(fluent.classic.card_fill)
             }
             _ => false,
@@ -2578,8 +2658,8 @@ mod tests {
         let has_fluent_stroke = fl_out.shapes.iter().any(|cs| match &cs.shape {
             egui::Shape::Rect(r) => {
                 r.corner_radius == expected_r
-                    && r.rect.height() >= SQUARE_CARD_H - 1.0
-                    && r.rect.width() <= SQUARE_CARD_W + 2.0
+                    && (r.rect.height() - fl_sz.y).abs() < 1.0
+                    && (r.rect.width() - fl_sz.x).abs() < 1.0
                     && r.stroke == Stroke::new(1.0_f32, unorm_white(fluent.classic.card_stroke))
             }
             _ => false,
@@ -2923,5 +3003,187 @@ mod tests {
             has_centered_play_icon,
             "Spicy card hover must render bare Play icon centered on artwork"
         );
+    }
+
+    #[test]
+    fn square_card_two_line_title_and_artist_keep_positive_bottom_clearance_across_all_presets() {
+        use crate::ui::classic::preset::ThemeMode;
+        use crate::ui::fonts::install_fonts;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 360.0));
+
+        let long_title =
+            "Bông Tuyết Mùa Đông Trên Phố Xa Lạ — Extended Acoustic Midnight Session Vol. 4";
+        let long_artist = "Nguyễn Trần Trung Quân feat. Hoàng Dũng & Vũ.";
+
+        for preset in PresetId::ALL {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                let is_light = mode == ThemeMode::Light;
+                let mut theme = BongTheme::from_appearance(
+                    &AppearanceConfig {
+                        preset,
+                        theme_mode: mode,
+                        ..Default::default()
+                    },
+                    None,
+                    Color32::from_rgb(0x60, 0xCD, 0xFF),
+                    is_light,
+                );
+                install_fonts(&ctx, theme.classic.font, theme.classic.all_bold);
+
+                // Check natural preset plus an explicit boxed Clarity check (`card_fill`/`card_stroke` > 0).
+                let variants: &[(&str, BongTheme)] = if preset == PresetId::Clarity {
+                    let mut boxed_clarity = theme;
+                    boxed_clarity.classic.card_fill = 0.05;
+                    boxed_clarity.classic.card_stroke = 0.07;
+                    &[("natural", theme), ("boxed", boxed_clarity)]
+                } else {
+                    let _ = &mut theme;
+                    &[("natural", theme)]
+                };
+
+                for (tag, th) in variants {
+                    for (case_tag, title_in, artist_in) in [
+                        ("wrapped", long_title, long_artist),
+                        (
+                            "unbroken_and_newlines",
+                            "very_long_unbroken_soundcloud_upload_title_final_master_v3_2026_edit\nExtraLine",
+                            "ArtistOne_WithVeryLongUnbrokenHandleName_Official\nSecondArtistLine",
+                        ),
+                    ] {
+                        let mut allocated_card = Rect::NOTHING;
+                        let out = ctx.run(
+                            egui::RawInput {
+                                screen_rect: Some(screen),
+                                time: Some(1.0),
+                                ..Default::default()
+                            },
+                            |ctx| {
+                                egui::CentralPanel::default()
+                                    .frame(Frame::NONE)
+                                    .show(ctx, |ui| {
+                                        let inner = ui.horizontal(|ui| {
+                                            let _ = render_square_track_card_ex(
+                                                ui,
+                                                th,
+                                                &mut artwork,
+                                                ("two_line_clearance", preset, is_light, *tag, case_tag),
+                                                title_in,
+                                                artist_in,
+                                                None,
+                                                false,
+                                                false,
+                                                true,
+                                            );
+                                        });
+                                        allocated_card = inner.response.rect;
+                                    });
+                            },
+                        );
+
+                        let texts: Vec<&egui::epaint::TextShape> = out
+                            .shapes
+                            .iter()
+                            .filter_map(|cs| match &cs.shape {
+                                egui::Shape::Text(t) => Some(t),
+                                _ => None,
+                            })
+                            .collect();
+                        assert!(
+                            texts.len() >= 2,
+                            "{preset:?} {mode:?} ({tag}/{case_tag}) expected title + artist text shapes"
+                        );
+                        // Title is above artist vertically.
+                        let mut sorted_texts = texts;
+                        sorted_texts.sort_by(|a, b| a.pos.y.total_cmp(&b.pos.y));
+                        let artist_shape = sorted_texts.last().expect("artist shape");
+                        let title_shape = sorted_texts[sorted_texts.len() - 2];
+
+                        assert!(
+                            title_shape.galley.rows.len() <= 2,
+                            "{preset:?} {mode:?} ({tag}/{case_tag}) title exceeded 2 rows: {}",
+                            title_shape.galley.rows.len()
+                        );
+                        assert_eq!(
+                            title_shape.galley.rows.len(),
+                            2,
+                            "{preset:?} {mode:?} ({tag}/{case_tag}) overflowing title must wrap to 2 rows"
+                        );
+                        assert!(
+                            title_shape.galley.size().x <= SQUARE_CARD_ART + 1.0,
+                            "{preset:?} {mode:?} ({tag}/{case_tag}) title width {} overflowed art width {}",
+                            title_shape.galley.size().x,
+                            SQUARE_CARD_ART
+                        );
+                        assert_eq!(
+                            artist_shape.galley.rows.len(),
+                            1,
+                            "{preset:?} {mode:?} ({tag}/{case_tag}) artist must stay strictly 1 row"
+                        );
+                        assert!(
+                            title_shape
+                                .galley
+                                .rows
+                                .last()
+                                .is_some_and(|r| r.glyphs.iter().any(|g| g.chr == '…')),
+                            "{preset:?} {mode:?} ({tag}/{case_tag}) overflowing 2-line title must end with ellipsis"
+                        );
+                        assert!(
+                            artist_shape.galley.rows[0]
+                                .glyphs
+                                .iter()
+                                .any(|g| g.chr == '…'),
+                            "{preset:?} {mode:?} ({tag}/{case_tag}) overflowing 1-line artist must end with ellipsis"
+                        );
+                        let expected_sz = square_card_size(&ctx, th);
+                        assert!(
+                            (allocated_card.size() - expected_sz).length() < 0.5,
+                            "{preset:?} {mode:?} ({tag}/{case_tag}) allocated {:?} != square_card_size {:?}",
+                            allocated_card.size(),
+                            expected_sz
+                        );
+
+                        let artist_bottom = artist_shape.pos.y + artist_shape.galley.size().y;
+                        let is_boxed =
+                            th.classic.card_fill > 0.0 || th.classic.card_stroke > 0.0;
+                        let min_clearance = if is_boxed { 6.0 } else { 4.0 };
+                        let clearance = allocated_card.bottom() - artist_bottom;
+                        assert!(
+                            clearance >= min_clearance - 0.5,
+                            "{preset:?} {mode:?} ({tag}/{case_tag}) bottom clearance {clearance:.2}px < {min_clearance:.1}px (card_h={:.1}, artist_bottom={artist_bottom:.2})",
+                            allocated_card.height()
+                        );
+
+                        if is_boxed {
+                            let outer_box = out
+                                .shapes
+                                .iter()
+                                .find_map(|cs| match &cs.shape {
+                                    egui::Shape::Rect(r)
+                                        if (r.rect.width() - allocated_card.width()).abs()
+                                            < 0.5
+                                            && r.rect.height() >= 180.0 =>
+                                    {
+                                        Some(r.rect)
+                                    }
+                                    _ => None,
+                                })
+                                .expect("boxed preset outer card rect");
+                            let border_clearance = (outer_box.bottom() - 1.0) - artist_bottom;
+                            assert!(
+                                border_clearance >= 5.0,
+                                "{preset:?} {mode:?} ({tag}/{case_tag}) artist too close to 1px bottom border: {border_clearance:.2}px"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

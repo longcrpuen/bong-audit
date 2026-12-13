@@ -9,7 +9,7 @@ use crate::ui::classic::arrive;
 use crate::ui::classic::icons;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
-    SQUARE_CARD_ART, SQUARE_CARD_GAP, SQUARE_CARD_H, SQUARE_CARD_W, SmoothShelf, empty_box,
+    SQUARE_CARD_ART, SQUARE_CARD_GAP, SmoothShelf, empty_box,
     render_error_banner, render_shelf_header, render_shelf_steppers,
     render_skeleton_square_card_shelf, render_skeleton_track_rows, render_square_track_card,
     render_track_rows_slice, reset_vertical_scroll_state, shelf_is_overflowing, square_card_size,
@@ -107,12 +107,13 @@ pub fn render_explore_view(
                 );
                 ui.add_space(8.0);
 
+                let card_sz = square_card_size(ui.ctx(), theme);
                 if is_loading && tracks.is_empty() {
                     render_skeleton_square_card_shelf(
                         ui,
                         theme,
-                        SQUARE_CARD_W,
-                        SQUARE_CARD_H,
+                        card_sz.x,
+                        card_sz.y,
                         SQUARE_CARD_ART,
                         6,
                     );
@@ -122,7 +123,6 @@ pub fn render_explore_view(
                     empty_box(ui, theme, "Chưa có bài hát nào để hiển thị.");
                 } else {
                     let highlights = &tracks[..tracks.len().min(10)];
-                    let card_sz = square_card_size(theme);
                     SmoothShelf::new(highlight_shelf_id, theme)
                         .card_stride(card_sz.x + SQUARE_CARD_GAP)
                         .reset(reset_scroll)

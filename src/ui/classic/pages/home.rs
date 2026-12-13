@@ -9,7 +9,7 @@ use crate::ui::classic::arrive;
 use crate::ui::classic::icons;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
-    HOME_GRID_COL_GAP, SHELF_HEADING_GAP, SQUARE_CARD_ART, SQUARE_CARD_GAP, SQUARE_CARD_H, SQUARE_CARD_W,
+    HOME_GRID_COL_GAP, SHELF_HEADING_GAP, SQUARE_CARD_ART, SQUARE_CARD_GAP,
     TRACK_ROW_GAP, SmoothShelf, apply_track_row_outcome, empty_box,
     render_compact_track_tile, render_shelf_header, render_skeleton_square_card_shelf,
     render_skeleton_track_grid, render_square_track_card_ex, reset_vertical_scroll_state,
@@ -70,12 +70,13 @@ pub fn render_home_view(
                 );
                 ui.add_space(8.0);
 
+                let card_sz = square_card_size(ui.ctx(), theme);
                 if recent_loading && deduped_recent.is_empty() {
                     render_skeleton_square_card_shelf(
                         ui,
                         theme,
-                        SQUARE_CARD_W,
-                        SQUARE_CARD_H,
+                        card_sz.x,
+                        card_sz.y,
                         SQUARE_CARD_ART,
                         6,
                     );
@@ -113,7 +114,6 @@ pub fn render_home_view(
                             });
                         });
                 } else {
-                    let card_sz = square_card_size(theme);
                     SmoothShelf::new("home_recent_shelf", theme)
                         .card_stride(card_sz.x + SQUARE_CARD_GAP)
                         .reset(reset_scroll)

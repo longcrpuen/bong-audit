@@ -245,6 +245,7 @@ pub struct BongApp {
     smtc_status: SmtcPlaybackStatus,
     smtc_last_pos_ms: u64,
     smtc_last_sync: Instant,
+    last_backdrop_sig: u64,
     // Keep runtime last so workers/channels drop before runtime shutdown waits.
     rt: tokio::runtime::Runtime,
 }
@@ -361,6 +362,7 @@ impl BongApp {
             smtc_status: SmtcPlaybackStatus::Stopped,
             smtc_last_pos_ms: 0,
             smtc_last_sync: now,
+            last_backdrop_sig: 0,
         }
     }
 
@@ -379,6 +381,10 @@ impl BongApp {
 
     pub fn clear_rgba(&self) -> [f32; 4] {
         self.shell.clear_rgba()
+    }
+
+    pub fn backdrop_cache_sig(&self) -> u64 {
+        self.last_backdrop_sig
     }
 
     pub fn smooth_scroll(&self) -> bool {
@@ -2093,6 +2099,28 @@ impl BongApp {
                 self.error_msg.as_deref()
             };
             let UiShell::Classic(ref mut classic) = self.shell;
+            {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                self.theme_preset.as_str().hash(&mut h);
+                classic.appearance.preset.hash(&mut h);
+                classic.theme.is_light.hash(&mut h);
+                classic.theme.flat_bg.hash(&mut h);
+                classic.theme.glass_on.hash(&mut h);
+                classic.theme.dim_bright.hash(&mut h);
+                classic.theme.bg_brightness.to_bits().hash(&mut h);
+                state
+                    .active_track
+                    .as_ref()
+                    .map(|t| (t.id, t.artwork_url.as_deref()))
+                    .hash(&mut h);
+                state
+                    .loading_track
+                    .as_ref()
+                    .map(|t| (t.id, t.artwork_url.as_deref()))
+                    .hash(&mut h);
+                self.last_backdrop_sig = h.finish();
+            }
             classic.render_frame(
                 ctx,
                 ClassicFrameInput {

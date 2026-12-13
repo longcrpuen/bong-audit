@@ -136,7 +136,7 @@ pub fn render_library_view(
                             render_shelf_header(ui, theme, "Yêu thích nổi bật", shelf_id, true);
                             ui.add_space(8.0);
                             let highlights = &liked_tracks[..liked_tracks.len().min(10)];
-                            let card_sz = square_card_size(theme);
+                            let card_sz = square_card_size(ui.ctx(), theme);
                             SmoothShelf::new(shelf_id, theme)
                                 .card_stride(card_sz.x + SQUARE_CARD_GAP)
                                 .reset(reset_scroll)
@@ -213,7 +213,7 @@ pub fn render_library_view(
                             let shelf_id = "lib_history_highlights_shelf";
                             render_shelf_header(ui, theme, "Nổi bật gần đây", shelf_id, true);
                             ui.add_space(8.0);
-                            let card_sz = square_card_size(theme);
+                            let card_sz = square_card_size(ui.ctx(), theme);
                             SmoothShelf::new(shelf_id, theme)
                                 .card_stride(card_sz.x + SQUARE_CARD_GAP)
                                 .reset(reset_scroll)
