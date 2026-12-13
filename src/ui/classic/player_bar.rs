@@ -15,7 +15,7 @@ use crate::ui::classic::icons::{self, HeartAction, VolumeIconLevel};
 use crate::ui::classic::preset::{
     BarLayout, ClassicPreset, PlayButtonStyle, ProgressPlacement, TimeAt, paint_frosted_glass,
 };
-use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT, ThemePreset};
+use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT, ThemePreset, lerp_premul, np_chrome_t};
 use crate::ui::classic::widgets::paint_artwork_thumb;
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_tint, unorm_white};
 use crate::ui::state::{MascotSlots, PlayerBarActions, SeekLatchState, format_duration_ms};
@@ -439,6 +439,21 @@ pub fn bar_edge(theme: &BongTheme, now_playing_open: bool) -> (Color32, bool) {
     }
 }
 
+/// Edge color for `theme`, `TRANSPARENT` when suppressed (so it can be lerped as a fade).
+fn bar_edge_color(theme: &BongTheme, now_playing_open: bool) -> Color32 {
+    let (edge_col, no_edge) = bar_edge(theme, now_playing_open);
+    let draw_light_edge = theme.is_light
+        && theme.classic.bar_border_alpha.is_none_or(|a| a > 0.0)
+        && !(theme.classic.bar_np_no_edge && now_playing_open);
+    if no_edge && !draw_light_edge {
+        Color32::TRANSPARENT
+    } else if theme.is_light {
+        unorm_black(theme.classic.bar_border_alpha.unwrap_or(0.08))
+    } else {
+        edge_col
+    }
+}
+
 pub fn player_bar_fill(theme: &BongTheme, np_t: f32) -> Color32 {
     if theme.preset == ThemePreset::LinuxRice {
         return theme.panel_fill(theme.surface_container_low);
@@ -605,6 +620,13 @@ pub fn render_player_bar(
         now_playing_open,
         theme.scaled_anim_secs(super::now_playing::NOW_PLAYING_ANIM_SECS),
     );
+    // Light Mode: blend the whole bar to its Dark palette as Now Playing opens (no hard flip).
+    let chrome_t = np_chrome_t(theme.is_light, np_t);
+    let src_light = theme.is_light;
+    let src = theme;
+    let dark = src.dark_for_now_playing();
+    let eff = src.lerp_to_dark(chrome_t);
+    let theme = &eff;
     if theme.classic.player_bar_floating {
         let shadow_spec = theme.classic.bar_shadow.unwrap_or([0.0, 24.0, 0.45]);
         let cached = cached_player_bar_shadow_mesh(
@@ -616,13 +638,13 @@ pub fn render_player_bar(
         );
         ui.painter().add(egui::Shape::Mesh(cached));
     }
-    if theme.glass_on && !theme.is_light {
+    if theme.glass_on && (!src_light || chrome_t > 0.0) {
         if let Some(glass) = theme.classic.bar_glass {
             let glass_op = if theme.classic.bar_np_alpha.is_some() {
                 1.0 - 0.35 * np_t.clamp(0.0, 1.0)
             } else {
                 1.0
-            };
+            } * if src_light { chrome_t } else { 1.0 };
             paint_frosted_glass(
                 ui.painter(),
                 bar_rect,
@@ -632,18 +654,27 @@ pub fn render_player_bar(
             );
         }
     }
-    ui.painter()
-        .rect_filled(bar_rect, bar_rounding, player_bar_fill(theme, np_t));
-    let (edge_col, no_edge) = bar_edge(theme, now_playing_open);
-    let draw_light_edge = theme.is_light
-        && theme.classic.bar_border_alpha.is_none_or(|a| a > 0.0)
-        && !(theme.classic.bar_np_no_edge && now_playing_open);
-    if !no_edge || draw_light_edge {
-        let stroke_col = if theme.is_light {
-            unorm_black(theme.classic.bar_border_alpha.unwrap_or(0.08))
-        } else {
-            edge_col
-        };
+    let fill = if src_light {
+        lerp_premul(
+            player_bar_fill(src, np_t),
+            player_bar_fill(&dark, np_t),
+            chrome_t,
+        )
+    } else {
+        player_bar_fill(theme, np_t)
+    };
+    ui.painter().rect_filled(bar_rect, bar_rounding, fill);
+    let edge = if src_light {
+        lerp_premul(
+            bar_edge_color(src, now_playing_open),
+            bar_edge_color(&dark, now_playing_open),
+            chrome_t,
+        )
+    } else {
+        bar_edge_color(theme, now_playing_open)
+    };
+    if edge != Color32::TRANSPARENT {
+        let stroke_col = edge;
         if theme.classic.player_bar_floating {
             ui.painter().rect_stroke(
                 bar_rect,

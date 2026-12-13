@@ -81,12 +81,30 @@ pub fn deepen_for_light(accent: Color32, bg: Color32, min_contrast: f32) -> Colo
     TEXT_LIGHT
 }
 
+/// Component-wise lerp on premultiplied channels (correct for translucent UNORM tokens).
+pub fn lerp_premul(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let m = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    Color32::from_rgba_premultiplied(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()), m(a.a(), b.a()))
+}
+
+/// Ease-in-out (smoothstep) of raw Now Playing open progress, Light Mode only.
+pub fn np_chrome_t(is_light: bool, raw_np_t: f32) -> f32 {
+    if !is_light {
+        return 0.0;
+    }
+    let t = raw_np_t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// Theme palette + resolved Classic preset appearance tokens.
 #[derive(Debug, Clone, Copy)]
 pub struct BongTheme {
     pub preset: ThemePreset,
     pub classic: ClassicPreset,
     pub is_light: bool,
+    /// Light -> Dark chrome blend (`0..1`) while Now Playing opens; `0.0` outside a transition.
+    pub chrome_t: f32,
     pub accent_controls: bool,
     pub classic_titlebar: bool,
     pub centered_search_bar: bool,
@@ -128,6 +146,7 @@ impl BongTheme {
                 preset,
                 classic,
                 is_light: false,
+                chrome_t: 0.0,
                 accent_controls: false,
                 classic_titlebar: false,
                 centered_search_bar: false,
@@ -163,6 +182,7 @@ impl BongTheme {
                 preset,
                 classic,
                 is_light: false,
+                chrome_t: 0.0,
                 accent_controls: false,
                 classic_titlebar: false,
                 centered_search_bar: false,
@@ -353,6 +373,7 @@ impl BongTheme {
             preset: ThemePreset::BongWarm,
             classic,
             is_light,
+            chrome_t: 0.0,
             accent_controls: cfg.accent_controls,
             classic_titlebar: cfg.classic_titlebar,
             centered_search_bar: cfg.centered_search_bar,
@@ -565,6 +586,45 @@ impl BongTheme {
         }
     }
 
+    /// Light -> Dark chrome blend at eased Now Playing progress `t` (`0.0` = Light, `1.0` =
+    /// exactly `dark_for_now_playing()`). Dark themes are returned unchanged.
+    pub fn lerp_to_dark(&self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        if !self.is_light || t <= 0.0 {
+            return *self;
+        }
+        let d = self.dark_for_now_playing();
+        if t >= 1.0 {
+            return d;
+        }
+        let l = |a: Color32, b: Color32| lerp_premul(a, b, t);
+        Self {
+            is_light: t < 0.5,
+            chrome_t: t,
+            surface: l(self.surface, d.surface),
+            surface_container_low: l(self.surface_container_low, d.surface_container_low),
+            surface_container: l(self.surface_container, d.surface_container),
+            surface_container_high: l(self.surface_container_high, d.surface_container_high),
+            surface_container_highest: l(
+                self.surface_container_highest,
+                d.surface_container_highest,
+            ),
+            primary: l(self.primary, d.primary),
+            on_primary: l(self.on_primary, d.on_primary),
+            primary_container: l(self.primary_container, d.primary_container),
+            on_primary_container: l(self.on_primary_container, d.on_primary_container),
+            secondary_container: l(self.secondary_container, d.secondary_container),
+            on_secondary_container: l(self.on_secondary_container, d.on_secondary_container),
+            on_surface: l(self.on_surface, d.on_surface),
+            on_surface_variant: l(self.on_surface_variant, d.on_surface_variant),
+            text_faint: l(self.text_faint, d.text_faint),
+            active_title: l(self.active_title, d.active_title),
+            error: l(self.error, d.error),
+            error_container: l(self.error_container, d.error_container),
+            ..*self
+        }
+    }
+
     pub fn bar_height(&self) -> f32 {
         if self.classic.player_bar_floating {
             self.classic.bar_height + self.classic.bar_margin[1]
@@ -620,6 +680,7 @@ impl BongTheme {
             preset: ThemePreset::LinuxRice,
             classic: PresetId::BetterYtm.spec(),
             is_light: false,
+            chrome_t: 0.0,
             accent_controls: false,
             classic_titlebar: false,
             centered_search_bar: false,
@@ -955,6 +1016,48 @@ mod tests {
             assert!(!np_dark.is_light);
             assert_eq!(np_dark.on_surface, TEXT);
             assert_eq!(np_dark.surface, light_theme.classic.solid_dark);
+        }
+    }
+
+    #[test]
+    fn light_to_dark_chrome_lerp_endpoints_and_midpoint_for_all_presets() {
+        use crate::ui::classic::chrome::{notch_fill, notch_fill_blend};
+        assert_eq!(np_chrome_t(true, 0.0), 0.0);
+        assert_eq!(np_chrome_t(true, 0.5), 0.5);
+        assert_eq!(np_chrome_t(true, 1.0), 1.0);
+        assert_eq!(np_chrome_t(false, 0.5), 0.0, "dark themes never blend");
+
+        for preset_id in PresetId::ALL {
+            let light = BongTheme::from_appearance(
+                &AppearanceConfig {
+                    preset: preset_id,
+                    theme_mode: ThemeMode::Light,
+                    ..Default::default()
+                },
+                None,
+                Color32::from_rgb(0x60, 0xCD, 0xFF),
+                true,
+            );
+            let dark = light.dark_for_now_playing();
+            let t0 = light.lerp_to_dark(0.0);
+            assert!(t0.is_light && t0.on_surface == light.on_surface);
+            assert_eq!(notch_fill_blend(&t0), notch_fill(true));
+            let t1 = light.lerp_to_dark(1.0);
+            assert!(!t1.is_light && t1.on_surface == dark.on_surface);
+            assert_eq!(notch_fill_blend(&t1), notch_fill(false));
+
+            let mid = light.lerp_to_dark(0.5);
+            assert_eq!(mid.chrome_t, 0.5);
+            let between = |m: u8, a: u8, b: u8| m >= a.min(b).saturating_sub(1) && m <= a.max(b) + 1;
+            assert!(between(mid.on_surface.r(), light.on_surface.r(), dark.on_surface.r()));
+            assert!(between(mid.surface.g(), light.surface.g(), dark.surface.g()));
+            assert_ne!(mid.surface, light.surface);
+            assert_ne!(mid.surface, dark.surface);
+            assert_ne!(notch_fill_blend(&mid), notch_fill(true));
+            assert_ne!(notch_fill_blend(&mid), notch_fill(false));
+
+            // Dark themes pass through untouched.
+            assert_eq!(dark.lerp_to_dark(0.5).surface, dark.surface);
         }
     }
 

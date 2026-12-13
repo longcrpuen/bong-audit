@@ -28,7 +28,7 @@ use crate::ui::classic::chrome::{
     paint_page_top_fade, render_floating_search_header, render_nav_rail, render_window_controls,
 };
 use crate::ui::classic::now_playing::{
-    NowPlayingTransition, NpTab, np_covers_page, render_now_playing_sheet_ex,
+    NOW_PLAYING_ANIM_SECS, NowPlayingTransition, NpTab, np_covers_page, render_now_playing_sheet_ex,
     step_now_playing_state,
 };
 use crate::ui::classic::pages::{
@@ -43,7 +43,7 @@ use crate::ui::classic::preset::{
     read_windows_apps_use_light_theme, should_animate_bg, should_spin_disc,
 };
 use crate::ui::classic::queue::render_queue_drawer;
-use crate::ui::classic::theme::{BongTheme, ThemePreset};
+use crate::ui::classic::theme::{BongTheme, ThemePreset, np_chrome_t};
 use crate::ui::classic::toast::render_toast;
 use crate::ui::fonts::install_fonts;
 use crate::ui::state::{
@@ -730,11 +730,14 @@ impl ClassicShell {
 
         out.toast_undo = render_toast(ctx, &self.theme, &mut self.toast, np_bottom_reserve, now);
 
-        let win_ctrl_theme = if np_step.slide_t >= 0.5 {
-            self.theme.dark_for_now_playing()
-        } else {
-            self.theme
-        };
+        let np_raw_t = ctx.animate_bool_with_time(
+            Id::new("now-playing-overlay"),
+            self.now_playing_open,
+            self.theme.scaled_anim_secs(NOW_PLAYING_ANIM_SECS),
+        );
+        let win_ctrl_theme = self
+            .theme
+            .lerp_to_dark(np_chrome_t(self.theme.is_light, np_raw_t));
         render_window_controls(
             ctx,
             &win_ctrl_theme,

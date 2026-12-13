@@ -145,7 +145,7 @@ pub fn item<R>(
         let state = d.get_temp_mut_or_default::<ArriveState>(state_id());
         state.active = true;
     });
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+    ui.ctx().request_repaint(); // paced by the shell's VSync-divisor gate
 
     let layer = ui.layer_id();
     let start = ui.painter().add(Shape::Noop);

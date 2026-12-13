@@ -17,7 +17,7 @@ use crate::ui::classic::preset::{
 use crate::ui::classic::search_bar::{
     SEARCH_PILL_MIN_WIDTH, render_search_bar_ex, should_paint_search_glass,
 };
-use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT, ThemePreset};
+use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT, ThemePreset, lerp_premul};
 use crate::ui::classic::vector::{self, IconKey};
 use crate::ui::color::{
     anim_bool_timed, attenuate_wash_color, lerp_color, mix_rgb, unorm_black, unorm_ink, unorm_tint,
@@ -91,6 +91,15 @@ pub(crate) fn notch_fill(is_light: bool) -> Color32 {
 }
 
 /// Right edge of the notch's items area (left of the divider).
+/// Notch fill honoring the Light -> Dark Now Playing blend carried by `theme.chrome_t`.
+pub(crate) fn notch_fill_blend(theme: &BongTheme) -> Color32 {
+    if theme.chrome_t > 0.0 {
+        lerp_premul(notch_fill(true), notch_fill(false), theme.chrome_t)
+    } else {
+        notch_fill(theme.is_light)
+    }
+}
+
 pub(crate) fn notch_items_right(screen: Rect) -> f32 {
     screen.right() - NOTCH_PAD_EDGE - NOTCH_BUTTONS_W - NOTCH_SEP
 }
@@ -636,7 +645,7 @@ pub fn render_window_controls(
                 // Painted on the Area's own layer so page items (a sublayer) sit above it.
                 let notch_gfx_painter = ui.painter().clone();
 
-                let notch_fill = notch_fill(theme.is_light);
+                let notch_fill = notch_fill_blend(theme);
                 let outer_ne_radius = if window_maximized {
                     0
                 } else {

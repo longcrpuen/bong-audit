@@ -3727,6 +3727,7 @@ mod tests {
             bottom: 760,
         };
 
+        let mut clock = 1.0_f64; // egui animations need monotonic time
         for preset in PresetId::ALL {
             for (mode, expect_dark_glass) in [(ThemeMode::Dark, true), (ThemeMode::Light, false)] {
                 {
@@ -3742,11 +3743,12 @@ mod tests {
                 }
 
                 let mut out = egui::FullOutput::default();
-                for step in 0..2 {
+                for _ in 0..2 {
+                    clock += 0.05;
                     out = ctx.run(
                         egui::RawInput {
                             screen_rect: Some(screen),
-                            time: Some(1.0 + f64::from(step) * 0.05),
+                            time: Some(clock),
                             ..Default::default()
                         },
                         |ctx| {

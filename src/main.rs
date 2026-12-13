@@ -140,16 +140,28 @@ impl VisibilityGate {
     }
 }
 
-/// Active scroll / hover / transition UI repaint floor (60 FPS).
-pub(crate) const ACTIVE_UI_FLOOR: Duration = Duration::from_millis(16);
-/// Continuous Kawarp shader / vinyl spin repaint cap (30 FPS).
-pub(crate) const SHADER_CAP_FLOOR: Duration = Duration::from_millis(33);
+/// Non-scroll UI animations (hover, `arrive::item`, fades) run at the largest integer VSync divisor
+/// of the monitor rate that stays at or below this (72 FPS on 144 Hz, 60 FPS on 60/120 Hz).
+pub(crate) const UI_TARGET_HZ: f64 = 72.0;
+/// Continuous Kawarp / vinyl shader-only animation target (36 FPS on 144 Hz, 30 FPS on 60/120 Hz).
+pub(crate) const SHADER_TARGET_HZ: f64 = 36.0;
 
-/// Frame-pacing guard mirroring `ytm-rs` `ui/pace.rs`: holds redraws to at least `16ms` (60 FPS)
-/// during active UI/scroll transitions, `33ms` (30 FPS) for continuous shaders, and `0 Hz` when idle/hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaceMode {
+    /// Wheel input / inertial glide: native monitor VSync (1:1), no artificial clamp.
+    Scroll,
+    /// Hover, arrive, scrollbar fade, Now Playing open/close.
+    Ui,
+    /// Shader-only backdrop animation.
+    Shader,
+}
+
+/// Frame-pacing guard mirroring `ytm-rs` `ui/pace.rs`: native VSync while scrolling, an integer
+/// VSync divisor for UI animation / shader-only frames, and `0 Hz` when idle/hidden.
 struct FramePacer {
     last_frame_start: Option<Instant>,
-    gap: Option<Duration>,
+    monitor_hz: f64,
+    mode: PaceMode,
     gap_checked: Instant,
     override_hz: Option<f64>,
     log_fps: bool,
@@ -169,7 +181,8 @@ impl FramePacer {
             std::env::var_os("BONG_FPS_LOG").is_some() || std::env::var_os("YTM_FPS_LOG").is_some();
         Self {
             last_frame_start: None,
-            gap: Self::compute_gap(None, override_hz),
+            monitor_hz: override_hz.unwrap_or(60.0),
+            mode: PaceMode::Ui,
             gap_checked: now.checked_sub(Duration::from_secs(2)).unwrap_or(now),
             override_hz,
             log_fps,
@@ -179,58 +192,51 @@ impl FramePacer {
         }
     }
 
-    fn compute_gap(monitor_hz: Option<f64>, override_hz: Option<f64>) -> Option<Duration> {
-        match override_hz {
-            Some(hz) if hz > 1.0 => Some(Duration::from_secs_f64(1.0 / hz)),
-            _ => Some(
-                monitor_hz
-                    .filter(|&hz| hz >= 10.0)
-                    .map(|hz| Duration::from_secs_f64(0.9 / hz))
-                    .unwrap_or(ACTIVE_UI_FLOOR)
-                    .max(ACTIVE_UI_FLOOR),
-            ),
+    /// Smallest integer divisor `d` of `monitor_hz` with `monitor_hz / d <= max_hz`.
+    fn divisor(monitor_hz: f64, max_hz: f64) -> f64 {
+        (monitor_hz / max_hz - 1e-6).ceil().max(1.0)
+    }
+
+    /// Effective frame rate for `mode` on a `monitor_hz` display.
+    fn fps(monitor_hz: f64, mode: PaceMode) -> f64 {
+        match mode {
+            PaceMode::Scroll => monitor_hz,
+            PaceMode::Ui => monitor_hz / Self::divisor(monitor_hz, UI_TARGET_HZ),
+            PaceMode::Shader => monitor_hz / Self::divisor(monitor_hz, SHADER_TARGET_HZ),
         }
     }
 
+    /// Gap between frame starts: a little under one period (0.9) when VSync sets the real pace,
+    /// exact for the `BONG_FPS` dev override.
+    fn gap_for(&self, mode: PaceMode) -> Duration {
+        let slack = if self.override_hz.is_some() { 1.0 } else { 0.9 };
+        Duration::from_secs_f64(slack / Self::fps(self.monitor_hz, mode))
+    }
+
+    /// Input-driven redraw gate: native while scrolling, else the UI divisor.
     fn min_ui_gap(&self) -> Duration {
-        self.gap.unwrap_or(ACTIVE_UI_FLOOR)
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn clamp_delay(
-        &self,
-        requested: Duration,
-        active_ui: bool,
-        shader_only: bool,
-        paused_or_hidden: bool,
-    ) -> Option<Duration> {
-        if paused_or_hidden {
-            return None;
-        }
-        if active_ui {
-            Some(requested.max(self.min_ui_gap()))
-        } else if shader_only {
-            Some(requested.max(SHADER_CAP_FLOOR))
+        self.gap_for(if self.mode == PaceMode::Scroll {
+            PaceMode::Scroll
         } else {
-            Some(requested.max(self.min_ui_gap()))
-        }
+            PaceMode::Ui
+        })
     }
 
     fn refresh_from_window(&mut self, window: &Window, now: Instant) {
-        if now.saturating_duration_since(self.gap_checked) >= Duration::from_secs(1) {
-            let monitor_hz = window
+        if self.override_hz.is_none()
+            && now.saturating_duration_since(self.gap_checked) >= Duration::from_secs(1)
+        {
+            self.monitor_hz = window
                 .current_monitor()
                 .and_then(|m| m.refresh_rate_millihertz())
                 .filter(|&mhz| mhz >= 10_000)
-                .map(|mhz| f64::from(mhz) / 1000.0);
-            self.gap = Self::compute_gap(monitor_hz, self.override_hz);
+                .map_or(60.0, |mhz| f64::from(mhz) / 1000.0);
             self.gap_checked = now;
         }
     }
 
     fn remaining_gap(&self, now: Instant) -> Option<Duration> {
-        let (last, gap) = (self.last_frame_start?, self.gap?);
-        let next = last + gap;
+        let next = self.last_frame_start? + self.min_ui_gap();
         (next > now).then(|| next - now)
     }
 
@@ -494,6 +500,9 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         if let WindowEvent::Occluded(occluded) = event {
             self.vis_gate.window_occluded = occluded;
         }
+        if matches!(event, WindowEvent::MouseWheel { .. }) {
+            self.pacer.mode = PaceMode::Scroll;
+        }
         if let WindowEvent::Resized(new_size) = event {
             self.pending_resize = Some((new_size.width, new_size.height));
         }
@@ -645,17 +654,20 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     tracing::warn!("D3D11 render failed: {err}");
                 }
 
-                let active_ui = (glide_active && !tab_changed) || rt.app.has_active_animation();
+                let scroll_active = glide_active && !tab_changed;
+                let active_ui = scroll_active || rt.app.has_active_animation();
                 let shader_only = !active_ui && rt.app.is_shader_only_animating();
-                let ui_floor = self.pacer.min_ui_gap();
-                let floor = if shader_only {
-                    SHADER_CAP_FLOOR.max(ui_floor)
+                self.pacer.mode = if scroll_active {
+                    PaceMode::Scroll
+                } else if shader_only {
+                    PaceMode::Shader
                 } else {
-                    ui_floor
+                    PaceMode::Ui
                 };
+                let floor = self.pacer.gap_for(self.pacer.mode);
 
                 if active_ui {
-                    self.schedule_repaint_from(frame_start, ui_floor);
+                    self.schedule_repaint_from(frame_start, floor);
                 } else if let Some(delay) = app_repaint {
                     self.schedule_repaint_from(frame_start, delay.max(floor));
                 }
@@ -902,49 +914,48 @@ mod tests {
     }
 
     #[test]
-    fn frame_pacer_enforces_60fps_scroll_floor_30fps_shader_cap_and_0fps_idle() {
+    fn frame_pacer_native_scroll_integer_divisor_ui_shader_and_0fps_hidden() {
+        use PaceMode::{Scroll, Shader, Ui};
+        // (monitor Hz, scroll, ui, shader)
+        for (hz, scroll, ui, shader) in [
+            (144.0, 144.0, 72.0, 36.0),
+            (120.0, 120.0, 60.0, 30.0),
+            (60.0, 60.0, 60.0, 30.0),
+        ] {
+            assert_eq!(FramePacer::fps(hz, Scroll), scroll);
+            assert_eq!(FramePacer::fps(hz, Ui), ui);
+            assert_eq!(FramePacer::fps(hz, Shader), shader);
+        }
+
         let t0 = Instant::now();
         let mut pacer = FramePacer::new(t0);
-        pacer.gap = FramePacer::compute_gap(Some(60.0), None);
-        assert_eq!(pacer.gap, Some(ACTIVE_UI_FLOOR));
-        assert_eq!(FramePacer::compute_gap(None, None), Some(ACTIVE_UI_FLOOR));
-        // High-refresh monitors (144 Hz / 240 Hz) still enforce the 16ms (60 FPS) scroll/UI floor.
-        assert_eq!(
-            FramePacer::compute_gap(Some(144.0), None),
-            Some(ACTIVE_UI_FLOOR)
-        );
-        assert_eq!(
-            FramePacer::compute_gap(Some(240.0), None),
-            Some(ACTIVE_UI_FLOOR)
-        );
-        assert_eq!(
-            FramePacer::compute_gap(Some(60.0), Some(100.0)),
-            Some(Duration::from_millis(10))
-        );
+        pacer.monitor_hz = 144.0;
+        // Scroll glide: 0.9 / 144 Hz ~= 6.25 ms, no 16 ms clamp.
+        pacer.mode = Scroll;
+        assert!(pacer.gap_for(Scroll) < Duration::from_millis(7));
+        assert_eq!(pacer.min_ui_gap(), pacer.gap_for(Scroll));
+        // UI animation / shader gaps are whole VSync periods (2 and 4) minus 10% slack.
+        assert_eq!(pacer.gap_for(Ui), Duration::from_secs_f64(0.9 / 72.0));
+        assert_eq!(pacer.gap_for(Shader), Duration::from_secs_f64(0.9 / 36.0));
 
-        // First frame runs immediately.
+        // First frame runs immediately; a 1000 Hz event 1 ms later is held to the scroll gap.
         assert_eq!(pacer.remaining_gap(t0), None);
         pacer.mark_frame_start(t0);
+        let wait = pacer.remaining_gap(t0 + Duration::from_millis(1)).unwrap();
+        assert!(wait < Duration::from_millis(6));
+        assert_eq!(pacer.remaining_gap(t0 + Duration::from_millis(7)), None);
+        // Back in UI mode the input gate widens to the 72 FPS gap.
+        pacer.mode = Ui;
+        assert!(pacer.remaining_gap(t0 + Duration::from_millis(7)).is_some());
 
-        // 1000 Hz mouse move / 0ms ScrollArea fade 1 ms later -> held back for 15 ms (16ms floor).
-        assert_eq!(
-            pacer.remaining_gap(t0 + Duration::from_millis(1)),
-            Some(Duration::from_millis(15))
-        );
-        assert_eq!(pacer.remaining_gap(t0 + Duration::from_millis(16)), None);
+        // Dev override pins the frame period exactly.
+        pacer.override_hz = Some(100.0);
+        pacer.monitor_hz = 100.0;
+        assert_eq!(pacer.gap_for(Scroll), Duration::from_millis(10));
 
-        // Active scroll/UI floor = 16ms, shader-only cap = 33ms, paused/occluded = None (0 FPS).
-        assert_eq!(
-            pacer.clamp_delay(Duration::ZERO, true, false, false),
-            Some(Duration::from_millis(16))
-        );
-        assert_eq!(
-            pacer.clamp_delay(Duration::from_millis(16), false, true, false),
-            Some(Duration::from_millis(33))
-        );
-        assert_eq!(
-            pacer.clamp_delay(Duration::from_millis(16), false, true, true),
-            None
-        );
+        // Paused / minimized / occluded = 0 FPS: the visibility gate drops every redraw.
+        let mut gate = VisibilityGate::default();
+        gate.update(true, false, true);
+        assert!(gate.is_hidden);
     }
 }
