@@ -21,9 +21,9 @@ use crate::audio::decoder::{
     start_track_decoder_with_options,
 };
 use crate::audio::mixer::{
-    DECLICK_FADE_MS, FadeCurve, MANUAL_SWITCH_CROSSFADE_MS, MAX_LEADING_SILENCE_TRIM_MS, MixerCmd,
-    MixerTelemetry, MultiVoiceMixer, OUTRO_SILENCE_THRESHOLD_LINEAR, OUTRO_WINDOW_MAX_MS,
-    OUTRO_WINDOW_MIN_MS, PAUSE_FADE_MS, RAPID_SKIP_CROSSFADE_MS, SEEK_CROSSFADE_MS, Voice,
+    MAX_LEADING_SILENCE_TRIM_MS, MICRO_RAMP_MS, MixerCmd, MixerTelemetry, MultiVoiceMixer,
+    OUTRO_SILENCE_THRESHOLD_LINEAR, PAUSE_FADE_MS, RAPID_SKIP_CROSSFADE_MS, SEEK_CROSSFADE_MS,
+    Voice,
 };
 use crate::audio::resampler::StereoResampler;
 use crate::db::Db;
@@ -38,7 +38,7 @@ const PREFETCH_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const RAPID_SKIP_WINDOW: Duration = Duration::from_millis(600);
 /// Deck B ignores the active-fill yield guard once this close (plus crossfade) to the end.
 const PREFETCH_URGENT_LEAD_MS: u64 = 30_000;
-const OUTRO_SILENCE_HOLD: Duration = Duration::from_millis(350);
+const OUTRO_SILENCE_HOLD: Duration = Duration::from_millis(400);
 const RELATED_FETCH_LIMIT: usize = 15;
 const RELATED_FETCH_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const DEVICE_CHECK: Duration = Duration::from_secs(1);
@@ -183,8 +183,7 @@ enum TransitionGate {
 #[derive(Debug, Clone, Copy)]
 struct AutoMixParams {
     crossfade_ms: u32,
-    curve: FadeCurve,
-    bass_swap: bool,
+    style: CrossfadeStyle,
     loudness_match: bool,
 }
 
@@ -192,85 +191,53 @@ fn compute_automix_params(
     kind: TransitionKind,
     is_rapid_skip: bool,
     user_crossfade_ms: u32,
+    style: CrossfadeStyle,
 ) -> AutoMixParams {
     match kind {
         TransitionKind::Seek => AutoMixParams {
             crossfade_ms: SEEK_CROSSFADE_MS,
-            curve: FadeCurve::EqualPower,
-            bass_swap: false,
+            style: CrossfadeStyle::Smooth,
             loudness_match: false,
         },
         TransitionKind::AutoAdvance => {
             if user_crossfade_ms == 0 {
                 AutoMixParams {
-                    crossfade_ms: DECLICK_FADE_MS,
-                    curve: FadeCurve::EqualPower,
-                    bass_swap: false,
+                    crossfade_ms: MICRO_RAMP_MS,
+                    style: CrossfadeStyle::Smooth,
                     loudness_match: false,
                 }
             } else {
                 AutoMixParams {
-                    crossfade_ms: user_crossfade_ms.clamp(DECLICK_FADE_MS, 8_000),
-                    curve: FadeCurve::AsymmetricS,
-                    bass_swap: true,
-                    loudness_match: true,
+                    crossfade_ms: user_crossfade_ms.clamp(MICRO_RAMP_MS, MAX_CROSSFADE_MS),
+                    style,
+                    loudness_match: false,
                 }
             }
         }
         TransitionKind::ManualSwitch => {
             if user_crossfade_ms == 0 {
                 AutoMixParams {
-                    crossfade_ms: DECLICK_FADE_MS,
-                    curve: FadeCurve::EqualPower,
-                    bass_swap: false,
+                    crossfade_ms: MICRO_RAMP_MS,
+                    style: CrossfadeStyle::Smooth,
                     loudness_match: false,
                 }
             } else if is_rapid_skip {
                 AutoMixParams {
-                    crossfade_ms: RAPID_SKIP_CROSSFADE_MS,
-                    curve: FadeCurve::EqualPower,
-                    bass_swap: false,
+                    crossfade_ms: RAPID_SKIP_CROSSFADE_MS
+                        .min(user_crossfade_ms)
+                        .max(MICRO_RAMP_MS),
+                    style: CrossfadeStyle::Smooth,
                     loudness_match: false,
                 }
             } else {
                 AutoMixParams {
-                    crossfade_ms: MANUAL_SWITCH_CROSSFADE_MS,
-                    curve: FadeCurve::EqualPower,
-                    bass_swap: false,
+                    crossfade_ms: user_crossfade_ms.clamp(MICRO_RAMP_MS, MAX_CROSSFADE_MS),
+                    style,
                     loudness_match: false,
                 }
             }
         }
     }
-}
-
-/// Returns the bounded Smart Outro monitoring window (`8–15 s`) for a given `crossfade_ms`.
-fn smart_outro_window_ms(crossfade_ms: u32) -> u64 {
-    u64::from(crossfade_ms)
-        .saturating_add(OUTRO_WINDOW_MIN_MS)
-        .clamp(OUTRO_WINDOW_MIN_MS, OUTRO_WINDOW_MAX_MS)
-}
-
-/// Returns `true` when the active track is inside the bounded Smart Outro window (`8–15 s`
-/// from track end, past midpoint) and its trailing RMS falls below `-35 dBFS`.
-fn is_in_smart_outro_trigger(
-    crossfade_ms: u32,
-    duration_ms: u64,
-    pos_ms: u64,
-    tail_ms_plus1: u64,
-    active_rms: f32,
-) -> bool {
-    if crossfade_ms == 0 || duration_ms <= 2_000 || pos_ms < duration_ms / 2 {
-        return false;
-    }
-    let meta_rem = duration_ms.saturating_sub(pos_ms);
-    let effective_rem = if tail_ms_plus1 > 0 {
-        meta_rem.min(tail_ms_plus1 - 1)
-    } else {
-        meta_rem
-    };
-    effective_rem <= smart_outro_window_ms(crossfade_ms)
-        && active_rms < OUTRO_SILENCE_THRESHOLD_LINEAR
 }
 
 /// Cancels the superseded outgoing decoder once its crossfade tail has finished (or immediately
@@ -1223,13 +1190,25 @@ impl AudioEngine {
         }
     }
 
-    /// Restarts the current track (with bidirectional seek micro-crossfade) if past 3 seconds,
-    /// or skips to the previous track in the queue with a symmetric crossfade.
+    /// Restarts the current track at `00:00` if past 3 seconds (or at the start of the queue
+    /// without Repeat All), or skips to the previous track in the queue — applying the exact
+    /// same configured Auto-Mix duration and [`CrossfadeStyle`] as [`Self::next`].
     pub fn prev(&self) {
+        enum PrevAction {
+            RestartCurrent {
+                track: Track,
+                queue_index: Option<usize>,
+            },
+            PlayIndex(usize),
+        }
+
         let action = {
             let Ok(st) = self.inner.state.lock() else {
                 return;
             };
+            if st.idle_restored_track().is_some() {
+                return;
+            }
             let switching_tracks = st.snapshot.loading_track.is_some();
             let pos = if switching_tracks {
                 0
@@ -1241,33 +1220,49 @@ impl AudioEngine {
                 st.snapshot.position_ms
             };
             if pos > 3000 {
-                Some(Ok(0u64))
+                st.snapshot
+                    .active_track
+                    .clone()
+                    .map(|track| PrevAction::RestartCurrent {
+                        track,
+                        queue_index: st.snapshot.queue_index,
+                    })
             } else if let Some(idx) = st.nav_queue_index() {
                 if idx > 0 {
-                    Some(Err(idx - 1))
+                    Some(PrevAction::PlayIndex(idx - 1))
                 } else if st.snapshot.repeat_mode == RepeatMode::All && st.snapshot.queue.len() > 1
                 {
-                    Some(Err(st.snapshot.queue.len() - 1))
-                } else if st.snapshot.active_track.is_some() {
-                    Some(Ok(0u64))
+                    Some(PrevAction::PlayIndex(st.snapshot.queue.len() - 1))
                 } else {
-                    None
+                    st.snapshot
+                        .active_track
+                        .clone()
+                        .map(|track| PrevAction::RestartCurrent {
+                            track,
+                            queue_index: Some(idx),
+                        })
                 }
-            } else if st.snapshot.active_track.is_some() {
-                Some(Ok(0u64))
             } else {
-                None
+                st.snapshot
+                    .active_track
+                    .clone()
+                    .map(|track| PrevAction::RestartCurrent {
+                        track,
+                        queue_index: None,
+                    })
             }
         };
 
         match action {
-            Some(Ok(pos_ms)) => self.seek(pos_ms),
-            Some(Err(prev_idx)) => self.play_queue_index(prev_idx),
+            Some(PrevAction::RestartCurrent { track, queue_index }) => {
+                self.start_track_playback(track, 0, TransitionKind::ManualSwitch, queue_index);
+            }
+            Some(PrevAction::PlayIndex(prev_idx)) => self.play_queue_index(prev_idx),
             None => {}
         }
     }
 
-    /// Toggles pause/resume with a ~200ms pause / ~160ms resume smooth cosine fade.
+    /// Toggles pause/resume with a smooth ~25ms click-free micro-fade.
     pub fn toggle_pause(&self) {
         let new_paused = {
             let Ok(mut st) = self.inner.state.lock() else {
@@ -1351,7 +1346,7 @@ impl AudioEngine {
         }
     }
 
-    /// Seeks the active track to `target_ms` using the cached stream/segment session and a ~32ms micro-crossfade.
+    /// Seeks the active track to `target_ms` using the cached stream/segment session and a ~200ms smooth crossfade.
     pub fn seek(&self, target_ms: u64) {
         let track_and_clamped = {
             let Ok(st) = self.inner.state.lock() else {
@@ -1559,8 +1554,8 @@ impl AudioEngine {
             let _ = sync_state_from_telemetry(&self.inner, &mut st);
             let new_gen = st.next_generation_id();
 
-            // Keep armed Deck B alive across intra-track seeks; cancel immediately on track switches.
-            if !is_seek {
+            // Keep armed Deck B alive across intra-track seeks and current-track restarts; cancel on track switches.
+            if !is_seek && st.snapshot.active_track.as_ref().map(|t| t.id) != Some(track.id) {
                 st.cancel_prefetch();
             }
 
@@ -1803,7 +1798,12 @@ impl AudioEngine {
                 st.snapshot.position_ms = trimmed_pos_ms;
             }
             st.snapshot.is_buffering = false;
-            let params = compute_automix_params(kind, is_rapid_skip, st.snapshot.crossfade_ms);
+            let params = compute_automix_params(
+                kind,
+                is_rapid_skip,
+                st.snapshot.crossfade_ms,
+                st.snapshot.crossfade_style,
+            );
             let active_now = !st.desired_paused;
             if active_now {
                 st.host_active_reported = true;
@@ -1822,8 +1822,7 @@ impl AudioEngine {
             MixerCmd::AutoMixTo {
                 voice,
                 crossfade_ms: params.crossfade_ms,
-                curve: params.curve,
-                bass_swap: params.bass_swap,
+                style: params.style,
                 loudness_match: params.loudness_match,
             },
         );
@@ -2542,13 +2541,18 @@ fn try_trigger_prefetched_transition(
         } else {
             TransitionKind::ManualSwitch
         };
-        let params = compute_automix_params(kind, is_rapid_skip, st.snapshot.crossfade_ms);
+        let params = compute_automix_params(
+            kind,
+            is_rapid_skip,
+            st.snapshot.crossfade_ms,
+            st.snapshot.crossfade_style,
+        );
         let voice_rate = if voice.sample_rate > 0 {
             voice.sample_rate
         } else {
             inner.current_sample_rate()
         };
-        if is_auto_advance && params.crossfade_ms > DECLICK_FADE_MS {
+        if is_auto_advance && params.crossfade_ms > MICRO_RAMP_MS {
             voice.skip_leading_silence(voice_rate, MAX_LEADING_SILENCE_TRIM_MS);
         }
         let start_pos_ms = (voice.start_offset_frames * 1000) / u64::from(voice_rate.max(1));
@@ -2589,8 +2593,7 @@ fn try_trigger_prefetched_transition(
         MixerCmd::AutoMixTo {
             voice: handoff.voice,
             crossfade_ms: handoff.params.crossfade_ms,
-            curve: handoff.params.curve,
-            bass_swap: handoff.params.bass_swap,
+            style: handoff.params.style,
             loudness_match: handoff.params.loudness_match,
         },
     );
@@ -2715,16 +2718,13 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
                     && pos_ms > 0
                     && remaining_ms <= u64::from(crossfade_ms));
 
-            let smart_outro_below_threshold = tel_gen == cur_gen
+            let near_eof = crossfade_ms > 0
+                && duration_ms > 0
+                && tel_gen == cur_gen
                 && active_voices > 0
-                && is_in_smart_outro_trigger(
-                    crossfade_ms,
-                    duration_ms,
-                    pos_ms,
-                    tail_ms_plus1,
-                    active_rms,
-                );
-            let outro_silence_hit = if smart_outro_below_threshold {
+                && pos_ms > 1_000
+                && remaining_ms <= u64::from(crossfade_ms).saturating_add(12_000);
+            let outro_silence_hit = if near_eof && active_rms < OUTRO_SILENCE_THRESHOLD_LINEAR {
                 let started = st.outro_silence_started_at.get_or_insert_with(Instant::now);
                 started.elapsed() >= OUTRO_SILENCE_HOLD
             } else {
@@ -4009,73 +4009,69 @@ mod tests {
     }
 
     #[test]
-    fn automix_params_respect_4way_crossfade_pro_profiles() {
-        // 1. Manual switch with Auto-Mix disabled (0ms) -> clean 30ms de-click EqualPower
-        let p0 = compute_automix_params(TransitionKind::ManualSwitch, false, 0);
-        assert_eq!(p0.crossfade_ms, DECLICK_FADE_MS);
-        assert!((25..=40).contains(&p0.crossfade_ms));
-        assert_eq!(p0.curve, FadeCurve::EqualPower);
-        assert!(!p0.bass_swap);
-        assert!(!p0.loudness_match);
-
-        // 2. Manual switch with crossfade enabled -> symmetric 400ms (in 300-500ms) EqualPower
-        for user_ms in [500, 1500, 3500, 7500] {
-            let pm = compute_automix_params(TransitionKind::ManualSwitch, false, user_ms);
-            assert_eq!(pm.crossfade_ms, MANUAL_SWITCH_CROSSFADE_MS);
-            assert!((300..=500).contains(&pm.crossfade_ms));
-            assert_eq!(pm.curve, FadeCurve::EqualPower);
-            assert!(!pm.bass_swap);
-            assert!(!pm.loudness_match);
+    fn automix_params_respect_user_duration_and_style_on_auto_and_manual() {
+        // 1. Disabled Auto-Mix (0ms) -> 20ms anti-click floor, Smooth on both AutoAdvance & ManualSwitch
+        for kind in [TransitionKind::AutoAdvance, TransitionKind::ManualSwitch] {
+            let p0 = compute_automix_params(kind, false, 0, CrossfadeStyle::BassSwap);
+            assert_eq!(p0.crossfade_ms, MICRO_RAMP_MS);
+            assert_eq!(p0.style, CrossfadeStyle::Smooth);
+            assert!(!p0.loudness_match);
         }
 
-        // 3. Rapid consecutive skip (< 600ms) -> snappy 120ms EqualPower
-        let prapid = compute_automix_params(TransitionKind::ManualSwitch, true, 6000);
+        // 2. Full user duration (including 9000ms) and all 3 styles (Linear / Smooth / BassSwap)
+        //    are respected identically on AutoAdvance AND ManualSwitch (Next / Prev / Click track).
+        for kind in [TransitionKind::AutoAdvance, TransitionKind::ManualSwitch] {
+            for style in [
+                CrossfadeStyle::Linear,
+                CrossfadeStyle::Smooth,
+                CrossfadeStyle::BassSwap,
+            ] {
+                for user_ms in [500, 3_500, 9_000, 12_000] {
+                    let p = compute_automix_params(kind, false, user_ms, style);
+                    assert_eq!(p.crossfade_ms, user_ms, "{kind:?} must honor {user_ms}ms");
+                    assert_eq!(p.style, style, "{kind:?} must honor {style:?}");
+                    assert!(!p.loudness_match);
+                }
+                let p_cap = compute_automix_params(kind, false, 20_000, style);
+                assert_eq!(p_cap.crossfade_ms, MAX_CROSSFADE_MS);
+                assert_eq!(p_cap.style, style);
+            }
+        }
+
+        // 3. Rapid consecutive skip (< 600ms) -> snappy 250ms Smooth (never expanding shorter user setting)
+        let prapid = compute_automix_params(
+            TransitionKind::ManualSwitch,
+            true,
+            9_000,
+            CrossfadeStyle::BassSwap,
+        );
         assert_eq!(prapid.crossfade_ms, RAPID_SKIP_CROSSFADE_MS);
-        assert_eq!(prapid.curve, FadeCurve::EqualPower);
-        assert!(!prapid.bass_swap);
+        assert_eq!(prapid.style, CrossfadeStyle::Smooth);
 
-        // 4. Auto-Advance Crossfade Pro -> Asymmetric S-curve + 120 Hz Bass-Swap + Static Loudness Match
-        let pauto = compute_automix_params(TransitionKind::AutoAdvance, false, 8000);
-        assert_eq!(pauto.crossfade_ms, 8000);
-        assert_eq!(pauto.curve, FadeCurve::AsymmetricS);
-        assert!(pauto.bass_swap);
-        assert!(pauto.loudness_match);
+        let prapid_short = compute_automix_params(
+            TransitionKind::ManualSwitch,
+            true,
+            100,
+            CrossfadeStyle::Linear,
+        );
+        assert_eq!(prapid_short.crossfade_ms, 100);
+        assert_eq!(prapid_short.style, CrossfadeStyle::Smooth);
 
-        let pauto_zero = compute_automix_params(TransitionKind::AutoAdvance, false, 0);
-        assert_eq!(pauto_zero.crossfade_ms, DECLICK_FADE_MS);
-        assert_eq!(pauto_zero.curve, FadeCurve::EqualPower);
-        assert!(!pauto_zero.bass_swap);
-        assert!(!pauto_zero.loudness_match);
-
-        // 5. Bidirectional Seek -> 32ms (25-40ms) EqualPower, no bass-swap, no loudness match
-        let pseek = compute_automix_params(TransitionKind::Seek, false, 3500);
+        // 4. Bidirectional Seek -> 200ms Smooth equal-power crossfade, no loudness match
+        let pseek = compute_automix_params(
+            TransitionKind::Seek,
+            false,
+            9_000,
+            CrossfadeStyle::BassSwap,
+        );
         assert_eq!(pseek.crossfade_ms, SEEK_CROSSFADE_MS);
-        assert!((25..=40).contains(&pseek.crossfade_ms));
-        assert_eq!(pseek.curve, FadeCurve::EqualPower);
-        assert!(!pseek.bass_swap);
+        assert_eq!(pseek.crossfade_ms, 200);
+        assert_eq!(pseek.style, CrossfadeStyle::Smooth);
         assert!(!pseek.loudness_match);
     }
 
     #[test]
-    fn smart_outro_triggers_below_minus_35dbfs_inside_bounded_window_only() {
-        assert_eq!(smart_outro_window_ms(500), 8_500);
-        assert_eq!(smart_outro_window_ms(3_500), 11_500);
-        assert_eq!(smart_outro_window_ms(8_000), 15_000);
-
-        // Quiet breakdown mid-track (90s remaining) must NEVER trigger Smart Outro.
-        assert!(!is_in_smart_outro_trigger(3_500, 180_000, 90_000, 0, 0.005));
-        // Quiet intro in first half of a short track must NEVER trigger.
-        assert!(!is_in_smart_outro_trigger(3_500, 12_000, 2_000, 0, 0.005));
-        // Inside 11.5s outro window, loud music (-20 dBFS = 0.10) must NOT trigger early.
-        assert!(!is_in_smart_outro_trigger(3_500, 180_000, 171_000, 0, 0.10));
-        // Inside 11.5s outro window, trailing signal below -35 dBFS (~0.01778) MUST trigger early!
-        assert!(is_in_smart_outro_trigger(3_500, 180_000, 171_000, 0, 0.015));
-        // Disabled crossfade (0 ms) does not early-trigger AutoMix outro.
-        assert!(!is_in_smart_outro_trigger(0, 180_000, 171_000, 0, 0.005));
-    }
-
-    #[test]
-    fn symmetric_manual_prev_next_crossfade_and_exact_ui_track_switch_sync() {
+    fn symmetric_manual_prev_next_and_prev_restart_at_zero_apply_automix() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -4085,7 +4081,7 @@ mod tests {
         rt.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
             let addr = listener.local_addr().expect("addr");
-            let wav = Arc::new(make_test_wav_48k(0, 48_000 * 4, 440.0));
+            let wav = Arc::new(make_test_wav_48k(0, 48_000 * 6, 440.0));
             let gate_open = Arc::new(AtomicBool::new(true));
             let gate_notify = Arc::new(tokio::sync::Notify::new());
             let srv_cancel = CancellationToken::new();
@@ -4146,13 +4142,15 @@ mod tests {
                 .expect("seed client_id");
             let sc = ScClient::new(db.clone()).expect("sc");
             let engine = AudioEngine::new_headless_for_test(sc, db, rt.handle().clone(), 48_000);
-            engine.set_crossfade_ms(3_500);
+            // Configure 1,200 ms + BassSwap (> 400 ms old manual override) to verify full duration is honored.
+            engine.set_crossfade_ms(1_200);
+            engine.set_crossfade_style(CrossfadeStyle::BassSwap);
 
             let make_track = |id: u64| Track {
                 id,
                 title: format!("Sync {id}"),
                 artist: "Bông".into(),
-                duration_ms: 4_000,
+                duration_ms: 6_000,
                 artwork_url: None,
                 waveform_url: None,
                 permalink_url: format!("https://soundcloud.com/bong/sync-{id}"),
@@ -4181,7 +4179,8 @@ mod tests {
             }
             assert!(t1_ready, "Track 1 failed to start");
 
-            // Press Next while Track 2 is gated: UI active_track AND queue_index MUST stay on Track 1!
+            // 1. Next while Track 2 is gated: UI active_track AND queue_index stay on Track 1 until commit.
+            tokio::time::sleep(Duration::from_millis(650)).await;
             engine.next();
             tokio::time::sleep(Duration::from_millis(60)).await;
             let pre_commit = engine.snapshot();
@@ -4194,11 +4193,10 @@ mod tests {
             assert_eq!(pre_commit.loading_track.as_ref().map(|t| t.id), Some(2));
             assert_eq!(pre_commit.active_voices, 1);
 
-            // Release Track 2 -> UI active_track + queue_index switch atomically as Track 2 enters
-            // audible playback while Track 1 smoothly fades out in background (active_voices == 2).
+            // Release Track 2 -> overlaps Track 1 for full configured Auto-Mix (still overlapping past 500 ms!).
             gate_open.store(true, Ordering::Release);
             gate_notify.notify_waiters();
-            let mut saw_synced_overlap = false;
+            let mut saw_next_overlap = false;
             for _ in 0..100 {
                 let s = engine.snapshot();
                 if !s.is_buffering
@@ -4207,19 +4205,103 @@ mod tests {
                     && s.is_crossfading
                     && s.active_voices >= 2
                 {
-                    saw_synced_overlap = true;
+                    saw_next_overlap = true;
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert!(
-                saw_synced_overlap,
-                "UI active_track/queue_index must advance at exact moment incoming overlaps outgoing"
+                saw_next_overlap,
+                "Next must trigger smooth Auto-Mix overlap with exact UI sync"
+            );
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            let mid_next = engine.snapshot();
+            assert!(
+                mid_next.is_crossfading && mid_next.active_voices >= 2,
+                "Next manual switch must honor configured 1200ms Auto-Mix (not cut at 400ms)"
             );
 
-            // Wait briefly (< 3000ms) then press Prev -> symmetric backward manual switch crossfade back to Track 1!
+            // Wait until Track 1 finishes fading out so Track 2 is steady.
+            let mut settled_after_next = false;
+            for _ in 0..200 {
+                let s = engine.snapshot();
+                if s.active_voices == 1 && !s.is_crossfading {
+                    settled_after_next = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(settled_after_next, "Track 1 did not finish fading out after Next");
+
+            // 1b. Prev when past 3s on Track 2 -> restarts Track 2 at 00:00 with full configured Auto-Mix!
+            engine.seek(4_000);
+            let mut seeked_past_3s = false;
+            for _ in 0..100 {
+                let s = engine.snapshot();
+                if !s.is_buffering
+                    && s.active_voices == 1
+                    && !s.is_crossfading
+                    && s.position_ms >= 3_500
+                {
+                    seeked_past_3s = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(seeked_past_3s, "Track 2 failed to seek past 3000ms");
+
+            let gen_before_pos_restart = engine.snapshot().generation_id;
             engine.prev();
-            let mut saw_prev_overlap = false;
+            let mut saw_pos_restart_overlap = false;
+            for _ in 0..100 {
+                let s = engine.snapshot();
+                if !s.is_buffering
+                    && s.confirmed_generation_id > gen_before_pos_restart
+                    && s.active_track.as_ref().map(|t| t.id) == Some(2)
+                    && s.queue_index == Some(1)
+                    && s.is_crossfading
+                    && s.active_voices >= 2
+                {
+                    saw_pos_restart_overlap = true;
+                    assert!(
+                        s.position_ms < 500,
+                        "Prev restart (>3s) must reset position to 00:00, got {} ms",
+                        s.position_ms
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                saw_pos_restart_overlap,
+                "Prev restart (>3s) must smoothly crossfade Track 2 back to 00:00"
+            );
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            let mid_pos_restart = engine.snapshot();
+            assert!(
+                mid_pos_restart.is_crossfading && mid_pos_restart.active_voices >= 2,
+                "Prev restart (>3s) must honor configured 1200ms Auto-Mix symmetrically with Next"
+            );
+
+            // Wait until Track 2 restart finishes fading out (still < 3000ms after 00:00 restart).
+            let mut settled_after_pos_restart = false;
+            for _ in 0..200 {
+                let s = engine.snapshot();
+                if s.active_voices == 1 && !s.is_crossfading {
+                    settled_after_pos_restart = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                settled_after_pos_restart,
+                "Track 2 restart fade-out did not settle"
+            );
+
+            // 2. Prev switching to previous track (Track 2 -> Track 1, pos < 3000ms):
+            //    must apply the exact same configured 1200ms Auto-Mix overlap as Next!
+            engine.prev();
+            let mut saw_prev_track_overlap = false;
             for _ in 0..100 {
                 let s = engine.snapshot();
                 if !s.is_buffering
@@ -4228,21 +4310,75 @@ mod tests {
                     && s.is_crossfading
                     && s.active_voices >= 2
                 {
-                    saw_prev_overlap = true;
+                    saw_prev_track_overlap = true;
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            srv_cancel.cancel();
             assert!(
-                saw_prev_overlap,
-                "Prev must trigger symmetric manual track-switch crossfade with UI sync"
+                saw_prev_track_overlap,
+                "Prev switching to previous track must trigger symmetric Auto-Mix overlap"
             );
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            let mid_prev = engine.snapshot();
+            assert!(
+                mid_prev.is_crossfading && mid_prev.active_voices >= 2,
+                "Prev manual switch must honor configured 1200ms Auto-Mix symmetrically with Next"
+            );
+
+            // Wait until Track 2 finishes fading out and Track 1 settles to 1 voice.
+            let mut before_restart = engine.snapshot();
+            for _ in 0..200 {
+                before_restart = engine.snapshot();
+                if before_restart.active_voices == 1 && !before_restart.is_crossfading {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(before_restart.active_track.as_ref().map(|t| t.id), Some(1));
+            assert_eq!(before_restart.active_voices, 1);
+
+            // 3. Prev restarting current track at 00:00 (at queue_index 0, RepeatMode::Off):
+            //    must ALSO apply the exact same configured 1200ms Auto-Mix overlap (never cutting abruptly)!
+            let gen_before_restart = before_restart.generation_id;
+            engine.prev();
+            let mut saw_restart_overlap = false;
+            for _ in 0..100 {
+                let s = engine.snapshot();
+                if !s.is_buffering
+                    && s.confirmed_generation_id > gen_before_restart
+                    && s.active_track.as_ref().map(|t| t.id) == Some(1)
+                    && s.queue_index == Some(0)
+                    && s.is_crossfading
+                    && s.active_voices >= 2
+                {
+                    saw_restart_overlap = true;
+                    assert!(
+                        s.position_ms < 500,
+                        "Prev restart must reset position to 00:00, got {} ms",
+                        s.position_ms
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                saw_restart_overlap,
+                "Prev restarting current track at 00:00 must smoothly crossfade (never hard-cut)"
+            );
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            let mid_restart = engine.snapshot();
+            assert!(
+                mid_restart.is_crossfading && mid_restart.active_voices >= 2,
+                "Prev restart at 00:00 must honor configured 1200ms Auto-Mix symmetrically with Next"
+            );
+
+            srv_cancel.cancel();
         });
     }
 
     #[test]
-    fn backward_seek_holds_deck_a_uninterrupted_and_crossfades_32ms() {
+    fn bidirectional_seek_200ms_forward_backward_and_to_zero_cancels_superseded_scrubs() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -4316,7 +4452,7 @@ mod tests {
 
             let track = Track {
                 id: 777,
-                title: "Backward Seek Track".into(),
+                title: "Bidirectional Seek Track".into(),
                 artist: "Bông".into(),
                 duration_ms: 6_000,
                 artwork_url: None,
@@ -4344,40 +4480,72 @@ mod tests {
             }
             assert!(ready, "initial playback failed to advance");
 
-            // Seek forward first to 3000ms, then seek BACKWARD to 500ms.
-            engine.seek(3_000);
-            for _ in 0..80 {
-                let s = engine.snapshot();
-                if !s.is_buffering && s.confirmed_generation_id >= 2 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-
-            engine.seek(500);
-            let mut saw_seek_overlap = false;
-            let mut settled = false;
+            // 1. Forward seek to 3,500 ms -> overlaps pre-seek voice smoothly for ~200 ms, then settles.
+            engine.seek(3_500);
+            let mut saw_fwd_overlap = false;
+            let mut fwd_settled = false;
             for _ in 0..100 {
                 let s = engine.snapshot();
                 if s.is_crossfading && s.active_voices >= 2 {
-                    saw_seek_overlap = true;
+                    saw_fwd_overlap = true;
                 }
-                if !s.is_buffering && s.confirmed_generation_id >= 3 && s.active_voices == 1 {
-                    settled = true;
+                if !s.is_buffering && s.confirmed_generation_id >= 2 && s.active_voices == 1 {
+                    fwd_settled = true;
                     assert!(
-                        s.position_ms >= 450 && s.position_ms < 2_000,
-                        "backward seek landed at unexpected position: {} ms",
+                        s.position_ms >= 3_400 && s.position_ms < 5_000,
+                        "forward seek landed at unexpected position: {} ms",
                         s.position_ms
                     );
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(12)).await;
             }
-            assert!(
-                settled,
-                "backward seek did not settle cleanly without truncation"
-            );
-            let _ = saw_seek_overlap;
+            assert!(saw_fwd_overlap, "forward seek must smoothly overlap pre-seek voice over ~200ms");
+            assert!(fwd_settled, "forward seek did not settle cleanly");
+
+            // 2. Backward seek to 00:00 (0 ms) -> keeps outgoing voice alive for ~200 ms fade-out, settles near 00:00.
+            engine.seek(0);
+            let mut saw_zero_overlap = false;
+            let mut zero_settled = false;
+            for _ in 0..100 {
+                let s = engine.snapshot();
+                if s.is_crossfading && s.active_voices >= 2 {
+                    saw_zero_overlap = true;
+                }
+                if !s.is_buffering && s.confirmed_generation_id >= 3 && s.active_voices == 1 {
+                    zero_settled = true;
+                    assert!(
+                        s.position_ms < 800,
+                        "backward seek to 00:00 landed at unexpected position: {} ms",
+                        s.position_ms
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(12)).await;
+            }
+            assert!(saw_zero_overlap, "backward seek to 00:00 must smoothly overlap pre-seek voice over ~200ms");
+            assert!(zero_settled, "backward seek to 00:00 did not settle cleanly");
+
+            // 3. Rapid consecutive scrubbing cancels superseded pending seeks and settles cleanly on final target.
+            engine.seek(4_000);
+            engine.seek(2_500);
+            engine.seek(800);
+            let final_gen = engine.snapshot().generation_id;
+            let mut rapid_settled = false;
+            for _ in 0..120 {
+                let s = engine.snapshot();
+                if !s.is_buffering && s.confirmed_generation_id == final_gen && s.active_voices == 1 {
+                    rapid_settled = true;
+                    assert!(
+                        s.position_ms >= 750 && s.position_ms < 2_000,
+                        "rapid scrub landed at unexpected position: {} ms",
+                        s.position_ms
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(12)).await;
+            }
+            assert!(rapid_settled, "rapid consecutive scrubbing did not cancel superseded seeks cleanly");
 
             srv_cancel.cancel();
         });

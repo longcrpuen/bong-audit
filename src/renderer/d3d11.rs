@@ -30,10 +30,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_GPU_PREFERENCE_UNSPECIFIED, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
-    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIAdapter1,
-    IDXGIDevice3, IDXGIFactory2, IDXGIFactory6, IDXGISwapChain1,
+    CreateDXGIFactory1, DXGI_GPU_PREFERENCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIAdapter, IDXGIAdapter1, IDXGIDevice3, IDXGIFactory2, IDXGIFactory6, IDXGISwapChain1,
 };
 use windows::core::{Interface, PCSTR};
 
@@ -66,6 +66,9 @@ const KAWARP_GRID: u32 = 64;
 const KAWARP_VERTEX_COUNT: u32 = KAWARP_GRID * KAWARP_GRID * 6;
 
 pub(crate) const GLASS_LEVELS: usize = 4;
+
+/// Hard-lock integrated GPU 0 (`MINIMUM_POWER`) so Optimus never wakes discrete GPU 1 for PCIe copy Present.
+pub(crate) const D3D11_GPU_PREFERENCE: DXGI_GPU_PREFERENCE = DXGI_GPU_PREFERENCE_MINIMUM_POWER;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -536,10 +539,10 @@ impl D3d11Renderer {
         unsafe {
             let factory2: IDXGIFactory2 = CreateDXGIFactory1()?;
 
-            // Select the system default adapter (`DXGI_GPU_PREFERENCE_UNSPECIFIED`).
+            // Hard-lock integrated GPU 0 (`DXGI_GPU_PREFERENCE_MINIMUM_POWER`) so hybrid laptops never wake discrete GPU 1.
             let adapter: IDXGIAdapter1 = match factory2.cast::<IDXGIFactory6>() {
                 Ok(factory6) => {
-                    factory6.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_UNSPECIFIED)?
+                    factory6.EnumAdapterByGpuPreference(0, D3D11_GPU_PREFERENCE)?
                 }
                 Err(_) => factory2.EnumAdapters1(0)?,
             };
@@ -2599,6 +2602,70 @@ mod tests {
             assert!(
                 renderer.kawarp_rt.is_none(),
                 "set_hidden(true) must drop cached Kawarp RT"
+            );
+
+            drop(renderer);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn renderer_hard_locks_minimum_power_gpu_0() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+        use windows::core::w;
+
+        assert_eq!(D3D11_GPU_PREFERENCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER);
+
+        unsafe {
+            let factory2: IDXGIFactory2 = CreateDXGIFactory1().expect("DXGI factory");
+            let expected_adapter: IDXGIAdapter1 = match factory2.cast::<IDXGIFactory6>() {
+                Ok(factory6) => factory6
+                    .EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER)
+                    .expect("MINIMUM_POWER GPU 0"),
+                Err(_) => factory2.EnumAdapters1(0).expect("fallback adapter 0"),
+            };
+            let expected_desc = expected_adapter.GetDesc1().expect("expected adapter desc");
+            let expected_len = expected_desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(expected_desc.Description.len());
+            let expected_name = String::from_utf16_lossy(&expected_desc.Description[..expected_len]);
+
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("bong_d3d11_gpu0_test"),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("hidden test HWND");
+            let renderer = D3d11Renderer::new(hwnd.0 as isize, 64, 64).expect("D3D11 renderer");
+
+            let dxgi_dev: IDXGIDevice3 = renderer.device.cast().expect("IDXGIDevice3");
+            let actual_adapter: IDXGIAdapter = dxgi_dev.GetAdapter().expect("device adapter");
+            let actual_desc = actual_adapter.GetDesc().expect("actual adapter desc");
+
+            assert_eq!(renderer.adapter_name(), expected_name);
+            assert_eq!(
+                (
+                    actual_desc.AdapterLuid.LowPart,
+                    actual_desc.AdapterLuid.HighPart
+                ),
+                (
+                    expected_desc.AdapterLuid.LowPart,
+                    expected_desc.AdapterLuid.HighPart
+                ),
+                "D3d11Renderer must bind strictly to DXGI_GPU_PREFERENCE_MINIMUM_POWER adapter 0"
             );
 
             drop(renderer);
