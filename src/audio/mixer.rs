@@ -399,14 +399,15 @@ pub fn smoothstep(x: f32) -> f32 {
 
 impl CrossfadeStyle {
     /// Computes complementary `(full, bass)` gains for normalized progress `x in [0.0, 1.0]`.
-    /// `Smooth` uses an equal-power sine/cosine law (`sin^2 + cos^2 = 1.0`) to eliminate the -3 dB dip.
+    /// `Smooth` uses a unity-sum smoothstep S-curve (`smoothstep(x)` / `1.0 - smoothstep(x)`)
+    /// so `g_out + g_in == 1.0` across `[0.0, 1.0]` with zero `+3 dB` midpoint spike.
     #[inline]
     pub fn gains(self, x: f32) -> FadeGains {
         let x = x.clamp(0.0, 1.0);
         match self {
             Self::Linear => FadeGains { full: x, bass: x },
             Self::Smooth => {
-                let g = (x * std::f32::consts::FRAC_PI_2).sin();
+                let g = smoothstep(x);
                 FadeGains { full: g, bass: g }
             }
             Self::BassSwap => FadeGains {
@@ -1323,7 +1324,11 @@ mod tests {
 
     #[test]
     fn crossfade_styles_complementary_and_160hz_bass_swap_transparent() {
-        for style in [CrossfadeStyle::Linear, CrossfadeStyle::BassSwap] {
+        for style in [
+            CrossfadeStyle::Linear,
+            CrossfadeStyle::Smooth,
+            CrossfadeStyle::BassSwap,
+        ] {
             for i in 0..=100 {
                 let x = (i as f32) / 100.0;
                 let g_in = style.gains(x);
@@ -1342,17 +1347,17 @@ mod tests {
                 );
             }
         }
-        // Equal-power sin/cos law for CrossfadeStyle::Smooth: sin^2 + cos^2 == 1.0 across [0, 1].
-        for i in 0..=100 {
-            let x = (i as f32) / 100.0;
-            let g_in = CrossfadeStyle::Smooth.gains(x);
-            let g_out = CrossfadeStyle::Smooth.gains(1.0 - x);
-            let power_sum = g_in.full * g_in.full + g_out.full * g_out.full;
-            assert!(
-                (power_sum - 1.0).abs() < 1e-5,
-                "Smooth equal-power mismatch at x={x}: sin^2+cos^2={power_sum}"
-            );
-        }
+        // Unity-sum smoothstep S-curve for CrossfadeStyle::Smooth: exact midpoint 0.5 each, no +3 dB overshoot.
+        let s0 = CrossfadeStyle::Smooth.gains(0.0);
+        let s25 = CrossfadeStyle::Smooth.gains(0.25);
+        let s50 = CrossfadeStyle::Smooth.gains(0.5);
+        let s75 = CrossfadeStyle::Smooth.gains(0.75);
+        let s100 = CrossfadeStyle::Smooth.gains(1.0);
+        assert!(s0.full.abs() < 1e-6 && s0.bass.abs() < 1e-6);
+        assert!((s25.full - smoothstep(0.25)).abs() < 1e-6);
+        assert!((s50.full - 0.5).abs() < 1e-6 && (s50.bass - 0.5).abs() < 1e-6);
+        assert!((s75.full - smoothstep(0.75)).abs() < 1e-6);
+        assert!((s100.full - 1.0).abs() < 1e-6 && (s100.bass - 1.0).abs() < 1e-6);
 
         // Exact BassSwap breakpoints
         let b02 = CrossfadeStyle::BassSwap.gains(0.2);
@@ -1479,7 +1484,7 @@ mod tests {
         let tel = Arc::new(MixerTelemetry::new());
         let mut mixer = MultiVoiceMixer::new(rate, cmd_rx, Arc::clone(&tel), 1.0);
 
-        // Outgoing track has exactly 1 s of audio left; incoming enters with a 1 s equal-power fade.
+        // Outgoing track has exactly 1 s of audio left; incoming enters with a 1 s smoothstep fade.
         let out = make_dc_voice(1, rate as usize * 3, 0.5);
         assert!(cmd_tx.try_push(MixerCmd::AddVoice { voice: out, fade_in_ms: 0 }).is_ok());
         let mut warm = vec![0.0_f32; 480 * 2];
@@ -1550,10 +1555,10 @@ mod tests {
             out[latency * 2]
         );
         let mid_idx = (latency + fade_frames as usize / 2) * 2;
-        let expected_mid = 0.8 * std::f32::consts::FRAC_1_SQRT_2;
+        let expected_mid = 0.8 * 0.5;
         assert!(
             (out[mid_idx] - expected_mid).abs() < 0.01,
-            "equal-power midpoint gain mismatch: got {}, expected {expected_mid}",
+            "smoothstep midpoint gain mismatch: got {}, expected {expected_mid}",
             out[mid_idx]
         );
         let tail_idx = (latency + fade_frames as usize + 10) * 2;
@@ -1786,10 +1791,17 @@ mod tests {
 
         assert!((xfade_buf[0] - 0.6).abs() < 1e-4);
         let mid_sample = xfade_buf[(latency + fade_frames / 2) * 2];
-        let expected_mid = 0.6 * std::f32::consts::SQRT_2;
+        let expected_mid = 0.6;
         assert!(
             (mid_sample - expected_mid).abs() < 0.01,
-            "equal-power overlap midpoint mismatch: got {mid_sample}, expected {expected_mid}"
+            "unity-sum smoothstep overlap midpoint mismatch: got {mid_sample}, expected {expected_mid}"
+        );
+        let peak_sample = xfade_buf
+            .iter()
+            .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            peak_sample <= 0.6 + 1e-4,
+            "Smooth crossfade must not overshoot unity sum: peak={peak_sample}"
         );
 
         let mut post = vec![0.0_f32; 480 * 2];

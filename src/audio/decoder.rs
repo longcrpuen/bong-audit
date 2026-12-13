@@ -841,8 +841,20 @@ pub async fn start_track_decoder_with_options(
         let stream_info = match sc.resolve_transcoding_stream_url(transcoding, &cancel).await {
             Ok(Some(info)) => info,
             Ok(None) => {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".to_string());
+                }
+                let preset = transcoding.preset.as_deref().unwrap_or("none");
+                warn!(
+                    candidate_index = idx + 1,
+                    preset,
+                    protocol = ?transcoding.protocol,
+                    mime = %transcoding.mime_type,
+                    reason = "None (unavailable: 401/403/404 or empty URL)",
+                    "transcoding stream URL unavailable; trying next candidate"
+                );
                 attempt_errors.push(format!(
-                    "#{}: unavailable (mime='{}', protocol={:?})",
+                    "#{}: unavailable (preset={preset}, mime='{}', protocol={:?})",
                     idx + 1,
                     transcoding.mime_type,
                     transcoding.protocol
@@ -851,8 +863,20 @@ pub async fn start_track_decoder_with_options(
             }
             Err(ScError::Cancelled) => return Err("cancelled".to_string()),
             Err(err) => {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".to_string());
+                }
+                let preset = transcoding.preset.as_deref().unwrap_or("none");
+                warn!(
+                    candidate_index = idx + 1,
+                    preset,
+                    protocol = ?transcoding.protocol,
+                    mime = %transcoding.mime_type,
+                    reason = %err,
+                    "transcoding stream URL resolution failed; trying next candidate"
+                );
                 attempt_errors.push(format!(
-                    "#{}: URL error (mime='{}', protocol={:?}): {err}",
+                    "#{}: URL error (preset={preset}, mime='{}', protocol={:?}): {err}",
                     idx + 1,
                     transcoding.mime_type,
                     transcoding.protocol
@@ -903,10 +927,12 @@ pub async fn start_track_decoder_with_options(
                     return Err("cancelled".to_string());
                 }
                 warn!(
-                    "transcoding candidate #{} failed (mime='{}', protocol={:?}): {err}; trying next",
-                    idx + 1,
-                    stream_info.mime_type,
-                    stream_info.protocol
+                    candidate_index = idx + 1,
+                    preset = stream_info.preset.as_deref().unwrap_or("none"),
+                    protocol = ?stream_info.protocol,
+                    mime = %stream_info.mime_type,
+                    reason = %err,
+                    "transcoding candidate failed decode init; trying next candidate"
                 );
                 attempt_errors.push(format!("#{}: {err}", idx + 1));
             }
@@ -4285,5 +4311,240 @@ mod tests {
             res.is_err_and(|e| e.contains("HE-AAC SBR-stripped")),
             "24 kHz AAC must fail over when reject_low_rate_aac is true"
         );
+    }
+
+    #[test]
+    fn transcoding_url_resolution_fallback_and_cancellation() {
+        use crate::db::Db;
+        use crate::models::Transcoding;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let wav = Arc::new(make_minimal_stereo_wav_48k(2_400));
+            let hits_cand2 = Arc::new(AtomicUsize::new(0));
+            let srv_cancel = CancellationToken::new();
+
+            let srv_cancel_c = srv_cancel.clone();
+            let wav_c = Arc::clone(&wav);
+            let hits_cand2_c = Arc::clone(&hits_cand2);
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_c.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else { break };
+                    let wav_c = Arc::clone(&wav_c);
+                    let hits_cand2_c = Arc::clone(&hits_cand2_c);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if path.starts_with("/api/none_160") {
+                                let _ = sock
+                                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                    .await;
+                            } else if path.starts_with("/api/err_160") {
+                                let body = b"upstream error";
+                                let hdr = format!(
+                                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(body).await;
+                            } else if path.starts_with("/api/slow_160") {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                break;
+                            } else if path.starts_with("/api/ok_96") {
+                                hits_cand2_c.fetch_add(1, Ordering::AcqRel);
+                                let body = format!(r#"{{"url":"http://{addr}/media/ok.wav"}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if path.starts_with("/media/ok.wav") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                                    wav_c.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&wav_c).await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed client_id");
+            let sc = ScClient::new(db).expect("sc");
+
+            let make_track = |cand1_path: &str, include_cand2: bool| {
+                let mut transcodings = vec![Transcoding {
+                    url: format!("http://{addr}{cand1_path}"),
+                    protocol: StreamProtocol::Hls,
+                    mime_type: r#"audio/mp4; codecs="mp4a.40.2""#.into(),
+                    quality: "hq".into(),
+                    snipped: false,
+                    preset: Some("aac_160k".into()),
+                }];
+                if include_cand2 {
+                    transcodings.push(Transcoding {
+                        url: format!("http://{addr}/api/ok_96"),
+                        protocol: StreamProtocol::Progressive,
+                        mime_type: "audio/wav".into(),
+                        quality: "sq".into(),
+                        snipped: false,
+                        preset: Some("aac_96k".into()),
+                    });
+                }
+                Track {
+                    id: 901,
+                    title: "Fallback Check".into(),
+                    artist: "Bông".into(),
+                    duration_ms: 5_000,
+                    artwork_url: None,
+                    waveform_url: None,
+                    permalink_url: "https://soundcloud.com/bong/fallback".into(),
+                    transcodings,
+                }
+            };
+
+            // 1. Candidate #1 returns Ok(None) (HTTP 404) -> falls back to candidate #2 (aac_96k).
+            let cancel1 = CancellationToken::new();
+            let (sess1, _dec1) = start_track_decoder_with_options(
+                sc.clone(),
+                &tokio::runtime::Handle::current(),
+                &make_track("/api/none_160", true),
+                1,
+                0,
+                48_000,
+                None,
+                PREFETCH_COMPRESSED_BUFFER_BYTES,
+                false,
+                None,
+                cancel1.clone(),
+            )
+            .await
+            .expect("404 on candidate #1 should fall back to candidate #2");
+            assert_eq!(sess1.stream_info.preset.as_deref(), Some("aac_96k"));
+            cancel1.cancel();
+
+            // 2. Candidate #1 returns Err(ApiStatus(500)) -> falls back to candidate #2 (aac_96k).
+            let cancel2 = CancellationToken::new();
+            let (sess2, _dec2) = start_track_decoder_with_options(
+                sc.clone(),
+                &tokio::runtime::Handle::current(),
+                &make_track("/api/err_160", true),
+                2,
+                0,
+                48_000,
+                None,
+                PREFETCH_COMPRESSED_BUFFER_BYTES,
+                false,
+                None,
+                cancel2.clone(),
+            )
+            .await
+            .expect("500 on candidate #1 should fall back to candidate #2");
+            assert_eq!(sess2.stream_info.preset.as_deref(), Some("aac_96k"));
+            cancel2.cancel();
+
+            // 3. No fallback candidate -> error includes candidate #1 preset diagnostic.
+            let err_only = start_track_decoder_with_options(
+                sc.clone(),
+                &tokio::runtime::Handle::current(),
+                &make_track("/api/none_160", false),
+                3,
+                0,
+                48_000,
+                None,
+                PREFETCH_COMPRESSED_BUFFER_BYTES,
+                false,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("must fail when only candidate is unavailable");
+            assert!(
+                err_only.contains("aac_160k") && err_only.contains("#1"),
+                "expected candidate #1 preset in error, got: {err_only}"
+            );
+
+            // 4. Cancellation aborts immediately without touching candidate #2.
+            let hits_before = hits_cand2.load(Ordering::Acquire);
+            let cancel_pre = CancellationToken::new();
+            cancel_pre.cancel();
+            let pre_err = start_track_decoder_with_options(
+                sc.clone(),
+                &tokio::runtime::Handle::current(),
+                &make_track("/api/none_160", true),
+                4,
+                0,
+                48_000,
+                None,
+                PREFETCH_COMPRESSED_BUFFER_BYTES,
+                false,
+                None,
+                cancel_pre,
+            )
+            .await
+            .err()
+            .expect("pre-cancelled must fail");
+            assert_eq!(pre_err, "cancelled");
+
+            let cancel_mid = CancellationToken::new();
+            let cancel_mid_bg = cancel_mid.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                cancel_mid_bg.cancel();
+            });
+            let mid_err = start_track_decoder_with_options(
+                sc,
+                &tokio::runtime::Handle::current(),
+                &make_track("/api/slow_160", true),
+                5,
+                0,
+                48_000,
+                None,
+                PREFETCH_COMPRESSED_BUFFER_BYTES,
+                false,
+                None,
+                cancel_mid,
+            )
+            .await
+            .err()
+            .expect("mid-flight cancel must abort");
+            assert_eq!(mid_err, "cancelled");
+            assert_eq!(
+                hits_cand2.load(Ordering::Acquire),
+                hits_before,
+                "cancelled resolution must not fall through to candidate #2"
+            );
+
+            srv_cancel.cancel();
+        });
     }
 }

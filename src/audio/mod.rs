@@ -33,6 +33,7 @@ use crate::sc_api::ScClient;
 
 const DEFAULT_CROSSFADE_MS: u32 = 3500;
 const MAX_CROSSFADE_MS: u32 = 12_000;
+const MANUAL_SWITCH_MAX_CROSSFADE_MS: u32 = 1_500;
 const AUDIO_HOST_STACK_BYTES: usize = 256 * 1024;
 const PREFETCH_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const RAPID_SKIP_WINDOW: Duration = Duration::from_millis(600);
@@ -202,7 +203,7 @@ fn compute_automix_params(
         TransitionKind::AutoAdvance => {
             if user_crossfade_ms == 0 {
                 AutoMixParams {
-                    crossfade_ms: MICRO_RAMP_MS,
+                    crossfade_ms: 0,
                     style: CrossfadeStyle::Smooth,
                     loudness_match: false,
                 }
@@ -217,7 +218,7 @@ fn compute_automix_params(
         TransitionKind::ManualSwitch => {
             if user_crossfade_ms == 0 {
                 AutoMixParams {
-                    crossfade_ms: MICRO_RAMP_MS,
+                    crossfade_ms: 0,
                     style: CrossfadeStyle::Smooth,
                     loudness_match: false,
                 }
@@ -231,7 +232,8 @@ fn compute_automix_params(
                 }
             } else {
                 AutoMixParams {
-                    crossfade_ms: user_crossfade_ms.clamp(MICRO_RAMP_MS, MAX_CROSSFADE_MS),
+                    crossfade_ms: user_crossfade_ms
+                        .clamp(MICRO_RAMP_MS, MANUAL_SWITCH_MAX_CROSSFADE_MS),
                     style,
                     loudness_match: false,
                 }
@@ -4010,31 +4012,55 @@ mod tests {
 
     #[test]
     fn automix_params_respect_user_duration_and_style_on_auto_and_manual() {
-        // 1. Disabled Auto-Mix (0ms) -> 20ms anti-click floor, Smooth on both AutoAdvance & ManualSwitch
+        // 1. Disabled Auto-Mix (0ms) -> 0ms instant cut (mixer enforces 20ms anti-click internally)
         for kind in [TransitionKind::AutoAdvance, TransitionKind::ManualSwitch] {
             let p0 = compute_automix_params(kind, false, 0, CrossfadeStyle::BassSwap);
-            assert_eq!(p0.crossfade_ms, MICRO_RAMP_MS);
+            assert_eq!(p0.crossfade_ms, 0);
             assert_eq!(p0.style, CrossfadeStyle::Smooth);
             assert!(!p0.loudness_match);
         }
+        let prapid0 = compute_automix_params(
+            TransitionKind::ManualSwitch,
+            true,
+            0,
+            CrossfadeStyle::Linear,
+        );
+        assert_eq!(prapid0.crossfade_ms, 0);
 
-        // 2. Full user duration (including 9000ms) and all 3 styles (Linear / Smooth / BassSwap)
-        //    are respected identically on AutoAdvance AND ManualSwitch (Next / Prev / Click track).
-        for kind in [TransitionKind::AutoAdvance, TransitionKind::ManualSwitch] {
-            for style in [
-                CrossfadeStyle::Linear,
-                CrossfadeStyle::Smooth,
-                CrossfadeStyle::BassSwap,
+        // 2. AutoAdvance honors full user duration (up to 12_000ms, e.g. 9_000ms) and all 3 styles.
+        for style in [
+            CrossfadeStyle::Linear,
+            CrossfadeStyle::Smooth,
+            CrossfadeStyle::BassSwap,
+        ] {
+            for user_ms in [500, 800, 3_500, 9_000, 12_000] {
+                let p = compute_automix_params(TransitionKind::AutoAdvance, false, user_ms, style);
+                assert_eq!(p.crossfade_ms, user_ms, "AutoAdvance must honor {user_ms}ms");
+                assert_eq!(p.style, style, "AutoAdvance must honor {style:?}");
+                assert!(!p.loudness_match);
+            }
+            let p_cap = compute_automix_params(TransitionKind::AutoAdvance, false, 20_000, style);
+            assert_eq!(p_cap.crossfade_ms, MAX_CROSSFADE_MS);
+            assert_eq!(p_cap.style, style);
+
+            // ManualSwitch (Next / Prev / Click / Prev restart to 00:00) caps at 1_500ms while
+            // honoring shorter durations (e.g. 800ms) and the selected CrossfadeStyle.
+            for (user_ms, expected_ms) in [
+                (500, 500),
+                (800, 800),
+                (1_500, 1_500),
+                (3_500, MANUAL_SWITCH_MAX_CROSSFADE_MS),
+                (9_000, MANUAL_SWITCH_MAX_CROSSFADE_MS),
+                (12_000, MANUAL_SWITCH_MAX_CROSSFADE_MS),
+                (20_000, MANUAL_SWITCH_MAX_CROSSFADE_MS),
             ] {
-                for user_ms in [500, 3_500, 9_000, 12_000] {
-                    let p = compute_automix_params(kind, false, user_ms, style);
-                    assert_eq!(p.crossfade_ms, user_ms, "{kind:?} must honor {user_ms}ms");
-                    assert_eq!(p.style, style, "{kind:?} must honor {style:?}");
-                    assert!(!p.loudness_match);
-                }
-                let p_cap = compute_automix_params(kind, false, 20_000, style);
-                assert_eq!(p_cap.crossfade_ms, MAX_CROSSFADE_MS);
-                assert_eq!(p_cap.style, style);
+                let p = compute_automix_params(TransitionKind::ManualSwitch, false, user_ms, style);
+                assert_eq!(
+                    p.crossfade_ms, expected_ms,
+                    "ManualSwitch with user_ms={user_ms} must resolve to {expected_ms}ms"
+                );
+                assert_eq!(p.style, style, "ManualSwitch must honor {style:?}");
+                assert!(!p.loudness_match);
             }
         }
 
@@ -4057,7 +4083,7 @@ mod tests {
         assert_eq!(prapid_short.crossfade_ms, 100);
         assert_eq!(prapid_short.style, CrossfadeStyle::Smooth);
 
-        // 4. Bidirectional Seek -> 200ms Smooth equal-power crossfade, no loudness match
+        // 4. Bidirectional Seek -> 200ms Smooth crossfade, no loudness match
         let pseek = compute_automix_params(
             TransitionKind::Seek,
             false,
@@ -4081,7 +4107,7 @@ mod tests {
         rt.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
             let addr = listener.local_addr().expect("addr");
-            let wav = Arc::new(make_test_wav_48k(0, 48_000 * 6, 440.0));
+            let wav = Arc::new(make_test_wav_48k(0, 48_000 * 8, 440.0));
             let gate_open = Arc::new(AtomicBool::new(true));
             let gate_notify = Arc::new(tokio::sync::Notify::new());
             let srv_cancel = CancellationToken::new();
@@ -4150,7 +4176,7 @@ mod tests {
                 id,
                 title: format!("Sync {id}"),
                 artist: "Bông".into(),
-                duration_ms: 6_000,
+                duration_ms: 8_000,
                 artwork_url: None,
                 waveform_url: None,
                 permalink_url: format!("https://soundcloud.com/bong/sync-{id}"),
