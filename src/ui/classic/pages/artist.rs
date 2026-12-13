@@ -9,7 +9,7 @@ use crate::ui::classic::icons;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
     empty_box, format_compact_count, paint_avatar, render_error_banner, render_skeleton_track_rows,
-    render_track_rows_slice, reset_vertical_scroll_state,
+    render_track_rows_slice, show_vertical_scroll,
 };
 use crate::ui::state::{ArtistPageState, NavDestination, ViewsActions};
 
@@ -27,18 +27,7 @@ pub fn render_artist_view(
     let active_id = state.active_track.as_ref().map(|t| t.id);
 
     let salt = NavDestination::Artist.scroll_id_salt();
-    if reset_scroll {
-        reset_vertical_scroll_state(ui, salt);
-    }
-
-    let mut scroll = egui::ScrollArea::vertical().scroll_bar_rect(crate::ui::classic::widgets::scrollbar_rect_below_notch(ui))
-        .id_salt(salt)
-        .auto_shrink([false, false]);
-    if reset_scroll {
-        scroll = scroll.vertical_scroll_offset(0.0);
-    }
-
-    let scroll_out = scroll.show(ui, |ui| {
+    let scroll_out = show_vertical_scroll(ui, salt, reset_scroll, |ui| {
         Frame::NONE
             .inner_margin(theme.content_margin())
             .show(ui, |ui| {

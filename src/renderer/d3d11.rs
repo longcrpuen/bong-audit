@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::copy_nonoverlapping;
-use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{
@@ -67,226 +66,6 @@ const KAWARP_GRID: u32 = 64;
 const KAWARP_VERTEX_COUNT: u32 = KAWARP_GRID * KAWARP_GRID * 6;
 
 pub(crate) const GLASS_LEVELS: usize = 4;
-/// Minimum interval between 1-pass HLSL Kawarp backdrop renders during 144 Hz `PaceMode::Scroll` (`~36 FPS`).
-pub(crate) const KAWARP_SCROLL_MIN_INTERVAL: Duration = Duration::from_millis(27);
-/// Minimum interval between Dual-Kawase pyramid blur passes during 144 Hz `PaceMode::Scroll` (`~36-41 FPS`).
-pub(crate) const KAWASE_SCROLL_MIN_INTERVAL: Duration = Duration::from_millis(24);
-const MAX_GLASS_CACHE_SLOTS: usize = 8;
-
-#[derive(Debug, Clone, Copy)]
-pub struct BackdropPaceHint {
-    pub now: Instant,
-    pub scroll_pacing: bool,
-    pub visual_sig: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CacheDecision {
-    Refresh { invalidated: bool },
-    Reuse,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct KawarpInvalidationKey {
-    pub target_size: [u32; 2],
-    pub vp: [i32; 4],
-    pub visual_sig: u64,
-    pub clear_rgba_bits: [u32; 4],
-    pub tex_a: egui::TextureId,
-    pub tex_a_rev: u64,
-    pub tex_b: egui::TextureId,
-    pub tex_b_rev: u64,
-    pub crossfade_active: bool,
-    pub saturation_bits: u32,
-    pub contrast_bits: u32,
-    pub dither_bits: u32,
-    pub intensity_bits: u32,
-    pub steady_dim_bits: u32,
-    pub steady_alpha_bits: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct KawarpUniformKey {
-    pub blend_bits: u32,
-    pub time_bits: u32,
-    pub scale_bits: u32,
-    pub dim_bits: u32,
-    pub alpha_bits: u32,
-    pub rotate_bits: u32,
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct KawarpThrottle {
-    last_inv: Option<KawarpInvalidationKey>,
-    last_uni: Option<KawarpUniformKey>,
-    last_rendered_at: Option<Instant>,
-}
-
-impl KawarpThrottle {
-    pub fn invalidate(&mut self) {
-        *self = Self::default();
-    }
-
-    pub fn decide(
-        &mut self,
-        now: Instant,
-        scroll_pacing: bool,
-        inv: KawarpInvalidationKey,
-        uni: KawarpUniformKey,
-    ) -> CacheDecision {
-        if self.last_inv != Some(inv) {
-            self.last_inv = Some(inv);
-            self.last_uni = Some(uni);
-            self.last_rendered_at = Some(now);
-            return CacheDecision::Refresh { invalidated: true };
-        }
-        if self.last_uni == Some(uni) {
-            return CacheDecision::Reuse;
-        }
-        if scroll_pacing
-            && self
-                .last_rendered_at
-                .is_some_and(|prev| now.saturating_duration_since(prev) < KAWARP_SCROLL_MIN_INTERVAL)
-        {
-            return CacheDecision::Reuse;
-        }
-        self.last_uni = Some(uni);
-        self.last_rendered_at = Some(now);
-        CacheDecision::Refresh { invalidated: false }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GlassCacheKey {
-    pub screen_px: [u32; 2],
-    pub vp: [i32; 4],
-    pub region0: [i32; 4],
-    pub n: usize,
-    pub offset_bits: u32,
-    pub contained: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct GlassCacheMeta {
-    pub key: GlassCacheKey,
-    pub rendered_at: Instant,
-    pub used_this_frame: bool,
-}
-
-impl AsRef<GlassCacheMeta> for GlassCacheMeta {
-    fn as_ref(&self) -> &GlassCacheMeta {
-        self
-    }
-}
-
-impl AsMut<GlassCacheMeta> for GlassCacheMeta {
-    fn as_mut(&mut self) -> &mut GlassCacheMeta {
-        self
-    }
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct KawaseBlurThrottle {
-    last_visual_sig: Option<u64>,
-    last_clear_rgba_bits: Option<[u32; 4]>,
-}
-
-impl KawaseBlurThrottle {
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    pub fn begin_frame<S: AsMut<GlassCacheMeta>>(
-        &mut self,
-        scroll_pacing: bool,
-        visual_sig: u64,
-        clear_rgba_bits: [u32; 4],
-        kawarp_invalidated: bool,
-        slots: &mut Vec<S>,
-    ) {
-        let sig_changed = self.last_visual_sig != Some(visual_sig)
-            || self.last_clear_rgba_bits != Some(clear_rgba_bits);
-        self.last_visual_sig = Some(visual_sig);
-        self.last_clear_rgba_bits = Some(clear_rgba_bits);
-        if !scroll_pacing || sig_changed || kawarp_invalidated {
-            slots.clear();
-            return;
-        }
-        for s in slots.iter_mut() {
-            s.as_mut().used_this_frame = false;
-        }
-    }
-
-    pub fn find_reusable_slot<S: AsRef<GlassCacheMeta> + AsMut<GlassCacheMeta>>(
-        &self,
-        now: Instant,
-        scroll_pacing: bool,
-        key: GlassCacheKey,
-        slots: &mut [S],
-    ) -> Option<usize> {
-        if !scroll_pacing {
-            return None;
-        }
-        for (idx, slot) in slots.iter_mut().enumerate() {
-            let m = slot.as_ref();
-            if !m.used_this_frame
-                && m.key == key
-                && now.saturating_duration_since(m.rendered_at) < KAWASE_SCROLL_MIN_INTERVAL
-            {
-                slot.as_mut().used_this_frame = true;
-                return Some(idx);
-            }
-        }
-        None
-    }
-}
-
-pub(crate) fn clamped_level0_region(plan: &KawasePlan, sw: u32, sh: u32) -> Option<[i32; 4]> {
-    let (lw, lh) = pyramid_level_dims(sw, sh, 0);
-    let (a0, b0, c0, d0) = plan.level_region(0);
-    let c0 = c0.min(lw as i32);
-    let d0 = d0.min(lh as i32);
-    (c0 > a0 && d0 > b0).then_some([a0, b0, c0, d0])
-}
-
-pub(crate) fn slot_uv_src_and_lim(
-    plan: &KawasePlan,
-    sw: i32,
-    sh: i32,
-    region0: [i32; 4],
-    contained: bool,
-) -> ([f32; 4], [f32; 4]) {
-    let [a0, b0, c0, d0] = region0;
-    let reg_w = (c0 - a0).max(1) as f32;
-    let reg_h = (d0 - b0).max(1) as f32;
-    let show_src = [
-        (plan.vp_left as f32 * 0.5 - a0 as f32) / reg_w,
-        (plan.vp_top as f32 * 0.5 - b0 as f32) / reg_h,
-        ((plan.vp_left + plan.vp_w) as f32 * 0.5 - a0 as f32) / reg_w,
-        ((plan.vp_top + plan.vp_h) as f32 * 0.5 - b0 as f32) / reg_h,
-    ];
-    let show_lim = if contained {
-        let (xl, xh) = inset_texels(
-            plan.vp_left.max(0) as f32 * 0.5,
-            (plan.vp_left + plan.vp_w).min(sw) as f32 * 0.5,
-        );
-        let (yl, yh) = inset_texels(
-            plan.vp_top.max(0) as f32 * 0.5,
-            (plan.vp_top + plan.vp_h).min(sh) as f32 * 0.5,
-        );
-        [
-            (xl - a0 as f32) / reg_w,
-            (yl - b0 as f32) / reg_h,
-            (xh - a0 as f32) / reg_w,
-            (yh - b0 as f32) / reg_h,
-        ]
-    } else {
-        let (xl, xh) = inset_texels(0.0, reg_w);
-        let (yl, yh) = inset_texels(0.0, reg_h);
-        [xl / reg_w, yl / reg_h, xh / reg_w, yh / reg_h]
-    };
-    (show_src, show_lim)
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -556,39 +335,12 @@ pub(crate) fn compute_kawase_plan(
     })
 }
 
-struct KawarpCache {
-    size: [u32; 2],
-    _tex: ID3D11Texture2D,
-    rtv: ID3D11RenderTargetView,
-    srv: ID3D11ShaderResourceView,
-}
-
-struct GlassCacheSlot {
-    meta: GlassCacheMeta,
-    size: [u32; 2],
-    tex: ID3D11Texture2D,
-    srv: ID3D11ShaderResourceView,
-}
-
-impl AsRef<GlassCacheMeta> for GlassCacheSlot {
-    fn as_ref(&self) -> &GlassCacheMeta {
-        &self.meta
-    }
-}
-
-impl AsMut<GlassCacheMeta> for GlassCacheSlot {
-    fn as_mut(&mut self) -> &mut GlassCacheMeta {
-        &mut self.meta
-    }
-}
-
 struct D3d11Texture {
     texture: ID3D11Texture2D,
     srv: ID3D11ShaderResourceView,
     width: u32,
     height: u32,
     nearest: bool,
-    rev: u64,
 }
 
 struct DrawCall {
@@ -599,25 +351,16 @@ struct DrawCall {
     scissor: RECT,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum KawarpMode {
-    Direct,
-    Cached { refresh: bool },
-}
-
 enum RenderOp {
     Draw(DrawCall),
     Kawarp {
         req: KawarpRequest,
         scissor: RECT,
-        mode: KawarpMode,
     },
     Glass {
         req: FrostedGlassRequest,
         plan: KawasePlan,
         scissor: RECT,
-        cached_slot: Option<usize>,
-        cache_key: Option<GlassCacheKey>,
     },
 }
 
@@ -664,17 +407,12 @@ pub struct D3d11Renderer {
     linear_sampler: ID3D11SamplerState,
     nearest_sampler: ID3D11SamplerState,
     glass_pyramid: Option<GlassPyramid>,
-    kawarp_cache: Option<KawarpCache>,
-    kawarp_throttle: KawarpThrottle,
-    glass_cache: Vec<GlassCacheSlot>,
-    kawase_throttle: KawaseBlurThrottle,
 
     vertex_buffer: Option<ID3D11Buffer>,
     vertex_capacity: usize,
     index_buffer: Option<ID3D11Buffer>,
     index_capacity: usize,
 
-    next_tex_rev: u64,
     textures: HashMap<egui::TextureId, D3d11Texture>,
     scratch_vertices: Vec<GpuVertex>,
     scratch_indices: Vec<u32>,
@@ -903,15 +641,10 @@ impl D3d11Renderer {
                 linear_sampler,
                 nearest_sampler,
                 glass_pyramid: None,
-                kawarp_cache: None,
-                kawarp_throttle: KawarpThrottle::default(),
-                glass_cache: Vec::new(),
-                kawase_throttle: KawaseBlurThrottle::default(),
                 vertex_buffer: None,
                 vertex_capacity: 0,
                 index_buffer: None,
                 index_capacity: 0,
-                next_tex_rev: 1,
                 textures: HashMap::new(),
                 scratch_vertices: Vec::with_capacity(4096),
                 scratch_indices: Vec::with_capacity(8192),
@@ -943,10 +676,6 @@ impl D3d11Renderer {
             }
             self.scene_rt = None;
             self.glass_pyramid = None;
-            self.kawarp_cache = None;
-            self.glass_cache.clear();
-            self.kawarp_throttle.invalidate();
-            self.kawase_throttle.reset();
             self.trim();
         }
     }
@@ -976,10 +705,6 @@ impl D3d11Renderer {
             self.back_buffer = None;
             self.scene_rt = None;
             self.glass_pyramid = None;
-            self.kawarp_cache = None;
-            self.glass_cache.clear();
-            self.kawarp_throttle.invalidate();
-            self.kawase_throttle.reset();
             self.context.Flush();
             self.swap_chain.ResizeBuffers(
                 0,
@@ -1018,7 +743,6 @@ impl D3d11Renderer {
         pixels_per_point: f32,
         primitives: &[egui::ClippedPrimitive],
         textures_delta: &egui::TexturesDelta,
-        pace: BackdropPaceHint,
     ) -> Result<(), D3d11Error> {
         if self.hidden {
             return Ok(());
@@ -1107,7 +831,6 @@ impl D3d11Renderer {
                         self.scratch_ops.push(RenderOp::Kawarp {
                             req: *req,
                             scissor,
-                            mode: KawarpMode::Direct,
                         });
                     } else if let Some(req) = cb.callback.downcast_ref::<FrostedGlassRequest>() {
                         if let Some(plan) = compute_kawase_plan(
@@ -1123,8 +846,6 @@ impl D3d11Renderer {
                                 req: *req,
                                 plan,
                                 scissor,
-                                cached_slot: None,
-                                cache_key: None,
                             });
                         }
                     }
@@ -1132,121 +853,11 @@ impl D3d11Renderer {
             }
         }
 
-        let clear_rgba_bits = clear_rgba.map(f32::to_bits);
-        let kawarp_count = self
+        let has_glass_ops = self
             .scratch_ops
             .iter()
-            .filter(|op| matches!(op, RenderOp::Kawarp { .. }))
-            .count();
-        let mut kawarp_invalidated = false;
-        if kawarp_count == 0 {
-            self.kawarp_cache = None;
-            self.kawarp_throttle.invalidate();
-        } else if kawarp_count > 1 {
-            // Multiple Kawarp layers only coexist during ~250ms Now Playing slide; draw directly.
-            self.kawarp_throttle.invalidate();
-            kawarp_invalidated = true;
-        } else {
-            for op in &mut self.scratch_ops {
-                if let RenderOp::Kawarp { req, mode, .. } = op {
-                    if let (Some(ta), Some(tb)) =
-                        (self.textures.get(&req.tex_a), self.textures.get(&req.tex_b))
-                    {
-                        let vp_x = (req.rect.min.x * ppp).round() as i32;
-                        let vp_y = (req.rect.min.y * ppp).round() as i32;
-                        let vp_w = (req.rect.width() * ppp).round().max(1.0) as i32;
-                        let vp_h = (req.rect.height() * ppp).round().max(1.0) as i32;
-                        let crossfade_active = req.blend > 0.001 && req.blend < 0.999;
-                        let inv = KawarpInvalidationKey {
-                            target_size: [self.width, self.height],
-                            vp: [vp_x, vp_y, vp_w, vp_h],
-                            visual_sig: pace.visual_sig,
-                            clear_rgba_bits,
-                            tex_a: req.tex_a,
-                            tex_a_rev: ta.rev,
-                            tex_b: req.tex_b,
-                            tex_b_rev: tb.rev,
-                            crossfade_active,
-                            saturation_bits: req.saturation.to_bits(),
-                            contrast_bits: req.contrast.to_bits(),
-                            dither_bits: req.dither.to_bits(),
-                            intensity_bits: req.intensity.to_bits(),
-                            steady_dim_bits: if crossfade_active { 0 } else { req.dim.to_bits() },
-                            steady_alpha_bits: if crossfade_active {
-                                0
-                            } else {
-                                req.alpha.to_bits()
-                            },
-                        };
-                        let uni = KawarpUniformKey {
-                            blend_bits: req.blend.to_bits(),
-                            time_bits: req.time.to_bits(),
-                            scale_bits: req.scale.to_bits(),
-                            dim_bits: req.dim.to_bits(),
-                            alpha_bits: req.alpha.to_bits(),
-                            rotate_bits: req.rotate.to_bits(),
-                        };
-                        let cache_missing = self
-                            .kawarp_cache
-                            .as_ref()
-                            .is_none_or(|c| c.size != [vp_w as u32, vp_h as u32]);
-                        let decision =
-                            self.kawarp_throttle
-                                .decide(pace.now, pace.scroll_pacing, inv, uni);
-                        kawarp_invalidated =
-                            matches!(decision, CacheDecision::Refresh { invalidated: true });
-                        let refresh =
-                            cache_missing || matches!(decision, CacheDecision::Refresh { .. });
-                        *mode = KawarpMode::Cached { refresh };
-                    }
-                    break;
-                }
-            }
-        }
-
-        self.kawase_throttle.begin_frame(
-            pace.scroll_pacing,
-            pace.visual_sig,
-            clear_rgba_bits,
-            kawarp_invalidated,
-            &mut self.glass_cache,
-        );
-        if pace.scroll_pacing {
-            for op in &mut self.scratch_ops {
-                if let RenderOp::Glass {
-                    req,
-                    plan,
-                    cached_slot,
-                    cache_key,
-                    ..
-                } = op
-                {
-                    if let Some(region0) = clamped_level0_region(plan, self.width, self.height) {
-                        let key = GlassCacheKey {
-                            screen_px: [self.width, self.height],
-                            vp: [plan.vp_left, plan.vp_top, plan.vp_w, plan.vp_h],
-                            region0,
-                            n: plan.n,
-                            offset_bits: plan.offset.to_bits(),
-                            contained: req.contained,
-                        };
-                        *cache_key = Some(key);
-                        *cached_slot = self.kawase_throttle.find_reusable_slot(
-                            pace.now,
-                            true,
-                            key,
-                            &mut self.glass_cache,
-                        );
-                    }
-                }
-            }
-        }
-
-        let needs_scene_rt = self
-            .scratch_ops
-            .iter()
-            .any(|op| matches!(op, RenderOp::Glass { cached_slot: None, .. }));
-        let (target_tex, target_rtv, scene_srv) = if needs_scene_rt {
+            .any(|op| matches!(op, RenderOp::Glass { .. }));
+        let (target_tex, target_rtv, scene_srv) = if has_glass_ops {
             self.ensure_scene_rt()?;
             let scene = self.scene_rt.as_ref().ok_or(D3d11Error::EmptySwapChain)?;
             (scene.tex.clone(), scene.rtv.clone(), Some(scene.srv.clone()))
@@ -1369,50 +980,15 @@ impl D3d11Renderer {
                             self.context
                                 .DrawIndexed(draw.index_count, draw.index_start, draw.base_vertex);
                         }
-                        RenderOp::Kawarp { req, scissor, mode } => {
-                            match mode {
-                                KawarpMode::Direct => {
-                                    self.render_kawarp_direct(&target_rtv, req, scissor, ppp)?;
-                                }
-                                KawarpMode::Cached { refresh } => {
-                                    self.render_kawarp_cached(
-                                        &target_rtv,
-                                        req,
-                                        scissor,
-                                        ppp,
-                                        refresh,
-                                    )?;
-                                }
-                            }
+                        RenderOp::Kawarp { req, scissor } => {
+                            self.render_kawarp(&target_rtv, req, scissor, ppp)?;
                             egui_bound = false;
                             last_scissor = None;
                             last_tex_id = None;
                             last_nearest = None;
                         }
-                        RenderOp::Glass {
-                            req,
-                            plan,
-                            scissor,
-                            cached_slot,
-                            cache_key,
-                        } => {
-                            let edges = KawaseEdges {
-                                contained: req.contained,
-                                fade: req.fade,
-                                feather: req.feather,
-                                bright: 1.0,
-                            };
-                            if let Some(slot_idx) = cached_slot {
-                                self.render_cached_frosted_glass(
-                                    &target_rtv,
-                                    slot_idx,
-                                    req,
-                                    plan,
-                                    scissor,
-                                    ppp,
-                                    edges,
-                                )?;
-                            } else if let Some(ref s_srv) = scene_srv {
+                        RenderOp::Glass { req, plan, scissor } => {
+                            if let Some(ref s_srv) = scene_srv {
                                 self.render_frosted_glass(
                                     &target_rtv,
                                     s_srv,
@@ -1420,8 +996,12 @@ impl D3d11Renderer {
                                     plan,
                                     scissor,
                                     ppp,
-                                    edges,
-                                    cache_key.map(|k| (k, pace.now)),
+                                    KawaseEdges {
+                                        contained: req.contained,
+                                        fade: req.fade,
+                                        feather: req.feather,
+                                        bright: 1.0,
+                                    },
                                 )?;
                             }
                             egui_bound = false;
@@ -1433,7 +1013,7 @@ impl D3d11Renderer {
                 }
             }
 
-            if needs_scene_rt {
+            if has_glass_ops {
                 self.context.PSSetShaderResources(0, Some(&[None, None]));
                 self.context.OMSetRenderTargets(None, None);
                 self.context.CopyResource(&back_buffer, &target_tex);
@@ -1444,8 +1024,6 @@ impl D3d11Renderer {
                 present_hr.ok()?;
             }
         }
-
-        self.glass_cache.retain(|s| s.meta.used_this_frame);
 
         for id in &textures_delta.free {
             self.textures.remove(id);
@@ -1543,36 +1121,29 @@ impl D3d11Renderer {
         Ok(())
     }
 
-    fn ensure_kawarp_cache(&mut self, w: u32, h: u32) -> Result<(), D3d11Error> {
-        let target_size = [w.max(1), h.max(1)];
-        if self
-            .kawarp_cache
-            .as_ref()
-            .is_some_and(|c| c.size == target_size)
-        {
-            return Ok(());
-        }
-        // SAFETY: Allocates cached R8G8B8A8_UNORM offscreen Kawarp texture on `self.device`.
-        let (tex, rtv, srv) =
-            unsafe { create_glass_tex(&self.device, target_size[0], target_size[1], true)? };
-        self.kawarp_cache = Some(KawarpCache {
-            size: target_size,
-            _tex: tex,
-            rtv: rtv.ok_or(D3d11Error::EmptySwapChain)?,
-            srv,
-        });
-        Ok(())
-    }
-
-    unsafe fn draw_kawarp_into(
+    unsafe fn render_kawarp(
         &self,
-        dst_rtv: &ID3D11RenderTargetView,
-        tex_srvs: (&ID3D11ShaderResourceView, &ID3D11ShaderResourceView),
+        main_rtv: &ID3D11RenderTargetView,
         req: KawarpRequest,
-        vp: D3D11_VIEWPORT,
-        scissor: Option<RECT>,
-        opaque: bool,
+        scissor: RECT,
+        ppp: f32,
     ) -> Result<(), D3d11Error> {
+        let (Some(tex_a), Some(tex_b)) =
+            (self.textures.get(&req.tex_a), self.textures.get(&req.tex_b))
+        else {
+            return Ok(());
+        };
+        let ppp = ppp.max(0.1);
+        let vp_w = (req.rect.width() * ppp).round().max(1.0);
+        let vp_h = (req.rect.height() * ppp).round().max(1.0);
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: req.rect.min.x * ppp,
+            TopLeftY: req.rect.min.y * ppp,
+            Width: vp_w,
+            Height: vp_h,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
         let cb = KawarpConstants {
             u_blend: req.blend,
             u_time: req.time,
@@ -1580,7 +1151,7 @@ impl D3d11Renderer {
             u_scale: req.scale,
             u_saturation: req.saturation,
             u_dim: req.dim,
-            u_resolution: [vp.Width, vp.Height],
+            u_resolution: [vp_w, vp_h],
             u_contrast: req.contrast,
             u_dither: req.dither,
             u_rotate: req.rotate,
@@ -1598,22 +1169,13 @@ impl D3d11Renderer {
             copy_nonoverlapping(&cb, mapped.pData.cast::<KawarpConstants>(), 1);
             self.context.Unmap(&self.kawarp_cb, 0);
 
-            self.context.PSSetShaderResources(0, Some(&[None, None]));
-            let rtv_slice = [Some(dst_rtv.clone())];
+            let rtv_slice = [Some(main_rtv.clone())];
             self.context.OMSetRenderTargets(Some(&rtv_slice), None);
             self.context.RSSetViewports(Some(&[vp]));
-            if let Some(sc) = scissor {
-                self.context.RSSetState(&self.rasterizer_state);
-                self.context.RSSetScissorRects(Some(&[sc]));
-            } else {
-                self.context.RSSetState(&self.no_scissor_rast);
-            }
-            let blend = if opaque {
-                &self.opaque_blend_state
-            } else {
-                &self.blend_state
-            };
-            self.context.OMSetBlendState(blend, None, u32::MAX);
+            self.context.RSSetState(&self.rasterizer_state);
+            self.context.RSSetScissorRects(Some(&[scissor]));
+            self.context
+                .OMSetBlendState(&self.blend_state, None, u32::MAX);
             self.context.IASetInputLayout(None);
             self.context
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1626,140 +1188,10 @@ impl D3d11Renderer {
                 .PSSetSamplers(0, Some(&[Some(self.linear_sampler.clone())]));
             self.context.PSSetShaderResources(
                 0,
-                Some(&[Some(tex_srvs.0.clone()), Some(tex_srvs.1.clone())]),
+                Some(&[Some(tex_a.srv.clone()), Some(tex_b.srv.clone())]),
             );
             self.context.Draw(KAWARP_VERTEX_COUNT, 0);
             self.context.PSSetShaderResources(0, Some(&[None, None]));
-        }
-        Ok(())
-    }
-
-    unsafe fn render_kawarp_direct(
-        &self,
-        main_rtv: &ID3D11RenderTargetView,
-        req: KawarpRequest,
-        scissor: RECT,
-        ppp: f32,
-    ) -> Result<(), D3d11Error> {
-        let (Some(tex_a), Some(tex_b)) =
-            (self.textures.get(&req.tex_a), self.textures.get(&req.tex_b))
-        else {
-            return Ok(());
-        };
-        let ppp = ppp.max(0.1);
-        let vp = D3D11_VIEWPORT {
-            TopLeftX: (req.rect.min.x * ppp).round(),
-            TopLeftY: (req.rect.min.y * ppp).round(),
-            Width: (req.rect.width() * ppp).round().max(1.0),
-            Height: (req.rect.height() * ppp).round().max(1.0),
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        };
-        unsafe {
-            self.draw_kawarp_into(
-                main_rtv,
-                (&tex_a.srv, &tex_b.srv),
-                req,
-                vp,
-                Some(scissor),
-                false,
-            )
-        }
-    }
-
-    unsafe fn render_kawarp_cached(
-        &mut self,
-        main_rtv: &ID3D11RenderTargetView,
-        req: KawarpRequest,
-        scissor: RECT,
-        ppp: f32,
-        refresh: bool,
-    ) -> Result<(), D3d11Error> {
-        let (Some(tex_a_srv), Some(tex_b_srv)) = (
-            self.textures.get(&req.tex_a).map(|t| t.srv.clone()),
-            self.textures.get(&req.tex_b).map(|t| t.srv.clone()),
-        ) else {
-            return Ok(());
-        };
-        let ppp = ppp.max(0.1);
-        let vp_x = (req.rect.min.x * ppp).round();
-        let vp_y = (req.rect.min.y * ppp).round();
-        let vp_w = (req.rect.width() * ppp).round().max(1.0) as u32;
-        let vp_h = (req.rect.height() * ppp).round().max(1.0) as u32;
-        self.ensure_kawarp_cache(vp_w, vp_h)?;
-        let (cache_rtv, cache_srv) = {
-            let Some(ref cache) = self.kawarp_cache else {
-                return Ok(());
-            };
-            (cache.rtv.clone(), cache.srv.clone())
-        };
-
-        unsafe {
-            if refresh {
-                let cache_vp = D3D11_VIEWPORT {
-                    TopLeftX: 0.0,
-                    TopLeftY: 0.0,
-                    Width: vp_w as f32,
-                    Height: vp_h as f32,
-                    MinDepth: 0.0,
-                    MaxDepth: 1.0,
-                };
-                self.draw_kawarp_into(
-                    &cache_rtv,
-                    (&tex_a_srv, &tex_b_srv),
-                    req,
-                    cache_vp,
-                    None,
-                    true,
-                )?;
-            }
-
-            let blit_cb = GlassPassConstants {
-                u_src: [0.0, 0.0, 1.0, 1.0],
-                u_lim: [0.0, 0.0, 1.0, 1.0],
-                u_step: [0.0, 0.0],
-                _pad: [0.0, 0.0],
-            };
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context.Map(
-                &self.pass_cb,
-                0,
-                D3D11_MAP_WRITE_DISCARD,
-                0,
-                Some(&mut mapped),
-            )?;
-            copy_nonoverlapping(&blit_cb, mapped.pData.cast::<GlassPassConstants>(), 1);
-            self.context.Unmap(&self.pass_cb, 0);
-
-            self.context.PSSetShaderResources(0, Some(&[None, None]));
-            let rtv_slice = [Some(main_rtv.clone())];
-            self.context.OMSetRenderTargets(Some(&rtv_slice), None);
-            let dst_vp = D3D11_VIEWPORT {
-                TopLeftX: vp_x,
-                TopLeftY: vp_y,
-                Width: vp_w as f32,
-                Height: vp_h as f32,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            };
-            self.context.RSSetViewports(Some(&[dst_vp]));
-            self.context.RSSetState(&self.rasterizer_state);
-            self.context.RSSetScissorRects(Some(&[scissor]));
-            self.context
-                .OMSetBlendState(&self.blend_state, None, u32::MAX);
-            self.context.IASetInputLayout(None);
-            self.context
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context.VSSetShader(&self.glass_vs, None);
-            self.context.PSSetShader(&self.glass_blit_ps, None);
-            let cb_opt = [Some(self.pass_cb.clone())];
-            self.context.PSSetConstantBuffers(0, Some(&cb_opt));
-            self.context
-                .PSSetSamplers(0, Some(&[Some(self.nearest_sampler.clone())]));
-            self.context
-                .PSSetShaderResources(0, Some(&[Some(cache_srv)]));
-            self.context.Draw(3, 0);
-            self.context.PSSetShaderResources(0, Some(&[None]));
         }
         Ok(())
     }
@@ -1811,32 +1243,120 @@ impl D3d11Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_glass_show(
-        &self,
+    unsafe fn render_frosted_glass(
+        &mut self,
         main_rtv: &ID3D11RenderTargetView,
-        blur_srv: &ID3D11ShaderResourceView,
-        u_src: [f32; 4],
-        u_lim: [f32; 4],
+        scene_srv: &ID3D11ShaderResourceView,
         req: FrostedGlassRequest,
         plan: KawasePlan,
         scissor: RECT,
         ppp: f32,
         edges: KawaseEdges,
     ) -> Result<(), D3d11Error> {
-        let show = GlassShowConstants {
-            u_src,
-            u_lim,
-            u_size: [plan.vp_w as f32, plan.vp_h as f32],
-            u_radius: req.corner_radius * ppp,
-            u_opacity: req.opacity,
-            u_saturate: req.saturate,
-            u_contrast: req.contrast,
-            u_fade: edges.fade * ppp,
-            u_bright: edges.bright,
-            u_feather: edges.feather * ppp,
-            _pad: [0.0; 3],
+        self.ensure_glass_pyramid()?;
+        let Some(ref pyr) = self.glass_pyramid else {
+            return Ok(());
         };
+
+        let sw = self.width as i32;
+        let sh = self.height as i32;
+
         unsafe {
+            self.context.IASetInputLayout(None);
+            self.context
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.context.VSSetShader(&self.glass_vs, None);
+            self.context
+                .PSSetSamplers(0, Some(&[Some(self.linear_sampler.clone())]));
+            self.context
+                .OMSetBlendState(&self.opaque_blend_state, None, u32::MAX);
+            self.context.RSSetState(&self.no_scissor_rast);
+
+            // Unbind main_rtv before reading offscreen scene_srv into level 0 (1/2 res).
+            self.context.PSSetShaderResources(0, Some(&[None]));
+            self.context.OMSetRenderTargets(None, None);
+
+            let (a0, b0, c0, d0) = plan.level_region(0);
+            let (u_src, u_lim) = plan.backbuffer_src_and_lim(sw, sh, edges.contained);
+            self.run_glass_pass(
+                &self.glass_blit_ps,
+                scene_srv,
+                &pyr.levels[0].rtv,
+                a0,
+                b0,
+                c0 - a0,
+                d0 - b0,
+                &GlassPassConstants {
+                    u_src,
+                    u_lim,
+                    u_step: [0.0, 0.0],
+                    _pad: [0.0, 0.0],
+                },
+            )?;
+
+            // 2. GLASS_DOWN for i in 1..n: 5-tap (center * 4 + 4 diagonals) / 8.
+            for i in 1..plan.n {
+                let (a, b, c, d) = plan.level_region(i);
+                let (w, h) = KawasePlan::tex_size(sw, sh, i - 1);
+                self.run_glass_pass(
+                    &self.glass_down_ps,
+                    &pyr.levels[i - 1].srv,
+                    &pyr.levels[i].rtv,
+                    a,
+                    b,
+                    c - a,
+                    d - b,
+                    &GlassPassConstants {
+                        u_src: plan.src_box(sw, sh, i - 1),
+                        u_lim: plan.u_lim(sw, sh, i - 1, edges.contained),
+                        u_step: [plan.offset / w, plan.offset / h],
+                        _pad: [0.0, 0.0],
+                    },
+                )?;
+            }
+
+            // 3. GLASS_UP for i in (0..n-1).rev(): 8-tap Dual Kawase tent / 12.
+            for i in (0..plan.n.saturating_sub(1)).rev() {
+                let (a, b, c, d) = plan.level_region(i);
+                let (w, h) = KawasePlan::tex_size(sw, sh, i + 1);
+                self.run_glass_pass(
+                    &self.glass_up_ps,
+                    &pyr.levels[i + 1].srv,
+                    &pyr.levels[i].rtv,
+                    a,
+                    b,
+                    c - a,
+                    d - b,
+                    &GlassPassConstants {
+                        u_src: plan.src_box(sw, sh, i + 1),
+                        u_lim: plan.u_lim(sw, sh, i + 1, edges.contained),
+                        u_step: [plan.offset * 0.5 / w, plan.offset * 0.5 / h],
+                        _pad: [0.0, 0.0],
+                    },
+                )?;
+            }
+
+            // 4. GLASS_SHOW onto backbuffer within panel viewport & scissor.
+            let (w0, h0) = KawasePlan::tex_size(sw, sh, 0);
+            let show_src = [
+                plan.vp_left as f32 * 0.5 / w0,
+                plan.vp_top as f32 * 0.5 / h0,
+                (plan.vp_left + plan.vp_w) as f32 * 0.5 / w0,
+                (plan.vp_top + plan.vp_h) as f32 * 0.5 / h0,
+            ];
+            let show = GlassShowConstants {
+                u_src: show_src,
+                u_lim: plan.u_lim(sw, sh, 0, edges.contained),
+                u_size: [plan.vp_w as f32, plan.vp_h as f32],
+                u_radius: req.corner_radius * ppp,
+                u_opacity: req.opacity,
+                u_saturate: req.saturate,
+                u_contrast: req.contrast,
+                u_fade: edges.fade * ppp,
+                u_bright: edges.bright,
+                u_feather: edges.feather * ppp,
+                _pad: [0.0; 3],
+            };
             let mut mapped_show = D3D11_MAPPED_SUBRESOURCE::default();
             self.context.Map(
                 &self.show_cb,
@@ -1848,12 +1368,6 @@ impl D3d11Renderer {
             copy_nonoverlapping(&show, mapped_show.pData.cast::<GlassShowConstants>(), 1);
             self.context.Unmap(&self.show_cb, 0);
 
-            self.context.IASetInputLayout(None);
-            self.context
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context.VSSetShader(&self.glass_vs, None);
-            self.context
-                .PSSetSamplers(0, Some(&[Some(self.linear_sampler.clone())]));
             self.context.PSSetShaderResources(0, Some(&[None]));
             let rtv_slice = [Some(main_rtv.clone())];
             self.context.OMSetRenderTargets(Some(&rtv_slice), None);
@@ -1873,268 +1387,12 @@ impl D3d11Renderer {
             self.context.PSSetShader(&self.glass_show_ps, None);
             let cb_opt = [Some(self.show_cb.clone())];
             self.context.PSSetConstantBuffers(0, Some(&cb_opt));
-            let srv_opt = [Some(blur_srv.clone())];
+            let srv_opt = [Some(pyr.levels[0].srv.clone())];
             self.context.PSSetShaderResources(0, Some(&srv_opt));
             self.context.Draw(3, 0);
             self.context.PSSetShaderResources(0, Some(&[None]));
         }
         Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn render_cached_frosted_glass(
-        &self,
-        main_rtv: &ID3D11RenderTargetView,
-        slot_idx: usize,
-        req: FrostedGlassRequest,
-        plan: KawasePlan,
-        scissor: RECT,
-        ppp: f32,
-        edges: KawaseEdges,
-    ) -> Result<(), D3d11Error> {
-        let Some(slot) = self.glass_cache.get(slot_idx) else {
-            return Ok(());
-        };
-        let (u_src, u_lim) = slot_uv_src_and_lim(
-            &plan,
-            self.width as i32,
-            self.height as i32,
-            slot.meta.key.region0,
-            edges.contained,
-        );
-        unsafe {
-            self.draw_glass_show(
-                main_rtv,
-                &slot.srv,
-                u_src,
-                u_lim,
-                req,
-                plan,
-                scissor,
-                ppp,
-                edges,
-            )
-        }
-    }
-
-    unsafe fn store_glass_cache_slot(
-        &mut self,
-        src_level0_tex: &ID3D11Texture2D,
-        key: GlassCacheKey,
-        now: Instant,
-    ) -> Result<(), D3d11Error> {
-        let [a0, b0, c0, d0] = key.region0;
-        let reg_w = (c0 - a0) as u32;
-        let reg_h = (d0 - b0) as u32;
-        if reg_w == 0 || reg_h == 0 {
-            return Ok(());
-        }
-        let target_sz = [reg_w, reg_h];
-        let slot_idx = if let Some(idx) = self
-            .glass_cache
-            .iter()
-            .position(|s| !s.meta.used_this_frame && s.meta.key == key && s.size == target_sz)
-        {
-            self.glass_cache[idx].meta.rendered_at = now;
-            self.glass_cache[idx].meta.used_this_frame = true;
-            idx
-        } else if let Some(idx) = self
-            .glass_cache
-            .iter()
-            .position(|s| !s.meta.used_this_frame && s.size == target_sz)
-        {
-            self.glass_cache[idx].meta = GlassCacheMeta {
-                key,
-                rendered_at: now,
-                used_this_frame: true,
-            };
-            idx
-        } else {
-            let evict_idx = if self.glass_cache.len() >= MAX_GLASS_CACHE_SLOTS {
-                let Some(evict) = self
-                    .glass_cache
-                    .iter()
-                    .position(|s| !s.meta.used_this_frame)
-                else {
-                    return Ok(());
-                };
-                Some(evict)
-            } else {
-                None
-            };
-            let (tex, _, srv) = unsafe { create_glass_tex(&self.device, reg_w, reg_h, false)? };
-            let new_slot = GlassCacheSlot {
-                meta: GlassCacheMeta {
-                    key,
-                    rendered_at: now,
-                    used_this_frame: true,
-                },
-                size: target_sz,
-                tex,
-                srv,
-            };
-            if let Some(evict) = evict_idx {
-                // Overwrite in-place so pre-bound `cached_slot` indices later in `scratch_ops` never shift.
-                self.glass_cache[evict] = new_slot;
-                evict
-            } else {
-                self.glass_cache.push(new_slot);
-                self.glass_cache.len() - 1
-            }
-        };
-
-        let src_box = D3D11_BOX {
-            left: a0 as u32,
-            top: b0 as u32,
-            front: 0,
-            right: c0 as u32,
-            bottom: d0 as u32,
-            back: 1,
-        };
-        unsafe {
-            self.context.PSSetShaderResources(0, Some(&[None]));
-            self.context.OMSetRenderTargets(None, None);
-            self.context.CopySubresourceRegion(
-                &self.glass_cache[slot_idx].tex,
-                0,
-                0,
-                0,
-                0,
-                src_level0_tex,
-                0,
-                Some(&src_box),
-            );
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn render_frosted_glass(
-        &mut self,
-        main_rtv: &ID3D11RenderTargetView,
-        scene_srv: &ID3D11ShaderResourceView,
-        req: FrostedGlassRequest,
-        plan: KawasePlan,
-        scissor: RECT,
-        ppp: f32,
-        edges: KawaseEdges,
-        save_cache: Option<(GlassCacheKey, Instant)>,
-    ) -> Result<(), D3d11Error> {
-        self.ensure_glass_pyramid()?;
-        let (level0_tex, level0_srv) = {
-            let Some(ref pyr) = self.glass_pyramid else {
-                return Ok(());
-            };
-            let sw = self.width as i32;
-            let sh = self.height as i32;
-
-            unsafe {
-                self.context.IASetInputLayout(None);
-                self.context
-                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                self.context.VSSetShader(&self.glass_vs, None);
-                self.context
-                    .PSSetSamplers(0, Some(&[Some(self.linear_sampler.clone())]));
-                self.context
-                    .OMSetBlendState(&self.opaque_blend_state, None, u32::MAX);
-                self.context.RSSetState(&self.no_scissor_rast);
-
-                // Unbind main_rtv before reading offscreen scene_srv into level 0 (1/2 res).
-                self.context.PSSetShaderResources(0, Some(&[None]));
-                self.context.OMSetRenderTargets(None, None);
-
-                let (a0, b0, c0, d0) = plan.level_region(0);
-                let (u_src, u_lim) = plan.backbuffer_src_and_lim(sw, sh, edges.contained);
-                self.run_glass_pass(
-                    &self.glass_blit_ps,
-                    scene_srv,
-                    &pyr.levels[0].rtv,
-                    a0,
-                    b0,
-                    c0 - a0,
-                    d0 - b0,
-                    &GlassPassConstants {
-                        u_src,
-                        u_lim,
-                        u_step: [0.0, 0.0],
-                        _pad: [0.0, 0.0],
-                    },
-                )?;
-
-                // 2. GLASS_DOWN for i in 1..n: 5-tap (center * 4 + 4 diagonals) / 8.
-                for i in 1..plan.n {
-                    let (a, b, c, d) = plan.level_region(i);
-                    let (w, h) = KawasePlan::tex_size(sw, sh, i - 1);
-                    self.run_glass_pass(
-                        &self.glass_down_ps,
-                        &pyr.levels[i - 1].srv,
-                        &pyr.levels[i].rtv,
-                        a,
-                        b,
-                        c - a,
-                        d - b,
-                        &GlassPassConstants {
-                            u_src: plan.src_box(sw, sh, i - 1),
-                            u_lim: plan.u_lim(sw, sh, i - 1, edges.contained),
-                            u_step: [plan.offset / w, plan.offset / h],
-                            _pad: [0.0, 0.0],
-                        },
-                    )?;
-                }
-
-                // 3. GLASS_UP for i in (0..n-1).rev(): 8-tap Dual Kawase tent / 12.
-                for i in (0..plan.n.saturating_sub(1)).rev() {
-                    let (a, b, c, d) = plan.level_region(i);
-                    let (w, h) = KawasePlan::tex_size(sw, sh, i + 1);
-                    self.run_glass_pass(
-                        &self.glass_up_ps,
-                        &pyr.levels[i + 1].srv,
-                        &pyr.levels[i].rtv,
-                        a,
-                        b,
-                        c - a,
-                        d - b,
-                        &GlassPassConstants {
-                            u_src: plan.src_box(sw, sh, i + 1),
-                            u_lim: plan.u_lim(sw, sh, i + 1, edges.contained),
-                            u_step: [plan.offset * 0.5 / w, plan.offset * 0.5 / h],
-                            _pad: [0.0, 0.0],
-                        },
-                    )?;
-                }
-            }
-            (pyr.levels[0]._tex.clone(), pyr.levels[0].srv.clone())
-        };
-
-        if let Some((key, now)) = save_cache {
-            unsafe {
-                self.store_glass_cache_slot(&level0_tex, key, now)?;
-            }
-        }
-
-        let sw = self.width as i32;
-        let sh = self.height as i32;
-        let (w0, h0) = KawasePlan::tex_size(sw, sh, 0);
-        let show_src = [
-            plan.vp_left as f32 * 0.5 / w0,
-            plan.vp_top as f32 * 0.5 / h0,
-            (plan.vp_left + plan.vp_w) as f32 * 0.5 / w0,
-            (plan.vp_top + plan.vp_h) as f32 * 0.5 / h0,
-        ];
-        let show_lim = plan.u_lim(sw, sh, 0, edges.contained);
-        unsafe {
-            self.draw_glass_show(
-                main_rtv,
-                &level0_srv,
-                show_src,
-                show_lim,
-                req,
-                plan,
-                scissor,
-                ppp,
-                edges,
-            )
-        }
     }
 
     fn ensure_vertex_buffer(&mut self, needed: usize) -> Result<(), D3d11Error> {
@@ -2213,9 +1471,6 @@ impl D3d11Renderer {
         let height_u32 = h as u32;
         let row_pitch = width_u32 * 4;
 
-        let rev = self.next_tex_rev;
-        self.next_tex_rev = self.next_tex_rev.wrapping_add(1);
-
         if let Some([x, y]) = delta.pos {
             if let Some(existing) = self.textures.get_mut(&id) {
                 let x_u32 = x as u32;
@@ -2241,7 +1496,6 @@ impl D3d11Renderer {
                         );
                     }
                     existing.nearest = nearest;
-                    existing.rev = rev;
                     return Ok(());
                 }
             }
@@ -2296,7 +1550,6 @@ impl D3d11Renderer {
                     width: width_u32,
                     height: height_u32,
                     nearest,
-                    rev,
                 },
             );
         }
@@ -2434,8 +1687,6 @@ impl Drop for D3d11Renderer {
         self.textures.clear();
         self.scene_rt = None;
         self.glass_pyramid = None;
-        self.kawarp_cache = None;
-        self.glass_cache.clear();
         self.rtv = None;
         self.back_buffer = None;
         self.vertex_buffer = None;
@@ -2657,261 +1908,6 @@ mod tests {
                 dev.CreatePixelShader(dxbc, None, Some(&mut ps))
                     .unwrap_or_else(|e| panic!("{name} rejected by D3D11: {e}"));
                 assert!(ps.is_some(), "{name} returned null shader");
-            }
-        }
-    }
-
-    fn sample_kawarp_keys(
-        size: [u32; 2],
-        visual_sig: u64,
-        clear_luma: f32,
-        tex_rev: u64,
-        time: f32,
-    ) -> (KawarpInvalidationKey, KawarpUniformKey) {
-        let c = clear_luma.to_bits();
-        (
-            KawarpInvalidationKey {
-                target_size: size,
-                vp: [0, 0, size[0] as i32, size[1] as i32],
-                visual_sig,
-                clear_rgba_bits: [c, c, c, 1.0_f32.to_bits()],
-                tex_a: egui::TextureId::Managed(1),
-                tex_a_rev: tex_rev,
-                tex_b: egui::TextureId::Managed(2),
-                tex_b_rev: 1,
-                crossfade_active: false,
-                saturation_bits: 1.6_f32.to_bits(),
-                contrast_bits: 1.0_f32.to_bits(),
-                dither_bits: 0.006_f32.to_bits(),
-                intensity_bits: 0.9_f32.to_bits(),
-                steady_dim_bits: 0.65_f32.to_bits(),
-                steady_alpha_bits: 1.0_f32.to_bits(),
-            },
-            KawarpUniformKey {
-                blend_bits: 1.0_f32.to_bits(),
-                time_bits: time.to_bits(),
-                scale_bits: 1.2_f32.to_bits(),
-                dim_bits: 0.65_f32.to_bits(),
-                alpha_bits: 1.0_f32.to_bits(),
-                rotate_bits: 0.0_f32.to_bits(),
-            },
-        )
-    }
-
-    #[test]
-    fn kawarp_throttle_caps_144hz_scroll_to_36fps_and_invalidates_immediately() {
-        let mut throttle = KawarpThrottle::default();
-        let t0 = Instant::now();
-        let tick_144hz = Duration::from_micros(6_944);
-
-        // 1. Over 144 frames (~1.0s) of 144 Hz scrolling with advancing shader time,
-        // Kawarp executes at ~36 FPS (every 4th 144 Hz VSync tick >= 27ms) instead of 144 times.
-        let mut refreshes = 0_usize;
-        for frame in 0..144_u32 {
-            let now = t0 + tick_144hz * frame;
-            let (inv, uni) = sample_kawarp_keys([1920, 1080], 100, 0.05, 1, frame as f32 * 0.007);
-            let decision = throttle.decide(now, true, inv, uni);
-            if frame == 0 || frame == 4 {
-                assert!(
-                    matches!(decision, CacheDecision::Refresh { .. }),
-                    "frame {frame} should refresh Kawarp cache"
-                );
-            } else if (1..=3).contains(&frame) {
-                assert_eq!(
-                    decision,
-                    CacheDecision::Reuse,
-                    "intermediate 144 Hz frame {frame} (<27ms) must reuse cached Kawarp texture"
-                );
-            }
-            if matches!(decision, CacheDecision::Refresh { .. }) {
-                refreshes += 1;
-            }
-        }
-        assert!(
-            (35..=37).contains(&refreshes),
-            "expected ~36 Kawarp passes across 144 scroll frames, got {refreshes}"
-        );
-
-        // 2. Immediate invalidation mid-window (+7ms after a refresh, well below 27ms):
-        let base = t0 + Duration::from_secs(2);
-        let (inv0, uni0) = sample_kawarp_keys([1920, 1080], 100, 0.05, 1, 2.0);
-        assert!(matches!(
-            throttle.decide(base, true, inv0, uni0),
-            CacheDecision::Refresh { .. }
-        ));
-
-        // 2a. Viewport resize at +7ms -> immediate refresh.
-        let (inv_resize, uni1) = sample_kawarp_keys([2560, 1440], 100, 0.05, 1, 2.007);
-        assert_eq!(
-            throttle.decide(base + Duration::from_millis(7), true, inv_resize, uni1),
-            CacheDecision::Refresh { invalidated: true },
-            "viewport resize must invalidate Kawarp cache immediately"
-        );
-
-        // 2b. Track / artwork in-place ping-pong upload (tex_a_rev bump) at +14ms -> immediate refresh.
-        let (inv_track, uni2) = sample_kawarp_keys([2560, 1440], 100, 0.05, 2, 2.014);
-        assert_eq!(
-            throttle.decide(base + Duration::from_millis(14), true, inv_track, uni2),
-            CacheDecision::Refresh { invalidated: true },
-            "artwork/track upload must invalidate Kawarp cache immediately"
-        );
-
-        // 2c. Light/Dark or Preset switch (visual_sig / clear_rgba) at +21ms -> immediate refresh.
-        let (inv_theme, uni3) = sample_kawarp_keys([2560, 1440], 202, 0.95, 2, 2.021);
-        assert_eq!(
-            throttle.decide(base + Duration::from_millis(21), true, inv_theme, uni3),
-            CacheDecision::Refresh { invalidated: true },
-            "theme/light-dark/preset switch must invalidate Kawarp cache immediately"
-        );
-
-        // 3. Static backdrop (identical uniforms) reuses cache even after >27ms or outside scroll.
-        assert_eq!(
-            throttle.decide(base + Duration::from_millis(60), false, inv_theme, uni3),
-            CacheDecision::Reuse,
-            "identical static Kawarp uniforms must reuse cached texture without redundant pass"
-        );
-
-        // 4. Stopping scroll (`scroll_pacing = false`) with advanced time refreshes immediately (zero stale frame).
-        let (_, uni4) = sample_kawarp_keys([2560, 1440], 202, 0.95, 2, 2.028);
-        assert_eq!(
-            throttle.decide(base + Duration::from_millis(25), true, inv_theme, uni4),
-            CacheDecision::Reuse
-        );
-        assert_eq!(
-            throttle.decide(base + Duration::from_millis(30), false, inv_theme, uni4),
-            CacheDecision::Refresh { invalidated: false },
-            "scroll settle frame must refresh updated Kawarp uniforms immediately"
-        );
-    }
-
-    #[test]
-    fn dual_kawase_blur_throttle_caps_144hz_scroll_invalidates_immediately_and_matches_uvs() {
-        let mut throttle = KawaseBlurThrottle::default();
-        let mut slots: Vec<GlassCacheMeta> = Vec::new();
-        let t0 = Instant::now();
-        let tick_144hz = Duration::from_micros(6_944);
-        let clear_dark = [0.05_f32.to_bits(); 4];
-
-        let sidebar_key = GlassCacheKey {
-            screen_px: [1920, 1080],
-            vp: [0, 0, 72, 996],
-            region0: [0, 0, 88, 540],
-            n: 4,
-            offset_bits: 1.5_f32.to_bits(),
-            contained: false,
-        };
-        let bar_key = GlassCacheKey {
-            screen_px: [1920, 1080],
-            vp: [16, 982, 1888, 90],
-            region0: [0, 455, 960, 540],
-            n: 4,
-            offset_bits: (16.0_f32 / 12.0).to_bits(),
-            contained: false,
-        };
-
-        // 1. Simulate 144 frames of 144 Hz scrolling with two concurrent glass panels.
-        let mut pyramid_runs_per_panel = 0_usize;
-        for frame in 0..144_u32 {
-            let now = t0 + tick_144hz * frame;
-            throttle.begin_frame(true, 77, clear_dark, false, &mut slots);
-            let mut frame_refreshed = false;
-            for key in [sidebar_key, bar_key] {
-                if throttle.find_reusable_slot(now, true, key, &mut slots).is_none() {
-                    frame_refreshed = true;
-                    if let Some(existing) = slots.iter_mut().find(|s| !s.used_this_frame && s.key == key) {
-                        existing.rendered_at = now;
-                        existing.used_this_frame = true;
-                    } else {
-                        slots.push(GlassCacheMeta {
-                            key,
-                            rendered_at: now,
-                            used_this_frame: true,
-                        });
-                    }
-                }
-            }
-            slots.retain(|s| s.used_this_frame);
-            if frame_refreshed {
-                pyramid_runs_per_panel += 1;
-            }
-            if (1..=3).contains(&frame) {
-                assert!(
-                    !frame_refreshed,
-                    "intermediate 144 Hz scroll tick {frame} must reuse cached Dual-Kawase blur"
-                );
-            }
-        }
-        assert!(
-            (35..=48).contains(&pyramid_runs_per_panel),
-            "expected ~36-48 Dual-Kawase blur refreshes across 144 scroll frames, got {pyramid_runs_per_panel}"
-        );
-        assert_eq!(slots.len(), 2, "two distinct glass panels keep two isolated slots");
-
-        // 2. Theme / track / Kawarp invalidation mid-scroll clears cached blur slots immediately.
-        let t_mid = t0 + tick_144hz * 144 + Duration::from_millis(5);
-        throttle.begin_frame(true, 78, clear_dark, false, &mut slots);
-        assert!(
-            slots.is_empty(),
-            "visual_sig change (track/preset/theme switch) must invalidate glass blur cache immediately"
-        );
-
-        // Repopulate and test Kawarp backdrop invalidation + scroll stop cleanup.
-        slots.push(GlassCacheMeta {
-            key: bar_key,
-            rendered_at: t_mid,
-            used_this_frame: true,
-        });
-        throttle.begin_frame(true, 78, clear_dark, true, &mut slots);
-        assert!(slots.is_empty(), "Kawarp invalidation must clear glass blur cache");
-
-        slots.push(GlassCacheMeta {
-            key: bar_key,
-            rendered_at: t_mid,
-            used_this_frame: true,
-        });
-        throttle.begin_frame(false, 78, clear_dark, false, &mut slots);
-        assert!(
-            slots.is_empty(),
-            "leaving PaceMode::Scroll must drop transient glass cache slots for crisp settle + 0 idle VRAM"
-        );
-
-        // 3. Sub-texel UV & odd-swapchain clamp parity between pyramid level[0] and cached sub-rect slot.
-        for (sw, sh, contained) in [(1920_u32, 1080_u32, false), (1161, 741, true)] {
-            let plan = compute_kawase_plan(
-                egui::Rect::from_min_max(egui::pos2(16.0, 640.0), egui::pos2(1140.0, 730.0)),
-                full_scissor(sw as i32, sh as i32),
-                18.0,
-                1.0,
-                1.0,
-                [sw, sh],
-                contained,
-            )
-            .expect("valid plan");
-            let reg = clamped_level0_region(&plan, sw, sh).expect("non-empty level0 region");
-            let (lw, lh) = pyramid_level_dims(sw, sh, 0);
-            assert!(reg[2] <= lw as i32 && reg[3] <= lh as i32);
-
-            if reg[2] == plan.level_region(0).2 && reg[3] == plan.level_region(0).3 {
-                let (w0, h0) = KawasePlan::tex_size(sw as i32, sh as i32, 0);
-                let pyr_src = [
-                    plan.vp_left as f32 * 0.5 / w0,
-                    plan.vp_top as f32 * 0.5 / h0,
-                    (plan.vp_left + plan.vp_w) as f32 * 0.5 / w0,
-                    (plan.vp_top + plan.vp_h) as f32 * 0.5 / h0,
-                ];
-                let pyr_lim = plan.u_lim(sw as i32, sh as i32, 0, contained);
-                let (slot_src, slot_lim) =
-                    slot_uv_src_and_lim(&plan, sw as i32, sh as i32, reg, contained);
-                let rw = (reg[2] - reg[0]) as f32;
-                let rh = (reg[3] - reg[1]) as f32;
-                assert!(((slot_src[0] * rw + reg[0] as f32) - pyr_src[0] * w0).abs() < 1e-4);
-                assert!(((slot_src[1] * rh + reg[1] as f32) - pyr_src[1] * h0).abs() < 1e-4);
-                assert!(((slot_src[2] * rw + reg[0] as f32) - pyr_src[2] * w0).abs() < 1e-4);
-                assert!(((slot_src[3] * rh + reg[1] as f32) - pyr_src[3] * h0).abs() < 1e-4);
-                assert!(((slot_lim[0] * rw + reg[0] as f32) - pyr_lim[0] * w0).abs() < 1e-4);
-                assert!(((slot_lim[1] * rh + reg[1] as f32) - pyr_lim[1] * h0).abs() < 1e-4);
-                assert!(((slot_lim[2] * rw + reg[0] as f32) - pyr_lim[2] * w0).abs() < 1e-4);
-                assert!(((slot_lim[3] * rh + reg[1] as f32) - pyr_lim[3] * h0).abs() < 1e-4);
             }
         }
     }

@@ -11,7 +11,7 @@ use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
     SQUARE_CARD_GAP, TRACK_ROW_GAP, SmoothShelf, empty_box,
     render_clickable_track_row, render_shelf_header, render_square_track_card,
-    render_track_rows_slice, reset_vertical_scroll_state, square_card_size, visible_rows_range,
+    render_track_rows_slice, show_vertical_scroll, square_card_size, visible_rows_range,
 };
 use crate::ui::state::{LibrarySubTab, NavDestination, ViewsActions};
 
@@ -31,18 +31,7 @@ pub fn render_library_view(
     let active_id = state.active_track.as_ref().map(|t| t.id);
 
     let salt = NavDestination::Library.scroll_id_salt();
-    if reset_scroll {
-        reset_vertical_scroll_state(ui, salt);
-    }
-
-    let mut scroll = egui::ScrollArea::vertical().scroll_bar_rect(crate::ui::classic::widgets::scrollbar_rect_below_notch(ui))
-        .id_salt(salt)
-        .auto_shrink([false, false]);
-    if reset_scroll {
-        scroll = scroll.vertical_scroll_offset(0.0);
-    }
-
-    let scroll_out = scroll.show(ui, |ui| {
+    let scroll_out = show_vertical_scroll(ui, salt, reset_scroll, |ui| {
         Frame::NONE
             .inner_margin(theme.content_margin())
             .show(ui, |ui| {

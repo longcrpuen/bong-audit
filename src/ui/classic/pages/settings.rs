@@ -13,7 +13,7 @@ use crate::ui::classic::preset::{
     PlayButtonStyle, PresetId, ProgressPlacement, SidebarStyle, ThemeMode,
 };
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT};
-use crate::ui::classic::widgets::{render_auto_vibe_row, reset_vertical_scroll_state};
+use crate::ui::classic::widgets::{render_auto_vibe_row, show_vertical_scroll};
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_white};
 use crate::ui::fonts::FontChoice;
 use crate::ui::state::{NavDestination, ViewsActions};
@@ -64,18 +64,7 @@ pub fn render_settings_view(
     let mut appearance_changed = false;
 
     let salt = NavDestination::Settings.scroll_id_salt();
-    if reset_scroll {
-        reset_vertical_scroll_state(ui, salt);
-    }
-
-    let mut scroll = egui::ScrollArea::vertical().scroll_bar_rect(crate::ui::classic::widgets::scrollbar_rect_below_notch(ui))
-        .id_salt(salt)
-        .auto_shrink([false, false]);
-    if reset_scroll {
-        scroll = scroll.vertical_scroll_offset(0.0);
-    }
-
-    let scroll_out = scroll.show(ui, |ui| {
+    let scroll_out = show_vertical_scroll(ui, salt, reset_scroll, |ui| {
         Frame::NONE
             .inner_margin(theme.content_margin())
             .show(ui, |ui| {

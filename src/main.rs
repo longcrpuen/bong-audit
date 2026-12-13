@@ -642,7 +642,6 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     let _ = rt.window.drag_resize_window(dir);
                 }
 
-                let scroll_active = (glide_active || rt.app.has_active_scroll()) && !tab_changed;
                 let ppp = full_output.pixels_per_point;
                 let clipped = rt.egui_ctx.tessellate(full_output.shapes, ppp);
                 #[cfg(windows)]
@@ -651,15 +650,11 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     ppp,
                     &clipped,
                     &full_output.textures_delta,
-                    renderer::d3d11::BackdropPaceHint {
-                        now: frame_start,
-                        scroll_pacing: scroll_active,
-                        visual_sig: rt.app.backdrop_cache_sig(),
-                    },
                 ) {
                     tracing::warn!("D3D11 render failed: {err}");
                 }
 
+                let scroll_active = (glide_active || rt.app.has_active_scroll()) && !tab_changed;
                 let active_ui = scroll_active || rt.app.has_active_animation();
                 let shader_only = !active_ui && rt.app.is_shader_only_animating();
                 self.pacer.mode = if scroll_active {

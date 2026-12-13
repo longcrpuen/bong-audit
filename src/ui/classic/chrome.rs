@@ -310,13 +310,21 @@ pub fn render_floating_search_header(
 
     let header_left = content_rect.left().max(screen.left());
     let header_right = content_rect.right().max(header_left + 1.0);
+    // Keep floating search header's interactive Area & drag strips clear of the right vertical scrollbar lane.
+    let scrollbar_lane_w = theme.classic.scrollbar_width + 8.0;
+    let interact_right = (header_right - scrollbar_lane_w).max(header_left + 1.0);
     let has_capsule = theme.classic.search_capsule.is_some();
     let header_h = if has_capsule { 64.0 } else { TOP_BAR_HEIGHT };
     let header_rect = Rect::from_min_max(
         pos2(header_left, screen.top()),
         pos2(header_right, screen.top() + header_h),
     );
-    let controls_clearance_right = (content_rect.right() - 16.0).min(screen.right() - right_gap);
+    let header_hit_rect = Rect::from_min_max(
+        header_rect.min,
+        pos2(interact_right, header_rect.bottom()),
+    );
+    let controls_clearance_right =
+        (content_rect.right() - scrollbar_lane_w).min(screen.right() - right_gap);
     let left_edge = (header_left + 24.0).min(controls_clearance_right.max(header_left));
     let right_edge = controls_clearance_right.max(left_edge);
 
@@ -331,10 +339,10 @@ pub fn render_floating_search_header(
         .constrain(false)
         .fade_in(false)
         .fixed_pos(header_rect.min)
-        .default_size(header_rect.size())
+        .default_size(header_hit_rect.size())
         .show(ctx, |ui| {
             ui.set_clip_rect(header_rect);
-            let _ = ui.allocate_exact_size(header_rect.size(), Sense::empty());
+            let _ = ui.allocate_exact_size(header_hit_rect.size(), Sense::empty());
             let hover_pill = unorm_ink(theme.is_light, 0.09);
 
             if let Some([cap_alpha, cap_radius]) = theme.classic.search_capsule {
@@ -579,12 +587,12 @@ pub fn render_floating_search_header(
 
             if !theme.classic_titlebar {
                 let notch_bottom = snap_scalar(screen.top() + NOTCH_H);
-                let under_left = right_edge.min(header_rect.right());
-                if header_rect.bottom() > notch_bottom + 1.0 && header_rect.right() > under_left + 1.0
+                let under_left = right_edge.min(interact_right);
+                if header_rect.bottom() > notch_bottom + 1.0 && interact_right > under_left + 1.0
                 {
                     let under_notch = Rect::from_min_max(
                         pos2(under_left, notch_bottom),
-                        pos2(header_rect.right(), header_rect.bottom()),
+                        pos2(interact_right, header_rect.bottom()),
                     );
                     let drag_under = ui.interact(
                         under_notch,

@@ -26,7 +26,7 @@ use crate::ui::classic::queue::{
 };
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT, ThemePreset};
 use crate::ui::classic::widgets::{
-    TRACK_ROW_GAP, render_auto_vibe_row, render_skeleton_track_rows,
+    TRACK_ROW_GAP, render_auto_vibe_row, render_skeleton_track_rows, show_vertical_scroll,
 };
 use crate::ui::color::{
     anim_bool_timed, attenuate_wash_color, ease_out_cubic, lerp_color, mix_rgb, unorm_black,
@@ -799,10 +799,7 @@ pub fn render_now_playing_sheet_ex(
                             }
                         }
                     } else {
-                        egui::ScrollArea::vertical().scroll_bar_rect(crate::ui::classic::widgets::scrollbar_rect_below_notch(ui))
-                            .id_salt("now_playing_compact_scroll")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
+                        let _ = show_vertical_scroll(ui, "now_playing_compact_scroll", false, |ui| {
                                 ui.vertical_centered(|ui| {
                                     render_now_playing_stage(
                                         ui,
@@ -1709,69 +1706,67 @@ fn render_up_next_panel(
             pos2(avail_rect.right(), cutoff_y.unwrap_or(avail_rect.bottom())),
         );
         let autoscroll = should_autoscroll_queue(ui.ctx(), "now_playing_up_next_scroll", state);
-        egui::ScrollArea::vertical().scroll_bar_rect(crate::ui::classic::widgets::scrollbar_rect_below_notch(ui))
-            .id_salt("now_playing_up_next_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.set_clip_rect(ui.clip_rect().intersect(clip_bounds));
-                Frame::NONE
-                    .inner_margin(Margin {
-                        left: 0,
-                        right: 14,
-                        top: 0,
-                        bottom: 0,
-                    })
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
-                        let row_w = ui.available_width();
-                        let row_h = theme.classic.row_look.height;
-                        for (idx, track) in state.queue.iter().enumerate() {
-                            let is_cur = state.queue_index == Some(idx);
-                            let row_top = ui.cursor().min.y;
-                            let row_alpha = cutoff_y
-                                .map_or(1.0, |cy| queue_row_dissolve_alpha(row_top, row_h, cy));
-                            let row_rect = Rect::from_min_size(ui.cursor().min, vec2(row_w, row_h));
-                            if row_alpha <= 0.004 || !ui.is_rect_visible(row_rect) {
-                                let (skipped_rect, _) =
-                                    ui.allocate_exact_size(vec2(row_w, row_h), Sense::empty());
-                                if autoscroll && is_cur {
-                                    ui.scroll_to_rect(skipped_rect, Some(Align::Center));
+        let _ = show_vertical_scroll(ui, "now_playing_up_next_scroll", false, |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(clip_bounds));
+                    Frame::NONE
+                        .inner_margin(Margin {
+                            left: 0,
+                            right: 14,
+                            top: 0,
+                            bottom: 0,
+                        })
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
+                            let row_w = ui.available_width();
+                            let row_h = theme.classic.row_look.height;
+                            for (idx, track) in state.queue.iter().enumerate() {
+                                let is_cur = state.queue_index == Some(idx);
+                                let row_top = ui.cursor().min.y;
+                                let row_alpha = cutoff_y
+                                    .map_or(1.0, |cy| queue_row_dissolve_alpha(row_top, row_h, cy));
+                                let row_rect =
+                                    Rect::from_min_size(ui.cursor().min, vec2(row_w, row_h));
+                                if row_alpha <= 0.004 || !ui.is_rect_visible(row_rect) {
+                                    let (skipped_rect, _) =
+                                        ui.allocate_exact_size(vec2(row_w, row_h), Sense::empty());
+                                    if autoscroll && is_cur {
+                                        ui.scroll_to_rect(skipped_rect, Some(Align::Center));
+                                    }
+                                    continue;
                                 }
-                                continue;
+                                ui.scope(|ui| {
+                                    if row_alpha < 0.999 {
+                                        ui.multiply_opacity(row_alpha);
+                                    }
+                                    let row_outcome = render_queue_track_row(
+                                        ui,
+                                        theme,
+                                        artwork,
+                                        ("np_up_next_row", idx, track.id),
+                                        track,
+                                        row_w,
+                                        is_cur,
+                                        state.is_playing,
+                                        liked_ids.contains(&track.id),
+                                        false,
+                                    );
+                                    if autoscroll && is_cur {
+                                        ui.scroll_to_rect(row_outcome.rect, Some(Align::Center));
+                                    }
+                                    apply_queue_row_outcome(
+                                        row_outcome,
+                                        track,
+                                        idx,
+                                        state.queue_index,
+                                        actions,
+                                    );
+                                });
                             }
-                            ui.scope(|ui| {
-                                if row_alpha < 0.999 {
-                                    ui.multiply_opacity(row_alpha);
-                                }
-                                let row_outcome = render_queue_track_row(
-                                    ui,
-                                    theme,
-                                    artwork,
-                                    ("np_up_next_row", idx, track.id),
-                                    track,
-                                    row_w,
-                                    is_cur,
-                                    state.is_playing,
-                                    liked_ids.contains(&track.id),
-                                    false,
-                                );
-                                if autoscroll && is_cur {
-                                    ui.scroll_to_rect(row_outcome.rect, Some(Align::Center));
-                                }
-                                apply_queue_row_outcome(
-                                    row_outcome,
-                                    track,
-                                    idx,
-                                    state.queue_index,
-                                    actions,
-                                );
-                            });
-                        }
-                        if uses_fade {
-                            ui.add_space(QUEUE_DISSOLVE_H + 12.0);
-                        }
-                    });
-            });
+                            if uses_fade {
+                                ui.add_space(QUEUE_DISSOLVE_H + 12.0);
+                            }
+                        });
+        });
     }
 }
 
@@ -1878,10 +1873,7 @@ fn render_related_panel(
         pos2(avail_rect.right(), cutoff_y.unwrap_or(avail_rect.bottom())),
     );
 
-    egui::ScrollArea::vertical().scroll_bar_rect(crate::ui::classic::widgets::scrollbar_rect_below_notch(ui))
-        .id_salt("now_playing_related_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+    let _ = show_vertical_scroll(ui, "now_playing_related_scroll", false, |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(clip_bounds));
             Frame::NONE
                 .inner_margin(Margin {

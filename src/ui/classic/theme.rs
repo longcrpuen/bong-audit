@@ -931,6 +931,7 @@ impl BongTheme {
         style.spacing.item_spacing = egui::vec2(10.0, 8.0);
         style.spacing.button_padding = egui::vec2(12.0, 7.0);
         style.spacing.slider_rail_height = 4.0;
+        style.interaction.selectable_labels = false;
 
         let mut scroll = egui::style::ScrollStyle::floating();
         scroll.bar_width = self.classic.scrollbar_width;

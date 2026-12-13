@@ -36,7 +36,7 @@ pub fn is_active(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<ShelfActivity>(activity_id()).is_some_and(|a| a.0))
 }
 
-fn mark_active(ctx: &egui::Context) {
+pub(crate) fn mark_active(ctx: &egui::Context) {
     ctx.data_mut(|d| {
         d.insert_temp(activity_id(), ShelfActivity(true));
     });
@@ -599,10 +599,13 @@ impl<'a> SmoothShelf<'a> {
                 let drag_id = Id::new(("bong_smooth_shelf_drag", self.shelf_id));
                 let drag_resp = ui.interact(drag_rect, drag_id, Sense::drag());
                 let started_now = drag_resp.drag_started_by(egui::PointerButton::Primary);
+                let mut vertical_step_dt = dt;
                 if started_now {
                     state.begin_drag();
                     state.last_input_time = Some(now);
-                    let delta = drag_resp.drag_delta();
+                    let delta = ui
+                        .input(|i| i.pointer.latest_pos().zip(i.pointer.press_origin()))
+                        .map_or_else(|| drag_resp.drag_delta(), |(p, o)| p - o);
                     if delta != Vec2::ZERO {
                         let prev_x = state.current_x;
                         if state.update_drag(delta, dt) {
@@ -620,6 +623,7 @@ impl<'a> SmoothShelf<'a> {
                             .last_input_time
                             .map(|prev| (now - prev).clamp(0.001, 0.1) as f32)
                             .unwrap_or(dt);
+                        vertical_step_dt = step_dt;
                         state.last_input_time = Some(now);
                         let delta = drag_resp.drag_delta();
                         let prev_x = state.current_x;
@@ -631,7 +635,17 @@ impl<'a> SmoothShelf<'a> {
                         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                     }
                 }
-                if drag_resp.drag_stopped() {
+
+                if state.dragging
+                    && state.drag_axis_locked == Some(false)
+                    && crate::ui::classic::widgets::handoff_vertical_scroll_drag(
+                        ui.ctx(),
+                        state.drag_accum.y,
+                        vertical_step_dt,
+                    )
+                {
+                    state.end_drag(1.0);
+                } else if drag_resp.drag_stopped() {
                     if drag_resp.drag_stopped_by(egui::PointerButton::Primary) {
                         let step_dt = state
                             .last_input_time

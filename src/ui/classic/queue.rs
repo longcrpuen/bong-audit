@@ -15,11 +15,12 @@ use crate::ui::classic::player_bar::compute_floating_bar_rect;
 use crate::ui::classic::preset::{QUEUE_DRAWER_MAX_W, QUEUE_DRAWER_MIN_W, paint_frosted_glass};
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
-    TRACK_ROW_GAP, TRACK_THUMB_PX, current_bar_color, is_row_menu_open, paint_artwork_thumb_at,
-    paint_current_row_left_bar, paint_row_thumb_overlay, render_auto_vibe_row,
-    render_track_context_menu_button, row_pill_fill_for_theme_with_look, scaled_row_rect,
+    TRACK_ROW_GAP, TRACK_THUMB_PX, current_bar_color, is_pointer_dragging, is_row_menu_open,
+    paint_artwork_thumb_at, paint_current_row_left_bar, paint_row_thumb_overlay,
+    render_auto_vibe_row, render_track_context_menu_button, row_hover_t,
+    row_pill_fill_for_theme_with_look, scaled_row_rect, show_vertical_scroll,
 };
-use crate::ui::color::{anim_bool_timed, ease_out_cubic, unorm_ink, unorm_tint};
+use crate::ui::color::{ease_out_cubic, unorm_ink, unorm_tint};
 use crate::ui::state::{ViewsActions, WindowActions, format_duration_ms};
 use crate::ui::window_frame::handle_drag_response;
 
@@ -594,72 +595,71 @@ fn render_queue_drawer_contents(
             } else {
                 let autoscroll =
                     should_autoscroll_queue(ui.ctx(), "global_queue_scroll", state);
-                let scroll_out = egui::ScrollArea::vertical().scroll_bar_rect(crate::ui::classic::widgets::scrollbar_rect_below_notch(ui))
-                    .id_salt("global_queue_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_clip_rect(ui.clip_rect().intersect(body_rect));
-                        Frame::NONE
-                            .inner_margin(Margin::symmetric(pad_i8, 0))
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
-                                let row_w = ui.available_width();
-                                let row_h = theme.classic.row_look.height;
-                                for (idx, track) in state.queue.iter().enumerate() {
-                                    let is_cur = state.queue_index == Some(idx);
-                                    let row_top = ui.cursor().min.y;
-                                    let row_alpha = cutoff_y.map_or(1.0, |cy| {
-                                        queue_row_dissolve_alpha(row_top, row_h, cy)
-                                    });
-                                    let row_rect = Rect::from_min_size(ui.cursor().min, vec2(row_w, row_h));
-                                    if row_alpha <= 0.004 || !ui.is_rect_visible(row_rect) {
-                                        let (skipped_rect, _) =
-                                            ui.allocate_exact_size(vec2(row_w, row_h), Sense::empty());
-                                        if autoscroll && is_cur {
-                                            ui.scroll_to_rect(skipped_rect, Some(Align::Center));
+                let scroll_out = show_vertical_scroll(ui, "global_queue_scroll", false, |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(body_rect));
+                            Frame::NONE
+                                .inner_margin(Margin::symmetric(pad_i8, 0))
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
+                                    let row_w = ui.available_width();
+                                    let row_h = theme.classic.row_look.height;
+                                    for (idx, track) in state.queue.iter().enumerate() {
+                                        let is_cur = state.queue_index == Some(idx);
+                                        let row_top = ui.cursor().min.y;
+                                        let row_alpha = cutoff_y.map_or(1.0, |cy| {
+                                            queue_row_dissolve_alpha(row_top, row_h, cy)
+                                        });
+                                        let row_rect =
+                                            Rect::from_min_size(ui.cursor().min, vec2(row_w, row_h));
+                                        if row_alpha <= 0.004 || !ui.is_rect_visible(row_rect) {
+                                            let (skipped_rect, _) = ui
+                                                .allocate_exact_size(vec2(row_w, row_h), Sense::empty());
+                                            if autoscroll && is_cur {
+                                                ui.scroll_to_rect(skipped_rect, Some(Align::Center));
+                                            }
+                                            continue;
                                         }
-                                        continue;
+                                        ui.scope(|ui| {
+                                            if row_alpha < 0.999 {
+                                                ui.multiply_opacity(row_alpha);
+                                            }
+                                            let row_outcome = render_queue_track_row(
+                                                ui,
+                                                theme,
+                                                artwork,
+                                                ("queue_drawer_row", idx, track.id),
+                                                track,
+                                                row_w,
+                                                is_cur,
+                                                state.is_playing,
+                                                liked_ids.contains(&track.id),
+                                                true,
+                                            );
+                                            if autoscroll && is_cur {
+                                                ui.scroll_to_rect(row_outcome.rect, Some(Align::Center));
+                                            }
+                                            apply_queue_row_outcome(
+                                                row_outcome,
+                                                track,
+                                                idx,
+                                                state.queue_index,
+                                                actions,
+                                            );
+                                        });
                                     }
-                                    ui.scope(|ui| {
-                                        if row_alpha < 0.999 {
-                                            ui.multiply_opacity(row_alpha);
-                                        }
-                                        let row_outcome = render_queue_track_row(
-                                            ui,
-                                            theme,
-                                            artwork,
-                                            ("queue_drawer_row", idx, track.id),
-                                            track,
-                                            row_w,
-                                            is_cur,
-                                            state.is_playing,
-                                            liked_ids.contains(&track.id),
-                                            true,
-                                        );
-                                        if autoscroll && is_cur {
-                                            ui.scroll_to_rect(row_outcome.rect, Some(Align::Center));
-                                        }
-                                        apply_queue_row_outcome(
-                                            row_outcome,
-                                            track,
-                                            idx,
-                                            state.queue_index,
-                                            actions,
-                                        );
-                                    });
-                                }
-                                let bottom_pad = if cutoff_y.is_some() {
-                                    queue_bottom_padding(theme)
-                                } else {
-                                    0.0
-                                };
-                                if bottom_pad > 0.0 {
-                                    ui.add_space(bottom_pad);
-                                }
-                            });
-                    });
+                                    let bottom_pad = if cutoff_y.is_some() {
+                                        queue_bottom_padding(theme)
+                                    } else {
+                                        0.0
+                                    };
+                                    if bottom_pad > 0.0 {
+                                        ui.add_space(bottom_pad);
+                                    }
+                                });
+                });
                 ui.ctx().data_mut(|d| {
                     d.insert_temp(Id::new("bong_queue_drawer_scroll_y"), scroll_out.state.offset.y);
+                    d.insert_temp(Id::new("bong_queue_drawer_scroll_id"), scroll_out.id);
                 });
             }
         },
@@ -739,16 +739,16 @@ pub(crate) fn render_queue_track_row(
         };
     }
     let menu_open = is_row_menu_open(ui.ctx(), menu_id);
-    let pointer_in = row_resp.hovered() || ui.rect_contains_pointer(row_rect) || menu_open;
+    let pointer_in = (!is_pointer_dragging(ui) && ui.rect_contains_pointer(row_rect)) || menu_open;
     if pointer_in {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let hover_t = anim_bool_timed(
-        ui.ctx(),
+    let hover_t = row_hover_t(
+        ui,
         row_id.with("hov"),
         pointer_in,
-        theme.scaled_anim_secs(0.15),
+        theme.scaled_anim_secs(0.10),
     );
     let rounding = CornerRadius::same(q_look.radius.min(look.radius));
     let pill_rect = scaled_row_rect(row_rect, look.hover_scale, hover_t);
@@ -1537,5 +1537,242 @@ mod tests {
             }),
             "active queue row must keep 4px white left bar"
         );
+    }
+
+    #[test]
+    fn queue_scroll_jump_highlights_only_current_pointer_row_with_zero_ghost_trail() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let tracks: Vec<Track> = (0..20)
+            .map(|i| Track {
+                id: 1000 + i as u64,
+                title: format!("Queue Track {i}"),
+                artist: "Artist".into(),
+                duration_ms: 180_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: format!("https://soundcloud.com/test/{i}"),
+                transcodings: Vec::new(),
+            })
+            .collect();
+        let state = sample_state(tracks);
+        let liked = HashSet::new();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::BetterYtm,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let mut width = 340.0;
+        let mut win_actions = WindowActions::default();
+
+        let settle_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_queue_drawer(
+                    ctx,
+                    &theme,
+                    &state,
+                    &liked,
+                    &mut artwork,
+                    true,
+                    0.0,
+                    &mut width,
+                    &mut win_actions,
+                );
+            },
+        );
+        let title_y = |out: &egui::FullOutput, label: &str| -> Option<f32> {
+            out.shapes.iter().find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos.y),
+                _ => None,
+            })
+        };
+        let y2 = title_y(&settle_out, "Queue Track 2").expect("Queue Track 2 visible");
+        let hover_pt = pos2(1280.0 - 170.0, y2 + 18.0);
+
+        // Settle full hover on Queue Track 2 at offset 0.0.
+        for t in [0.1_f64, 0.3] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events: vec![egui::Event::PointerMoved(hover_pt)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = render_queue_drawer(
+                        ctx,
+                        &theme,
+                        &state,
+                        &liked,
+                        &mut artwork,
+                        true,
+                        0.0,
+                        &mut width,
+                        &mut win_actions,
+                    );
+                },
+            );
+        }
+
+        // Helper returning center-Y of every non-current row hover pill painted in `out`.
+        let non_current_hover_pills = |out: &egui::FullOutput| -> Vec<(Rect, Color32)> {
+            let track0_y = title_y(out, "Queue Track 0");
+            out.shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Rect(r)
+                        if r.rect.width() >= 250.0
+                            && (60.0..=72.0).contains(&r.rect.height())
+                            && r.fill.a() > 0
+                            && track0_y.is_none_or(|y0| !r.rect.contains(pos2(r.rect.center().x, y0 + 8.0))) =>
+                    {
+                        Some((r.rect, r.fill))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let full_hover_fill = crate::ui::color::unorm_white(theme.classic.row_look.hover_alpha);
+
+        let row_title_under_pointer = |out: &egui::FullOutput, pt: egui::Pos2| -> Option<String> {
+            out.shapes.iter().find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t)
+                    if t.galley.job.text.starts_with("Queue Track ")
+                        && (pt.y - t.pos.y) >= -14.0
+                        && (pt.y - t.pos.y) <= 50.0 =>
+                {
+                    Some(t.galley.job.text.clone())
+                }
+                _ => None,
+            })
+        };
+
+        // 1) Continuous fast wheel scrolling across rows: when pointer sits inside a row, ONLY that
+        //    single row paints a full-alpha hover pill; when pointer falls in the 6px inter-row gap,
+        //    ZERO rows paint a hover pill (zero ghost/afterimage trail).
+        let mut seen_rows = Vec::new();
+        for idx in 0..8 {
+            let t = 0.316 + f64::from(idx) * 0.008;
+            let mut evs = vec![egui::Event::PointerMoved(hover_pt)];
+            if idx % 2 == 0 {
+                evs.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -160.0),
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events: evs,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = render_queue_drawer(
+                        ctx,
+                        &theme,
+                        &state,
+                        &liked,
+                        &mut artwork,
+                        true,
+                        0.0,
+                        &mut width,
+                        &mut win_actions,
+                    );
+                },
+            );
+            let pills = non_current_hover_pills(&out);
+            if let Some(cur_title) = row_title_under_pointer(&out, hover_pt) {
+                seen_rows.push(cur_title.clone());
+                assert_eq!(
+                    pills.len(),
+                    1,
+                    "expected ONLY the single row ({cur_title}) under pointer to paint a hover pill at t={t:.3}, got {pills:?}"
+                );
+                assert!(
+                    pills[0].0.contains(hover_pt),
+                    "hovered pill {:?} must contain pointer {:?} ({cur_title})",
+                    pills[0].0,
+                    hover_pt
+                );
+                assert_eq!(pills[0].1, full_hover_fill);
+            } else {
+                assert!(
+                    pills.is_empty(),
+                    "pointer in 6px inter-row gap at t={t:.3} must have ZERO ghost hover pills, got {pills:?}"
+                );
+            }
+        }
+        assert!(
+            seen_rows.iter().any(|r| r != "Queue Track 2"),
+            "fast wheel burst must scroll past Queue Track 2, saw {seen_rows:?}"
+        );
+
+        // 2) Instant large scroll-offset jumps (+420px so previously hovered row is culled
+        //    off-screen, then back to 0px): zero ghost trail on both jumps.
+        let queue_scroll_id = ctx
+            .data(|d| d.get_temp::<Id>(Id::new("bong_queue_drawer_scroll_id")))
+            .expect("queue scroll id recorded");
+        for (t, jump_y, expected_row) in [
+            (0.420_f64, 420.0_f32, "Queue Track 8"),
+            (0.428_f64, 0.0_f32, "Queue Track 2"),
+        ] {
+            ctx.input_mut(|i| {
+                i.smooth_scroll_delta = egui::Vec2::ZERO;
+                i.raw_scroll_delta = egui::Vec2::ZERO;
+            });
+            let mut st = egui::scroll_area::State::load(&ctx, queue_scroll_id).unwrap_or_default();
+            st.offset.y = jump_y;
+            st.store(&ctx, queue_scroll_id);
+
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events: vec![egui::Event::PointerMoved(hover_pt)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = render_queue_drawer(
+                        ctx,
+                        &theme,
+                        &state,
+                        &liked,
+                        &mut artwork,
+                        true,
+                        0.0,
+                        &mut width,
+                        &mut win_actions,
+                    );
+                },
+            );
+            let cur_title = row_title_under_pointer(&out, hover_pt).expect("row under pointer");
+            assert_eq!(cur_title, expected_row);
+            let pills = non_current_hover_pills(&out);
+            assert_eq!(
+                pills.len(),
+                1,
+                "expected ONLY {expected_row} highlighted after instant jump to {jump_y}, got {pills:?}"
+            );
+            assert!(pills[0].0.contains(hover_pt));
+            assert_eq!(pills[0].1, full_hover_fill);
+        }
     }
 }

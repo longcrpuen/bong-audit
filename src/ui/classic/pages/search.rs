@@ -16,7 +16,7 @@ use crate::ui::classic::widgets::{
     SmoothShelf, clickable_artist_label, concentric_outer, empty_box, format_compact_count,
     paint_artwork_thumb, paint_artwork_thumb_at, paint_avatar, render_error_banner,
     render_shelf_header, render_skeleton_track_rows, render_skeleton_unified_search,
-    render_track_context_menu_button, render_track_rows_slice, reset_vertical_scroll_state,
+    render_track_context_menu_button, render_track_rows_slice, show_vertical_scroll,
 };
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink};
 use crate::ui::state::{NavDestination, SearchDetailView, SearchState, ViewsActions, format_duration_ms};
@@ -61,18 +61,7 @@ pub fn render_search_view(
         && results.playlists.is_empty();
 
     let salt = NavDestination::Search.scroll_id_salt();
-    if reset_scroll {
-        reset_vertical_scroll_state(ui, salt);
-    }
-
-    let mut scroll = egui::ScrollArea::vertical().scroll_bar_rect(crate::ui::classic::widgets::scrollbar_rect_below_notch(ui))
-        .id_salt(salt)
-        .auto_shrink([false, false]);
-    if reset_scroll {
-        scroll = scroll.vertical_scroll_offset(0.0);
-    }
-
-    let scroll_out = scroll.show(ui, |ui| {
+    let scroll_out = show_vertical_scroll(ui, salt, reset_scroll, |ui| {
         Frame::NONE
             .inner_margin(theme.content_margin())
             .show(ui, |ui| {
@@ -826,18 +815,7 @@ fn render_search_detail(
     actions: &mut ViewsActions,
 ) -> (f32, Id) {
     let salt = "bong_playlist_detail_scroll";
-    if reset_scroll {
-        reset_vertical_scroll_state(ui, salt);
-    }
-
-    let mut scroll = egui::ScrollArea::vertical().scroll_bar_rect(crate::ui::classic::widgets::scrollbar_rect_below_notch(ui))
-        .id_salt(salt)
-        .auto_shrink([false, false]);
-    if reset_scroll {
-        scroll = scroll.vertical_scroll_offset(0.0);
-    }
-
-    let scroll_out = scroll.show(ui, |ui| {
+    let scroll_out = show_vertical_scroll(ui, salt, reset_scroll, |ui| {
         Frame::NONE
             .inner_margin(theme.content_margin())
             .show(ui, |ui| {

@@ -20,7 +20,7 @@ pub use crate::ui::classic::shelf::{
 #[cfg(test)]
 pub use crate::ui::classic::shelf::shelf_scroll_offset_and_id;
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT};
-use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_white};
+use crate::ui::color::{anim_bool_timed, ease_out_cubic, unorm_black, unorm_ink, unorm_white};
 use crate::ui::state::{ViewsActions, format_duration_ms};
 
 const ROW_MENU_MEMORY_KEY: &str = "bong_track_row_menu";
@@ -120,18 +120,436 @@ pub struct TrackRowOutcome {
     pub like_clicked: bool,
 }
 
-/// Clears persisted egui vertical `ScrollArea` state AND any leftover egui smooth-scroll
-/// momentum for the actual child `ScrollArea` ID (`ui.make_persistent_id(salt)`) on tab switch.
-pub fn reset_vertical_scroll_state(ui: &Ui, salt: &str) -> Id {
-    let scroll_id = ui.make_persistent_id(salt);
-    if egui::scroll_area::State::load(ui.ctx(), scroll_id).is_some() {
-        egui::scroll_area::State::default().store(ui.ctx(), scroll_id);
-    }
-    ui.ctx().input_mut(|i| {
-        i.smooth_scroll_delta = Vec2::ZERO;
-        i.raw_scroll_delta = Vec2::ZERO;
+#[inline]
+pub(crate) fn is_pointer_dragging(ui: &Ui) -> bool {
+    ui.ctx().dragged_id().is_some() && ui.input(|i| i.pointer.is_decidedly_dragging())
+}
+
+fn run_in_vertical_scroll_scope(
+    ui: &mut Ui,
+    scroll_id: Id,
+    offset_y: f32,
+    add_contents: &mut dyn FnMut(&mut Ui),
+) {
+    let prev_off_key = scroll_id.with("bong_prev_off_y");
+    let last_hov_key = scroll_id.with("bong_last_hov");
+    let moving_key = Id::new("bong_vscroll_moving");
+    let cur_hov_key = Id::new("bong_vscroll_cur_hov");
+
+    let (scroll_moving, prev_hov, outer_moving, outer_cur_hov) = ui.ctx().data_mut(|d| {
+        let prev_y = d.get_temp::<f32>(prev_off_key);
+        d.insert_temp(prev_off_key, offset_y);
+        let moving = prev_y.is_some_and(|py| (offset_y - py).abs() > 0.05);
+        let prev_hov = d.get_temp::<Id>(last_hov_key);
+        let outer_m = d.get_temp::<bool>(moving_key).unwrap_or(false);
+        let outer_h = d.get_temp::<Option<Id>>(cur_hov_key).unwrap_or(None);
+        d.insert_temp(moving_key, moving);
+        d.insert_temp(cur_hov_key, None::<Id>);
+        (moving, prev_hov, outer_m, outer_h)
     });
-    scroll_id
+
+    add_contents(ui);
+
+    let clear_old_hov = ui.ctx().data_mut(|d| {
+        let cur_hov = d.get_temp::<Option<Id>>(cur_hov_key).unwrap_or(None);
+        if let Some(id) = cur_hov {
+            d.insert_temp(last_hov_key, id);
+        } else {
+            d.remove::<Id>(last_hov_key);
+        }
+        d.insert_temp(moving_key, outer_moving);
+        d.insert_temp(cur_hov_key, outer_cur_hov);
+        if scroll_moving && prev_hov != cur_hov {
+            prev_hov
+        } else {
+            None
+        }
+    });
+    if let Some(old_id) = clear_old_hov {
+        ui.ctx().animate_bool_with_time(old_id, false, 0.0);
+    }
+}
+
+pub(crate) fn row_hover_t(ui: &Ui, hov_id: Id, active: bool, secs: f32) -> f32 {
+    let moving = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(Id::new("bong_vscroll_moving")))
+        .unwrap_or(false);
+    if active {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::new("bong_vscroll_cur_hov"), Some(hov_id)));
+    }
+    if moving {
+        ui.ctx().animate_bool_with_time(hov_id, active, 0.0)
+    } else {
+        let raw = ui.ctx().animate_bool_with_time(hov_id, active, secs);
+        if active {
+            ease_out_cubic(raw)
+        } else {
+            raw * raw
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct VScrollDragState {
+    active_drag: bool,
+    accum_dy: f32,
+    vel_y: f32,
+    ema_vel_y: f32,
+    last_move_time: f64,
+    handoff_dy: f32,
+    bar_grab_offset: Option<f32>,
+    last_max_y: f32,
+    last_content_h: f32,
+    last_inner_h: f32,
+}
+
+/// Transfers vertical drag capture from an inner horizontal `SmoothShelf` to the enclosing
+/// vertical scroll area so vertical click-drag works seamlessly even when starting on a shelf.
+pub(crate) fn handoff_vertical_scroll_drag(ctx: &egui::Context, accum_pointer_dy: f32, dt: f32) -> bool {
+    let enclosing_key = Id::new("bong_enclosing_vscroll_id");
+    let Some(scroll_id) = ctx.data(|d| d.get_temp::<Option<Id>>(enclosing_key)).flatten() else {
+        return false;
+    };
+    let now = ctx.input(|i| i.time);
+    let scroll_dy = -accum_pointer_dy;
+    let state_key = scroll_id.with("bong_vscroll_state");
+    let handed_off = ctx.data_mut(|d| {
+        let mut vst = d.get_temp::<VScrollDragState>(state_key).unwrap_or_default();
+        if vst.last_inner_h > 0.0 && vst.last_max_y <= 0.5 {
+            return false;
+        }
+        vst.active_drag = true;
+        vst.accum_dy = accum_pointer_dy;
+        vst.vel_y = 0.0;
+        vst.handoff_dy += scroll_dy;
+        if scroll_dy.abs() > 0.01 {
+            vst.ema_vel_y = (scroll_dy / dt.clamp(0.001, 0.1)).clamp(-3800.0, 3800.0);
+            vst.last_move_time = now;
+        }
+        d.insert_temp(state_key, vst);
+        true
+    });
+    if !handed_off {
+        return false;
+    }
+    ctx.set_dragged_id(scroll_id.with("bong_vscroll_drag"));
+    ctx.set_cursor_icon(CursorIcon::Grabbing);
+    true
+}
+
+/// Unified vertical `ScrollArea` wrapper guaranteeing Frame-1 content click-drag, Frame-1
+/// full-lane scrollbar thumb drag, `SmoothShelf` vertical drag handoff, and zero hover ghosting.
+#[inline]
+pub fn show_vertical_scroll(
+    ui: &mut Ui,
+    id_salt: impl Hash,
+    reset_scroll: bool,
+    add_contents: impl FnOnce(&mut Ui),
+) -> egui::scroll_area::ScrollAreaOutput<()> {
+    let mut add_contents = Some(add_contents);
+    show_vertical_scroll_dyn(ui, Id::new(id_salt), reset_scroll, &mut |ui| {
+        if let Some(f) = add_contents.take() {
+            f(ui);
+        }
+    })
+}
+
+fn show_vertical_scroll_dyn(
+    ui: &mut Ui,
+    id_salt: Id,
+    reset_scroll: bool,
+    add_contents: &mut dyn FnMut(&mut Ui),
+) -> egui::scroll_area::ScrollAreaOutput<()> {
+    const VSCROLL_DRAG_THRESHOLD: f32 = 6.0;
+    const VSCROLL_COAST_FRICTION: f32 = 4.7;
+    const VSCROLL_MAX_VEL: f32 = 3800.0;
+    const VSCROLL_STOP_VEL: f32 = 8.0;
+
+    let scroll_id = ui.make_persistent_id(Id::new(id_salt));
+    let drag_id = scroll_id.with("bong_vscroll_drag");
+    let bar_id = scroll_id.with("bong_vscroll_bar");
+    let state_key = scroll_id.with("bong_vscroll_state");
+    let enclosing_key = Id::new("bong_enclosing_vscroll_id");
+
+    let mut vst = ui
+        .ctx()
+        .data(|d| d.get_temp::<VScrollDragState>(state_key))
+        .unwrap_or_default();
+
+    if reset_scroll {
+        if let Some(mut st) = egui::scroll_area::State::load(ui.ctx(), scroll_id) {
+            if st.velocity() == Vec2::ZERO {
+                st.offset = Vec2::ZERO;
+                st.store(ui.ctx(), scroll_id);
+            } else {
+                egui::scroll_area::State::default().store(ui.ctx(), scroll_id);
+            }
+        }
+        vst.active_drag = false;
+        vst.accum_dy = 0.0;
+        vst.vel_y = 0.0;
+        vst.ema_vel_y = 0.0;
+        vst.handoff_dy = 0.0;
+        vst.bar_grab_offset = None;
+        ui.ctx().input_mut(|i| {
+            i.smooth_scroll_delta = Vec2::ZERO;
+            i.raw_scroll_delta = Vec2::ZERO;
+        });
+    }
+
+    let avail = ui.available_rect_before_wrap();
+    let bar_rect = scrollbar_rect_below_notch(ui);
+    let scroll_style = ui.spacing().scroll;
+    let bar_right = (avail.right() - scroll_style.bar_outer_margin).max(avail.left());
+    let bar_left = (bar_right - scroll_style.bar_width).max(avail.left());
+    let full_bar_rect = Rect::from_min_max(
+        pos2(bar_left, bar_rect.top()),
+        pos2(bar_right, bar_rect.bottom()),
+    );
+    let content_drag_rect = Rect::from_min_max(
+        avail.min,
+        pos2((bar_left - 2.0).max(avail.left()), avail.bottom()),
+    );
+
+    // Pre-register content drag & full-width scrollbar lane BEFORE `ScrollArea` (even on
+    // `reset_scroll` Pass 0) so Frame-1 drag hit-tests immediately with zero warmup frames.
+    let drag_resp = ui.interact(content_drag_rect, drag_id, Sense::drag());
+    let bar_resp = ui.interact(full_bar_rect, bar_id, Sense::click_and_drag());
+
+    let mut override_y = reset_scroll.then_some(0.0);
+    let mut pace_scroll_now = false;
+    let mut coast_animating = false;
+
+    if !reset_scroll && (vst.last_inner_h <= 0.0 || vst.last_max_y > 0.5) {
+        let (now, dt, primary_down, decidedly_dragging, press_origin, latest_pos, wheel_active) =
+            ui.input(|i| {
+                (
+                    i.time,
+                    i.stable_dt.clamp(0.001, 0.05),
+                    i.pointer.primary_down(),
+                    i.pointer.is_decidedly_dragging(),
+                    i.pointer.press_origin(),
+                    i.pointer.latest_pos(),
+                    i.raw_scroll_delta.y.abs() > 0.01 || i.smooth_scroll_delta.y.abs() > 0.01,
+                )
+            });
+
+        if wheel_active {
+            vst.vel_y = 0.0;
+        }
+
+        let cur_y = egui::scroll_area::State::load(ui.ctx(), scroll_id).map_or(0.0, |s| s.offset.y);
+
+        if let Some(ptr_pos) = bar_resp.interact_pointer_pos().filter(|_| vst.last_max_y > 0.5) {
+            vst.vel_y = 0.0;
+            vst.active_drag = false;
+            vst.accum_dy = 0.0;
+            let content_h = vst.last_content_h.max(1.0);
+            let inner_h = vst.last_inner_h.max(1.0);
+            let track_h = bar_rect.height().max(1.0);
+            let raw_top = bar_rect.top() + (cur_y / content_h).clamp(0.0, 1.0) * track_h;
+            let raw_bot =
+                bar_rect.top() + ((cur_y + inner_h) / content_h).clamp(0.0, 1.0) * track_h;
+            let raw_h = (raw_bot - raw_top).max(1.0);
+            let vis_h = raw_h.max(scroll_style.handle_min_length).min(track_h);
+            let vis_mid = (raw_top + raw_bot) * 0.5;
+            let vis_rect = Rect::from_x_y_ranges(
+                full_bar_rect.x_range(),
+                (vis_mid - vis_h * 0.5)..=(vis_mid + vis_h * 0.5),
+            );
+            let origin_pt = press_origin.unwrap_or(ptr_pos);
+            let grab = *vst.bar_grab_offset.get_or_insert_with(|| {
+                if vis_rect.contains(origin_pt) {
+                    origin_pt.y - raw_top
+                } else {
+                    let max_top = (bar_rect.bottom() - raw_h).max(bar_rect.top());
+                    let centered_top = (origin_pt.y - raw_h * 0.5).clamp(bar_rect.top(), max_top);
+                    origin_pt.y - centered_top
+                }
+            });
+            let next_y = egui::emath::remap(
+                ptr_pos.y - grab,
+                bar_rect.top()..=bar_rect.bottom(),
+                0.0..=content_h,
+            )
+            .clamp(0.0, vst.last_max_y);
+            override_y = Some(next_y);
+            pace_scroll_now = (next_y - cur_y).abs() > 0.01;
+            ui.ctx()
+                .animate_bool_with_time(scroll_id.with((1usize, "bar_hover")), true, 0.0);
+            ui.ctx().animate_bool_with_time(
+                scroll_id.with((1usize, "is_hovering_outer_rect")),
+                true,
+                0.0,
+            );
+        } else {
+            vst.bar_grab_offset = None;
+            let mut drag_scroll_dy = 0.0_f32;
+            if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                vst.vel_y = 0.0;
+                vst.ema_vel_y = 0.0;
+                vst.accum_dy = 0.0;
+                vst.active_drag = false;
+                let dy = latest_pos
+                    .zip(press_origin)
+                    .map_or_else(|| drag_resp.drag_delta().y, |(p, o)| p.y - o.y);
+                vst.accum_dy += dy;
+                if decidedly_dragging || vst.accum_dy.abs() >= VSCROLL_DRAG_THRESHOLD {
+                    vst.active_drag = true;
+                    drag_scroll_dy = -vst.accum_dy;
+                }
+            } else if drag_resp.dragged_by(egui::PointerButton::Primary) {
+                let dy = drag_resp.drag_delta().y;
+                if !vst.active_drag {
+                    vst.accum_dy += dy;
+                    if decidedly_dragging || vst.accum_dy.abs() >= VSCROLL_DRAG_THRESHOLD {
+                        vst.active_drag = true;
+                        drag_scroll_dy = -vst.accum_dy;
+                    }
+                } else {
+                    drag_scroll_dy = -dy;
+                }
+            }
+
+            if vst.active_drag {
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                if drag_scroll_dy.abs() > 0.01 {
+                    let inst = (drag_scroll_dy / dt).clamp(-VSCROLL_MAX_VEL, VSCROLL_MAX_VEL);
+                    vst.ema_vel_y = if vst.ema_vel_y == 0.0 {
+                        inst
+                    } else {
+                        vst.ema_vel_y * 0.55 + inst * 0.45
+                    };
+                    vst.last_move_time = now;
+                }
+            }
+
+            if drag_resp.drag_stopped() {
+                if vst.active_drag
+                    && drag_resp.drag_stopped_by(egui::PointerButton::Primary)
+                    && now - vst.last_move_time <= 0.075
+                    && vst.ema_vel_y.abs() > VSCROLL_STOP_VEL * 3.0
+                {
+                    vst.vel_y = vst.ema_vel_y;
+                }
+                vst.active_drag = false;
+                vst.accum_dy = 0.0;
+                vst.ema_vel_y = 0.0;
+            } else if vst.active_drag && !primary_down {
+                vst.active_drag = false;
+                vst.accum_dy = 0.0;
+                vst.ema_vel_y = 0.0;
+            }
+
+            if !vst.active_drag && !primary_down && vst.vel_y.abs() > VSCROLL_STOP_VEL {
+                let decay = (-dt * VSCROLL_COAST_FRICTION).exp();
+                drag_scroll_dy += vst.vel_y * (1.0 - decay) / VSCROLL_COAST_FRICTION;
+                vst.vel_y *= decay;
+                if vst.vel_y.abs() <= VSCROLL_STOP_VEL {
+                    vst.vel_y = 0.0;
+                } else {
+                    coast_animating = true;
+                }
+            } else if !vst.active_drag {
+                vst.vel_y = 0.0;
+            }
+
+            if drag_scroll_dy.abs() > 0.001 {
+                let next_y = if vst.last_max_y > 0.0 {
+                    let unclamped = cur_y + drag_scroll_dy;
+                    let clamped = unclamped.clamp(0.0, vst.last_max_y);
+                    if (clamped - unclamped).abs() > 1e-3 {
+                        vst.vel_y = 0.0;
+                        coast_animating = false;
+                    }
+                    clamped
+                } else {
+                    (cur_y + drag_scroll_dy).max(0.0)
+                };
+                pace_scroll_now = (next_y - cur_y).abs() > 0.01;
+                override_y = Some(next_y);
+            }
+        }
+    } else if !reset_scroll {
+        vst.active_drag = false;
+        vst.accum_dy = 0.0;
+        vst.vel_y = 0.0;
+        vst.ema_vel_y = 0.0;
+        vst.bar_grab_offset = None;
+    }
+
+    let outer_enclosing = ui.ctx().data_mut(|d| {
+        let prev = d.get_temp::<Option<Id>>(enclosing_key).unwrap_or(None);
+        d.insert_temp(enclosing_key, Some(scroll_id));
+        vst.handoff_dy = 0.0;
+        d.insert_temp(state_key, vst);
+        prev
+    });
+
+    let mut scroll = egui::ScrollArea::vertical()
+        .scroll_bar_rect(bar_rect)
+        .id_salt(id_salt)
+        .drag_to_scroll(false)
+        .auto_shrink([false, false]);
+    if let Some(y) = override_y {
+        scroll = scroll.vertical_scroll_offset(y);
+    }
+
+    let mut scroll_out = scroll.show_viewport(ui, |ui, viewport| {
+        run_in_vertical_scroll_scope(ui, scroll_id, viewport.min.y, add_contents);
+    });
+    debug_assert_eq!(scroll_id, scroll_out.id);
+
+    let max_y = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+    if max_y > 0.5 {
+        // Snap scrollbar show-factor to 1.0 immediately so Pass 1+ never shrinks into the 4px resize border.
+        ui.ctx()
+            .animate_bool_with_time(scroll_out.id.with("v"), true, 0.0);
+    }
+    let native_bar_dragged = ui.ctx().dragged_id() == Some(scroll_out.id.with(1usize));
+    if native_bar_dragged {
+        pace_scroll_now = true;
+    }
+
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(enclosing_key, outer_enclosing);
+        let mut post_vst = d.get_temp::<VScrollDragState>(state_key).unwrap_or(vst);
+        post_vst.last_max_y = max_y;
+        post_vst.last_content_h = scroll_out.content_size.y;
+        post_vst.last_inner_h = scroll_out.inner_rect.height();
+        if native_bar_dragged {
+            post_vst.vel_y = 0.0;
+        }
+        if post_vst.handoff_dy.abs() > 0.001 {
+            let next_y = (scroll_out.state.offset.y + post_vst.handoff_dy).clamp(0.0, max_y);
+            post_vst.handoff_dy = 0.0;
+            if (next_y - scroll_out.state.offset.y).abs() > 0.001 {
+                scroll_out.state.offset.y = next_y;
+                pace_scroll_now = true;
+            }
+        } else if let Some(y) = override_y {
+            let clamped = y.clamp(0.0, max_y);
+            if (clamped - scroll_out.state.offset.y).abs() > 0.001 {
+                scroll_out.state.offset.y = clamped;
+            }
+        }
+        d.insert_temp(state_key, post_vst);
+    });
+
+    // Persist any handoff/override offset adjustment back into egui's ScrollArea State.
+    if pace_scroll_now || override_y.is_some() {
+        scroll_out.state.store(ui.ctx(), scroll_out.id);
+    }
+    if pace_scroll_now || coast_animating {
+        crate::ui::classic::shelf::mark_active(ui.ctx());
+    }
+    if coast_animating {
+        ui.ctx().request_repaint();
+    }
+
+    scroll_out
 }
 
 /// Renders rounded artwork with custom UV crop (or a tonal monogram / vector music note placeholder).
@@ -762,17 +1180,18 @@ fn render_track_row_core(
         return TrackRowOutcome::default();
     }
     let menu_open = active_row_menu_id(ui.ctx()) == Some(menu_id);
-    let pointer_in = row_resp.hovered() || ui.rect_contains_pointer(row_rect);
+    let dragging = is_pointer_dragging(ui);
+    let pointer_in = !dragging && ui.rect_contains_pointer(row_rect);
     if pointer_in {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
     let look = theme.classic.row_look;
-    let hover_t = anim_bool_timed(
-        ui.ctx(),
+    let hover_t = row_hover_t(
+        ui,
         base_id.with("hov"),
         pointer_in || menu_open,
-        theme.scaled_anim_secs(0.15),
+        theme.scaled_anim_secs(0.10),
     );
     let rounding = CornerRadius::same(look.radius);
     let pill_rect = scaled_row_rect(row_pill_rect(row_rect), look.hover_scale, hover_t);
@@ -884,7 +1303,7 @@ fn render_track_row_core(
     );
     let artist_rect = Rect::from_min_size(pos2(text_x, cy + 2.0), artist_sz);
     let artist_resp = ui.interact(artist_rect, base_id.with("artist"), Sense::click());
-    let artist_hovered = artist_resp.hovered();
+    let artist_hovered = !dragging && ui.rect_contains_pointer(artist_rect);
     if artist_hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -3184,6 +3603,519 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn vertical_click_drag_and_scrollbar_drag_work_on_frame_1_without_wheel() {
+        use bong::audio::AudioState;
+        use bong::models::{EXPLORE_VIBES, RepeatMode};
+        use std::sync::Arc;
+        use crate::ui::classic::chrome::render_floating_search_header;
+        use crate::ui::classic::pages::explore::render_explore_view;
+        use crate::ui::classic::queue::render_queue_drawer;
+        use crate::ui::classic::shelf;
+        use crate::ui::state::{ExploreState, SearchBarState, WindowActions};
+
+        let make_audio_state = |q: Vec<Track>| AudioState {
+            is_playing: false,
+            is_buffering: false,
+            is_crossfading: false,
+            next_ready: false,
+            position_ms: 0,
+            duration_ms: 180_000,
+            active_track: q.first().cloned(),
+            loading_track: None,
+            queue: Arc::from(q),
+            queue_index: Some(0),
+            crossfade_ms: 2500,
+            crossfade_style: CrossfadeStyle::Smooth,
+            repeat_mode: RepeatMode::Off,
+            shuffle_enabled: false,
+            volume: 0.8,
+            auto_radio_enabled: true,
+            generation_id: 1,
+            confirmed_generation_id: 1,
+            active_voices: 0,
+            last_error: None,
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1160.0, 740.0));
+        let tracks: Vec<Track> = (0..28_u64).map(sample_track).collect();
+        let liked = HashSet::new();
+
+        let mut explore_state = ExploreState::default();
+        let vibe_id = EXPLORE_VIBES[0].id;
+        explore_state.selected_vibe_id = vibe_id;
+        explore_state.tracks_by_vibe.insert(vibe_id, tracks.clone());
+
+        let run_explore_case = || {
+            let ctx = egui::Context::default();
+            configure_vietnamese_fonts(&ctx);
+            let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+            theme.apply(&ctx);
+            (
+                ctx,
+                theme,
+                make_audio_state(Vec::new()),
+                ArtworkCache::new(reqwest::Client::new(), rt.handle().clone()),
+                SearchBarState::default(),
+            )
+        };
+
+        // 1) True Frame-1 vertical content click-drag on Explore (0 prior wheel events, 0 warmup frames):
+        {
+            let (ctx, theme, audio_state, mut artwork, mut search_bar) = run_explore_case();
+            let mut run_pass = |t: f64, reset: bool, events: Vec<egui::Event>| {
+                let mut scrolled_y = 0.0_f32;
+                let mut view_actions = ViewsActions::default();
+                let mut win_actions = WindowActions::default();
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(t),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        shelf::begin_frame(ctx);
+                        let mut panel_rect = screen;
+                        egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                            panel_rect = ui.max_rect();
+                            let (act, sy, _) = render_explore_view(
+                                ui,
+                                &theme,
+                                &audio_state,
+                                &explore_state,
+                                &liked,
+                                reset,
+                                &mut artwork,
+                            );
+                            view_actions = act;
+                            scrolled_y = sy;
+                        });
+                        let _ = render_floating_search_header(
+                            ctx,
+                            &theme,
+                            panel_rect,
+                            &mut search_bar,
+                            false,
+                            scrolled_y,
+                            &mut win_actions,
+                        );
+                    },
+                );
+                (scrolled_y, view_actions, win_actions)
+            };
+
+            // Pass 0: initial layout with reset_scroll = true (simulating fresh tab open, 0 wheel events).
+            let (y0, _, _) = run_pass(0.0, true, Vec::new());
+            assert_eq!(y0, 0.0);
+
+            // Frame 1: immediate press + vertical drag upward on page content (0 wheel events).
+            let start = pos2(420.0, 520.0);
+            let end = pos2(420.0, 410.0);
+            let (y1, act1, win1) = run_pass(
+                0.016,
+                false,
+                vec![
+                    egui::Event::PointerMoved(start),
+                    egui::Event::PointerButton {
+                        pos: start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerMoved(end),
+                ],
+            );
+            assert!(
+                y1 >= 90.0,
+                "Frame-1 vertical click-drag without wheel must move scroll offset immediately, got {y1}"
+            );
+            assert!(!win1.start_drag);
+            assert!(act1.set_queue_and_play.is_none());
+        }
+
+        // 2) Vertical scrollbar thumb drag at offset.y == 0.0 (inside y = 34..58 below notch, 0 wheel events):
+        {
+            let (ctx, theme, audio_state, mut artwork, mut search_bar) = run_explore_case();
+            let mut run_pass = |t: f64, events: Vec<egui::Event>| {
+                let mut scrolled_y = 0.0_f32;
+                let mut win_actions = WindowActions::default();
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(t),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        shelf::begin_frame(ctx);
+                        let mut panel_rect = screen;
+                        egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                            panel_rect = ui.max_rect();
+                            let (_, sy, _) = render_explore_view(
+                                ui,
+                                &theme,
+                                &audio_state,
+                                &explore_state,
+                                &liked,
+                                false,
+                                &mut artwork,
+                            );
+                            scrolled_y = sy;
+                        });
+                        let _ = render_floating_search_header(
+                            ctx,
+                            &theme,
+                            panel_rect,
+                            &mut search_bar,
+                            false,
+                            scrolled_y,
+                            &mut win_actions,
+                        );
+                    },
+                );
+                (scrolled_y, win_actions)
+            };
+
+            let _ = run_pass(0.0, Vec::new());
+            // Grab thumb near top of scrollbar track (x = 1152, y = 44) and drag down to y = 140 on Frame 1.
+            let thumb_start = pos2(screen.right() - 8.0, 44.0);
+            let thumb_end = pos2(screen.right() - 8.0, 140.0);
+            let (y1, win1) = run_pass(
+                0.016,
+                vec![
+                    egui::Event::PointerMoved(thumb_start),
+                    egui::Event::PointerButton {
+                        pos: thumb_start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerMoved(thumb_end),
+                ],
+            );
+            assert!(
+                !win1.start_drag,
+                "grabbing vertical scrollbar thumb at y=44 must NOT trigger top-bar window drag"
+            );
+            assert!(
+                y1 > 80.0,
+                "Frame-1 vertical scrollbar thumb drag at offset 0 must scroll immediately without wheel, got {y1}"
+            );
+        }
+
+        // 3) Settled SmoothShelf vertical drag handoff + horizontal fling & card click preservation (0 wheel events):
+        {
+            let (ctx, theme, audio_state, mut artwork, mut search_bar) = run_explore_case();
+            let mut run_pass = |t: f64, events: Vec<egui::Event>| {
+                let mut scrolled_y = 0.0_f32;
+                let mut view_actions = ViewsActions::default();
+                let mut win_actions = WindowActions::default();
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(t),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        shelf::begin_frame(ctx);
+                        let mut panel_rect = screen;
+                        egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                            panel_rect = ui.max_rect();
+                            let (act, sy, _) = render_explore_view(
+                                ui,
+                                &theme,
+                                &audio_state,
+                                &explore_state,
+                                &liked,
+                                false,
+                                &mut artwork,
+                            );
+                            view_actions = act;
+                            scrolled_y = sy;
+                        });
+                        let _ = render_floating_search_header(
+                            ctx,
+                            &theme,
+                            panel_rect,
+                            &mut search_bar,
+                            false,
+                            scrolled_y,
+                            &mut win_actions,
+                        );
+                    },
+                );
+                (scrolled_y, view_actions)
+            };
+
+            // Two passes so overflowing SmoothShelf registers its own Sense::drag() rect (live settled state, 0 wheel events).
+            let _ = run_pass(0.0, Vec::new());
+            let _ = run_pass(0.016, Vec::new());
+
+            // Drag vertically starting right on top of `explore_highlight_cards_shelf` (y = 350 -> 250, both inside shelf).
+            let card_pt = pos2(120.0, 350.0);
+            let (y_vdrag, act_vdrag) = run_pass(
+                0.032,
+                vec![
+                    egui::Event::PointerMoved(card_pt),
+                    egui::Event::PointerButton {
+                        pos: card_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerMoved(pos2(120.0, 250.0)),
+                ],
+            );
+            assert!(
+                y_vdrag >= 85.0,
+                "vertical drag starting on SmoothShelf must hand off and scroll vertically immediately, got {y_vdrag}"
+            );
+            assert_eq!(
+                shelf_scroll_offset_and_id(&ctx, "explore_highlight_cards_shelf").0,
+                0.0,
+                "vertical drag handoff must not shift horizontal shelf offset"
+            );
+            assert!(act_vdrag.set_queue_and_play.is_none());
+
+            // Continue vertical drag on next frame after handoff, then release without triggering card click.
+            let (y_vdrag2, _) = run_pass(0.048, vec![egui::Event::PointerMoved(pos2(120.0, 190.0))]);
+            assert!(
+                y_vdrag2 > y_vdrag + 45.0,
+                "continued vertical drag after SmoothShelf handoff must keep scrolling ({y_vdrag} -> {y_vdrag2})"
+            );
+            let (_, act_rel) = run_pass(
+                0.064,
+                vec![egui::Event::PointerButton {
+                    pos: pos2(120.0, 190.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            assert!(act_rel.set_queue_and_play.is_none());
+
+            // Scroll back to top via drag so shelf is in view, then verify horizontal SmoothShelf drag AND card click still work.
+            let _ = run_pass(
+                0.200,
+                vec![
+                    egui::Event::PointerMoved(pos2(300.0, 120.0)),
+                    egui::Event::PointerButton {
+                        pos: pos2(300.0, 120.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerMoved(pos2(300.0, 360.0)),
+                ],
+            );
+            let _ = run_pass(
+                0.216,
+                vec![egui::Event::PointerButton {
+                    pos: pos2(300.0, 360.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            let _ = run_pass(0.400, Vec::new());
+
+            // Horizontal drag on SmoothShelf moves shelf_x > 0 without moving vertical scroll.
+            let y_before_h = run_pass(0.416, Vec::new()).0;
+            let h_start = pos2(320.0, 300.0);
+            let (y_after_h, _) = run_pass(
+                0.432,
+                vec![
+                    egui::Event::PointerMoved(h_start),
+                    egui::Event::PointerButton {
+                        pos: h_start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerMoved(pos2(200.0, 300.0)),
+                ],
+            );
+            let _ = run_pass(
+                0.448,
+                vec![egui::Event::PointerButton {
+                    pos: pos2(200.0, 300.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            assert!(
+                shelf_scroll_offset_and_id(&ctx, "explore_highlight_cards_shelf").0 >= 80.0,
+                "horizontal SmoothShelf drag must remain intact"
+            );
+            assert!((y_after_h - y_before_h).abs() < 0.5);
+
+            // Stationary click on a visible shelf card triggers playback cleanly.
+            let click_pt = pos2(240.0, 300.0);
+            let _ = run_pass(
+                0.800,
+                vec![
+                    egui::Event::PointerMoved(click_pt),
+                    egui::Event::PointerButton {
+                        pos: click_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            let (_, act_click) = run_pass(
+                0.816,
+                vec![egui::Event::PointerButton {
+                    pos: click_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            assert!(
+                act_click.set_queue_and_play.is_some(),
+                "card click inside SmoothShelf must still fire set_queue_and_play"
+            );
+        }
+
+        // 4) Queue drawer Frame-1 vertical click-drag without wheel:
+        {
+            let ctx = egui::Context::default();
+            configure_vietnamese_fonts(&ctx);
+            let mut theme = BongTheme::from_preset(ThemePreset::BongWarm);
+            theme.anim_speed = 0.0; // open drawer immediately on Pass 0
+            theme.apply(&ctx);
+            let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+            let mut width = 340.0_f32;
+            let q_state = make_audio_state(tracks);
+
+            let mut run_q = |t: f64, events: Vec<egui::Event>| {
+                let mut win_actions = WindowActions::default();
+                let mut q_actions = ViewsActions::default();
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(t),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        shelf::begin_frame(ctx);
+                        let (act, _, _, _) = render_queue_drawer(
+                            ctx,
+                            &theme,
+                            &q_state,
+                            &liked,
+                            &mut artwork,
+                            true,
+                            0.0,
+                            &mut width,
+                            &mut win_actions,
+                        );
+                        q_actions = act;
+                    },
+                );
+                let q_y = ctx
+                    .data(|d| d.get_temp::<f32>(Id::new("bong_queue_drawer_scroll_y")))
+                    .unwrap_or(0.0);
+                (q_y, q_actions)
+            };
+
+            let (qy0, _) = run_q(0.0, Vec::new());
+            assert_eq!(qy0, 0.0);
+            let q_start = pos2(960.0, 420.0);
+            let (qy1, qact1) = run_q(
+                0.016,
+                vec![
+                    egui::Event::PointerMoved(q_start),
+                    egui::Event::PointerButton {
+                        pos: q_start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerMoved(pos2(960.0, 300.0)),
+                ],
+            );
+            assert!(
+                qy1 >= 90.0,
+                "Queue Frame-1 vertical click-drag without wheel must scroll immediately, got {qy1}"
+            );
+            assert!(qact1.play_queue_index.is_none() && !qact1.toggle_pause);
+        }
+
+        // 5) Non-scrollable container must not capture drag, show grabbing cursor, or coast-repaint:
+        {
+            let ctx = egui::Context::default();
+            let run_non_scroll = |t: f64, events: Vec<egui::Event>| {
+                let mut scroll_y = 0.0_f32;
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(t),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        shelf::begin_frame(ctx);
+                        egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                            let so = show_vertical_scroll(ui, "non_scroll_test", false, |ui| {
+                                ui.add_space(120.0);
+                            });
+                            scroll_y = so.state.offset.y;
+                        });
+                    },
+                );
+                (scroll_y, out)
+            };
+            let _ = run_non_scroll(0.0, Vec::new());
+            let start = pos2(300.0, 400.0);
+            let (sy1, out1) = run_non_scroll(
+                0.016,
+                vec![
+                    egui::Event::PointerMoved(start),
+                    egui::Event::PointerButton {
+                        pos: start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerMoved(pos2(300.0, 220.0)),
+                ],
+            );
+            assert_eq!(sy1, 0.0);
+            assert_ne!(out1.platform_output.cursor_icon, CursorIcon::Grabbing);
+            let _ = run_non_scroll(
+                0.032,
+                vec![egui::Event::PointerButton {
+                    pos: pos2(300.0, 220.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            assert!(
+                !shelf::is_active(&ctx),
+                "non-scrollable container must not mark scroll active on flick release"
+            );
+            let _ = run_non_scroll(0.048, Vec::new());
+            let (_, out_idle) = run_non_scroll(0.25, Vec::new());
+            assert!(
+                !shelf::is_active(&ctx)
+                    && out_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                        == std::time::Duration::MAX,
+                "non-scrollable container must settle cleanly to zero-Hz idle without coast repaints"
+            );
         }
     }
 }
