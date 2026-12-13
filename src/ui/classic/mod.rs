@@ -28,7 +28,8 @@ use crate::ui::classic::chrome::{
     paint_page_top_fade, render_floating_search_header, render_nav_rail, render_window_controls,
 };
 use crate::ui::classic::now_playing::{
-    NowPlayingTransition, NpTab, np_covers_page, render_now_playing_sheet, step_now_playing_state,
+    NowPlayingTransition, NpTab, np_covers_page, render_now_playing_sheet_ex,
+    step_now_playing_state,
 };
 use crate::ui::classic::pages::{
     artist::render_artist_view, explore::render_explore_view, home::render_home_view,
@@ -57,6 +58,7 @@ const RAIL_ANIM_SECS: f32 = 0.18;
 
 pub struct ClassicFrameInput<'a> {
     pub state: &'a AudioState,
+    pub audio_level: f32,
     pub liked_ids: &'a HashSet<u64>,
     pub liked_tracks: &'a [Track],
     pub history: &'a [PlayHistoryEntry],
@@ -271,8 +273,13 @@ impl ClassicShell {
             || self.rail_anim_start.is_some()
             || self.queue_drawer_animating
             || self.now_playing_animating
-            || self.backdrop_animating
             || self.disc_slide_animating
+    }
+
+    /// Animations that only update the `Kawarp` backdrop / vinyl spin / buffering indicator
+    /// and are capped strictly at 30 FPS (`33ms`).
+    pub fn is_shader_only_animating(&self) -> bool {
+        self.backdrop_animating || self.bg_drift_active || self.disc_spin_active
     }
 
     pub fn take_tab_changed(&mut self) -> bool {
@@ -353,10 +360,12 @@ impl ClassicShell {
                 window_minimized: input.window_minimized,
             });
         if self.bg_drift_active {
-            backdrop::advance_bg_time(
+            backdrop::advance_bg_time_reactive(
                 &mut self.bg_time,
                 f64::from(dt),
                 self.theme.bg_speed,
+                input.audio_level,
+                1.0,
                 true,
             );
         }
@@ -388,13 +397,15 @@ impl ClassicShell {
                 Some(np_step.accent),
                 raw_cover_accent,
                 self.bg_time,
+                input.audio_level,
+                input.state.is_playing,
                 cover_url.as_deref(),
                 small_img.as_ref(),
                 &mut self.page_backdrop,
                 now_secs,
             );
             if page_bd_animating {
-                ctx.request_repaint_after(Duration::from_millis(16));
+                ctx.request_repaint_after(Duration::from_millis(33));
             }
         }
 
@@ -691,7 +702,7 @@ impl ClassicShell {
         }
 
         let np_bottom_reserve = self.theme.bar_height();
-        let (np_actions, np_close, np_extra_anim) = render_now_playing_sheet(
+        let (np_actions, np_close, np_extra_anim, np_bd_anim) = render_now_playing_sheet_ex(
             ctx,
             &self.theme,
             input.state,
@@ -708,9 +719,10 @@ impl ClassicShell {
             &mut self.np_backdrop,
             &mut out.win_actions,
             self.bg_time,
+            input.audio_level,
         );
         self.now_playing_animating = np_step.slide_animating || np_extra_anim;
-        self.backdrop_animating = page_bd_animating || np_step.accent_animating;
+        self.backdrop_animating = page_bd_animating || np_bd_anim || np_step.accent_animating;
         if np_close {
             self.now_playing_open = false;
             ctx.request_repaint();

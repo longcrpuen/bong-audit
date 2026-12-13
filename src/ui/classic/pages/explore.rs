@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use bong::audio::AudioState;
 use bong::models::EXPLORE_VIBES;
-use egui::{Align, CornerRadius, Frame, Id, Layout, RichText, Stroke, vec2};
+use egui::{Align, CornerRadius, Frame, Id, Layout, Rect, RichText, Stroke, vec2};
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::arrive;
@@ -12,7 +12,7 @@ use crate::ui::classic::widgets::{
     SQUARE_CARD_ART, SQUARE_CARD_GAP, SQUARE_CARD_H, SQUARE_CARD_W, empty_box, render_card_shelf,
     render_error_banner, render_horizontal_shelf, render_shelf_header, render_shelf_steppers,
     render_skeleton_square_card_shelf, render_skeleton_track_rows, render_square_track_card,
-    render_track_rows_slice, reset_vertical_scroll_state, shelf_is_overflowing,
+    render_track_rows_slice, reset_vertical_scroll_state, shelf_is_overflowing, square_card_size,
 };
 use crate::ui::state::{ExploreState, NavDestination, ViewsActions};
 
@@ -138,9 +138,15 @@ pub fn render_explore_view(
                         |ui| {
                             let shelf_since =
                                 arrive::group(ui, ("explore_highlights", selected_vibe.id));
+                            let card_sz = square_card_size(theme);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                                 for (idx, track) in highlights.iter().enumerate() {
+                                    let card_rect = Rect::from_min_size(ui.cursor().min, card_sz);
+                                    if !ui.is_rect_visible(card_rect) {
+                                        ui.allocate_space(card_sz);
+                                        continue;
+                                    }
                                     arrive::item(ui, shelf_since, idx, arrive::RISE, |ui| {
                                         let (clicked, artist_clicked) = render_square_track_card(
                                             ui,

@@ -1,8 +1,11 @@
 //! Zero-dependency `24x24` SVG path rasterizer (modeled on `ytm-rs/src/ui/vector.rs`)
 //! caching 1 premultiplied-alpha `TextureHandle` per `(IconKey, px_size)`.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use egui::{
-    Color32, ColorImage, Id, Painter, Pos2, Rect, TextureHandle, TextureOptions, pos2,
+    Color32, ColorImage, Id, Painter, Pos2, Rect, TextureHandle, TextureId, TextureOptions, pos2,
 };
 
 use crate::ui::classic::preset::PresetId;
@@ -886,7 +889,147 @@ pub fn rasterize_icon(key: IconKey, px_size: u32) -> ColorImage {
     out
 }
 
-/// Paints a crisp Lucide glyph or cached SVG icon texture centered at `center` with logical side `size`.
+const ICON_ATLAS_INIT_DIM: usize = 256;
+const ICON_ATLAS_PAD: usize = 1;
+
+#[derive(Clone)]
+struct IconAtlas {
+    width: usize,
+    height: usize,
+    cursor_x: usize,
+    shelf_y: usize,
+    shelf_h: usize,
+    entries: HashMap<(IconKey, u32), [usize; 4]>,
+    image: ColorImage,
+    handle: Option<TextureHandle>,
+}
+
+impl Default for IconAtlas {
+    fn default() -> Self {
+        Self::new(ICON_ATLAS_INIT_DIM, ICON_ATLAS_INIT_DIM)
+    }
+}
+
+impl IconAtlas {
+    fn new(width: usize, height: usize) -> Self {
+        Self {
+            width,
+            height,
+            cursor_x: 0,
+            shelf_y: 0,
+            shelf_h: 0,
+            entries: HashMap::new(),
+            image: ColorImage::new([width, height], Color32::TRANSPARENT),
+            handle: None,
+        }
+    }
+
+    fn uv_for(&self, rect: [usize; 4]) -> Rect {
+        let w = self.width as f32;
+        let h = self.height as f32;
+        Rect::from_min_max(
+            pos2(rect[0] as f32 / w, rect[1] as f32 / h),
+            pos2((rect[0] + rect[2]) as f32 / w, (rect[1] + rect[3]) as f32 / h),
+        )
+    }
+
+    fn grow_to_fit(&mut self, min_w: usize, min_h: usize) {
+        let mut next_w = self.width;
+        let mut next_h = self.height;
+        while next_w < min_w || next_h < min_h {
+            if next_w <= next_h {
+                next_w *= 2;
+            } else {
+                next_h *= 2;
+            }
+        }
+        let mut grown = ColorImage::new([next_w, next_h], Color32::TRANSPARENT);
+        for y in 0..self.height {
+            let src_row = &self.image.pixels[y * self.width..(y + 1) * self.width];
+            let dst_row = &mut grown.pixels[y * next_w..y * next_w + self.width];
+            dst_row.copy_from_slice(src_row);
+        }
+        self.width = next_w;
+        self.height = next_h;
+        self.image = grown;
+    }
+
+    fn get_or_insert(
+        &mut self,
+        key: IconKey,
+        px_size: u32,
+        ctx: Option<&egui::Context>,
+    ) -> (Option<TextureId>, Rect) {
+        if let Some(&rect) = self.entries.get(&(key, px_size)) {
+            let tex_id = if let Some(ctx) = ctx {
+                let handle = self.handle.get_or_insert_with(|| {
+                    ctx.load_texture("bong_svg_icon_atlas", self.image.clone(), TextureOptions::LINEAR)
+                });
+                Some(handle.id())
+            } else {
+                self.handle.as_ref().map(TextureHandle::id)
+            };
+            return (tex_id, self.uv_for(rect));
+        }
+
+        let dim = px_size as usize;
+        let slot = dim + ICON_ATLAS_PAD * 2;
+        if self.cursor_x + slot > self.width {
+            self.shelf_y += self.shelf_h;
+            self.cursor_x = 0;
+            self.shelf_h = 0;
+        }
+        let mut resized = false;
+        if self.shelf_y + slot > self.height || slot > self.width {
+            let req_w = self.width.max(slot);
+            let req_h = self.height.max(self.shelf_y + slot);
+            self.grow_to_fit(req_w, req_h);
+            resized = true;
+        }
+
+        let slot_x = self.cursor_x;
+        let slot_y = self.shelf_y;
+        self.cursor_x += slot;
+        self.shelf_h = self.shelf_h.max(slot);
+
+        let icon = rasterize_icon(key, px_size);
+        let mut patch = ColorImage::new([slot, slot], Color32::TRANSPARENT);
+        for y in 0..dim {
+            let src_row = &icon.pixels[y * dim..(y + 1) * dim];
+            let patch_off = (y + ICON_ATLAS_PAD) * slot + ICON_ATLAS_PAD;
+            patch.pixels[patch_off..patch_off + dim].copy_from_slice(src_row);
+            let atlas_off = (slot_y + y + ICON_ATLAS_PAD) * self.width + slot_x + ICON_ATLAS_PAD;
+            self.image.pixels[atlas_off..atlas_off + dim].copy_from_slice(src_row);
+        }
+
+        let inner_rect = [slot_x + ICON_ATLAS_PAD, slot_y + ICON_ATLAS_PAD, dim, dim];
+        self.entries.insert((key, px_size), inner_rect);
+
+        let tex_id = ctx.map(|ctx| match self.handle.as_mut() {
+            Some(handle) => {
+                if resized {
+                    handle.set(self.image.clone(), TextureOptions::LINEAR);
+                } else {
+                    handle.set_partial([slot_x, slot_y], patch, TextureOptions::LINEAR);
+                }
+                handle.id()
+            }
+            None => {
+                let handle = ctx.load_texture(
+                    "bong_svg_icon_atlas",
+                    self.image.clone(),
+                    TextureOptions::LINEAR,
+                );
+                let id = handle.id();
+                self.handle = Some(handle);
+                id
+            }
+        });
+        (tex_id, self.uv_for(inner_rect))
+    }
+}
+
+/// Paints a crisp Lucide glyph or shared-atlas SVG icon centered at `center` with logical side `size`.
 pub fn paint_icon(
     painter: &Painter,
     key: IconKey,
@@ -909,29 +1052,21 @@ pub fn paint_icon(
     let ctx = painter.ctx();
     let ppp = ctx.pixels_per_point().max(1.0);
     let px_size = (size * ppp).round().clamp(12.0, 96.0) as u32;
-    let cache_id = Id::new(("bong_svg_icon", key, px_size));
-    let tex_id = if let Some(id) =
-        ctx.data(|d| d.get_temp::<TextureHandle>(cache_id).map(|h| h.id()))
-    {
-        id
-    } else {
-        let img = rasterize_icon(key, px_size);
-        let handle = ctx.load_texture(format!("icon:{key:?}:{px_size}"), img, TextureOptions::LINEAR);
-        let id = handle.id();
-        ctx.data_mut(|d| d.insert_temp(cache_id, handle));
-        id
+    let atlas_id = Id::new("bong_svg_icon_atlas");
+    let holder = ctx.data_mut(|d| {
+        Arc::clone(d.get_temp_mut_or_default::<Arc<std::sync::Mutex<IconAtlas>>>(atlas_id))
+    });
+    let (tex_id, uv_rect) = {
+        let mut atlas = holder.lock().unwrap_or_else(|e| e.into_inner());
+        let (id_opt, uv) = atlas.get_or_insert(key, px_size, Some(ctx));
+        (id_opt.expect("ctx provided"), uv)
     };
     let half = size * 0.5;
     let rect = Rect::from_min_max(
         pos2(center.x - half, center.y - half),
         pos2(center.x + half, center.y + half),
     );
-    painter.image(
-        tex_id,
-        rect,
-        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-        color,
-    );
+    painter.image(tex_id, rect, uv_rect, color);
 }
 
 #[cfg(test)]
@@ -990,5 +1125,102 @@ mod tests {
         assert_eq!(queue_icon_for_preset(PresetId::Clarity), IconKey::QueueClarity);
         assert_eq!(queue_icon_for_preset(PresetId::AppleMusicRefine), IconKey::QueueDefault);
         assert_eq!(queue_icon_for_preset(PresetId::Fluent), IconKey::QueueDefault);
+    }
+
+    #[test]
+    fn vector_icon_atlas_packs_uvs_without_overlap_preserves_pixels_and_grows() {
+        let mut atlas = IconAtlas::new(64, 64);
+        let keys = [
+            (IconKey::Play, 24u32),
+            (IconKey::HeartFilled, 24u32),
+            (IconKey::Reload, 24u32),
+            (IconKey::Trash, 24u32),
+            (IconKey::QueueBetterYtm, 24u32),
+            (IconKey::QueueSpicy, 32u32),
+            (IconKey::QueueClarity, 32u32),
+        ];
+
+        let mut uvs = Vec::new();
+        for &(k, sz) in &keys {
+            let (_, uv) = atlas.get_or_insert(k, sz, None);
+            assert!(uv.min.x > 0.0 && uv.min.y > 0.0);
+            assert!(uv.max.x < 1.0 && uv.max.y < 1.0);
+            assert!(uv.width() > 0.0 && uv.height() > 0.0);
+            // Lookup idempotency: repeated lookup returns exact same UV without allocating a new slot.
+            let (_, uv_again) = atlas.get_or_insert(k, sz, None);
+            assert_eq!(uv, uv_again);
+            uvs.push(uv);
+        }
+
+        // Atlas must have grown cleanly beyond 64x64 to fit all icons + 1px borders.
+        assert!(atlas.width >= 64 && atlas.height >= 128);
+        assert_eq!(atlas.entries.len(), keys.len());
+
+        // Verify normalized UV rects never overlap once mapped to current atlas pixels.
+        let px_rects: Vec<Rect> = keys
+            .iter()
+            .map(|&(k, sz)| {
+                let r = atlas.entries[&(k, sz)];
+                Rect::from_min_size(
+                    pos2(r[0] as f32, r[1] as f32),
+                    egui::vec2(r[2] as f32, r[3] as f32),
+                )
+            })
+            .collect();
+        for i in 0..px_rects.len() {
+            for j in (i + 1)..px_rects.len() {
+                assert!(
+                    !px_rects[i].intersects(px_rects[j]),
+                    "atlas slots {i} and {j} overlap: {:?} vs {:?}",
+                    px_rects[i],
+                    px_rects[j]
+                );
+            }
+        }
+
+        // Verify exact pixel fidelity and 1px transparent padding border for HeartFilled.
+        let [hx, hy, hw, hh] = atlas.entries[&(IconKey::HeartFilled, 24)];
+        let expected = rasterize_icon(IconKey::HeartFilled, 24);
+        for y in 0..hh {
+            for x in 0..hw {
+                assert_eq!(
+                    atlas.image.pixels[(hy + y) * atlas.width + (hx + x)],
+                    expected.pixels[y * hw + x]
+                );
+            }
+        }
+        assert_eq!(
+            atlas.image.pixels[(hy - 1) * atlas.width + hx],
+            Color32::TRANSPARENT
+        );
+        assert_eq!(
+            atlas.image.pixels[hy * atlas.width + (hx - 1)],
+            Color32::TRANSPARENT
+        );
+
+        // Verify live egui Context sharing: multiple non-Lucide icons share ONE TextureId.
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 100.0));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                paint_icon(&p, IconKey::Play, pos2(30.0, 50.0), 20.0, Color32::WHITE);
+                paint_icon(&p, IconKey::Reload, pos2(80.0, 50.0), 20.0, Color32::WHITE);
+                paint_icon(&p, IconKey::HeartFilled, pos2(130.0, 50.0), 20.0, Color32::WHITE);
+            },
+        );
+        let tex_ids: std::collections::HashSet<_> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Mesh(m) => Some(m.texture_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tex_ids.len(), 1, "all SVG icons must batch onto 1 shared TextureId");
     }
 }

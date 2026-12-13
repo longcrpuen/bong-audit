@@ -7,18 +7,21 @@ use egui::{
 use winit::window::ResizeDirection;
 
 use crate::ui::classic::backdrop::{
-    BackdropFrame, CoverBackdrop, drift_uv, paint_backdrop_frame, zoom_uv,
+    BackdropFrame, CoverBackdrop, KAWARP_DEFAULT_DITHER, KawarpUniforms, kawarp_beat_pulse,
+    paint_kawarp_frame,
 };
 use crate::ui::classic::icons;
 use crate::ui::classic::preset::{
     NavStyle, PageBg, SidebarStyle, paint_frosted_glass, paint_frosted_glass_ex,
 };
-use crate::ui::classic::search_bar::{SEARCH_PILL_MIN_WIDTH, render_search_bar};
+use crate::ui::classic::search_bar::{
+    SEARCH_PILL_MIN_WIDTH, render_search_bar_ex, should_paint_search_glass,
+};
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT, ThemePreset};
 use crate::ui::classic::vector::{self, IconKey};
 use crate::ui::color::{
-    anim_bool_timed, attenuate_wash_color, hct_tone_color, lerp_color, mix_rgb, rgb_to_hct,
-    unorm_black, unorm_ink, unorm_tint, unorm_white,
+    anim_bool_timed, attenuate_wash_color, lerp_color, mix_rgb, unorm_black, unorm_ink, unorm_tint,
+    unorm_white,
 };
 use crate::ui::state::{MascotSlots, NavDestination, SearchBarAction, SearchBarState, WindowActions};
 use crate::ui::window_frame::handle_drag_response;
@@ -415,13 +418,14 @@ pub fn render_floating_search_header(
                         if render_reload_button(ui, theme, hover_pill) {
                             reload_clicked = true;
                         }
-                        let (act, deb) = render_search_bar(
+                        let (act, deb) = render_search_bar_ex(
                             ui,
                             ctx,
                             theme,
                             search_state,
                             is_searching,
                             search_w,
+                            should_paint_search_glass(theme, page_scrolled, false),
                         );
                         search_action = act;
                         debounce_repaint = deb;
@@ -441,6 +445,7 @@ pub fn render_floating_search_header(
                     handle_drag_response(&drag_right, actions);
                 }
             } else {
+                let mut top_bar_frosted = false;
                 if theme.classic.top_bar_solid {
                     let solid_fill = if theme.flat_bg {
                         theme.flat_color.unwrap_or(theme.surface)
@@ -468,6 +473,7 @@ pub fn render_floating_search_header(
                                     fade,
                                     0.0,
                                 );
+                                top_bar_frosted = true;
                             }
                             let shade = if theme.is_light {
                                 unorm_white(0.94 * scrolled)
@@ -528,13 +534,14 @@ pub fn render_floating_search_header(
                         .max_rect(search_rect)
                         .layout(Layout::left_to_right(Align::Center)),
                     |ui| {
-                        let (act, deb) = render_search_bar(
+                        let (act, deb) = render_search_bar_ex(
                             ui,
                             ctx,
                             theme,
                             search_state,
                             is_searching,
                             search_w,
+                            should_paint_search_glass(theme, page_scrolled, top_bar_frosted),
                         );
                         search_action = act;
                         debounce_repaint = deb;
@@ -1469,80 +1476,9 @@ pub fn ambient_wash_mesh(rect: Rect, accent: Color32) -> Mesh {
     mesh
 }
 
-fn paint_radial_drift_lobe(
-    painter: &egui::Painter,
-    center: Pos2,
-    rx: f32,
-    ry: f32,
-    color: Color32,
-) {
-    const SEGS: usize = 16;
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(center, color);
-    for i in 0..=SEGS {
-        let a = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
-        mesh.colored_vertex(
-            pos2(center.x + a.cos() * rx, center.y + a.sin() * ry),
-            Color32::TRANSPARENT,
-        );
-    }
-    for i in 0..SEGS {
-        mesh.add_triangle(0, 1 + i as u32, 2 + i as u32);
-    }
-    painter.add(egui::Shape::mesh(mesh));
-}
-
 pub(crate) fn backdrop_scrim(theme: &BongTheme, dim: f32) -> Color32 {
     let a = crate::ui::classic::backdrop::scrim_alpha(dim, theme.bg_brightness);
     unorm_tint(theme.surface, a)
-}
-
-pub(crate) fn drift_lobe_center(
-    screen: Rect,
-    bx: f32,
-    by: f32,
-    offset: f32,
-    bg_time: f64,
-) -> Pos2 {
-    let phase = bg_time * 0.45;
-    let off = f64::from(offset);
-    let cx = screen.left() + screen.width() * (bx + 0.16 * ((phase + off).sin() as f32));
-    let cy = screen.top() + screen.height() * (by + 0.16 * ((phase * 0.78 + off * 1.3).cos() as f32));
-    pos2(cx, cy)
-}
-
-pub(crate) fn paint_drift_glows(
-    painter: &egui::Painter,
-    screen: Rect,
-    theme: &BongTheme,
-    wash: Color32,
-    bg_time: f64,
-) {
-    let (hue, chroma, tone) = rgb_to_hct(wash.r(), wash.g(), wash.b());
-    let lobe_chroma = chroma.clamp(24.0, 66.0);
-    let lobe_tone = if theme.is_light {
-        tone.clamp(55.0, 74.0)
-    } else {
-        tone.clamp(42.0, 68.0)
-    };
-    let peak_alpha = if theme.is_light { 40.0 / 255.0 } else { 52.0 / 255.0 };
-    let lobes = [
-        (0.28_f32, 0.30_f32, 0.0_f32, 0.0_f32, 0.42_f32),
-        (0.74_f32, 0.26_f32, 2.1_f32, 26.0_f32, 0.38_f32),
-        (0.54_f32, 0.72_f32, 4.2_f32, -28.0_f32, 0.44_f32),
-    ];
-    for (bx, by, offset, hue_shift, radius_frac) in lobes {
-        let center = drift_lobe_center(screen, bx, by, offset, bg_time);
-        let c = hct_tone_color(hue + hue_shift, lobe_chroma, lobe_tone);
-        let lobe_col = unorm_tint(c, peak_alpha);
-        paint_radial_drift_lobe(
-            painter,
-            center,
-            screen.width() * radius_frac,
-            screen.height() * radius_frac,
-            lobe_col,
-        );
-    }
 }
 
 /// Light Mode on a cover preset ignores the cover image entirely (SoundCloud art is often dark or
@@ -1568,8 +1504,8 @@ pub(crate) fn light_gradient_mesh(rect: Rect) -> Mesh {
     mesh
 }
 
-/// Paints the flat preset surface, or the dual-texture `32x32` blurred cover backdrop (`page_bg` policy)
-/// with optional Mesh Drift on `Order::Background`. Returns `true` while crossfade is active.
+/// Paints the flat preset surface, or the 1-pass `64x64` HLSL `Kawarp` backdrop (`page_bg` policy)
+/// on `Order::Background`. Returns `true` while crossfade is active.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_ambient_backdrop_ex(
     ctx: &egui::Context,
@@ -1577,6 +1513,8 @@ pub fn paint_ambient_backdrop_ex(
     cover_accent: Option<Color32>,
     raw_cover_accent: Option<Color32>,
     bg_time: f64,
+    audio_level: f32,
+    is_playing: bool,
     cover_url: Option<&str>,
     small: Option<&egui::ColorImage>,
     page_backdrop: &mut CoverBackdrop,
@@ -1594,7 +1532,18 @@ pub fn paint_ambient_backdrop_ex(
     };
     let wants_cover = theme.classic.cover_on_pages(theme.flat_bg);
     let light_clean = light_clean_backdrop(theme, wants_cover);
-    let scrim = backdrop_scrim(theme, theme.classic.page_dim);
+    let scrim = if theme.dim_bright && !theme.is_light && wants_cover {
+        let cover_luma = small.map_or(0.0, crate::ui::classic::backdrop::mean_luma);
+        let base_a = crate::ui::classic::backdrop::scrim_alpha(
+            theme.classic.page_dim,
+            theme.bg_brightness,
+        );
+        let base_keep = (1.0 - base_a).clamp(0.02, 1.0);
+        let keep = base_keep * crate::ui::classic::backdrop::readable_dim(cover_luma * base_keep);
+        unorm_tint(theme.surface, (1.0 - keep).clamp(0.0, 0.95))
+    } else {
+        backdrop_scrim(theme, theme.classic.page_dim)
+    };
     let cover_alpha = theme.classic.page_cover_alpha;
     let base_surface = if light_clean {
         crate::ui::artwork::light_tint_for_accent(raw_cover_accent)
@@ -1627,16 +1576,37 @@ pub fn paint_ambient_backdrop_ex(
     );
 
     if theme.flat_bg {
-        paint_backdrop_frame(&painter, screen, frame, drift_uv(0.0, 0.0, false));
+        paint_kawarp_frame(&painter, screen, frame, KawarpUniforms::default());
         return frame.animating;
     }
 
     let drifting = theme.anim_bg && theme.bg_speed > 0.0;
-    let uv = zoom_uv(
-        drift_uv(bg_time, theme.bg_speed, drifting && wants_cover),
-        theme.classic.page_scale,
+    let static_bg = matches!(theme.classic.page_bg, PageBg::Static);
+    let animated_kawarp = drifting && !static_bg && wants_cover;
+    let pulse = if animated_kawarp && is_playing {
+        kawarp_beat_pulse(audio_level, 0.0, 1.0)
+    } else {
+        0.0
+    };
+    let scale = if static_bg {
+        theme.classic.page_scale.max(1.0)
+    } else {
+        theme.classic.page_scale.max(1.12) + pulse
+    };
+    paint_kawarp_frame(
+        &painter,
+        screen,
+        frame,
+        KawarpUniforms {
+            time: bg_time as f32,
+            intensity: if animated_kawarp { 0.9 } else { 0.0 },
+            scale,
+            saturation: theme.classic.resolved_page_saturation(),
+            contrast: theme.classic.page_contrast,
+            dither: KAWARP_DEFAULT_DITHER,
+            rotate: 0.0,
+        },
     );
-    paint_backdrop_frame(&painter, screen, frame, uv);
 
     if light_clean {
         painter.add(egui::Shape::mesh(light_gradient_mesh(screen)));
@@ -1644,11 +1614,6 @@ pub fn paint_ambient_backdrop_ex(
     }
 
     if wants_cover && frame.cur.tex.is_some() {
-        if drifting && theme.classic.page_drift_glows {
-            let raw = cover_accent.unwrap_or(theme.primary);
-            let wash = attenuate_wash_color(raw, theme.dim_bright, theme.bg_brightness, theme.is_light);
-            paint_drift_glows(&painter, screen, theme, wash, bg_time);
-        }
         return frame.animating;
     }
 
@@ -1661,9 +1626,6 @@ pub fn paint_ambient_backdrop_ex(
                 theme.is_light,
             );
             painter.add(egui::Shape::mesh(ambient_wash_mesh(screen, wash)));
-            if drifting {
-                paint_drift_glows(&painter, screen, theme, wash, bg_time);
-            }
         }
     }
     frame.animating
@@ -2102,23 +2064,40 @@ mod tests {
     }
 
     #[test]
-    fn drift_lobe_center_is_continuous_across_tau_boundaries_and_long_durations() {
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
-        let dt = 1.0 / 60.0;
-        let mut prev = drift_lobe_center(screen, 0.28, 0.30, 0.0, 0.0);
-        for i in 1..=2700 {
-            let t = i as f64 * dt;
-            let cur = drift_lobe_center(screen, 0.28, 0.30, 0.0, t);
-            assert!(
-                cur.distance(prev) < 4.0,
-                "lobe jumped {}px at t={t}",
-                cur.distance(prev)
-            );
-            prev = cur;
-        }
-        let p0 = drift_lobe_center(screen, 0.74, 0.26, 2.1, 36_000.0);
-        let p1 = drift_lobe_center(screen, 0.74, 0.26, 2.1, 36_000.0 + dt);
-        assert!(p0.distance(p1) < 4.0);
+    fn clarity_skips_redundant_search_glass_when_top_bar_frosted_or_solid_unscrolled() {
+        use crate::ui::classic::preset::{AppearanceConfig, PresetId, ThemeMode};
+
+        let clarity_dark = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::Clarity,
+                theme_mode: ThemeMode::Dark,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        // Solid outer page at scroll 0 -> 0 search glass blur passes.
+        assert!(!should_paint_search_glass(&clarity_dark, 0.0, false));
+        // Once top_bar_glass runs at scroll > 0 -> reuse header frost (no overlapping search glass).
+        assert!(!should_paint_search_glass(&clarity_dark, 80.0, true));
+
+        // Better-YTM runs 0 top-bar / search glass (bar only).
+        let bytm = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::BetterYtm,
+                theme_mode: ThemeMode::Dark,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        assert!(bytm.classic.top_bar_solid);
+        assert!(bytm.classic.top_bar_glass.is_none());
+        assert!(bytm.classic.search_glass.is_none());
+        assert!(bytm.classic.bar_glass.is_some());
+        assert!(!should_paint_search_glass(&bytm, 100.0, false));
     }
 
     #[test]

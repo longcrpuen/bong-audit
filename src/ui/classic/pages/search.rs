@@ -563,6 +563,11 @@ fn render_artists_shelf(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for (idx, artist) in artists.iter().enumerate() {
+                let expected = egui::Rect::from_min_size(ui.cursor().min, vec2(card_w, card_h));
+                if !ui.is_rect_visible(expected) {
+                    ui.allocate_space(vec2(card_w, card_h));
+                    continue;
+                }
                 arrive::item(ui, since, idx, arrive::RISE, |ui| {
                     ui.allocate_ui_with_layout(
                         vec2(card_w, card_h),
@@ -658,6 +663,11 @@ fn render_playlists_shelf(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for (idx, pl) in playlists.iter().enumerate() {
+                let expected = egui::Rect::from_min_size(ui.cursor().min, vec2(card_w, card_h));
+                if !ui.is_rect_visible(expected) {
+                    ui.allocate_space(vec2(card_w, card_h));
+                    continue;
+                }
                 arrive::item(ui, since, idx, arrive::RISE, |ui| {
                     ui.allocate_ui_with_layout(
                         vec2(card_w, card_h),

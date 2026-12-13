@@ -9,11 +9,13 @@ use egui::{
 };
 
 use crate::ui::artwork::ArtworkCache;
-use crate::ui::classic::backdrop::{CoverBackdrop, drift_uv, paint_backdrop_frame};
+use crate::ui::classic::backdrop::{
+    CoverBackdrop, KAWARP_DEFAULT_DITHER, KawarpUniforms, kawarp_beat_pulse, paint_kawarp_frame,
+};
 use crate::ui::classic::chrome::{
     CLASSIC_BTN_W, NOTCH_ACTION_SLOT_W, NOTCH_AREA_ID, NOTCH_BUTTON_RADIUS, NOTCH_BUTTON_SIZE,
     NOTCH_FLARE, NOTCH_H, NOTCH_TOTAL_W, START_NOTCH_W, notch_action_slot_rect,
-    notch_items_center_y, notch_items_right, notch_width, paint_drift_glows, paint_start_notch,
+    notch_items_center_y, notch_items_right, notch_width, paint_start_notch,
     set_notch_items_w, titlebar_right_gap,
 };
 use crate::ui::classic::icons;
@@ -322,6 +324,7 @@ pub fn step_now_playing_state(
 }
 
 /// Renders the slide-up Now Playing sheet when `step.sheet_visible` is true.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_now_playing_sheet(
     ctx: &egui::Context,
@@ -341,8 +344,50 @@ pub fn render_now_playing_sheet(
     win_actions: &mut WindowActions,
     bg_time: f64,
 ) -> (ViewsActions, bool, bool) {
+    let (actions, close, ui_anim, bd_anim) = render_now_playing_sheet_ex(
+        ctx,
+        theme,
+        state,
+        liked_ids,
+        artwork,
+        step,
+        np_tab,
+        related_tracks,
+        artist_tracks,
+        related_loading,
+        window_fullscreen,
+        player_bar_h,
+        transition,
+        np_backdrop,
+        win_actions,
+        bg_time,
+        0.0,
+    );
+    (actions, close, ui_anim || bd_anim)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_now_playing_sheet_ex(
+    ctx: &egui::Context,
+    theme: &BongTheme,
+    state: &AudioState,
+    liked_ids: &HashSet<u64>,
+    artwork: &mut ArtworkCache,
+    step: NowPlayingStep,
+    np_tab: &mut NpTab,
+    related_tracks: &[Track],
+    artist_tracks: &[Track],
+    related_loading: bool,
+    window_fullscreen: bool,
+    player_bar_h: f32,
+    transition: &NowPlayingTransition,
+    np_backdrop: &mut CoverBackdrop,
+    win_actions: &mut WindowActions,
+    bg_time: f64,
+    audio_level: f32,
+) -> (ViewsActions, bool, bool, bool) {
     if !step.sheet_visible {
-        return (ViewsActions::default(), false, false);
+        return (ViewsActions::default(), false, false, false);
     }
 
     let np_theme = theme.dark_for_now_playing();
@@ -420,12 +465,7 @@ pub fn render_now_playing_sheet(
             let base_fill = if theme.flat_bg {
                 theme.flat_color.unwrap_or(theme.surface)
             } else if theme.preset == ThemePreset::LinuxRice {
-                Color32::from_rgba_unmultiplied(
-                    theme.surface.r(),
-                    theme.surface.g(),
-                    theme.surface.b(),
-                    242,
-                )
+                unorm_tint(theme.surface, 242.0 / 255.0)
             } else {
                 theme.surface
             };
@@ -457,25 +497,35 @@ pub fn render_now_playing_sheet(
             );
             np_bd_animating = bd_frame.animating;
             if np_bd_animating {
-                ctx.request_repaint_after(Duration::from_millis(16));
+                ctx.request_repaint_after(Duration::from_millis(33));
             }
 
             let drifting = theme.anim_bg && theme.bg_speed > 0.0;
-            let uv = drift_uv(bg_time, theme.bg_speed, drifting && !theme.flat_bg);
-            paint_backdrop_frame(painter, backdrop, bd_frame, uv);
+            let animated_kawarp = drifting && !theme.flat_bg;
+            let pulse = if animated_kawarp && state.is_playing {
+                kawarp_beat_pulse(audio_level, 0.0, 1.0)
+            } else {
+                0.0
+            };
+            paint_kawarp_frame(
+                painter,
+                backdrop,
+                bd_frame,
+                KawarpUniforms {
+                    time: bg_time as f32,
+                    intensity: if animated_kawarp { 1.0 } else { 0.0 },
+                    scale: 1.2 + pulse,
+                    saturation: theme.classic.bg_saturation,
+                    contrast: 1.0,
+                    dither: KAWARP_DEFAULT_DITHER,
+                    rotate: 0.0,
+                },
+            );
 
-            if !theme.flat_bg && bd_frame.cur.tex.is_some() {
-                if drifting {
-                    let wash = attenuate_wash_color(
-                        step.accent,
-                        theme.dim_bright,
-                        theme.bg_brightness,
-                        theme.is_light,
-                    );
-                    let glows = painter.with_clip_rect(backdrop);
-                    paint_drift_glows(&glows, backdrop, theme, wash, bg_time);
-                }
-            } else if !theme.flat_bg && theme.classic.ambient_cover_sync {
+            if !(!theme.flat_bg && bd_frame.cur.tex.is_some())
+                && !theme.flat_bg
+                && theme.classic.ambient_cover_sync
+            {
                 let wash = attenuate_wash_color(
                     step.accent,
                     theme.dim_bright,
@@ -776,7 +826,8 @@ pub fn render_now_playing_sheet(
     (
         actions,
         close_requested,
-        np_panel_animating || np_bd_animating || pill_animating || np_tab_animating,
+        np_panel_animating || pill_animating || np_tab_animating,
+        np_bd_animating,
     )
 }
 
@@ -1679,7 +1730,8 @@ fn render_up_next_panel(
                             let row_top = ui.cursor().min.y;
                             let row_alpha = cutoff_y
                                 .map_or(1.0, |cy| queue_row_dissolve_alpha(row_top, row_h, cy));
-                            if row_alpha <= 0.004 {
+                            let row_rect = Rect::from_min_size(ui.cursor().min, vec2(row_w, row_h));
+                            if row_alpha <= 0.004 || !ui.is_rect_visible(row_rect) {
                                 let (skipped_rect, _) =
                                     ui.allocate_exact_size(vec2(row_w, row_h), Sense::empty());
                                 if autoscroll && is_cur {
@@ -1743,7 +1795,8 @@ fn render_np_track_list_rows(
         let is_cur = active_id == Some(track.id);
         let row_top = ui.cursor().min.y;
         let row_alpha = cutoff_y.map_or(1.0, |cy| queue_row_dissolve_alpha(row_top, row_h, cy));
-        if row_alpha <= 0.004 {
+        let row_rect = Rect::from_min_size(ui.cursor().min, vec2(row_w, row_h));
+        if row_alpha <= 0.004 || !ui.is_rect_visible(row_rect) {
             ui.allocate_exact_size(vec2(row_w, row_h), Sense::empty());
             continue;
         }

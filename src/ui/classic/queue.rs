@@ -611,7 +611,8 @@ fn render_queue_drawer_contents(
                                     let row_alpha = cutoff_y.map_or(1.0, |cy| {
                                         queue_row_dissolve_alpha(row_top, row_h, cy)
                                     });
-                                    if row_alpha <= 0.004 {
+                                    let row_rect = Rect::from_min_size(ui.cursor().min, vec2(row_w, row_h));
+                                    if row_alpha <= 0.004 || !ui.is_rect_visible(row_rect) {
                                         let (skipped_rect, _) =
                                             ui.allocate_exact_size(vec2(row_w, row_h), Sense::empty());
                                         if autoscroll && is_cur {
@@ -726,6 +727,17 @@ pub(crate) fn render_queue_track_row(
     let q_look = theme.classic.queue_look;
     let (row_rect, row_resp) =
         ui.allocate_exact_size(vec2(row_w, look.height), Sense::click());
+    if !ui.is_rect_visible(row_rect) {
+        return QueueRowOutcome {
+            row_clicked: false,
+            remove_clicked: false,
+            like_clicked: false,
+            play_next_clicked: false,
+            enqueue_clicked: false,
+            copy_url_clicked: false,
+            rect: row_rect,
+        };
+    }
     let menu_open = is_row_menu_open(ui.ctx(), menu_id);
     let pointer_in = row_resp.hovered() || ui.rect_contains_pointer(row_rect) || menu_open;
     if pointer_in {

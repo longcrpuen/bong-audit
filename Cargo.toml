@@ -51,10 +51,19 @@ windows = { version = "0.58", features = [
 ] }
 
 [profile.release]
-opt-level = "z"
+opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[profile.release.package."*"]
+opt-level = "z"
+
+[profile.release.package.epaint]
+opt-level = 3
+
+[profile.release.package.symphonia-core]
+opt-level = 3
 
 [profile.release.package.symphonia-opus]
 opt-level = 3

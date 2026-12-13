@@ -5,7 +5,7 @@ use egui::{
     Stroke, UiBuilder, vec2,
 };
 
-use crate::ui::classic::preset::paint_frosted_glass;
+use crate::ui::classic::preset::{PageBg, paint_frosted_glass};
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::vector::{self, IconKey};
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_tint, unorm_white};
@@ -17,6 +17,27 @@ pub const SEARCH_PILL_MIN_WIDTH: f32 = 360.0;
 pub const SEARCH_PILL_MAX_WIDTH: f32 = 520.0;
 pub const SEARCH_PILL_HEIGHT: f32 = 40.0;
 
+/// Returns `true` only when the search pill actually needs its own Kawase blur pass:
+/// skips Light Mode, disabled glass, headers that already ran a top-bar glass pass (Clarity double-blur),
+/// and static `PageBg::Solid` / `flat_bg` pages at scroll `0.0` with nothing scrolling behind the pill.
+pub fn should_paint_search_glass(
+    theme: &BongTheme,
+    page_scrolled: f32,
+    top_bar_frosted: bool,
+) -> bool {
+    if !theme.glass_on || theme.is_light || theme.classic.search_glass.is_none() {
+        return false;
+    }
+    if top_bar_frosted {
+        return false;
+    }
+    if (matches!(theme.classic.page_bg, PageBg::Solid) || theme.flat_bg) && page_scrolled <= 0.5 {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
 pub fn render_search_bar(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -25,6 +46,18 @@ pub fn render_search_bar(
     is_searching: bool,
     width: f32,
 ) -> (SearchBarAction, Option<Duration>) {
+    render_search_bar_ex(ui, ctx, theme, state, is_searching, width, true)
+}
+
+pub fn render_search_bar_ex(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    theme: &BongTheme,
+    state: &mut SearchBarState,
+    is_searching: bool,
+    width: f32,
+    allow_search_glass: bool,
+) -> (SearchBarAction, Option<Duration>) {
     let mut action = SearchBarAction::None;
     let mut next_debounce_repaint: Option<Duration> = None;
 
@@ -32,18 +65,20 @@ pub fn render_search_bar(
     let pill_w = width.clamp(160.0, max_w);
     let (bar_rect, pill_resp) =
         ui.allocate_exact_size(vec2(pill_w, SEARCH_PILL_HEIGHT), Sense::click());
-    if let Some(glass) = theme
-        .classic
-        .search_glass
-        .filter(|_| theme.glass_on && !theme.is_light)
-    {
-        paint_frosted_glass(
-            ui.painter(),
-            bar_rect,
-            f32::from(theme.classic.search_radius),
-            glass,
-            1.0,
-        );
+    if allow_search_glass {
+        if let Some(glass) = theme
+            .classic
+            .search_glass
+            .filter(|_| theme.glass_on && !theme.is_light)
+        {
+            paint_frosted_glass(
+                ui.painter(),
+                bar_rect,
+                f32::from(theme.classic.search_radius),
+                glass,
+                1.0,
+            );
+        }
     }
     let where_bg = ui.painter().add(Shape::Noop);
     if pill_resp.hovered() {

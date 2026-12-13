@@ -1399,6 +1399,17 @@ impl AudioEngine {
         }
     }
 
+    /// Returns a lock-free smoothed master audio RMS level in `0.0..=1.0`, or `0.0` when paused/idle.
+    pub fn audio_level(&self) -> f32 {
+        if self.inner.telemetry.is_master_paused.load(Ordering::Relaxed)
+            || self.inner.telemetry.active_voice_count.load(Ordering::Relaxed) == 0
+        {
+            0.0
+        } else {
+            f32::from_bits(self.inner.telemetry.level_bits.load(Ordering::Relaxed))
+        }
+    }
+
     /// Returns a fresh snapshot of the current playback and queue state.
     pub fn snapshot(&self) -> AudioState {
         let (snap, mem_checkpoint) = {

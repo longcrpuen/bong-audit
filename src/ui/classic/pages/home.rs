@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use bong::audio::AudioState;
 use bong::models::{PlayHistoryEntry, Track};
-use egui::{Align, CornerRadius, Frame, Id, Layout, Margin, RichText, Stroke};
+use egui::{Align, CornerRadius, Frame, Id, Layout, Margin, Rect, RichText, Stroke, vec2};
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::arrive;
@@ -13,6 +13,7 @@ use crate::ui::classic::widgets::{
     TRACK_ROW_GAP, apply_track_row_outcome, empty_box, render_card_shelf,
     render_compact_track_tile, render_shelf_header, render_skeleton_square_card_shelf,
     render_skeleton_track_grid, render_square_track_card_ex, reset_vertical_scroll_state,
+    square_card_size,
 };
 use crate::ui::color::unorm_ink;
 use crate::ui::state::{NavDestination, ViewsActions};
@@ -120,9 +121,15 @@ pub fn render_home_view(
                         reset_scroll,
                         |ui| {
                             let recent_since = arrive::group(ui, "home_recent_shelf_items");
+                            let card_sz = square_card_size(theme);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                                 for (idx, entry) in deduped_recent.iter().enumerate() {
+                                    let card_rect = Rect::from_min_size(ui.cursor().min, card_sz);
+                                    if !ui.is_rect_visible(card_rect) {
+                                        ui.allocate_space(card_sz);
+                                        continue;
+                                    }
                                     arrive::item(ui, recent_since, idx, arrive::RISE, |ui| {
                                         let card_out = render_square_track_card_ex(
                                             ui,
@@ -217,7 +224,13 @@ pub fn render_home_view(
 
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
+                        let row_h = theme.classic.row_look.height;
                         for (row_idx, row) in home_recommendations.chunks(cols).enumerate() {
+                            let row_rect = Rect::from_min_size(ui.cursor().min, vec2(avail_w, row_h));
+                            if !ui.is_rect_visible(row_rect) {
+                                ui.allocate_space(vec2(avail_w, row_h));
+                                continue;
+                            }
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = gap;
                                 for (col_idx, track) in row.iter().enumerate() {

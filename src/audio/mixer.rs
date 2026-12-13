@@ -847,6 +847,8 @@ pub struct MixerTelemetry {
     pub is_crossfading: AtomicBool,
     pub active_voice_eof: AtomicBool,
     pub active_voice_rms_bits: AtomicU32,
+    /// Smoothed master RMS level (`0.0..=1.0`) for audio-reactive Kawarp backdrop.
+    pub level_bits: AtomicU32,
     /// Decoded audio left in the primary voice once its decoder hit EOF, as `ms + 1`; 0 = still decoding.
     pub active_voice_tail_ms_plus1: AtomicU64,
 }
@@ -872,6 +874,9 @@ pub struct MultiVoiceMixer {
     current_volume: f32,
     target_volume: f32,
     volume_slew_step: f32,
+    rms_acc: f32,
+    rms_samples: u32,
+    rms_smooth: f32,
 }
 
 impl MultiVoiceMixer {
@@ -903,6 +908,9 @@ impl MultiVoiceMixer {
             current_volume: vol,
             target_volume: vol,
             volume_slew_step: 1.0 / slew_frames,
+            rms_acc: 0.0,
+            rms_samples: 0,
+            rms_smooth: 0.0,
         }
     }
 
@@ -943,9 +951,35 @@ impl MultiVoiceMixer {
         self.voices
             .retain(|v| !matches!(v.fade, VoiceFadeState::FadeOut { .. }));
         self.limiter.reset();
+        self.rms_acc = 0.0;
+        self.rms_samples = 0;
+        self.rms_smooth = 0.0;
+        self.telemetry
+            .level_bits
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
         self.telemetry
             .is_master_paused
             .store(true, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn push_rms_frame(&mut self, l: f32, r: f32) {
+        self.rms_acc += l * l + r * r;
+        self.rms_samples += 2;
+        if self.rms_samples >= 2048 {
+            let rms = (self.rms_acc / self.rms_samples as f32).sqrt();
+            // Asymmetric VU smoothing: 0.6 attack, 0.08 release (matching ytm-rs Meter).
+            let k = if rms > self.rms_smooth { 0.6 } else { 0.08 };
+            self.rms_smooth += (rms - self.rms_smooth) * k;
+            if rms == 0.0 && self.rms_smooth < 1e-4 {
+                self.rms_smooth = 0.0;
+            }
+            self.telemetry
+                .level_bits
+                .store(self.rms_smooth.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+            self.rms_acc = 0.0;
+            self.rms_samples = 0;
+        }
     }
 
     #[inline]
@@ -1120,6 +1154,7 @@ impl MultiVoiceMixer {
                 // so seeking or skipping while paused never retains superseded ring buffers.
                 self.voices
                     .retain(|v| !matches!(v.fade, VoiceFadeState::FadeOut { .. }));
+                self.push_rms_frame(0.0, 0.0);
                 let limited = self.limiter.process_frame([0.0, 0.0]);
                 frame[0] = limited[0];
                 frame[1] = limited[1];
@@ -1149,6 +1184,7 @@ impl MultiVoiceMixer {
                 }
             }
 
+            self.push_rms_frame(sum_l * pause_scale, sum_r * pause_scale);
             let gain = pause_scale * self.current_volume;
             let engage_limiter = active_before > 1 || gain > 1.0;
             let limited = self
@@ -2125,5 +2161,59 @@ mod tests {
             "expected zero-crossing frame 0.0 after snap, got {}",
             first_pair[0]
         );
+    }
+
+    #[test]
+    fn rms_level_bits_smooths_with_attack_release_and_decays_to_zero_when_paused() {
+        let rate = 48_000u32;
+        let cmd_rb = HeapRb::<MixerCmd>::new(8);
+        let (mut cmd_tx, cmd_rx) = cmd_rb.split();
+        let telemetry = Arc::new(MixerTelemetry::new());
+        let mut mixer = MultiVoiceMixer::new(rate, cmd_rx, Arc::clone(&telemetry), 1.0);
+
+        let rb = HeapRb::<f32>::new(40_000);
+        let (mut prod, cons) = rb.split();
+        // 1024 stereo frames = 2048 samples at amplitude 0.5 -> window RMS = 0.5 -> 0.5 * 0.6 = 0.30.
+        prod.push_slice(&vec![0.5_f32; 4096 * 2]);
+        let voice = Box::new(Voice::new(1, cons, Arc::new(AtomicBool::new(false)), 0, 10_000));
+        assert!(cmd_tx.try_push(MixerCmd::AddVoice { voice, fade_in_ms: 0 }).is_ok());
+
+        let mut out = vec![0.0_f32; 1024 * 2];
+        mixer.process(&mut out);
+        let after_first_attack = f32::from_bits(telemetry.level_bits.load(Ordering::Relaxed));
+        assert!(
+            (after_first_attack - 0.3).abs() < 0.02,
+            "expected ~0.30 (0.5 * 0.6 attack), got {after_first_attack}"
+        );
+
+        mixer.process(&mut out);
+        let after_second_attack = f32::from_bits(telemetry.level_bits.load(Ordering::Relaxed));
+        assert!(after_second_attack > after_first_attack && after_second_attack <= 0.5);
+
+        // Pause -> ramp down -> release decays slowly (0.08) then reaches 0.0.
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(true)).is_ok());
+        let mut pause_fade = vec![0.0_f32; 12_000 * 2];
+        mixer.process(&mut pause_fade);
+        let decaying = f32::from_bits(telemetry.level_bits.load(Ordering::Relaxed));
+        assert!(decaying < after_second_attack);
+
+        let mut silent = vec![0.0_f32; 1024 * 2];
+        for _ in 0..160 {
+            mixer.process(&mut silent);
+        }
+        assert_eq!(
+            f32::from_bits(telemetry.level_bits.load(Ordering::Relaxed)),
+            0.0,
+            "RMS level must decay cleanly to 0.0 when paused"
+        );
+
+        // Unpause with audio, then verify `pause_immediately` zeros `level_bits` immediately.
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(false)).is_ok());
+        prod.push_slice(&vec![0.5_f32; 4096 * 2]);
+        let mut resume_buf = vec![0.0_f32; 12_000 * 2];
+        mixer.process(&mut resume_buf);
+        assert!(f32::from_bits(telemetry.level_bits.load(Ordering::Relaxed)) > 0.0);
+        mixer.pause_immediately();
+        assert_eq!(f32::from_bits(telemetry.level_bits.load(Ordering::Relaxed)), 0.0);
     }
 }

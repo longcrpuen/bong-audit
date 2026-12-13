@@ -1,18 +1,107 @@
 //! Dual-texture `64x64` ping-pong cover backdrop (~32 KB VRAM total) with smooth ease-out-cubic
 //! crossfading across first track start, track switches, and preset switches — 0% idle CPU.
 
-use egui::{Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, TextureWrapMode, pos2};
+use std::sync::Arc;
+
+use egui::{Color32, ColorImage, Rect, TextureHandle, TextureOptions, TextureWrapMode};
 
 use crate::ui::artwork::{BACKDROP_DIM, BACKDROP_TINT, BACKDROP_TINT_LUMA, is_vivid_color};
 use crate::ui::classic::preset::PresetId;
-use crate::ui::color::{ease_in_out_cubic, unorm_tint, unorm_white};
+use crate::ui::color::{ease_in_out_cubic, unorm_tint};
 
 const BLUR_RADIUS: usize = 6;
 const BLUR_PASSES: usize = 3;
-const DRIFT_ZOOM: f32 = 1.18;
-const DRIFT_UV: f32 = 0.07;
 /// Minimum luma lifted into a `Static` page backdrop so dark covers stay tinted, not pure black.
 pub const STATIC_LUMA_FLOOR: f32 = 56.0;
+pub const KAWARP_DEFAULT_DITHER: f32 = 0.006;
+
+/// Paint callback payload executed by the D3D11 renderer as a 1-pass `64x64` procedural
+/// vertex-grid `Kawarp` draw call (24,576 vertices, 0 VBOs, 0 offscreen FBOs).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KawarpRequest {
+    pub rect: Rect,
+    pub tex_a: egui::TextureId,
+    pub tex_b: egui::TextureId,
+    pub blend: f32,
+    pub time: f32,
+    pub intensity: f32,
+    pub scale: f32,
+    pub saturation: f32,
+    pub dim: f32,
+    pub contrast: f32,
+    pub dither: f32,
+    pub rotate: f32,
+    pub alpha: f32,
+}
+
+/// Shader parameters for [`paint_kawarp_frame`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KawarpUniforms {
+    pub time: f32,
+    pub intensity: f32,
+    pub scale: f32,
+    pub saturation: f32,
+    pub contrast: f32,
+    pub dither: f32,
+    pub rotate: f32,
+}
+
+impl Default for KawarpUniforms {
+    fn default() -> Self {
+        Self {
+            time: 0.0,
+            intensity: 0.0,
+            scale: 1.0,
+            saturation: 1.0,
+            contrast: 1.0,
+            dither: KAWARP_DEFAULT_DITHER,
+            rotate: 0.0,
+        }
+    }
+}
+
+/// Audio-reactive speed multiplier (`ytm-rs` `shell.rs:181`): `1 + min(level, 1.0) * audio_speed`.
+#[inline]
+pub fn kawarp_speed_boost(level: f32, audio_speed: f32) -> f32 {
+    let lvl = if level.is_finite() {
+        level.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mult = if audio_speed.is_finite() {
+        audio_speed.max(0.0)
+    } else {
+        0.0
+    };
+    1.0 + lvl * mult
+}
+
+/// Audio-reactive gentle beat-pulse zoom delta (`ytm-rs` `shell.rs:246, 257`):
+/// `min(max(level - beat_threshold, 0.0) * reactive, 0.5) * 0.08`.
+#[inline]
+pub fn kawarp_beat_pulse(level: f32, beat_threshold: f32, reactive: f32) -> f32 {
+    if !level.is_finite() || !beat_threshold.is_finite() || !reactive.is_finite() {
+        return 0.0;
+    }
+    let raw = (level.max(0.0) - beat_threshold).max(0.0) * reactive.max(0.0);
+    raw.min(0.5) * 0.08
+}
+
+/// Advances monotonic `bg_time` in seconds with optional audio-reactive speed boost.
+pub fn advance_bg_time_reactive(
+    bg_time: &mut f64,
+    dt_secs: f64,
+    bg_speed: f32,
+    audio_level: f32,
+    audio_speed: f32,
+    active: bool,
+) -> f64 {
+    if active && dt_secs.is_finite() && bg_speed.is_finite() {
+        let boost = f64::from(kawarp_speed_boost(audio_level, audio_speed));
+        *bg_time += dt_secs.clamp(0.0, 0.1) * f64::from(bg_speed.max(0.0)) * boost;
+    }
+    *bg_time
+}
 
 /// Kawarp tint pass (`ytm-rs` `art.rs`): pulls near-black pixels toward `tint` by `BACKDROP_TINT * strength`.
 pub fn kawarp_tint(px: &mut [[f32; 3]], tint: [f32; 3], strength: f32) {
@@ -163,6 +252,13 @@ pub struct BackdropLayer {
     pub cover_alpha: f32,
 }
 
+impl BackdropLayer {
+    #[inline]
+    pub fn dim(self) -> f32 {
+        (1.0 - f32::from(self.scrim.a()) / 255.0).clamp(0.0, 1.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct BackdropFrame {
     pub prev: Option<BackdropLayer>,
@@ -177,7 +273,7 @@ pub struct CoverBackdrop {
     name: &'static str,
     tex_slots: [Option<TextureHandle>; 2],
     active_slot: usize,
-    tex_key: Option<(String, u32, bool, Option<Color32>)>,
+    tex_key: Option<(String, u32, Option<Color32>)>,
     has_cur_cover: bool,
     cur_visual: Option<BackdropVisualKey>,
     prev_layer: Option<BackdropLayer>,
@@ -266,6 +362,7 @@ impl CoverBackdrop {
         };
         let sat_bucket = (saturation * 10.0).round() as u32 + (self.contrast * 10.0).round() as u32 * 1000
             + self.luma_floor.round() as u32 * 100_000;
+        let floor_bucket = self.luma_floor.round() as u32;
         let tint_key = (saturation >= 1.2)
             .then_some(tint_accent)
             .flatten()
@@ -276,7 +373,7 @@ impl CoverBackdrop {
         let (next_tex_key, next_has_cover) = if !wants_cover || trimmed_url.is_none() {
             (None, false)
         } else if let (Some(u), Some(_)) = (trimmed_url, small) {
-            (Some((u.to_owned(), sat_bucket, dim_bright, tint_key)), true)
+            (Some((u.to_owned(), floor_bucket, tint_key)), true)
         } else if self.has_cur_cover {
             (self.tex_key.clone(), true)
         } else {
@@ -295,7 +392,7 @@ impl CoverBackdrop {
             surface,
             scrim: effective_scrim,
             cover_alpha: cover_alpha.clamp(0.0, 1.0),
-            cover_url: next_tex_key.as_ref().map(|(u, _, _, _)| u.clone()),
+            cover_url: next_tex_key.as_ref().map(|(u, _, _)| u.clone()),
             sat_bucket,
             dim_bright,
         };
@@ -327,11 +424,19 @@ impl CoverBackdrop {
         }
 
         if next_tex_key != self.tex_key {
-            if let (Some((u, _, _, tint)), Some(img_small)) = (&next_tex_key, small) {
+            if let (Some((u, _, tint)), Some(img_small)) = (&next_tex_key, small) {
                 if self.has_cur_cover {
                     self.active_slot = 1 - self.active_slot;
                 }
-                let img = blur_saturate_backdrop_tinted(img_small, saturation, self.contrast, self.luma_floor, dim_bright, *tint);
+                // Saturation, contrast, and dim run in 1-pass HLSL Kawarp; CPU only pre-tints, blurs, and applies luma floor.
+                let img = blur_saturate_backdrop_tinted(
+                    img_small,
+                    1.0,
+                    1.0,
+                    self.luma_floor,
+                    false,
+                    *tint,
+                );
                 let opts = TextureOptions {
                     wrap_mode: TextureWrapMode::ClampToEdge,
                     ..TextureOptions::LINEAR
@@ -390,63 +495,108 @@ pub fn scrim_alpha(dim: f32, bg_brightness: f32) -> f32 {
     (dim - (bg_brightness - 1.0) * 0.5).clamp(0.25, 0.95)
 }
 
-/// Advances monotonic `bg_time` in seconds without modulo/phase-wrap discontinuities.
-pub fn advance_bg_time(bg_time: &mut f64, dt_secs: f64, bg_speed: f32, active: bool) -> f64 {
-    if active && dt_secs.is_finite() && bg_speed.is_finite() {
-        *bg_time += dt_secs.clamp(0.0, 0.1) * f64::from(bg_speed.max(0.0));
-    }
-    *bg_time
-}
-
-/// Crops `uv` to its centre `1/scale` (a `scale > 1` zoom-in; `1.0` is a no-op).
-pub fn zoom_uv(uv: Rect, scale: f32) -> Rect {
-    Rect::from_center_size(uv.center(), uv.size() / scale.max(1.0))
-}
-
-/// UV rect for the backdrop: full image when still, `1.18x` zoom + Lissajous pan when drifting.
-pub fn drift_uv(bg_time: f64, speed: f32, drifting: bool) -> Rect {
-    if !drifting {
-        return Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-    }
-    let phase = bg_time * 0.45;
-    let half = 0.5 / DRIFT_ZOOM;
-    let amp = (DRIFT_UV * speed).min(0.5 - half);
-    let c = pos2(
-        0.5 + amp * (phase.sin() as f32),
-        0.5 + amp * ((phase * 0.8 + 1.0).cos() as f32),
-    );
-    Rect::from_min_max(
-        Pos2::new(c.x - half, c.y - half),
-        Pos2::new(c.x + half, c.y + half),
-    )
-}
-
-fn paint_layer(painter: &egui::Painter, rect: Rect, layer: BackdropLayer, uv: Rect, alpha: f32) {
+fn emit_kawarp(
+    painter: &egui::Painter,
+    rect: Rect,
+    textures: (egui::TextureId, egui::TextureId),
+    blend: f32,
+    dim: f32,
+    alpha: f32,
+    u: KawarpUniforms,
+) {
+    let (tex_a, tex_b) = textures;
     let a = alpha.clamp(0.0, 1.0);
-    if a <= 0.001 {
+    if a <= 0.001 || rect.width() <= 1.0 || rect.height() <= 1.0 {
         return;
     }
-    let surf = unorm_tint(layer.surface, a);
-    painter.rect_filled(rect, egui::CornerRadius::ZERO, surf);
-    if let Some(tex) = layer.tex {
-        let img_alpha = (layer.cover_alpha * a).clamp(0.0, 1.0);
-        if img_alpha > 0.001 {
-            painter.image(tex, rect, uv, unorm_white(img_alpha));
-        }
-        if layer.scrim.a() > 0 {
-            let scrim = unorm_tint(layer.scrim, (f32::from(layer.scrim.a()) / 255.0) * a);
-            painter.rect_filled(rect, egui::CornerRadius::ZERO, scrim);
-        }
-    }
+    painter.add(egui::Shape::Callback(egui::PaintCallback {
+        rect,
+        callback: Arc::new(KawarpRequest {
+            rect,
+            tex_a,
+            tex_b,
+            blend: blend.clamp(0.0, 1.0),
+            time: u.time,
+            intensity: u.intensity.max(0.0),
+            scale: u.scale.max(0.5),
+            saturation: u.saturation.clamp(0.0, 4.0),
+            dim: dim.clamp(0.0, 1.5),
+            contrast: u.contrast.clamp(0.0, 3.0),
+            dither: u.dither.max(0.0),
+            rotate: u.rotate,
+            alpha: a,
+        }),
+    }));
 }
 
-/// Paints the dual-texture crossfading backdrop + readability scrims over `rect`.
-pub fn paint_backdrop_frame(painter: &egui::Painter, rect: Rect, frame: BackdropFrame, uv: Rect) {
-    if let Some(prev) = frame.prev {
-        paint_layer(painter, rect, prev, uv, 1.0);
-        paint_layer(painter, rect, frame.cur, uv, frame.blend);
-    } else {
-        paint_layer(painter, rect, frame.cur, uv, 1.0);
+/// Paints the backdrop surface and at most ONE 1-pass `KawarpRequest` callback across `rect`.
+pub fn paint_kawarp_frame(
+    painter: &egui::Painter,
+    rect: Rect,
+    frame: BackdropFrame,
+    uniforms: KawarpUniforms,
+) {
+    let t = frame.blend.clamp(0.0, 1.0);
+    match (frame.prev.filter(|_| t < 1.0), frame.cur.tex) {
+        (Some(prev), Some(cur_tex)) => {
+            painter.rect_filled(rect, egui::CornerRadius::ZERO, prev.surface);
+            if frame.cur.surface != prev.surface {
+                painter.rect_filled(
+                    rect,
+                    egui::CornerRadius::ZERO,
+                    unorm_tint(frame.cur.surface, t),
+                );
+            }
+            if let Some(prev_tex) = prev.tex {
+                let alpha = prev.cover_alpha + (frame.cur.cover_alpha - prev.cover_alpha) * t;
+                let dim = prev.dim() + (frame.cur.dim() - prev.dim()) * t;
+                emit_kawarp(painter, rect, (cur_tex, prev_tex), t, dim, alpha, uniforms);
+            } else {
+                emit_kawarp(
+                    painter,
+                    rect,
+                    (cur_tex, cur_tex),
+                    1.0,
+                    frame.cur.dim(),
+                    frame.cur.cover_alpha * t,
+                    uniforms,
+                );
+            }
+        }
+        (Some(prev), None) => {
+            painter.rect_filled(rect, egui::CornerRadius::ZERO, prev.surface);
+            if let Some(prev_tex) = prev.tex {
+                emit_kawarp(
+                    painter,
+                    rect,
+                    (prev_tex, prev_tex),
+                    1.0,
+                    prev.dim(),
+                    prev.cover_alpha * (1.0 - t),
+                    uniforms,
+                );
+            }
+            painter.rect_filled(
+                rect,
+                egui::CornerRadius::ZERO,
+                unorm_tint(frame.cur.surface, t),
+            );
+        }
+        (None, Some(cur_tex)) => {
+            painter.rect_filled(rect, egui::CornerRadius::ZERO, frame.cur.surface);
+            emit_kawarp(
+                painter,
+                rect,
+                (cur_tex, cur_tex),
+                1.0,
+                frame.cur.dim(),
+                frame.cur.cover_alpha,
+                uniforms,
+            );
+        }
+        (None, None) => {
+            painter.rect_filled(rect, egui::CornerRadius::ZERO, frame.cur.surface);
+        }
     }
 }
 
@@ -698,7 +848,7 @@ mod tests {
         assert_eq!(frame.cur.scrim, Color32::TRANSPARENT);
         assert!(frame.cur.tex.is_some());
 
-        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
         let out = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -706,7 +856,7 @@ mod tests {
             },
             |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::background());
-                paint_backdrop_frame(&painter, screen, frame, drift_uv(0.0, 0.0, false));
+                paint_kawarp_frame(&painter, screen, frame, KawarpUniforms::default());
             },
         );
         let rect_fills: Vec<Color32> = out
@@ -718,13 +868,19 @@ mod tests {
             })
             .collect();
         assert_eq!(rect_fills, vec![Color32::BLACK], "only base surface, no double-dim scrim");
-        assert!(out.shapes.iter().any(|cs| match &cs.shape {
-            egui::Shape::Mesh(m) => {
-                m.texture_id == frame.cur.tex.unwrap()
-                    && m.vertices.iter().all(|v| v.color == unorm_white(0.45))
-            }
-            _ => false,
-        }));
+        let kawarps: Vec<KawarpRequest> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Callback(cb) => cb.callback.downcast_ref::<KawarpRequest>().copied(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kawarps.len(), 1, "must emit exactly 1 Kawarp pass");
+        assert_eq!(kawarps[0].tex_a, frame.cur.tex.unwrap());
+        assert_eq!(kawarps[0].alpha, 0.45);
+        assert_eq!(kawarps[0].dim, 1.0);
+        assert_eq!(kawarps[0].intensity, 0.0);
 
         // Now Playing (cover_alpha == 1.0) still keeps its np_dim scrim.
         let np_frame = bd.step(
@@ -766,52 +922,105 @@ mod tests {
     }
 
     #[test]
-    fn zoom_and_contrast_bake() {
-        assert_eq!(zoom_uv(Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), 1.6).size(), egui::vec2(0.625, 0.625));
+    fn kawarp_uniforms_speed_boost_beat_pulse_and_static_fast_path() {
+        // Speed boost: 1 + min(level, 1.0) * audio_speed
+        assert_eq!(kawarp_speed_boost(0.0, 1.0), 1.0);
+        assert!((kawarp_speed_boost(0.5, 1.0) - 1.5).abs() < 1e-6);
+        assert!((kawarp_speed_boost(2.5, 0.8) - 1.8).abs() < 1e-6);
+
+        // Beat pulse clamping: min(max(level - beat_threshold, 0) * reactive, 0.5) * 0.08 <= 0.04
+        assert_eq!(kawarp_beat_pulse(0.2, 0.3, 1.0), 0.0);
+        assert!((kawarp_beat_pulse(0.5, 0.2, 1.0) - 0.024).abs() < 1e-6);
+        assert!((kawarp_beat_pulse(1.0, 0.0, 2.0) - 0.04).abs() < 1e-6);
+
+        // Reactive bg_time advances faster under audio level and stays monotonic.
+        let mut t = 0.0_f64;
+        for _ in 0..120 {
+            let next = advance_bg_time_reactive(&mut t, 1.0 / 60.0, 1.0, 0.5, 1.0, true);
+            assert!(next > 0.0);
+        }
+        assert!((t - 3.0).abs() < 1e-5);
+        assert_eq!(advance_bg_time_reactive(&mut t, 0.1, 1.0, 1.0, 1.0, false), t);
+
+        // u_intensity == 0.0 fast path & dual-texture blend emit 1 single KawarpRequest.
+        let ctx = egui::Context::default();
+        let small_a = downscale_backdrop(&cover([200, 60, 60]));
+        let small_b = downscale_backdrop(&cover([60, 60, 200]));
+        let mut bd = CoverBackdrop::new("kawarp_u");
+        let _ = bd.step(
+            &ctx,
+            PresetId::Spicy,
+            true,
+            Some("a"),
+            Some(&small_a),
+            None,
+            1.5,
+            false,
+            Color32::BLACK,
+            Color32::TRANSPARENT,
+            1.0,
+            0.0,
+            1.5,
+        );
+        let mid = bd.step(
+            &ctx,
+            PresetId::Spicy,
+            true,
+            Some("b"),
+            Some(&small_b),
+            None,
+            1.5,
+            false,
+            Color32::BLACK,
+            Color32::TRANSPARENT,
+            1.0,
+            0.75,
+            1.5,
+        );
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                paint_kawarp_frame(
+                    &painter,
+                    screen,
+                    mid,
+                    KawarpUniforms {
+                        time: 1.25,
+                        intensity: 0.0,
+                        scale: 1.2 + kawarp_beat_pulse(0.8, 0.1, 1.0),
+                        saturation: 1.5,
+                        contrast: 1.0,
+                        dither: KAWARP_DEFAULT_DITHER,
+                        rotate: 0.0,
+                    },
+                );
+            },
+        );
+        let kawarps: Vec<KawarpRequest> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Callback(cb) => cb.callback.downcast_ref::<KawarpRequest>().copied(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kawarps.len(), 1);
+        assert_ne!(kawarps[0].tex_a, kawarps[0].tex_b);
+        assert_eq!(kawarps[0].intensity, 0.0);
+        assert!((kawarps[0].scale - 1.24).abs() < 1e-5);
+    }
+
+    #[test]
+    fn contrast_bake_helper_stays_functional() {
         let small = downscale_backdrop(&cover([200, 60, 60]));
         let flat = blur_saturate_backdrop_tinted(&small, 1.0, 1.0, 0.0, false, None).pixels[0];
         let hard = blur_saturate_backdrop_tinted(&small, 1.0, 1.3, 0.0, false, None).pixels[0];
         assert!(hard.r() > flat.r() && hard.g() < flat.g());
-    }
-
-    #[test]
-    fn drift_uv_stays_inside_image_and_moves() {
-        let a = drift_uv(0.0, 1.0, true);
-        let b = drift_uv(3.0, 1.0, true);
-        assert_ne!(a, b);
-        for p in [0.0, 1.0, 2.0, 3.0, 4.0, 5.0] {
-            let r = drift_uv(p, 2.0, true);
-            assert!(r.min.x >= 0.0 && r.min.y >= 0.0 && r.max.x <= 1.0 && r.max.y <= 1.0);
-        }
-        assert_eq!(drift_uv(1.0, 1.0, false).size(), egui::vec2(1.0, 1.0));
-    }
-
-    #[test]
-    fn bg_time_advances_monotonically_without_wrap_jump() {
-        let mut t = 0.0_f64;
-        let dt = 1.0 / 60.0;
-        let mut prev_uv = drift_uv(t, 1.5, true);
-        for _ in 0..3000 {
-            let next = advance_bg_time(&mut t, dt, 1.5, true);
-            assert!(next > 0.0);
-            let cur_uv = drift_uv(t, 1.5, true);
-            let step_dx = (cur_uv.min.x - prev_uv.min.x).abs();
-            let step_dy = (cur_uv.min.y - prev_uv.min.y).abs();
-            assert!(
-                step_dx < 0.005 && step_dy < 0.005,
-                "unexpected UV jump at t={t}: dx={step_dx}, dy={step_dy}"
-            );
-            prev_uv = cur_uv;
-        }
-        assert!((t - 50.0 * 1.5).abs() < 1e-6);
-
-        let frozen = advance_bg_time(&mut t, 0.1, 1.5, false);
-        assert_eq!(frozen, t);
-
-        let far_a = drift_uv(10_000.0, 1.0, true);
-        let far_b = drift_uv(10_000.0 + dt, 1.0, true);
-        assert!((far_b.min.x - far_a.min.x).abs() < 0.002);
-        assert!((far_b.min.y - far_a.min.y).abs() < 0.002);
     }
 
     #[test]

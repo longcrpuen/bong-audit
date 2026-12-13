@@ -1,9 +1,10 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bong::audio::AudioState;
 use bong::models::RepeatMode;
-use egui::epaint::PathShape;
+use egui::epaint::{Mesh, PathShape, Tessellator};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Order, Pos2, Rect,
     RichText, Sense, Stroke, UiBuilder, Vec2, pos2, vec2,
@@ -477,6 +478,86 @@ pub fn player_bar_fill(theme: &BongTheme, np_t: f32) -> Color32 {
     unorm_tint(base, final_alpha)
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct BarShadowCacheKey {
+    min_x: u32,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
+    rounding: CornerRadius,
+    dy_bits: u32,
+    blur_bits: u32,
+    alpha_bits: u32,
+    is_light: bool,
+    ppp_bits: u32,
+}
+
+#[derive(Clone)]
+struct CachedBarShadow {
+    key: BarShadowCacheKey,
+    mesh: Arc<Mesh>,
+}
+
+fn cached_player_bar_shadow_mesh(
+    ctx: &egui::Context,
+    bar_rect: Rect,
+    bar_rounding: CornerRadius,
+    [dy, blur, alpha]: [f32; 3],
+    is_light: bool,
+) -> Arc<Mesh> {
+    let ppp = ctx.pixels_per_point().max(0.5);
+    let key = BarShadowCacheKey {
+        min_x: bar_rect.min.x.to_bits(),
+        min_y: bar_rect.min.y.to_bits(),
+        max_x: bar_rect.max.x.to_bits(),
+        max_y: bar_rect.max.y.to_bits(),
+        rounding: bar_rounding,
+        dy_bits: dy.to_bits(),
+        blur_bits: blur.to_bits(),
+        alpha_bits: alpha.to_bits(),
+        is_light,
+        ppp_bits: ppp.to_bits(),
+    };
+    let cache_id = Id::new("bong_player_bar_shadow_cache");
+    if let Some(hit) = ctx.data(|d| {
+        d.get_temp::<CachedBarShadow>(cache_id)
+            .filter(|c| c.key == key)
+            .map(|c| Arc::clone(&c.mesh))
+    }) {
+        return hit;
+    }
+
+    let k = if is_light { 0.75 } else { 1.0 };
+    let mut mesh = Mesh::default();
+    let mut tess = Tessellator::new(
+        ppp,
+        ctx.tessellation_options(|o| *o),
+        [1, 1],
+        Vec::new(),
+    );
+    for (f, a) in [(1.0_f32, 0.55_f32), (0.45, 0.45)] {
+        let shape = egui::epaint::Shadow {
+            offset: [0, (dy * f).round() as i8],
+            blur: (blur * f).round().min(255.0) as u8,
+            spread: 0,
+            color: unorm_black(alpha * a * k),
+        }
+        .as_shape(bar_rect, bar_rounding);
+        tess.tessellate_rect(&shape, &mut mesh);
+    }
+    let arc = Arc::new(mesh);
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            cache_id,
+            CachedBarShadow {
+                key,
+                mesh: Arc::clone(&arc),
+            },
+        );
+    });
+    arc
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_player_bar(
     ui: &mut egui::Ui,
@@ -525,19 +606,15 @@ pub fn render_player_bar(
         theme.scaled_anim_secs(super::now_playing::NOW_PLAYING_ANIM_SECS),
     );
     if theme.classic.player_bar_floating {
-        let [dy, blur, alpha] = theme.classic.bar_shadow.unwrap_or([0.0, 24.0, 0.45]);
-        let k = if theme.is_light { 0.75 } else { 1.0 };
-        for (f, a) in [(1.0_f32, 0.55_f32), (0.45, 0.45)] {
-            ui.painter().add(
-                egui::epaint::Shadow {
-                    offset: [0, (dy * f).round() as i8],
-                    blur: (blur * f).round().min(255.0) as u8,
-                    spread: 0,
-                    color: Color32::from_black_alpha((alpha * a * k * 255.0).round() as u8),
-                }
-                .as_shape(bar_rect, bar_rounding),
-            );
-        }
+        let shadow_spec = theme.classic.bar_shadow.unwrap_or([0.0, 24.0, 0.45]);
+        let cached = cached_player_bar_shadow_mesh(
+            ui.ctx(),
+            bar_rect,
+            bar_rounding,
+            shadow_spec,
+            theme.is_light,
+        );
+        ui.painter().add(egui::Shape::Mesh(cached));
     }
     if theme.glass_on && !theme.is_light {
         if let Some(glass) = theme.classic.bar_glass {

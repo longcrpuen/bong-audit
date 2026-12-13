@@ -389,6 +389,10 @@ impl BongApp {
         self.shell.has_active_animation()
     }
 
+    pub fn is_shader_only_animating(&self) -> bool {
+        self.shell.classic().is_shader_only_animating()
+    }
+
     pub fn take_tab_changed(&mut self) -> bool {
         self.shell.take_tab_changed()
     }
@@ -2089,6 +2093,7 @@ impl BongApp {
                 ctx,
                 ClassicFrameInput {
                     state: &state,
+                    audio_level: self.engine.audio_level(),
                     liked_ids: &self.liked_ids,
                     liked_tracks: &self.liked_tracks,
                     history: &self.history,
@@ -2179,7 +2184,7 @@ impl BongApp {
         let scrub_width_px = active_scrub_bar_width_px(ctx, classic);
         let next_repaint = compute_next_repaint(RepaintScheduleInput {
             has_active_animation: classic.has_active_animation(),
-            bg_drift_active: classic.bg_drift_active,
+            bg_drift_active: classic.bg_drift_active || classic.backdrop_animating,
             disc_spin_active: classic.disc_spin_active,
             skeleton_shown: skeleton_shown(ctx),
             equalizer_shown: equalizer_shown(ctx),

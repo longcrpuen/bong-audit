@@ -31,6 +31,19 @@ pub const SQUARE_CARD_H: f32 = 204.0;
 pub const SQUARE_CARD_ART: f32 = 144.0;
 pub const SQUARE_CARD_GAP: f32 = 12.0;
 
+#[inline]
+pub fn square_card_size(theme: &BongTheme) -> Vec2 {
+    let has_outer_box = theme.classic.card_fill > 0.0 || theme.classic.card_stroke > 0.0;
+    let pad = if has_outer_box { 6.0 } else { 0.0 };
+    let card_w = SQUARE_CARD_ART + pad * 2.0;
+    let card_h = if has_outer_box {
+        SQUARE_CARD_H + 8.0
+    } else {
+        SQUARE_CARD_H
+    };
+    vec2(card_w, card_h)
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TrackRowOutcome {
     pub row_clicked: bool,
@@ -698,6 +711,9 @@ fn render_track_row_core(
     let menu_id = base_id.with("menu");
 
     let (row_rect, row_resp) = ui.allocate_exact_size(vec2(row_width, row_height), Sense::click());
+    if !ui.is_rect_visible(row_rect) {
+        return TrackRowOutcome::default();
+    }
     let menu_open = active_row_menu_id(ui.ctx()) == Some(menu_id);
     let pointer_in = row_resp.hovered() || ui.rect_contains_pointer(row_rect);
     if pointer_in {
@@ -1252,6 +1268,12 @@ pub fn render_square_track_card_ex(
     } else {
         SQUARE_CARD_H
     };
+
+    let expected_rect = Rect::from_min_size(ui.cursor().min, vec2(card_w, card_h));
+    if !ui.is_rect_visible(expected_rect) {
+        ui.allocate_space(vec2(card_w, card_h));
+        return out;
+    }
 
     ui.allocate_ui_with_layout(
         vec2(card_w, card_h),
