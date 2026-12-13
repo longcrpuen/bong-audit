@@ -68,9 +68,12 @@ const KAWARP_VS_DXBC: &[u8] = include_bytes!("shaders/kawarp_vs.cso");
 const KAWARP_PS_DXBC: &[u8] = include_bytes!("shaders/kawarp_ps.cso");
 const KAWARP_GRID: u32 = 64;
 const KAWARP_VERTEX_COUNT: u32 = KAWARP_GRID * KAWARP_GRID * 6;
-pub(crate) const KAWARP_REDRAW_INTERVAL: Duration = Duration::from_millis(40);
+pub(crate) const KAWARP_REDRAW_INTERVAL: Duration = Duration::from_millis(55);
 
 pub(crate) const GLASS_LEVELS: usize = 3;
+
+/// Triple-buffered `FLIP_DISCARD` swapchain prevents DWM/iGPU backpressure stalls on 144 Hz displays.
+pub(crate) const SWAPCHAIN_BUFFER_COUNT: u32 = 3;
 
 /// Hard-lock integrated GPU 0 (`MINIMUM_POWER`) so Optimus never wakes discrete GPU 1 for PCIe copy Present.
 pub(crate) const D3D11_GPU_PREFERENCE: DXGI_GPU_PREFERENCE = DXGI_GPU_PREFERENCE_MINIMUM_POWER;
@@ -962,6 +965,7 @@ pub struct D3d11Renderer {
     width: u32,
     height: u32,
     hidden: bool,
+    last_frame_had_kawarp: bool,
     last_screen_size_pts: Option<[f32; 2]>,
     adapter_name: String,
     adapter_vendor_id: u32,
@@ -1066,7 +1070,7 @@ impl D3d11Renderer {
                 },
                 // Omit DXGI_USAGE_SHADER_INPUT so Windows DWM/hardware lossless framebuffer compression (DCC/CCS) stays active.
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
+                BufferCount: SWAPCHAIN_BUFFER_COUNT,
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -1205,6 +1209,7 @@ impl D3d11Renderer {
                 width: init_w,
                 height: init_h,
                 hidden: false,
+                last_frame_had_kawarp: false,
                 last_screen_size_pts: None,
                 adapter_name,
                 adapter_vendor_id: desc.VendorId,
@@ -1253,6 +1258,11 @@ impl D3d11Renderer {
         (self.adapter_vendor_id, self.adapter_device_id)
     }
 
+    /// Returns whether the most recently rendered frame contained any `RenderOp::Kawarp` backdrop pass.
+    pub fn last_frame_had_kawarp(&self) -> bool {
+        self.last_frame_had_kawarp
+    }
+
     /// Sets the active `FramePacer` mode label reported by the opt-in `BONG_GPU_PROFILE=1` summary.
     pub fn set_profile_pace_mode(&mut self, mode: &'static str) {
         if let Some(ref mut profiler) = self.gpu_profiler {
@@ -1267,6 +1277,7 @@ impl D3d11Renderer {
         }
         self.hidden = hidden;
         if hidden {
+            self.last_frame_had_kawarp = false;
             // SAFETY: Single-threaded D3D11 context unbinds targets and drops transient offscreen RTs before DXGI trim.
             unsafe {
                 self.context.PSSetShaderResources(0, Some(&[None, None]));
@@ -1373,6 +1384,7 @@ impl D3d11Renderer {
         }
 
         if self.width == 0 || self.height == 0 {
+            self.last_frame_had_kawarp = false;
             for id in &textures_delta.free {
                 self.textures.remove(id);
             }
@@ -1469,6 +1481,11 @@ impl D3d11Renderer {
                 }
             }
         }
+
+        self.last_frame_had_kawarp = self
+            .scratch_ops
+            .iter()
+            .any(|op| matches!(op, RenderOp::Kawarp { .. }));
 
         // Skip full-screen ClearRenderTargetView when op 0 is an opaque full-window Kawarp pass
         // (`alpha >= 0.999`) with live textures that overwrites every pixel of `back_buffer` with `opaque_blend_state`.
@@ -2885,8 +2902,9 @@ mod tests {
         assert!(kawarp_needs_redraw(None, None, &base, t0));
         assert!(kawarp_needs_redraw(None, Some(&base), &base, t0));
 
-        // 144 Hz scroll frames (< 40ms): even with time/scale advancing, cache hits (5 of 6 frames).
-        for ms in [7, 14, 21, 28, 35, 39] {
+        // Scroll/UI frames (< 55ms): even with time/scale advancing, cache hits until 55ms (~18 Hz).
+        assert_eq!(KAWARP_REDRAW_INTERVAL, Duration::from_millis(55));
+        for ms in [7, 14, 21, 28, 35, 42, 49, 54] {
             let mut next = base;
             next.time += ms as f32 * 0.001;
             next.scale += 0.01;
@@ -2896,7 +2914,7 @@ mod tests {
             );
         }
 
-        // (c) At >= 40ms: redraws only if time or scale changed; stays cached when paused/static.
+        // (c) At >= 55ms: redraws only if time or scale changed; stays cached when paused/static.
         assert!(!kawarp_needs_redraw(
             Some(t0),
             Some(&base),
@@ -3441,6 +3459,20 @@ mod tests {
                 ),
                 "D3d11Renderer must bind strictly to DXGI_GPU_PREFERENCE_MINIMUM_POWER adapter 0"
             );
+
+            // Triple-buffered FLIP_DISCARD swapchain invariants and Kawarp presence tracking.
+            let sc_desc = renderer.swap_chain.GetDesc1().expect("swap chain desc");
+            assert_eq!(sc_desc.BufferCount, 3);
+            assert_eq!(sc_desc.SwapEffect, DXGI_SWAP_EFFECT_FLIP_DISCARD);
+            assert_eq!(sc_desc.BufferUsage, DXGI_USAGE_RENDER_TARGET_OUTPUT);
+            assert_eq!(sc_desc.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+            assert!(!renderer.last_frame_had_kawarp());
+
+            let mut renderer = renderer;
+            renderer.last_frame_had_kawarp = true;
+            assert!(renderer.last_frame_had_kawarp());
+            renderer.set_hidden(true);
+            assert!(!renderer.last_frame_had_kawarp());
 
             drop(renderer);
             let _ = DestroyWindow(hwnd);
