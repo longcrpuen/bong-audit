@@ -46,8 +46,8 @@ use crate::ui::classic::preset::FrostedGlassRequest;
 const VS_DXBC: &[u8] = include_bytes!("shaders/vs.cso");
 const PS_DXBC: &[u8] = include_bytes!("shaders/ps.cso");
 
-// Precompiled DXBC bytecode (`vs_4_0` / `ps_4_0`) for 4-level Dual Kawase frosted glass
-// ported 1:1 from `ytm-rs` (`src/renderer/shaders/glass_*.hlsl`):
+// Precompiled DXBC bytecode (`vs_4_0` / `ps_4_0`) for half-res 3-level Dual Kawase frosted glass
+// ported from `ytm-rs` (`src/renderer/shaders/glass_*.hlsl`, levels 1/2 -> 1/4 -> 1/8):
 // - glass_vs: fullscreen-viewport triangle via SV_VertexID (top-left UV 0..1).
 // - glass_blit_ps: clamped bilinear blit/downsample (sub-rect copy -> level 0, or half-res Kawarp -> backbuffer).
 // - glass_down_ps: 5-tap Dual Kawase downsample `(center * 4 + 4 diagonals) / 8` with `u_lim` clamp.
@@ -65,7 +65,7 @@ const KAWARP_PS_DXBC: &[u8] = include_bytes!("shaders/kawarp_ps.cso");
 const KAWARP_GRID: u32 = 64;
 const KAWARP_VERTEX_COUNT: u32 = KAWARP_GRID * KAWARP_GRID * 6;
 
-pub(crate) const GLASS_LEVELS: usize = 4;
+pub(crate) const GLASS_LEVELS: usize = 3;
 
 /// Hard-lock integrated GPU 0 (`MINIMUM_POWER`) so Optimus never wakes discrete GPU 1 for PCIe copy Present.
 pub(crate) const D3D11_GPU_PREFERENCE: DXGI_GPU_PREFERENCE = DXGI_GPU_PREFERENCE_MINIMUM_POWER;
@@ -1194,7 +1194,7 @@ impl D3d11Renderer {
         {
             return Ok(());
         }
-        // SAFETY: Allocates reusable sub-rect copy SRV texture + 4-level half..1/16 R8G8B8A8_UNORM pyramid on `self.device`.
+        // SAFETY: Allocates reusable sub-rect copy SRV texture + 3-level half..1/8 R8G8B8A8_UNORM pyramid on `self.device`.
         unsafe {
             let (copy_tex, _, copy_srv) =
                 create_glass_tex(&self.device, self.width, self.height, false)?;
@@ -1943,21 +1943,25 @@ mod tests {
     }
 
     #[test]
-    fn pyramid_levels_match_half_through_one_sixteenth_swapchain_dims() {
-        assert_eq!(GLASS_LEVELS, 4);
+    fn pyramid_levels_match_half_through_one_eighth_swapchain_dims() {
+        assert_eq!(GLASS_LEVELS, 3);
         assert_eq!(size_of::<GlassPassConstants>(), 48);
         assert_eq!(size_of::<GlassShowConstants>(), 80);
         assert_eq!(size_of::<KawarpConstants>(), 48);
         let dims: Vec<(u32, u32)> = (0..GLASS_LEVELS)
             .map(|i| pyramid_level_dims(1920, 1080, i))
             .collect();
-        assert_eq!(dims, vec![(960, 540), (480, 270), (240, 135), (120, 67)]);
-        assert_eq!(pyramid_level_dims(3, 2, 3), (1, 1));
+        assert_eq!(dims, vec![(960, 540), (480, 270), (240, 135)]);
+        // Half-res entry and 1x1 minimum clamping on tiny/degenerate inputs.
+        assert_eq!(pyramid_level_dims(1, 1, 0), (1, 1));
+        assert_eq!(pyramid_level_dims(0, 0, 0), (1, 1));
+        assert_eq!(pyramid_level_dims(3, 2, 0), (1, 1));
+        assert_eq!(pyramid_level_dims(3, 2, 2), (1, 1));
     }
 
     #[test]
     fn dual_kawase_n_offset_snap_and_u_lim_math_match_reference() {
-        // Better-YTM floating player bar: blur_px = 16.0 at 1.0x DPI -> sigma = 16.0, n = 4, snap = 16.
+        // Better-YTM floating player bar: blur_px = 16.0 at 1.0x DPI -> sigma = 16.0, clamped to GLASS_LEVELS = 3, snap = 8.
         let plan = compute_kawase_plan(
             egui::Rect::from_min_max(egui::pos2(16.0, 982.0), egui::pos2(1904.0, 1072.0)),
             full_scissor(1920, 1080),
@@ -1969,16 +1973,20 @@ mod tests {
         )
         .expect("visible glass rect");
 
-        assert_eq!(plan.n, 4);
-        assert_eq!(plan.snap, 16);
-        assert!((plan.offset - (16.0 / 12.0)).abs() < 1e-5);
-        assert_eq!(plan.pad, 40 + 32);
+        assert_eq!(plan.n, 3);
+        assert_eq!(plan.snap, 8);
+        assert!((plan.offset - 2.0).abs() < 1e-5);
+        assert_eq!(plan.pad, 40 + 16);
         assert_eq!(plan.x0 % plan.snap, 0);
         assert_eq!(plan.y0 % plan.snap, 0);
         assert_eq!(plan.x0, 0);
         assert_eq!(plan.x1, 1920);
-        assert_eq!(plan.y0, ((982 - 72) / 16) * 16);
+        assert_eq!(plan.y0, ((982 - 56) / 8) * 8);
         assert_eq!(plan.y1, 1080);
+        // Entry pass downsamples panel sub-rect to exact half-res ((rect_w / 2).max(1) x (rect_h / 2).max(1)).
+        let (a0, b0, c0, d0) = plan.level_region(0);
+        assert_eq!(c0 - a0, ((plan.x1 - plan.x0) / 2).max(1));
+        assert_eq!(d0 - b0, ((plan.y1 - plan.y0) / 2).max(1));
         assert!(
             (plan.x1 - plan.x0) * (plan.y1 - plan.y0) < (1920 * 1080) / 4,
             "sub-region must stay scoped to bar + halo, never full-screen"
@@ -1993,7 +2001,7 @@ mod tests {
             assert!(lim[0] <= lim[2] && lim[1] <= lim[3]);
         }
 
-        // Contained frost sets pad = 0, caps at GLASS_LEVELS = 4 (max 8 passes), and clamps u_lim strictly inside panel box.
+        // Contained frost sets pad = 0, caps at GLASS_LEVELS = 3 (max 6 passes), and clamps u_lim strictly inside panel box.
         let contained = compute_kawase_plan(
             egui::Rect::from_min_max(egui::pos2(100.0, 200.0), egui::pos2(500.0, 260.0)),
             full_scissor(1920, 1080),
@@ -2005,8 +2013,8 @@ mod tests {
         )
         .expect("contained rect");
         assert_eq!(contained.pad, 0);
-        assert_eq!(contained.n, 4);
-        assert_eq!(contained.snap, 16);
+        assert_eq!(contained.n, 3);
+        assert_eq!(contained.snap, 8);
         let lim0 = contained.u_lim(0, true);
         let (w0, h0) = KawasePlan::tex_size(1920, 1080, 0);
         assert!((lim0[0] - ((125.0 * 0.5 + 0.5) / w0)).abs() < 1e-5);
@@ -2014,8 +2022,8 @@ mod tests {
         assert!((lim0[1] - ((250.0 * 0.5 + 0.5) / h0)).abs() < 1e-5);
         assert!((lim0[3] - ((325.0 * 0.5 - 0.5) / h0)).abs() < 1e-5);
 
-        // Small blur (sigma = 1.2) -> n = 1, offset = 0.8; mid blur (sigma = 21) -> n = 4, offset = 1.75;
-        // strong blur (sigma = 42) -> clamped to GLASS_LEVELS = 4 (8 passes), offset = 2.0.
+        // Small blur (sigma = 1.2) -> n = 1, offset = 0.8; mid blur (sigma = 10.0) -> n = 3, offset = 10/6;
+        // strong blur (sigma = 42) -> clamped to GLASS_LEVELS = 3 (6 passes), offset = 2.0.
         let tiny = compute_kawase_plan(
             egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(120.0, 40.0)),
             full_scissor(1280, 720),
@@ -2032,15 +2040,15 @@ mod tests {
         let mid_high = compute_kawase_plan(
             egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(120.0, 40.0)),
             full_scissor(1280, 720),
-            14.0,
+            10.0,
             1.0,
-            1.5,
+            1.0,
             [1280, 720],
             false,
         )
         .expect("mid-high blur");
-        assert_eq!(mid_high.n, 4);
-        assert!((mid_high.offset - 1.75).abs() < 1e-5);
+        assert_eq!(mid_high.n, 3);
+        assert!((mid_high.offset - (10.0 / 6.0)).abs() < 1e-5);
 
         let strong = compute_kawase_plan(
             egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(120.0, 40.0)),
@@ -2052,7 +2060,7 @@ mod tests {
             false,
         )
         .expect("strong blur");
-        assert_eq!(strong.n, 4);
+        assert_eq!(strong.n, 3);
         assert!((strong.offset - 2.0).abs() < 1e-5);
     }
 
@@ -2104,8 +2112,8 @@ mod tests {
                         )
                         .expect("visible panel plan");
                         assert!((1..=GLASS_LEVELS).contains(&plan.n));
-                        // 1 blit + (n - 1) down + (n - 1) up + 1 show <= 8 passes/panel at 144 Hz scroll.
-                        assert!(2 * plan.n <= 8);
+                        // 1 blit + (n - 1) down + (n - 1) up + 1 show <= 6 passes/panel at 144 Hz scroll.
+                        assert!(2 * plan.n <= 6);
                         assert!(0 <= plan.x0 && plan.x0 < plan.x1 && plan.x1 <= sw);
                         assert!(0 <= plan.y0 && plan.y0 < plan.y1 && plan.y1 <= sh);
                         let (_, bb_lim) = plan.backbuffer_src_and_lim(contained);

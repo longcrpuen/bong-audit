@@ -12,7 +12,7 @@ use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::chrome::{titlebar_buttons_rect, titlebar_right_gap};
 use crate::ui::classic::icons::{self, HeartAction};
 use crate::ui::classic::player_bar::compute_floating_bar_rect;
-use crate::ui::classic::preset::{QUEUE_DRAWER_MAX_W, QUEUE_DRAWER_MIN_W, paint_frosted_glass};
+use crate::ui::classic::preset::{QUEUE_DRAWER_MAX_W, QUEUE_DRAWER_MIN_W};
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
     TRACK_ROW_GAP, TRACK_THUMB_PX, current_bar_color, is_pointer_dragging, is_row_menu_open,
@@ -20,7 +20,7 @@ use crate::ui::classic::widgets::{
     render_auto_vibe_row, render_track_context_menu_button, row_hover_t,
     row_pill_fill_for_theme_with_look, scaled_row_rect, show_vertical_scroll,
 };
-use crate::ui::color::{ease_out_cubic, unorm_ink, unorm_tint};
+use crate::ui::color::{ease_out_cubic, unorm_black, unorm_ink, unorm_tint};
 use crate::ui::state::{ViewsActions, WindowActions, format_duration_ms};
 use crate::ui::window_frame::handle_drag_response;
 
@@ -225,7 +225,7 @@ fn paint_queue_left_shadow(ctx: &egui::Context, theme: &BongTheme, rect: Rect) {
     let mut mesh = Mesh::default();
     for (t, k) in stops {
         let x = rect.left() - W + W * t;
-        let c = Color32::from_black_alpha((peak * k * 255.0).round() as u8);
+        let c = unorm_black(peak * k);
         mesh.colored_vertex(pos2(x, rect.top()), c);
         mesh.colored_vertex(pos2(x, rect.bottom()), c);
     }
@@ -399,11 +399,6 @@ pub fn render_queue_drawer(
                 let (panel_rect, _) =
                     ui.allocate_exact_size(vec2(drawer_w, drawer_h), Sense::click());
                 float_panel_rect = panel_rect;
-                if theme.glass_on && !theme.is_light {
-                    if let Some(glass) = theme.classic.bar_glass {
-                        paint_frosted_glass(ui.painter(), panel_rect, 0.0, glass, 1.0);
-                    }
-                }
                 ui.painter()
                     .rect_filled(panel_rect, CornerRadius::ZERO, floating_fill);
                 paint_queue_left_edge(ctx, theme, panel_rect);
@@ -1773,6 +1768,88 @@ mod tests {
             );
             assert!(pills[0].0.contains(hover_pt));
             assert_eq!(pills[0].1, full_hover_fill);
+        }
+    }
+
+    #[test]
+    fn queue_drawer_never_emits_frosted_glass_in_docked_or_floating_mode() {
+        use crate::ui::classic::preset::FrostedGlassRequest;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let state = sample_state(vec![Track {
+            id: 42,
+            title: "No Blur Queue Track".into(),
+            artist: "Bông".into(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: "https://soundcloud.com/test/42".into(),
+            transcodings: Vec::new(),
+        }]);
+        let liked = HashSet::new();
+
+        for preset in [PresetId::AppleMusicRefine, PresetId::Clarity, PresetId::Spicy] {
+            let theme = BongTheme::from_appearance(
+                &AppearanceConfig {
+                    preset,
+                    theme_mode: ThemeMode::Dark,
+                    glass_on: true,
+                    ..Default::default()
+                },
+                None,
+                Color32::WHITE,
+                false,
+            );
+            for screen_w in [860.0_f32, 1280.0_f32] {
+                let ctx = egui::Context::default();
+                configure_vietnamese_fonts(&ctx);
+                let mut width = 340.0;
+                let mut win_actions = WindowActions::default();
+                let mut out = egui::FullOutput::default();
+                for f in 0..3 {
+                    out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                vec2(screen_w, 720.0),
+                            )),
+                            time: Some(f as f64 * 0.5),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            let _ = render_queue_drawer(
+                                ctx,
+                                &theme,
+                                &state,
+                                &liked,
+                                &mut artwork,
+                                true,
+                                80.0,
+                                &mut width,
+                                &mut win_actions,
+                            );
+                        },
+                    );
+                }
+                let glass_count = out
+                    .shapes
+                    .iter()
+                    .filter(|cs| match &cs.shape {
+                        egui::Shape::Callback(cb) => {
+                            cb.callback.downcast_ref::<FrostedGlassRequest>().is_some()
+                        }
+                        _ => false,
+                    })
+                    .count();
+                assert_eq!(
+                    glass_count, 0,
+                    "Queue Drawer ({preset:?}, w={screen_w}) must emit 0 Dual Kawase blur passes"
+                );
+            }
         }
     }
 }

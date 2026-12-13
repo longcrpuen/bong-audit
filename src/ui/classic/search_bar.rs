@@ -5,7 +5,7 @@ use egui::{
     Stroke, UiBuilder, vec2,
 };
 
-use crate::ui::classic::preset::{PageBg, paint_frosted_glass};
+use crate::ui::classic::preset::paint_frosted_glass;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::vector::{self, IconKey};
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_tint, unorm_white};
@@ -18,8 +18,8 @@ pub const SEARCH_PILL_MAX_WIDTH: f32 = 520.0;
 pub const SEARCH_PILL_HEIGHT: f32 = 40.0;
 
 /// Returns `true` only when the search pill actually needs its own Kawase blur pass:
-/// skips Light Mode, disabled glass, headers that already ran a top-bar glass pass (Clarity double-blur),
-/// and static `PageBg::Solid` / `flat_bg` pages at scroll `0.0` with nothing scrolling behind the pill.
+/// skips Light Mode, disabled glass, unscrolled pages (`scroll_y <= 0.5`), and headers that already
+/// ran a top-bar glass pass (Clarity double-blur).
 pub fn should_paint_search_glass(
     theme: &BongTheme,
     page_scrolled: f32,
@@ -28,10 +28,7 @@ pub fn should_paint_search_glass(
     if !theme.glass_on || theme.is_light || theme.classic.search_glass.is_none() {
         return false;
     }
-    if top_bar_frosted {
-        return false;
-    }
-    if (matches!(theme.classic.page_bg, PageBg::Solid) || theme.flat_bg) && page_scrolled <= 0.5 {
+    if top_bar_frosted || !page_scrolled.is_finite() || page_scrolled <= 0.5 {
         return false;
     }
     true

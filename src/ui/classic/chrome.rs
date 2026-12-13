@@ -204,6 +204,17 @@ fn render_reload_button(ui: &mut egui::Ui, theme: &BongTheme, hover_pill: Color3
     .clicked()
 }
 
+pub(crate) const TOP_BAR_GLASS_SCROLL_THRESHOLD: f32 = 0.5;
+
+pub(crate) fn should_paint_top_bar_glass(theme: &BongTheme, scroll_y: f32) -> bool {
+    theme.glass_on
+        && !theme.is_light
+        && !theme.classic.top_bar_solid
+        && theme.classic.top_bar_glass.is_some()
+        && scroll_y.is_finite()
+        && scroll_y > TOP_BAR_GLASS_SCROLL_THRESHOLD
+}
+
 pub(crate) fn top_bar_frost_layout(
     header_rect: Rect,
     search_h: f32,
@@ -218,7 +229,7 @@ pub(crate) fn top_bar_frost_layout(
         ),
     );
     let fade = (h * 0.8).round();
-    let scrolled = if page_scrolled <= 1.0 {
+    let scrolled = if !page_scrolled.is_finite() || page_scrolled <= TOP_BAR_GLASS_SCROLL_THRESHOLD {
         0.0
     } else {
         (page_scrolled / 40.0).clamp(0.0, 1.0)
@@ -301,7 +312,11 @@ pub fn render_floating_search_header(
     let mut search_action = SearchBarAction::None;
     let mut reload_clicked = false;
     let mut debounce_repaint: Option<Duration> = None;
-    let page_scrolled = if page_scrolled <= 1.0 { 0.0 } else { page_scrolled };
+    let page_scrolled = if !page_scrolled.is_finite() || page_scrolled <= TOP_BAR_GLASS_SCROLL_THRESHOLD {
+        0.0
+    } else {
+        page_scrolled
+    };
 
     let screen = ctx.screen_rect();
     let px = 1.0 / ctx.pixels_per_point().max(1.0);
@@ -397,9 +412,10 @@ pub fn render_floating_search_header(
                     handle_drag_response(&drag_left, actions);
                 }
 
-                if theme.glass_on && !theme.is_light {
+                if should_paint_top_bar_glass(theme, page_scrolled) {
                     if let Some(glass) = theme.classic.top_bar_glass {
-                        paint_frosted_glass(ui.painter(), cap_rect, cap_radius, glass, 1.0);
+                        let scrolled = (page_scrolled / 40.0).clamp(0.0, 1.0);
+                        paint_frosted_glass(ui.painter(), cap_rect, cap_radius, glass, scrolled);
                     }
                 }
                 let cap_r = CornerRadius::same(cap_radius.round().clamp(0.0, 255.0) as u8);
@@ -484,7 +500,7 @@ pub fn render_floating_search_header(
                             page_scrolled,
                         );
                         if scrolled > 0.001 {
-                            if theme.glass_on && !theme.is_light {
+                            if should_paint_top_bar_glass(theme, page_scrolled) {
                                 paint_frosted_glass_ex(
                                     ui.painter(),
                                     frosted,
@@ -1373,13 +1389,14 @@ pub fn paint_page_top_fade(
     theme: &BongTheme,
     page_scrolled: f32,
 ) {
-    if theme.classic.under_top || theme.classic.top_bar_solid || page_scrolled <= 1.0 {
+    if theme.classic.under_top
+        || theme.classic.top_bar_solid
+        || !page_scrolled.is_finite()
+        || page_scrolled <= TOP_BAR_GLASS_SCROLL_THRESHOLD
+    {
         return;
     }
     let on = top_fade_alpha(page_scrolled);
-    if on <= 0.0 {
-        return;
-    }
     if let Some([band_alpha, band_h]) = theme.classic.top_bar_band {
         let grad_rect = Rect::from_min_max(
             panel_rect.left_top(),
@@ -1390,7 +1407,7 @@ pub fn paint_page_top_fade(
             crate::ui::classic::search_bar::SEARCH_PILL_HEIGHT,
             page_scrolled,
         );
-        if theme.glass_on && !theme.is_light && scrolled > 0.001 {
+        if should_paint_top_bar_glass(theme, page_scrolled) && scrolled > 0.001 {
             if let Some(glass) = theme.classic.top_bar_glass {
                 paint_frosted_glass_ex(
                     painter,
@@ -1404,23 +1421,25 @@ pub fn paint_page_top_fade(
                 );
             }
         }
-        let top_col = if theme.is_light {
-            unorm_white(band_alpha.max(0.85) * on)
-        } else {
-            unorm_black(band_alpha * on)
-        };
-        painter.add(egui::Shape::mesh(smooth_vgradient(
-            grad_rect,
-            top_col,
-            Color32::TRANSPARENT,
-        )));
-    } else {
+        if on > 0.0 {
+            let top_col = if theme.is_light {
+                unorm_white(band_alpha.max(0.85) * on)
+            } else {
+                unorm_black(band_alpha * on)
+            };
+            painter.add(egui::Shape::mesh(smooth_vgradient(
+                grad_rect,
+                top_col,
+                Color32::TRANSPARENT,
+            )));
+        }
+    } else if on > 0.0 {
         let fade_col = top_fade_color(theme).gamma_multiply(on);
         let top_band = Rect::from_min_max(
             panel_rect.left_top(),
             pos2(panel_rect.right(), panel_rect.top() + TOP_BAR_HEIGHT),
         );
-        if theme.glass_on && !theme.is_light {
+        if should_paint_top_bar_glass(theme, page_scrolled) {
             if let Some(glass) = theme.classic.top_bar_glass {
                 paint_frosted_glass(painter, top_band, 0.0, glass, on);
             }
@@ -2281,9 +2300,15 @@ mod tests {
         let (_, _, op_subpixel) = top_bar_frost_layout(
             header,
             crate::ui::classic::search_bar::SEARCH_PILL_HEIGHT,
-            1.0,
+            0.5,
         );
-        assert_eq!(op_subpixel, 0.0, "scroll_y <= 1.0 must emit strictly 0.0 top-bar frost");
+        assert_eq!(op_subpixel, 0.0, "scroll_y <= 0.5 must emit strictly 0.0 top-bar frost");
+        let (_, _, op_just_scrolled) = top_bar_frost_layout(
+            header,
+            crate::ui::classic::search_bar::SEARCH_PILL_HEIGHT,
+            0.6,
+        );
+        assert!(op_just_scrolled > 0.005, "scroll_y > 0.5 must enable top-bar frost");
 
         let (frosted120, fade120, op120) = top_bar_frost_layout(
             header,
@@ -2536,5 +2561,118 @@ mod tests {
             })
             .count();
         assert_eq!(kawarp_light, 0, "Spicy Light clean backdrop must not bleed dark cover");
+    }
+
+    #[test]
+    fn top_bar_glass_gating_skips_at_top_enables_when_scrolled_and_sidebar_never_blurs() {
+        use crate::ui::classic::preset::{AppearanceConfig, FrostedGlassRequest, PresetId, ThemeMode};
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let content_rect = Rect::from_min_max(pos2(200.0, 0.0), pos2(1280.0, 800.0));
+
+        let count_glass = |out: &egui::FullOutput| {
+            out.shapes
+                .iter()
+                .filter(|cs| match &cs.shape {
+                    egui::Shape::Callback(cb) => {
+                        cb.callback.downcast_ref::<FrostedGlassRequest>().is_some()
+                    }
+                    _ => false,
+                })
+                .count()
+        };
+
+        for preset in [PresetId::AppleMusicRefine, PresetId::Clarity, PresetId::Spicy] {
+            let theme = BongTheme::from_appearance(
+                &AppearanceConfig {
+                    preset,
+                    theme_mode: ThemeMode::Dark,
+                    glass_on: true,
+                    ..Default::default()
+                },
+                None,
+                Color32::WHITE,
+                false,
+            );
+            assert!(!should_paint_top_bar_glass(&theme, 0.0));
+            assert!(!should_paint_top_bar_glass(&theme, 0.5));
+            assert!(should_paint_top_bar_glass(&theme, 0.6));
+            assert!(should_paint_top_bar_glass(&theme, 40.0));
+
+            let ctx = egui::Context::default();
+            configure_vietnamese_fonts(&ctx);
+            theme.apply(&ctx);
+            let mut search_state = SearchBarState::default();
+            let mut actions = WindowActions::default();
+
+            let mut render_top = |scroll_y: f32| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = render_floating_search_header(
+                            ctx,
+                            &theme,
+                            content_rect,
+                            &mut search_state,
+                            false,
+                            scroll_y,
+                            &mut actions,
+                        );
+                        egui::CentralPanel::default()
+                            .frame(Frame::NONE)
+                            .show(ctx, |ui| {
+                                paint_page_top_fade(ui.painter(), content_rect, &theme, scroll_y);
+                            });
+                    },
+                )
+            };
+
+            assert_eq!(
+                count_glass(&render_top(0.0)),
+                0,
+                "{preset:?} Top Bar at scroll_y == 0.0 must emit 0 blur passes"
+            );
+            assert_eq!(
+                count_glass(&render_top(0.5)),
+                0,
+                "{preset:?} Top Bar at scroll_y == 0.5 must emit 0 blur passes"
+            );
+            assert_eq!(
+                count_glass(&render_top(0.6)),
+                1,
+                "{preset:?} Top Bar at scroll_y == 0.6 must emit 1 blur pass"
+            );
+
+            // Sidebar must never emit Dual Kawase blur passes.
+            let mut expanded = true;
+            let mut nav = NavDestination::Home;
+            let mut slots = MascotSlots::default();
+            let mut rail_actions = WindowActions::default();
+            let rail_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = render_nav_rail(
+                        ctx,
+                        &theme,
+                        RAIL_EXPANDED_W,
+                        &mut expanded,
+                        &mut nav,
+                        &mut slots,
+                        &mut rail_actions,
+                    );
+                },
+            );
+            assert_eq!(
+                count_glass(&rail_out),
+                0,
+                "{preset:?} Sidebar must emit 0 blur passes"
+            );
+        }
     }
 }

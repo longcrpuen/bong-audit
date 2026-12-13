@@ -21,7 +21,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::now_playing::NpTab;
-use crate::ui::classic::preset::ProgressPlacement;
 #[cfg(test)]
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::theme::ThemePreset;
@@ -246,6 +245,8 @@ pub struct BongApp {
     smtc_status: SmtcPlaybackStatus,
     smtc_last_pos_ms: u64,
     smtc_last_sync: Instant,
+    last_screen_rect: Option<egui::Rect>,
+    last_paced_frame: Option<Instant>,
     // Keep runtime last so workers/channels drop before runtime shutdown waits.
     rt: tokio::runtime::Runtime,
 }
@@ -363,6 +364,8 @@ impl BongApp {
             smtc_status: SmtcPlaybackStatus::Stopped,
             smtc_last_pos_ms: 0,
             smtc_last_sync: now,
+            last_screen_rect: None,
+            last_paced_frame: None,
         }
     }
 
@@ -392,11 +395,11 @@ impl BongApp {
     }
 
     pub fn has_active_scroll(&self) -> bool {
-        self.shell.has_active_scroll()
+        self.shell.has_active_scroll() || self.shell.has_active_animation()
     }
 
     pub fn is_shader_only_animating(&self) -> bool {
-        self.shell.classic().is_shader_only_animating()
+        self.shell.classic().is_shader_only_animating() || self.was_playing_last_frame
     }
 
     pub fn take_tab_changed(&mut self) -> bool {
@@ -2002,6 +2005,18 @@ impl BongApp {
         }
     }
 
+    fn pace_frame(&mut self, pace: FramePace) {
+        if pace == FramePace::PointerMove {
+            if let Some(wait) = self
+                .last_paced_frame
+                .and_then(|last| POINTER_MOVE_REPAINT.checked_sub(last.elapsed()))
+            {
+                std::thread::sleep(wait);
+            }
+        }
+        self.last_paced_frame = Some(Instant::now());
+    }
+
     /// Runs one egui UI frame and returns `(window_actions, optional_next_repaint_delay)`.
     /// Returns `None` for the repaint delay when paused and idle (0 Hz).
     pub fn update(
@@ -2010,6 +2025,19 @@ impl BongApp {
         window_maximized: bool,
     ) -> (WindowActions, Option<Duration>) {
         let now = Instant::now();
+        let window_hidden = !self.window_visible || self.window_minimized;
+        // Capture raw input events before shortcuts consume Key events.
+        let input_activity = detect_input_activity(ctx, &mut self.last_screen_rect);
+        let pre_pace = compute_frame_pace(RepaintScheduleInput {
+            window_hidden,
+            active_interaction: input_activity.active_interaction,
+            pointer_moved: input_activity.pointer_moved,
+            has_active_animation: self.shell.has_active_animation(),
+            active_scroll: self.shell.has_active_scroll(),
+            is_playing: self.was_playing_last_frame,
+            ..Default::default()
+        });
+        self.pace_frame(pre_pace);
 
         self.maybe_start_history_backfill(ctx);
         self.maybe_start_home_recommendations(ctx);
@@ -2199,9 +2227,12 @@ impl BongApp {
 
         let artist_loading = self.artist_page.as_ref().is_some_and(|p| p.is_loading);
         let classic = self.shell.classic();
-        let scrub_width_px = active_scrub_bar_width_px(ctx, classic);
         let next_repaint = compute_next_repaint(RepaintScheduleInput {
+            window_hidden,
             has_active_animation: classic.has_active_animation(),
+            active_scroll: classic.has_active_scroll(),
+            active_interaction: input_activity.active_interaction,
+            pointer_moved: input_activity.pointer_moved,
             bg_drift_active: classic.bg_drift_active || classic.backdrop_animating,
             disc_spin_active: classic.disc_spin_active,
             skeleton_shown: skeleton_shown(ctx),
@@ -2209,9 +2240,6 @@ impl BongApp {
             pending_key_seek: classic.seek_latch.pending_key_seek.is_some(),
             debounce_repaint: frame_out.debounce_repaint,
             is_playing: state.is_playing,
-            position_ms: state.position_ms,
-            duration_ms: state.duration_ms,
-            scrub_width_px,
             is_buffering: state.is_buffering,
             is_crossfading: state.is_crossfading,
             is_searching: self.is_searching,
@@ -2242,56 +2270,85 @@ fn related_fetch_target(
     (!is_cached(seed) && in_flight != Some(seed)).then_some(seed)
 }
 
-fn active_scrub_bar_width_px(ctx: &egui::Context, classic: &ClassicShell) -> f32 {
-    let ppp = ctx.pixels_per_point().max(0.5);
-    let screen_w = ctx.screen_rect().width().max(1.0);
-    let spec = &classic.theme.classic;
-    let bar_w = if spec.player_bar_floating {
-        let avail = (screen_w - spec.bar_margin[0] * 2.0).max(1.0);
-        spec.bar_max_px.map_or(avail, |m| avail.min(m))
-    } else {
-        screen_w
-    };
-    let logical_w = if classic.now_playing_open {
-        screen_w.min(560.0)
-    } else {
-        match spec.progress_placement {
-            ProgressPlacement::AboveTransport => {
-                (bar_w * spec.inline_progress_frac).clamp(140.0, 260.0)
-            }
-            ProgressPlacement::BottomEdge | ProgressPlacement::TopEdge => {
-                (bar_w - spec.progress_inset * 2.0).max(140.0)
-            }
-        }
-    };
-    logical_w * ppp
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct InputActivity {
+    pub active_interaction: bool,
+    pub pointer_moved: bool,
 }
 
-/// Computes time until the displayed `MM:SS` second or scrub-bar physical pixel next changes,
-/// capping scrub-pixel polling to `<= 2 Hz` (`>= 500 ms`) on static pages.
-pub(crate) fn playback_progress_repaint_delay(
-    position_ms: u64,
-    duration_ms: u64,
-    scrub_width_px: f32,
-) -> Duration {
-    if duration_ms == 0 || scrub_width_px <= 1.0 {
-        return Duration::from_millis(500);
+pub(crate) fn detect_input_activity(
+    ctx: &egui::Context,
+    last_screen_rect: &mut Option<egui::Rect>,
+) -> InputActivity {
+    ctx.input(|i| {
+        let screen = i.screen_rect();
+        let geometry_changed = last_screen_rect
+            .replace(screen)
+            .is_some_and(|prev| prev != screen);
+        let mut active_interaction = geometry_changed || i.pointer.any_down();
+        let mut pointer_moved = false;
+        for ev in &i.events {
+            match ev {
+                egui::Event::MouseWheel { .. }
+                | egui::Event::PointerButton { .. }
+                | egui::Event::Key { .. }
+                | egui::Event::Text(_)
+                | egui::Event::Ime(_)
+                | egui::Event::Zoom(_)
+                | egui::Event::Touch { .. } => {
+                    active_interaction = true;
+                }
+                egui::Event::PointerMoved(_) => {
+                    pointer_moved = true;
+                }
+                _ => {}
+            }
+        }
+        InputActivity {
+            active_interaction,
+            pointer_moved,
+        }
+    })
+}
+
+pub(crate) const HIDDEN_BOOKKEEPING_REPAINT: Duration = Duration::from_millis(1_000);
+pub(crate) const PLAYING_IDLE_REPAINT: Duration = Duration::from_millis(33);
+pub(crate) const POINTER_MOVE_REPAINT: Duration = Duration::from_millis(16);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FramePace {
+    /// Paused & no active animations (0 FPS).
+    Idle,
+    /// Minimized / hidden / occluded bookkeeping only (1 FPS = 1000 ms, 0 D3D11 draws).
+    HiddenBookkeeping,
+    /// Playing idle (30 FPS = 33 ms) for smooth seekbar + slow Kawarp drift.
+    PlayingIdle,
+    /// Pointer movement without active scroll/click/drag/key/resize (60 FPS = 16 ms).
+    PointerMove,
+    /// Active interaction, scroll glide/momentum, resize, or panel/sheet transition (full monitor VSync).
+    FullRate,
+}
+
+impl FramePace {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn cadence(self) -> Option<Duration> {
+        match self {
+            Self::Idle => None,
+            Self::HiddenBookkeeping => Some(HIDDEN_BOOKKEEPING_REPAINT),
+            Self::PlayingIdle => Some(PLAYING_IDLE_REPAINT),
+            Self::PointerMove => Some(POINTER_MOVE_REPAINT),
+            Self::FullRate => Some(Duration::ZERO),
+        }
     }
-    let to_next_sec_ms = (1_000 - (position_ms % 1_000)).max(50);
-
-    let w = f64::from(scrub_width_px);
-    let dur = duration_ms as f64;
-    let pos = (position_ms.min(duration_ms)) as f64;
-    let cur_px = (pos * w / dur).floor();
-    let next_px_ms = (((cur_px + 1.0) * dur) / w).ceil() as u64;
-    let to_next_px_ms = next_px_ms.saturating_sub(position_ms).max(500);
-
-    Duration::from_millis(to_next_sec_ms.min(to_next_px_ms).min(1_000))
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct RepaintScheduleInput {
+    pub window_hidden: bool,
     pub has_active_animation: bool,
+    pub active_scroll: bool,
+    pub active_interaction: bool,
+    pub pointer_moved: bool,
     pub bg_drift_active: bool,
     pub disc_spin_active: bool,
     pub skeleton_shown: bool,
@@ -2299,9 +2356,6 @@ pub(crate) struct RepaintScheduleInput {
     pub pending_key_seek: bool,
     pub debounce_repaint: Option<Duration>,
     pub is_playing: bool,
-    pub position_ms: u64,
-    pub duration_ms: u64,
-    pub scrub_width_px: f32,
     pub is_buffering: bool,
     pub is_crossfading: bool,
     pub is_searching: bool,
@@ -2313,35 +2367,59 @@ pub(crate) struct RepaintScheduleInput {
     pub toast_remaining: Option<Duration>,
 }
 
-const STANDING_DRIFT_REPAINT: Duration = Duration::from_millis(42);
+fn has_background_bookkeeping(input: RepaintScheduleInput) -> bool {
+    input.is_playing
+        || input.is_buffering
+        || input.is_crossfading
+        || input.is_searching
+        || input.artist_loading
+        || input.home_recs_loading
+        || input.explore_loading
+        || input.auto_vibe_loading
+        || input.pending_seek
+        || input.pending_key_seek
+        || input.toast_remaining.is_some()
+}
+
+pub(crate) fn compute_frame_pace(input: RepaintScheduleInput) -> FramePace {
+    if input.window_hidden {
+        return if has_background_bookkeeping(input) {
+            FramePace::HiddenBookkeeping
+        } else {
+            FramePace::Idle
+        };
+    }
+    if input.active_interaction || input.has_active_animation || input.active_scroll {
+        FramePace::FullRate
+    } else if input.pointer_moved {
+        FramePace::PointerMove
+    } else if input.is_playing || input.bg_drift_active || input.disc_spin_active || input.is_buffering
+    {
+        FramePace::PlayingIdle
+    } else {
+        FramePace::Idle
+    }
+}
 
 pub(crate) fn compute_next_repaint(input: RepaintScheduleInput) -> Option<Duration> {
-    if input.has_active_animation {
-        Some(Duration::from_millis(16))
-    } else if input.disc_spin_active || input.is_buffering {
-        Some(Duration::from_millis(33))
-    } else if input.bg_drift_active {
-        // Standing slow backdrop drift: every frame re-runs the full UI + Kawarp + glass passes,
-        // so keep it at ~24 Hz (iGPU) instead of 30+ Hz.
-        Some(STANDING_DRIFT_REPAINT)
-    } else if input.pending_key_seek {
+    if input.window_hidden {
+        return has_background_bookkeeping(input).then_some(HIDDEN_BOOKKEEPING_REPAINT);
+    }
+    if input.has_active_animation || input.active_scroll {
+        return Some(Duration::ZERO);
+    }
+    if input.equalizer_shown && input.is_playing {
+        return Some(PLAYING_IDLE_REPAINT);
+    }
+    if input.is_playing || input.bg_drift_active || input.disc_spin_active || input.is_buffering {
+        return Some(PLAYING_IDLE_REPAINT);
+    }
+    if input.pending_key_seek {
         Some(Duration::from_millis(40))
     } else if let Some(deb) = input.debounce_repaint {
         Some(deb.max(Duration::from_millis(20)))
     } else if input.skeleton_shown {
         Some(Duration::from_millis(66))
-    } else if input.equalizer_shown && input.is_playing {
-        Some(Duration::from_millis(83))
-    } else if input.is_playing {
-        let prog = playback_progress_repaint_delay(
-            input.position_ms,
-            input.duration_ms,
-            input.scrub_width_px,
-        );
-        Some(match input.toast_remaining {
-            Some(rem) => prog.min(rem.min(Duration::from_secs(5))),
-            None => prog,
-        })
     } else if input.is_crossfading
         || input.is_searching
         || input.artist_loading
@@ -2685,26 +2763,47 @@ mod tests {
     #[test]
     fn paused_idle_with_active_voices_sleeps_at_zero_hz() {
         let idle = RepaintScheduleInput::default();
+        assert_eq!(compute_frame_pace(idle), FramePace::Idle);
         assert_eq!(compute_next_repaint(idle), None);
 
+        // Hidden while playing: 1 FPS (1000 ms) bookkeeping only; hidden while paused: 0 FPS.
+        let hidden_playing = RepaintScheduleInput {
+            window_hidden: true,
+            is_playing: true,
+            bg_drift_active: true,
+            pointer_moved: true,
+            ..Default::default()
+        };
+        assert_eq!(compute_frame_pace(hidden_playing), FramePace::HiddenBookkeeping);
+        assert_eq!(
+            compute_frame_pace(hidden_playing).cadence(),
+            Some(Duration::from_millis(1_000))
+        );
+        assert_eq!(
+            compute_next_repaint(hidden_playing),
+            Some(Duration::from_millis(1_000))
+        );
+        let hidden_paused = RepaintScheduleInput {
+            window_hidden: true,
+            ..Default::default()
+        };
+        assert_eq!(compute_frame_pace(hidden_paused), FramePace::Idle);
+        assert_eq!(compute_next_repaint(hidden_paused), None);
+
+        // Playing idle (with or without Kawarp drift / disc spin / equalizer): capped at 30 FPS (33 ms).
         let playing = RepaintScheduleInput {
             is_playing: true,
             ..Default::default()
         };
-        assert_eq!(compute_next_repaint(playing), Some(Duration::from_millis(500)));
-
-        let playing_eq = RepaintScheduleInput {
-            is_playing: true,
-            equalizer_shown: true,
-            ..Default::default()
-        };
-        assert_eq!(compute_next_repaint(playing_eq), Some(Duration::from_millis(83)));
+        assert_eq!(compute_frame_pace(playing), FramePace::PlayingIdle);
+        assert_eq!(compute_next_repaint(playing), Some(Duration::from_millis(33)));
 
         let paused_eq = RepaintScheduleInput {
             is_playing: false,
             equalizer_shown: true,
             ..Default::default()
         };
+        assert_eq!(compute_frame_pace(paused_eq), FramePace::Idle);
         assert_eq!(compute_next_repaint(paused_eq), None);
 
         let drift = RepaintScheduleInput {
@@ -2712,12 +2811,44 @@ mod tests {
             is_playing: true,
             ..Default::default()
         };
-        assert_eq!(compute_next_repaint(drift), Some(STANDING_DRIFT_REPAINT));
-        let drift_spin = RepaintScheduleInput {
-            disc_spin_active: true,
-            ..drift
+        assert_eq!(compute_frame_pace(drift), FramePace::PlayingIdle);
+        assert_eq!(compute_next_repaint(drift), Some(Duration::from_millis(33)));
+
+        // Pointer movement without active scroll/click/drag/key/resize: capped to 60 FPS (16 ms).
+        let pointer_only = RepaintScheduleInput {
+            is_playing: true,
+            pointer_moved: true,
+            ..Default::default()
         };
-        assert_eq!(compute_next_repaint(drift_spin), Some(Duration::from_millis(33)));
+        assert_eq!(compute_frame_pace(pointer_only), FramePace::PointerMove);
+        assert_eq!(
+            compute_frame_pace(pointer_only).cadence(),
+            Some(Duration::from_millis(16))
+        );
+
+        // Active interaction (scroll/click/drag/key/resize/transition): full monitor refresh rate (VSync).
+        let active_click = RepaintScheduleInput {
+            is_playing: true,
+            pointer_moved: true,
+            active_interaction: true,
+            ..Default::default()
+        };
+        assert_eq!(compute_frame_pace(active_click), FramePace::FullRate);
+        assert_eq!(compute_frame_pace(active_click).cadence(), Some(Duration::ZERO));
+
+        let active_scroll = RepaintScheduleInput {
+            active_scroll: true,
+            ..Default::default()
+        };
+        assert_eq!(compute_frame_pace(active_scroll), FramePace::FullRate);
+        assert_eq!(compute_next_repaint(active_scroll), Some(Duration::ZERO));
+
+        let panel_transition = RepaintScheduleInput {
+            has_active_animation: true,
+            ..Default::default()
+        };
+        assert_eq!(compute_frame_pace(panel_transition), FramePace::FullRate);
+        assert_eq!(compute_next_repaint(panel_transition), Some(Duration::ZERO));
     }
 
     #[test]
@@ -3696,37 +3827,72 @@ mod tests {
     }
 
     #[test]
-    fn playback_progress_repaint_aligns_to_second_or_pixel_and_caps_at_2hz() {
-        // Better-YTM ~220px scrub bar on a 4-minute song (240s -> 1.09s/px): sleeps full 1000ms (1 Hz).
-        assert_eq!(
-            playback_progress_repaint_delay(0, 240_000, 220.0),
-            Duration::from_millis(1_000)
-        );
-        // Off-phase at 350ms snaps cleanly onto the 1000ms MM:SS flip (650ms).
-        assert_eq!(
-            playback_progress_repaint_delay(350, 240_000, 220.0),
-            Duration::from_millis(650)
-        );
-        // Wide 1100px scrub bar on a 60s clip (54ms/px): capped at >= 500ms (<= 2 Hz).
-        assert_eq!(
-            playback_progress_repaint_delay(0, 60_000, 1100.0),
-            Duration::from_millis(500)
-        );
+    fn adaptive_frame_pacing_detects_pointer_move_scroll_click_and_resize() {
+        let ctx = egui::Context::default();
+        let mut last_rect = None;
+        let screen_a = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 760.0));
+        let screen_b = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
 
-        let static_playing = RepaintScheduleInput {
-            is_playing: true,
-            position_ms: 0,
-            duration_ms: 240_000,
-            scrub_width_px: 220.0,
-            equalizer_shown: false,
-            bg_drift_active: false,
-            skeleton_shown: false,
-            ..Default::default()
+        let mut run = |screen: egui::Rect, events: Vec<egui::Event>| {
+            let mut act = InputActivity::default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    act = detect_input_activity(ctx, &mut last_rect);
+                },
+            );
+            act
         };
-        assert_eq!(
-            compute_next_repaint(static_playing),
-            Some(Duration::from_millis(1_000))
+
+        // First idle frame is not a resize.
+        assert_eq!(run(screen_a, vec![]), InputActivity::default());
+
+        // PointerMoved alone -> 60 FPS cap (not active_interaction).
+        let moved = run(screen_a, vec![egui::Event::PointerMoved(egui::pos2(100.0, 100.0))]);
+        assert!(moved.pointer_moved && !moved.active_interaction);
+
+        // MouseWheel -> full rate.
+        let wheel = run(
+            screen_a,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -40.0),
+                modifiers: egui::Modifiers::NONE,
+            }],
         );
+        assert!(wheel.active_interaction);
+
+        // PointerButton -> full rate.
+        let click = run(
+            screen_a,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(100.0, 100.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(click.active_interaction);
+
+        // Release button, then resize window -> full rate.
+        let _ = run(
+            screen_a,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(100.0, 100.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let resized = run(screen_b, vec![]);
+        assert!(resized.active_interaction);
+
+        // Next idle frame at same size -> back to idle.
+        assert_eq!(run(screen_b, vec![]), InputActivity::default());
     }
 
     #[cfg(windows)]
