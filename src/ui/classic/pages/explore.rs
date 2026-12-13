@@ -9,8 +9,8 @@ use crate::ui::classic::arrive;
 use crate::ui::classic::icons;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
-    SQUARE_CARD_ART, SQUARE_CARD_GAP, SQUARE_CARD_H, SQUARE_CARD_W, empty_box, render_card_shelf,
-    render_error_banner, render_horizontal_shelf, render_shelf_header, render_shelf_steppers,
+    SQUARE_CARD_ART, SQUARE_CARD_GAP, SQUARE_CARD_H, SQUARE_CARD_W, SmoothShelf, empty_box,
+    render_error_banner, render_shelf_header, render_shelf_steppers,
     render_skeleton_square_card_shelf, render_skeleton_track_rows, render_square_track_card,
     render_track_rows_slice, reset_vertical_scroll_state, shelf_is_overflowing, square_card_size,
 };
@@ -64,27 +64,29 @@ pub fn render_explore_view(
                 });
                 ui.add_space(8.0);
 
-                render_horizontal_shelf(ui, chips_shelf_id, reset_scroll, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        for vibe in EXPLORE_VIBES {
-                            let selected = vibe.id == selected_vibe.id;
-                            let (fill, _, fg) = theme.chip(selected);
-                            let btn = egui::Button::new(
-                                RichText::new(vibe.label)
-                                    .font(theme.ui_font(13.0))
-                                    .color(fg),
-                            )
-                            .fill(fill)
-                            .stroke(Stroke::NONE)
-                            .min_size(vec2(0.0, theme.classic.chip_height))
-                            .corner_radius(CornerRadius::same(theme.classic.chip_radius));
-                            if ui.add(btn).clicked() && !selected {
-                                actions.select_explore_vibe = Some(vibe.id);
+                SmoothShelf::new(chips_shelf_id, theme)
+                    .reset(reset_scroll)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            for vibe in EXPLORE_VIBES {
+                                let selected = vibe.id == selected_vibe.id;
+                                let (fill, _, fg) = theme.chip(selected);
+                                let btn = egui::Button::new(
+                                    RichText::new(vibe.label)
+                                        .font(theme.ui_font(13.0))
+                                        .color(fg),
+                                )
+                                .fill(fill)
+                                .stroke(Stroke::NONE)
+                                .min_size(vec2(0.0, theme.classic.chip_height))
+                                .corner_radius(CornerRadius::same(theme.classic.chip_radius));
+                                if ui.add(btn).clicked() && !selected {
+                                    actions.select_explore_vibe = Some(vibe.id);
+                                }
                             }
-                        }
+                        });
                     });
-                });
 
                 render_error_banner(
                     ui,
@@ -120,16 +122,13 @@ pub fn render_explore_view(
                     empty_box(ui, theme, "Chưa có bài hát nào để hiển thị.");
                 } else {
                     let highlights = &tracks[..tracks.len().min(10)];
-                    render_card_shelf(
-                        ui,
-                        highlight_shelf_id,
-                        SQUARE_CARD_W,
-                        SQUARE_CARD_GAP,
-                        reset_scroll,
-                        |ui| {
+                    let card_sz = square_card_size(theme);
+                    SmoothShelf::new(highlight_shelf_id, theme)
+                        .card_stride(card_sz.x + SQUARE_CARD_GAP)
+                        .reset(reset_scroll)
+                        .show(ui, |ui| {
                             let shelf_since =
                                 arrive::group(ui, ("explore_highlights", selected_vibe.id));
-                            let card_sz = square_card_size(theme);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                                 for (idx, track) in highlights.iter().enumerate() {
@@ -162,8 +161,7 @@ pub fn render_explore_view(
                                     });
                                 }
                             });
-                        },
-                    );
+                        });
 
                     ui.add_space(18.0);
                     ui.horizontal(|ui| {

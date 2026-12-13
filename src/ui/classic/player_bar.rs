@@ -2145,7 +2145,7 @@ mod tests {
             Color32::WHITE,
             false,
         );
-        assert_eq!(bar_edge(&spicy, false), (unorm_white(0.06), false));
+        assert_eq!(bar_edge(&spicy, false), (unorm_white(0.08), false));
     }
 
     #[test]

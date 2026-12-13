@@ -389,6 +389,10 @@ impl BongApp {
         self.shell.has_active_animation()
     }
 
+    pub fn has_active_scroll(&self) -> bool {
+        self.shell.has_active_scroll()
+    }
+
     pub fn is_shader_only_animating(&self) -> bool {
         self.shell.classic().is_shader_only_animating()
     }

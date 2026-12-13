@@ -3,7 +3,6 @@ use std::hash::Hash;
 use std::time::Duration;
 
 use bong::models::{CrossfadeStyle, Track};
-use egui::scroll_area::ScrollBarVisibility;
 use egui::epaint::{PathShape, PathStroke};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Pos2, Rect, RichText,
@@ -15,13 +14,17 @@ use crate::ui::classic::arrive;
 use crate::ui::classic::chrome;
 use crate::ui::classic::icons::{self, HeartAction};
 use crate::ui::classic::preset::{CardPlayStyle, PresetId, RowLook};
+pub use crate::ui::classic::shelf::{
+    SmoothShelf, render_shelf_header, render_shelf_steppers, shelf_is_overflowing,
+};
+#[cfg(test)]
+pub use crate::ui::classic::shelf::shelf_scroll_offset_and_id;
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT};
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_white};
 use crate::ui::state::{ViewsActions, format_duration_ms};
 
 const ROW_MENU_MEMORY_KEY: &str = "bong_track_row_menu";
 const SKELETON_REPAINT_INTERVAL: Duration = Duration::from_millis(66);
-const SHELF_ANIM_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 
 pub(crate) const TRACK_ROW_GAP: f32 = 6.0;
 pub(crate) const HOME_GRID_COL_GAP: f32 = 20.0;
@@ -54,20 +57,6 @@ pub struct TrackRowOutcome {
     pub like_clicked: bool,
 }
 
-#[derive(Clone, Copy, Default)]
-struct ShelfScrollMeta {
-    offset_x: f32,
-    max_scroll_x: f32,
-    viewport_w: f32,
-    target_x: Option<f32>,
-    last_anim_at: Option<f64>,
-    scroll_id: Option<Id>,
-}
-
-fn shelf_meta_id(shelf_id: &str) -> Id {
-    Id::new(("bong_horizontal_shelf_meta", shelf_id))
-}
-
 /// Clears persisted egui vertical `ScrollArea` state AND any leftover egui smooth-scroll
 /// momentum for the actual child `ScrollArea` ID (`ui.make_persistent_id(salt)`) on tab switch.
 pub fn reset_vertical_scroll_state(ui: &Ui, salt: &str) -> Id {
@@ -80,27 +69,6 @@ pub fn reset_vertical_scroll_state(ui: &Ui, salt: &str) -> Id {
         i.raw_scroll_delta = Vec2::ZERO;
     });
     scroll_id
-}
-
-/// Clears horizontal shelf momentum (`ShelfScrollMeta`) AND its persisted `egui::scroll_area::State`.
-pub fn reset_shelf_scroll(ui: &Ui, shelf_id: &str) {
-    ui.ctx()
-        .data_mut(|d| d.remove_temp::<ShelfScrollMeta>(shelf_meta_id(shelf_id)));
-    let scroll_id = ui.make_persistent_id(shelf_id);
-    if egui::scroll_area::State::load(ui.ctx(), scroll_id).is_some() {
-        egui::scroll_area::State::default().store(ui.ctx(), scroll_id);
-    }
-}
-
-#[cfg(test)]
-pub fn shelf_scroll_offset_and_id(ctx: &egui::Context, shelf_id: &str) -> (f32, Option<Id>) {
-    ctx.data(|d| d.get_temp::<ShelfScrollMeta>(shelf_meta_id(shelf_id)))
-        .map_or((0.0, None), |m| (m.offset_x, m.scroll_id))
-}
-
-pub fn shelf_is_overflowing(ctx: &egui::Context, shelf_id: &str) -> bool {
-    ctx.data(|d| d.get_temp::<ShelfScrollMeta>(shelf_meta_id(shelf_id)))
-        .is_some_and(|m| m.max_scroll_x > 1.0)
 }
 
 /// Renders rounded artwork with custom UV crop (or a tonal monogram / vector music note placeholder).
@@ -211,17 +179,18 @@ pub fn paint_avatar(
     rect
 }
 
-pub fn clickable_artist_label(
+pub fn clickable_artist_label_colored(
     ui: &mut Ui,
     theme: &BongTheme,
     artist: &str,
     font_size: f32,
+    rest_color: Color32,
 ) -> egui::Response {
     let max_w = ui.available_width().max(24.0);
     let mut job = egui::text::LayoutJob::simple_singleline(
         artist.to_owned(),
         theme.body_font(font_size),
-        theme.on_surface_variant,
+        rest_color,
     );
     job.wrap = egui::text::TextWrapping {
         max_width: max_w,
@@ -240,7 +209,7 @@ pub fn clickable_artist_label(
     let color = if hovered {
         theme.on_surface
     } else {
-        theme.on_surface_variant
+        rest_color
     };
     ui.painter().galley(
         pos2(rect.left(), rect.center().y - galley.size().y * 0.5),
@@ -255,6 +224,15 @@ pub fn clickable_artist_label(
         );
     }
     resp
+}
+
+pub fn clickable_artist_label(
+    ui: &mut Ui,
+    theme: &BongTheme,
+    artist: &str,
+    font_size: f32,
+) -> egui::Response {
+    clickable_artist_label_colored(ui, theme, artist, font_size, theme.on_surface_variant)
 }
 
 pub fn format_compact_count(n: u64) -> String {
@@ -1335,14 +1313,15 @@ pub fn render_square_track_card_ex(
                 art_slot
             };
 
-            if h > 0.004 {
+            if card_look.shadow_rest || h > 0.004 {
                 if let Some([dy, blur, alpha]) = card_look.hover_shadow {
+                    let k = if card_look.shadow_rest { 1.0 } else { h };
                     ui.painter().add(
                         egui::epaint::Shadow {
-                            offset: [0, (dy * h).round() as i8],
-                            blur: (blur * h).round().min(255.0) as u8,
+                            offset: [0, (dy * k).round() as i8],
+                            blur: (blur * k).round().min(255.0) as u8,
                             spread: 0,
-                            color: unorm_black(alpha * h),
+                            color: unorm_black(alpha * k),
                         }
                         .as_shape(img, art_corner),
                     );
@@ -1391,10 +1370,22 @@ pub fn render_square_track_card_ex(
             } else if h > 0.01 {
                 match card_look.play_style {
                     CardPlayStyle::BareCenter => {
+                        let hit_rect = Rect::from_center_size(img.center(), vec2(48.0, 48.0));
+                        let center_hov = pointer_in && ui.rect_contains_pointer(hit_rect);
+                        let ph = anim_bool_timed(
+                            ui.ctx(),
+                            base_id.with("play_hov"),
+                            center_hov,
+                            theme.scaled_anim_secs(0.12),
+                        );
+                        let enter_scale = 0.86 + 0.14 * h;
+                        let hover_scale =
+                            1.0 + (theme.classic.controls.hover_scale - 1.0).max(0.0) * ph;
+                        let glyph_px = card_look.play_glyph_px * enter_scale * hover_scale;
                         icons::paint_play_icon(
                             ui.painter(),
                             img.center(),
-                            26.0,
+                            glyph_px,
                             unorm_white(h),
                         );
                     }
@@ -1494,7 +1485,13 @@ pub fn render_square_track_card_ex(
                     .max_rect(artist_rect)
                     .layout(Layout::left_to_right(Align::Min)),
             );
-            let artist_resp = clickable_artist_label(&mut artist_ui, theme, artist, 11.5);
+            let artist_resp = clickable_artist_label_colored(
+                &mut artist_ui,
+                theme,
+                artist,
+                11.5,
+                theme.card_subtitle_color(),
+            );
             if artist_resp.clicked() {
                 out.artist_clicked = true;
                 secondary_interacted = true;
@@ -1539,96 +1536,8 @@ pub fn render_square_track_card(
     (out.clicked, out.artist_clicked)
 }
 
-pub fn render_shelf_steppers(ui: &mut Ui, theme: &BongTheme, shelf_id: &str) {
-    let meta_id = shelf_meta_id(shelf_id);
-    let mut meta = ui
-        .ctx()
-        .data(|d| d.get_temp::<ShelfScrollMeta>(meta_id))
-        .unwrap_or_default();
-
-    let effective_x = meta.target_x.unwrap_or(meta.offset_x);
-    let can_left = effective_x > 1.0;
-    let can_right = meta.max_scroll_x > 1.0 && effective_x < meta.max_scroll_x - 1.0;
-    let now = ui.input(|i| i.time);
-
-    ui.spacing_mut().item_spacing.x = 6.0;
-    if stepper_circle_button(ui, theme, true, can_right, "Cuộn sang phải") {
-        let step = (meta.viewport_w * 0.72).max(240.0);
-        meta.target_x = Some((effective_x + step).clamp(0.0, meta.max_scroll_x));
-        meta.last_anim_at = Some(now);
-        ui.ctx().data_mut(|d| d.insert_temp(meta_id, meta));
-        ui.ctx().request_repaint_after(SHELF_ANIM_REPAINT_INTERVAL);
-    }
-    if stepper_circle_button(ui, theme, false, can_left, "Cuộn sang trái") {
-        let step = (meta.viewport_w * 0.72).max(240.0);
-        meta.target_x = Some((effective_x - step).clamp(0.0, meta.max_scroll_x));
-        meta.last_anim_at = Some(now);
-        ui.ctx().data_mut(|d| d.insert_temp(meta_id, meta));
-        ui.ctx().request_repaint_after(SHELF_ANIM_REPAINT_INTERVAL);
-    }
-}
-
-fn stepper_circle_button(
-    ui: &mut Ui,
-    theme: &BongTheme,
-    pointing_right: bool,
-    enabled: bool,
-    tooltip: &str,
-) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(
-        vec2(30.0, 30.0),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let hovered = enabled && resp.hovered();
-    if hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        ui.painter()
-            .circle_filled(rect.center(), 15.0, unorm_ink(theme.is_light, 0.10));
-    }
-
-    let fg = if !enabled {
-        theme.on_surface_variant.gamma_multiply(0.32)
-    } else if hovered {
-        theme.on_surface
-    } else {
-        theme.on_surface_variant
-    };
-    icons::paint_chevron_left_right_icon(ui.painter(), rect.center(), 18.0, pointing_right, fg);
-
-    if enabled {
-        resp.on_hover_text(tooltip).clicked()
-    } else {
-        false
-    }
-}
-
 /// Vertical space above each section heading (`ytm-rs` `widgets.rs:2186`).
 pub const SHELF_HEADING_GAP: f32 = 26.0;
-
-pub fn render_shelf_header(
-    ui: &mut Ui,
-    theme: &BongTheme,
-    title: &str,
-    shelf_id: &str,
-    show_steppers: bool,
-) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(title)
-                .font(theme.heading_font())
-                .color(theme.on_surface),
-        );
-        if show_steppers {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                render_shelf_steppers(ui, theme, shelf_id);
-            });
-        }
-    });
-}
 
 pub fn whole_card_shelf_viewport(full_width: f32, card_width: f32, gap: f32) -> (usize, f32) {
     let full = full_width.max(card_width);
@@ -1636,103 +1545,6 @@ pub fn whole_card_shelf_viewport(full_width: f32, card_width: f32, gap: f32) -> 
     let visible = (((full + gap) / step) + 1e-3).floor().max(1.0);
     let viewport = (visible * step - gap).min(full);
     (visible as usize, viewport)
-}
-
-pub fn render_card_shelf(
-    ui: &mut Ui,
-    shelf_id: &str,
-    _card_width: f32,
-    _gap: f32,
-    reset_scroll: bool,
-    add_contents: impl FnOnce(&mut Ui),
-) {
-    let full_w = ui.available_width().max(1.0);
-    ui.allocate_ui_with_layout(
-        vec2(full_w, 0.0),
-        Layout::top_down(Align::Min),
-        |ui| {
-            ui.set_min_width(full_w);
-            ui.set_max_width(full_w);
-            render_horizontal_shelf(ui, shelf_id, reset_scroll, add_contents);
-        },
-    );
-}
-
-pub fn render_horizontal_shelf(
-    ui: &mut Ui,
-    shelf_id: &str,
-    reset_scroll: bool,
-    add_contents: impl FnOnce(&mut Ui),
-) {
-    if reset_scroll {
-        reset_shelf_scroll(ui, shelf_id);
-    }
-
-    let meta_id = shelf_meta_id(shelf_id);
-    let mut meta = ui
-        .ctx()
-        .data(|d| d.get_temp::<ShelfScrollMeta>(meta_id))
-        .unwrap_or_default();
-
-    let manual_interrupt = ui.input(|i| {
-        i.pointer.primary_down() || i.smooth_scroll_delta.x.abs() > 0.1
-    });
-    if manual_interrupt {
-        meta.target_x = None;
-        meta.last_anim_at = None;
-    }
-
-    let mut override_x: Option<f32> = reset_scroll.then_some(0.0);
-    if !reset_scroll {
-        if let Some(target_x) = meta.target_x {
-            let now = ui.input(|i| i.time);
-            let dt = meta
-                .last_anim_at
-                .map(|prev| (now - prev).clamp(0.004, 0.05) as f32)
-                .unwrap_or(0.016);
-            let alpha = 1.0 - (-15.0 * dt).exp();
-            let next_x = meta.offset_x + (target_x - meta.offset_x) * alpha;
-            if (target_x - next_x).abs() <= 0.75 {
-                override_x = Some(target_x);
-                meta.target_x = None;
-                meta.last_anim_at = None;
-            } else {
-                override_x = Some(next_x);
-                meta.last_anim_at = Some(now);
-                ui.ctx().request_repaint_after(SHELF_ANIM_REPAINT_INTERVAL);
-            }
-        }
-    }
-
-    let mut area = egui::ScrollArea::horizontal()
-        .id_salt(shelf_id)
-        .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
-        .drag_to_scroll(true)
-        .auto_shrink([false, true]);
-    if let Some(x) = override_x {
-        area = area.horizontal_scroll_offset(x);
-    }
-
-    let out = area.show(ui, add_contents);
-    let new_max = (out.content_size.x - out.inner_rect.width()).max(0.0);
-    let was_overflowing = meta.max_scroll_x > 1.0;
-    let now_overflowing = new_max > 1.0;
-
-    meta.offset_x = out.state.offset.x.clamp(0.0, new_max);
-    meta.max_scroll_x = new_max;
-    meta.viewport_w = out.inner_rect.width().max(1.0);
-    meta.scroll_id = Some(out.id);
-    if let Some(target) = meta.target_x {
-        if (meta.offset_x - target).abs() <= 0.75 || new_max <= 1.0 {
-            meta.target_x = None;
-            meta.last_anim_at = None;
-        }
-    }
-    ui.ctx().data_mut(|d| d.insert_temp(meta_id, meta));
-
-    if was_overflowing != now_overflowing {
-        ui.ctx().request_repaint_after(SHELF_ANIM_REPAINT_INTERVAL);
-    }
 }
 
 pub fn shimmer_band(ui: &Ui, theme: &BongTheme, r: Rect, radius: f32, time: f64) {
@@ -2428,6 +2240,27 @@ mod tests {
         let mut shelf_w = 0.0_f32;
         let mut btn_rect = Rect::NOTHING;
 
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        render_shelf_header(ui, &theme, "Nghe gần đây", "test_full_shelf", true);
+                        SmoothShelf::new("test_full_shelf", &theme)
+                            .card_stride(142.0 + 12.0)
+                            .show(ui, |ui| {
+                                shelf_w = ui.max_rect().width();
+                                ui.allocate_exact_size(vec2(1800.0, 120.0), Sense::hover());
+                            });
+                        btn_rect = Rect::from_min_size(pos2(760.0, 4.0), vec2(30.0, 30.0));
+                    });
+            },
+        );
+        // Frame 2 after overflow discovery renders resting chevrons (still bare, zero circular fill).
         let rest_out = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -2438,11 +2271,11 @@ mod tests {
                     .frame(Frame::NONE)
                     .show(ctx, |ui| {
                         render_shelf_header(ui, &theme, "Nghe gần đây", "test_full_shelf", true);
-                        render_card_shelf(ui, "test_full_shelf", 142.0, 12.0, false, |ui| {
-                            shelf_w = ui.max_rect().width();
-                            ui.allocate_exact_size(vec2(1800.0, 120.0), Sense::hover());
-                        });
-                        btn_rect = Rect::from_min_size(pos2(760.0, 4.0), vec2(30.0, 30.0));
+                        SmoothShelf::new("test_full_shelf", &theme)
+                            .card_stride(142.0 + 12.0)
+                            .show(ui, |ui| {
+                                ui.allocate_exact_size(vec2(1800.0, 120.0), Sense::hover());
+                            });
                     });
             },
         );
@@ -2966,5 +2799,127 @@ mod tests {
                 Duration::MAX
             );
         }
+    }
+
+    #[test]
+    fn spicy_square_card_renders_bare_24px_centered_play_resting_shadow_and_dim() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::Spicy,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 320.0));
+
+        // At rest: resting shadow mesh emitted, zero outer card box, zero Play badge circle.
+        let rest_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        let _ = render_square_track_card_ex(
+                            ui,
+                            &theme,
+                            &mut artwork,
+                            "spicy_card_test",
+                            "Spicy Track",
+                            "Spicy Artist",
+                            None,
+                            false,
+                            false,
+                            false,
+                        );
+                    });
+            },
+        );
+        let has_resting_shadow = rest_out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Rect(r) => r.blur_width > 0.0 && r.fill == unorm_black(0.30),
+            _ => false,
+        });
+        assert!(has_resting_shadow, "Spicy shadow_rest must emit resting shadow rect");
+        assert!(
+            !rest_out
+                .shapes
+                .iter()
+                .any(|cs| matches!(&cs.shape, egui::Shape::Circle(_))),
+            "Spicy card at rest must emit zero Play badge circles"
+        );
+
+        // Hover at artwork center -> 0.50 image dim veil + bare 24px Play triangle (no circle fill).
+        let center_pos = pos2(SQUARE_CARD_ART * 0.5, SQUARE_CARD_ART * 0.5);
+        let mut hover_out = egui::FullOutput::default();
+        for step in 1..=4 {
+            hover_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(f64::from(step) * 0.15),
+                    events: vec![egui::Event::PointerMoved(center_pos)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            let _ = render_square_track_card_ex(
+                                ui,
+                                &theme,
+                                &mut artwork,
+                                "spicy_card_test",
+                                "Spicy Track",
+                                "Spicy Artist",
+                                None,
+                                false,
+                                false,
+                                false,
+                            );
+                        });
+                },
+            );
+        }
+        assert!(
+            hover_out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Rect(r) => {
+                    (r.rect.width() - SQUARE_CARD_ART).abs() < 12.0 && r.fill == unorm_black(0.50)
+                }
+                _ => false,
+            }),
+            "Spicy card hover must apply 0.50 image_dim veil"
+        );
+        assert!(
+            !hover_out
+                .shapes
+                .iter()
+                .any(|cs| matches!(&cs.shape, egui::Shape::Circle(_))),
+            "Spicy CardPlayStyle::BareCenter must emit ZERO circular Play badge"
+        );
+        let has_centered_play_icon = hover_out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Mesh(m) if m.vertices.len() == 4 => {
+                let cx = m.vertices.iter().map(|v| v.pos.x).sum::<f32>() / 4.0;
+                let cy = m.vertices.iter().map(|v| v.pos.y).sum::<f32>() / 4.0;
+                m.vertices.iter().all(|v| v.color == Color32::WHITE)
+                    && (cx - center_pos.x).abs() < 2.0
+                    && (cy - center_pos.y).abs() < 2.0
+            }
+            _ => false,
+        });
+        assert!(
+            has_centered_play_icon,
+            "Spicy card hover must render bare Play icon centered on artwork"
+        );
     }
 }

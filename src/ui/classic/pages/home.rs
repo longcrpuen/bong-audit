@@ -10,7 +10,7 @@ use crate::ui::classic::icons;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
     HOME_GRID_COL_GAP, SHELF_HEADING_GAP, SQUARE_CARD_ART, SQUARE_CARD_GAP, SQUARE_CARD_H, SQUARE_CARD_W,
-    TRACK_ROW_GAP, apply_track_row_outcome, empty_box, render_card_shelf,
+    TRACK_ROW_GAP, SmoothShelf, apply_track_row_outcome, empty_box,
     render_compact_track_tile, render_shelf_header, render_skeleton_square_card_shelf,
     render_skeleton_track_grid, render_square_track_card_ex, reset_vertical_scroll_state,
     square_card_size,
@@ -113,15 +113,12 @@ pub fn render_home_view(
                             });
                         });
                 } else {
-                    render_card_shelf(
-                        ui,
-                        "home_recent_shelf",
-                        SQUARE_CARD_W,
-                        SQUARE_CARD_GAP,
-                        reset_scroll,
-                        |ui| {
+                    let card_sz = square_card_size(theme);
+                    SmoothShelf::new("home_recent_shelf", theme)
+                        .card_stride(card_sz.x + SQUARE_CARD_GAP)
+                        .reset(reset_scroll)
+                        .show(ui, |ui| {
                             let recent_since = arrive::group(ui, "home_recent_shelf_items");
-                            let card_sz = square_card_size(theme);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                                 for (idx, entry) in deduped_recent.iter().enumerate() {
@@ -163,19 +160,14 @@ pub fn render_home_view(
                                     });
                                 }
                             });
-                        },
-                    );
+                        });
                 }
 
                 ui.add_space(SHELF_HEADING_GAP);
 
                 // Section 2: Gợi ý theo vibe
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Gợi ý theo vibe")
-                            .font(theme.heading_font())
-                            .color(theme.on_surface),
-                    );
+                    ui.label(theme.heading_rich_text("Gợi ý theo vibe"));
                     if !home_recommendations.is_empty() {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let (cta_fill, cta_hover, cta_fg) = theme.primary_cta();

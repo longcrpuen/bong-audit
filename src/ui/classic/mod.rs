@@ -8,6 +8,7 @@ pub mod player_bar;
 pub mod preset;
 pub mod queue;
 pub mod search_bar;
+pub mod shelf;
 pub mod theme;
 pub mod toast;
 pub mod vector;
@@ -116,6 +117,7 @@ pub struct ClassicShell {
     pub rail_anim_start: Option<(f32, f32, Instant)>,
     pub last_view_key: ViewKey,
     pub arrive_active: bool,
+    pub shelf_scroll_active: bool,
     pub queue_drawer_open: bool,
     pub queue_drawer_animating: bool,
     pub now_playing_open: bool,
@@ -176,6 +178,7 @@ impl ClassicShell {
                 search_gen: 0,
             },
             arrive_active: false,
+            shelf_scroll_active: false,
             queue_drawer_open: false,
             queue_drawer_animating: false,
             now_playing_open: false,
@@ -276,6 +279,10 @@ impl ClassicShell {
             || self.disc_slide_animating
     }
 
+    pub fn has_active_scroll(&self) -> bool {
+        self.shelf_scroll_active
+    }
+
     /// Animations that only update the `Kawarp` backdrop / vinyl spin / buffering indicator
     /// and are capped strictly at 30 FPS (`33ms`).
     pub fn is_shader_only_animating(&self) -> bool {
@@ -300,6 +307,7 @@ impl ClassicShell {
         let now_secs = ctx.input(|i| i.time);
 
         arrive::begin_frame(ctx);
+        shelf::begin_frame(ctx);
 
         if input.theme_preset == ThemePreset::LinuxRice {
             let had_tex = input.wallpaper_backdrop.has_texture();
@@ -757,6 +765,7 @@ impl ClassicShell {
         out.view_actions.reload_page |= header_reload_clicked;
         out.debounce_repaint = debounce_repaint;
         self.arrive_active = arrive::is_active(ctx);
+        self.shelf_scroll_active = shelf::is_active(ctx);
         out
     }
 }

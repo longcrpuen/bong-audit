@@ -1368,29 +1368,34 @@ pub fn paint_page_top_fade(
         return;
     }
     if let Some([band_alpha, band_h]) = theme.classic.top_bar_band {
-        let top_col = if theme.is_light {
-            unorm_white(band_alpha * on)
-        } else {
-            unorm_black(band_alpha * on)
-        };
         let grad_rect = Rect::from_min_max(
             panel_rect.left_top(),
             pos2(panel_rect.right(), panel_rect.top() + band_h),
         );
-        if theme.glass_on && !theme.is_light {
+        let (frosted, fade, scrolled) = top_bar_frost_layout(
+            grad_rect,
+            crate::ui::classic::search_bar::SEARCH_PILL_HEIGHT,
+            page_scrolled,
+        );
+        if theme.glass_on && !theme.is_light && scrolled > 0.001 {
             if let Some(glass) = theme.classic.top_bar_glass {
                 paint_frosted_glass_ex(
                     painter,
-                    grad_rect,
+                    frosted,
                     0.0,
                     glass,
-                    on,
+                    scrolled,
                     true,
-                    (42.0_f32 * 0.8).round(),
+                    fade,
                     0.0,
                 );
             }
         }
+        let top_col = if theme.is_light {
+            unorm_white(band_alpha.max(0.85) * on)
+        } else {
+            unorm_black(band_alpha * on)
+        };
         painter.add(egui::Shape::mesh(smooth_vgradient(
             grad_rect,
             top_col,
@@ -2056,6 +2061,84 @@ mod tests {
         assert_eq!(mesh.vertices.first().map(|v| v.color), Some(unorm_black(0.35)));
         assert_eq!(mesh.vertices.last().map(|v| v.color), Some(Color32::TRANSPARENT));
         assert!((mesh.vertices.last().map_or(0.0, |v| v.pos.y) - 64.0).abs() < 0.5);
+
+        let frost_reqs: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Callback(cb) => {
+                    cb.callback.downcast_ref::<crate::ui::classic::preset::FrostedGlassRequest>()
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frost_reqs.len(), 1, "Spicy scrolled Dark top bar must emit 1 frost callback");
+        assert_eq!(frost_reqs[0].blur_px, 18.0);
+        assert_eq!(frost_reqs[0].saturate, 1.6);
+        assert_eq!(frost_reqs[0].contrast, 1.0);
+        assert!(frost_reqs[0].contained);
+        assert_eq!(frost_reqs[0].fade, 34.0);
+        assert_eq!(frost_reqs[0].rect.height(), 48.0);
+        assert!(!should_paint_search_glass(&theme, 120.0, true));
+
+        let unscrolled_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        paint_page_top_fade(ui.painter(), panel_rect, &theme, 0.0);
+                    });
+            },
+        );
+        let unscrolled_frost = unscrolled_out
+            .shapes
+            .iter()
+            .filter(|cs| matches!(&cs.shape, egui::Shape::Callback(_)))
+            .count();
+        assert_eq!(unscrolled_frost, 0, "Spicy unscrolled top bar must emit 0 frost callbacks");
+
+        let light_spicy = BongTheme::from_appearance(
+            &crate::ui::classic::preset::AppearanceConfig {
+                preset: crate::ui::classic::preset::PresetId::Spicy,
+                theme_mode: crate::ui::classic::preset::ThemeMode::Light,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            true,
+        );
+        let light_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        paint_page_top_fade(ui.painter(), panel_rect, &light_spicy, 120.0);
+                    });
+            },
+        );
+        let light_frost = light_out
+            .shapes
+            .iter()
+            .filter(|cs| matches!(&cs.shape, egui::Shape::Callback(_)))
+            .count();
+        assert_eq!(light_frost, 0, "Spicy Light top bar must emit 0 frost callbacks");
+        let light_mesh = light_out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Mesh(m) if m.vertices.len() >= 18 => Some(m),
+                _ => None,
+            })
+            .expect("Spicy Light top fade mesh");
+        assert_eq!(light_mesh.vertices.first().map(|v| v.color), Some(unorm_white(0.85)));
     }
 
     #[test]
@@ -2333,5 +2416,106 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn spicy_kawarp_backdrop_passes_3_0_saturation_in_dark_and_pastel_clean_in_light() {
+        use crate::ui::classic::backdrop::{CoverBackdrop, KawarpRequest};
+        use crate::ui::classic::preset::{AppearanceConfig, PresetId, ThemeMode};
+
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut small = egui::ColorImage::new([64, 64], Color32::from_rgb(0x40, 0x20, 0x70));
+        small.pixels[0] = Color32::from_rgb(0xE0, 0x40, 0x80);
+
+        let dark_theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::Spicy,
+                theme_mode: ThemeMode::Dark,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let mut bd_dark = CoverBackdrop::new("test_spicy_dark");
+        let out_dark = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = paint_ambient_backdrop_ex(
+                    ctx,
+                    &dark_theme,
+                    Some(Color32::from_rgb(0xE0, 0x40, 0x80)),
+                    Some(Color32::from_rgb(0xE0, 0x40, 0x80)),
+                    1.0,
+                    0.5,
+                    true,
+                    Some("https://example.com/spicy.jpg"),
+                    Some(&small),
+                    &mut bd_dark,
+                    0.0,
+                );
+            },
+        );
+        let kawarp_dark: Vec<_> = out_dark
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Callback(cb) => cb.callback.downcast_ref::<KawarpRequest>(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kawarp_dark.len(), 1, "Spicy Dark must emit 1-pass Kawarp callback");
+        assert_eq!(kawarp_dark[0].saturation, 3.0);
+
+        let light_theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::Spicy,
+                theme_mode: ThemeMode::Light,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            true,
+        );
+        let mut bd_light = CoverBackdrop::new("test_spicy_light");
+        let out_light = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = paint_ambient_backdrop_ex(
+                    ctx,
+                    &light_theme,
+                    Some(Color32::from_rgb(0xE0, 0x40, 0x80)),
+                    Some(Color32::from_rgb(0xE0, 0x40, 0x80)),
+                    1.0,
+                    0.5,
+                    true,
+                    Some("https://example.com/spicy.jpg"),
+                    Some(&small),
+                    &mut bd_light,
+                    0.0,
+                );
+            },
+        );
+        assert!(
+            light_clean_backdrop(&light_theme, true),
+            "Spicy Light must use WCAG-safe pastel clean backdrop"
+        );
+        let kawarp_light = out_light
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Callback(cb) => cb.callback.downcast_ref::<KawarpRequest>(),
+                _ => None,
+            })
+            .count();
+        assert_eq!(kawarp_light, 0, "Spicy Light clean backdrop must not bleed dark cover");
     }
 }

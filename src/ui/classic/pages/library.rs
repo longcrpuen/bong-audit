@@ -9,7 +9,7 @@ use crate::ui::classic::arrive;
 use crate::ui::classic::icons;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
-    SQUARE_CARD_GAP, SQUARE_CARD_W, TRACK_ROW_GAP, empty_box, render_card_shelf,
+    SQUARE_CARD_GAP, TRACK_ROW_GAP, SmoothShelf, empty_box,
     render_clickable_track_row, render_shelf_header, render_square_track_card,
     render_track_rows_slice, reset_vertical_scroll_state, square_card_size, visible_rows_range,
 };
@@ -136,15 +136,12 @@ pub fn render_library_view(
                             render_shelf_header(ui, theme, "Yêu thích nổi bật", shelf_id, true);
                             ui.add_space(8.0);
                             let highlights = &liked_tracks[..liked_tracks.len().min(10)];
-                            render_card_shelf(
-                                ui,
-                                shelf_id,
-                                SQUARE_CARD_W,
-                                SQUARE_CARD_GAP,
-                                reset_scroll,
-                                |ui| {
+                            let card_sz = square_card_size(theme);
+                            SmoothShelf::new(shelf_id, theme)
+                                .card_stride(card_sz.x + SQUARE_CARD_GAP)
+                                .reset(reset_scroll)
+                                .show(ui, |ui| {
                                     let shelf_since = arrive::group(ui, "lib_liked_highlights");
-                                    let card_sz = square_card_size(theme);
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                                         for (idx, track) in highlights.iter().enumerate() {
@@ -178,8 +175,7 @@ pub fn render_library_view(
                                             });
                                         }
                                     });
-                                },
-                            );
+                                });
 
                             ui.add_space(18.0);
                             ui.label(
@@ -217,15 +213,12 @@ pub fn render_library_view(
                             let shelf_id = "lib_history_highlights_shelf";
                             render_shelf_header(ui, theme, "Nổi bật gần đây", shelf_id, true);
                             ui.add_space(8.0);
-                            render_card_shelf(
-                                ui,
-                                shelf_id,
-                                SQUARE_CARD_W,
-                                SQUARE_CARD_GAP,
-                                reset_scroll,
-                                |ui| {
+                            let card_sz = square_card_size(theme);
+                            SmoothShelf::new(shelf_id, theme)
+                                .card_stride(card_sz.x + SQUARE_CARD_GAP)
+                                .reset(reset_scroll)
+                                .show(ui, |ui| {
                                     let shelf_since = arrive::group(ui, "lib_history_highlights");
-                                    let card_sz = square_card_size(theme);
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                                         for (idx, entry) in deduped_highlights.iter().enumerate() {
@@ -259,8 +252,7 @@ pub fn render_library_view(
                                             });
                                         }
                                     });
-                                },
-                            );
+                                });
 
                             ui.add_space(18.0);
                             ui.label(

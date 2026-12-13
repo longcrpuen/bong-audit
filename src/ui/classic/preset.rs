@@ -123,6 +123,9 @@ pub struct CardLook {
     pub image_outline: f32,
     pub hover_bg_alpha: f32,
     pub play_style: CardPlayStyle,
+    pub play_glyph_px: f32,
+    pub shadow_rest: bool,
+    pub subtitle_alpha: f32,
 }
 
 impl CardLook {
@@ -134,6 +137,9 @@ impl CardLook {
         image_outline: 0.0,
         hover_bg_alpha: 0.0,
         play_style: CardPlayStyle::PrimaryFab,
+        play_glyph_px: 14.0,
+        shadow_rest: false,
+        subtitle_alpha: 1.0,
     };
 }
 
@@ -446,6 +452,7 @@ impl PresetId {
                 bar_height: 84.0,
                 bar_alpha: 0.35,
                 bar_border: true,
+                bar_border_alpha: Some(0.08),
                 top_bar_band: Some([0.35, 64.0]),
                 top_bar_glass: Some(GlassSpec {
                     blur_px: 18.0,
@@ -463,6 +470,8 @@ impl PresetId {
                 cover_play_px: 90.0,
                 cover_play_bare: true,
                 progress_color: Some(Color32::WHITE),
+                progress_track_alpha: 0.20,
+                progress_alpha: 0.85,
                 sidebar: SidebarStyle::Glass,
                 sidebar_alpha: Some(0.35),
                 bg_saturation: 3.0,
@@ -473,7 +482,11 @@ impl PresetId {
                 title_bold: true,
                 heading_px: 26.0,
                 heading_weight: FontWeight::ExtraBold,
+                heading_tracking_em: -0.02,
+                strap_alpha: 0.6,
                 artist_px: 23.0,
+                artist_alpha: Some(0.70),
+                bar_byline_alpha: Some(0.70),
                 card_radius: 10,
                 thumb_radius: 10,
                 cover_radius: 12,
@@ -487,6 +500,9 @@ impl PresetId {
                     image_dim: 0.50,
                     hover_bg_alpha: 0.0,
                     play_style: CardPlayStyle::BareCenter,
+                    play_glyph_px: 24.0,
+                    shadow_rest: true,
+                    subtitle_alpha: 0.75,
                     ..CardLook::BASE
                 },
                 nav_item: NavItemLook {
@@ -827,9 +843,11 @@ pub struct ClassicPreset {
     pub title_align: TitleAlign,
     pub title_px: f32,
     pub title_bold: bool,
-    /// Home / shelf section heading size and weight (`ytm-rs` `preset.rs:1944`).
+    /// Home / shelf section heading size, weight, tracking, and strapline opacity (`ytm-rs` `preset.rs:1435,1944`).
     pub heading_px: f32,
     pub heading_weight: FontWeight,
+    pub heading_tracking_em: f32,
+    pub strap_alpha: f32,
     pub all_bold: bool,
     pub artist_px: f32,
     pub artist_alpha: Option<f32>,
@@ -989,6 +1007,8 @@ impl ClassicPreset {
             title_bold: false,
             heading_px: 24.0,
             heading_weight: FontWeight::Bold,
+            heading_tracking_em: 0.0,
+            strap_alpha: 1.0,
             all_bold: false,
             artist_px: 16.0,
             artist_alpha: None,
@@ -1677,11 +1697,7 @@ mod tests {
 
     #[test]
     fn clarity_2c1_new_fields_leave_sibling_presets_on_stock_defaults() {
-        for sib in [
-            PresetId::AppleMusicRefine,
-            PresetId::BetterYtm,
-            PresetId::Spicy,
-        ] {
+        for sib in [PresetId::AppleMusicRefine, PresetId::BetterYtm] {
             let s = sib.spec();
             assert_eq!(s.disc_secs, None, "{sib:?}");
             assert_eq!(s.disc_slide_secs, 0.0, "{sib:?}");
@@ -1754,5 +1770,67 @@ mod tests {
             Color32::from_rgb(0x33, 0x22, 0x11)
         );
         assert_eq!(accent_from_dwm(None, None), FLUENT_FALLBACK_ACCENT);
+    }
+
+    #[test]
+    fn spicy_2c3_tokens_match_spicy_json_and_leave_siblings_untouched() {
+        let spicy = PresetId::Spicy.spec();
+        assert_eq!(spicy.accent, AccentMode::Fixed(Color32::WHITE));
+        assert_eq!(spicy.bg_saturation, 3.0);
+        assert_eq!(spicy.page_dim, 0.65);
+        assert_eq!(spicy.np_dim, 0.65);
+        assert_eq!(spicy.crossfade_secs, 1.5);
+        assert_eq!(spicy.bar_alpha, 0.35);
+        assert!(spicy.bar_border);
+        assert_eq!(spicy.bar_border_alpha, Some(0.08));
+        assert_eq!(spicy.sidebar, SidebarStyle::Glass);
+        assert_eq!(spicy.sidebar_alpha, Some(0.35));
+        assert_eq!(spicy.top_bar_band, Some([0.35, 64.0]));
+        assert_eq!(
+            spicy.top_bar_glass,
+            Some(GlassSpec {
+                blur_px: 18.0,
+                saturate: 1.6,
+                contrast: 1.0,
+            })
+        );
+        assert_eq!(spicy.progress_color, Some(Color32::WHITE));
+        assert_eq!(spicy.progress_alpha, 0.85);
+        assert_eq!(spicy.progress_track_alpha, 0.20);
+        assert_eq!(spicy.bar_byline_alpha, Some(0.70));
+        assert_eq!(spicy.artist_alpha, Some(0.70));
+        assert_eq!(spicy.heading_px, 26.0);
+        assert_eq!(spicy.heading_weight, FontWeight::ExtraBold);
+        assert_eq!(spicy.heading_tracking_em, -0.02);
+        assert_eq!(spicy.strap_alpha, 0.6);
+        assert_eq!(spicy.card_radius, 10);
+        assert_eq!(spicy.thumb_radius, 10);
+        assert_eq!(spicy.cover_radius, 12);
+        assert_eq!(spicy.card_look.hover_scale, 1.03);
+        assert_eq!(spicy.card_look.hover_shadow, Some([6.0, 16.0, 0.30]));
+        assert_eq!(spicy.card_look.image_dim, 0.50);
+        assert_eq!(spicy.card_look.play_style, CardPlayStyle::BareCenter);
+        assert_eq!(spicy.card_look.play_glyph_px, 24.0);
+        assert!(spicy.card_look.shadow_rest);
+        assert_eq!(spicy.card_look.subtitle_alpha, 0.75);
+        assert!(spicy.cover_controls);
+        assert!(spicy.cover_progress);
+        assert_eq!(spicy.cover_buttons, [46.0, 0.0, 1.1]);
+        assert_eq!(spicy.cover_play_px, 90.0);
+        assert!(spicy.cover_play_bare);
+
+        for sib in [
+            PresetId::AppleMusicRefine,
+            PresetId::BetterYtm,
+            PresetId::Clarity,
+            PresetId::Fluent,
+        ] {
+            let s = sib.spec();
+            assert_eq!(s.heading_tracking_em, 0.0, "{sib:?}");
+            assert_eq!(s.strap_alpha, 1.0, "{sib:?}");
+            assert_eq!(s.card_look.play_glyph_px, 14.0, "{sib:?}");
+            assert!(!s.card_look.shadow_rest, "{sib:?}");
+            assert_eq!(s.card_look.subtitle_alpha, 1.0, "{sib:?}");
+        }
     }
 }

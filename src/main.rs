@@ -654,7 +654,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     tracing::warn!("D3D11 render failed: {err}");
                 }
 
-                let scroll_active = glide_active && !tab_changed;
+                let scroll_active = (glide_active || rt.app.has_active_scroll()) && !tab_changed;
                 let active_ui = scroll_active || rt.app.has_active_animation();
                 let shader_only = !active_ui && rt.app.is_shader_only_animating();
                 self.pacer.mode = if scroll_active {

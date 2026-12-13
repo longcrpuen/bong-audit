@@ -13,8 +13,8 @@ use crate::ui::classic::icons::{self, HeartAction};
 use crate::ui::classic::preset::CardPlayStyle;
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT};
 use crate::ui::classic::widgets::{
-    clickable_artist_label, concentric_outer, empty_box, format_compact_count, paint_artwork_thumb,
-    paint_artwork_thumb_at, paint_avatar, render_card_shelf, render_error_banner,
+    SmoothShelf, clickable_artist_label, concentric_outer, empty_box, format_compact_count,
+    paint_artwork_thumb, paint_artwork_thumb_at, paint_avatar, render_error_banner,
     render_shelf_header, render_skeleton_track_rows, render_skeleton_unified_search,
     render_track_context_menu_button, render_track_rows_slice, reset_vertical_scroll_state,
 };
@@ -559,7 +559,10 @@ fn render_artists_shelf(
     let card_w = 124.0_f32;
     let card_h = 184.0_f32;
     let gap = 12.0_f32;
-    render_card_shelf(ui, "search_artists_shelf", card_w, gap, reset_scroll, |ui| {
+    SmoothShelf::new("search_artists_shelf", theme)
+        .card_stride(card_w + gap)
+        .reset(reset_scroll)
+        .show(ui, |ui| {
         let since = arrive::group(ui, "search_artists_shelf_items");
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -659,7 +662,10 @@ fn render_playlists_shelf(
     let card_w = 142.0_f32;
     let card_h = 212.0_f32;
     let gap = 12.0_f32;
-    render_card_shelf(ui, "search_playlists_shelf", card_w, gap, reset_scroll, |ui| {
+    SmoothShelf::new("search_playlists_shelf", theme)
+        .card_stride(card_w + gap)
+        .reset(reset_scroll)
+        .show(ui, |ui| {
         let since = arrive::group(ui, "search_playlists_shelf_items");
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -713,14 +719,15 @@ fn render_playlists_shelf(
                                     } else {
                                         art_slot
                                     };
-                                    if h > 0.004 {
+                                    if card_look.shadow_rest || h > 0.004 {
                                         if let Some([dy, blur, alpha]) = card_look.hover_shadow {
+                                            let k = if card_look.shadow_rest { 1.0 } else { h };
                                             ui.painter().add(
                                                 egui::epaint::Shadow {
-                                                    offset: [0, (dy * h).round() as i8],
-                                                    blur: (blur * h).round().min(255.0) as u8,
+                                                    offset: [0, (dy * k).round() as i8],
+                                                    blur: (blur * k).round().min(255.0) as u8,
                                                     spread: 0,
-                                                    color: unorm_black(alpha * h),
+                                                    color: unorm_black(alpha * k),
                                                 }
                                                 .as_shape(art_rect, art_corner),
                                             );
@@ -785,7 +792,7 @@ fn render_playlists_shelf(
                                             egui::Label::new(
                                                 RichText::new(&pl.creator)
                                                     .font(theme.body_font(11.0))
-                                                    .color(theme.on_surface_variant),
+                                                    .color(theme.card_subtitle_color()),
                                             )
                                             .truncate()
                                             .selectable(false),

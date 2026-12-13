@@ -116,10 +116,15 @@ pub fn render_artist_view(
                                     .layout(Layout::top_down(Align::Min)),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.y = 3.0;
+                                    let strap_col = if theme.classic.strap_alpha < 0.999 {
+                                        theme.strap_color()
+                                    } else {
+                                        theme.primary
+                                    };
                                     ui.label(
                                         RichText::new("NGHỆ SĨ")
                                             .font(theme.mono(10.5))
-                                            .color(theme.primary),
+                                            .color(strap_col),
                                     );
                                     ui.add(
                                         egui::Label::new(

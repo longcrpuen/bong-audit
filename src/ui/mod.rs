@@ -79,6 +79,12 @@ impl UiShell {
         }
     }
 
+    pub fn has_active_scroll(&self) -> bool {
+        match self {
+            Self::Classic(c) => c.has_active_scroll(),
+        }
+    }
+
     pub fn take_tab_changed(&mut self) -> bool {
         match self {
             Self::Classic(c) => c.take_tab_changed(),

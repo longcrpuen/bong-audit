@@ -453,7 +453,38 @@ impl BongTheme {
     pub fn byline_color(&self) -> Color32 {
         self.classic
             .artist_alpha
-            .map_or(self.on_surface_variant, |a| self.on_surface.gamma_multiply(a))
+            .map_or(self.on_surface_variant, |a| unorm_tint(self.on_surface, a))
+    }
+
+    /// Eyebrow strapline color (`strap_alpha` over `on_surface` via strict UNORM).
+    pub fn strap_color(&self) -> Color32 {
+        if self.classic.strap_alpha >= 0.999 {
+            self.on_surface_variant
+        } else {
+            unorm_tint(self.on_surface, self.classic.strap_alpha)
+        }
+    }
+
+    /// Resting card subtitle color (`card_look.subtitle_alpha` over `on_surface` via strict UNORM).
+    pub fn card_subtitle_color(&self) -> Color32 {
+        if self.classic.card_look.subtitle_alpha >= 0.999 {
+            self.on_surface_variant
+        } else {
+            unorm_tint(self.on_surface, self.classic.card_look.subtitle_alpha)
+        }
+    }
+
+    /// Section heading `RichText` with preset `heading_font()` and `heading_tracking_em`.
+    pub fn heading_rich_text(&self, title: impl Into<String>) -> egui::RichText {
+        let mut rt = egui::RichText::new(title)
+            .font(self.heading_font())
+            .color(self.on_surface);
+        if self.classic.heading_tracking_em.abs() > 1e-4 {
+            rt = rt.extra_letter_spacing(
+                self.classic.heading_tracking_em * self.classic.heading_px,
+            );
+        }
+        rt
     }
 
     /// ytm-rs-ref has no monospace UI text: numeric readouts use the preset's own UI weight.
@@ -1440,6 +1471,47 @@ mod tests {
                         "-".to_string()
                     }
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn spicy_2c3_dark_and_light_wcag_aa_including_strap_subtitle_and_np_lerp() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = BongTheme::from_appearance(
+                &AppearanceConfig {
+                    preset: PresetId::Spicy,
+                    theme_mode: mode,
+                    ..Default::default()
+                },
+                Some(Color32::from_rgb(0xFF, 0xEE, 0x40)),
+                Color32::WHITE,
+                mode == ThemeMode::Light,
+            );
+            let bg = theme.surface;
+
+            let c_strap = wcag_contrast(blend_over(theme.strap_color(), bg), bg);
+            let c_sub = wcag_contrast(blend_over(theme.card_subtitle_color(), bg), bg);
+            let c_byline = wcag_contrast(blend_over(theme.byline_color(), bg), bg);
+            assert!(c_strap >= 4.5, "Spicy {mode:?} strap contrast {c_strap:.2} < 4.5");
+            assert!(c_sub >= 4.5, "Spicy {mode:?} subtitle contrast {c_sub:.2} < 4.5");
+            assert!(c_byline >= 4.5, "Spicy {mode:?} byline contrast {c_byline:.2} < 4.5");
+
+            let (ci_fill, _, ci_fg) = theme.chip(false);
+            assert!(wcag_contrast(ci_fg, blend_over(ci_fill, bg)) >= 4.5);
+            let (cs_fill, _, cs_fg) = theme.chip(true);
+            assert!(wcag_contrast(cs_fg, cs_fill) >= 4.5);
+            let (sb_fill, _, sb_fg) = theme.secondary_button();
+            assert!(wcag_contrast(sb_fg, blend_over(sb_fill, bg)) >= 4.5);
+            let (cta_fill, _, cta_fg) = theme.primary_cta();
+            assert!(wcag_contrast(cta_fg, cta_fill) >= 4.5);
+
+            if mode == ThemeMode::Light {
+                for t in [0.0_f32, 0.5, 1.0] {
+                    let lerped = theme.lerp_to_dark(t);
+                    assert!(wcag_contrast(lerped.on_surface, lerped.surface) >= 4.5);
+                    assert!(wcag_contrast(lerped.on_primary, lerped.primary) >= 4.5);
+                }
             }
         }
     }
