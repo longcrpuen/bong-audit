@@ -29,11 +29,20 @@ pub const MANUAL_SKIP_FADE_MS: u32 = 350;
 /// 4th-order Linkwitz-Riley (24 dB/oct) crossover frequency in Hz for `CrossfadeStyle::AutoDj`.
 pub const AUTO_DJ_CROSSOVER_HZ: f32 = 230.0;
 
-/// Near-silence threshold in dBFS (`-60.0 dBFS`) for incoming crossfade leading-silence trim.
-pub const LEADING_SILENCE_THRESHOLD_DBFS: f32 = -60.0;
+/// Minimum musical beat interval in milliseconds (~182 BPM) for Auto DJ kick-onset tracking.
+pub const AUTO_DJ_BEAT_MIN_MS: u32 = 330;
 
-/// Linear amplitude threshold corresponding to `-60.0 dBFS` (`10^(-60/20)`).
-pub const LEADING_SILENCE_THRESHOLD_LINEAR: f32 = 0.001;
+/// Maximum musical beat interval in milliseconds (~80 BPM) for Auto DJ kick-onset tracking.
+pub const AUTO_DJ_BEAT_MAX_MS: u32 = 750;
+
+/// Maximum phase-alignment entry hold in milliseconds (`0..=450 ms`) for Auto DJ Deck B entry.
+pub const AUTO_DJ_MAX_ALIGN_DELAY_MS: u32 = 450;
+
+/// Near-silence threshold in dBFS (`-45.0 dBFS`) for incoming crossfade leading-silence trim.
+pub const LEADING_SILENCE_THRESHOLD_DBFS: f32 = -45.0;
+
+/// Linear amplitude threshold corresponding to `-45.0 dBFS` (`10^(-45/20)`).
+pub const LEADING_SILENCE_THRESHOLD_LINEAR: f32 = 0.005_623_413_3;
 
 /// Maximum leading silence trimmed when arming an incoming track (2,500ms).
 pub const MAX_LEADING_SILENCE_TRIM_MS: u32 = 2_500;
@@ -225,6 +234,7 @@ pub struct AutoDjAdaptiveState {
     alpha: f32,
     clash_smooth: f32,
     center_smooth: f32,
+    beat_swap_center: Option<f32>,
 }
 
 impl AutoDjAdaptiveState {
@@ -235,6 +245,7 @@ impl AutoDjAdaptiveState {
             alpha,
             clash_smooth: 0.0,
             center_smooth: 0.5,
+            beat_swap_center: None,
         }
     }
 
@@ -242,6 +253,32 @@ impl AutoDjAdaptiveState {
     pub fn reset(&mut self) {
         self.clash_smooth = 0.0;
         self.center_smooth = 0.5;
+        self.beat_swap_center = None;
+    }
+
+    /// Seeds a predicted beat-grid midpoint center (`0.38..=0.62`) at Auto DJ crossfade start
+    /// before progress reaches the low-band swap window (zero discontinuity).
+    #[inline]
+    pub fn seed_beat_swap_center(&mut self, center_x: Option<f32>) {
+        if let Some(c) = center_x {
+            let clamped = c.clamp(0.38, 0.62);
+            self.beat_swap_center = Some(clamped);
+            self.center_smooth = clamped;
+        }
+    }
+
+    /// Locks/updates the bass-swap center onto a real-time kick onset near the midpoint when
+    /// both tracks exhibit strong bass clash (`center_smooth` slews smoothly for click-free audio).
+    #[inline]
+    pub fn notify_midpoint_kick(&mut self, x: f32) {
+        if self.clash_smooth >= 0.35 && (0.35..=0.62).contains(&x) {
+            let clamped = x.clamp(0.38, 0.62);
+            let (lo_start, _) = Self::low_band_window(self.clash_smooth, self.center_smooth);
+            self.beat_swap_center = Some(clamped);
+            if x < lo_start {
+                self.center_smooth = clamped;
+            }
+        }
     }
 
     #[inline]
@@ -280,7 +317,15 @@ impl AutoDjAdaptiveState {
         let clash_target = (b_out * b_in).clamp(0.0, 1.0);
         let balance = ((out_low_rms - in_low_rms) / (out_low_rms + in_low_rms + 1e-4))
             .clamp(-1.0, 1.0);
-        let center_target = 0.50 + 0.12 * clash_target * balance;
+        let center_target = if let Some(beat_c) = self.beat_swap_center {
+            if clash_target >= 0.25 || self.clash_smooth >= 0.25 {
+                beat_c
+            } else {
+                0.50 + 0.12 * clash_target * balance
+            }
+        } else {
+            0.50 + 0.12 * clash_target * balance
+        };
 
         self.clash_smooth += self.alpha * (clash_target - self.clash_smooth);
         self.center_smooth += self.alpha * (center_target - self.center_smooth);
@@ -298,6 +343,296 @@ impl AutoDjAdaptiveState {
             full,
             bass: smoothstep(u),
         }
+    }
+}
+
+/// Ultra-lightweight sidechain 1-pole (`~200 Hz`) low-band kick onset and beat-period tracker.
+/// Keeps the audio signal path strictly bypassed while tracking Deck A's last ~2.2 s of kicks.
+#[derive(Debug, Clone)]
+pub struct KickBeatTracker {
+    sample_rate: u32,
+    lp_alpha: f32,
+    lp_state: f32,
+    hop_frames: u32,
+    hop_count: u32,
+    hop_energy: f32,
+    fast_env: f32,
+    slow_env: f32,
+    prev_fast_env: f32,
+    total_frames: u64,
+    onsets: [u64; 8],
+    onset_head: usize,
+    onset_count: usize,
+}
+
+impl Default for KickBeatTracker {
+    fn default() -> Self {
+        Self::new(48_000)
+    }
+}
+
+impl KickBeatTracker {
+    const LP_CUTOFF_HZ: f64 = 200.0;
+    const MIN_KICK_RMS: f32 = 0.04;
+    const ONSET_CONTRAST: f32 = 1.45;
+    const REFRACTORY_MS: u64 = 260;
+    const HISTORY_MS: u64 = 2_200;
+
+    pub fn new(sample_rate: u32) -> Self {
+        let mut tracker = Self {
+            sample_rate: 0,
+            lp_alpha: 0.0,
+            lp_state: 0.0,
+            hop_frames: 48,
+            hop_count: 0,
+            hop_energy: 0.0,
+            fast_env: 0.0,
+            slow_env: 0.0,
+            prev_fast_env: 0.0,
+            total_frames: 0,
+            onsets: [0; 8],
+            onset_head: 0,
+            onset_count: 0,
+        };
+        tracker.configure_rate(sample_rate);
+        tracker
+    }
+
+    #[inline]
+    fn configure_rate(&mut self, sample_rate: u32) {
+        let rate = sample_rate.max(1);
+        if self.sample_rate != rate {
+            self.sample_rate = rate;
+            self.lp_alpha =
+                (1.0 - (-2.0 * std::f64::consts::PI * Self::LP_CUTOFF_HZ / f64::from(rate)).exp())
+                    as f32;
+            self.hop_frames = (rate / 1000).max(1);
+        }
+    }
+
+    /// Feeds one stereo frame into the sidechain low-band follower. Returns `true` when a kick
+    /// onset is detected on this frame.
+    #[inline]
+    pub fn process_frame(&mut self, pair: [f32; 2], sample_rate: u32) -> bool {
+        self.configure_rate(sample_rate);
+        let l = if pair[0].is_finite() { pair[0] } else { 0.0 };
+        let r = if pair[1].is_finite() { pair[1] } else { 0.0 };
+        let mono = 0.5 * (l + r);
+        self.lp_state += self.lp_alpha * (mono - self.lp_state);
+        if self.lp_state.abs() < 1e-20 {
+            self.lp_state = 0.0;
+        }
+        self.hop_energy += self.lp_state * self.lp_state;
+        self.hop_count += 1;
+        self.total_frames += 1;
+
+        if self.hop_count < self.hop_frames {
+            return false;
+        }
+
+        let rms = (self.hop_energy / self.hop_count as f32).max(0.0).sqrt();
+        self.hop_energy = 0.0;
+        self.hop_count = 0;
+
+        // 1 ms control-rate envelope followers: tau_fast = 8 ms, tau_slow = 260 ms.
+        const ALPHA_FAST: f32 = 0.117_503_1;
+        const ALPHA_SLOW: f32 = 0.003_838_8;
+        self.prev_fast_env = self.fast_env;
+        self.fast_env += ALPHA_FAST * (rms - self.fast_env);
+        self.slow_env += ALPHA_SLOW * (rms - self.slow_env);
+
+        let refractory_frames = (Self::REFRACTORY_MS * u64::from(self.sample_rate)) / 1000;
+        let last_onset = if self.onset_count > 0 {
+            Some(self.onsets[(self.onset_head + self.onsets.len() - 1) % self.onsets.len()])
+        } else {
+            None
+        };
+        let past_refractory = last_onset
+            .is_none_or(|prev| self.total_frames.saturating_sub(prev) >= refractory_frames);
+
+        if past_refractory
+            && self.fast_env >= Self::MIN_KICK_RMS
+            && self.fast_env > self.prev_fast_env
+            && self.fast_env > self.slow_env * Self::ONSET_CONTRAST
+        {
+            self.onsets[self.onset_head] = self.total_frames;
+            self.onset_head = (self.onset_head + 1) % self.onsets.len();
+            if self.onset_count < self.onsets.len() {
+                self.onset_count += 1;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Estimates `(last_onset_frame, beat_period_frames)` from recent onsets within `[330..=750 ms]`.
+    pub fn estimate_beat_grid(&self) -> Option<(u64, u64)> {
+        if self.onset_count < 2 || self.sample_rate == 0 {
+            return None;
+        }
+        let rate = u64::from(self.sample_rate);
+        let min_period = (u64::from(AUTO_DJ_BEAT_MIN_MS) * rate) / 1000;
+        let max_period = (u64::from(AUTO_DJ_BEAT_MAX_MS) * rate) / 1000;
+        let history_frames = (Self::HISTORY_MS * rate) / 1000;
+
+        let mut recent = [0u64; 8];
+        let mut recent_len = 0usize;
+        let oldest = (self.onset_head + self.onsets.len() - self.onset_count) % self.onsets.len();
+        for i in 0..self.onset_count {
+            let ts = self.onsets[(oldest + i) % self.onsets.len()];
+            if self.total_frames.saturating_sub(ts) <= history_frames {
+                recent[recent_len] = ts;
+                recent_len += 1;
+            }
+        }
+        if recent_len < 2 {
+            return None;
+        }
+
+        let last_onset = recent[recent_len - 1];
+        if self.total_frames.saturating_sub(last_onset) > max_period + max_period / 2 {
+            return None;
+        }
+
+        let mut dts = [0u64; 7];
+        let mut dt_len = 0usize;
+        for i in 1..recent_len {
+            let dt = recent[i].saturating_sub(recent[i - 1]);
+            if (min_period..=max_period).contains(&dt) {
+                dts[dt_len] = dt;
+                dt_len += 1;
+            } else if dt > max_period && dt <= max_period * 2 {
+                let half = dt / 2;
+                if (min_period..=max_period).contains(&half) {
+                    dts[dt_len] = half;
+                    dt_len += 1;
+                }
+            }
+        }
+        if dt_len == 0 {
+            return None;
+        }
+
+        dts[..dt_len].sort_unstable();
+        let period = dts[dt_len / 2];
+
+        if dt_len >= 2 {
+            let consistent = dts[..dt_len]
+                .iter()
+                .filter(|&&dt| dt.abs_diff(period) * 5 <= period)
+                .count();
+            if consistent * 2 < dt_len {
+                return None;
+            }
+        } else if self.total_frames.saturating_sub(last_onset) > period + period / 4 {
+            return None;
+        }
+
+        if self.total_frames.saturating_sub(last_onset) > period * 2 {
+            return None;
+        }
+        Some((last_onset, period))
+    }
+
+    /// Returns `(frames_until_next_beat, beat_period_frames)` if a confident rhythm is locked.
+    pub fn frames_until_next_beat(&self) -> Option<(u64, u64)> {
+        let (last_onset, period) = self.estimate_beat_grid()?;
+        let elapsed = self.total_frames.saturating_sub(last_onset);
+        let rem = elapsed % period;
+        let to_next = if rem == 0 { 0 } else { period - rem };
+        Some((to_next, period))
+    }
+}
+
+/// Scans up to `1_000 ms` of stereo PCM (post-silence-trim) for its first clear percussive
+/// low-band (`< 230 Hz`) kick onset. Returns `None` on ambient/flat/non-percussive signals.
+pub fn detect_first_kick_onset_in_pcm<F>(
+    sample_at: F,
+    avail_frames: usize,
+    sample_rate: u32,
+) -> Option<u64>
+where
+    F: Fn(usize) -> f32,
+{
+    let rate = sample_rate.max(1);
+    let hop_frames = (rate / 1000).max(1) as usize;
+    let min_hops = 150usize;
+    let max_hops = (avail_frames / hop_frames).min(1000);
+    if max_hops < min_hops {
+        return None;
+    }
+
+    let lp_alpha = (1.0
+        - (-2.0 * std::f64::consts::PI * KickBeatTracker::LP_CUTOFF_HZ / f64::from(rate)).exp())
+        as f32;
+    const ALPHA_FAST: f32 = 0.117_503_1;
+
+    let mut envs = [0.0_f32; 1000];
+    let mut lp_state = 0.0_f32;
+    let mut fast_env = 0.0_f32;
+    let mut peak_env = 0.0_f32;
+    let mut sum_env = 0.0_f32;
+
+    for (h, env_slot) in envs.iter_mut().take(max_hops).enumerate() {
+        let base = h * hop_frames;
+        let mut energy = 0.0_f32;
+        for f in 0..hop_frames {
+            let idx = (base + f) * 2;
+            let l = sample_at(idx);
+            let r = sample_at(idx + 1);
+            let mono = 0.5
+                * (if l.is_finite() { l } else { 0.0 } + if r.is_finite() { r } else { 0.0 });
+            lp_state += lp_alpha * (mono - lp_state);
+            energy += lp_state * lp_state;
+        }
+        let rms = (energy / hop_frames as f32).max(0.0).sqrt();
+        fast_env += ALPHA_FAST * (rms - fast_env);
+        *env_slot = fast_env;
+        if fast_env > peak_env {
+            peak_env = fast_env;
+        }
+        sum_env += fast_env;
+    }
+
+    let mean_env = sum_env / max_hops as f32;
+    // Reject quiet or flat/sustained ambient signals with low peak-to-mean modulation.
+    if peak_env < KickBeatTracker::MIN_KICK_RMS || peak_env < mean_env * 1.35 {
+        return None;
+    }
+
+    let onset_thresh = (mean_env * 1.25)
+        .max(peak_env * 0.45)
+        .max(KickBeatTracker::MIN_KICK_RMS);
+    for (h, &e) in envs.iter().take(max_hops).enumerate() {
+        if e >= onset_thresh {
+            return Some((h * hop_frames) as u64);
+        }
+    }
+    None
+}
+
+/// Computes Deck B entry delay in frames (`0..=min(max_align_frames, period_frames)`) so Deck B's
+/// first kick onset lands in phase with Deck A's next predicted kick beat.
+pub fn compute_kick_alignment_delay_frames(
+    next_a_frames: u64,
+    period_frames: u64,
+    first_b_frames: u64,
+    max_align_frames: u64,
+) -> u64 {
+    if period_frames == 0 || max_align_frames == 0 {
+        return 0;
+    }
+    let next_a = next_a_frames % period_frames;
+    let first_b = first_b_frames % period_frames;
+    let raw_delay = (next_a + period_frames - first_b) % period_frames;
+    if raw_delay <= max_align_frames {
+        raw_delay
+    } else if period_frames.saturating_sub(raw_delay) <= raw_delay.saturating_sub(max_align_frames)
+    {
+        // Already closer to the beat right now than waiting until the cap.
+        0
+    } else {
+        max_align_frames.min(period_frames)
     }
 }
 
@@ -674,6 +1009,8 @@ pub struct Voice {
     pub loudness: LoudnessMeter,
     lr4: Lr4Crossover,
     auto_dj_energy: AutoDjEnergy,
+    kick_tracker: KickBeatTracker,
+    last_frame_kick_onset: bool,
     last_fade_gains: FadeGains,
     last_output: [f32; 2],
     underrun_hold: [f32; 2],
@@ -704,6 +1041,8 @@ impl Voice {
             loudness: LoudnessMeter::new(48_000),
             lr4: Lr4Crossover::default(),
             auto_dj_energy: AutoDjEnergy::default(),
+            kick_tracker: KickBeatTracker::default(),
+            last_frame_kick_onset: false,
             last_fade_gains: FadeGains {
                 full: 1.0,
                 bass: 1.0,
@@ -748,8 +1087,29 @@ impl Voice {
         self.loudness.seed_from(&temp);
     }
 
+    /// Peeks buffered stereo PCM in `self.pcm_rx` (post-silence-trim) without consuming frames
+    /// and returns the frame offset of the first percussive low-band kick onset, if present.
+    pub fn detect_initial_kick_onset(&self, sample_rate: u32) -> Option<u64> {
+        let (head, tail) = self.pcm_rx.as_slices();
+        let avail_frames = (head.len() + tail.len()) / 2;
+        if avail_frames == 0 {
+            return None;
+        }
+        detect_first_kick_onset_in_pcm(
+            |idx| {
+                if idx < head.len() {
+                    head[idx]
+                } else {
+                    tail[idx - head.len()]
+                }
+            },
+            avail_frames,
+            sample_rate,
+        )
+    }
+
     /// Scans currently buffered stereo frames in `pcm_rx` and skips leading near-silence
-    /// (`< -60 dBFS`) using `2 ms` RMS window hysteresis + backward zero-crossing snap,
+    /// (`< -45 dBFS`) using `2 ms` RMS window hysteresis + backward zero-crossing snap,
     /// advancing `start_offset_frames` by the skipped count.
     /// Returns `(trimmed_frames_this_call, hit_non_silent_or_cap)`.
     pub fn trim_buffered_leading_silence(
@@ -998,6 +1358,7 @@ impl Voice {
         let rate = sample_rate.max(1);
         let recovery_frames = ((u64::from(rate) * u64::from(UNDERRUN_RECOVERY_MS)) / 1000).max(1) as u32;
 
+        self.last_frame_kick_onset = false;
         if self.pcm_rx.occupied_len() >= 2 {
             let mut pair = [0.0_f32; 2];
             self.pcm_rx.pop_slice(&mut pair);
@@ -1005,6 +1366,7 @@ impl Voice {
 
             self.loudness.ensure_sample_rate(rate);
             self.loudness.process_frame(pair);
+            self.last_frame_kick_onset = self.kick_tracker.process_frame(pair, rate);
 
             let gains = self.current_fade_gains_with_window(auto_dj_window);
             self.last_fade_gains = gains;
@@ -1187,6 +1549,16 @@ impl MixerTelemetry {
     }
 }
 
+/// Incoming voice held while Deck A stays at unity gain (either awaiting first PCM frames
+/// on Hold-Until-Ready or counting down a `0..=450 ms` Auto DJ kick-onset phase alignment hold).
+struct PendingCrossfade {
+    voice: Voice,
+    fade_frames: u64,
+    style: CrossfadeStyle,
+    align_delay_frames: u64,
+    align_computed: bool,
+}
+
 /// Lock-free multi-voice audio mixer executing on the `cpal` callback thread.
 pub struct MultiVoiceMixer {
     sample_rate: u32,
@@ -1195,6 +1567,7 @@ pub struct MultiVoiceMixer {
     cmd_rx: HeapCons<MixerCmd>,
     telemetry: Arc<MixerTelemetry>,
     voices: Vec<Voice>,
+    pending_crossfade: Option<PendingCrossfade>,
     limiter: Limiter,
     latest_generation_id: u64,
     pause_gain: f32,
@@ -1228,6 +1601,7 @@ impl MultiVoiceMixer {
             cmd_rx,
             telemetry,
             voices: Vec::with_capacity(4),
+            pending_crossfade: None,
             limiter: Limiter::new(rate),
             latest_generation_id: 0,
             pause_gain: 1.0,
@@ -1330,6 +1704,162 @@ impl MultiVoiceMixer {
             })
     }
 
+    /// Computes `(align_delay_frames, predicted_midpoint_swap_x)` for an incoming Auto DJ voice
+    /// by aligning its first percussive kick onset with the primary outgoing voice's beat grid.
+    fn compute_auto_dj_align_delay(
+        &self,
+        incoming: &Voice,
+        fade_frames: u64,
+    ) -> (u64, Option<f32>) {
+        let Some(outgoing) = self
+            .voices
+            .iter()
+            .filter(|v| {
+                v.generation_id != incoming.generation_id
+                    && !matches!(v.fade, VoiceFadeState::FadeOut { .. })
+                    && v.pre_delay_frames == 0
+                    && v.current_gain() > 1e-4
+            })
+            .max_by_key(|v| v.generation_id)
+        else {
+            return (0, None);
+        };
+
+        let Some((next_a, period)) = outgoing.kick_tracker.frames_until_next_beat() else {
+            return (0, None);
+        };
+        let Some(first_b) = incoming.detect_initial_kick_onset(self.sample_rate) else {
+            return (0, None);
+        };
+
+        let max_align = self.ms_to_frames(AUTO_DJ_MAX_ALIGN_DELAY_MS);
+        let mut delay = compute_kick_alignment_delay_frames(next_a, period, first_b, max_align);
+
+        // Never risk running Deck A dry during alignment hold if it is already near EOF.
+        if delay > 0 && outgoing.eof.load(Ordering::Relaxed) {
+            let remaining_a = (outgoing.pcm_rx.occupied_len() / 2) as u64;
+            if remaining_a <= delay + self.ms_to_frames(200) {
+                delay = 0;
+            }
+        }
+
+        // Compute the beat-grid kick closest to the midpoint of `fade_frames` for bass-swap centering.
+        let beat_center_x = if fade_frames > 0 && period > 0 {
+            let first_kick_in_fade = (next_a + period - (delay % period)) % period;
+            let target_mid = fade_frames / 2;
+            let k = target_mid.saturating_sub(first_kick_in_fade) / period;
+            let cand1 = first_kick_in_fade + k * period;
+            let cand2 = cand1 + period;
+            let best = if cand1.abs_diff(target_mid) <= cand2.abs_diff(target_mid) {
+                cand1
+            } else {
+                cand2
+            };
+            Some((best as f32 / fade_frames as f32).clamp(0.38, 0.62))
+        } else {
+            None
+        };
+
+        (delay, beat_center_x)
+    }
+
+    fn commit_auto_mix(
+        &mut self,
+        mut voice: Voice,
+        fade_frames: u64,
+        style: CrossfadeStyle,
+        beat_center_x: Option<f32>,
+    ) {
+        let declick_frames = self.ms_to_frames(MICRO_RAMP_MS).max(1);
+        if style == CrossfadeStyle::AutoDj {
+            self.auto_dj.reset();
+            self.auto_dj.seed_beat_swap_center(beat_center_x);
+        }
+        for v in &mut self.voices {
+            if v.generation_id != voice.generation_id {
+                // Accelerate any older already-fading tails so rapid skips/scrubs never pile up.
+                if matches!(v.fade, VoiceFadeState::FadeOut { .. }) {
+                    v.begin_fade_out_styled(declick_frames, CrossfadeStyle::Smooth);
+                } else {
+                    v.begin_fade_out_styled(fade_frames, style);
+                }
+            }
+        }
+        voice.begin_fade_in_styled(fade_frames, style);
+        self.voices.push(voice);
+    }
+
+    fn step_pending_crossfade(&mut self) {
+        let Some(mut pending) = self.pending_crossfade.take() else {
+            return;
+        };
+        if !self.has_audible_outgoing_for(pending.voice.generation_id) {
+            // Deck A finished or went silent; start incoming immediately with anti-click fade-in.
+            for v in &mut self.voices {
+                if v.generation_id != pending.voice.generation_id {
+                    v.begin_fade_out(0);
+                }
+            }
+            let anti_click = self.ms_to_frames(MICRO_RAMP_MS).max(1);
+            pending
+                .voice
+                .begin_fade_in_styled(anti_click, CrossfadeStyle::Smooth);
+            self.voices.push(pending.voice);
+            return;
+        }
+
+        let has_pcm =
+            pending.voice.pcm_rx.occupied_len() >= 2 || pending.voice.eof.load(Ordering::Acquire);
+        if !has_pcm {
+            // Hold-Until-Ready: keep Deck A at 100% unity gain until Deck B produces PCM.
+            self.pending_crossfade = Some(pending);
+            return;
+        }
+
+        if !pending.align_computed {
+            pending.align_computed = true;
+            if pending.style == CrossfadeStyle::AutoDj
+                && pending.fade_frames > self.ms_to_frames(MICRO_RAMP_MS)
+            {
+                let (delay, beat_center_x) =
+                    self.compute_auto_dj_align_delay(&pending.voice, pending.fade_frames);
+                if delay > 0 {
+                    pending.align_delay_frames = delay;
+                    self.pending_crossfade = Some(pending);
+                    return;
+                }
+                self.commit_auto_mix(
+                    pending.voice,
+                    pending.fade_frames,
+                    pending.style,
+                    beat_center_x,
+                );
+                return;
+            }
+        }
+
+        if pending.align_delay_frames > 0 {
+            pending.align_delay_frames -= 1;
+            self.pending_crossfade = Some(pending);
+            return;
+        }
+
+        let beat_center_x = if pending.style == CrossfadeStyle::AutoDj
+            && pending.fade_frames > self.ms_to_frames(MICRO_RAMP_MS)
+        {
+            self.compute_auto_dj_align_delay(&pending.voice, pending.fade_frames)
+                .1
+        } else {
+            None
+        };
+        self.commit_auto_mix(
+            pending.voice,
+            pending.fade_frames,
+            pending.style,
+            beat_center_x,
+        );
+    }
+
     pub fn drain_commands(&mut self) {
         while let Some(cmd) = self.cmd_rx.try_pop() {
             match cmd {
@@ -1340,6 +1870,7 @@ impl MultiVoiceMixer {
                     if voice.generation_id < self.latest_generation_id {
                         continue;
                     }
+                    self.pending_crossfade = None;
                     self.latest_generation_id = self.latest_generation_id.max(voice.generation_id);
                     if voice.sample_rate > 0 && voice.sample_rate != self.sample_rate {
                         self.voices.clear();
@@ -1354,6 +1885,13 @@ impl MultiVoiceMixer {
                     fade_out_ms,
                 } => {
                     self.latest_generation_id = self.latest_generation_id.max(keep_generation);
+                    if self
+                        .pending_crossfade
+                        .as_ref()
+                        .is_some_and(|p| p.voice.generation_id != keep_generation)
+                    {
+                        self.pending_crossfade = None;
+                    }
                     let fade_frames = self.ms_to_frames(fade_out_ms);
                     for v in &mut self.voices {
                         if v.generation_id != keep_generation {
@@ -1368,6 +1906,7 @@ impl MultiVoiceMixer {
                     if voice.generation_id < self.latest_generation_id {
                         continue;
                     }
+                    self.pending_crossfade = None;
                     self.latest_generation_id = self.latest_generation_id.max(voice.generation_id);
 
                     let rate_mismatch =
@@ -1418,6 +1957,7 @@ impl MultiVoiceMixer {
                     if voice.generation_id < self.latest_generation_id {
                         continue;
                     }
+                    self.pending_crossfade = None;
                     self.latest_generation_id = self.latest_generation_id.max(voice.generation_id);
 
                     let rate_mismatch =
@@ -1434,24 +1974,38 @@ impl MultiVoiceMixer {
                             }
                         }
                         voice.begin_fade_in(0);
+                        self.voices.push(*voice);
                     } else if self.has_audible_outgoing_for(voice.generation_id) {
                         let clamped_ms = crossfade_ms.clamp(MICRO_RAMP_MS, MAX_CROSSFADE_MS);
                         let fade_frames = self.ms_to_frames(clamped_ms).max(1);
-                        let declick_frames = self.ms_to_frames(MICRO_RAMP_MS).max(1);
-                        if style == CrossfadeStyle::AutoDj {
-                            self.auto_dj.reset();
-                        }
-                        for v in &mut self.voices {
-                            if v.generation_id != voice.generation_id {
-                                // Accelerate any older already-fading tails so rapid skips/scrubs never pile up.
-                                if matches!(v.fade, VoiceFadeState::FadeOut { .. }) {
-                                    v.begin_fade_out_styled(declick_frames, CrossfadeStyle::Smooth);
-                                } else {
-                                    v.begin_fade_out_styled(fade_frames, style);
-                                }
+                        let has_pcm = voice.pcm_rx.occupied_len() >= 2
+                            || voice.eof.load(Ordering::Acquire);
+                        if !has_pcm {
+                            // Hold-Until-Ready: keep Deck A at unity gain until Deck B has PCM.
+                            self.pending_crossfade = Some(PendingCrossfade {
+                                voice: *voice,
+                                fade_frames,
+                                style,
+                                align_delay_frames: 0,
+                                align_computed: false,
+                            });
+                        } else if style == CrossfadeStyle::AutoDj && clamped_ms > MICRO_RAMP_MS {
+                            let (align_delay, beat_center_x) =
+                                self.compute_auto_dj_align_delay(&voice, fade_frames);
+                            if align_delay > 0 {
+                                self.pending_crossfade = Some(PendingCrossfade {
+                                    voice: *voice,
+                                    fade_frames,
+                                    style,
+                                    align_delay_frames: align_delay,
+                                    align_computed: true,
+                                });
+                            } else {
+                                self.commit_auto_mix(*voice, fade_frames, style, beat_center_x);
                             }
+                        } else {
+                            self.commit_auto_mix(*voice, fade_frames, style, None);
                         }
-                        voice.begin_fade_in_styled(fade_frames, style);
                     } else {
                         for v in &mut self.voices {
                             if v.generation_id != voice.generation_id {
@@ -1460,9 +2014,8 @@ impl MultiVoiceMixer {
                         }
                         let anti_click_frames = self.ms_to_frames(MICRO_RAMP_MS).max(1);
                         voice.begin_fade_in_styled(anti_click_frames, CrossfadeStyle::Smooth);
+                        self.voices.push(*voice);
                     }
-
-                    self.voices.push(*voice);
                 }
                 MixerCmd::SetPaused(paused) => {
                     self.paused_target = paused;
@@ -1471,6 +2024,7 @@ impl MultiVoiceMixer {
                     self.target_volume = volume_to_gain(vol);
                 }
                 MixerCmd::StopAll { fade_out_ms } => {
+                    self.pending_crossfade = None;
                     let fade_frames = self.ms_to_frames(fade_out_ms);
                     for v in &mut self.voices {
                         v.begin_fade_out(fade_frames);
@@ -1512,6 +2066,10 @@ impl MultiVoiceMixer {
                 self.pause_gain = (self.pause_gain + self.pause_step).min(1.0);
             }
 
+            if self.pending_crossfade.is_some() {
+                self.step_pending_crossfade();
+            }
+
             let mut sum_l = 0.0_f32;
             let mut sum_r = 0.0_f32;
             let active_before = self.voices.len();
@@ -1519,6 +2077,7 @@ impl MultiVoiceMixer {
             let auto_dj_window = if active_before >= 2 {
                 let mut out_idx = None;
                 let mut in_idx = None;
+                let mut in_progress = 0.0_f32;
                 for (i, v) in self.voices.iter().enumerate() {
                     match v.fade {
                         VoiceFadeState::FadeOut {
@@ -1526,13 +2085,24 @@ impl MultiVoiceMixer {
                             ..
                         } => out_idx = Some(i),
                         VoiceFadeState::FadeIn {
+                            elapsed_frames,
+                            total_frames,
                             style: CrossfadeStyle::AutoDj,
-                            ..
-                        } => in_idx = Some(i),
+                        } => {
+                            in_idx = Some(i);
+                            if total_frames > 0 {
+                                in_progress = elapsed_frames as f32 / total_frames as f32;
+                            }
+                        }
                         _ => {}
                     }
                 }
                 out_idx.zip(in_idx).map(|(oi, ii)| {
+                    if self.voices[oi].last_frame_kick_onset
+                        || self.voices[ii].last_frame_kick_onset
+                    {
+                        self.auto_dj.notify_midpoint_kick(in_progress);
+                    }
                     self.auto_dj.step(
                         self.voices[oi].auto_dj_energy.low_rms(),
                         self.voices[oi].auto_dj_energy.full_rms(),
@@ -2404,7 +2974,7 @@ mod tests {
     fn leading_silence_trimmer_skips_sub_60dbfs_and_caps_at_max_trim() {
         let rate = 48_000u32;
 
-        // 1. 600 ms of -66 dBFS digital silence (0.0005 < 0.001) + 400 ms of -50 dBFS soft intro (0.0031 >= 0.001)
+        // 1. 600 ms of -66 dBFS digital silence (0.0005 < -45 dBFS) + 400 ms of -33 dBFS intro (>= -45 dBFS)
         let silent_frames = (rate as usize * 600) / 1000;
         let tone_frames = (rate as usize * 400) / 1000;
         let total_frames = silent_frames + tone_frames;
@@ -2417,7 +2987,7 @@ mod tests {
             pcm.push(-0.0005_f32);
         }
         for i in 0..tone_frames {
-            let s = ((TAU * 440.0 * ((i + 5) as f64)) / f64::from(rate)).sin() as f32 * 0.004;
+            let s = ((TAU * 440.0 * ((i + 5) as f64)) / f64::from(rate)).sin() as f32 * 0.025;
             pcm.push(s);
             pcm.push(s);
         }
@@ -2441,7 +3011,7 @@ mod tests {
         voice.pcm_rx.pop_slice(&mut first_pair);
         assert!(
             first_pair[0].abs() >= LEADING_SILENCE_THRESHOLD_LINEAR,
-            "first post-trim frame must be >= -60 dBFS, got {}",
+            "first post-trim frame must be >= -45 dBFS, got {}",
             first_pair[0]
         );
 
@@ -2803,5 +3373,313 @@ mod tests {
         assert!(f32::from_bits(telemetry.level_bits.load(Ordering::Relaxed)) > 0.0);
         mixer.pause_immediately();
         assert_eq!(f32::from_bits(telemetry.level_bits.load(Ordering::Relaxed)), 0.0);
+    }
+
+    fn make_kick_pcm(
+        sample_rate: u32,
+        duration_ms: usize,
+        period_ms: usize,
+        first_kick_ms: usize,
+        amp: f32,
+    ) -> Vec<f32> {
+        let total_frames = (sample_rate as usize * duration_ms) / 1000;
+        let period_frames = (sample_rate as usize * period_ms) / 1000;
+        let first_frames = (sample_rate as usize * first_kick_ms) / 1000;
+        let kick_len_frames = (sample_rate as usize * 70) / 1000;
+        let mut pcm = Vec::with_capacity(total_frames * 2);
+        for f in 0..total_frames {
+            let s = if f >= first_frames && period_frames > 0 {
+                let phase = (f - first_frames) % period_frames;
+                if phase < kick_len_frames {
+                    let t = phase as f64 / f64::from(sample_rate);
+                    let env = (-t * 35.0).exp() as f32;
+                    let tone = (TAU * 75.0 * t).sin() as f32;
+                    tone * env * amp
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            pcm.push(s);
+            pcm.push(s);
+        }
+        pcm
+    }
+
+    #[test]
+    fn hold_until_ready_keeps_deck_a_at_unity_until_deck_b_arrives_and_rapid_skip_cancels_cleanly() {
+        use ringbuf::traits::Observer;
+
+        let rate = 48_000u32;
+        let (mut cmd_tx, cmd_rx) = HeapRb::<MixerCmd>::new(32).split();
+        let telemetry = Arc::new(MixerTelemetry::new());
+        let mut mixer = MultiVoiceMixer::new(rate, cmd_rx, Arc::clone(&telemetry), 1.0);
+
+        // Deck A steady at 0.6.
+        let (mut prod_a, cons_a) = HeapRb::<f32>::new(rate as usize * 4 * 2 + 16).split();
+        prod_a.push_slice(&vec![0.6_f32; rate as usize * 4 * 2]);
+        let voice_a = Box::new(Voice::new(1, cons_a, Arc::new(AtomicBool::new(false)), 0, 4_000));
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::AddVoice {
+                    voice: voice_a,
+                    fade_in_ms: 0,
+                })
+                .is_ok()
+        );
+        let mut warm = vec![0.0_f32; (rate as usize * 50 / 1000) * 2];
+        mixer.process(&mut warm);
+
+        // 1. Push unprimed Deck B (0 PCM buffered, not EOF): Deck A must stay at 100% unity gain!
+        let (prod_b, cons_b) = HeapRb::<f32>::new(rate as usize * 3 * 2 + 16).split();
+        let voice_b = Box::new(Voice::new(2, cons_b, Arc::new(AtomicBool::new(false)), 0, 3_000));
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::AutoMixTo {
+                    voice: voice_b,
+                    crossfade_ms: 4_000,
+                    style: CrossfadeStyle::AutoDj,
+                    loudness_match: false,
+                })
+                .is_ok()
+        );
+
+        let mut wait_buf = vec![0.0_f32; (rate as usize * 250 / 1000) * 2];
+        mixer.process(&mut wait_buf);
+        for (i, frame) in wait_buf.as_chunks::<2>().0.iter().enumerate() {
+            assert!(
+                (frame[0] - 0.6).abs() < 1e-5,
+                "Deck A dipped while holding for unprimed Deck B at frame {i}: {}",
+                frame[0]
+            );
+        }
+        assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 1);
+        assert!(!telemetry.is_crossfading.load(Ordering::Relaxed));
+        assert_eq!(telemetry.active_generation.load(Ordering::Relaxed), 1);
+
+        // 2. Rapid skip while Deck B is still pending -> Deck B cancels & drops immediately,
+        //    Deck C enters with snappy RAPID_SKIP_CROSSFADE_MS (250 ms) cut.
+        let (mut prod_c, cons_c) = HeapRb::<f32>::new(rate as usize * 2 * 2 + 16).split();
+        prod_c.push_slice(&vec![0.5_f32; rate as usize * 2 * 2]);
+        let voice_c = Box::new(Voice::new(3, cons_c, Arc::new(AtomicBool::new(false)), 0, 2_000));
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::AutoMixTo {
+                    voice: voice_c,
+                    crossfade_ms: RAPID_SKIP_CROSSFADE_MS,
+                    style: CrossfadeStyle::Smooth,
+                    loudness_match: false,
+                })
+                .is_ok()
+        );
+        let mut quick_start = vec![0.0_f32; (rate as usize * 20 / 1000) * 2];
+        mixer.process(&mut quick_start);
+        assert!(
+            !prod_b.read_is_held(),
+            "superseded pending Deck B must drop immediately on rapid skip"
+        );
+        assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 2);
+        assert!(telemetry.is_crossfading.load(Ordering::Relaxed));
+        assert_eq!(telemetry.active_generation.load(Ordering::Relaxed), 3);
+
+        // Finish 250 ms rapid cut -> Deck A drops cleanly, Deck C plays steady at 0.5.
+        let mut quick_finish = vec![0.0_f32; (rate as usize * 260 / 1000) * 2];
+        mixer.process(&mut quick_finish);
+        assert!(!prod_a.read_is_held(), "Deck A must drop after 250 ms rapid skip cut");
+        assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 1);
+        assert!(!telemetry.is_crossfading.load(Ordering::Relaxed));
+        assert!((quick_finish[quick_finish.len() - 2] - 0.5).abs() < 1e-4);
+
+        // 3. Now push unprimed Deck D, hold Deck C at unity, then supply PCM -> immediate crossfade!
+        let (mut prod_d, cons_d) = HeapRb::<f32>::new(rate as usize * 2 * 2 + 16).split();
+        let voice_d = Box::new(Voice::new(4, cons_d, Arc::new(AtomicBool::new(false)), 0, 2_000));
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::AutoMixTo {
+                    voice: voice_d,
+                    crossfade_ms: 400,
+                    style: CrossfadeStyle::Smooth,
+                    loudness_match: false,
+                })
+                .is_ok()
+        );
+        let mut hold_c = vec![0.0_f32; (rate as usize * 150 / 1000) * 2];
+        mixer.process(&mut hold_c);
+        for frame in hold_c.as_chunks::<2>().0 {
+            assert!((frame[0] - 0.5).abs() < 1e-4);
+        }
+        assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 1);
+
+        // Deck D produces first PCM frames -> crossfade begins on the very next block!
+        prod_d.push_slice(&vec![0.5_f32; rate as usize * 2]);
+        let mut enter_d = vec![0.0_f32; (rate as usize * 30 / 1000) * 2];
+        mixer.process(&mut enter_d);
+        assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 2);
+        assert!(telemetry.is_crossfading.load(Ordering::Relaxed));
+        assert_eq!(telemetry.active_generation.load(Ordering::Relaxed), 4);
+        drop(prod_b);
+    }
+
+    #[test]
+    fn leading_silence_trim_skips_sub_45dbfs_and_respects_max_skip_bound() {
+        let rate = 48_000u32;
+        assert!((LEADING_SILENCE_THRESHOLD_DBFS - (-45.0)).abs() < 1e-6);
+        assert!(
+            (LEADING_SILENCE_THRESHOLD_LINEAR - 10.0_f32.powf(-45.0 / 20.0)).abs() < 1e-6,
+            "linear threshold must match -45 dBFS"
+        );
+
+        // 500 ms of -50 dBFS near-silence (0.0031 < -45 dBFS = 0.00562) + 300 ms of -30 dBFS tone (0.032).
+        let silent_frames = (rate as usize * 500) / 1000;
+        let tone_frames = (rate as usize * 300) / 1000;
+        let mut pcm = Vec::with_capacity((silent_frames + tone_frames) * 2);
+        for _ in 0..silent_frames {
+            pcm.push(0.0031_f32);
+            pcm.push(-0.0031_f32);
+        }
+        for i in 0..tone_frames {
+            let s = ((TAU * 440.0 * ((i + 5) as f64)) / f64::from(rate)).sin() as f32 * 0.032;
+            pcm.push(s);
+            pcm.push(s);
+        }
+        let trimmed = count_leading_silent_frames(&pcm, rate, MAX_LEADING_SILENCE_TRIM_MS);
+        assert_eq!(
+            trimmed, silent_frames,
+            "must trim -50 dBFS (< -45 dBFS) leading dead air"
+        );
+
+        // 4,000 ms of -48 dBFS quiet ambient hum caps strictly at MAX_LEADING_SILENCE_TRIM_MS (2,500 ms).
+        let ambient_frames = (rate as usize * 4_000) / 1000;
+        let max_trim_frames = (rate as usize * MAX_LEADING_SILENCE_TRIM_MS as usize) / 1000;
+        let quiet_ambient = vec![0.004_f32; ambient_frames * 2];
+        assert_eq!(
+            count_leading_silent_frames(&quiet_ambient, rate, MAX_LEADING_SILENCE_TRIM_MS),
+            max_trim_frames,
+            "quiet ambient track must never skip past 2.5s safety bound"
+        );
+    }
+
+    #[test]
+    fn auto_dj_kick_onset_phase_alignment_aligns_periodic_kicks_and_bypasses_ambient() {
+        let rate = 48_000u32;
+        let max_align_frames = (u64::from(AUTO_DJ_MAX_ALIGN_DELAY_MS) * u64::from(rate)) / 1000;
+
+        // 1. Direct phase math check: bounded strictly within 0..=min(450 ms, period).
+        let p500 = (500 * u64::from(rate)) / 1000;
+        let d_exact = compute_kick_alignment_delay_frames(
+            (300 * u64::from(rate)) / 1000,
+            p500,
+            (100 * u64::from(rate)) / 1000,
+            max_align_frames,
+        );
+        assert_eq!(d_exact, (200 * u64::from(rate)) / 1000);
+        let p650 = (650 * u64::from(rate)) / 1000;
+        for next_ms in (0..650).step_by(25) {
+            for b_ms in (0..650).step_by(50) {
+                let d = compute_kick_alignment_delay_frames(
+                    (next_ms * u64::from(rate)) / 1000,
+                    p650,
+                    (b_ms * u64::from(rate)) / 1000,
+                    max_align_frames,
+                );
+                assert!(d <= max_align_frames && d <= p650);
+            }
+        }
+
+        // 2. End-to-end periodic kick alignment:
+        //    Deck A: 120 BPM (500 ms period), kicks at 0, 500, 1000, 1500, 2000... ms.
+        //    Advance Deck A to 1,750 ms (next kick at 2,000 ms => ~250 ms away).
+        //    Deck B: 120 BPM (500 ms period), first kick right at 0 ms (post-silence-trim).
+        //    Mixer must hold Deck A at unity for ~250 ms (within 0..=450 ms), then enter Deck B on beat!
+        let (mut cmd_tx, cmd_rx) = HeapRb::<MixerCmd>::new(16).split();
+        let telemetry = Arc::new(MixerTelemetry::new());
+        let mut mixer = MultiVoiceMixer::new(rate, cmd_rx, Arc::clone(&telemetry), 1.0);
+
+        let pcm_a = make_kick_pcm(rate, 7_000, 500, 0, 0.75);
+        let (mut prod_a, cons_a) = HeapRb::<f32>::new(pcm_a.len() + 16).split();
+        prod_a.push_slice(&pcm_a);
+        let voice_a = Box::new(Voice::new(1, cons_a, Arc::new(AtomicBool::new(true)), 0, 7_000));
+        assert!(cmd_tx.try_push(MixerCmd::AddVoice { voice: voice_a, fade_in_ms: 0 }).is_ok());
+
+        let mut pre_a = vec![0.0_f32; (rate as usize * 1_750 / 1000) * 2];
+        mixer.process(&mut pre_a);
+        assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 1);
+
+        let pcm_b = make_kick_pcm(rate, 6_000, 500, 0, 0.75);
+        let (mut prod_b, cons_b) = HeapRb::<f32>::new(pcm_b.len() + 16).split();
+        prod_b.push_slice(&pcm_b);
+        let voice_b = Box::new(Voice::new(2, cons_b, Arc::new(AtomicBool::new(true)), 0, 6_000));
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::AutoMixTo {
+                    voice: voice_b,
+                    crossfade_ms: 4_500,
+                    style: CrossfadeStyle::AutoDj,
+                    loudness_match: false,
+                })
+                .is_ok()
+        );
+
+        // Step in 10 ms slices to measure exact alignment hold duration while Deck A plays at unity.
+        let mut hold_ms = 0u32;
+        let mut slice = vec![0.0_f32; (rate as usize * 10 / 1000) * 2];
+        while hold_ms < 500 {
+            mixer.process(&mut slice);
+            if telemetry.active_voice_count.load(Ordering::Relaxed) >= 2 {
+                break;
+            }
+            hold_ms += 10;
+        }
+        assert!(
+            (180..=320).contains(&hold_ms),
+            "expected ~250 ms kick alignment hold (0..=450 ms), got {hold_ms} ms"
+        );
+        assert!(telemetry.is_crossfading.load(Ordering::Relaxed));
+
+        // Process the full 4.5s weave and confirm finite click-free output.
+        let mut weave = vec![0.0_f32; (rate as usize * 4_600 / 1000) * 2];
+        mixer.process(&mut weave);
+        for f in weave.as_chunks::<2>().0 {
+            assert!(f[0].is_finite() && f[1].is_finite());
+        }
+        assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 1);
+        assert_eq!(telemetry.active_generation.load(Ordering::Relaxed), 2);
+
+        // 3. Ambient / flat signal fallback -> MUST start immediately with 0 ms delay!
+        let (mut cmd_tx2, cmd_rx2) = HeapRb::<MixerCmd>::new(16).split();
+        let telemetry2 = Arc::new(MixerTelemetry::new());
+        let mut mixer2 = MultiVoiceMixer::new(rate, cmd_rx2, Arc::clone(&telemetry2), 1.0);
+
+        // Deck A = percussive 120 BPM kicks, Deck B = flat ambient 80 Hz drone.
+        let (mut prod_a2, cons_a2) = HeapRb::<f32>::new(pcm_a.len() + 16).split();
+        prod_a2.push_slice(&pcm_a);
+        let voice_a2 = Box::new(Voice::new(1, cons_a2, Arc::new(AtomicBool::new(true)), 0, 7_000));
+        assert!(cmd_tx2.try_push(MixerCmd::AddVoice { voice: voice_a2, fade_in_ms: 0 }).is_ok());
+        mixer2.process(&mut pre_a);
+
+        let ambient_b = make_sine_voice(2, rate, rate as usize * 3, 80.0, 0.25);
+        assert!(
+            ambient_b.detect_initial_kick_onset(rate).is_none(),
+            "flat ambient drone must not trigger false kick onset"
+        );
+        assert!(
+            cmd_tx2
+                .try_push(MixerCmd::AutoMixTo {
+                    voice: ambient_b,
+                    crossfade_ms: 4_500,
+                    style: CrossfadeStyle::AutoDj,
+                    loudness_match: false,
+                })
+                .is_ok()
+        );
+        let mut first_block = vec![0.0_f32; 480 * 2];
+        mixer2.process(&mut first_block);
+        assert_eq!(
+            telemetry2.active_voice_count.load(Ordering::Relaxed),
+            2,
+            "ambient incoming track must start immediately with 0 ms alignment delay"
+        );
+        assert!(telemetry2.is_crossfading.load(Ordering::Relaxed));
     }
 }

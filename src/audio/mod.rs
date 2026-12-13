@@ -21,9 +21,9 @@ use crate::audio::decoder::{
     start_track_decoder_with_options,
 };
 use crate::audio::mixer::{
-    MAX_LEADING_SILENCE_TRIM_MS, MICRO_RAMP_MS, MixerCmd, MixerTelemetry, MultiVoiceMixer,
-    OUTRO_SILENCE_THRESHOLD_LINEAR, PAUSE_FADE_MS, RAPID_SKIP_CROSSFADE_MS, SEEK_CROSSFADE_MS,
-    Voice,
+    AUTO_DJ_MAX_ALIGN_DELAY_MS, MAX_LEADING_SILENCE_TRIM_MS, MICRO_RAMP_MS, MixerCmd,
+    MixerTelemetry, MultiVoiceMixer, OUTRO_SILENCE_THRESHOLD_LINEAR, PAUSE_FADE_MS,
+    RAPID_SKIP_CROSSFADE_MS, SEEK_CROSSFADE_MS, Voice,
 };
 use crate::audio::resampler::StereoResampler;
 use crate::db::Db;
@@ -33,6 +33,8 @@ use crate::sc_api::ScClient;
 
 const DEFAULT_CROSSFADE_MS: u32 = 3500;
 const MANUAL_SWITCH_MAX_CROSSFADE_MS: u32 = 1_500;
+/// Extended manual weave ceiling for `CrossfadeStyle::AutoDj` (Next / Prev / Queue click).
+const AUTO_DJ_MANUAL_MAX_CROSSFADE_MS: u32 = 5_500;
 /// Cap Auto-Mix overlap to `<= 40%` of track duration so short tracks never trigger prematurely.
 const SHORT_TRACK_MAX_CROSSFADE_PCT: u64 = 40;
 const AUDIO_HOST_STACK_BYTES: usize = 256 * 1024;
@@ -259,11 +261,27 @@ fn compute_automix_params(
                     loudness_match: false,
                 }
             } else {
-                AutoMixParams {
-                    crossfade_ms: user_crossfade_ms
-                        .clamp(MICRO_RAMP_MS, MANUAL_SWITCH_MAX_CROSSFADE_MS),
-                    style,
-                    loudness_match: false,
+                let manual_cap = match style {
+                    CrossfadeStyle::AutoDj => AUTO_DJ_MANUAL_MAX_CROSSFADE_MS,
+                    CrossfadeStyle::Smooth | CrossfadeStyle::Linear => {
+                        MANUAL_SWITCH_MAX_CROSSFADE_MS
+                    }
+                };
+                let max_for_track = max_crossfade_for_track_duration(track_duration_ms);
+                let ceiling = manual_cap.min(max_for_track);
+                if ceiling == 0 {
+                    AutoMixParams {
+                        crossfade_ms: 0,
+                        style: CrossfadeStyle::Smooth,
+                        loudness_match: false,
+                    }
+                } else {
+                    let min_floor = MICRO_RAMP_MS.min(ceiling);
+                    AutoMixParams {
+                        crossfade_ms: user_crossfade_ms.clamp(min_floor, ceiling),
+                        style,
+                        loudness_match: false,
+                    }
                 }
             }
         }
@@ -450,6 +468,8 @@ struct EngineMutableState {
     related_fetch: Option<RelatedFetchState>,
     transition_gate: TransitionGate,
     last_switch_at: Option<Instant>,
+    /// End time of an active manual crossfade so a second skip mid-weave triggers rapid-skip cut.
+    manual_crossfade_until: Option<Instant>,
     outro_silence_started_at: Option<Instant>,
     logged_playback_mem_gen: u64,
     host_active_reported: bool,
@@ -466,6 +486,24 @@ impl EngineMutableState {
     /// in-flight target index without prematurely moving the visible queue highlight.
     fn nav_queue_index(&self) -> Option<usize> {
         self.pending_queue_index.or(self.snapshot.queue_index)
+    }
+
+    /// Records a manual switch timestamp and returns `true` when rapid-skip protection should
+    /// cut quickly (within rapid window, superseded pending load, or active manual crossfade).
+    fn detect_and_mark_manual_switch(
+        &mut self,
+        telemetry_crossfading: bool,
+        had_pending_load: bool,
+    ) -> bool {
+        let now = Instant::now();
+        let within_window = self
+            .last_switch_at
+            .is_some_and(|t| now.saturating_duration_since(t) < RAPID_SKIP_WINDOW);
+        let active_manual_xfade = self
+            .manual_crossfade_until
+            .is_some_and(|until| now < until && (telemetry_crossfading || self.snapshot.is_crossfading));
+        self.last_switch_at = Some(now);
+        within_window || had_pending_load || active_manual_xfade
     }
 
     /// `Some(track)` while the Player Bar shows a startup-restored track that never started playback
@@ -730,6 +768,7 @@ impl AudioEngine {
                 related_fetch: None,
                 transition_gate: TransitionGate::Idle,
                 last_switch_at: None,
+                manual_crossfade_until: None,
                 outro_silence_started_at: None,
                 logged_playback_mem_gen: 0,
                 host_active_reported: false,
@@ -864,7 +903,7 @@ impl AudioEngine {
                                 &inner,
                                 index,
                                 false,
-                                Some(claimed.new_gen),
+                                Some((claimed.new_gen, claimed.is_rapid_skip)),
                             ) {
                                 return;
                             }
@@ -949,14 +988,16 @@ impl AudioEngine {
             }
         };
 
-        if let Some(prev_pending) = st.pending_load.take() {
+        let had_pending = if let Some(prev_pending) = st.pending_load.take() {
             prev_pending.cancel.cancel();
-        }
-        let now = Instant::now();
-        let is_rapid_skip = st
-            .last_switch_at
-            .is_some_and(|t| now.saturating_duration_since(t) < RAPID_SKIP_WINDOW);
-        st.last_switch_at = Some(now);
+            true
+        } else {
+            false
+        };
+        let is_rapid_skip = st.detect_and_mark_manual_switch(
+            self.inner.telemetry.is_crossfading.load(Ordering::Relaxed),
+            had_pending,
+        );
 
         let new_gen = st.next_generation_id();
         let cancel = CancellationToken::new();
@@ -1589,9 +1630,12 @@ impl AudioEngine {
                 st.cancel_prefetch();
             }
 
-            if let Some(prev_pending) = st.pending_load.take() {
+            let had_pending = if let Some(prev_pending) = st.pending_load.take() {
                 prev_pending.cancel.cancel();
-            }
+                true
+            } else {
+                false
+            };
 
             if st
                 .active_session
@@ -1601,14 +1645,13 @@ impl AudioEngine {
                 st.active_session = None;
             }
 
-            let is_rapid_skip = if !is_seek {
-                let now = Instant::now();
-                let rapid = st
-                    .last_switch_at
-                    .is_some_and(|t| now.saturating_duration_since(t) < RAPID_SKIP_WINDOW);
-                st.last_switch_at = Some(now);
-                rapid
+            let is_rapid_skip = if kind == TransitionKind::ManualSwitch {
+                st.detect_and_mark_manual_switch(
+                    self.inner.telemetry.is_crossfading.load(Ordering::Relaxed),
+                    had_pending,
+                )
             } else {
+                st.manual_crossfade_until = None;
                 false
             };
 
@@ -1769,16 +1812,35 @@ impl AudioEngine {
             .with_sample_rate(target_rate),
         );
 
-        let should_trim_crossfade = kind == TransitionKind::AutoAdvance
-            && seek_ms == 0
-            && self.inner.state.lock().is_ok_and(|st| {
-                st.snapshot.crossfade_ms > 0 && st.active_load.is_some()
-            });
-        if should_trim_crossfade {
+        let trim_post_silence_ms = if seek_ms == 0 && !is_rapid_skip {
+            self.inner.state.lock().ok().and_then(|st| {
+                if st.snapshot.crossfade_ms == 0 || st.active_load.is_none() {
+                    return None;
+                }
+                match kind {
+                    TransitionKind::AutoAdvance => {
+                        if st.snapshot.crossfade_style == CrossfadeStyle::AutoDj {
+                            Some(180u32)
+                        } else {
+                            Some(40u32)
+                        }
+                    }
+                    TransitionKind::ManualSwitch
+                        if st.snapshot.crossfade_style == CrossfadeStyle::AutoDj =>
+                    {
+                        Some(180u32)
+                    }
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(min_post_ms) = trim_post_silence_ms {
             prepare_incoming_voice_post_silence(
                 &mut voice,
                 target_rate,
-                40,
+                min_post_ms,
                 1200,
                 &cancel,
             )
@@ -1842,6 +1904,25 @@ impl AudioEngine {
             }
             if active_now && prev.is_some() && params.crossfade_ms > 0 {
                 st.snapshot.is_crossfading = true;
+                if kind == TransitionKind::ManualSwitch {
+                    let align_extra = if params.style == CrossfadeStyle::AutoDj
+                        && params.crossfade_ms > MICRO_RAMP_MS
+                    {
+                        AUTO_DJ_MAX_ALIGN_DELAY_MS
+                    } else {
+                        0
+                    };
+                    st.manual_crossfade_until = Some(
+                        Instant::now()
+                            + Duration::from_millis(
+                                u64::from(params.crossfade_ms) + u64::from(align_extra),
+                            ),
+                    );
+                } else {
+                    st.manual_crossfade_until = None;
+                }
+            } else {
+                st.manual_crossfade_until = None;
             }
             (prev, active_now, params)
         };
@@ -1863,11 +1944,18 @@ impl AudioEngine {
         }
 
         if let Some(prev) = prev_active {
+            let align_headroom = if params.style == CrossfadeStyle::AutoDj
+                && params.crossfade_ms > MICRO_RAMP_MS
+            {
+                AUTO_DJ_MAX_ALIGN_DELAY_MS
+            } else {
+                0
+            };
             cancel_outgoing_after_fade(
                 &self.inner.rt,
                 self.inner.monitor_cancel.clone(),
                 prev.cancel,
-                params.crossfade_ms,
+                params.crossfade_ms.saturating_add(align_headroom),
                 !unpause_mixer,
             );
         }
@@ -2471,7 +2559,7 @@ fn try_trigger_prefetched_transition(
     inner: &Arc<EngineInner>,
     target_idx: usize,
     is_auto_advance: bool,
-    claimed_gen: Option<u64>,
+    claimed: Option<(u64, bool)>,
 ) -> bool {
     struct ArmedHandoff {
         track: Track,
@@ -2486,7 +2574,7 @@ fn try_trigger_prefetched_transition(
         let Ok(mut st) = inner.state.lock() else {
             return false;
         };
-        if let Some(expected_gen) = claimed_gen {
+        if let Some((expected_gen, _)) = claimed {
             if st.snapshot.generation_id != expected_gen {
                 return false;
             }
@@ -2529,28 +2617,32 @@ fn try_trigger_prefetched_transition(
         st.prefetched_next = None;
         st.snapshot.next_ready = false;
 
-        if let Some(pending) = st.pending_load.take() {
+        let had_pending = if let Some(pending) = st.pending_load.take() {
             pending.cancel.cancel();
-        }
+            true
+        } else {
+            false
+        };
         st.transition_gate = TransitionGate::Idle;
         st.outro_silence_started_at = None;
 
         let is_rapid_skip = if !is_auto_advance {
-            if claimed_gen.is_some() {
-                false
+            if let Some((_, claimed_rapid)) = claimed {
+                claimed_rapid
             } else {
-                let now = Instant::now();
-                let rapid = st
-                    .last_switch_at
-                    .is_some_and(|t| now.saturating_duration_since(t) < RAPID_SKIP_WINDOW);
-                st.last_switch_at = Some(now);
-                rapid
+                st.detect_and_mark_manual_switch(
+                    inner.telemetry.is_crossfading.load(Ordering::Relaxed),
+                    had_pending,
+                )
             }
         } else {
+            st.manual_crossfade_until = None;
             false
         };
 
-        let new_gen = claimed_gen.unwrap_or_else(|| st.next_generation_id());
+        let new_gen = claimed
+            .map(|(g, _)| g)
+            .unwrap_or_else(|| st.next_generation_id());
         voice.generation_id = new_gen;
 
         let prev_cancel = st.active_load.take().map(|l| l.cancel);
@@ -2585,7 +2677,9 @@ fn try_trigger_prefetched_transition(
         } else {
             inner.current_sample_rate()
         };
-        if is_auto_advance && params.crossfade_ms > MICRO_RAMP_MS {
+        let should_trim_silence = params.crossfade_ms > MICRO_RAMP_MS
+            && (is_auto_advance || (!is_rapid_skip && params.style == CrossfadeStyle::AutoDj));
+        if should_trim_silence {
             voice.skip_leading_silence(voice_rate, MAX_LEADING_SILENCE_TRIM_MS);
         }
         let start_pos_ms = (voice.start_offset_frames * 1000) / u64::from(voice_rate.max(1));
@@ -2605,7 +2699,28 @@ fn try_trigger_prefetched_transition(
             st.host_active_reported = true;
             if prev_cancel.is_some() && params.crossfade_ms > 0 {
                 st.snapshot.is_crossfading = true;
+                if !is_auto_advance {
+                    let align_extra = if params.style == CrossfadeStyle::AutoDj
+                        && params.crossfade_ms > MICRO_RAMP_MS
+                    {
+                        AUTO_DJ_MAX_ALIGN_DELAY_MS
+                    } else {
+                        0
+                    };
+                    st.manual_crossfade_until = Some(
+                        Instant::now()
+                            + Duration::from_millis(
+                                u64::from(params.crossfade_ms) + u64::from(align_extra),
+                            ),
+                    );
+                } else {
+                    st.manual_crossfade_until = None;
+                }
+            } else {
+                st.manual_crossfade_until = None;
             }
+        } else {
+            st.manual_crossfade_until = None;
         }
 
         ArmedHandoff {
@@ -2635,11 +2750,18 @@ fn try_trigger_prefetched_transition(
     }
 
     if let Some(prev_cancel) = handoff.prev_cancel {
+        let align_headroom = if handoff.params.style == CrossfadeStyle::AutoDj
+            && handoff.params.crossfade_ms > MICRO_RAMP_MS
+        {
+            AUTO_DJ_MAX_ALIGN_DELAY_MS
+        } else {
+            0
+        };
         cancel_outgoing_after_fade(
             &inner.rt,
             inner.monitor_cancel.clone(),
             prev_cancel,
-            handoff.params.crossfade_ms,
+            handoff.params.crossfade_ms.saturating_add(align_headroom),
             !handoff.ensure_stream,
         );
     }
@@ -4127,17 +4249,33 @@ mod tests {
             );
             assert_eq!(p_asym.crossfade_ms, 4_000, "asymmetric short incoming caps at 40%");
 
-            // ManualSwitch (Next / Prev / Click / Prev restart to 00:00) preserves 1_500ms cap.
+            // ManualSwitch (Next / Prev / Click / Prev restart to 00:00):
+            // Smooth & Linear stay capped at MANUAL_SWITCH_MAX_CROSSFADE_MS (1_500ms);
+            // AutoDj uses extended AUTO_DJ_MANUAL_MAX_CROSSFADE_MS (5_500ms).
             assert_eq!(MANUAL_SWITCH_MAX_CROSSFADE_MS, 1_500);
-            for (user_ms, expected_ms) in [
-                (500, 500),
-                (800, 800),
-                (1_500, 1_500),
-                (3_500, MANUAL_SWITCH_MAX_CROSSFADE_MS),
-                (9_000, MANUAL_SWITCH_MAX_CROSSFADE_MS),
-                (12_000, MANUAL_SWITCH_MAX_CROSSFADE_MS),
-                (20_000, MANUAL_SWITCH_MAX_CROSSFADE_MS),
-            ] {
+            assert_eq!(AUTO_DJ_MANUAL_MAX_CROSSFADE_MS, 5_500);
+            let manual_cases: &[(u32, u32)] = match style {
+                CrossfadeStyle::AutoDj => &[
+                    (500, 500),
+                    (800, 800),
+                    (1_500, 1_500),
+                    (3_500, 3_500),
+                    (5_500, AUTO_DJ_MANUAL_MAX_CROSSFADE_MS),
+                    (9_000, AUTO_DJ_MANUAL_MAX_CROSSFADE_MS),
+                    (12_000, AUTO_DJ_MANUAL_MAX_CROSSFADE_MS),
+                    (20_000, AUTO_DJ_MANUAL_MAX_CROSSFADE_MS),
+                ],
+                CrossfadeStyle::Smooth | CrossfadeStyle::Linear => &[
+                    (500, 500),
+                    (800, 800),
+                    (1_500, 1_500),
+                    (3_500, MANUAL_SWITCH_MAX_CROSSFADE_MS),
+                    (9_000, MANUAL_SWITCH_MAX_CROSSFADE_MS),
+                    (12_000, MANUAL_SWITCH_MAX_CROSSFADE_MS),
+                    (20_000, MANUAL_SWITCH_MAX_CROSSFADE_MS),
+                ],
+            };
+            for &(user_ms, expected_ms) in manual_cases {
                 let p = compute_automix_params(
                     TransitionKind::ManualSwitch,
                     false,
@@ -4147,11 +4285,28 @@ mod tests {
                 );
                 assert_eq!(
                     p.crossfade_ms, expected_ms,
-                    "ManualSwitch with user_ms={user_ms} must resolve to {expected_ms}ms"
+                    "ManualSwitch ({style:?}) with user_ms={user_ms} must resolve to {expected_ms}ms"
                 );
                 assert_eq!(p.style, style, "ManualSwitch must honor {style:?}");
                 assert!(!p.loudness_match);
             }
+
+            // ManualSwitch also respects <= 40% short-track duration cap.
+            let p_manual_short = compute_automix_params(
+                TransitionKind::ManualSwitch,
+                false,
+                9_000,
+                style,
+                10_000,
+            );
+            let expected_short = match style {
+                CrossfadeStyle::AutoDj => 4_000,
+                CrossfadeStyle::Smooth | CrossfadeStyle::Linear => 1_500,
+            };
+            assert_eq!(
+                p_manual_short.crossfade_ms, expected_short,
+                "ManualSwitch ({style:?}) on 10s track must respect 40% cap"
+            );
         }
 
         // 3. Rapid consecutive skip (< 600ms) -> snappy 250ms Smooth (never expanding shorter user setting)
@@ -5940,6 +6095,192 @@ mod tests {
             assert!(
                 auto_advanced_trimmed,
                 "AutoAdvance crossfade should trim < -60 dBFS leading silence"
+            );
+        });
+    }
+
+    #[test]
+    fn manual_auto_dj_switch_trims_leading_silence_extends_weave_and_rapid_cuts_mid_weave() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            // Track 1: 12s tone; Track 2: 450ms leading silence + 12s tone; Track 3: 12s tone.
+            let wav1 = Arc::new(make_test_wav_48k(0, 48_000 * 12, 330.0));
+            let wav2 = Arc::new(make_test_wav_48k(48 * 450, 48_000 * 12, 550.0));
+            let wav3 = Arc::new(make_test_wav_48k(0, 48_000 * 12, 660.0));
+            let srv_cancel = CancellationToken::new();
+            let srv_cancel_bg = srv_cancel.clone();
+
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else { break };
+                    let wav1 = Arc::clone(&wav1);
+                    let wav2 = Arc::clone(&wav2);
+                    let wav3 = Arc::clone(&wav3);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if let Some(rest) = path.strip_prefix("/api/t_") {
+                                let id_str = rest.split('?').next().unwrap_or("1");
+                                let body =
+                                    format!(r#"{{"url":"http://{addr}/media/{id_str}.wav"}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if let Some(rest) = path.strip_prefix("/media/") {
+                                let payload = if rest.starts_with("2.") {
+                                    &wav2
+                                } else if rest.starts_with("3.") {
+                                    &wav3
+                                } else {
+                                    &wav1
+                                };
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                                    payload.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(payload).await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed client_id");
+            let sc = ScClient::new(db.clone()).expect("sc");
+            let engine = AudioEngine::new_headless_for_test(sc, db, rt.handle().clone(), 48_000);
+            engine.set_crossfade_ms(4_500);
+            engine.set_crossfade_style(CrossfadeStyle::AutoDj);
+
+            let make_track = |id: u64, duration_ms: u64| Track {
+                id,
+                title: format!("AutoDJ {id}"),
+                artist: "Bông".into(),
+                duration_ms,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: format!("https://soundcloud.com/bong/adj-{id}"),
+                transcodings: vec![Transcoding {
+                    url: format!("http://{addr}/api/t_{id}"),
+                    protocol: StreamProtocol::Progressive,
+                    mime_type: "audio/wav".into(),
+                    quality: "sq".into(),
+                    snipped: false,
+                    preset: None,
+                }],
+            };
+
+            engine.set_queue_and_play(
+                vec![
+                    make_track(1, 12_000),
+                    make_track(2, 12_450),
+                    make_track(3, 12_000),
+                ],
+                0,
+            );
+            let mut t1_ready = false;
+            for _ in 0..80 {
+                let s = engine.snapshot();
+                if !s.is_buffering
+                    && s.active_voices == 1
+                    && s.active_track.as_ref().map(|t| t.id) == Some(1)
+                {
+                    t1_ready = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(t1_ready, "Track 1 did not start");
+
+            // Wait past RAPID_SKIP_WINDOW (600 ms) so manual Next triggers full Auto DJ weave.
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            engine.next();
+
+            let mut entered_t2 = None;
+            for _ in 0..100 {
+                let s = engine.snapshot();
+                if !s.is_buffering
+                    && s.active_track.as_ref().map(|t| t.id) == Some(2)
+                    && s.is_crossfading
+                    && s.active_voices >= 2
+                {
+                    entered_t2 = Some(s.position_ms);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let pos_t2 = entered_t2.expect("Manual Auto DJ Next must enter simultaneous weave");
+            assert!(
+                pos_t2 >= 350,
+                "Manual Auto DJ switch must trim leading silence (expected >= 350ms, got {pos_t2}ms)"
+            );
+
+            // Sleep 1,700 ms (> old 1,500 ms manual cap!) -> must STILL be weaving (4,500 ms window)!
+            tokio::time::sleep(Duration::from_millis(1_700)).await;
+            let mid_weave = engine.snapshot();
+            assert!(
+                mid_weave.is_crossfading && mid_weave.active_voices >= 2,
+                "Auto DJ manual weave must stay overlapping past old 1,500 ms cap"
+            );
+
+            // Trigger another manual Next mid-weave (well past 600 ms!) -> rapid-skip protection
+            // must cut cleanly in <= ~250 ms instead of starting another 4.5s weave!
+            engine.next();
+            let mut switched_t3 = false;
+            for _ in 0..100 {
+                let s = engine.snapshot();
+                if !s.is_buffering && s.active_track.as_ref().map(|t| t.id) == Some(3) {
+                    switched_t3 = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(switched_t3, "mid-weave manual Next must switch to Track 3");
+
+            // Rapid-skip cut (250 ms) must settle quickly in audio time (<< 4,500 ms weave)!
+            let mut settled_t3 = None;
+            for _ in 0..80 {
+                let s = engine.snapshot();
+                if s.active_track.as_ref().map(|t| t.id) == Some(3)
+                    && s.active_voices == 1
+                    && !s.is_crossfading
+                {
+                    settled_t3 = Some(s.position_ms);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            srv_cancel.cancel();
+            let settled_pos_ms = settled_t3
+                .expect("mid-weave rapid-skip cut must settle quickly, not run a 4.5s weave");
+            assert!(
+                settled_pos_ms < 1_000,
+                "mid-weave rapid-skip cut must settle around 250 ms (got {settled_pos_ms} ms)"
             );
         });
     }
