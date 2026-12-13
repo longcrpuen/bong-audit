@@ -197,12 +197,56 @@ fn select_pace_mode(
     }
 }
 
+/// Wakeup classification for direct user input events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectInputKind {
+    /// Discrete transition (click, key, IME, resize, focus, DPI change, touch start/end):
+    /// always wakes immediately (0 ms delay).
+    Discrete,
+    /// Pointer or window motion: wakes immediately from Seekbar/Shader/Paused, paced at Ui thereafter.
+    Move,
+    /// Wheel scroll: promotes to Scroll; wakes immediately from Seekbar/Shader/Paused, paced at Scroll thereafter.
+    Wheel,
+}
+
+impl DirectInputKind {
+    fn from_window_event(event: &WindowEvent) -> Option<Self> {
+        match event {
+            WindowEvent::MouseInput { .. }
+            | WindowEvent::KeyboardInput { .. }
+            | WindowEvent::Ime(_)
+            | WindowEvent::Resized(_)
+            | WindowEvent::Focused(_)
+            | WindowEvent::ScaleFactorChanged { .. } => Some(Self::Discrete),
+            WindowEvent::Touch(touch) => match touch.phase {
+                winit::event::TouchPhase::Started
+                | winit::event::TouchPhase::Ended
+                | winit::event::TouchPhase::Cancelled => Some(Self::Discrete),
+                winit::event::TouchPhase::Moved => Some(Self::Move),
+            },
+            WindowEvent::CursorMoved { .. } | WindowEvent::Moved(_) => Some(Self::Move),
+            WindowEvent::MouseWheel { .. } => Some(Self::Wheel),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputRedraw {
+    /// Bypass any remaining Seekbar/Shader/Ui gap and render immediately.
+    Immediate,
+    /// Pace at the promoted mode (`Ui` or `Scroll`, <= 72 Hz).
+    Paced,
+}
+
 /// Frame-pacing guard mirroring `ytm-rs` `ui/pace.rs`: native VSync while scrolling, an integer
 /// VSync divisor for UI animation / shader-only frames, and `0 Hz` when idle/hidden.
 struct FramePacer {
     last_frame_start: Option<Instant>,
     monitor_hz: f64,
     mode: PaceMode,
+    input_driven_frame: bool,
+    pending_input_frame: bool,
     gap_checked: Instant,
     override_hz: Option<f64>,
     log_fps: bool,
@@ -224,6 +268,8 @@ impl FramePacer {
             last_frame_start: None,
             monitor_hz: override_hz.unwrap_or(60.0),
             mode: PaceMode::Ui,
+            input_driven_frame: false,
+            pending_input_frame: false,
             gap_checked: now.checked_sub(Duration::from_secs(2)).unwrap_or(now),
             override_hz,
             log_fps,
@@ -285,7 +331,37 @@ impl FramePacer {
         (next > now).then(|| next - now)
     }
 
+    /// Promote pace mode on direct user input and decide whether to bypass the remaining gap.
+    fn on_direct_input(&mut self, kind: DirectInputKind, now: Instant) -> InputRedraw {
+        let was_low_rate = matches!(
+            self.mode,
+            PaceMode::Seekbar | PaceMode::Shader | PaceMode::Paused
+        );
+        self.mode = match kind {
+            DirectInputKind::Wheel => PaceMode::Scroll,
+            DirectInputKind::Discrete | DirectInputKind::Move => {
+                if self.mode == PaceMode::Scroll {
+                    PaceMode::Scroll
+                } else {
+                    PaceMode::Ui
+                }
+            }
+        };
+        self.pending_input_frame = true;
+
+        let wake_from_idle = was_low_rate && !self.input_driven_frame;
+        if kind == DirectInputKind::Discrete
+            || wake_from_idle
+            || self.remaining_gap(now).is_none()
+        {
+            InputRedraw::Immediate
+        } else {
+            InputRedraw::Paced
+        }
+    }
+
     fn mark_frame_start(&mut self, now: Instant) -> Instant {
+        self.input_driven_frame = std::mem::take(&mut self.pending_input_frame);
         if let Some(prev) = self.last_frame_start {
             self.worst = self.worst.max(now.saturating_duration_since(prev));
         }
@@ -340,9 +416,31 @@ impl BongShellApp {
         self.schedule_repaint_at(began + delay);
     }
 
+    /// Cancel any stale Seekbar/Shader sleep deadline and apply direct user input pacing.
+    /// Returns `true` when an immediate (0 ms) redraw is required.
+    fn apply_direct_input(
+        pacer: &mut FramePacer,
+        next_repaint_at: &mut Option<Instant>,
+        force_immediate_redraw: &mut bool,
+        kind: DirectInputKind,
+        now: Instant,
+    ) -> bool {
+        *next_repaint_at = None;
+        match pacer.on_direct_input(kind, now) {
+            InputRedraw::Immediate => {
+                *force_immediate_redraw = true;
+                true
+            }
+            InputRedraw::Paced => false,
+        }
+    }
+
     fn request_paced_redraw(&mut self) {
         if self.vis_gate.is_hidden {
             self.next_repaint_at = None;
+            return;
+        }
+        if self.force_immediate_redraw {
             return;
         }
         let Some(ref mut rt) = self.runtime else {
@@ -545,9 +643,6 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         if let WindowEvent::Occluded(occluded) = event {
             self.vis_gate.window_occluded = occluded;
         }
-        if matches!(event, WindowEvent::MouseWheel { .. }) {
-            self.pacer.mode = PaceMode::Scroll;
-        }
         if let WindowEvent::Resized(new_size) = event {
             self.pending_resize = Some((new_size.width, new_size.height));
         }
@@ -561,7 +656,10 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         match transition {
             VisibilityTransition::BecameHidden | VisibilityTransition::StillHidden => {
                 self.next_repaint_at = None;
+                self.force_immediate_redraw = false;
                 self.pacer.mode = PaceMode::Paused;
+                self.pacer.pending_input_frame = false;
+                self.pacer.input_driven_frame = false;
                 #[cfg(windows)]
                 rt.renderer.set_hidden(true);
                 return;
@@ -589,6 +687,23 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         let mut need_paced_redraw =
             resp.repaint && !matches!(event, WindowEvent::RedrawRequested);
 
+        if let Some(kind) = DirectInputKind::from_window_event(&event) {
+            let now = Instant::now();
+            self.pacer.refresh_from_window(&rt.window, now);
+            if Self::apply_direct_input(
+                &mut self.pacer,
+                &mut self.next_repaint_at,
+                &mut self.force_immediate_redraw,
+                kind,
+                now,
+            ) {
+                need_paced_redraw = false;
+                rt.window.request_redraw();
+            } else {
+                need_paced_redraw = !self.force_immediate_redraw;
+            }
+        }
+
         match event {
             WindowEvent::Resized(_) => {
                 if let Some((w, h)) = self.pending_resize.take() {
@@ -597,14 +712,6 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                         tracing::warn!("D3D11 resize failed: {err}");
                     }
                 }
-                self.force_immediate_redraw = true;
-                need_paced_redraw = false;
-                rt.window.request_redraw();
-            }
-            WindowEvent::ScaleFactorChanged { .. } => {
-                self.force_immediate_redraw = true;
-                need_paced_redraw = false;
-                rt.window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
                 need_paced_redraw = false;
@@ -668,6 +775,9 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     #[cfg(windows)]
                     rt.renderer.set_hidden(true);
                     self.pacer.mode = PaceMode::Paused;
+                    self.pacer.pending_input_frame = false;
+                    self.pacer.input_driven_frame = false;
+                    self.force_immediate_redraw = false;
                     self.next_repaint_at = None;
                     return;
                 }
@@ -1041,5 +1151,155 @@ mod tests {
         let mut gate = VisibilityGate::default();
         gate.update(true, false, true);
         assert!(gate.is_hidden);
+    }
+
+    #[test]
+    fn direct_user_input_wakes_immediately_from_seekbar_and_shader_while_background_stays_gated() {
+        use PaceMode::{Scroll, Seekbar, Shader, Ui};
+
+        let make_shell = |now: Instant, mode: PaceMode, deadline_ms: u64| {
+            let mut pacer = FramePacer::new(now);
+            pacer.monitor_hz = 144.0;
+            pacer.mark_frame_start(now); // background frame (input_driven_frame = false)
+            pacer.mode = mode;
+            BongShellApp {
+                pending: None,
+                runtime: None,
+                next_repaint_at: Some(now + Duration::from_millis(deadline_ms)),
+                trimmed_for_idle: false,
+                vis_gate: VisibilityGate::default(),
+                pending_resize: None,
+                force_immediate_redraw: false,
+                pacer,
+            }
+        };
+
+        let t0 = Instant::now();
+        let t_5ms = t0 + Duration::from_millis(5);
+
+        // Background UserEvent::RequestRepaint in Seekbar (250 ms) and Shader (~55.56 ms) stays gated.
+        let bg_seekbar = make_shell(t0, Seekbar, 250);
+        let seekbar_wait = bg_seekbar.pacer.remaining_gap(t_5ms).unwrap();
+        assert_eq!(seekbar_wait, Duration::from_millis(245));
+        assert_eq!(bg_seekbar.pacer.mode, Seekbar);
+
+        let bg_shader = make_shell(t0, Shader, 56);
+        let shader_wait = bg_shader.pacer.remaining_gap(t_5ms).unwrap();
+        assert!(shader_wait > Duration::from_millis(50) && shader_wait < Duration::from_millis(51));
+        assert_eq!(bg_shader.pacer.mode, Shader);
+
+        // Discrete MouseInput in Seekbar/Shader cancels sleep deadline, promotes to Ui, wakes 0 ms.
+        for (mode, deadline) in [(Seekbar, 250), (Shader, 56)] {
+            let mut shell = make_shell(t0, mode, deadline);
+            assert!(BongShellApp::apply_direct_input(
+                &mut shell.pacer,
+                &mut shell.next_repaint_at,
+                &mut shell.force_immediate_redraw,
+                DirectInputKind::Discrete,
+                t_5ms,
+            ));
+            assert_eq!(shell.pacer.mode, Ui);
+            assert_eq!(shell.next_repaint_at, None);
+            assert!(shell.force_immediate_redraw);
+        }
+
+        // First wake-from-idle CursorMoved in Seekbar/Shader wakes immediately (0 ms),
+        // while sustained CursorMoved 2 ms after an input frame paces at Ui (<= 72 Hz).
+        for (mode, deadline) in [(Seekbar, 250), (Shader, 56)] {
+            let mut shell = make_shell(t0, mode, deadline);
+            assert!(BongShellApp::apply_direct_input(
+                &mut shell.pacer,
+                &mut shell.next_repaint_at,
+                &mut shell.force_immediate_redraw,
+                DirectInputKind::Move,
+                t_5ms,
+            ));
+            assert_eq!(shell.pacer.mode, Ui);
+            assert_eq!(shell.next_repaint_at, None);
+            assert!(shell.force_immediate_redraw);
+
+            // Frame renders at t_5ms; select_pace_mode returns to Seekbar/Shader if nothing animates.
+            shell.force_immediate_redraw = false;
+            shell.pacer.mark_frame_start(t_5ms);
+            shell.pacer.mode = mode;
+            shell.next_repaint_at = Some(t_5ms + Duration::from_millis(deadline));
+
+            // 2 ms later: sustained CursorMoved promotes to Ui and cancels Seekbar/Shader deadline,
+            // but does NOT bypass the 72 Hz Ui gap (~11.89 ms remaining).
+            let t_7ms = t_5ms + Duration::from_millis(2);
+            assert!(!BongShellApp::apply_direct_input(
+                &mut shell.pacer,
+                &mut shell.next_repaint_at,
+                &mut shell.force_immediate_redraw,
+                DirectInputKind::Move,
+                t_7ms,
+            ));
+            assert_eq!(shell.pacer.mode, Ui);
+            assert_eq!(shell.next_repaint_at, None);
+            assert!(!shell.force_immediate_redraw);
+            let ui_wait = shell.pacer.remaining_gap(t_7ms).unwrap();
+            assert!(ui_wait > Duration::from_millis(11) && ui_wait < Duration::from_millis(13));
+
+            // A discrete MouseInput (click/drag) 2 ms after CursorMoved still wakes immediately.
+            assert!(BongShellApp::apply_direct_input(
+                &mut shell.pacer,
+                &mut shell.next_repaint_at,
+                &mut shell.force_immediate_redraw,
+                DirectInputKind::Discrete,
+                t_7ms,
+            ));
+            assert!(shell.force_immediate_redraw);
+        }
+
+        // First wake-from-idle MouseWheel in Seekbar/Shader promotes to Scroll and wakes 0 ms;
+        // subsequent wheel events pace at Scroll (<= 72 Hz on 144 Hz).
+        for (mode, deadline) in [(Seekbar, 250), (Shader, 56)] {
+            let mut shell = make_shell(t0, mode, deadline);
+            assert!(BongShellApp::apply_direct_input(
+                &mut shell.pacer,
+                &mut shell.next_repaint_at,
+                &mut shell.force_immediate_redraw,
+                DirectInputKind::Wheel,
+                t_5ms,
+            ));
+            assert_eq!(shell.pacer.mode, Scroll);
+            assert_eq!(shell.next_repaint_at, None);
+            assert!(shell.force_immediate_redraw);
+
+            shell.force_immediate_redraw = false;
+            shell.pacer.mark_frame_start(t_5ms);
+            let t_7ms = t_5ms + Duration::from_millis(2);
+            assert!(!BongShellApp::apply_direct_input(
+                &mut shell.pacer,
+                &mut shell.next_repaint_at,
+                &mut shell.force_immediate_redraw,
+                DirectInputKind::Wheel,
+                t_7ms,
+            ));
+            assert_eq!(shell.pacer.mode, Scroll);
+            assert!(shell.pacer.remaining_gap(t_7ms).is_some());
+        }
+
+        // Event classification covers WindowEvent::Focused, Resized, Ime, Moved.
+        assert_eq!(
+            DirectInputKind::from_window_event(&WindowEvent::Focused(true)),
+            Some(DirectInputKind::Discrete)
+        );
+        assert_eq!(
+            DirectInputKind::from_window_event(&WindowEvent::Ime(winit::event::Ime::Enabled)),
+            Some(DirectInputKind::Discrete)
+        );
+        assert_eq!(
+            DirectInputKind::from_window_event(&WindowEvent::Resized(
+                winit::dpi::PhysicalSize::new(1000, 700)
+            )),
+            Some(DirectInputKind::Discrete)
+        );
+        assert_eq!(
+            DirectInputKind::from_window_event(&WindowEvent::Moved(
+                winit::dpi::PhysicalPosition::new(10, 20)
+            )),
+            Some(DirectInputKind::Move)
+        );
     }
 }
