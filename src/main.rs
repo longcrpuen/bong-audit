@@ -143,8 +143,8 @@ impl VisibilityGate {
 /// Non-scroll UI animations (hover, `arrive::item`, fades) run at the largest integer VSync divisor
 /// of the monitor rate that stays at or below this (72 FPS on 144 Hz, 60 FPS on 60/120 Hz).
 pub(crate) const UI_TARGET_HZ: f64 = 72.0;
-/// Continuous Kawarp / vinyl shader-only animation target (36 FPS on 144 Hz, 30 FPS on 60/120 Hz).
-pub(crate) const SHADER_TARGET_HZ: f64 = 36.0;
+/// Continuous Kawarp / vinyl shader-only animation target (24 FPS on 144 Hz / 120 Hz, 20 FPS on 60 Hz).
+pub(crate) const SHADER_TARGET_HZ: f64 = 24.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaceMode {
@@ -213,13 +213,9 @@ impl FramePacer {
         Duration::from_secs_f64(slack / Self::fps(self.monitor_hz, mode))
     }
 
-    /// Input-driven redraw gate: native while scrolling, else the UI divisor.
+    /// Input-driven redraw gate: honors the active pace mode (Scroll / Ui / Shader).
     fn min_ui_gap(&self) -> Duration {
-        self.gap_for(if self.mode == PaceMode::Scroll {
-            PaceMode::Scroll
-        } else {
-            PaceMode::Ui
-        })
+        self.gap_for(self.mode)
     }
 
     fn refresh_from_window(&mut self, window: &Window, now: Instant) {
@@ -918,9 +914,9 @@ mod tests {
         use PaceMode::{Scroll, Shader, Ui};
         // (monitor Hz, scroll, ui, shader)
         for (hz, scroll, ui, shader) in [
-            (144.0, 144.0, 72.0, 36.0),
-            (120.0, 120.0, 60.0, 30.0),
-            (60.0, 60.0, 60.0, 30.0),
+            (144.0, 144.0, 72.0, 24.0),
+            (120.0, 120.0, 60.0, 24.0),
+            (60.0, 60.0, 60.0, 20.0),
         ] {
             assert_eq!(FramePacer::fps(hz, Scroll), scroll);
             assert_eq!(FramePacer::fps(hz, Ui), ui);
@@ -934,9 +930,9 @@ mod tests {
         pacer.mode = Scroll;
         assert!(pacer.gap_for(Scroll) < Duration::from_millis(7));
         assert_eq!(pacer.min_ui_gap(), pacer.gap_for(Scroll));
-        // UI animation / shader gaps are whole VSync periods (2 and 4) minus 10% slack.
+        // UI animation / shader gaps are whole VSync periods (2 and 6) minus 10% slack.
         assert_eq!(pacer.gap_for(Ui), Duration::from_secs_f64(0.9 / 72.0));
-        assert_eq!(pacer.gap_for(Shader), Duration::from_secs_f64(0.9 / 36.0));
+        assert_eq!(pacer.gap_for(Shader), Duration::from_secs_f64(0.9 / 24.0));
 
         // First frame runs immediately; a 1000 Hz event 1 ms later is held to the scroll gap.
         assert_eq!(pacer.remaining_gap(t0), None);
@@ -946,7 +942,13 @@ mod tests {
         assert_eq!(pacer.remaining_gap(t0 + Duration::from_millis(7)), None);
         // Back in UI mode the input gate widens to the 72 FPS gap.
         pacer.mode = Ui;
+        assert_eq!(pacer.min_ui_gap(), pacer.gap_for(Ui));
         assert!(pacer.remaining_gap(t0 + Duration::from_millis(7)).is_some());
+        // In Shader mode, audio/UI wakeups must honor the 24 FPS shader gap (never leak 72 FPS).
+        pacer.mode = Shader;
+        assert_eq!(pacer.min_ui_gap(), pacer.gap_for(Shader));
+        assert!(pacer.remaining_gap(t0 + Duration::from_millis(20)).is_some());
+        assert_eq!(pacer.remaining_gap(t0 + Duration::from_millis(40)), None);
 
         // Dev override pins the frame period exactly.
         pacer.override_hz = Some(100.0);

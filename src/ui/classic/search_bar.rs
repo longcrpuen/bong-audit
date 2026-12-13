@@ -17,21 +17,14 @@ pub const SEARCH_PILL_MIN_WIDTH: f32 = 360.0;
 pub const SEARCH_PILL_MAX_WIDTH: f32 = 520.0;
 pub const SEARCH_PILL_HEIGHT: f32 = 40.0;
 
-/// Returns `true` only when the search pill actually needs its own Kawase blur pass:
-/// skips Light Mode, disabled glass, unscrolled pages (`scroll_y <= 0.5`), and headers that already
-/// ran a top-bar glass pass (Clarity double-blur).
+/// Always returns `false`: the Search Bar input box uses a clean UNORM translucent fill rather
+/// than its own Dual Kawase blur pass, avoiding overlapping top-bar copy+blur passes while scrolling.
 pub fn should_paint_search_glass(
-    theme: &BongTheme,
-    page_scrolled: f32,
-    top_bar_frosted: bool,
+    _theme: &BongTheme,
+    _page_scrolled: f32,
+    _top_bar_frosted: bool,
 ) -> bool {
-    if !theme.glass_on || theme.is_light || theme.classic.search_glass.is_none() {
-        return false;
-    }
-    if top_bar_frosted || !page_scrolled.is_finite() || page_scrolled <= 0.5 {
-        return false;
-    }
-    true
+    false
 }
 
 #[cfg(test)]
@@ -53,7 +46,7 @@ pub fn render_search_bar_ex(
     state: &mut SearchBarState,
     is_searching: bool,
     width: f32,
-    allow_search_glass: bool,
+    _allow_search_glass: bool,
 ) -> (SearchBarAction, Option<Duration>) {
     let mut action = SearchBarAction::None;
     let mut next_debounce_repaint: Option<Duration> = None;
@@ -62,21 +55,6 @@ pub fn render_search_bar_ex(
     let pill_w = width.clamp(160.0, max_w);
     let (bar_rect, pill_resp) =
         ui.allocate_exact_size(vec2(pill_w, SEARCH_PILL_HEIGHT), Sense::click());
-    if allow_search_glass {
-        if let Some(glass) = theme
-            .classic
-            .search_glass
-            .filter(|_| theme.glass_on && !theme.is_light)
-        {
-            paint_frosted_glass(
-                ui.painter(),
-                bar_rect,
-                f32::from(theme.classic.search_radius),
-                glass,
-                1.0,
-            );
-        }
-    }
     let where_bg = ui.painter().add(Shape::Noop);
     if pill_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Text);
@@ -511,17 +489,30 @@ mod tests {
         );
         dark_theme.apply(&dark_ctx);
         let mut dark_state = SearchBarState::default();
-        let _ = run_bar(&dark_ctx, &dark_theme, &mut dark_state);
+        let closed_out = run_bar(&dark_ctx, &dark_theme, &mut dark_state);
+        assert!(
+            !closed_out
+                .shapes
+                .iter()
+                .any(|cs| matches!(&cs.shape, egui::Shape::Callback(_))),
+            "search bar pill itself must not emit a Kawase frosted glass callback"
+        );
         dark_state.suggestions = vec!["Lo-fi chill".to_owned(), "Synthwave".to_owned()];
         dark_state.suggestions_open = true;
         let _ = run_bar(&dark_ctx, &dark_theme, &mut dark_state);
         let dark_out = run_bar(&dark_ctx, &dark_theme, &mut dark_state);
 
-        let glass_idx = dark_out
+        let glass_indices: Vec<usize> = dark_out
             .shapes
             .iter()
-            .position(|cs| matches!(&cs.shape, egui::Shape::Callback(_)))
-            .expect("Clarity dark search bar frosted glass callback");
+            .enumerate()
+            .filter_map(|(i, cs)| matches!(&cs.shape, egui::Shape::Callback(_)).then_some(i))
+            .collect();
+        assert_eq!(
+            glass_indices.len(),
+            1,
+            "only the transient autocomplete dropdown should emit frosted glass"
+        );
         let (pill_idx, dark_pill) = dark_out
             .shapes
             .iter()
@@ -536,22 +527,26 @@ mod tests {
                 _ => None,
             })
             .expect("Clarity dark 700px search pill");
-        assert!(glass_idx < pill_idx, "frosted glass must paint behind pill fill");
         assert_eq!(dark_pill.fill, unorm_tint(dark_col, 0.55));
         assert_eq!(dark_pill.stroke, Stroke::new(1.0_f32, unorm_white(0.08)));
 
-        let dark_drop = dark_out
+        let (drop_idx, dark_drop) = dark_out
             .shapes
             .iter()
-            .find_map(|cs| match &cs.shape {
+            .enumerate()
+            .find_map(|(i, cs)| match &cs.shape {
                 egui::Shape::Rect(r)
                     if r.corner_radius == CornerRadius::same(14) && r.stroke != Stroke::NONE =>
                 {
-                    Some(r)
+                    Some((i, r))
                 }
                 _ => None,
             })
             .expect("Clarity dark 14px search dropdown");
+        assert!(
+            pill_idx < glass_indices[0] && glass_indices[0] < drop_idx,
+            "frosted glass callback must belong to dropdown behind its fill, not the search pill"
+        );
         assert_eq!(dark_drop.fill, unorm_tint(dark_col, 0.55));
         assert_eq!(dark_drop.stroke, Stroke::new(1.0_f32, unorm_white(0.08)));
 

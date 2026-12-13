@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::copy_nonoverlapping;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{
@@ -59,11 +60,12 @@ const GLASS_DOWN_PS_DXBC: &[u8] = include_bytes!("shaders/glass_down_ps.cso");
 const GLASS_UP_PS_DXBC: &[u8] = include_bytes!("shaders/glass_up_ps.cso");
 const GLASS_SHOW_PS_DXBC: &[u8] = include_bytes!("shaders/glass_show_ps.cso");
 
-// Precompiled DXBC bytecode (`vs_4_0` / `ps_4_0`) for half-res 64x64 procedural Kawarp backdrop.
+// Precompiled DXBC bytecode (`vs_4_0` / `ps_4_0`) for quarter-res 64x64 procedural Kawarp backdrop.
 const KAWARP_VS_DXBC: &[u8] = include_bytes!("shaders/kawarp_vs.cso");
 const KAWARP_PS_DXBC: &[u8] = include_bytes!("shaders/kawarp_ps.cso");
 const KAWARP_GRID: u32 = 64;
 const KAWARP_VERTEX_COUNT: u32 = KAWARP_GRID * KAWARP_GRID * 6;
+pub(crate) const KAWARP_REDRAW_INTERVAL: Duration = Duration::from_millis(40);
 
 pub(crate) const GLASS_LEVELS: usize = 3;
 
@@ -126,11 +128,63 @@ struct KawarpConstants {
     u_alpha: f32,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KawarpCacheState {
+    pub tex_a: egui::TextureId,
+    pub tex_b: egui::TextureId,
+    pub pass_w: u32,
+    pub pass_h: u32,
+    pub blend: f32,
+    pub intensity: f32,
+    pub saturation: f32,
+    pub dim: f32,
+    pub contrast: f32,
+    pub rotate: f32,
+    pub alpha: f32,
+    pub time: f32,
+    pub scale: f32,
+}
+
+impl KawarpCacheState {
+    fn structural_differs(&self, other: &Self) -> bool {
+        let differs = |a: f32, b: f32| !a.is_finite() || !b.is_finite() || (a - b).abs() > 1e-4;
+        self.tex_a != other.tex_a
+            || self.tex_b != other.tex_b
+            || self.pass_w != other.pass_w
+            || self.pass_h != other.pass_h
+            || differs(self.blend, other.blend)
+            || differs(self.intensity, other.intensity)
+            || differs(self.saturation, other.saturation)
+            || differs(self.dim, other.dim)
+            || differs(self.contrast, other.contrast)
+            || differs(self.rotate, other.rotate)
+            || differs(self.alpha, other.alpha)
+    }
+}
+
+pub(crate) fn kawarp_needs_redraw(
+    last_rendered_at: Option<Instant>,
+    prev: Option<&KawarpCacheState>,
+    next: &KawarpCacheState,
+    now: Instant,
+) -> bool {
+    let (Some(last_at), Some(prev)) = (last_rendered_at, prev) else {
+        return true;
+    };
+    if prev.structural_differs(next) {
+        return true;
+    }
+    now.saturating_duration_since(last_at) >= KAWARP_REDRAW_INTERVAL
+        && (next.time != prev.time || next.scale != prev.scale)
+}
+
 struct KawarpRt {
     size: [u32; 2],
     _tex: ID3D11Texture2D,
     rtv: ID3D11RenderTargetView,
     srv: ID3D11ShaderResourceView,
+    last_rendered_at: Option<Instant>,
+    cached: Option<KawarpCacheState>,
 }
 
 struct GlassLevel {
@@ -147,7 +201,7 @@ struct GlassPyramid {
 }
 
 pub(crate) fn kawarp_rt_dims(width: u32, height: u32) -> (u32, u32) {
-    ((width / 2).max(1), (height / 2).max(1))
+    ((width / 4).max(1), (height / 4).max(1))
 }
 
 /// Caps half-res 8-bit UNORM Kawarp dither to 1 LSB in premultiplied output so 2x bilinear
@@ -207,8 +261,8 @@ pub(crate) fn compute_kawarp_composite(
     let vp_y = (req.rect.min.y * ppp).round();
     let vp_w = ((req.rect.max.x * ppp).round() - vp_x).max(1.0);
     let vp_h = ((req.rect.max.y * ppp).round() - vp_y).max(1.0);
-    let pass_w = ((vp_w as u32) / 2).clamp(1, rt_w);
-    let pass_h = ((vp_h as u32) / 2).clamp(1, rt_h);
+    let pass_w = ((vp_w as u32) / 4).clamp(1, rt_w);
+    let pass_h = ((vp_h as u32) / 4).clamp(1, rt_h);
     let (rt_wf, rt_hf) = (rt_w as f32, rt_h as f32);
     let u_src = [0.0, 0.0, pass_w as f32 / rt_wf, pass_h as f32 / rt_hf];
     let (lx0, lx1) = inset_texels(0.0, pass_w as f32);
@@ -1231,7 +1285,7 @@ impl D3d11Renderer {
         {
             return Ok(());
         }
-        // SAFETY: Allocates reusable half-res R8G8B8A8_UNORM offscreen render target + SRV on `self.device`.
+        // SAFETY: Allocates reusable quarter-res R8G8B8A8_UNORM offscreen render target + SRV on `self.device`.
         unsafe {
             let (tex, rtv, srv) = create_glass_tex(&self.device, kw, kh, true)?;
             self.kawarp_rt = Some(KawarpRt {
@@ -1239,6 +1293,8 @@ impl D3d11Renderer {
                 _tex: tex,
                 rtv: rtv.ok_or(D3d11Error::EmptySwapChain)?,
                 srv,
+                last_rendered_at: None,
+                cached: None,
             });
         }
         Ok(())
@@ -1267,18 +1323,33 @@ impl D3d11Renderer {
         }
 
         self.ensure_kawarp_rt()?;
-        let Some(ref krt) = self.kawarp_rt else {
-            return Ok(());
+        let now = Instant::now();
+        let next_cache = KawarpCacheState {
+            tex_a: req.tex_a,
+            tex_b: req.tex_b,
+            pass_w: plan.pass_w,
+            pass_h: plan.pass_h,
+            blend: req.blend,
+            intensity: req.intensity,
+            saturation: req.saturation,
+            dim: req.dim,
+            contrast: req.contrast,
+            rotate: req.rotate,
+            alpha: plan.u_alpha,
+            time: req.time,
+            scale: req.scale,
+        };
+        let (needs_redraw, krt_rtv, krt_srv) = {
+            let Some(ref krt) = self.kawarp_rt else {
+                return Ok(());
+            };
+            (
+                kawarp_needs_redraw(krt.last_rendered_at, krt.cached.as_ref(), &next_cache, now),
+                krt.rtv.clone(),
+                krt.srv.clone(),
+            )
         };
 
-        let half_vp = D3D11_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: plan.pass_w as f32,
-            Height: plan.pass_h as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        };
         let dst_vp = D3D11_VIEWPORT {
             TopLeftX: plan.vp_x,
             TopLeftY: plan.vp_y,
@@ -1286,19 +1357,6 @@ impl D3d11Renderer {
             Height: plan.vp_h,
             MinDepth: 0.0,
             MaxDepth: 1.0,
-        };
-        let cb = KawarpConstants {
-            u_blend: req.blend,
-            u_time: req.time,
-            u_intensity: req.intensity,
-            u_scale: req.scale,
-            u_saturation: req.saturation,
-            u_dim: req.dim,
-            u_resolution: [plan.pass_w as f32, plan.pass_h as f32],
-            u_contrast: req.contrast,
-            u_dither: plan.u_dither,
-            u_rotate: req.rotate,
-            u_alpha: plan.u_alpha,
         };
         let pass = GlassPassConstants {
             u_src: plan.u_src,
@@ -1313,39 +1371,69 @@ impl D3d11Renderer {
         };
 
         unsafe {
-            // 1. Render 64x64 procedural Kawarp grid into cached half-res offscreen RT.
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context.Map(
-                &self.kawarp_cb,
-                0,
-                D3D11_MAP_WRITE_DISCARD,
-                0,
-                Some(&mut mapped),
-            )?;
-            copy_nonoverlapping(&cb, mapped.pData.cast::<KawarpConstants>(), 1);
-            self.context.Unmap(&self.kawarp_cb, 0);
-
-            self.context
-                .PSSetShaderResources(0, Some(&[Some(srv_a), Some(srv_b)]));
-            let half_rtv = [Some(krt.rtv.clone())];
-            self.context.OMSetRenderTargets(Some(&half_rtv), None);
-            self.context.RSSetViewports(Some(&[half_vp]));
-            self.context.RSSetState(&self.no_scissor_rast);
-            self.context
-                .OMSetBlendState(&self.opaque_blend_state, None, u32::MAX);
+            // Shared IA + sampler setup so cache-hit step 2 stays self-contained after egui draws.
             self.context.IASetInputLayout(None);
             self.context
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context.VSSetShader(&self.kawarp_vs, None);
-            let kawarp_cb_opt = [Some(self.kawarp_cb.clone())];
-            self.context.VSSetConstantBuffers(0, Some(&kawarp_cb_opt));
-            self.context.PSSetShader(&self.kawarp_ps, None);
-            self.context.PSSetConstantBuffers(0, Some(&kawarp_cb_opt));
             self.context
                 .PSSetSamplers(0, Some(&[Some(self.linear_sampler.clone())]));
-            self.context.Draw(KAWARP_VERTEX_COUNT, 0);
 
-            // 2. Composite half-res Kawarp RT onto `back_buffer` via 1 fullscreen triangle with `linear_sampler`.
+            if needs_redraw {
+                // 1. Render 64x64 procedural Kawarp grid into cached quarter-res offscreen RT (<=24 FPS).
+                let quarter_vp = D3D11_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: plan.pass_w as f32,
+                    Height: plan.pass_h as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                };
+                let cb = KawarpConstants {
+                    u_blend: req.blend,
+                    u_time: req.time,
+                    u_intensity: req.intensity,
+                    u_scale: req.scale,
+                    u_saturation: req.saturation,
+                    u_dim: req.dim,
+                    u_resolution: [plan.pass_w as f32, plan.pass_h as f32],
+                    u_contrast: req.contrast,
+                    u_dither: plan.u_dither,
+                    u_rotate: req.rotate,
+                    u_alpha: plan.u_alpha,
+                };
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.context.Map(
+                    &self.kawarp_cb,
+                    0,
+                    D3D11_MAP_WRITE_DISCARD,
+                    0,
+                    Some(&mut mapped),
+                )?;
+                copy_nonoverlapping(&cb, mapped.pData.cast::<KawarpConstants>(), 1);
+                self.context.Unmap(&self.kawarp_cb, 0);
+
+                self.context
+                    .PSSetShaderResources(0, Some(&[Some(srv_a), Some(srv_b)]));
+                let quarter_rtv = [Some(krt_rtv)];
+                self.context.OMSetRenderTargets(Some(&quarter_rtv), None);
+                self.context.RSSetViewports(Some(&[quarter_vp]));
+                self.context.RSSetState(&self.no_scissor_rast);
+                self.context
+                    .OMSetBlendState(&self.opaque_blend_state, None, u32::MAX);
+                self.context.VSSetShader(&self.kawarp_vs, None);
+                let kawarp_cb_opt = [Some(self.kawarp_cb.clone())];
+                self.context.VSSetConstantBuffers(0, Some(&kawarp_cb_opt));
+                self.context.PSSetShader(&self.kawarp_ps, None);
+                self.context.PSSetConstantBuffers(0, Some(&kawarp_cb_opt));
+                self.context.Draw(KAWARP_VERTEX_COUNT, 0);
+
+                if let Some(ref mut krt) = self.kawarp_rt {
+                    krt.last_rendered_at = Some(now);
+                    krt.cached = Some(next_cache);
+                }
+            }
+
+            // 2. Composite quarter-res Kawarp RT onto `back_buffer` via 1 fullscreen triangle with `linear_sampler`.
             let mut mapped_pass = D3D11_MAPPED_SUBRESOURCE::default();
             self.context.Map(
                 &self.pass_cb,
@@ -1369,7 +1457,7 @@ impl D3d11Renderer {
             let pass_cb_opt = [Some(self.pass_cb.clone())];
             self.context.PSSetConstantBuffers(0, Some(&pass_cb_opt));
             self.context
-                .PSSetShaderResources(0, Some(&[Some(krt.srv.clone()), None]));
+                .PSSetShaderResources(0, Some(&[Some(krt_srv), None]));
             self.context.Draw(3, 0);
             self.context.PSSetShaderResources(0, Some(&[None]));
         }
@@ -1647,6 +1735,11 @@ impl D3d11Renderer {
         let [w, h] = delta.image.size();
         if w == 0 || h == 0 {
             return Ok(());
+        }
+        if let Some(ref mut krt) = self.kawarp_rt {
+            if krt.cached.is_some_and(|c| c.tex_a == id || c.tex_b == id) {
+                krt.last_rendered_at = None;
+            }
         }
 
         self.scratch_rgba.clear();
@@ -2152,9 +2245,11 @@ mod tests {
     fn half_res_kawarp_sizing_composite_plan_and_dither_prevent_banding_and_coarse_grain() {
         use crate::ui::classic::backdrop::KAWARP_DEFAULT_DITHER;
 
-        assert_eq!(kawarp_rt_dims(1920, 1080), (960, 540));
-        assert_eq!(kawarp_rt_dims(2560, 1440), (1280, 720));
-        assert_eq!(kawarp_rt_dims(1919, 1079), (959, 539));
+        assert_eq!(kawarp_rt_dims(1920, 1080), (480, 270));
+        assert_eq!(kawarp_rt_dims(2560, 1440), (640, 360));
+        assert_eq!(kawarp_rt_dims(1919, 1079), (479, 269));
+        assert_eq!(kawarp_rt_dims(64, 64), (16, 16));
+        assert_eq!(kawarp_rt_dims(80, 40), (20, 10));
         assert_eq!(kawarp_rt_dims(1, 1), (1, 1));
         assert_eq!(kawarp_rt_dims(0, 0), (1, 1));
 
@@ -2181,14 +2276,14 @@ mod tests {
         let req_opaque = mk_req(full_rect, 0.999, KAWARP_DEFAULT_DITHER);
         assert!(kawarp_is_full_window_opaque(&req_opaque, sc, 1.0, [1920, 1080]));
         let p_opaque = compute_kawarp_composite(&req_opaque, 1.0, [1920, 1080]);
-        assert_eq!((p_opaque.pass_w, p_opaque.pass_h), (960, 540));
+        assert_eq!((p_opaque.pass_w, p_opaque.pass_h), (480, 270));
         assert_eq!(p_opaque.u_src, [0.0, 0.0, 1.0, 1.0]);
         assert!(p_opaque.opaque);
         assert_eq!(p_opaque.u_alpha, 1.0);
         assert!((p_opaque.u_dither - 1.0 / 255.0).abs() < 1e-7);
 
         // Translucent outer backdrop (e.g. Apple Music Refine alpha = 0.45) keeps clear + blend_state
-        // and preserves exact 1-LSB premultiplied RPDF dither in half-res UNORM8.
+        // and preserves exact 1-LSB premultiplied RPDF dither in quarter-res UNORM8.
         let req_amr = mk_req(full_rect, 0.45, KAWARP_DEFAULT_DITHER);
         assert!(!kawarp_is_full_window_opaque(&req_amr, sc, 1.0, [1920, 1080]));
         let p_amr = compute_kawarp_composite(&req_amr, 1.0, [1920, 1080]);
@@ -2211,9 +2306,104 @@ mod tests {
         );
         assert!(!kawarp_is_full_window_opaque(&sub_req, sc, 1.0, [1920, 1080]));
         let p_sub = compute_kawarp_composite(&sub_req, 1.0, [1920, 1080]);
-        assert_eq!((p_sub.pass_w, p_sub.pass_h), (300, 200));
+        assert_eq!((p_sub.pass_w, p_sub.pass_h), (150, 100));
         assert!(p_sub.u_lim[2] < p_sub.u_src[2] && p_sub.u_lim[3] < p_sub.u_src[3]);
         assert_eq!(p_sub.u_dither, 0.0);
+    }
+
+    #[test]
+    fn kawarp_rt_cache_hits_on_scroll_frames_and_invalidates_on_interval_or_structural_change() {
+        let base = KawarpCacheState {
+            tex_a: egui::TextureId::Managed(1),
+            tex_b: egui::TextureId::Managed(2),
+            pass_w: 480,
+            pass_h: 270,
+            blend: 1.0,
+            intensity: 0.45,
+            saturation: 1.3,
+            dim: 0.72,
+            contrast: 1.05,
+            rotate: 0.1,
+            alpha: 1.0,
+            time: 10.0,
+            scale: 1.0,
+        };
+        let t0 = Instant::now();
+
+        // (a) Fresh allocation / invalidated RT always redraws.
+        assert!(kawarp_needs_redraw(None, None, &base, t0));
+        assert!(kawarp_needs_redraw(None, Some(&base), &base, t0));
+
+        // 144 Hz scroll frames (< 40ms): even with time/scale advancing, cache hits (5 of 6 frames).
+        for ms in [7, 14, 21, 28, 35, 39] {
+            let mut next = base;
+            next.time += ms as f32 * 0.001;
+            next.scale += 0.01;
+            assert!(
+                !kawarp_needs_redraw(Some(t0), Some(&base), &next, t0 + Duration::from_millis(ms)),
+                "expected cache hit at +{ms}ms"
+            );
+        }
+
+        // (c) At >= 40ms: redraws only if time or scale changed; stays cached when paused/static.
+        assert!(!kawarp_needs_redraw(
+            Some(t0),
+            Some(&base),
+            &base,
+            t0 + KAWARP_REDRAW_INTERVAL
+        ));
+        let mut time_adv = base;
+        time_adv.time += 0.04;
+        assert!(kawarp_needs_redraw(
+            Some(t0),
+            Some(&base),
+            &time_adv,
+            t0 + KAWARP_REDRAW_INTERVAL
+        ));
+        let mut scale_adv = base;
+        scale_adv.scale += 0.02;
+        assert!(kawarp_needs_redraw(
+            Some(t0),
+            Some(&base),
+            &scale_adv,
+            t0 + KAWARP_REDRAW_INTERVAL
+        ));
+
+        // Sub-epsilon float jitter (<= 1e-4) within 40ms stays a cache hit.
+        let mut tiny_jitter = base;
+        tiny_jitter.blend += 5e-5;
+        tiny_jitter.alpha -= 5e-5;
+        assert!(!kawarp_needs_redraw(
+            Some(t0),
+            Some(&base),
+            &tiny_jitter,
+            t0 + Duration::from_millis(7)
+        ));
+
+        // (b) Structural / cover / visual changes redraw immediately even within 1ms.
+        let t_fast = t0 + Duration::from_millis(1);
+        type CacheMutator = fn(&mut KawarpCacheState);
+        let structural_cases: [(&str, CacheMutator); 11] = [
+            ("tex_a", |s| s.tex_a = egui::TextureId::Managed(9)),
+            ("tex_b", |s| s.tex_b = egui::TextureId::Managed(9)),
+            ("pass_w", |s| s.pass_w = 320),
+            ("pass_h", |s| s.pass_h = 180),
+            ("blend", |s| s.blend -= 0.01),
+            ("intensity", |s| s.intensity += 0.01),
+            ("saturation", |s| s.saturation += 0.01),
+            ("dim", |s| s.dim -= 0.01),
+            ("contrast", |s| s.contrast += 0.01),
+            ("rotate", |s| s.rotate += 0.01),
+            ("alpha", |s| s.alpha -= 0.01),
+        ];
+        for (label, mutate) in structural_cases {
+            let mut next = base;
+            mutate(&mut next);
+            assert!(
+                kawarp_needs_redraw(Some(t0), Some(&base), &next, t_fast),
+                "expected immediate redraw when {label} changes"
+            );
+        }
     }
 
     #[test]
@@ -2556,7 +2746,7 @@ mod tests {
                 .expect("empty frame");
             assert!(renderer.kawarp_rt.is_none());
 
-            // 1. Opaque pass (alpha >= 0.999) allocates 32x32 half-res RT and overwrites magenta backbuffer
+            // 1. Opaque pass (alpha >= 0.999) allocates 16x16 quarter-res RT and overwrites magenta backbuffer
             // (sampled before FLIP_DISCARD Present() discards swapchain buffer 0).
             let rtv = renderer.rtv.clone().expect("rtv");
             renderer
@@ -2565,7 +2755,12 @@ mod tests {
             renderer
                 .render_kawarp(&rtv, mk_req(64.0, 64.0, 0.999), full_scissor(64, 64), 1.0)
                 .expect("render opaque kawarp");
-            assert_eq!(renderer.kawarp_rt.as_ref().map(|rt| rt.size), Some([32, 32]));
+            assert_eq!(renderer.kawarp_rt.as_ref().map(|rt| rt.size), Some([16, 16]));
+            let first_render_at = renderer
+                .kawarp_rt
+                .as_ref()
+                .and_then(|rt| rt.last_rendered_at)
+                .expect("first Kawarp render timestamp");
             let bb = renderer.back_buffer.as_ref().expect("back_buffer");
             let opaque_px = read_tex_px(&renderer, bb, 32, 32);
             assert!((opaque_px[0] as i32 - 200).abs() <= 2, "opaque R: {opaque_px:?}");
@@ -2573,7 +2768,27 @@ mod tests {
             assert!((opaque_px[2] as i32 - 50).abs() <= 2, "opaque B: {opaque_px:?}");
             assert_eq!(opaque_px[3], 255);
 
-            // 2. Translucent pass (alpha = 0.5) premultiplied-blends half-res RT over blue [0, 0, 128].
+            // Immediate follow-up frame with advancing time hits the 24 FPS cache (skips step 1) and still blits.
+            let mut cached_req = mk_req(64.0, 64.0, 0.999);
+            cached_req.time = 0.007;
+            renderer
+                .context
+                .ClearRenderTargetView(&rtv, &[0.0, 1.0, 0.0, 1.0]);
+            renderer
+                .render_kawarp(&rtv, cached_req, full_scissor(64, 64), 1.0)
+                .expect("render cached kawarp blit");
+            assert_eq!(
+                renderer.kawarp_rt.as_ref().and_then(|rt| rt.last_rendered_at),
+                Some(first_render_at),
+                "cache hit within 40ms must skip step 1 redraw"
+            );
+            let bb = renderer.back_buffer.as_ref().expect("back_buffer");
+            let cached_px = read_tex_px(&renderer, bb, 32, 32);
+            assert!((cached_px[0] as i32 - 200).abs() <= 2, "cached R: {cached_px:?}");
+            assert!((cached_px[1] as i32 - 100).abs() <= 2, "cached G: {cached_px:?}");
+            assert!((cached_px[2] as i32 - 50).abs() <= 2, "cached B: {cached_px:?}");
+
+            // 2. Translucent pass (alpha = 0.5) premultiplied-blends quarter-res RT over blue [0, 0, 128].
             renderer
                 .context
                 .ClearRenderTargetView(&rtv, &[0.0, 0.0, 128.0 / 255.0, 1.0]);
@@ -2588,7 +2803,7 @@ mod tests {
             assert!((blend_px[2] as i32 - 89).abs() <= 2, "blend B: {blend_px:?}");
             drop(rtv);
 
-            // 3. resize() releases cached half-res RT immediately, then full render() re-caches at 40x20.
+            // 3. resize() releases cached quarter-res RT immediately, then full render() re-caches at 20x10.
             renderer.resize(80, 40).expect("resize 80x40");
             assert!(renderer.kawarp_rt.is_none(), "resize() must drop cached Kawarp RT");
             renderer
@@ -2599,11 +2814,11 @@ mod tests {
                     &empty_delta,
                 )
                 .expect("render after resize");
-            assert_eq!(renderer.kawarp_rt.as_ref().map(|rt| rt.size), Some([40, 20]));
+            assert_eq!(renderer.kawarp_rt.as_ref().map(|rt| rt.size), Some([20, 10]));
             let krt_tex = &renderer.kawarp_rt.as_ref().expect("kawarp_rt")._tex;
-            let half_px = read_tex_px(&renderer, krt_tex, 20, 10);
-            assert!((half_px[0] as i32 - 200).abs() <= 2, "half-res R: {half_px:?}");
-            assert_eq!(half_px[3], 255);
+            let quarter_px = read_tex_px(&renderer, krt_tex, 10, 5);
+            assert!((quarter_px[0] as i32 - 200).abs() <= 2, "quarter-res R: {quarter_px:?}");
+            assert_eq!(quarter_px[3], 255);
 
             // 4. set_hidden(true) releases cached half-res RT immediately.
             renderer.set_hidden(true);
