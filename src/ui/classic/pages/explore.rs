@@ -69,16 +69,7 @@ pub fn render_explore_view(
                         ui.spacing_mut().item_spacing.x = 8.0;
                         for vibe in EXPLORE_VIBES {
                             let selected = vibe.id == selected_vibe.id;
-                            let fill = if selected {
-                                theme.primary_container
-                            } else {
-                                theme.panel_fill(theme.surface_container_high)
-                            };
-                            let fg = if selected {
-                                theme.on_primary_container
-                            } else {
-                                theme.on_surface_variant
-                            };
+                            let (fill, _, fg) = theme.chip(selected);
                             let btn = egui::Button::new(
                                 RichText::new(vibe.label)
                                     .font(theme.ui_font(13.0))
@@ -187,14 +178,15 @@ pub fn render_explore_view(
                                 .color(theme.on_surface_variant),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (cta_fill, cta_hover, cta_fg) = theme.primary_cta();
                             if icons::pill_icon_button(
                                 ui,
                                 theme,
                                 "Phát tất cả",
                                 13.0,
-                                theme.primary_container,
-                                theme.primary_container.linear_multiply(1.1),
-                                theme.on_primary_container,
+                                cta_fill,
+                                cta_hover,
+                                cta_fg,
                                 14.0,
                                 |p, c, fg| icons::paint_play_icon(p, c, 14.0, fg),
                             )

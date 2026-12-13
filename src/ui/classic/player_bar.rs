@@ -275,7 +275,25 @@ fn step_seek_interaction(
         } else {
             thumb_x.clamp(left + knob_r, (right - knob_r).max(left))
         };
-        painter.circle_filled(pos2(knob_x, knob_y), knob_r, active_color);
+        let knob = pos2(knob_x, knob_y);
+        // Fluent WinUI 3 thumb ring + inner accent dot (`ytm-rs` `shell.rs:2037`).
+        if let Some(ring) = theme.classic.progress_thumb_color {
+            if theme.is_light {
+                painter.circle_filled(knob, knob_r, Color32::WHITE);
+                painter.circle_stroke(knob, knob_r + 0.5, Stroke::new(1.0_f32, unorm_black(0.15)));
+            } else {
+                painter.circle_filled(knob, knob_r, ring);
+            }
+            if theme.classic.progress_thumb_dot_frac > 0.0 {
+                painter.circle_filled(
+                    knob,
+                    knob_r * theme.classic.progress_thumb_dot_frac,
+                    theme.primary,
+                );
+            }
+        } else {
+            painter.circle_filled(knob, knob_r, active_color);
+        }
     }
 
     if hovered_or_down {

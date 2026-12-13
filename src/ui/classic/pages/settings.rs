@@ -168,18 +168,8 @@ fn render_theme_family_header(ui: &mut egui::Ui, theme: &BongTheme, cfg: &mut Ap
         for fam in ThemeFamily::ALL {
             let active = cfg.theme_family == fam;
             let available = fam.is_available();
-            let fill = if active {
-                theme.primary_container
-            } else {
-                unorm_ink(theme.is_light, 0.06)
-            };
-            let fg = if active {
-                theme.on_primary_container
-            } else if available {
-                theme.on_surface_variant
-            } else {
-                theme.text_faint
-            };
+            let (fill, _, chip_fg) = theme.chip(active);
+            let fg = if available { chip_fg } else { theme.text_faint };
             let label = if available {
                 fam.display_name().to_string()
             } else {
@@ -1040,16 +1030,7 @@ fn stepped_percent_slider(
 }
 
 fn chip_option(ui: &mut egui::Ui, theme: &BongTheme, label: &str, selected: bool) -> bool {
-    let fill = if selected {
-        theme.primary_container
-    } else {
-        unorm_ink(theme.is_light, 0.06)
-    };
-    let fg = if selected {
-        theme.on_primary_container
-    } else {
-        theme.on_surface_variant
-    };
+    let (fill, _, fg) = theme.chip(selected);
     let btn = egui::Button::new(RichText::new(label).font(theme.medium(12.5)).color(fg))
         .fill(fill)
         .stroke(Stroke::NONE)

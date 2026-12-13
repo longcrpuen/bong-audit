@@ -178,14 +178,15 @@ pub fn render_home_view(
                     );
                     if !home_recommendations.is_empty() {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (cta_fill, cta_hover, cta_fg) = theme.primary_cta();
                             if icons::pill_icon_button(
                                 ui,
                                 theme,
                                 "Phát tất cả",
                                 12.5,
-                                unorm_ink(theme.is_light, 0.08),
-                                unorm_ink(theme.is_light, 0.14),
-                                theme.on_surface,
+                                cta_fill,
+                                cta_hover,
+                                cta_fg,
                                 12.0,
                                 |p, c, fg| icons::paint_play_icon(p, c, 12.0, fg),
                             )

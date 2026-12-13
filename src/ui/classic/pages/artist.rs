@@ -44,14 +44,15 @@ pub fn render_artist_view(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
+                    let (sec_fill, sec_hover, sec_fg) = theme.secondary_button();
                     if icons::pill_icon_button(
                         ui,
                         theme,
                         "Quay lại",
                         13.0,
-                        theme.surface_container_high,
-                        theme.secondary_container,
-                        theme.on_surface,
+                        sec_fill,
+                        sec_hover,
+                        sec_fg,
                         14.0,
                         |p, c, fg| icons::paint_back_arrow_icon(p, c, 14.0, fg),
                     )
@@ -156,14 +157,15 @@ pub fn render_artist_view(
                                         .max_rect(row_rect)
                                         .layout(Layout::right_to_left(Align::Center)),
                                     |ui| {
+                                        let (cta_fill, cta_hover, cta_fg) = theme.primary_cta();
                                         if icons::pill_icon_button(
                                             ui,
                                             theme,
                                             "Phát tất cả",
                                             13.0,
-                                            theme.primary,
-                                            theme.primary.linear_multiply(1.08),
-                                            theme.on_primary,
+                                            cta_fill,
+                                            cta_hover,
+                                            cta_fg,
                                             14.0,
                                             |p, c, fg| icons::paint_play_icon(p, c, 14.0, fg),
                                         )

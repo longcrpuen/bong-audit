@@ -1254,7 +1254,11 @@ fn render_nav_item_row(
                 ui.painter().rect_filled(row_rect, radius, ink_fill);
             }
             NavStyle::LeftBar => {
-                let sel = if theme.is_light { 0.12 } else { 0.06 };
+                let sel = if theme.is_light {
+                    0.12
+                } else {
+                    theme.classic.nav_item.selected_alpha
+                };
                 ui.painter()
                     .rect_filled(row_rect, radius, unorm_ink(theme.is_light, sel));
                 let bar = Rect::from_center_size(
@@ -1455,6 +1459,8 @@ pub fn sidebar_fill(theme: &BongTheme) -> Color32 {
 pub fn central_fill(theme: &BongTheme) -> Color32 {
     if theme.preset == ThemePreset::LinuxRice {
         theme.central_panel_fill()
+    } else if let Some([a, _]) = theme.classic.sheet {
+        unorm_ink(theme.is_light, a)
     } else {
         Color32::TRANSPARENT
     }

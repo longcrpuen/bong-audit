@@ -569,6 +569,10 @@ impl ClassicShell {
                 .frame(
                     egui::Frame::new()
                         .fill(central_fill(&self.theme))
+                        .corner_radius(egui::CornerRadius {
+                            nw: self.theme.classic.sheet.map_or(0, |[_, r]| r as u8),
+                            ..egui::CornerRadius::ZERO
+                        })
                         .stroke(egui::Stroke::NONE)
                         .inner_margin(egui::Margin::ZERO),
                 )

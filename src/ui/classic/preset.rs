@@ -434,6 +434,7 @@ impl PresetId {
                     side_pad: 12.0,
                     surface_alpha: 0.86,
                 },
+                button_fill: [0.05, 0.05],
                 crossfade_secs: BACKDROP_CROSSFADE_SECS,
                 font: UiFontFamily::Inter,
                 ..ClassicPreset::base(Self::BetterYtm)
@@ -614,10 +615,12 @@ impl PresetId {
             Self::Fluent => ClassicPreset {
                 id: Self::Fluent,
                 np_dim: 0.6,
+                page_dim: 0.35,
                 bg_saturation: 1.2,
                 accent: AccentMode::System,
                 solid_dark: Color32::from_rgb(0x20, 0x20, 0x20),
                 solid_light: Some(Color32::from_rgb(0xF3, 0xF3, 0xF3)),
+                text_dim_dark: Some(Color32::from_rgb(0xC5, 0xC5, 0xC5)),
                 menu_color: Some(Color32::from_rgb(0x2C, 0x2C, 0x2C)),
                 page_bg: PageBg::Solid,
                 top_bar_solid: true,
@@ -631,10 +634,19 @@ impl PresetId {
                 bar_height: 80.0,
                 bar_alpha: 0.0,
                 bar_border: true,
+                progress_px: 4.0,
+                progress_thumb_px: 10.0,
+                progress_thumb_color: Some(Color32::from_rgb(0x45, 0x45, 0x45)),
+                progress_thumb_dot_frac: 0.6,
                 sidebar: SidebarStyle::Transparent,
                 nav_style: NavStyle::LeftBar,
                 nav_radius: 4,
                 accent_controls_default: true,
+                panel_radius: 8,
+                menu_radius: 8,
+                menu_border_alpha: 0.08,
+                sheet: Some([0.05, 8.0]),
+                chip_accent: true,
                 card_radius: 8,
                 chip_radius: 4,
                 thumb_radius: 4,
@@ -652,6 +664,7 @@ impl PresetId {
                 },
                 nav_item: NavItemLook {
                     hover_alpha: 0.06,
+                    selected_alpha: 0.06,
                     ..NavItemLook::BASE
                 },
                 card_fill: 0.05,
@@ -829,6 +842,16 @@ pub struct ClassicPreset {
     pub progress_alpha: f32,
     pub progress_thumb: bool,
     pub progress_thumb_px: f32,
+    /// Ring fill behind the seek dot (`chrome.progress_thumb_color`).
+    pub progress_thumb_color: Option<Color32>,
+    /// Inner accent dot radius fraction (`chrome.progress_thumb_dot_frac`, `0.0` = none).
+    pub progress_thumb_dot_frac: f32,
+    /// Layered sheet fill alpha and top-left corner radius (`app.sheet`).
+    pub sheet: Option<[f32; 2]>,
+    /// Selected filter/tab chips use the active accent fill (`app.chip == "accent"`).
+    pub chip_accent: bool,
+    /// Secondary pill button fill & hover increment (`app.controls.button_fill`, `button_hover`).
+    pub button_fill: [f32; 2],
     pub play_button: PlayButtonStyle,
     pub play_scale: f32,
     pub transport_gap: Option<f32>,
@@ -978,6 +1001,11 @@ impl ClassicPreset {
             progress_alpha: 1.0,
             progress_thumb: true,
             progress_thumb_px: 6.2,
+            progress_thumb_color: None,
+            progress_thumb_dot_frac: 0.0,
+            sheet: None,
+            chip_accent: false,
+            button_fill: [0.10, 0.08],
             play_button: PlayButtonStyle::Filled,
             play_scale: 1.0,
             transport_gap: None,
@@ -1231,17 +1259,38 @@ fn read_hkcu_dword(subkey: &str, value_name: &str) -> Option<u32> {
     if status.is_ok() { Some(data) } else { None }
 }
 
-/// Reads Windows DWM accent color (`HKCU\Software\Microsoft\Windows\DWM\ColorizationColor`),
-/// falling back safely to Fluent Sky `#60CDFF`.
-pub fn read_windows_accent_color() -> Color32 {
-    #[cfg(windows)]
-    if let Some(argb) = read_hkcu_dword(r"Software\Microsoft\Windows\DWM", "ColorizationColor") {
+/// Resolves Windows DWM accent from `AccentColor` (0xAABBGGRR) then `ColorizationColor` (0xAARRGGBB).
+pub fn accent_from_dwm(accent_abgr: Option<u32>, colorization_argb: Option<u32>) -> Color32 {
+    if let Some(abgr) = accent_abgr {
+        let r = (abgr & 0xFF) as u8;
+        let g = ((abgr >> 8) & 0xFF) as u8;
+        let b = ((abgr >> 16) & 0xFF) as u8;
+        return Color32::from_rgb(r, g, b);
+    }
+    if let Some(argb) = colorization_argb {
         let r = ((argb >> 16) & 0xFF) as u8;
         let g = ((argb >> 8) & 0xFF) as u8;
         let b = (argb & 0xFF) as u8;
         return Color32::from_rgb(r, g, b);
     }
     FLUENT_FALLBACK_ACCENT
+}
+
+/// Reads Windows DWM accent color (`HKCU\Software\Microsoft\Windows\DWM\AccentColor` then `ColorizationColor`),
+/// falling back safely to Fluent Sky `#60CDFF`.
+pub fn read_windows_accent_color() -> Color32 {
+    #[cfg(windows)]
+    {
+        const DWM: &str = r"Software\Microsoft\Windows\DWM";
+        accent_from_dwm(
+            read_hkcu_dword(DWM, "AccentColor"),
+            read_hkcu_dword(DWM, "ColorizationColor"),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        FLUENT_FALLBACK_ACCENT
+    }
 }
 
 /// Reads Windows app light/dark preference (`AppsUseLightTheme`), defaulting to `false` (Dark).
@@ -1632,7 +1681,6 @@ mod tests {
             PresetId::AppleMusicRefine,
             PresetId::BetterYtm,
             PresetId::Spicy,
-            PresetId::Fluent,
         ] {
             let s = sib.spec();
             assert_eq!(s.disc_secs, None, "{sib:?}");
@@ -1662,5 +1710,49 @@ mod tests {
             PresetId::AppleMusicRefine.spec().page_luma_floor,
             crate::ui::classic::backdrop::STATIC_LUMA_FLOOR
         );
+    }
+
+    #[test]
+    fn fluent_2c2_tokens_match_fluent_json_and_dwm_accent_parses() {
+        let fluent = PresetId::Fluent.spec();
+        assert_eq!(fluent.text_dim_dark, Some(Color32::from_rgb(0xC5, 0xC5, 0xC5)));
+        assert_eq!(fluent.page_dim, 0.35);
+        assert_eq!(fluent.progress_px, 4.0);
+        assert_eq!(fluent.progress_thumb_px, 10.0);
+        assert_eq!(
+            fluent.progress_thumb_color,
+            Some(Color32::from_rgb(0x45, 0x45, 0x45))
+        );
+        assert_eq!(fluent.progress_thumb_dot_frac, 0.6);
+        assert_eq!(fluent.panel_radius, 8);
+        assert_eq!(fluent.menu_radius, 8);
+        assert_eq!(fluent.menu_border_alpha, 0.08);
+        assert_eq!(fluent.sheet, Some([0.05, 8.0]));
+        assert!(fluent.chip_accent);
+        assert_eq!(fluent.nav_item.hover_alpha, 0.06);
+        assert_eq!(fluent.nav_item.selected_alpha, 0.06);
+        assert_eq!(PresetId::BetterYtm.spec().button_fill, [0.05, 0.05]);
+
+        for other in [
+            PresetId::AppleMusicRefine,
+            PresetId::BetterYtm,
+            PresetId::Spicy,
+            PresetId::Clarity,
+        ] {
+            let s = other.spec();
+            assert_eq!(s.sheet, None, "{other:?}");
+            assert!(!s.chip_accent, "{other:?}");
+            assert_eq!(s.progress_thumb_dot_frac, 0.0, "{other:?}");
+            assert_eq!(s.progress_thumb_color, None, "{other:?}");
+        }
+
+        let win_blue = Color32::from_rgb(0x00, 0x78, 0xD7);
+        assert_eq!(accent_from_dwm(Some(0xFFD7_7800), None), win_blue);
+        assert_eq!(accent_from_dwm(None, Some(0xC400_78D7)), win_blue);
+        assert_eq!(
+            accent_from_dwm(Some(0xFF11_2233), Some(0xC400_78D7)),
+            Color32::from_rgb(0x33, 0x22, 0x11)
+        );
+        assert_eq!(accent_from_dwm(None, None), FLUENT_FALLBACK_ACCENT);
     }
 }

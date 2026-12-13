@@ -66,20 +66,13 @@ pub fn render_library_view(
                         ),
                     ] {
                         let selected = sub_tab == tab;
+                        let (chip_fill, _, chip_fg) = theme.chip(selected);
                         let btn = egui::Button::new(
                             RichText::new(label)
                                 .font(theme.ui_font(13.0))
-                                .color(if selected {
-                                    theme.on_secondary_container
-                                } else {
-                                    theme.on_surface_variant
-                                }),
+                                .color(chip_fg),
                         )
-                        .fill(if selected {
-                            theme.secondary_container
-                        } else {
-                            theme.surface_container_low
-                        })
+                        .fill(chip_fill)
                         .stroke(Stroke::NONE)
                         .min_size(vec2(0.0, theme.classic.chip_height))
                         .corner_radius(CornerRadius::same(theme.classic.chip_radius));
@@ -95,15 +88,16 @@ pub fn render_library_view(
                                 history.iter().map(PlayHistoryEntry::to_track).collect()
                             }
                         };
+                        let (cta_fill, cta_hover, cta_fg) = theme.primary_cta();
                         if !play_all_tracks.is_empty()
                             && icons::pill_icon_button(
                                 ui,
                                 theme,
                                 "Phát tất cả",
                                 13.0,
-                                theme.primary_container,
-                                theme.primary_container.linear_multiply(1.1),
-                                theme.on_primary_container,
+                                cta_fill,
+                                cta_hover,
+                                cta_fg,
                                 14.0,
                                 |p, c, fg| icons::paint_play_icon(p, c, 14.0, fg),
                             )
@@ -111,15 +105,16 @@ pub fn render_library_view(
                         {
                             actions.set_queue_and_play = Some((play_all_tracks, 0));
                         }
+                        let (sec_fill, _, sec_fg) = theme.secondary_button();
                         if sub_tab == LibrarySubTab::History
                             && ui
                                 .add(
                                     egui::Button::new(
                                         RichText::new("Làm mới")
                                             .font(theme.medium(12.0))
-                                            .color(theme.on_surface_variant),
+                                            .color(sec_fg),
                                     )
-                                    .fill(theme.surface_container_low)
+                                    .fill(sec_fill)
                                     .stroke(Stroke::NONE)
                                     .min_size(vec2(0.0, theme.classic.chip_height))
                                     .corner_radius(CornerRadius::same(theme.classic.chip_radius)),

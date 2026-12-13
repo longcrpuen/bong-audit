@@ -57,6 +57,16 @@ pub const TEXT_LIGHT: Color32 = Color32::from_rgb(0x16, 0x14, 0x1A);
 pub const TEXT_DIM_LIGHT: Color32 = Color32::from_rgb(0x56, 0x52, 0x5E);
 pub const TEXT_FAINT_LIGHT: Color32 = Color32::from_rgb(0x7C, 0x76, 0x84);
 
+/// Pure ink (`WHITE` or `BLACK`) maximizing contrast; keeps >= 4.58:1 on any opaque fill.
+#[inline]
+pub fn ink_on(fill: Color32) -> Color32 {
+    if wcag_contrast(Color32::WHITE, fill) >= wcag_contrast(Color32::BLACK, fill) {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    }
+}
+
 /// Deepens bright accents in Light Mode until WCAG contrast against `bg` is at least `min_contrast`.
 pub fn deepen_for_light(accent: Color32, bg: Color32, min_contrast: f32) -> Color32 {
     if wcag_contrast(accent, bg) >= min_contrast {
@@ -300,14 +310,10 @@ impl BongTheme {
             let primary = if is_achromatic_white {
                 TEXT_LIGHT
             } else {
-                // Darken against surface_container (darker than surface) so active row titles keep >= 3.0 contrast on both.
-                deepen_for_light(raw_accent, surface_container, 3.0)
+                // ytm-rs deepens current titles to 4.5 against the elevated surface container.
+                deepen_for_light(raw_accent, surface_container_high, 4.5)
             };
-            let on_primary = if wcag_contrast(Color32::WHITE, primary) >= wcag_contrast(TEXT_LIGHT, primary) {
-                Color32::WHITE
-            } else {
-                TEXT_LIGHT
-            };
+            let on_primary = ink_on(primary);
             let primary_container = mix_rgb(surface, primary, 0.16);
             let on_primary_container = if wcag_contrast(primary, primary_container) >= 4.5 {
                 primary
@@ -345,11 +351,7 @@ impl BongTheme {
             } else {
                 hct_tone_color(hue, chroma.clamp(40.0, 80.0), 74.0)
             };
-            let on_primary = if relative_luminance(primary) > 0.38 {
-                Color32::from_rgb(18, 18, 22)
-            } else {
-                Color32::WHITE
-            };
+            let on_primary = ink_on(primary);
             let primary_container = mix_rgb(surface, primary, 0.28);
             let on_primary_container = mix_rgb(primary, Color32::WHITE, 0.78);
             let secondary_container = mix_rgb(surface_container_high, primary, 0.10);
@@ -548,11 +550,7 @@ impl BongTheme {
                 } else {
                     hct_tone_color(hue, chroma.clamp(40.0, 80.0), 74.0)
                 };
-                let on_p = if relative_luminance(p) > 0.38 {
-                    Color32::from_rgb(18, 18, 22)
-                } else {
-                    Color32::WHITE
-                };
+                let on_p = ink_on(p);
                 let pc = mix_rgb(base, p, 0.28);
                 let on_pc = mix_rgb(p, Color32::WHITE, 0.78);
                 let sc = mix_rgb(surface_container_high, p, 0.10);
@@ -598,10 +596,16 @@ impl BongTheme {
             return d;
         }
         let l = |a: Color32, b: Color32| lerp_premul(a, b, t);
+        let surface = l(self.surface, d.surface);
+        let primary = l(self.primary, d.primary);
+        let primary_container = l(self.primary_container, d.primary_container);
+        let secondary_container = l(self.secondary_container, d.secondary_container);
+        // Text never lerps through mid-gray; snap ink to whichever pure pole maximizes contrast.
+        let ink = ink_on(surface);
         Self {
-            is_light: t < 0.5,
+            is_light: ink == Color32::BLACK,
             chrome_t: t,
-            surface: l(self.surface, d.surface),
+            surface,
             surface_container_low: l(self.surface_container_low, d.surface_container_low),
             surface_container: l(self.surface_container, d.surface_container),
             surface_container_high: l(self.surface_container_high, d.surface_container_high),
@@ -609,19 +613,59 @@ impl BongTheme {
                 self.surface_container_highest,
                 d.surface_container_highest,
             ),
-            primary: l(self.primary, d.primary),
-            on_primary: l(self.on_primary, d.on_primary),
-            primary_container: l(self.primary_container, d.primary_container),
-            on_primary_container: l(self.on_primary_container, d.on_primary_container),
-            secondary_container: l(self.secondary_container, d.secondary_container),
-            on_secondary_container: l(self.on_secondary_container, d.on_secondary_container),
-            on_surface: l(self.on_surface, d.on_surface),
-            on_surface_variant: l(self.on_surface_variant, d.on_surface_variant),
-            text_faint: l(self.text_faint, d.text_faint),
-            active_title: l(self.active_title, d.active_title),
+            primary,
+            on_primary: ink_on(primary),
+            primary_container,
+            on_primary_container: ink_on(primary_container),
+            secondary_container,
+            on_secondary_container: ink_on(secondary_container),
+            on_surface: ink,
+            on_surface_variant: ink,
+            text_faint: ink,
+            active_title: ink,
             error: l(self.error, d.error),
             error_container: l(self.error_container, d.error_container),
             ..*self
+        }
+    }
+
+    /// Returns `(fill, hover_fill, fg)` for selectable filter/tab chips (`ytm-rs` `widgets.rs:657`).
+    pub fn chip(&self, selected: bool) -> (Color32, Color32, Color32) {
+        if selected {
+            if self.classic.chip_accent {
+                (self.primary, self.primary, self.on_primary)
+            } else {
+                (self.on_surface, self.on_surface, ink_on(self.on_surface))
+            }
+        } else {
+            (
+                unorm_ink(self.is_light, 0.09),
+                unorm_ink(self.is_light, 0.15),
+                self.on_surface,
+            )
+        }
+    }
+
+    /// Returns `(fill, hover_fill, fg)` for secondary pill buttons (`ytm-rs` `widgets.rs:593`).
+    pub fn secondary_button(&self) -> (Color32, Color32, Color32) {
+        let [a, h] = self.classic.button_fill;
+        (
+            unorm_ink(self.is_light, a),
+            unorm_ink(self.is_light, a + h),
+            self.on_surface,
+        )
+    }
+
+    /// Returns `(fill, hover_fill, fg)` for primary `"Phát tất cả"` CTAs (`ytm-rs` `widgets.rs:591`).
+    pub fn primary_cta(&self) -> (Color32, Color32, Color32) {
+        if self.is_light {
+            (self.on_surface, Color32::BLACK, Color32::WHITE)
+        } else {
+            (
+                Color32::from_gray(240),
+                Color32::WHITE,
+                Color32::from_gray(12),
+            )
         }
     }
 
@@ -1048,9 +1092,10 @@ mod tests {
 
             let mid = light.lerp_to_dark(0.5);
             assert_eq!(mid.chrome_t, 0.5);
-            let between = |m: u8, a: u8, b: u8| m >= a.min(b).saturating_sub(1) && m <= a.max(b) + 1;
-            assert!(between(mid.on_surface.r(), light.on_surface.r(), dark.on_surface.r()));
-            assert!(between(mid.surface.g(), light.surface.g(), dark.surface.g()));
+            assert!(
+                wcag_contrast(mid.on_surface, mid.surface) >= 4.5,
+                "{preset_id:?}: mid lerp ink contrast < 4.5"
+            );
             assert_ne!(mid.surface, light.surface);
             assert_ne!(mid.surface, dark.surface);
             assert_ne!(notch_fill_blend(&mid), notch_fill(true));
@@ -1235,5 +1280,167 @@ mod tests {
             light.dark_for_now_playing().on_surface_variant,
             Color32::from_rgb(0xB3, 0xB3, 0xB3)
         );
+    }
+
+    #[test]
+    fn fluent_system_accent_derives_contrast_safe_dark_and_light_variants() {
+        let accents = [
+            (Color32::from_rgb(0x00, 0x78, 0xD7), true),
+            (Color32::from_rgb(0xFF, 0xB9, 0x00), true),
+            (Color32::from_rgb(0xE8, 0x11, 0x23), true),
+            (Color32::from_rgb(0x10, 0x7C, 0x10), true),
+            (Color32::from_rgb(0x60, 0xCD, 0xFF), true),
+            (Color32::from_rgb(0xF0, 0xF0, 0xF0), false),
+            (Color32::from_rgb(0x10, 0x10, 0x10), false),
+        ];
+        for (sys, chromatic) in accents {
+            let dark = BongTheme::from_appearance(
+                &AppearanceConfig {
+                    preset: PresetId::Fluent,
+                    theme_mode: ThemeMode::Dark,
+                    ..Default::default()
+                },
+                None,
+                sys,
+                false,
+            );
+            let light = BongTheme::from_appearance(
+                &AppearanceConfig {
+                    preset: PresetId::Fluent,
+                    theme_mode: ThemeMode::Light,
+                    ..Default::default()
+                },
+                None,
+                sys,
+                true,
+            );
+            for (label, t) in [("dark", &dark), ("light", &light)] {
+                let p_surf = wcag_contrast(t.primary, t.surface);
+                let on_p = wcag_contrast(t.on_primary, t.primary);
+                assert!(p_surf >= 4.5, "{sys:?} {label}: primary/surface {p_surf:.2} < 4.5");
+                assert!(on_p >= 4.5, "{sys:?} {label}: on_primary/primary {on_p:.2} < 4.5");
+            }
+            if chromatic {
+                assert!(
+                    relative_luminance(light.primary) <= relative_luminance(dark.primary),
+                    "{sys:?}: light primary ({:?}) should not be brighter than dark primary ({:?})",
+                    light.primary,
+                    dark.primary
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn five_presets_interactive_surfaces_meet_wcag_aa_dark_and_light() {
+        let covers = [
+            Color32::from_rgb(0xFF, 0xEE, 0x40),
+            Color32::from_rgb(0x10, 0x20, 0x40),
+        ];
+        let sys_accent = Color32::from_rgb(0x00, 0x78, 0xD7);
+
+        for preset_id in PresetId::ALL {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                let mut min_primary = f32::INFINITY;
+                let mut min_secondary = f32::INFINITY;
+                let mut min_chip_idle = f32::INFINITY;
+                let mut min_chip_sel = f32::INFINITY;
+                let mut min_sec_btn = f32::INFINITY;
+                let mut min_cta = f32::INFINITY;
+                let mut min_lerp = f32::INFINITY;
+
+                for cover in covers {
+                    let theme = BongTheme::from_appearance(
+                        &AppearanceConfig {
+                            preset: preset_id,
+                            theme_mode: mode,
+                            ..Default::default()
+                        },
+                        Some(cover),
+                        sys_accent,
+                        mode == ThemeMode::Light,
+                    );
+                    let bg = theme.surface;
+
+                    let c_prim = wcag_contrast(theme.on_surface, bg);
+                    let c_sec = wcag_contrast(theme.on_surface_variant, bg);
+                    let c_faint = wcag_contrast(theme.text_faint, bg);
+                    min_primary = min_primary.min(c_prim);
+                    min_secondary = min_secondary.min(c_sec);
+                    assert!(c_prim >= 4.5, "{preset_id:?} {mode:?}: primary text {c_prim:.2}");
+                    assert!(c_sec >= 4.5, "{preset_id:?} {mode:?}: secondary text {c_sec:.2}");
+                    assert!(c_faint >= 3.0, "{preset_id:?} {mode:?}: text_faint {c_faint:.2}");
+
+                    let (ci_fill, ci_hover, ci_fg) = theme.chip(false);
+                    let ci_idle_c = wcag_contrast(ci_fg, blend_over(ci_fill, bg));
+                    let ci_hover_c = wcag_contrast(ci_fg, blend_over(ci_hover, bg));
+                    min_chip_idle = min_chip_idle.min(ci_idle_c.min(ci_hover_c));
+                    assert!(ci_idle_c >= 4.5, "{preset_id:?} {mode:?}: chip idle {ci_idle_c:.2}");
+                    assert!(ci_hover_c >= 4.5, "{preset_id:?} {mode:?}: chip hover {ci_hover_c:.2}");
+
+                    let (cs_fill, _, cs_fg) = theme.chip(true);
+                    let cs_fg_c = wcag_contrast(cs_fg, cs_fill);
+                    let cs_bg_c = wcag_contrast(cs_fill, bg);
+                    min_chip_sel = min_chip_sel.min(cs_fg_c);
+                    assert!(cs_fg_c >= 4.5, "{preset_id:?} {mode:?}: chip sel fg {cs_fg_c:.2}");
+                    assert!(cs_bg_c >= 3.0, "{preset_id:?} {mode:?}: chip sel vs bg {cs_bg_c:.2}");
+
+                    let (sb_fill, sb_hover, sb_fg) = theme.secondary_button();
+                    let sb_idle_c = wcag_contrast(sb_fg, blend_over(sb_fill, bg));
+                    let sb_hover_c = wcag_contrast(sb_fg, blend_over(sb_hover, bg));
+                    min_sec_btn = min_sec_btn.min(sb_idle_c.min(sb_hover_c));
+                    assert!(sb_idle_c >= 4.5, "{preset_id:?} {mode:?}: sec btn idle {sb_idle_c:.2}");
+                    assert!(sb_hover_c >= 4.5, "{preset_id:?} {mode:?}: sec btn hover {sb_hover_c:.2}");
+
+                    let (cta_fill, cta_hover, cta_fg) = theme.primary_cta();
+                    let cta_fg_c = wcag_contrast(cta_fg, cta_fill);
+                    let cta_hover_c = wcag_contrast(cta_fg, cta_hover);
+                    let cta_bg_c = wcag_contrast(cta_fill, bg);
+                    min_cta = min_cta.min(cta_fg_c.min(cta_hover_c));
+                    assert!(cta_fg_c >= 4.5, "{preset_id:?} {mode:?}: cta fg {cta_fg_c:.2}");
+                    assert!(cta_hover_c >= 4.5, "{preset_id:?} {mode:?}: cta hover {cta_hover_c:.2}");
+                    assert!(cta_bg_c >= 3.0, "{preset_id:?} {mode:?}: cta vs bg {cta_bg_c:.2}");
+
+                    let row_bg = blend_over(unorm_ink(theme.is_light, theme.classic.row_look.current_alpha), bg);
+                    let row_c = wcag_contrast(theme.active_row_title_color(Some(cover)), row_bg);
+                    assert!(row_c >= 4.5, "{preset_id:?} {mode:?}: active row {row_c:.2}");
+
+                    if mode == ThemeMode::Light {
+                        for t in [0.0_f32, 0.5, 1.0] {
+                            let m = theme.lerp_to_dark(t);
+                            let m_prim = wcag_contrast(m.on_surface, m.surface);
+                            let m_var = wcag_contrast(m.on_surface_variant, m.surface);
+                            let m_on_p = wcag_contrast(m.on_primary, m.primary);
+                            let m_icon_hov = wcag_contrast(
+                                m.on_surface,
+                                blend_over(unorm_ink(m.is_light, 0.10), m.surface),
+                            );
+                            let var_min = if t == 0.0 || t == 1.0 { 4.5 } else { 3.0 };
+                            min_lerp = min_lerp.min(m_prim.min(m_var).min(m_on_p).min(m_icon_hov));
+                            assert!(m_prim >= 4.5, "{preset_id:?} t={t}: on_surface {m_prim:.2}");
+                            assert!(m_var >= var_min, "{preset_id:?} t={t}: on_surface_variant {m_var:.2}");
+                            assert!(m_on_p >= 4.5, "{preset_id:?} t={t}: on_primary {m_on_p:.2}");
+                            assert!(m_icon_hov >= 3.0, "{preset_id:?} t={t}: icon hover {m_icon_hov:.2}");
+                        }
+                    }
+                }
+                eprintln!(
+                    "MATRIX|{:?}|{:?}|prim={:.2}|sec={:.2}|chip_idle={:.2}|chip_sel={:.2}|sec_btn={:.2}|cta={:.2}|lerp={}",
+                    preset_id,
+                    mode,
+                    min_primary,
+                    min_secondary,
+                    min_chip_idle,
+                    min_chip_sel,
+                    min_sec_btn,
+                    min_cta,
+                    if mode == ThemeMode::Light {
+                        format!("{min_lerp:.2}")
+                    } else {
+                        "-".to_string()
+                    }
+                );
+            }
+        }
     }
 }
