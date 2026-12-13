@@ -2,26 +2,29 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::copy_nonoverlapping;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND, RECT};
+use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND, RECT, S_FALSE, S_OK};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC,
-    D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BOX, D3D11_BUFFER_DESC,
-    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_ALWAYS, D3D11_CPU_ACCESS_WRITE,
-    D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_CULL_NONE, D3D11_FILL_SOLID,
+    D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VERTEX_BUFFER,
+    D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BOX,
+    D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_ALWAYS,
+    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_CULL_NONE, D3D11_FILL_SOLID,
     D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_INPUT_ELEMENT_DESC,
     D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_SUBRESOURCE_DATA,
-    D3D11_TEX2D_SRV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer,
-    ID3D11Device, ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader,
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT, D3D11_QUERY_DESC, D3D11_QUERY_TIMESTAMP,
+    D3D11_QUERY_TIMESTAMP_DISJOINT, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
+    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
+    D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_SRV,
+    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
+    D3D11_VIEWPORT, D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
+    ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader, ID3D11Query,
     ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
     ID3D11Texture2D, ID3D11VertexShader,
 };
@@ -71,6 +74,422 @@ pub(crate) const GLASS_LEVELS: usize = 3;
 
 /// Hard-lock integrated GPU 0 (`MINIMUM_POWER`) so Optimus never wakes discrete GPU 1 for PCIe copy Present.
 pub(crate) const D3D11_GPU_PREFERENCE: DXGI_GPU_PREFERENCE = DXGI_GPU_PREFERENCE_MINIMUM_POWER;
+
+const GPU_PROF_RING_LEN: usize = 4;
+const GPU_PROF_MAX_SPANS: usize = 8;
+
+/// Opt-in D3D11 GPU timestamp profiler gate (`BONG_GPU_PROFILE=1`), read once per process.
+pub fn gpu_profile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("BONG_GPU_PROFILE").ok().as_deref() == Some("1"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GpuFrameTimings {
+    total_ms: f64,
+    kawarp_ms: f64,
+    glass_ms: f64,
+    egui_ms: f64,
+}
+
+fn compute_gpu_frame_timings(
+    disjoint: bool,
+    frequency: u64,
+    t_start: u64,
+    t_end: u64,
+    kawarp_spans: &[(u64, u64)],
+    glass_spans: &[(u64, u64)],
+) -> Option<GpuFrameTimings> {
+    if disjoint || frequency == 0 {
+        return None;
+    }
+    let tick_to_ms =
+        |start: u64, end: u64| end.saturating_sub(start) as f64 / frequency as f64 * 1000.0;
+    let total_ms = tick_to_ms(t_start, t_end);
+    let kawarp_ms: f64 = kawarp_spans.iter().map(|&(s, e)| tick_to_ms(s, e)).sum();
+    let glass_ms: f64 = glass_spans.iter().map(|&(s, e)| tick_to_ms(s, e)).sum();
+    let egui_ms = (total_ms - kawarp_ms - glass_ms).max(0.0);
+    Some(GpuFrameTimings {
+        total_ms,
+        kawarp_ms,
+        glass_ms,
+        egui_ms,
+    })
+}
+
+enum QueryPoll<T> {
+    Ready(T),
+    NotReady,
+    Error,
+}
+
+unsafe fn poll_query_data<T: Default>(
+    context: &ID3D11DeviceContext,
+    query: &ID3D11Query,
+) -> QueryPoll<T> {
+    let mut out = T::default();
+    // Call raw COM vtable `GetData` directly because `windows::core::Result` collapses `S_FALSE` into `Ok(())`.
+    let hr = unsafe {
+        (context.vtable().GetData)(
+            context.as_raw(),
+            query.as_raw(),
+            (&mut out as *mut T).cast::<c_void>(),
+            size_of::<T>() as u32,
+            D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+        )
+    };
+    if hr == S_OK {
+        QueryPoll::Ready(out)
+    } else if hr == S_FALSE {
+        QueryPoll::NotReady
+    } else {
+        QueryPoll::Error
+    }
+}
+
+struct GpuQuerySlot {
+    disjoint: ID3D11Query,
+    t_start: ID3D11Query,
+    t_end: ID3D11Query,
+    kawarp_spans: [(ID3D11Query, ID3D11Query); GPU_PROF_MAX_SPANS],
+    glass_spans: [(ID3D11Query, ID3D11Query); GPU_PROF_MAX_SPANS],
+    in_flight: bool,
+    kawarp_span_count: usize,
+    glass_span_count: usize,
+}
+
+impl GpuQuerySlot {
+    unsafe fn new(device: &ID3D11Device) -> Result<Self, D3d11Error> {
+        let mk_query = |kind| -> Result<ID3D11Query, D3d11Error> {
+            let desc = D3D11_QUERY_DESC {
+                Query: kind,
+                MiscFlags: 0,
+            };
+            let mut q = None;
+            unsafe { device.CreateQuery(&desc, Some(&mut q))? };
+            q.ok_or(D3d11Error::EmptySwapChain)
+        };
+        let mk_span = || -> Result<(ID3D11Query, ID3D11Query), D3d11Error> {
+            Ok((
+                mk_query(D3D11_QUERY_TIMESTAMP)?,
+                mk_query(D3D11_QUERY_TIMESTAMP)?,
+            ))
+        };
+        Ok(Self {
+            disjoint: mk_query(D3D11_QUERY_TIMESTAMP_DISJOINT)?,
+            t_start: mk_query(D3D11_QUERY_TIMESTAMP)?,
+            t_end: mk_query(D3D11_QUERY_TIMESTAMP)?,
+            kawarp_spans: [
+                mk_span()?,
+                mk_span()?,
+                mk_span()?,
+                mk_span()?,
+                mk_span()?,
+                mk_span()?,
+                mk_span()?,
+                mk_span()?,
+            ],
+            glass_spans: [
+                mk_span()?,
+                mk_span()?,
+                mk_span()?,
+                mk_span()?,
+                mk_span()?,
+                mk_span()?,
+                mk_span()?,
+                mk_span()?,
+            ],
+            in_flight: false,
+            kawarp_span_count: 0,
+            glass_span_count: 0,
+        })
+    }
+
+    unsafe fn try_resolve(
+        &self,
+        context: &ID3D11DeviceContext,
+    ) -> QueryPoll<Option<GpuFrameTimings>> {
+        let disjoint = match unsafe {
+            poll_query_data::<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>(context, &self.disjoint)
+        } {
+            QueryPoll::Ready(d) => d,
+            QueryPoll::NotReady => return QueryPoll::NotReady,
+            QueryPoll::Error => return QueryPoll::Error,
+        };
+        if disjoint.Disjoint.as_bool() || disjoint.Frequency == 0 {
+            return QueryPoll::Ready(None);
+        }
+        let t_start = match unsafe { poll_query_data::<u64>(context, &self.t_start) } {
+            QueryPoll::Ready(v) => v,
+            QueryPoll::NotReady => return QueryPoll::NotReady,
+            QueryPoll::Error => return QueryPoll::Error,
+        };
+        let t_end = match unsafe { poll_query_data::<u64>(context, &self.t_end) } {
+            QueryPoll::Ready(v) => v,
+            QueryPoll::NotReady => return QueryPoll::NotReady,
+            QueryPoll::Error => return QueryPoll::Error,
+        };
+
+        let mut kawarp_ticks = [(0u64, 0u64); GPU_PROF_MAX_SPANS];
+        for (dst, (qs, qe)) in kawarp_ticks
+            .iter_mut()
+            .zip(self.kawarp_spans.iter())
+            .take(self.kawarp_span_count)
+        {
+            let s = match unsafe { poll_query_data::<u64>(context, qs) } {
+                QueryPoll::Ready(v) => v,
+                QueryPoll::NotReady => return QueryPoll::NotReady,
+                QueryPoll::Error => return QueryPoll::Error,
+            };
+            let e = match unsafe { poll_query_data::<u64>(context, qe) } {
+                QueryPoll::Ready(v) => v,
+                QueryPoll::NotReady => return QueryPoll::NotReady,
+                QueryPoll::Error => return QueryPoll::Error,
+            };
+            *dst = (s, e);
+        }
+
+        let mut glass_ticks = [(0u64, 0u64); GPU_PROF_MAX_SPANS];
+        for (dst, (qs, qe)) in glass_ticks
+            .iter_mut()
+            .zip(self.glass_spans.iter())
+            .take(self.glass_span_count)
+        {
+            let s = match unsafe { poll_query_data::<u64>(context, qs) } {
+                QueryPoll::Ready(v) => v,
+                QueryPoll::NotReady => return QueryPoll::NotReady,
+                QueryPoll::Error => return QueryPoll::Error,
+            };
+            let e = match unsafe { poll_query_data::<u64>(context, qe) } {
+                QueryPoll::Ready(v) => v,
+                QueryPoll::NotReady => return QueryPoll::NotReady,
+                QueryPoll::Error => return QueryPoll::Error,
+            };
+            *dst = (s, e);
+        }
+
+        QueryPoll::Ready(compute_gpu_frame_timings(
+            false,
+            disjoint.Frequency,
+            t_start,
+            t_end,
+            &kawarp_ticks[..self.kawarp_span_count],
+            &glass_ticks[..self.glass_span_count],
+        ))
+    }
+}
+
+struct FrameCounters {
+    draw_calls: u64,
+    vertices: u64,
+    tex_uploads: u64,
+    kawarp_full: u64,
+    kawarp_blit: u64,
+    glass_ops: u64,
+    glass_kpx: f64,
+    cpu_render_ms: f64,
+    present_ms: f64,
+}
+
+struct GpuProfiler {
+    slots: [GpuQuerySlot; GPU_PROF_RING_LEN],
+    write_idx: usize,
+    pace_mode: &'static str,
+    window_start: Instant,
+    frames: u64,
+    mode_counts: Vec<(&'static str, u32)>,
+    draw_calls_sum: u64,
+    vertices_sum: u64,
+    tex_uploads_sum: u64,
+    kawarp_full_sum: u64,
+    kawarp_blit_sum: u64,
+    glass_ops_sum: u64,
+    glass_kpx_sum: f64,
+    cpu_render_sum_ms: f64,
+    present_sum_ms: f64,
+    gpu_samples: u64,
+    gpu_total_sum_ms: f64,
+    gpu_egui_sum_ms: f64,
+    gpu_kawarp_sum_ms: f64,
+    gpu_glass_sum_ms: f64,
+    gpu_max_ms: f64,
+}
+
+impl GpuProfiler {
+    unsafe fn new(device: &ID3D11Device) -> Result<Self, D3d11Error> {
+        Ok(Self {
+            slots: [
+                unsafe { GpuQuerySlot::new(device)? },
+                unsafe { GpuQuerySlot::new(device)? },
+                unsafe { GpuQuerySlot::new(device)? },
+                unsafe { GpuQuerySlot::new(device)? },
+            ],
+            write_idx: 0,
+            pace_mode: "Ui",
+            window_start: Instant::now(),
+            frames: 0,
+            mode_counts: Vec::with_capacity(4),
+            draw_calls_sum: 0,
+            vertices_sum: 0,
+            tex_uploads_sum: 0,
+            kawarp_full_sum: 0,
+            kawarp_blit_sum: 0,
+            glass_ops_sum: 0,
+            glass_kpx_sum: 0.0,
+            cpu_render_sum_ms: 0.0,
+            present_sum_ms: 0.0,
+            gpu_samples: 0,
+            gpu_total_sum_ms: 0.0,
+            gpu_egui_sum_ms: 0.0,
+            gpu_kawarp_sum_ms: 0.0,
+            gpu_glass_sum_ms: 0.0,
+            gpu_max_ms: 0.0,
+        })
+    }
+
+    fn reset(&mut self) {
+        for slot in &mut self.slots {
+            slot.in_flight = false;
+            slot.kawarp_span_count = 0;
+            slot.glass_span_count = 0;
+        }
+        self.write_idx = 0;
+        self.reset_accumulators(Instant::now());
+    }
+
+    fn reset_accumulators(&mut self, now: Instant) {
+        self.window_start = now;
+        self.frames = 0;
+        self.mode_counts.clear();
+        self.draw_calls_sum = 0;
+        self.vertices_sum = 0;
+        self.tex_uploads_sum = 0;
+        self.kawarp_full_sum = 0;
+        self.kawarp_blit_sum = 0;
+        self.glass_ops_sum = 0;
+        self.glass_kpx_sum = 0.0;
+        self.cpu_render_sum_ms = 0.0;
+        self.present_sum_ms = 0.0;
+        self.gpu_samples = 0;
+        self.gpu_total_sum_ms = 0.0;
+        self.gpu_egui_sum_ms = 0.0;
+        self.gpu_kawarp_sum_ms = 0.0;
+        self.gpu_glass_sum_ms = 0.0;
+        self.gpu_max_ms = 0.0;
+    }
+
+    unsafe fn drain_ready(&mut self, context: &ID3D11DeviceContext) {
+        for offset in 0..GPU_PROF_RING_LEN {
+            let idx = (self.write_idx + offset) % GPU_PROF_RING_LEN;
+            if !self.slots[idx].in_flight {
+                continue;
+            }
+            match unsafe { self.slots[idx].try_resolve(context) } {
+                QueryPoll::Ready(Some(t)) => {
+                    self.gpu_samples += 1;
+                    self.gpu_total_sum_ms += t.total_ms;
+                    self.gpu_egui_sum_ms += t.egui_ms;
+                    self.gpu_kawarp_sum_ms += t.kawarp_ms;
+                    self.gpu_glass_sum_ms += t.glass_ms;
+                    if t.total_ms > self.gpu_max_ms {
+                        self.gpu_max_ms = t.total_ms;
+                    }
+                    self.slots[idx].in_flight = false;
+                }
+                QueryPoll::Ready(None) | QueryPoll::Error => {
+                    self.slots[idx].in_flight = false;
+                }
+                QueryPoll::NotReady => break,
+            }
+        }
+    }
+
+    unsafe fn begin_frame(&mut self, context: &ID3D11DeviceContext) -> Option<usize> {
+        unsafe { self.drain_ready(context) };
+        let idx = self.write_idx;
+        if self.slots[idx].in_flight {
+            return None;
+        }
+        let slot = &mut self.slots[idx];
+        slot.kawarp_span_count = 0;
+        slot.glass_span_count = 0;
+        unsafe {
+            context.Begin(&slot.disjoint);
+            context.End(&slot.t_start);
+        }
+        Some(idx)
+    }
+
+    unsafe fn end_frame(&mut self, context: &ID3D11DeviceContext, slot_idx: usize, commit: bool) {
+        let slot = &mut self.slots[slot_idx];
+        unsafe {
+            if commit {
+                context.End(&slot.t_end);
+            }
+            context.End(&slot.disjoint);
+        }
+        if commit {
+            slot.in_flight = true;
+            self.write_idx = (slot_idx + 1) % GPU_PROF_RING_LEN;
+        }
+    }
+
+    fn record_frame_and_maybe_report(&mut self, c: FrameCounters) {
+        self.frames += 1;
+        if let Some((_, count)) = self.mode_counts.iter_mut().find(|(m, _)| *m == self.pace_mode) {
+            *count += 1;
+        } else {
+            self.mode_counts.push((self.pace_mode, 1));
+        }
+        self.draw_calls_sum += c.draw_calls;
+        self.vertices_sum += c.vertices;
+        self.tex_uploads_sum += c.tex_uploads;
+        self.kawarp_full_sum += c.kawarp_full;
+        self.kawarp_blit_sum += c.kawarp_blit;
+        self.glass_ops_sum += c.glass_ops;
+        self.glass_kpx_sum += c.glass_kpx;
+        self.cpu_render_sum_ms += c.cpu_render_ms;
+        self.present_sum_ms += c.present_ms;
+
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.window_start).as_secs_f64();
+        if elapsed < 1.0 || self.frames == 0 {
+            return;
+        }
+
+        let frames_f = self.frames as f64;
+        let fps = frames_f / elapsed;
+        self.mode_counts.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let mut mode_str = String::new();
+        for (i, (name, count)) in self.mode_counts.iter().enumerate() {
+            if i > 0 {
+                mode_str.push(',');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(mode_str, "{name}:{count}");
+        }
+        let gpu_div = self.gpu_samples.max(1) as f64;
+        let gpu_avg = self.gpu_total_sum_ms / gpu_div;
+        let egui_avg = self.gpu_egui_sum_ms / gpu_div;
+        let kawarp_avg = self.gpu_kawarp_sum_ms / gpu_div;
+        let glass_avg = self.gpu_glass_sum_ms / gpu_div;
+
+        eprintln!(
+            "[GPU-PROF] fps={fps:.1} mode={mode_str} | draws={:.1} verts={:.0} tex_up={} | kawarp=full:{}/blit:{} | glass={:.1}({:.1}kpx) | gpu_avg={gpu_avg:.2}ms (egui={egui_avg:.2}ms kawarp={kawarp_avg:.2}ms glass={glass_avg:.2}ms) gpu_max={:.2}ms | cpu={:.2}ms present={:.2}ms",
+            self.draw_calls_sum as f64 / frames_f,
+            self.vertices_sum as f64 / frames_f,
+            self.tex_uploads_sum,
+            self.kawarp_full_sum,
+            self.kawarp_blit_sum,
+            self.glass_ops_sum as f64 / frames_f,
+            self.glass_kpx_sum / frames_f,
+            self.gpu_max_ms,
+            self.cpu_render_sum_ms / frames_f,
+            self.present_sum_ms / frames_f,
+        );
+        self.reset_accumulators(now);
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -581,6 +1000,7 @@ pub struct D3d11Renderer {
     scratch_indices: Vec<u32>,
     scratch_ops: Vec<RenderOp>,
     scratch_rgba: Vec<u8>,
+    gpu_profiler: Option<GpuProfiler>,
 }
 
 impl D3d11Renderer {
@@ -770,6 +1190,12 @@ impl D3d11Renderer {
             let linear_sampler = create_sampler(&device, D3D11_FILTER_MIN_MAG_MIP_LINEAR)?;
             let nearest_sampler = create_sampler(&device, D3D11_FILTER_MIN_MAG_MIP_POINT)?;
 
+            let gpu_profiler = if gpu_profile_enabled() {
+                GpuProfiler::new(&device).ok()
+            } else {
+                None
+            };
+
             Ok(Self {
                 device,
                 context,
@@ -814,6 +1240,7 @@ impl D3d11Renderer {
                 scratch_indices: Vec::with_capacity(8192),
                 scratch_ops: Vec::with_capacity(128),
                 scratch_rgba: Vec::new(),
+                gpu_profiler,
             })
         }
     }
@@ -824,6 +1251,13 @@ impl D3d11Renderer {
 
     pub fn adapter_ids(&self) -> (u32, u32) {
         (self.adapter_vendor_id, self.adapter_device_id)
+    }
+
+    /// Sets the active `FramePacer` mode label reported by the opt-in `BONG_GPU_PROFILE=1` summary.
+    pub fn set_profile_pace_mode(&mut self, mode: &'static str) {
+        if let Some(ref mut profiler) = self.gpu_profiler {
+            profiler.pace_mode = mode;
+        }
     }
 
     /// Halts all D3D11 draw/blur passes and swapchain `Present()` while occluded or minimized.
@@ -840,6 +1274,9 @@ impl D3d11Renderer {
             }
             self.glass_pyramid = None;
             self.kawarp_rt = None;
+            if let Some(ref mut profiler) = self.gpu_profiler {
+                profiler.reset();
+            }
             self.trim();
         }
     }
@@ -858,6 +1295,9 @@ impl D3d11Renderer {
         self.width = width;
         self.height = height;
         self.last_screen_size_pts = None;
+        if let Some(ref mut profiler) = self.gpu_profiler {
+            profiler.reset();
+        }
         if width == 0 || height == 0 {
             // SAFETY: Unbind SRVs before releasing transient offscreen targets on zero-sized/minimized resize.
             unsafe {
@@ -918,6 +1358,12 @@ impl D3d11Renderer {
         if self.hidden {
             return Ok(());
         }
+        let prof_cpu_start = if self.gpu_profiler.is_some() {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        let tex_uploads = textures_delta.set.len() as u64;
         if !textures_delta.set.is_empty() {
             for (id, delta) in &textures_delta.set {
                 self.upload_texture(*id, delta)?;
@@ -1034,164 +1480,268 @@ impl D3d11Renderer {
                     && self.textures.contains_key(&req.tex_b)
         );
 
+        let mut prof_draw_calls = 0u64;
+        let mut prof_kawarp_full = 0u64;
+        let mut prof_kawarp_blit = 0u64;
+        let mut prof_glass_ops = 0u64;
+        let mut prof_glass_kpx = 0.0f64;
+
         // SAFETY: All D3D11 resources belong to `self.device` on this single UI thread.
         unsafe {
-            let full_viewport = D3D11_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: self.width as f32,
-                Height: self.height as f32,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
+            let active_slot = if let Some(ref mut profiler) = self.gpu_profiler {
+                profiler.begin_frame(&self.context)
+            } else {
+                None
             };
-            if !skips_clear {
-                let rtv_slice = [Some(bb_rtv.clone())];
-                self.context.OMSetRenderTargets(Some(&rtv_slice), None);
-                self.context.ClearRenderTargetView(&bb_rtv, &clear_rgba);
-                self.context.RSSetViewports(Some(&[full_viewport]));
-            }
 
-            let has_mesh_draws = self
-                .scratch_ops
-                .iter()
-                .any(|op| matches!(op, RenderOp::Draw(_)));
-
-            if !self.scratch_ops.is_empty() {
-                if has_mesh_draws {
-                    self.ensure_vertex_buffer(self.scratch_vertices.len())?;
-                    self.ensure_index_buffer(self.scratch_indices.len())?;
-
-                    if let Some(ref vb) = self.vertex_buffer {
-                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                        self.context.Map(
-                            vb,
-                            0,
-                            D3D11_MAP_WRITE_DISCARD,
-                            0,
-                            Some(&mut mapped),
-                        )?;
-                        copy_nonoverlapping(
-                            self.scratch_vertices.as_ptr(),
-                            mapped.pData.cast::<GpuVertex>(),
-                            self.scratch_vertices.len(),
-                        );
-                        self.context.Unmap(vb, 0);
-                    }
-
-                    if let Some(ref ib) = self.index_buffer {
-                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                        self.context.Map(
-                            ib,
-                            0,
-                            D3D11_MAP_WRITE_DISCARD,
-                            0,
-                            Some(&mut mapped),
-                        )?;
-                        copy_nonoverlapping(
-                            self.scratch_indices.as_ptr(),
-                            mapped.pData.cast::<u32>(),
-                            self.scratch_indices.len(),
-                        );
-                        self.context.Unmap(ib, 0);
-                    }
-
-                    let screen_size_pts = [self.width as f32 / ppp, self.height as f32 / ppp];
-                    if self.last_screen_size_pts != Some(screen_size_pts) {
-                        let mut mapped_cb = D3D11_MAPPED_SUBRESOURCE::default();
-                        self.context.Map(
-                            &self.constant_buffer,
-                            0,
-                            D3D11_MAP_WRITE_DISCARD,
-                            0,
-                            Some(&mut mapped_cb),
-                        )?;
-                        let constants = ScreenConstants {
-                            screen_size: screen_size_pts,
-                            _pad: [0.0, 0.0],
-                        };
-                        copy_nonoverlapping(
-                            &constants,
-                            mapped_cb.pData.cast::<ScreenConstants>(),
-                            1,
-                        );
-                        self.context.Unmap(&self.constant_buffer, 0);
-                        self.last_screen_size_pts = Some(screen_size_pts);
-                    }
+            let render_res: Result<(), D3d11Error> = (|| {
+                let full_viewport = D3D11_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: self.width as f32,
+                    Height: self.height as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                };
+                if !skips_clear {
+                    let rtv_slice = [Some(bb_rtv.clone())];
+                    self.context.OMSetRenderTargets(Some(&rtv_slice), None);
+                    self.context.ClearRenderTargetView(&bb_rtv, &clear_rgba);
+                    self.context.RSSetViewports(Some(&[full_viewport]));
                 }
 
-                let mut egui_bound = false;
-                let mut last_scissor: Option<RECT> = None;
-                let mut last_tex_id: Option<egui::TextureId> = None;
-                let mut last_nearest: Option<bool> = None;
+                let has_mesh_draws = self
+                    .scratch_ops
+                    .iter()
+                    .any(|op| matches!(op, RenderOp::Draw(_)));
 
-                for idx in 0..self.scratch_ops.len() {
-                    match self.scratch_ops[idx] {
-                        RenderOp::Draw(ref draw) => {
-                            let Some(tex) = self.textures.get(&draw.texture_id) else {
-                                continue;
+                if !self.scratch_ops.is_empty() {
+                    if has_mesh_draws {
+                        self.ensure_vertex_buffer(self.scratch_vertices.len())?;
+                        self.ensure_index_buffer(self.scratch_indices.len())?;
+
+                        if let Some(ref vb) = self.vertex_buffer {
+                            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                            self.context.Map(
+                                vb,
+                                0,
+                                D3D11_MAP_WRITE_DISCARD,
+                                0,
+                                Some(&mut mapped),
+                            )?;
+                            copy_nonoverlapping(
+                                self.scratch_vertices.as_ptr(),
+                                mapped.pData.cast::<GpuVertex>(),
+                                self.scratch_vertices.len(),
+                            );
+                            self.context.Unmap(vb, 0);
+                        }
+
+                        if let Some(ref ib) = self.index_buffer {
+                            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                            self.context.Map(
+                                ib,
+                                0,
+                                D3D11_MAP_WRITE_DISCARD,
+                                0,
+                                Some(&mut mapped),
+                            )?;
+                            copy_nonoverlapping(
+                                self.scratch_indices.as_ptr(),
+                                mapped.pData.cast::<u32>(),
+                                self.scratch_indices.len(),
+                            );
+                            self.context.Unmap(ib, 0);
+                        }
+
+                        let screen_size_pts = [self.width as f32 / ppp, self.height as f32 / ppp];
+                        if self.last_screen_size_pts != Some(screen_size_pts) {
+                            let mut mapped_cb = D3D11_MAPPED_SUBRESOURCE::default();
+                            self.context.Map(
+                                &self.constant_buffer,
+                                0,
+                                D3D11_MAP_WRITE_DISCARD,
+                                0,
+                                Some(&mut mapped_cb),
+                            )?;
+                            let constants = ScreenConstants {
+                                screen_size: screen_size_pts,
+                                _pad: [0.0, 0.0],
                             };
-                            if !egui_bound {
-                                self.bind_egui_pipeline(&bb_rtv, &full_viewport);
-                                egui_bound = true;
+                            copy_nonoverlapping(
+                                &constants,
+                                mapped_cb.pData.cast::<ScreenConstants>(),
+                                1,
+                            );
+                            self.context.Unmap(&self.constant_buffer, 0);
+                            self.last_screen_size_pts = Some(screen_size_pts);
+                        }
+                    }
+
+                    let mut egui_bound = false;
+                    let mut last_scissor: Option<RECT> = None;
+                    let mut last_tex_id: Option<egui::TextureId> = None;
+                    let mut last_nearest: Option<bool> = None;
+
+                    for idx in 0..self.scratch_ops.len() {
+                        match self.scratch_ops[idx] {
+                            RenderOp::Draw(ref draw) => {
+                                let Some(tex) = self.textures.get(&draw.texture_id) else {
+                                    continue;
+                                };
+                                if !egui_bound {
+                                    self.bind_egui_pipeline(&bb_rtv, &full_viewport);
+                                    egui_bound = true;
+                                    last_scissor = None;
+                                    last_tex_id = None;
+                                    last_nearest = None;
+                                }
+                                if last_scissor != Some(draw.scissor) {
+                                    self.context.RSSetScissorRects(Some(&[draw.scissor]));
+                                    last_scissor = Some(draw.scissor);
+                                }
+                                if last_tex_id != Some(draw.texture_id) {
+                                    let srv_opt = [Some(tex.srv.clone())];
+                                    self.context.PSSetShaderResources(0, Some(&srv_opt));
+                                    last_tex_id = Some(draw.texture_id);
+                                }
+                                if last_nearest != Some(tex.nearest) {
+                                    let samp = if tex.nearest {
+                                        self.nearest_sampler.clone()
+                                    } else {
+                                        self.linear_sampler.clone()
+                                    };
+                                    self.context.PSSetSamplers(0, Some(&[Some(samp)]));
+                                    last_nearest = Some(tex.nearest);
+                                }
+                                self.context.DrawIndexed(
+                                    draw.index_count,
+                                    draw.index_start,
+                                    draw.base_vertex,
+                                );
+                                prof_draw_calls += 1;
+                            }
+                            RenderOp::Kawarp { req, scissor } => {
+                                let span_idx = active_slot.and_then(|s_idx| {
+                                    let slot =
+                                        &mut self.gpu_profiler.as_mut()?.slots[s_idx];
+                                    if slot.kawarp_span_count < GPU_PROF_MAX_SPANS {
+                                        let sp = slot.kawarp_span_count;
+                                        self.context.End(&slot.kawarp_spans[sp].0);
+                                        Some(sp)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                let kawarp_res = self.render_kawarp(&bb_rtv, req, scissor, ppp)?;
+                                if let (Some(s_idx), Some(sp)) = (active_slot, span_idx) {
+                                    if let Some(ref mut profiler) = self.gpu_profiler {
+                                        let slot = &mut profiler.slots[s_idx];
+                                        self.context.End(&slot.kawarp_spans[sp].1);
+                                        slot.kawarp_span_count = sp + 1;
+                                    }
+                                }
+                                match kawarp_res {
+                                    Some(true) => prof_kawarp_full += 1,
+                                    Some(false) => prof_kawarp_blit += 1,
+                                    None => {}
+                                }
+                                egui_bound = false;
                                 last_scissor = None;
                                 last_tex_id = None;
                                 last_nearest = None;
                             }
-                            if last_scissor != Some(draw.scissor) {
-                                self.context.RSSetScissorRects(Some(&[draw.scissor]));
-                                last_scissor = Some(draw.scissor);
+                            RenderOp::Glass { req, plan, scissor } => {
+                                let span_idx = active_slot.and_then(|s_idx| {
+                                    let slot =
+                                        &mut self.gpu_profiler.as_mut()?.slots[s_idx];
+                                    if slot.glass_span_count < GPU_PROF_MAX_SPANS {
+                                        let sp = slot.glass_span_count;
+                                        self.context.End(&slot.glass_spans[sp].0);
+                                        Some(sp)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                self.render_frosted_glass(
+                                    &back_buffer,
+                                    &bb_rtv,
+                                    req,
+                                    plan,
+                                    scissor,
+                                    ppp,
+                                    KawaseEdges {
+                                        contained: req.contained,
+                                        fade: req.fade,
+                                        feather: req.feather,
+                                        bright: 1.0,
+                                    },
+                                )?;
+                                if let (Some(s_idx), Some(sp)) = (active_slot, span_idx) {
+                                    if let Some(ref mut profiler) = self.gpu_profiler {
+                                        let slot = &mut profiler.slots[s_idx];
+                                        self.context.End(&slot.glass_spans[sp].1);
+                                        slot.glass_span_count = sp + 1;
+                                    }
+                                }
+                                prof_glass_ops += 1;
+                                if prof_cpu_start.is_some() {
+                                    let vis_w = ((plan.vp_left + plan.vp_w)
+                                        .min(scissor.right)
+                                        .min(plan.sw)
+                                        - plan.vp_left.max(scissor.left).max(0))
+                                        .max(0) as f64;
+                                    let vis_h = ((plan.vp_top + plan.vp_h)
+                                        .min(scissor.bottom)
+                                        .min(plan.sh)
+                                        - plan.vp_top.max(scissor.top).max(0))
+                                        .max(0) as f64;
+                                    prof_glass_kpx += (vis_w * vis_h) / 1000.0;
+                                }
+                                egui_bound = false;
+                                last_scissor = None;
+                                last_tex_id = None;
+                                last_nearest = None;
                             }
-                            if last_tex_id != Some(draw.texture_id) {
-                                let srv_opt = [Some(tex.srv.clone())];
-                                self.context.PSSetShaderResources(0, Some(&srv_opt));
-                                last_tex_id = Some(draw.texture_id);
-                            }
-                            if last_nearest != Some(tex.nearest) {
-                                let samp = if tex.nearest {
-                                    self.nearest_sampler.clone()
-                                } else {
-                                    self.linear_sampler.clone()
-                                };
-                                self.context.PSSetSamplers(0, Some(&[Some(samp)]));
-                                last_nearest = Some(tex.nearest);
-                            }
-                            self.context
-                                .DrawIndexed(draw.index_count, draw.index_start, draw.base_vertex);
-                        }
-                        RenderOp::Kawarp { req, scissor } => {
-                            self.render_kawarp(&bb_rtv, req, scissor, ppp)?;
-                            egui_bound = false;
-                            last_scissor = None;
-                            last_tex_id = None;
-                            last_nearest = None;
-                        }
-                        RenderOp::Glass { req, plan, scissor } => {
-                            self.render_frosted_glass(
-                                &back_buffer,
-                                &bb_rtv,
-                                req,
-                                plan,
-                                scissor,
-                                ppp,
-                                KawaseEdges {
-                                    contained: req.contained,
-                                    fade: req.fade,
-                                    feather: req.feather,
-                                    bright: 1.0,
-                                },
-                            )?;
-                            egui_bound = false;
-                            last_scissor = None;
-                            last_tex_id = None;
-                            last_nearest = None;
                         }
                     }
                 }
-            }
+                Ok(())
+            })();
 
+            if let (Some(s_idx), Some(ref mut profiler)) = (active_slot, self.gpu_profiler.as_mut())
+            {
+                profiler.end_frame(&self.context, s_idx, render_res.is_ok());
+            }
+            render_res?;
+
+            let present_start = prof_cpu_start.map(|_| Instant::now());
             let present_hr = self.swap_chain.Present(1, DXGI_PRESENT(0));
+            let present_end = prof_cpu_start.map(|_| Instant::now());
             if present_hr.is_err() && present_hr != DXGI_STATUS_OCCLUDED {
                 present_hr.ok()?;
+            }
+
+            if let (Some(cpu_start), Some(p_start), Some(p_end), Some(ref mut profiler)) = (
+                prof_cpu_start,
+                present_start,
+                present_end,
+                self.gpu_profiler.as_mut(),
+            ) {
+                let cpu_render_ms = p_start.saturating_duration_since(cpu_start).as_secs_f64()
+                    * 1000.0;
+                let present_ms = p_end.saturating_duration_since(p_start).as_secs_f64() * 1000.0;
+                profiler.record_frame_and_maybe_report(FrameCounters {
+                    draw_calls: prof_draw_calls,
+                    vertices: self.scratch_vertices.len() as u64,
+                    tex_uploads,
+                    kawarp_full: prof_kawarp_full,
+                    kawarp_blit: prof_kawarp_blit,
+                    glass_ops: prof_glass_ops,
+                    glass_kpx: prof_glass_kpx,
+                    cpu_render_ms,
+                    present_ms,
+                });
             }
         }
 
@@ -1306,20 +1856,20 @@ impl D3d11Renderer {
         req: KawarpRequest,
         scissor: RECT,
         ppp: f32,
-    ) -> Result<(), D3d11Error> {
+    ) -> Result<Option<bool>, D3d11Error> {
         if !req.rect.is_finite() {
-            return Ok(());
+            return Ok(None);
         }
         let (Some(tex_a), Some(tex_b)) =
             (self.textures.get(&req.tex_a), self.textures.get(&req.tex_b))
         else {
-            return Ok(());
+            return Ok(None);
         };
         let (srv_a, srv_b) = (tex_a.srv.clone(), tex_b.srv.clone());
 
         let plan = compute_kawarp_composite(&req, ppp, [self.width, self.height]);
         if plan.u_alpha <= 0.0 {
-            return Ok(());
+            return Ok(None);
         }
 
         self.ensure_kawarp_rt()?;
@@ -1341,7 +1891,7 @@ impl D3d11Renderer {
         };
         let (needs_redraw, krt_rtv, krt_srv) = {
             let Some(ref krt) = self.kawarp_rt else {
-                return Ok(());
+                return Ok(None);
             };
             (
                 kawarp_needs_redraw(krt.last_rendered_at, krt.cached.as_ref(), &next_cache, now),
@@ -1461,7 +2011,7 @@ impl D3d11Renderer {
             self.context.Draw(3, 0);
             self.context.PSSetShaderResources(0, Some(&[None]));
         }
-        Ok(())
+        Ok(Some(needs_redraw))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1976,6 +2526,7 @@ impl Drop for D3d11Renderer {
             self.context.Flush();
         }
         self.textures.clear();
+        self.gpu_profiler = None;
         self.glass_pyramid = None;
         self.kawarp_rt = None;
         self.rtv = None;
@@ -2893,6 +3444,77 @@ mod tests {
 
             drop(renderer);
             let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn gpu_profiler_timestamp_math_and_default_disabled() {
+        // 1. Disjoint or zero frequency must be cleanly rejected.
+        assert_eq!(
+            compute_gpu_frame_timings(true, 12_000_000, 1000, 13000, &[], &[]),
+            None
+        );
+        assert_eq!(
+            compute_gpu_frame_timings(false, 0, 1000, 13000, &[], &[]),
+            None
+        );
+
+        // 2. Frequency conversion: 10 MHz clock -> 10,000 ticks = 1.0 ms.
+        let timings = compute_gpu_frame_timings(
+            false,
+            10_000_000,
+            1_000_000,
+            1_050_000, // 5.0 ms total
+            &[(1_005_000, 1_015_000)], // 1.0 ms kawarp
+            &[(1_020_000, 1_035_000), (1_040_000, 1_045_000)], // 1.5 + 0.5 = 2.0 ms glass
+        )
+        .expect("valid non-disjoint timings");
+        assert!((timings.total_ms - 5.0).abs() < 1e-6);
+        assert!((timings.kawarp_ms - 1.0).abs() < 1e-6);
+        assert!((timings.glass_ms - 2.0).abs() < 1e-6);
+        assert!((timings.egui_ms - 2.0).abs() < 1e-6);
+
+        // 3. egui_ms clamps to 0.0 if pass spans slightly exceed total.
+        let clamped = compute_gpu_frame_timings(
+            false,
+            10_000_000,
+            100,
+            10_100, // 1.0 ms total
+            &[(100, 8_100)], // 0.8 ms
+            &[(8_100, 13_100)], // 0.5 ms
+        )
+        .expect("valid clamped timings");
+        assert_eq!(clamped.egui_ms, 0.0);
+
+        // 4. Disabled by default when BONG_GPU_PROFILE != "1" -> zero query allocation on renderer.
+        if std::env::var("BONG_GPU_PROFILE").ok().as_deref() != Some("1") {
+            assert!(!gpu_profile_enabled());
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+            };
+            use windows::core::w;
+            unsafe {
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!("bong_d3d11_prof_disabled_test"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    64,
+                    64,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("hidden test HWND");
+                let renderer =
+                    D3d11Renderer::new(hwnd.0 as isize, 64, 64).expect("D3D11 renderer");
+                assert!(renderer.gpu_profiler.is_none());
+                drop(renderer);
+                let _ = DestroyWindow(hwnd);
+            }
         }
     }
 }

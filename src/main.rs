@@ -156,6 +156,17 @@ enum PaceMode {
     Shader,
 }
 
+impl PaceMode {
+    #[cfg(windows)]
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Scroll => "Scroll",
+            Self::Ui => "Ui",
+            Self::Shader => "Shader",
+        }
+    }
+}
+
 /// Frame-pacing guard mirroring `ytm-rs` `ui/pace.rs`: native VSync while scrolling, an integer
 /// VSync divisor for UI animation / shader-only frames, and `0 Hz` when idle/hidden.
 struct FramePacer {
@@ -638,18 +649,6 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     let _ = rt.window.drag_resize_window(dir);
                 }
 
-                let ppp = full_output.pixels_per_point;
-                let clipped = rt.egui_ctx.tessellate(full_output.shapes, ppp);
-                #[cfg(windows)]
-                if let Err(err) = rt.renderer.render(
-                    rt.app.clear_rgba(),
-                    ppp,
-                    &clipped,
-                    &full_output.textures_delta,
-                ) {
-                    tracing::warn!("D3D11 render failed: {err}");
-                }
-
                 let scroll_active = (glide_active || rt.app.has_active_scroll()) && !tab_changed;
                 let active_ui = scroll_active || rt.app.has_active_animation();
                 let shader_only = !active_ui && rt.app.is_shader_only_animating();
@@ -660,6 +659,24 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                 } else {
                     PaceMode::Ui
                 };
+
+                let ppp = full_output.pixels_per_point;
+                let clipped = rt.egui_ctx.tessellate(full_output.shapes, ppp);
+                #[cfg(windows)]
+                {
+                    if renderer::d3d11::gpu_profile_enabled() {
+                        rt.renderer.set_profile_pace_mode(self.pacer.mode.as_str());
+                    }
+                    if let Err(err) = rt.renderer.render(
+                        rt.app.clear_rgba(),
+                        ppp,
+                        &clipped,
+                        &full_output.textures_delta,
+                    ) {
+                        tracing::warn!("D3D11 render failed: {err}");
+                    }
+                }
+
                 let floor = self.pacer.gap_for(self.pacer.mode);
 
                 if active_ui {
