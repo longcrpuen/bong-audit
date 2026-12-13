@@ -2299,11 +2299,17 @@ pub(crate) struct RepaintScheduleInput {
     pub toast_remaining: Option<Duration>,
 }
 
+const STANDING_DRIFT_REPAINT: Duration = Duration::from_millis(42);
+
 pub(crate) fn compute_next_repaint(input: RepaintScheduleInput) -> Option<Duration> {
     if input.has_active_animation {
         Some(Duration::from_millis(16))
-    } else if input.bg_drift_active || input.disc_spin_active || input.is_buffering {
+    } else if input.disc_spin_active || input.is_buffering {
         Some(Duration::from_millis(33))
+    } else if input.bg_drift_active {
+        // Standing slow backdrop drift: every frame re-runs the full UI + Kawarp + glass passes,
+        // so keep it at ~24 Hz (iGPU) instead of 30+ Hz.
+        Some(STANDING_DRIFT_REPAINT)
     } else if input.pending_key_seek {
         Some(Duration::from_millis(40))
     } else if let Some(deb) = input.debounce_repaint {
@@ -2692,7 +2698,12 @@ mod tests {
             is_playing: true,
             ..Default::default()
         };
-        assert_eq!(compute_next_repaint(drift), Some(Duration::from_millis(33)));
+        assert_eq!(compute_next_repaint(drift), Some(STANDING_DRIFT_REPAINT));
+        let drift_spin = RepaintScheduleInput {
+            disc_spin_active: true,
+            ..drift
+        };
+        assert_eq!(compute_next_repaint(drift_spin), Some(Duration::from_millis(33)));
     }
 
     #[test]
