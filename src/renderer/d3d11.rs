@@ -46,10 +46,10 @@ use crate::ui::classic::preset::FrostedGlassRequest;
 const VS_DXBC: &[u8] = include_bytes!("shaders/vs.cso");
 const PS_DXBC: &[u8] = include_bytes!("shaders/ps.cso");
 
-// Precompiled DXBC bytecode (`vs_4_0` / `ps_4_0`) for 6-level Dual Kawase frosted glass
+// Precompiled DXBC bytecode (`vs_4_0` / `ps_4_0`) for 4-level Dual Kawase frosted glass
 // ported 1:1 from `ytm-rs` (`src/renderer/shaders/glass_*.hlsl`):
 // - glass_vs: fullscreen-viewport triangle via SV_VertexID (top-left UV 0..1).
-// - glass_blit_ps: clamped 2x2 bilinear downsample from sub-rect copy SRV into level 0 (1/2 res).
+// - glass_blit_ps: clamped bilinear blit/downsample (sub-rect copy -> level 0, or half-res Kawarp -> backbuffer).
 // - glass_down_ps: 5-tap Dual Kawase downsample `(center * 4 + 4 diagonals) / 8` with `u_lim` clamp.
 // - glass_up_ps: 8-tap Dual Kawase tent upsample `/ 12` with `u_lim` clamp.
 // - glass_show_ps: saturate, contrast, bright, AA rounded-rect SDF, bottom fade, horizontal feather, premultiplied alpha.
@@ -59,13 +59,13 @@ const GLASS_DOWN_PS_DXBC: &[u8] = include_bytes!("shaders/glass_down_ps.cso");
 const GLASS_UP_PS_DXBC: &[u8] = include_bytes!("shaders/glass_up_ps.cso");
 const GLASS_SHOW_PS_DXBC: &[u8] = include_bytes!("shaders/glass_show_ps.cso");
 
-// Precompiled DXBC bytecode (`vs_4_0` / `ps_4_0`) for 1-pass 64x64 procedural Kawarp backdrop.
+// Precompiled DXBC bytecode (`vs_4_0` / `ps_4_0`) for half-res 64x64 procedural Kawarp backdrop.
 const KAWARP_VS_DXBC: &[u8] = include_bytes!("shaders/kawarp_vs.cso");
 const KAWARP_PS_DXBC: &[u8] = include_bytes!("shaders/kawarp_ps.cso");
 const KAWARP_GRID: u32 = 64;
 const KAWARP_VERTEX_COUNT: u32 = KAWARP_GRID * KAWARP_GRID * 6;
 
-pub(crate) const GLASS_LEVELS: usize = 6;
+pub(crate) const GLASS_LEVELS: usize = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -123,6 +123,13 @@ struct KawarpConstants {
     u_alpha: f32,
 }
 
+struct KawarpRt {
+    size: [u32; 2],
+    _tex: ID3D11Texture2D,
+    rtv: ID3D11RenderTargetView,
+    srv: ID3D11ShaderResourceView,
+}
+
 struct GlassLevel {
     _tex: ID3D11Texture2D,
     rtv: ID3D11RenderTargetView,
@@ -134,6 +141,98 @@ struct GlassPyramid {
     copy_tex: ID3D11Texture2D,
     copy_srv: ID3D11ShaderResourceView,
     levels: [GlassLevel; GLASS_LEVELS],
+}
+
+pub(crate) fn kawarp_rt_dims(width: u32, height: u32) -> (u32, u32) {
+    ((width / 2).max(1), (height / 2).max(1))
+}
+
+/// Caps half-res 8-bit UNORM Kawarp dither to 1 LSB in premultiplied output so 2x bilinear
+/// upscaling eliminates 8-bit gradient banding without coarse 2x2 grain blotches.
+pub(crate) fn half_res_kawarp_dither(dither: f32, alpha: f32) -> f32 {
+    if !dither.is_finite() || dither <= 0.0 {
+        return 0.0;
+    }
+    const UNORM8_LSB: f32 = 1.0 / 255.0;
+    dither.min(UNORM8_LSB) / alpha.clamp(0.25, 1.0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct KawarpCompositePlan {
+    pub pass_w: u32,
+    pub pass_h: u32,
+    pub vp_x: f32,
+    pub vp_y: f32,
+    pub vp_w: f32,
+    pub vp_h: f32,
+    pub u_src: [f32; 4],
+    pub u_lim: [f32; 4],
+    pub u_alpha: f32,
+    pub u_dither: f32,
+    pub opaque: bool,
+}
+
+pub(crate) fn kawarp_is_full_window_opaque(
+    req: &KawarpRequest,
+    scissor: RECT,
+    ppp: f32,
+    screen_px: [u32; 2],
+) -> bool {
+    let (w, h) = (screen_px[0] as i32, screen_px[1] as i32);
+    if w <= 0 || h <= 0 || !req.alpha.is_finite() || req.alpha < 0.999 || !req.rect.is_finite() {
+        return false;
+    }
+    let ppp = ppp.max(0.1);
+    scissor.left <= 0
+        && scissor.top <= 0
+        && scissor.right >= w
+        && scissor.bottom >= h
+        && (req.rect.min.x * ppp).round() <= 0.0
+        && (req.rect.min.y * ppp).round() <= 0.0
+        && (req.rect.max.x * ppp).round() >= screen_px[0] as f32
+        && (req.rect.max.y * ppp).round() >= screen_px[1] as f32
+}
+
+pub(crate) fn compute_kawarp_composite(
+    req: &KawarpRequest,
+    ppp: f32,
+    screen_px: [u32; 2],
+) -> KawarpCompositePlan {
+    let (rt_w, rt_h) = kawarp_rt_dims(screen_px[0], screen_px[1]);
+    let ppp = ppp.max(0.1);
+    let vp_x = (req.rect.min.x * ppp).round();
+    let vp_y = (req.rect.min.y * ppp).round();
+    let vp_w = ((req.rect.max.x * ppp).round() - vp_x).max(1.0);
+    let vp_h = ((req.rect.max.y * ppp).round() - vp_y).max(1.0);
+    let pass_w = ((vp_w as u32) / 2).clamp(1, rt_w);
+    let pass_h = ((vp_h as u32) / 2).clamp(1, rt_h);
+    let (rt_wf, rt_hf) = (rt_w as f32, rt_h as f32);
+    let u_src = [0.0, 0.0, pass_w as f32 / rt_wf, pass_h as f32 / rt_hf];
+    let (lx0, lx1) = inset_texels(0.0, pass_w as f32);
+    let (ly0, ly1) = inset_texels(0.0, pass_h as f32);
+    let u_lim = [lx0 / rt_wf, ly0 / rt_hf, lx1 / rt_wf, ly1 / rt_hf];
+    let opaque = req.alpha.is_finite() && req.alpha >= 0.999;
+    let u_alpha = if opaque {
+        1.0
+    } else if req.alpha.is_finite() {
+        req.alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let u_dither = half_res_kawarp_dither(req.dither, u_alpha);
+    KawarpCompositePlan {
+        pass_w,
+        pass_h,
+        vp_x,
+        vp_y,
+        vp_w,
+        vp_h,
+        u_src,
+        u_lim,
+        u_alpha,
+        u_dither,
+        opaque,
+    }
 }
 
 pub(crate) fn pyramid_level_dims(sw: u32, sh: u32, level: usize) -> (u32, u32) {
@@ -413,6 +512,7 @@ pub struct D3d11Renderer {
     linear_sampler: ID3D11SamplerState,
     nearest_sampler: ID3D11SamplerState,
     glass_pyramid: Option<GlassPyramid>,
+    kawarp_rt: Option<KawarpRt>,
 
     vertex_buffer: Option<ID3D11Buffer>,
     vertex_capacity: usize,
@@ -647,6 +747,7 @@ impl D3d11Renderer {
                 linear_sampler,
                 nearest_sampler,
                 glass_pyramid: None,
+                kawarp_rt: None,
                 vertex_buffer: None,
                 vertex_capacity: 0,
                 index_buffer: None,
@@ -681,6 +782,7 @@ impl D3d11Renderer {
                 self.context.OMSetRenderTargets(None, None);
             }
             self.glass_pyramid = None;
+            self.kawarp_rt = None;
             self.trim();
         }
     }
@@ -700,6 +802,12 @@ impl D3d11Renderer {
         self.height = height;
         self.last_screen_size_pts = None;
         if width == 0 || height == 0 {
+            // SAFETY: Unbind SRVs before releasing transient offscreen targets on zero-sized/minimized resize.
+            unsafe {
+                self.context.PSSetShaderResources(0, Some(&[None, None]));
+            }
+            self.glass_pyramid = None;
+            self.kawarp_rt = None;
             return Ok(());
         }
 
@@ -710,6 +818,7 @@ impl D3d11Renderer {
             self.rtv = None;
             self.back_buffer = None;
             self.glass_pyramid = None;
+            self.kawarp_rt = None;
             self.context.Flush();
             self.swap_chain.ResizeBuffers(
                 0,
@@ -859,21 +968,13 @@ impl D3d11Renderer {
         }
 
         // Skip full-screen ClearRenderTargetView when op 0 is an opaque full-window Kawarp pass
-        // with live textures that overwrites every pixel of `back_buffer` with `opaque_blend_state`.
+        // (`alpha >= 0.999`) with live textures that overwrites every pixel of `back_buffer` with `opaque_blend_state`.
         let skips_clear = matches!(
             self.scratch_ops.first(),
             Some(RenderOp::Kawarp { req, scissor })
-                if req.alpha >= 1.0
+                if kawarp_is_full_window_opaque(req, *scissor, ppp, [self.width, self.height])
                     && self.textures.contains_key(&req.tex_a)
                     && self.textures.contains_key(&req.tex_b)
-                    && scissor.left <= 0
-                    && scissor.top <= 0
-                    && scissor.right >= w_i32
-                    && scissor.bottom >= h_i32
-                    && (req.rect.min.x * ppp).round() <= 0.0
-                    && (req.rect.min.y * ppp).round() <= 0.0
-                    && (req.rect.max.x * ppp).round() >= self.width as f32
-                    && (req.rect.max.y * ppp).round() >= self.height as f32
         );
 
         // SAFETY: All D3D11 resources belong to `self.device` on this single UI thread.
@@ -1090,7 +1191,7 @@ impl D3d11Renderer {
         {
             return Ok(());
         }
-        // SAFETY: Allocates reusable sub-rect copy SRV texture + 6-level half..1/64 R8G8B8A8_UNORM pyramid on `self.device`.
+        // SAFETY: Allocates reusable sub-rect copy SRV texture + 4-level half..1/16 R8G8B8A8_UNORM pyramid on `self.device`.
         unsafe {
             let (copy_tex, _, copy_srv) =
                 create_glass_tex(&self.device, self.width, self.height, false)?;
@@ -1117,32 +1218,72 @@ impl D3d11Renderer {
         Ok(())
     }
 
+    fn ensure_kawarp_rt(&mut self) -> Result<(), D3d11Error> {
+        let (kw, kh) = kawarp_rt_dims(self.width, self.height);
+        let target_size = [kw, kh];
+        if self
+            .kawarp_rt
+            .as_ref()
+            .is_some_and(|rt| rt.size == target_size)
+        {
+            return Ok(());
+        }
+        // SAFETY: Allocates reusable half-res R8G8B8A8_UNORM offscreen render target + SRV on `self.device`.
+        unsafe {
+            let (tex, rtv, srv) = create_glass_tex(&self.device, kw, kh, true)?;
+            self.kawarp_rt = Some(KawarpRt {
+                size: target_size,
+                _tex: tex,
+                rtv: rtv.ok_or(D3d11Error::EmptySwapChain)?,
+                srv,
+            });
+        }
+        Ok(())
+    }
+
     unsafe fn render_kawarp(
-        &self,
+        &mut self,
         main_rtv: &ID3D11RenderTargetView,
         req: KawarpRequest,
         scissor: RECT,
         ppp: f32,
     ) -> Result<(), D3d11Error> {
+        if !req.rect.is_finite() {
+            return Ok(());
+        }
         let (Some(tex_a), Some(tex_b)) =
             (self.textures.get(&req.tex_a), self.textures.get(&req.tex_b))
         else {
             return Ok(());
         };
-        let ppp = ppp.max(0.1);
-        let vp_x = (req.rect.min.x * ppp).round();
-        let vp_y = (req.rect.min.y * ppp).round();
-        let vp_w = ((req.rect.max.x * ppp).round() - vp_x).max(1.0);
-        let vp_h = ((req.rect.max.y * ppp).round() - vp_y).max(1.0);
-        let vp = D3D11_VIEWPORT {
-            TopLeftX: vp_x,
-            TopLeftY: vp_y,
-            Width: vp_w,
-            Height: vp_h,
+        let (srv_a, srv_b) = (tex_a.srv.clone(), tex_b.srv.clone());
+
+        let plan = compute_kawarp_composite(&req, ppp, [self.width, self.height]);
+        if plan.u_alpha <= 0.0 {
+            return Ok(());
+        }
+
+        self.ensure_kawarp_rt()?;
+        let Some(ref krt) = self.kawarp_rt else {
+            return Ok(());
+        };
+
+        let half_vp = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: plan.pass_w as f32,
+            Height: plan.pass_h as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
-        let u_alpha = req.alpha.clamp(0.0, 1.0);
+        let dst_vp = D3D11_VIEWPORT {
+            TopLeftX: plan.vp_x,
+            TopLeftY: plan.vp_y,
+            Width: plan.vp_w,
+            Height: plan.vp_h,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
         let cb = KawarpConstants {
             u_blend: req.blend,
             u_time: req.time,
@@ -1150,18 +1291,26 @@ impl D3d11Renderer {
             u_scale: req.scale,
             u_saturation: req.saturation,
             u_dim: req.dim,
-            u_resolution: [vp_w, vp_h],
+            u_resolution: [plan.pass_w as f32, plan.pass_h as f32],
             u_contrast: req.contrast,
-            u_dither: req.dither,
+            u_dither: plan.u_dither,
             u_rotate: req.rotate,
-            u_alpha,
+            u_alpha: plan.u_alpha,
         };
-        let blend = if u_alpha >= 1.0 {
+        let pass = GlassPassConstants {
+            u_src: plan.u_src,
+            u_lim: plan.u_lim,
+            u_step: [0.0, 0.0],
+            _pad: [0.0, 0.0],
+        };
+        let composite_blend = if plan.opaque {
             &self.opaque_blend_state
         } else {
             &self.blend_state
         };
+
         unsafe {
+            // 1. Render 64x64 procedural Kawarp grid into cached half-res offscreen RT.
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context.Map(
                 &self.kawarp_cb,
@@ -1173,27 +1322,53 @@ impl D3d11Renderer {
             copy_nonoverlapping(&cb, mapped.pData.cast::<KawarpConstants>(), 1);
             self.context.Unmap(&self.kawarp_cb, 0);
 
-            let rtv_slice = [Some(main_rtv.clone())];
-            self.context.OMSetRenderTargets(Some(&rtv_slice), None);
-            self.context.RSSetViewports(Some(&[vp]));
-            self.context.RSSetState(&self.rasterizer_state);
-            self.context.RSSetScissorRects(Some(&[scissor]));
-            self.context.OMSetBlendState(blend, None, u32::MAX);
+            self.context
+                .PSSetShaderResources(0, Some(&[Some(srv_a), Some(srv_b)]));
+            let half_rtv = [Some(krt.rtv.clone())];
+            self.context.OMSetRenderTargets(Some(&half_rtv), None);
+            self.context.RSSetViewports(Some(&[half_vp]));
+            self.context.RSSetState(&self.no_scissor_rast);
+            self.context
+                .OMSetBlendState(&self.opaque_blend_state, None, u32::MAX);
             self.context.IASetInputLayout(None);
             self.context
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.context.VSSetShader(&self.kawarp_vs, None);
-            let cb_opt = [Some(self.kawarp_cb.clone())];
-            self.context.VSSetConstantBuffers(0, Some(&cb_opt));
+            let kawarp_cb_opt = [Some(self.kawarp_cb.clone())];
+            self.context.VSSetConstantBuffers(0, Some(&kawarp_cb_opt));
             self.context.PSSetShader(&self.kawarp_ps, None);
-            self.context.PSSetConstantBuffers(0, Some(&cb_opt));
+            self.context.PSSetConstantBuffers(0, Some(&kawarp_cb_opt));
             self.context
                 .PSSetSamplers(0, Some(&[Some(self.linear_sampler.clone())]));
-            self.context.PSSetShaderResources(
-                0,
-                Some(&[Some(tex_a.srv.clone()), Some(tex_b.srv.clone())]),
-            );
             self.context.Draw(KAWARP_VERTEX_COUNT, 0);
+
+            // 2. Composite half-res Kawarp RT onto `back_buffer` via 1 fullscreen triangle with `linear_sampler`.
+            let mut mapped_pass = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(
+                &self.pass_cb,
+                0,
+                D3D11_MAP_WRITE_DISCARD,
+                0,
+                Some(&mut mapped_pass),
+            )?;
+            copy_nonoverlapping(&pass, mapped_pass.pData.cast::<GlassPassConstants>(), 1);
+            self.context.Unmap(&self.pass_cb, 0);
+
+            let main_rtv_slice = [Some(main_rtv.clone())];
+            self.context.OMSetRenderTargets(Some(&main_rtv_slice), None);
+            self.context.RSSetViewports(Some(&[dst_vp]));
+            self.context.RSSetState(&self.rasterizer_state);
+            self.context.RSSetScissorRects(Some(&[scissor]));
+            self.context
+                .OMSetBlendState(composite_blend, None, u32::MAX);
+            self.context.VSSetShader(&self.glass_vs, None);
+            self.context.PSSetShader(&self.glass_blit_ps, None);
+            let pass_cb_opt = [Some(self.pass_cb.clone())];
+            self.context.PSSetConstantBuffers(0, Some(&pass_cb_opt));
+            self.context
+                .PSSetShaderResources(0, Some(&[Some(krt.srv.clone()), None]));
+            self.context.Draw(3, 0);
+            self.context.PSSetShaderResources(0, Some(&[None]));
         }
         Ok(())
     }
@@ -1706,6 +1881,7 @@ impl Drop for D3d11Renderer {
         }
         self.textures.clear();
         self.glass_pyramid = None;
+        self.kawarp_rt = None;
         self.rtv = None;
         self.back_buffer = None;
         self.vertex_buffer = None;
@@ -1764,26 +1940,16 @@ mod tests {
     }
 
     #[test]
-    fn pyramid_levels_match_half_through_one_sixtyfourth_swapchain_dims() {
-        assert_eq!(GLASS_LEVELS, 6);
+    fn pyramid_levels_match_half_through_one_sixteenth_swapchain_dims() {
+        assert_eq!(GLASS_LEVELS, 4);
         assert_eq!(size_of::<GlassPassConstants>(), 48);
         assert_eq!(size_of::<GlassShowConstants>(), 80);
         assert_eq!(size_of::<KawarpConstants>(), 48);
         let dims: Vec<(u32, u32)> = (0..GLASS_LEVELS)
             .map(|i| pyramid_level_dims(1920, 1080, i))
             .collect();
-        assert_eq!(
-            dims,
-            vec![
-                (960, 540),
-                (480, 270),
-                (240, 135),
-                (120, 67),
-                (60, 33),
-                (30, 16)
-            ]
-        );
-        assert_eq!(pyramid_level_dims(3, 2, 5), (1, 1));
+        assert_eq!(dims, vec![(960, 540), (480, 270), (240, 135), (120, 67)]);
+        assert_eq!(pyramid_level_dims(3, 2, 3), (1, 1));
     }
 
     #[test]
@@ -1824,7 +1990,7 @@ mod tests {
             assert!(lim[0] <= lim[2] && lim[1] <= lim[3]);
         }
 
-        // Contained frost sets pad = 0 and clamps u_lim strictly inside the panel box.
+        // Contained frost sets pad = 0, caps at GLASS_LEVELS = 4 (max 8 passes), and clamps u_lim strictly inside panel box.
         let contained = compute_kawase_plan(
             egui::Rect::from_min_max(egui::pos2(100.0, 200.0), egui::pos2(500.0, 260.0)),
             full_scissor(1920, 1080),
@@ -1836,7 +2002,8 @@ mod tests {
         )
         .expect("contained rect");
         assert_eq!(contained.pad, 0);
-        assert_eq!(contained.n, 5);
+        assert_eq!(contained.n, 4);
+        assert_eq!(contained.snap, 16);
         let lim0 = contained.u_lim(0, true);
         let (w0, h0) = KawasePlan::tex_size(1920, 1080, 0);
         assert!((lim0[0] - ((125.0 * 0.5 + 0.5) / w0)).abs() < 1e-5);
@@ -1844,7 +2011,8 @@ mod tests {
         assert!((lim0[1] - ((250.0 * 0.5 + 0.5) / h0)).abs() < 1e-5);
         assert!((lim0[3] - ((325.0 * 0.5 - 0.5) / h0)).abs() < 1e-5);
 
-        // Small blur (sigma = 1.2) -> n = 1, offset = 0.8; strong blur (sigma = 42) -> n = 5, offset = 1.75.
+        // Small blur (sigma = 1.2) -> n = 1, offset = 0.8; mid blur (sigma = 21) -> n = 4, offset = 1.75;
+        // strong blur (sigma = 42) -> clamped to GLASS_LEVELS = 4 (8 passes), offset = 2.0.
         let tiny = compute_kawase_plan(
             egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(120.0, 40.0)),
             full_scissor(1280, 720),
@@ -1858,6 +2026,19 @@ mod tests {
         assert_eq!(tiny.n, 1);
         assert!((tiny.offset - 0.8).abs() < 1e-5);
 
+        let mid_high = compute_kawase_plan(
+            egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(120.0, 40.0)),
+            full_scissor(1280, 720),
+            14.0,
+            1.0,
+            1.5,
+            [1280, 720],
+            false,
+        )
+        .expect("mid-high blur");
+        assert_eq!(mid_high.n, 4);
+        assert!((mid_high.offset - 1.75).abs() < 1e-5);
+
         let strong = compute_kawase_plan(
             egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(120.0, 40.0)),
             full_scissor(1280, 720),
@@ -1868,13 +2049,20 @@ mod tests {
             false,
         )
         .expect("strong blur");
-        assert_eq!(strong.n, 5);
-        assert!((strong.offset - 1.75).abs() < 1e-5);
+        assert_eq!(strong.n, 4);
+        assert!((strong.offset - 2.0).abs() < 1e-5);
     }
 
     #[test]
     fn sub_rect_mip_viewports_stay_within_texture_bounds_for_edge_tiny_and_full_panels() {
-        let screens = [[1920_u32, 1080], [1366, 768], [1919, 1079], [65, 33], [3, 2]];
+        let screens = [
+            [1920_u32, 1080],
+            [1366, 768],
+            [1919, 1079],
+            [65, 33],
+            [17, 9],
+            [3, 2],
+        ];
         for [sw_u, sh_u] in screens {
             let (sw, sh) = (sw_u as i32, sh_u as i32);
             let sc = full_scissor(sw, sh);
@@ -1912,6 +2100,9 @@ mod tests {
                             contained,
                         )
                         .expect("visible panel plan");
+                        assert!((1..=GLASS_LEVELS).contains(&plan.n));
+                        // 1 blit + (n - 1) down + (n - 1) up + 1 show <= 8 passes/panel at 144 Hz scroll.
+                        assert!(2 * plan.n <= 8);
                         assert!(0 <= plan.x0 && plan.x0 < plan.x1 && plan.x1 <= sw);
                         assert!(0 <= plan.y0 && plan.y0 < plan.y1 && plan.y1 <= sh);
                         let (_, bb_lim) = plan.backbuffer_src_and_lim(contained);
@@ -1944,6 +2135,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn half_res_kawarp_sizing_composite_plan_and_dither_prevent_banding_and_coarse_grain() {
+        use crate::ui::classic::backdrop::KAWARP_DEFAULT_DITHER;
+
+        assert_eq!(kawarp_rt_dims(1920, 1080), (960, 540));
+        assert_eq!(kawarp_rt_dims(2560, 1440), (1280, 720));
+        assert_eq!(kawarp_rt_dims(1919, 1079), (959, 539));
+        assert_eq!(kawarp_rt_dims(1, 1), (1, 1));
+        assert_eq!(kawarp_rt_dims(0, 0), (1, 1));
+
+        let mk_req = |rect: egui::Rect, alpha: f32, dither: f32| KawarpRequest {
+            rect,
+            tex_a: egui::TextureId::Managed(1),
+            tex_b: egui::TextureId::Managed(2),
+            blend: 1.0,
+            time: 0.0,
+            intensity: 0.0,
+            scale: 1.0,
+            saturation: 1.0,
+            dim: 1.0,
+            contrast: 1.0,
+            dither,
+            rotate: 0.0,
+            alpha,
+        };
+
+        let full_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let sc = full_scissor(1920, 1080);
+
+        // Full-window opaque (alpha >= 0.999) skips ClearRenderTargetView and uses opaque_blend_state.
+        let req_opaque = mk_req(full_rect, 0.999, KAWARP_DEFAULT_DITHER);
+        assert!(kawarp_is_full_window_opaque(&req_opaque, sc, 1.0, [1920, 1080]));
+        let p_opaque = compute_kawarp_composite(&req_opaque, 1.0, [1920, 1080]);
+        assert_eq!((p_opaque.pass_w, p_opaque.pass_h), (960, 540));
+        assert_eq!(p_opaque.u_src, [0.0, 0.0, 1.0, 1.0]);
+        assert!(p_opaque.opaque);
+        assert_eq!(p_opaque.u_alpha, 1.0);
+        assert!((p_opaque.u_dither - 1.0 / 255.0).abs() < 1e-7);
+
+        // Translucent outer backdrop (e.g. Apple Music Refine alpha = 0.45) keeps clear + blend_state
+        // and preserves exact 1-LSB premultiplied RPDF dither in half-res UNORM8.
+        let req_amr = mk_req(full_rect, 0.45, KAWARP_DEFAULT_DITHER);
+        assert!(!kawarp_is_full_window_opaque(&req_amr, sc, 1.0, [1920, 1080]));
+        let p_amr = compute_kawarp_composite(&req_amr, 1.0, [1920, 1080]);
+        assert!(!p_amr.opaque);
+        assert!((p_amr.u_alpha - 0.45).abs() < 1e-6);
+        assert!((p_amr.u_dither * p_amr.u_alpha - 1.0 / 255.0).abs() < 1e-7);
+
+        // Partial scissor or sub-rect never skips full-window ClearRenderTargetView and clamps u_lim inside sub-viewport.
+        let clipped_sc = RECT {
+            left: 0,
+            top: 200,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert!(!kawarp_is_full_window_opaque(&req_opaque, clipped_sc, 1.0, [1920, 1080]));
+        let sub_req = mk_req(
+            egui::Rect::from_min_size(egui::pos2(0.0, 300.0), egui::vec2(600.0, 400.0)),
+            1.0,
+            0.0,
+        );
+        assert!(!kawarp_is_full_window_opaque(&sub_req, sc, 1.0, [1920, 1080]));
+        let p_sub = compute_kawarp_composite(&sub_req, 1.0, [1920, 1080]);
+        assert_eq!((p_sub.pass_w, p_sub.pass_h), (300, 200));
+        assert!(p_sub.u_lim[2] < p_sub.u_src[2] && p_sub.u_lim[3] < p_sub.u_src[3]);
+        assert_eq!(p_sub.u_dither, 0.0);
     }
 
     #[test]
@@ -2160,6 +2419,190 @@ mod tests {
             assert!((rgba[1] as i32 - 128).abs() <= 1, "G mismatch: {rgba:?}");
             assert!((rgba[2] as i32 - 191).abs() <= 1, "B mismatch: {rgba:?}");
             assert_eq!(rgba[3], 255, "A mismatch: {rgba:?}");
+        }
+    }
+
+    #[test]
+    fn half_res_kawarp_rt_lazily_allocates_composites_onto_backbuffer_and_releases_on_resize_and_hide() {
+        use std::sync::Arc;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+        use windows::core::w;
+
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("bong_d3d11_half_kawarp_test"),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("hidden test HWND");
+            let mut renderer = D3d11Renderer::new(hwnd.0 as isize, 64, 64).expect("D3D11 renderer");
+            assert!(
+                renderer.kawarp_rt.is_none(),
+                "half-res Kawarp RT must stay unallocated until first Kawarp pass"
+            );
+
+            let tex_a = egui::TextureId::Managed(10);
+            let tex_b = egui::TextureId::Managed(11);
+            let img_a = egui::ColorImage::new([2, 2], egui::Color32::from_rgb(200, 100, 50));
+            let img_b = egui::ColorImage::new([2, 2], egui::Color32::from_rgb(40, 180, 220));
+            let mut delta = egui::TexturesDelta::default();
+            delta.set.push((
+                tex_a,
+                egui::epaint::ImageDelta::full(img_a, egui::TextureOptions::LINEAR),
+            ));
+            delta.set.push((
+                tex_b,
+                egui::epaint::ImageDelta::full(img_b, egui::TextureOptions::LINEAR),
+            ));
+            renderer.apply_textures_delta(&delta).expect("upload test covers");
+
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: 1,
+                Height: 1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging: Option<ID3D11Texture2D> = None;
+            renderer
+                .device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                .expect("staging 1x1");
+            let staging = staging.expect("staging tex");
+
+            let read_tex_px = |r: &D3d11Renderer, src: &ID3D11Texture2D, cx: u32, cy: u32| -> [u8; 4] {
+                let px_box = D3D11_BOX {
+                    left: cx,
+                    top: cy,
+                    front: 0,
+                    right: cx + 1,
+                    bottom: cy + 1,
+                    back: 1,
+                };
+                r.context
+                    .CopySubresourceRegion(&staging, 0, 0, 0, 0, src, 0, Some(&px_box));
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                r.context
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .expect("map staging");
+                let rgba = *(mapped.pData as *const [u8; 4]);
+                r.context.Unmap(&staging, 0);
+                rgba
+            };
+
+            let mk_req = |w: f32, h: f32, alpha: f32| KawarpRequest {
+                rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h)),
+                tex_a,
+                tex_b,
+                blend: 1.0,
+                time: 0.0,
+                intensity: 0.0,
+                scale: 1.0,
+                saturation: 1.0,
+                dim: 1.0,
+                contrast: 1.0,
+                dither: 0.0,
+                rotate: 0.0,
+                alpha,
+            };
+            let mk_prim = |w: f32, h: f32, alpha: f32| -> Vec<egui::ClippedPrimitive> {
+                let req = mk_req(w, h, alpha);
+                vec![egui::ClippedPrimitive {
+                    clip_rect: req.rect,
+                    primitive: egui::epaint::Primitive::Callback(egui::epaint::PaintCallback {
+                        rect: req.rect,
+                        callback: Arc::new(req),
+                    }),
+                }]
+            };
+
+            // Non-Kawarp frame keeps half-res Kawarp RT unallocated.
+            let empty_delta = egui::TexturesDelta::default();
+            renderer
+                .render([0.0, 0.0, 0.0, 1.0], 1.0, &[], &empty_delta)
+                .expect("empty frame");
+            assert!(renderer.kawarp_rt.is_none());
+
+            // 1. Opaque pass (alpha >= 0.999) allocates 32x32 half-res RT and overwrites magenta backbuffer
+            // (sampled before FLIP_DISCARD Present() discards swapchain buffer 0).
+            let rtv = renderer.rtv.clone().expect("rtv");
+            renderer
+                .context
+                .ClearRenderTargetView(&rtv, &[1.0, 0.0, 1.0, 1.0]);
+            renderer
+                .render_kawarp(&rtv, mk_req(64.0, 64.0, 0.999), full_scissor(64, 64), 1.0)
+                .expect("render opaque kawarp");
+            assert_eq!(renderer.kawarp_rt.as_ref().map(|rt| rt.size), Some([32, 32]));
+            let bb = renderer.back_buffer.as_ref().expect("back_buffer");
+            let opaque_px = read_tex_px(&renderer, bb, 32, 32);
+            assert!((opaque_px[0] as i32 - 200).abs() <= 2, "opaque R: {opaque_px:?}");
+            assert!((opaque_px[1] as i32 - 100).abs() <= 2, "opaque G: {opaque_px:?}");
+            assert!((opaque_px[2] as i32 - 50).abs() <= 2, "opaque B: {opaque_px:?}");
+            assert_eq!(opaque_px[3], 255);
+
+            // 2. Translucent pass (alpha = 0.5) premultiplied-blends half-res RT over blue [0, 0, 128].
+            renderer
+                .context
+                .ClearRenderTargetView(&rtv, &[0.0, 0.0, 128.0 / 255.0, 1.0]);
+            renderer
+                .render_kawarp(&rtv, mk_req(64.0, 64.0, 0.5), full_scissor(64, 64), 1.0)
+                .expect("render translucent kawarp");
+            let bb = renderer.back_buffer.as_ref().expect("back_buffer");
+            let blend_px = read_tex_px(&renderer, bb, 32, 32);
+            // Expected: src_premul (100, 50, 25) + dst (0, 0, 128) * 0.5 = (100, 50, 89).
+            assert!((blend_px[0] as i32 - 100).abs() <= 2, "blend R: {blend_px:?}");
+            assert!((blend_px[1] as i32 - 50).abs() <= 2, "blend G: {blend_px:?}");
+            assert!((blend_px[2] as i32 - 89).abs() <= 2, "blend B: {blend_px:?}");
+            drop(rtv);
+
+            // 3. resize() releases cached half-res RT immediately, then full render() re-caches at 40x20.
+            renderer.resize(80, 40).expect("resize 80x40");
+            assert!(renderer.kawarp_rt.is_none(), "resize() must drop cached Kawarp RT");
+            renderer
+                .render(
+                    [0.0, 0.0, 0.0, 1.0],
+                    1.0,
+                    &mk_prim(80.0, 40.0, 1.0),
+                    &empty_delta,
+                )
+                .expect("render after resize");
+            assert_eq!(renderer.kawarp_rt.as_ref().map(|rt| rt.size), Some([40, 20]));
+            let krt_tex = &renderer.kawarp_rt.as_ref().expect("kawarp_rt")._tex;
+            let half_px = read_tex_px(&renderer, krt_tex, 20, 10);
+            assert!((half_px[0] as i32 - 200).abs() <= 2, "half-res R: {half_px:?}");
+            assert_eq!(half_px[3], 255);
+
+            // 4. set_hidden(true) releases cached half-res RT immediately.
+            renderer.set_hidden(true);
+            assert!(
+                renderer.kawarp_rt.is_none(),
+                "set_hidden(true) must drop cached Kawarp RT"
+            );
+
+            drop(renderer);
+            let _ = DestroyWindow(hwnd);
         }
     }
 }
