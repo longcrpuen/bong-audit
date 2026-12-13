@@ -1262,8 +1262,10 @@ pub fn render_square_track_card_ex(
             let (card_rect, card_resp) =
                 ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
             let menu_open = enable_context_menu && is_row_menu_open(ui.ctx(), menu_id);
-            let pointer_in =
-                card_resp.hovered() || ui.rect_contains_pointer(card_rect) || menu_open;
+            let dragging_any = ui.ctx().dragged_id().is_some();
+            let pointer_in = (!dragging_any
+                && (card_resp.hovered() || ui.rect_contains_pointer(card_rect)))
+                || menu_open;
             if pointer_in {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }

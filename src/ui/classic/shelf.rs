@@ -1,19 +1,21 @@
 use egui::scroll_area::ScrollBarVisibility;
-use egui::{
-    Align, Color32, CursorIcon, Id, Layout, Mesh, Rect, Sense, Ui, Vec2, pos2, vec2,
-};
+use egui::{Align, CursorIcon, Id, Layout, Rect, Sense, Ui, Vec2, vec2};
 
 use crate::ui::classic::icons;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::color::{unorm_ink, unorm_tint};
 
-pub const SHELF_GLIDE_SPEED: f32 = 14.0;
-pub const SHELF_SETTLE_POS_EPS: f32 = 0.25;
-pub const SHELF_SETTLE_VEL_EPS: f32 = 1.0;
+pub const SHELF_GLIDE_SPEED: f32 = 8.8;
+pub const SHELF_COAST_FRICTION: f32 = 4.7;
+pub const SHELF_SETTLE_POS_EPS: f32 = 0.35;
+pub const SHELF_SETTLE_VEL_EPS: f32 = 8.0;
 pub const SHELF_DRAG_THRESHOLD_PX: f32 = 6.0;
-pub const SHELF_FLING_FACTOR: f32 = 0.26;
-pub const SHELF_FLING_MAX_PX: f32 = 1800.0;
-pub const SHELF_EDGE_FADE_PX: f32 = 32.0;
+pub const SHELF_FLING_MAX_VEL: f32 = 3800.0;
+pub const SHELF_VEL_WINDOW_SECS: f64 = 0.075;
+
+const DRAG_SAMPLE_CAP: usize = 24;
+/// Stale animation cutoff (e.g. shelf was off-screen under Now Playing); snap instead of resuming later.
+const STALE_ANIM_SECS: f64 = 0.25;
 
 #[derive(Clone, Copy, Default)]
 struct ShelfActivity(bool);
@@ -29,7 +31,7 @@ pub fn begin_frame(ctx: &egui::Context) {
     });
 }
 
-/// Returns `true` if any `SmoothShelf` is actively gliding or being dragged this frame.
+/// Returns `true` if any `SmoothShelf` is actively gliding, coasting, or horizontally dragged this frame.
 pub fn is_active(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<ShelfActivity>(activity_id()).is_some_and(|a| a.0))
 }
@@ -41,6 +43,12 @@ fn mark_active(ctx: &egui::Context) {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+struct DragSample {
+    t: f64,
+    x: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 pub struct SmoothShelfState {
     pub current_x: f32,
     pub target_x: f32,
@@ -49,12 +57,20 @@ pub struct SmoothShelfState {
     pub viewport_w: f32,
     pub card_stride: f32,
     pub dragging: bool,
+    pub coasting: bool,
     pub drag_accum: Vec2,
     /// `None` before threshold, `Some(true)` horizontal locked, `Some(false)` vertical/ignored.
     pub drag_axis_locked: Option<bool>,
     pub last_time: Option<f64>,
+    pub last_input_time: Option<f64>,
     pub last_rect: Option<Rect>,
     pub scroll_id: Option<Id>,
+    drag_clock: f64,
+    last_scroll_dx: f32,
+    ema_vel_x: f32,
+    samples: [DragSample; DRAG_SAMPLE_CAP],
+    sample_head: usize,
+    sample_len: usize,
 }
 
 impl SmoothShelfState {
@@ -63,20 +79,70 @@ impl SmoothShelfState {
     }
 
     pub fn can_scroll_left(&self) -> bool {
-        self.is_overflowing() && self.target_x > 0.5
+        let ref_x = if self.coasting { self.current_x } else { self.target_x };
+        self.is_overflowing() && ref_x > 0.5
     }
 
     pub fn can_scroll_right(&self) -> bool {
-        self.is_overflowing() && self.target_x < self.max_scroll - 0.5
+        let ref_x = if self.coasting { self.current_x } else { self.target_x };
+        self.is_overflowing() && ref_x < self.max_scroll - 0.5
     }
 
+    /// True only while autonomous motion (inertia coasting or target glide) needs next-frame repaints.
     pub fn is_animating(&self) -> bool {
-        self.dragging
+        self.coasting
             || (self.target_x - self.current_x).abs() > SHELF_SETTLE_POS_EPS
             || self.velocity_x.abs() > SHELF_SETTLE_VEL_EPS
     }
 
-    /// Computes page step distance (~75-80% of visible width) snapped to `card_stride` when positive.
+    fn reset_samples(&mut self, t: f64, x: f32) {
+        self.sample_head = 0;
+        self.sample_len = 1;
+        self.samples[0] = DragSample { t, x };
+    }
+
+    fn push_sample(&mut self, t: f64, x: f32) {
+        if self.sample_len < DRAG_SAMPLE_CAP {
+            let idx = (self.sample_head + self.sample_len) % DRAG_SAMPLE_CAP;
+            self.samples[idx] = DragSample { t, x };
+            self.sample_len += 1;
+        } else {
+            self.samples[self.sample_head] = DragSample { t, x };
+            self.sample_head = (self.sample_head + 1) % DRAG_SAMPLE_CAP;
+        }
+    }
+
+    fn sample_at(&self, i: usize) -> DragSample {
+        self.samples[(self.sample_head + i) % DRAG_SAMPLE_CAP]
+    }
+
+    fn rolling_release_velocity(&self) -> f32 {
+        if self.sample_len < 2 {
+            return 0.0;
+        }
+        let newest = self.sample_at(self.sample_len - 1);
+        // If user held finger stationary longer than the ~75ms flick window before lifting, do not fling.
+        if self.drag_clock - newest.t > SHELF_VEL_WINDOW_SECS {
+            return 0.0;
+        }
+        let cutoff = self.drag_clock - SHELF_VEL_WINDOW_SECS;
+        let mut oldest = newest;
+        for i in 0..self.sample_len - 1 {
+            let s = self.sample_at(i);
+            if s.t >= cutoff {
+                oldest = s;
+                break;
+            }
+        }
+        let span = newest.t - oldest.t;
+        if span >= 0.0025 {
+            ((newest.x - oldest.x) / span as f32).clamp(-SHELF_FLING_MAX_VEL, SHELF_FLING_MAX_VEL)
+        } else {
+            self.ema_vel_x.clamp(-SHELF_FLING_MAX_VEL, SHELF_FLING_MAX_VEL)
+        }
+    }
+
+    /// Computes page step distance (~78% of visible width) snapped to `card_stride` when positive.
     pub fn page_step_distance(viewport_w: f32, card_stride: f32) -> f32 {
         let vw = viewport_w.max(1.0);
         if card_stride > 1.0 {
@@ -93,6 +159,11 @@ impl SmoothShelfState {
     pub fn step_page(&mut self, dir: i32) {
         if dir == 0 || !self.is_overflowing() {
             return;
+        }
+        if self.coasting {
+            self.target_x = self.current_x;
+            self.coasting = false;
+            self.velocity_x = 0.0;
         }
         let next = if self.card_stride > 1.0 {
             let stride = self.card_stride;
@@ -119,21 +190,41 @@ impl SmoothShelfState {
 
     /// Feeds horizontal scroll wheel / touchpad delta into `target_x` (never bypassing smooth glide).
     pub fn apply_wheel_delta(&mut self, delta_x: f32) {
-        if !self.is_overflowing() || delta_x.abs() <= 0.001 {
+        if !self.is_overflowing() || delta_x.abs() <= 0.01 {
             return;
+        }
+        if self.coasting {
+            self.target_x = self.current_x;
+            self.coasting = false;
+            self.velocity_x = 0.0;
         }
         self.target_x = (self.target_x - delta_x).clamp(0.0, self.max_scroll);
     }
 
     pub fn begin_drag(&mut self) {
         self.dragging = true;
+        self.coasting = false;
         self.drag_accum = Vec2::ZERO;
         self.drag_axis_locked = None;
         self.velocity_x = 0.0;
+        self.target_x = self.current_x;
+        self.drag_clock = 0.0;
+        self.last_scroll_dx = 0.0;
+        self.ema_vel_x = 0.0;
+        self.reset_samples(0.0, self.current_x);
     }
 
     /// Updates click-drag state; returns `true` only once horizontal drag exceeds `SHELF_DRAG_THRESHOLD_PX`.
     pub fn update_drag(&mut self, delta: Vec2, dt: f32) -> bool {
+        let step_dt = dt.clamp(0.0005, 0.1);
+        self.drag_clock += f64::from(step_dt);
+        if delta == Vec2::ZERO {
+            if self.drag_axis_locked.is_none() && self.drag_accum == Vec2::ZERO {
+                self.reset_samples(self.drag_clock, self.current_x);
+            }
+            return self.drag_axis_locked == Some(true);
+        }
+
         self.drag_accum += delta;
         let move_dx = match self.drag_axis_locked {
             Some(true) => delta.x,
@@ -148,13 +239,30 @@ impl SmoothShelfState {
                 }
             }
         };
+
         if self.drag_axis_locked == Some(true) {
             let prev_x = self.current_x;
+            let prev_t = (self.drag_clock - f64::from(step_dt)).max(0.0);
             let next_x = (self.current_x - move_dx).clamp(0.0, self.max_scroll);
+            let scroll_dx = next_x - prev_x;
             self.current_x = next_x;
             self.target_x = next_x;
-            if dt > 0.0001 {
-                self.velocity_x = (next_x - prev_x) / dt;
+
+            if scroll_dx.abs() > 1e-4 {
+                if self.last_scroll_dx != 0.0 && scroll_dx.signum() != self.last_scroll_dx.signum()
+                {
+                    self.reset_samples(prev_t, prev_x);
+                    self.ema_vel_x = scroll_dx / step_dt;
+                } else {
+                    let inst = scroll_dx / step_dt;
+                    self.ema_vel_x = if self.ema_vel_x == 0.0 {
+                        inst
+                    } else {
+                        self.ema_vel_x * 0.55 + inst * 0.45
+                    };
+                }
+                self.last_scroll_dx = scroll_dx;
+                self.push_sample(self.drag_clock, next_x);
             }
             true
         } else {
@@ -162,47 +270,105 @@ impl SmoothShelfState {
         }
     }
 
-    /// Completes drag and applies damped inertia fling into `target_x` when horizontally locked.
-    pub fn end_drag(&mut self, pointer_vel_x: f32) {
+    /// Completes drag and launches free exponential-friction inertia coasting when horizontally locked.
+    /// `release_dt` is elapsed seconds since the last `update_drag` frame (`0.0` if same frame).
+    pub fn end_drag(&mut self, release_dt: f32) {
         let locked_h = self.drag_axis_locked == Some(true);
+        if release_dt > 0.0 {
+            self.drag_clock += f64::from(release_dt);
+        }
+        let vel = if locked_h && self.is_overflowing() {
+            self.rolling_release_velocity()
+        } else {
+            0.0
+        };
+
         self.dragging = false;
         self.drag_accum = Vec2::ZERO;
         self.drag_axis_locked = None;
-        if locked_h && self.is_overflowing() {
-            let scroll_vel = (-pointer_vel_x).clamp(-SHELF_FLING_MAX_PX, SHELF_FLING_MAX_PX);
-            let flung = (self.current_x + scroll_vel * SHELF_FLING_FACTOR)
-                .clamp(0.0, self.max_scroll);
-            self.target_x = flung;
-            if (flung - self.current_x).abs() <= SHELF_SETTLE_POS_EPS {
+        self.last_input_time = None;
+        self.target_x = self.current_x;
+
+        if vel.abs() > SHELF_SETTLE_VEL_EPS {
+            let at_left_wall = self.current_x <= 0.0 && vel < 0.0;
+            let at_right_wall = self.current_x >= self.max_scroll && vel > 0.0;
+            if at_left_wall || at_right_wall {
                 self.velocity_x = 0.0;
+                self.coasting = false;
             } else {
-                self.velocity_x = scroll_vel;
+                self.velocity_x = vel;
+                self.coasting = true;
             }
+        } else {
+            self.velocity_x = 0.0;
+            self.coasting = false;
         }
     }
 
-    /// Advances exponential ease-out glide frame-rate-independently. Returns `true` while still animating.
+    /// Snaps any in-flight coasting or glide immediately (used when shelf was off-screen >250ms).
+    pub fn settle_now(&mut self) {
+        if self.coasting {
+            self.target_x = self.current_x;
+        } else {
+            self.current_x = self.target_x;
+        }
+        self.velocity_x = 0.0;
+        self.coasting = false;
+    }
+
+    /// Advances free exponential-friction coasting or softened target glide frame-rate-independently.
+    /// Returns `true` ONLY while autonomous motion remains above strict auto-sleep thresholds.
     pub fn advance(&mut self, dt: f32) -> bool {
         self.current_x = self.current_x.clamp(0.0, self.max_scroll);
         self.target_x = self.target_x.clamp(0.0, self.max_scroll);
         if self.dragging {
-            return true;
+            return false;
         }
+
         let dt = dt.clamp(0.001, 0.05);
-        let alpha = 1.0 - (-dt * SHELF_GLIDE_SPEED).exp();
-        let prev_x = self.current_x;
-        let next_x = (self.current_x + (self.target_x - self.current_x) * alpha)
-            .clamp(0.0, self.max_scroll);
-        self.current_x = next_x;
-        self.velocity_x = (next_x - prev_x) / dt;
-        if (self.target_x - self.current_x).abs() <= SHELF_SETTLE_POS_EPS
-            && self.velocity_x.abs() <= SHELF_SETTLE_VEL_EPS
-        {
-            self.current_x = self.target_x;
-            self.velocity_x = 0.0;
-            false
+        if self.coasting {
+            let decay = (-dt * SHELF_COAST_FRICTION).exp();
+            let dx = self.velocity_x * (1.0 - decay) / SHELF_COAST_FRICTION;
+            let unclamped = self.current_x + dx;
+            let clamped = unclamped.clamp(0.0, self.max_scroll);
+            self.current_x = clamped;
+            self.target_x = clamped;
+
+            // Boundary hit -> clamp cleanly and zero velocity immediately.
+            if (clamped - unclamped).abs() > 1e-4 {
+                self.velocity_x = 0.0;
+                self.coasting = false;
+                return false;
+            }
+
+            self.velocity_x *= decay;
+            if self.velocity_x.abs() <= SHELF_SETTLE_VEL_EPS {
+                self.velocity_x = 0.0;
+                self.coasting = false;
+                false
+            } else {
+                true
+            }
         } else {
-            true
+            let rem = self.target_x - self.current_x;
+            if rem.abs() <= SHELF_SETTLE_POS_EPS && self.velocity_x.abs() <= SHELF_SETTLE_VEL_EPS {
+                self.current_x = self.target_x;
+                self.velocity_x = 0.0;
+                return false;
+            }
+            let alpha = 1.0 - (-dt * SHELF_GLIDE_SPEED).exp();
+            let next_x = (self.current_x + rem * alpha).clamp(0.0, self.max_scroll);
+            self.current_x = next_x;
+            self.velocity_x = (self.target_x - self.current_x) * SHELF_GLIDE_SPEED;
+            if (self.target_x - self.current_x).abs() <= SHELF_SETTLE_POS_EPS
+                && self.velocity_x.abs() <= SHELF_SETTLE_VEL_EPS
+            {
+                self.current_x = self.target_x;
+                self.velocity_x = 0.0;
+                false
+            } else {
+                true
+            }
         }
     }
 }
@@ -245,22 +411,24 @@ pub fn render_shelf_steppers(ui: &mut Ui, theme: &BongTheme, shelf_id: &str) {
 
     let can_left = state.can_scroll_left();
     let can_right = state.can_scroll_right();
-    let now = ui.input(|i| i.time);
 
     ui.spacing_mut().item_spacing.x = 6.0;
+    let mut stepped = false;
     if stepper_circle_button(ui, theme, true, can_right, "Cuộn sang phải") {
         state.step_page(1);
-        state.last_time = Some(now);
-        ui.ctx().data_mut(|d| d.insert_temp(state_id, state));
-        mark_active(ui.ctx());
-        ui.ctx().request_repaint();
+        stepped = true;
     }
     if stepper_circle_button(ui, theme, false, can_left, "Cuộn sang trái") {
         state.step_page(-1);
-        state.last_time = Some(now);
+        stepped = true;
+    }
+    if stepped {
+        let needs_anim = state.is_animating();
         ui.ctx().data_mut(|d| d.insert_temp(state_id, state));
-        mark_active(ui.ctx());
-        ui.ctx().request_repaint();
+        if needs_anim {
+            mark_active(ui.ctx());
+            ui.ctx().request_repaint();
+        }
     }
 }
 
@@ -345,75 +513,19 @@ pub fn render_shelf_header_with_strap(
     });
 }
 
-fn edge_fade_surface_color(theme: &BongTheme) -> Color32 {
-    if theme.is_light && theme.classic.cover_on_pages(theme.flat_bg) {
-        crate::ui::artwork::LIGHT_BASE
-    } else if !theme.is_light && theme.classic.cover_on_pages(theme.flat_bg) {
-        unorm_tint(theme.surface, 0.78)
-    } else {
-        theme.surface
-    }
-}
-
-fn append_h_fade_quad(mesh: &mut Mesh, rect: Rect, left_col: Color32, right_col: Color32) {
-    let base = mesh.vertices.len() as u32;
-    mesh.colored_vertex(rect.left_top(), left_col);
-    mesh.colored_vertex(rect.right_top(), right_col);
-    mesh.colored_vertex(rect.right_bottom(), right_col);
-    mesh.colored_vertex(rect.left_bottom(), left_col);
-    mesh.add_triangle(base, base + 1, base + 2);
-    mesh.add_triangle(base, base + 2, base + 3);
-}
-
-fn paint_shelf_edge_fades(
-    painter: &egui::Painter,
-    rect: Rect,
-    theme: &BongTheme,
-    current_x: f32,
-    max_scroll: f32,
-) {
-    let fade_left = current_x > 1.0;
-    let fade_right = max_scroll > 1.0 && current_x < max_scroll - 1.0;
-    if (!fade_left && !fade_right) || rect.width() <= 4.0 || rect.height() <= 1.0 {
-        return;
-    }
-    let fade_w = SHELF_EDGE_FADE_PX.min(rect.width() * 0.25);
-    let edge_col = edge_fade_surface_color(theme);
-    let mut mesh = Mesh::default();
-    if fade_left {
-        let left_rect = Rect::from_min_max(
-            rect.left_top(),
-            pos2((rect.left() + fade_w).min(rect.right()), rect.bottom()),
-        );
-        append_h_fade_quad(&mut mesh, left_rect, edge_col, Color32::TRANSPARENT);
-    }
-    if fade_right {
-        let right_rect = Rect::from_min_max(
-            pos2((rect.right() - fade_w).max(rect.left()), rect.top()),
-            rect.right_bottom(),
-        );
-        append_h_fade_quad(&mut mesh, right_rect, Color32::TRANSPARENT, edge_col);
-    }
-    if !mesh.vertices.is_empty() {
-        painter.add(egui::Shape::mesh(mesh));
-    }
-}
-
-/// Reusable 144 Hz horizontal smooth-scrolling shelf with pointer click-drag + inertia fling,
-/// wheel/touchpad glide, card-stride-snapped header steppers, single-mesh edge fade mask,
-/// `is_rect_visible` card culling, and strict 0% idle CPU sleep once settled.
+/// Reusable 144 Hz horizontal smooth-scrolling shelf with rolling-window pointer drag inertia,
+/// wheel/touchpad glide, card-stride-snapped header steppers, clean viewport clipping (no edge-fade bands),
+/// `is_rect_visible` card culling, and strict 0% idle GPU sleep once settled.
 pub struct SmoothShelf<'a> {
     shelf_id: &'a str,
-    theme: &'a BongTheme,
     card_stride: f32,
     reset_scroll: bool,
 }
 
 impl<'a> SmoothShelf<'a> {
-    pub fn new(shelf_id: &'a str, theme: &'a BongTheme) -> Self {
+    pub fn new(shelf_id: &'a str, _theme: &'a BongTheme) -> Self {
         Self {
             shelf_id,
-            theme,
             card_stride: 0.0,
             reset_scroll: false,
         }
@@ -455,12 +567,16 @@ impl<'a> SmoothShelf<'a> {
             .unwrap_or_default();
         state.card_stride = self.card_stride;
 
-        let now = ui.input(|i| i.time);
-        let dt = state
-            .last_time
-            .map(|prev| (now - prev).clamp(0.001, 0.05) as f32)
+        let (now, primary_down) = ui.input(|i| (i.time, i.pointer.primary_down()));
+        let raw_elapsed = state.last_time.map(|prev| (now - prev).max(0.0));
+        if raw_elapsed.is_some_and(|e| e > STALE_ANIM_SECS) && !state.dragging {
+            state.settle_now();
+        }
+        let dt = raw_elapsed
+            .map(|e| e.clamp(0.001, 0.05) as f32)
             .unwrap_or(1.0 / 60.0);
 
+        let mut drag_moved_h = false;
         if !self.reset_scroll && state.is_overflowing() {
             if state.last_rect.is_some_and(|r| ui.rect_contains_pointer(r)) {
                 let wheel_dx = ui.ctx().input_mut(|i| {
@@ -482,36 +598,74 @@ impl<'a> SmoothShelf<'a> {
             if let Some(drag_rect) = state.last_rect {
                 let drag_id = Id::new(("bong_smooth_shelf_drag", self.shelf_id));
                 let drag_resp = ui.interact(drag_rect, drag_id, Sense::drag());
-                if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                let started_now = drag_resp.drag_started_by(egui::PointerButton::Primary);
+                if started_now {
                     state.begin_drag();
-                }
-                if drag_resp.dragged_by(egui::PointerButton::Primary) {
+                    state.last_input_time = Some(now);
+                    let delta = drag_resp.drag_delta();
+                    if delta != Vec2::ZERO {
+                        let prev_x = state.current_x;
+                        if state.update_drag(delta, dt) {
+                            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                            drag_moved_h = (state.current_x - prev_x).abs() > 0.001;
+                        }
+                    }
+                } else if drag_resp.dragged_by(egui::PointerButton::Primary) {
                     if !state.dragging {
                         state.begin_drag();
+                        state.last_input_time = Some(now);
                     }
-                    let delta = drag_resp.drag_delta();
-                    if state.update_drag(delta, dt) {
+                    if state.last_input_time != Some(now) {
+                        let step_dt = state
+                            .last_input_time
+                            .map(|prev| (now - prev).clamp(0.001, 0.1) as f32)
+                            .unwrap_or(dt);
+                        state.last_input_time = Some(now);
+                        let delta = drag_resp.drag_delta();
+                        let prev_x = state.current_x;
+                        if state.update_drag(delta, step_dt) {
+                            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                            drag_moved_h = (state.current_x - prev_x).abs() > 0.001;
+                        }
+                    } else if state.drag_axis_locked == Some(true) {
                         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                     }
                 }
                 if drag_resp.drag_stopped() {
-                    let vel_x = if drag_resp.drag_stopped_by(egui::PointerButton::Primary) {
-                        ui.input(|i| i.pointer.velocity().x)
+                    if drag_resp.drag_stopped_by(egui::PointerButton::Primary) {
+                        let step_dt = state
+                            .last_input_time
+                            .map(|prev| (now - prev).clamp(0.0, 0.5) as f32)
+                            .unwrap_or(0.0);
+                        let delta = drag_resp.drag_delta();
+                        if delta != Vec2::ZERO && state.last_input_time != Some(now) {
+                            let _ = state.update_drag(delta, step_dt.max(0.001));
+                            state.end_drag(0.0);
+                        } else {
+                            state.end_drag(step_dt);
+                        }
                     } else {
-                        0.0
-                    };
-                    state.end_drag(vel_x);
+                        state.end_drag(1.0);
+                    }
                 }
             }
         }
 
+        // Safety liveness guard: if `drag_stopped()` was missed (view/vibe reload, Now Playing,
+        // popup menu, or Alt-Tab focus loss), never leave `state.dragging` latched in `ctx.data`.
+        if state.dragging && !primary_down && !self.reset_scroll {
+            let release_dt = state
+                .last_input_time
+                .map(|prev| (now - prev).clamp(0.0, 0.5) as f32)
+                .unwrap_or(1.0);
+            state.end_drag(release_dt);
+        }
+
         let still_anim = if self.reset_scroll {
-            state.current_x = 0.0;
-            state.target_x = 0.0;
-            state.velocity_x = 0.0;
-            state.dragging = false;
-            state.drag_accum = Vec2::ZERO;
-            state.drag_axis_locked = None;
+            state = SmoothShelfState {
+                card_stride: self.card_stride,
+                ..Default::default()
+            };
             false
         } else {
             state.advance(dt)
@@ -527,32 +681,36 @@ impl<'a> SmoothShelf<'a> {
             .horizontal_scroll_offset(state.current_x)
             .show(ui, add_contents);
 
-        let new_max = (out.content_size.x - out.inner_rect.width()).max(0.0);
+        let raw_max = (out.content_size.x - out.inner_rect.width()).max(0.0);
         let was_overflowing = state.is_overflowing();
+        let new_max = if was_overflowing {
+            if raw_max < 0.25 { 0.0 } else { raw_max }
+        } else if raw_max <= 1.0 {
+            0.0
+        } else {
+            raw_max
+        };
         state.max_scroll = new_max;
         state.viewport_w = out.inner_rect.width().max(1.0);
         state.current_x = state.current_x.clamp(0.0, new_max);
         state.target_x = state.target_x.clamp(0.0, new_max);
+        if new_max <= 0.25 {
+            state.velocity_x = 0.0;
+            state.coasting = false;
+        }
         state.last_rect = Some(out.inner_rect);
         state.scroll_id = Some(out.id);
         let now_overflowing = state.is_overflowing();
 
-        paint_shelf_edge_fades(
-            ui.painter(),
-            out.inner_rect,
-            self.theme,
-            state.current_x,
-            state.max_scroll,
-        );
-
-        let animating_now = still_anim || state.is_animating();
-        state.last_time = if animating_now { Some(now) } else { None };
+        let autonomous_anim = !state.dragging && (still_anim || state.is_animating());
+        let scroll_pace_now = drag_moved_h || autonomous_anim;
+        state.last_time = if autonomous_anim { Some(now) } else { None };
         ui.ctx().data_mut(|d| d.insert_temp(state_id, state));
 
-        if animating_now {
+        if scroll_pace_now {
             mark_active(ui.ctx());
-            ui.ctx().request_repaint();
-        } else if was_overflowing != now_overflowing {
+        }
+        if autonomous_anim || was_overflowing != now_overflowing {
             ui.ctx().request_repaint();
         }
 
@@ -562,11 +720,13 @@ impl<'a> SmoothShelf<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::ui::classic::preset::{AppearanceConfig, PresetId, ThemeMode};
     use crate::ui::classic::theme::ThemePreset;
     use crate::ui::fonts::configure_vietnamese_fonts;
-    use egui::{Frame, Pos2};
+    use egui::{ Color32, Frame, Pos2 };
 
     #[test]
     fn page_step_snaps_to_exact_card_stride_and_clamps_boundaries() {
@@ -609,8 +769,9 @@ mod tests {
     }
 
     #[test]
-    fn exponential_glide_converges_frame_rate_independently_and_auto_sleeps() {
-        let run_for = |dt: f32, total_secs: f32| -> (f32, usize, bool) {
+    fn softened_stepper_glide_converges_frame_rate_independently_and_auto_sleeps() {
+        assert!((8.5..=9.0).contains(&SHELF_GLIDE_SPEED));
+        let run_for = |dt: f32, total_secs: f32| -> f32 {
             let mut s = SmoothShelfState {
                 current_x: 0.0,
                 target_x: 624.0,
@@ -620,22 +781,19 @@ mod tests {
                 ..Default::default()
             };
             let steps = (total_secs / dt).round() as usize;
-            let mut active = true;
             for _ in 0..steps {
-                active = s.advance(dt);
+                let _ = s.advance(dt);
             }
-            (s.current_x, steps, active)
+            s.current_x
         };
 
-        // At 0.25s elapsed (exact multiple of 1/144 and 1/60), 144 Hz and 60 Hz must agree closely.
-        let (x144, _, _) = run_for(1.0 / 144.0, 0.25);
-        let (x60, _, _) = run_for(1.0 / 60.0, 0.25);
+        let x144 = run_for(1.0 / 144.0, 0.25);
+        let x60 = run_for(1.0 / 60.0, 0.25);
         assert!(
-            (x144 - x60).abs() < 2.5,
+            (x144 - x60).abs() < 2.0,
             "144Hz ({x144}) and 60Hz ({x60}) glide diverged"
         );
 
-        // Both settle completely in finite steps (<= 1.0s) and sleep with velocity == 0.
         let mut s = SmoothShelfState {
             current_x: 0.0,
             target_x: 624.0,
@@ -647,44 +805,164 @@ mod tests {
         let mut frames = 0;
         while s.advance(1.0 / 144.0) {
             frames += 1;
-            assert!(frames < 200, "SmoothShelf did not settle in finite frames");
+            assert!(frames < 240, "SmoothShelf did not settle in finite frames");
         }
-        assert!(frames > 10);
+        assert!(frames > 20, "softened ~8.8 glide should ease smoothly, got {frames} frames");
         assert_eq!(s.current_x, 624.0);
         assert_eq!(s.velocity_x, 0.0);
         assert!(!s.is_animating());
     }
 
     #[test]
-    fn drag_threshold_preserves_clicks_ignores_vertical_and_flings_into_target() {
+    fn rolling_window_drag_inertia_coasts_proportionally_and_ignores_zero_delta_release() {
+        assert!((4.5..=5.0).contains(&SHELF_COAST_FRICTION));
+        let card_stride = 154.0_f32;
+        let dt = 1.0 / 144.0;
+
+        let run_flick = |px_per_frame: f32, coast_dt: f32| -> (f32, usize) {
+            let mut s = SmoothShelfState {
+                max_scroll: 2400.0,
+                viewport_w: 800.0,
+                card_stride,
+                ..Default::default()
+            };
+            s.begin_drag();
+            // 9 frames (~62.5ms) of steady flick movement
+            for _ in 0..9 {
+                let _ = s.update_drag(vec2(-px_per_frame, 0.5), dt);
+            }
+            let release_x = s.current_x;
+            // Zero-delta pause frame right before finger lift must NOT kill flick momentum
+            let _ = s.update_drag(Vec2::ZERO, dt);
+            s.end_drag(dt);
+            assert!(s.coasting, "flick must enter free momentum coasting");
+
+            let mut coast_frames = 0;
+            while s.advance(coast_dt) {
+                coast_frames += 1;
+                assert!(coast_frames < 300, "inertia coast failed to auto-sleep");
+            }
+            assert_eq!(s.velocity_x, 0.0);
+            assert!(!s.coasting);
+            assert!(!s.is_animating());
+            (s.current_x - release_x, coast_frames)
+        };
+
+        // Light flick (~1150 px/s -> ~8px/frame at 144 Hz) glides ~1-2 cards
+        let (light_dist, _) = run_flick(8.0, 1.0 / 144.0);
+        assert!(
+            (card_stride * 0.9..=card_stride * 2.5).contains(&light_dist),
+            "light flick should coast ~1-2 cards, got {light_dist}px"
+        );
+
+        // Strong flick (~3170 px/s -> ~22px/frame at 144 Hz) coasts ~4-5 cards
+        let (strong_144, frames_144) = run_flick(22.0, 1.0 / 144.0);
+        let (strong_60, _) = run_flick(22.0, 1.0 / 60.0);
+        assert!(
+            (card_stride * 3.5..=card_stride * 5.8).contains(&strong_144),
+            "strong flick should coast ~4-5 cards, got {strong_144}px"
+        );
+        assert!(frames_144 > 30);
+        assert!(
+            (strong_144 - strong_60).abs() < 2.0,
+            "144Hz ({strong_144}) vs 60Hz ({strong_60}) coast distance diverged"
+        );
+
+        // Drag + hold stationary > 80ms before release -> ages out rolling window, zero fling
+        let mut held = SmoothShelfState {
+            max_scroll: 2400.0,
+            viewport_w: 800.0,
+            ..Default::default()
+        };
+        held.begin_drag();
+        for _ in 0..8 {
+            let _ = held.update_drag(vec2(-18.0, 0.0), dt);
+        }
+        let stopped_x = held.current_x;
+        for _ in 0..15 {
+            let _ = held.update_drag(Vec2::ZERO, dt); // > 100ms stationary hold
+        }
+        held.end_drag(dt);
+        assert!(!held.coasting);
+        assert_eq!(held.velocity_x, 0.0);
+        assert_eq!(held.current_x, stopped_x);
+        assert!(!held.advance(dt));
+    }
+
+    #[test]
+    fn inertia_coasting_clamps_and_zeroes_velocity_immediately_on_boundary_hit() {
+        let dt = 1.0 / 144.0;
+        // Right boundary (`max_scroll`) stop
+        let mut right = SmoothShelfState {
+            current_x: 920.0,
+            target_x: 920.0,
+            max_scroll: 1000.0,
+            viewport_w: 800.0,
+            ..Default::default()
+        };
+        right.begin_drag();
+        for _ in 0..6 {
+            let _ = right.update_drag(vec2(-10.0, 0.0), dt); // moves 920 -> 980 at ~1440 px/s
+        }
+        right.end_drag(0.0);
+        assert!(right.coasting);
+        let mut steps = 0;
+        while right.advance(dt) {
+            steps += 1;
+            assert!(steps < 30);
+        }
+        assert_eq!(right.current_x, 1000.0);
+        assert_eq!(right.target_x, 1000.0);
+        assert_eq!(right.velocity_x, 0.0, "right boundary hit must zero velocity immediately");
+        assert!(!right.coasting);
+        assert!(!right.is_animating());
+
+        // Left boundary (`0.0`) stop
+        let mut left = SmoothShelfState {
+            current_x: 80.0,
+            target_x: 80.0,
+            max_scroll: 1000.0,
+            viewport_w: 800.0,
+            ..Default::default()
+        };
+        left.begin_drag();
+        for _ in 0..6 {
+            let _ = left.update_drag(vec2(10.0, 0.0), dt); // moves 80 -> 20 at ~-1440 px/s
+        }
+        left.end_drag(0.0);
+        assert!(left.coasting);
+        let mut left_steps = 0;
+        while left.advance(dt) {
+            left_steps += 1;
+            assert!(left_steps < 30);
+        }
+        assert_eq!(left.current_x, 0.0);
+        assert_eq!(left.target_x, 0.0);
+        assert_eq!(left.velocity_x, 0.0, "left boundary hit must zero velocity immediately");
+        assert!(!left.coasting);
+        assert!(!left.is_animating());
+    }
+
+    #[test]
+    fn drag_threshold_preserves_clicks_and_ignores_vertical_swipes() {
         let mut s = SmoothShelfState {
             max_scroll: 1200.0,
             viewport_w: 800.0,
             ..Default::default()
         };
         s.begin_drag();
-        // Sub-threshold (< 6px) must NOT drag
         assert!(!s.update_drag(vec2(-4.0, 1.0), 1.0 / 144.0));
         assert_eq!(s.current_x, 0.0);
+        assert!(!s.is_animating(), "sub-threshold drag must not mark animating");
 
         // Vertical swipe once threshold crossed must NOT lock horizontal drag
         assert!(!s.update_drag(vec2(-2.0, 12.0), 1.0 / 144.0));
         assert_eq!(s.drag_axis_locked, Some(false));
         assert_eq!(s.current_x, 0.0);
-        s.end_drag(-500.0);
+        assert!(!s.is_animating(), "vertical drag must not mark shelf animating");
+        s.end_drag(0.0);
         assert_eq!(s.target_x, 0.0);
-
-        // Horizontal drag past threshold moves smoothly and flings on release
-        s.begin_drag();
-        assert!(s.update_drag(vec2(-20.0, 2.0), 1.0 / 144.0));
-        assert!(s.update_drag(vec2(-80.0, 0.0), 1.0 / 144.0));
-        assert_eq!(s.current_x, 100.0);
-        s.end_drag(-1000.0);
-        assert!(!s.dragging);
-        assert!((s.target_x - 360.0).abs() < 0.01);
-        while s.advance(1.0 / 144.0) {}
-        assert!((s.current_x - 360.0).abs() < 0.01);
-        assert!(!s.is_animating());
+        assert_eq!(s.velocity_x, 0.0);
     }
 
     #[test]
@@ -704,7 +982,7 @@ mod tests {
     }
 
     #[test]
-    fn edge_fade_mesh_and_chevron_visibility_follow_overflow_and_bounds() {
+    fn zero_drift_idle_state_has_no_edge_fade_mesh_and_recovers_from_missed_drag_release() {
         let ctx = egui::Context::default();
         configure_vietnamese_fonts(&ctx);
         let theme = BongTheme::from_appearance(
@@ -719,7 +997,7 @@ mod tests {
         );
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 240.0));
 
-        // 1. Non-overflowing shelf: hides both chevrons and emits 0 edge-fade meshes.
+        // 1. Non-overflowing shelf: hides chevrons, emits 0 edge-fade meshes, `is_active == false`.
         let fit_out = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -742,82 +1020,108 @@ mod tests {
             .filter(|cs| matches!(&cs.shape, egui::Shape::Path(p) if p.points.len() == 3))
             .count();
         assert_eq!(fit_chevrons, 0);
-        assert!(!is_active(&ctx));
+        assert!(!is_active(&ctx), "untouched non-overflowing shelf must have active == false");
 
-        // 2. Overflowing shelf at x=0 -> Frame 2 shows chevrons and ONLY right edge fade.
-        let render_ov = |time: f64| {
+        // 2. Overflowing shelf: untouched frames must have zero drift, `is_active == false`,
+        //    0 edge-fade meshes at start/mid/end, and settle to 0 Hz (`Duration::MAX`).
+        let render_ov = |time: f64, events: Vec<egui::Event>, render_shelf: bool| {
             ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     time: Some(time),
+                    events,
                     ..Default::default()
                 },
                 |ctx| {
                     begin_frame(ctx);
                     egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                        render_shelf_header(ui, &theme, "Overflow", "test_ov", true);
-                        SmoothShelf::new("test_ov", &theme)
-                            .card_stride(156.0)
-                            .show(ui, |ui| {
-                                ui.allocate_exact_size(vec2(1400.0, 120.0), Sense::hover());
-                            });
+                        if render_shelf {
+                            render_shelf_header(ui, &theme, "Overflow", "test_ov", true);
+                            SmoothShelf::new("test_ov", &theme)
+                                .card_stride(156.0)
+                                .show(ui, |ui| {
+                                    ui.allocate_exact_size(vec2(1400.0, 120.0), Sense::hover());
+                                });
+                        }
                     });
                 },
             )
         };
-        let _ = render_ov(0.0);
-        let at_start = render_ov(0.016);
-        let start_mesh = at_start
-            .shapes
-            .iter()
-            .find_map(|cs| match &cs.shape {
-                egui::Shape::Mesh(m) if m.vertices.len() == 4 => Some(m),
-                _ => None,
-            })
-            .expect("x=0 overflowing shelf must emit 1 edge-fade quad");
-        assert!(start_mesh.vertices[0].pos.x > 500.0, "x=0 must fade ONLY right edge");
-        assert!(!is_active(&ctx), "settled overflowing shelf must sleep at 0 FPS");
+        let _ = render_ov(0.0, Vec::new(), true);
+        assert!(!is_active(&ctx), "frame 1 overflow discovery must keep active == false");
+        let f2 = render_ov(0.016, Vec::new(), true);
+        assert!(!is_active(&ctx), "frame 2 settled shelf must keep active == false");
+        let f3 = render_ov(0.032, Vec::new(), true);
+        assert!(!is_active(&ctx), "frame 3 untouched shelf must keep active == false");
+        assert_eq!(
+            f3.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX,
+            "untouched SmoothShelf must sleep at 0 Hz (Duration::MAX)"
+        );
+        assert_eq!(shelf_scroll_offset_and_id(&ctx, "test_ov").0, 0.0);
 
-        // 3. Mid-scroll -> emits BOTH left and right edge fades in 1 single mesh.
+        // Verify 0 edge-fade quad meshes across start, mid-scroll, and max_scroll
+        let count_fade_meshes = |out: &egui::FullOutput| {
+            out.shapes
+                .iter()
+                .filter(|cs| matches!(&cs.shape, egui::Shape::Mesh(m) if m.vertices.len() == 4 || m.vertices.len() == 8))
+                .count()
+        };
+        assert_eq!(count_fade_meshes(&f2), 0, "edge-fade mesh must be completely removed at x=0");
+
         ctx.data_mut(|d| {
-            let mut st = d
-                .get_temp::<SmoothShelfState>(shelf_state_id("test_ov"))
-                .expect("state");
+            let mut st = d.get_temp::<SmoothShelfState>(shelf_state_id("test_ov")).expect("state");
             st.current_x = 200.0;
             st.target_x = 200.0;
             d.insert_temp(shelf_state_id("test_ov"), st);
         });
-        let mid_out = render_ov(0.032);
-        let mid_mesh = mid_out
-            .shapes
-            .iter()
-            .find_map(|cs| match &cs.shape {
-                egui::Shape::Mesh(m) if m.vertices.len() == 8 => Some(m),
-                _ => None,
-            })
-            .expect("mid-scroll shelf must emit both left and right fades in 1 single mesh");
-        assert!(mid_mesh.vertices[0].pos.x < 5.0);
-        assert!(mid_mesh.vertices[4].pos.x > 500.0);
+        let mid_out = render_ov(0.048, Vec::new(), true);
+        assert_eq!(count_fade_meshes(&mid_out), 0, "edge-fade mesh must be completely removed mid-scroll");
+        assert!(!is_active(&ctx));
 
-        // 4. At max_scroll -> emits ONLY left edge fade.
-        ctx.data_mut(|d| {
-            let mut st = d
-                .get_temp::<SmoothShelfState>(shelf_state_id("test_ov"))
-                .expect("state");
-            st.current_x = st.max_scroll;
-            st.target_x = st.max_scroll;
-            d.insert_temp(shelf_state_id("test_ov"), st);
-        });
-        let end_out = render_ov(0.048);
-        let end_mesh = end_out
-            .shapes
-            .iter()
-            .find_map(|cs| match &cs.shape {
-                egui::Shape::Mesh(m) if m.vertices.len() == 4 => Some(m),
-                _ => None,
-            })
-            .expect("end-scroll shelf must emit ONLY left edge fade");
-        assert!(end_mesh.vertices[0].pos.x < 5.0);
+        // 3. Regression test for 18-21% GPU latch: press inside shelf, then release while shelf is
+        //    unmounted (e.g. Now Playing fullscreen / Explore vibe reload), then return to shelf.
+        let shelf_pt = Pos2::new(220.0, 90.0);
+        let _ = render_ov(
+            0.064,
+            vec![
+                egui::Event::PointerMoved(shelf_pt),
+                egui::Event::PointerButton {
+                    pos: shelf_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            true,
+        );
+        assert!(!is_active(&ctx), "0px pointer-down must not activate PaceMode::Scroll");
+
+        // Release occurs while shelf is culled (render_shelf = false)
+        let _ = render_ov(
+            0.080,
+            vec![egui::Event::PointerButton {
+                pos: shelf_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+        );
+
+        // Returning to shelf must auto-clear `dragging` and sleep at 0 Hz!
+        let _ = render_ov(0.096, Vec::new(), true);
+        let settled_after = render_ov(0.112, Vec::new(), true);
+        let st_after = ctx
+            .data(|d| d.get_temp::<SmoothShelfState>(shelf_state_id("test_ov")))
+            .expect("state");
+        assert!(!st_after.dragging, "missed drag_stopped must auto-clear dragging");
+        assert!(!is_active(&ctx), "returning from Now Playing/reload must not lock Scroll pacer");
+        assert_eq!(
+            settled_after.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX,
+            "shelf must return strictly to 0 Hz idle after missed release"
+        );
     }
 
     #[test]
@@ -878,5 +1182,106 @@ mod tests {
             0.04,
         );
         assert!(clicked, "click (< 6px drag) inside SmoothShelf must reach inner card");
+    }
+
+    #[test]
+    fn live_egui_pointer_flick_coasts_with_scroll_pacing_and_auto_sleeps() {
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 220.0));
+        let run_frame = |events: Vec<egui::Event>, t: f64| -> egui::FullOutput {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    begin_frame(ctx);
+                    egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        SmoothShelf::new("live_flick", &theme)
+                            .card_stride(154.0)
+                            .show(ui, |ui| {
+                                ui.allocate_exact_size(vec2(2600.0, 140.0), Sense::hover());
+                            });
+                    });
+                },
+            )
+        };
+
+        let _ = run_frame(Vec::new(), 0.0);
+        let _ = run_frame(Vec::new(), 0.01);
+        let start = Pos2::new(420.0, 80.0);
+        let _ = run_frame(
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.02,
+        );
+
+        let dt = 1.0 / 144.0;
+        let mut t = 0.02;
+        let mut x = start.x;
+        for _ in 0..8 {
+            t += dt;
+            x -= 20.0;
+            let _ = run_frame(vec![egui::Event::PointerMoved(Pos2::new(x, 80.0))], t);
+            assert!(is_active(&ctx), "active horizontal drag must mark PaceMode::Scroll");
+        }
+
+        // Release pointer after a 1-frame zero-delta lift pause
+        t += dt;
+        let _ = run_frame(Vec::new(), t);
+        t += dt;
+        let rel_out = run_frame(
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(x, 80.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            t,
+        );
+        let x_at_release = shelf_scroll_offset_and_id(&ctx, "live_flick").0;
+        assert!(is_active(&ctx), "release frame must enter autonomous coasting");
+        assert_eq!(
+            rel_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::ZERO
+        );
+
+        let mut coast_frames = 0;
+        let mut last_out = rel_out;
+        while is_active(&ctx) {
+            t += dt;
+            last_out = run_frame(Vec::new(), t);
+            coast_frames += 1;
+            assert!(coast_frames < 300, "live coasting failed to auto-sleep");
+        }
+        let x_final = shelf_scroll_offset_and_id(&ctx, "live_flick").0;
+        assert!(
+            x_final - x_at_release > 400.0,
+            "live flick must coast across multiple cards, got {} -> {}",
+            x_at_release,
+            x_final
+        );
+        assert!(!is_active(&ctx));
+        // Drain egui's 1-frame `outstanding` post-animation settle pass, then verify strict 0 Hz idle.
+        let idle_out = run_frame(Vec::new(), t + dt);
+        assert!(!is_active(&ctx));
+        assert_eq!(shelf_scroll_offset_and_id(&ctx, "live_flick").0, x_final);
+        assert_eq!(
+            idle_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX,
+            "settled shelf must strictly stop repainting"
+        );
+        let _ = last_out;
     }
 }

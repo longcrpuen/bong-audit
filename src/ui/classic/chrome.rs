@@ -218,7 +218,11 @@ pub(crate) fn top_bar_frost_layout(
         ),
     );
     let fade = (h * 0.8).round();
-    let scrolled = (page_scrolled / 40.0).clamp(0.0, 1.0);
+    let scrolled = if page_scrolled <= 1.0 {
+        0.0
+    } else {
+        (page_scrolled / 40.0).clamp(0.0, 1.0)
+    };
     (frosted, fade, scrolled)
 }
 
@@ -297,6 +301,7 @@ pub fn render_floating_search_header(
     let mut search_action = SearchBarAction::None;
     let mut reload_clicked = false;
     let mut debounce_repaint: Option<Duration> = None;
+    let page_scrolled = if page_scrolled <= 1.0 { 0.0 } else { page_scrolled };
 
     let screen = ctx.screen_rect();
     let px = 1.0 / ctx.pixels_per_point().max(1.0);
@@ -1360,7 +1365,7 @@ pub fn paint_page_top_fade(
     theme: &BongTheme,
     page_scrolled: f32,
 ) {
-    if theme.classic.under_top || theme.classic.top_bar_solid {
+    if theme.classic.under_top || theme.classic.top_bar_solid || page_scrolled <= 1.0 {
         return;
     }
     let on = top_fade_alpha(page_scrolled);
@@ -2265,6 +2270,12 @@ mod tests {
         assert_eq!(frosted0.height(), 48.0);
         assert_eq!(fade0, 34.0);
         assert_eq!(op0, 0.0);
+        let (_, _, op_subpixel) = top_bar_frost_layout(
+            header,
+            crate::ui::classic::search_bar::SEARCH_PILL_HEIGHT,
+            1.0,
+        );
+        assert_eq!(op_subpixel, 0.0, "scroll_y <= 1.0 must emit strictly 0.0 top-bar frost");
 
         let (frosted120, fade120, op120) = top_bar_frost_layout(
             header,
