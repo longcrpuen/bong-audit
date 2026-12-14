@@ -66,7 +66,7 @@ fn maybe_log_voice2_ram_checkpoint(stage: &str, gen_id: u64, mem_before: Process
     }
 }
 const DEVICE_CHECK: Duration = Duration::from_secs(1);
-const IDLE_CLOSE: Duration = Duration::from_secs(10);
+const IDLE_CLOSE: Duration = Duration::from_secs(300);
 /// Wait `PAUSE_FADE_MS + 60 ms` (310 ms) for the WASAPI/cpal output buffer to drain the fade tail
 /// cleanly before halting/pausing the hardware stream.
 pub(crate) const PAUSE_AFTER: Duration = Duration::from_millis(PAUSE_FADE_MS as u64 + 60);
@@ -3974,17 +3974,27 @@ impl StreamResampleState {
         let safe_mixer_rate = mixer_rate.max(1);
         let resampler = (safe_device_rate != safe_mixer_rate)
             .then(|| StereoResampler::new(safe_mixer_rate, 2, safe_device_rate));
-        let pending_stereo = if resampler.is_some() {
-            Vec::with_capacity(4096 * 2)
+        let (mixer_scratch, resampled_scratch, pending_stereo) = if resampler.is_some() {
+            let src_cap = ((((4096_u64 * u64::from(safe_mixer_rate)) / u64::from(safe_device_rate))
+                .max(4096) as usize)
+                + 16)
+                .min(16_384)
+                * 2;
+            let out_cap = (4096 + 64) * 2;
+            (
+                vec![0.0_f32; src_cap],
+                Vec::with_capacity(out_cap),
+                Vec::with_capacity(out_cap),
+            )
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new(), Vec::new())
         };
         Self {
             resampler,
             last_mixer_rate: safe_mixer_rate,
             device_rate: safe_device_rate,
-            mixer_scratch: Vec::new(),
-            resampled_scratch: Vec::new(),
+            mixer_scratch,
+            resampled_scratch,
             pending_stereo,
         }
     }
@@ -6136,8 +6146,11 @@ mod tests {
             mixer_slot,
             ..
         } = make_test_host_controller(Some("speakers"));
+        assert_eq!(IDLE_CLOSE, Duration::from_secs(300));
         let rate = 48_000u32;
         let cold_frames = (crate::audio::mixer::COLD_START_FADE_MS as usize * rate as usize) / 1000;
+        let preroll_frames =
+            (crate::audio::mixer::PREROLL_SILENCE_MS as usize * rate as usize) / 1000;
 
         let rb = HeapRb::<f32>::new(rate as usize * 3 * 2);
         let (mut prod, cons) = rb.split();
@@ -6146,7 +6159,7 @@ mod tests {
         assert!(cmd_tx.try_push(MixerCmd::AddVoice { voice: v, fade_in_ms: 0 }).is_ok());
         assert!(cmd_tx.try_push(MixerCmd::SetInstantPause(true)).is_ok());
 
-        // Open stream, play steady audio, then pause and close after IDLE_CLOSE.
+        // Open stream, play steady audio past the 80 ms DAC wake-up pre-roll, then pause and close after IDLE_CLOSE.
         assert!(ctrl.handle_command(AudioHostCmd::EnsureStream));
         {
             let mixer = ctrl
@@ -6157,7 +6170,7 @@ mod tests {
                 .mixer
                 .as_mut()
                 .expect("mixer");
-            let mut steady = vec![0.0_f32; 960 * 2];
+            let mut steady = vec![0.0_f32; (preroll_frames + 960) * 2];
             mixer.process(&mut steady);
             assert!(steady[steady.len() - 2] > 0.7);
         }
@@ -6181,7 +6194,7 @@ mod tests {
         assert!(!ctrl.backend.is_open());
         assert!(mixer_slot.lock().expect("slot").is_some());
 
-        // Reopen stream after IDLE_CLOSE and resume -> must arm 700 ms smoothstep(t)^2 cold-start fade!
+        // Reopen stream after IDLE_CLOSE and resume -> must output 80 ms silent pre-roll then 700 ms perceptual fade!
         assert!(ctrl.handle_command(AudioHostCmd::EnsureStream));
         assert!(cmd_tx.try_push(MixerCmd::SetPaused(false)).is_ok());
         let mixer = ctrl
@@ -6192,16 +6205,20 @@ mod tests {
             .mixer
             .as_mut()
             .expect("mixer");
-        let mut resumed = vec![0.0_f32; (cold_frames + 960) * 2];
+        let mut resumed = vec![0.0_f32; (preroll_frames + cold_frames + 960) * 2];
         mixer.process(&mut resumed);
-        let mid_gain = resumed[(cold_frames / 2) * 2] / 0.8;
         assert!(
-            (mid_gain - 0.25).abs() < 0.02,
-            "reopening after IDLE_CLOSE must apply 700ms smoothstep(t)^2 cold-start fade (midpoint ~0.25), got {mid_gain}"
+            resumed[..preroll_frames * 2].iter().all(|&s| s == 0.0),
+            "reopening after IDLE_CLOSE must emit 80 ms silent DAC wake-up pre-roll"
+        );
+        let mid_gain = resumed[(preroll_frames + cold_frames / 2) * 2] / 0.8;
+        assert!(
+            (mid_gain - 0.1).abs() < 0.02,
+            "reopening after IDLE_CLOSE must apply 700ms perceptual_fade_in (midpoint ~0.10), got {mid_gain}"
         );
         assert!(
             resumed[resumed.len() - 2] > 0.75,
-            "reopened stream must reach unity after 700 ms, got {}",
+            "reopened stream must reach unity after 80 ms pre-roll + 700 ms fade, got {}",
             resumed[resumed.len() - 2]
         );
     }
@@ -6270,7 +6287,10 @@ mod tests {
         {
             let guard = ctrl.backend.held_guard.as_mut().expect("held mixer");
             let mixer = guard.mixer.as_mut().expect("mixer");
-            let mut warmup = vec![0.0_f32; 480 * 2];
+            let preroll_frames =
+                (crate::audio::mixer::PREROLL_SILENCE_MS as usize * mixer.sample_rate() as usize)
+                    / 1000;
+            let mut warmup = vec![0.0_f32; (preroll_frames + 480) * 2];
             mixer.process(&mut warmup);
             assert!(warmup[warmup.len() - 2] > 0.4);
         }

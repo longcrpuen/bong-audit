@@ -14,8 +14,11 @@ pub use crate::models::{CrossfadeStyle, MAX_CROSSFADE_MS};
 /// Internal anti-click micro-ramp duration in milliseconds (20ms).
 pub const MICRO_RAMP_MS: u32 = 20;
 
-/// Smooth double-rounded (`smoothstep(t)^2`) cold-start fade-in duration in milliseconds (700 ms) when starting from idle/stopped.
+/// Perceptual dB-uniform cold-start fade-in duration in milliseconds (700 ms) when starting from idle/stopped.
 pub const COLD_START_FADE_MS: u32 = 700;
+
+/// Silent DAC wake-up pre-roll duration in milliseconds (80 ms) armed when reopening a closed output stream.
+pub const PREROLL_SILENCE_MS: u32 = 80;
 
 /// Peak sample amplitude threshold (~ -66 dBFS) below which leading silent/zero pre-roll frames
 /// do not advance a pending cold-start fade-in counter.
@@ -976,12 +979,27 @@ pub fn smoothstep(x: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-/// Double-rounded perceptual S-curve: `smoothstep(x)^2` for `x in [0.0, 1.0]`.
-/// Yields `0.25` (-12 dB) at `x = 0.5` with zero derivative at both `x = 0.0` and `x = 1.0`.
+/// Perceptual dB-uniform fade-in curve for `t in [0.0, 1.0]`.
+/// Maps `smoothstep(t)` logarithmically across `-40 dB .. 0 dB` (`10^(-2 * (1 - s))`)
+/// multiplied by a `4%` cosine micro-ramp so `g(0) = 0.0`, `g'(0) = 0.0`, `g(1) = 1.0`,
+/// `g'(1) = 0.0`, and perceived loudness rises uniformly with no dead silence hole.
 #[inline]
-pub fn smoothstep_sq(x: f32) -> f32 {
-    let s = smoothstep(x);
-    s * s
+pub fn perceptual_fade_in(t: f32) -> f32 {
+    if !t.is_finite() || t <= 0.0 {
+        return 0.0;
+    }
+    let t = t.clamp(0.0, 1.0);
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let s = smoothstep(t);
+    let db_gain = 10.0_f32.powf(-2.0 * (1.0 - s));
+    let entry = if t < 0.04 {
+        0.5 * (1.0 - (PI * (t / 0.04)).cos())
+    } else {
+        1.0
+    };
+    db_gain * entry
 }
 
 impl CrossfadeStyle {
@@ -1013,7 +1031,7 @@ pub enum VoiceFadeState {
         total_frames: u64,
         style: CrossfadeStyle,
     },
-    /// Double-rounded (`smoothstep(t)^2`) cold-start fade-in over `COLD_START_FADE_MS` (700 ms).
+    /// Perceptual dB-uniform cold-start fade-in over `COLD_START_FADE_MS` (700 ms).
     /// Armed at `0.0` until the voice outputs its first non-silent PCM frame.
     ColdStartFadeIn {
         elapsed_frames: u64,
@@ -1251,7 +1269,7 @@ impl Voice {
                     }
                 } else {
                     let t = (elapsed_frames as f32 / total_frames as f32).clamp(0.0, 1.0);
-                    let g = smoothstep_sq(t);
+                    let g = perceptual_fade_in(t);
                     FadeGains { full: g, bass: g }
                 }
             }
@@ -1865,6 +1883,8 @@ pub struct MultiVoiceMixer {
     pause_gain: f32,
     paused_target: bool,
     instant_pause: bool,
+    preroll_silence_frames: u32,
+    cold_reopen_armed: bool,
     pause_step: f32,
     resume_step: f32,
     instant_step: f32,
@@ -1929,6 +1949,8 @@ impl MultiVoiceMixer {
             pause_gain: 1.0,
             paused_target: false,
             instant_pause: false,
+            preroll_silence_frames: 0,
+            cold_reopen_armed: false,
             pause_step,
             resume_step,
             instant_step,
@@ -1977,6 +1999,9 @@ impl MultiVoiceMixer {
         self.loudness = DynamicLoudness::new(Arc::clone(&self.dsp.loudness), rate);
         self.late_night = LateNight::new(Arc::clone(&self.dsp.late_night), rate);
         self.limiter = Limiter::new(Arc::clone(&self.dsp.limiter_on), rate, 2);
+        if self.preroll_silence_frames > 0 {
+            self.preroll_silence_frames = self.ms_to_frames(PREROLL_SILENCE_MS) as u32;
+        }
     }
 
     /// Immediately pauses at zero gain and clears lookahead delay so switching away from
@@ -1984,6 +2009,8 @@ impl MultiVoiceMixer {
     pub fn pause_immediately(&mut self) {
         self.paused_target = true;
         self.pause_gain = 0.0;
+        self.preroll_silence_frames = 0;
+        self.cold_reopen_armed = false;
         self.voices
             .retain(|v| !matches!(v.fade, VoiceFadeState::FadeOut { .. }));
         self.promote_pending_while_paused();
@@ -2040,15 +2067,24 @@ impl MultiVoiceMixer {
         self.voices.push(voice);
     }
 
-    /// Arms a double-rounded (`smoothstep(t)^2`) cold-start fade-in on active voices (e.g. when reopening
-    /// the output stream after `IDLE_CLOSE` so resuming from a closed device never jolts).
+    /// Arms a perceptual cold-start fade-in and silent DAC wake-up pre-roll when reopening a
+    /// closed output stream, settling EQ off-callback and resetting DSP delay states to `0.0`.
     pub fn arm_cold_start_fade(&mut self) {
+        self.voices
+            .retain(|v| !matches!(v.fade, VoiceFadeState::FadeOut { .. }));
+        self.promote_pending_while_paused();
         let cold_frames = self.ms_to_frames(COLD_START_FADE_MS).max(1);
         for v in &mut self.voices {
             if !matches!(v.fade, VoiceFadeState::FadeOut { .. }) {
                 v.begin_cold_start_fade_in(cold_frames);
             }
         }
+        self.eq.snap_to_latest();
+        self.loudness.reset_state();
+        self.late_night.reset_state();
+        self.limiter.reset();
+        self.preroll_silence_frames = self.ms_to_frames(PREROLL_SILENCE_MS) as u32;
+        self.cold_reopen_armed = true;
     }
 
     fn promote_pending_while_paused(&mut self) {
@@ -2390,6 +2426,10 @@ impl MultiVoiceMixer {
                         let cold_start_frames = self.ms_to_frames(COLD_START_FADE_MS).max(1);
                         voice.begin_cold_start_fade_in(cold_start_frames);
                         self.push_voice(*voice);
+                        if self.cold_reopen_armed {
+                            self.pause_gain = 1.0;
+                            self.cold_reopen_armed = false;
+                        }
                     }
                 }
                 MixerCmd::AutoMixTo {
@@ -2462,10 +2502,20 @@ impl MultiVoiceMixer {
                         let cold_start_frames = self.ms_to_frames(COLD_START_FADE_MS).max(1);
                         voice.begin_cold_start_fade_in(cold_start_frames);
                         self.push_voice(*voice);
+                        if self.cold_reopen_armed {
+                            self.pause_gain = 1.0;
+                            self.cold_reopen_armed = false;
+                        }
                     }
                 }
                 MixerCmd::SetPaused(paused) => {
                     self.paused_target = paused;
+                    if paused {
+                        self.cold_reopen_armed = false;
+                    } else if self.cold_reopen_armed {
+                        self.pause_gain = 1.0;
+                        self.cold_reopen_armed = false;
+                    }
                 }
                 MixerCmd::SetInstantPause(instant) => {
                     self.instant_pause = instant;
@@ -2513,10 +2563,18 @@ impl MultiVoiceMixer {
                 continue;
             }
 
+            if self.preroll_silence_frames > 0 && !self.paused_target {
+                self.preroll_silence_frames -= 1;
+                self.push_rms_frame(0.0, 0.0);
+                frame[0] = 0.0;
+                frame[1] = 0.0;
+                continue;
+            }
+
             let pause_scale = if self.instant_pause {
                 smoothstep(self.pause_gain)
             } else {
-                smoothstep_sq(self.pause_gain)
+                perceptual_fade_in(self.pause_gain)
             };
             let step = if self.instant_pause {
                 self.instant_step
@@ -3137,13 +3195,13 @@ mod tests {
         let mut mixer = MultiVoiceMixer::new(rate, cmd_rx, Arc::clone(&telemetry), 1.0);
         let latency = mixer.limiter.lookahead_frames();
 
-        // Cold-start via AutoMixTo with no outgoing voice must apply double-rounded 700 ms fade-in.
+        // Cold-start via AutoMixTo with no outgoing voice must apply perceptual dB-uniform 700 ms fade-in.
         assert_eq!(COLD_START_FADE_MS, 700);
-        assert_eq!(smoothstep_sq(0.0), 0.0);
-        assert!((smoothstep_sq(0.5) - 0.25).abs() < 1e-6);
-        assert_eq!(smoothstep_sq(1.0), 1.0);
-        assert!(smoothstep_sq(0.01) < 1e-4, "zero-slope ease at start");
-        assert!(1.0 - smoothstep_sq(0.99) < 1e-3, "zero-slope ease at end");
+        assert_eq!(perceptual_fade_in(0.0), 0.0);
+        assert!((perceptual_fade_in(0.5) - 0.1).abs() < 1e-6);
+        assert_eq!(perceptual_fade_in(1.0), 1.0);
+        assert!(perceptual_fade_in(0.005) < 5e-4, "zero-slope ease at start");
+        assert!(1.0 - perceptual_fade_in(0.995) < 5e-4, "zero-slope ease at end");
 
         let v1 = make_dc_voice(1, rate as usize * 4, 0.8);
         assert!(
@@ -3167,15 +3225,15 @@ mod tests {
         }
         assert!(cold_buf[latency * 2].abs() < 1e-4, "cold-start must begin at 0.0");
         let cold_start_tail_delta =
-            (cold_buf[(latency + cold_frames / 100) * 2] - cold_buf[latency * 2]).abs() / 0.8;
+            (cold_buf[(latency + cold_frames / 200) * 2] - cold_buf[latency * 2]).abs() / 0.8;
         let cold_end_tail_delta =
-            (cold_buf[(latency + cold_frames) * 2] - cold_buf[(latency + cold_frames * 99 / 100) * 2]).abs() / 0.8;
-        assert!(cold_start_tail_delta < 1e-4, "cold-start start slope must ease from 0: {cold_start_tail_delta}");
-        assert!(cold_end_tail_delta < 1e-3, "cold-start end slope must ease into 1: {cold_end_tail_delta}");
+            (cold_buf[(latency + cold_frames) * 2] - cold_buf[(latency + cold_frames * 995 / 1000) * 2]).abs() / 0.8;
+        assert!(cold_start_tail_delta < 5e-4, "cold-start start slope must ease from 0: {cold_start_tail_delta}");
+        assert!(cold_end_tail_delta < 5e-4, "cold-start end slope must ease into 1: {cold_end_tail_delta}");
         let cold_mid_gain = cold_buf[(latency + cold_frames / 2) * 2] / 0.8;
         assert!(
-            (cold_mid_gain - 0.25).abs() < 0.01,
-            "cold-start smoothstep(t)^2 midpoint gain mismatch: {cold_mid_gain}"
+            (cold_mid_gain - 0.1).abs() < 0.01,
+            "cold-start perceptual_fade_in midpoint gain mismatch (expected 0.10 / -20 dB): {cold_mid_gain}"
         );
         assert!((cold_buf[cold_buf.len() - 2] - 0.8).abs() < 1e-5);
 
@@ -3195,8 +3253,8 @@ mod tests {
             prev = frame[0];
         }
         assert!(
-            (pause_buf[(latency + pause_frames / 2) * 2] - 0.2).abs() < 0.02,
-            "pause midpoint mismatch (expected 0.25 * 0.8 = 0.2): {}",
+            (pause_buf[(latency + pause_frames / 2) * 2] - 0.08).abs() < 0.015,
+            "pause midpoint mismatch (expected 0.10 * 0.8 = 0.08): {}",
             pause_buf[(latency + pause_frames / 2) * 2]
         );
         assert!((pause_buf[(latency + pause_frames) * 2]).abs() < 1e-6);
@@ -3222,28 +3280,28 @@ mod tests {
             prev = frame[0];
         }
         let resume_start_delta =
-            (resume_buf[(latency + resume_frames / 100) * 2] - resume_buf[latency * 2]).abs() / 0.8;
+            (resume_buf[(latency + resume_frames / 200) * 2] - resume_buf[latency * 2]).abs() / 0.8;
         let resume_end_delta =
-            (resume_buf[(latency + resume_frames) * 2] - resume_buf[(latency + resume_frames * 99 / 100) * 2]).abs() / 0.8;
-        assert!(resume_start_delta < 1e-4, "resume start slope must ease from 0: {resume_start_delta}");
-        assert!(resume_end_delta < 1e-3, "resume end slope must ease into 1: {resume_end_delta}");
+            (resume_buf[(latency + resume_frames) * 2] - resume_buf[(latency + resume_frames * 995 / 1000) * 2]).abs() / 0.8;
+        assert!(resume_start_delta < 5e-4, "resume start slope must ease from 0: {resume_start_delta}");
+        assert!(resume_end_delta < 5e-4, "resume end slope must ease into 1: {resume_end_delta}");
         assert!(
-            (resume_buf[(latency + resume_frames / 2) * 2] - 0.2).abs() < 0.02,
-            "resume midpoint mismatch (expected 0.25 * 0.8 = 0.2): {}",
+            (resume_buf[(latency + resume_frames / 2) * 2] - 0.08).abs() < 0.015,
+            "resume midpoint mismatch (expected 0.10 * 0.8 = 0.08): {}",
             resume_buf[(latency + resume_frames / 2) * 2]
         );
         assert!((resume_buf[(latency + resume_frames) * 2] - 0.8).abs() < 1e-5);
         assert!(!telemetry.is_master_paused.load(Ordering::Relaxed));
         assert!(telemetry.position_ms.load(Ordering::Relaxed) > pos_while_paused);
 
-        // Mid-fade pause -> immediate resume reverses smoothly from 0.25*0.8=0.2 live gain back to 1.0 with zero jump.
+        // Mid-fade pause -> immediate resume reverses smoothly from 0.10*0.8=0.08 live gain back to 1.0 with zero jump.
         assert!(cmd_tx.try_push(MixerCmd::SetPaused(true)).is_ok());
         let mut half_pause = vec![0.0_f32; (pause_frames / 2 + latency) * 2];
         mixer.process(&mut half_pause);
         let mid_level = half_pause[half_pause.len() - 2];
         assert!(
-            (mid_level - 0.2).abs() < 0.02,
-            "expected ~0.2 (~0.25 gain * 0.8 DC) mid-fade-out, got {mid_level}"
+            (mid_level - 0.08).abs() < 0.015,
+            "expected ~0.08 (~0.10 gain * 0.8 DC) mid-fade-out, got {mid_level}"
         );
         assert!(cmd_tx.try_push(MixerCmd::SetPaused(false)).is_ok());
         let mut recover = vec![0.0_f32; (resume_frames / 2 + latency + 240) * 2];
@@ -3255,7 +3313,7 @@ mod tests {
         }
         assert!((recover[recover.len() - 2] - 0.8).abs() < 1e-5);
 
-        // Asymmetric mid-fade-in reversal: Resume halfway up (~0.25 gain) -> Pause ramps smoothly back down to 0.0.
+        // Asymmetric mid-fade-in reversal: Resume halfway up (~0.10 gain) -> Pause ramps smoothly back down to 0.0.
         assert!(cmd_tx.try_push(MixerCmd::SetPaused(true)).is_ok());
         let mut full_down = vec![0.0_f32; (pause_frames + latency + 240) * 2];
         mixer.process(&mut full_down);
@@ -3266,8 +3324,8 @@ mod tests {
         mixer.process(&mut half_resume);
         let mid_up = half_resume[half_resume.len() - 2];
         assert!(
-            (mid_up - 0.2).abs() < 0.02,
-            "expected ~0.2 (~0.25 gain * 0.8 DC) mid-fade-in, got {mid_up}"
+            (mid_up - 0.08).abs() < 0.015,
+            "expected ~0.08 (~0.10 gain * 0.8 DC) mid-fade-in, got {mid_up}"
         );
         assert!(cmd_tx.try_push(MixerCmd::SetPaused(true)).is_ok());
         let mut reverse_down = vec![0.0_f32; (pause_frames / 2 + latency + 240) * 2];
@@ -4877,8 +4935,8 @@ mod tests {
         assert!(buf[lat * 2].abs() < 1e-4, "must start at 0.0");
         let mid_gain = buf[(lat + cold_frames / 2) * 2] / 0.8;
         assert!(
-            (mid_gain - 0.25).abs() < 0.01,
-            "expected smoothstep(t)^2 midpoint gain ~0.25, got {mid_gain}"
+            (mid_gain - 0.1).abs() < 0.01,
+            "expected perceptual_fade_in midpoint gain ~0.10 (-20 dB), got {mid_gain}"
         );
         let end = buf[(lat + cold_frames + 100) * 2];
         assert!(
@@ -4959,8 +5017,8 @@ mod tests {
         );
         let mid_gain = active_out[(lat + cold_frames / 2) * 2] / 0.8;
         assert!(
-            (mid_gain - 0.25).abs() < 0.01,
-            "midpoint gain after pre-roll must be ~0.25, got {mid_gain}"
+            (mid_gain - 0.1).abs() < 0.01,
+            "midpoint gain after pre-roll must be ~0.10 (-20 dB), got {mid_gain}"
         );
         assert!(
             (active_out[(lat + cold_frames + 100) * 2] - 0.8).abs() < 1e-5,
@@ -5028,13 +5086,140 @@ mod tests {
         );
         let paused_mid_gain = from_paused[(lat + cold_frames / 2) * 2] / 0.8;
         assert!(
-            (paused_mid_gain - 0.25).abs() < 0.01,
-            "new track from paused must use 700ms smoothstep(t)^2 ramp (midpoint ~0.25), got {paused_mid_gain}"
+            (paused_mid_gain - 0.1).abs() < 0.01,
+            "new track from paused must use 700ms perceptual_fade_in ramp (midpoint ~0.10), got {paused_mid_gain}"
         );
         assert!(
             (from_paused[(lat + cold_frames + 100) * 2] - 0.8).abs() < 1e-5,
             "new track from paused must reach exact 0.8 at 700 ms, got {}",
             from_paused[(lat + cold_frames + 100) * 2]
         );
+    }
+
+    #[test]
+    fn perceptual_fade_in_bounds_monotonicity_and_db_progression() {
+        assert_eq!(perceptual_fade_in(-0.5), 0.0);
+        assert_eq!(perceptual_fade_in(0.0), 0.0);
+        assert_eq!(perceptual_fade_in(1.0), 1.0);
+        assert_eq!(perceptual_fade_in(1.5), 1.0);
+
+        // Strictly monotonic across [0, 1] with smooth zero-slope boundaries.
+        let mut prev = -1.0_f32;
+        for i in 0..=1000 {
+            let t = i as f32 / 1000.0;
+            let g = perceptual_fade_in(t);
+            assert!(g.is_finite());
+            assert!(g > prev, "non-monotonic at t={t}: {g} <= {prev}");
+            prev = g;
+        }
+        assert!(perceptual_fade_in(0.005) < 5e-4, "must ease smoothly from 0");
+        assert!(1.0 - perceptual_fade_in(0.995) < 5e-4, "must ease smoothly into 1");
+
+        // No dead silence hole: enters -40 dB by 4%, -20 dB at 50%, -6.25 dB at 75%.
+        let db = |t: f32| 20.0 * perceptual_fade_in(t).log10();
+        assert!((db(0.04) - (-39.81)).abs() < 0.2, "t=0.04 dB={}", db(0.04));
+        assert!((db(0.25) - (-33.75)).abs() < 0.1, "t=0.25 dB={}", db(0.25));
+        assert!((db(0.50) - (-20.00)).abs() < 0.05, "t=0.50 dB={}", db(0.50));
+        assert!((db(0.75) - (-6.25)).abs() < 0.1, "t=0.75 dB={}", db(0.75));
+    }
+
+    #[test]
+    fn arm_cold_start_fade_preroll_and_single_fade_without_double_stacking() {
+        let rate = 48_000u32;
+        let cold_frames = (COLD_START_FADE_MS as usize * rate as usize) / 1000;
+        let preroll_frames = (PREROLL_SILENCE_MS as usize * rate as usize) / 1000;
+        let resume_frames = (RESUME_FADE_MS as usize * rate as usize) / 1000;
+        assert_eq!(preroll_frames, 3_840);
+
+        let (mut cmd_tx, cmd_rx) = HeapRb::<MixerCmd>::new(16).split();
+        let telemetry = Arc::new(MixerTelemetry::new());
+        let dsp = Arc::new(DspParams::default());
+        dsp.apply_config(&AudioDspConfig {
+            peak_limiter: false,
+            ..Default::default()
+        });
+        let mut mixer = MultiVoiceMixer::new_with_dsp(
+            rate,
+            cmd_rx,
+            Arc::clone(&telemetry),
+            1.0,
+            Arc::clone(&dsp),
+        );
+        let lat = mixer.limiter.lookahead_frames();
+
+        // Play steady audio, then smooth-pause (instant_pause=false) until fully paused.
+        let v1 = make_dc_voice(1, rate as usize * 4, 0.8);
+        assert!(cmd_tx.try_push(MixerCmd::AddVoice { voice: v1, fade_in_ms: 0 }).is_ok());
+        let mut warm = vec![0.0_f32; (lat + 480) * 2];
+        mixer.process(&mut warm);
+        assert!((warm[warm.len() - 2] - 0.8).abs() < 1e-5);
+
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(true)).is_ok());
+        let pause_frames = (PAUSE_FADE_MS as usize * rate as usize) / 1000;
+        let mut pause_out = vec![0.0_f32; (pause_frames + lat + 240) * 2];
+        mixer.process(&mut pause_out);
+        assert!(mixer.is_fully_paused());
+
+        // Simulate closed-stream reopen: arm_cold_start_fade() + SetPaused(false).
+        mixer.arm_cold_start_fade();
+        let occupied_before = mixer.voices[0].pcm_rx.occupied_len();
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(false)).is_ok());
+
+        // Exact 80 ms silent pre-roll: outputs 0.0, snaps pause_gain=1.0, consumes 0 voice PCM,
+        // and leaves ColdStartFadeIn unstarted.
+        let mut preroll_out = vec![0.0_f32; preroll_frames * 2];
+        mixer.process(&mut preroll_out);
+        assert_eq!(mixer.pause_gain, 1.0, "SetPaused(false) after arm_cold_start_fade must snap pause_gain=1.0");
+        assert!(preroll_out.iter().all(|&s| s == 0.0), "80 ms pre-roll must output exact 0.0");
+        assert_eq!(
+            mixer.voices[0].pcm_rx.occupied_len(),
+            occupied_before,
+            "80 ms pre-roll must not consume voice PCM"
+        );
+        assert!(
+            matches!(
+                mixer.voices[0].fade,
+                VoiceFadeState::ColdStartFadeIn {
+                    elapsed_frames: 0,
+                    started: false,
+                    ..
+                }
+            ),
+            "80 ms pre-roll must not advance ColdStartFadeIn: {:?}",
+            mixer.voices[0].fade
+        );
+
+        // Next 700 ms executes the single perceptual_fade_in ramp with ZERO pause_gain double-stacking.
+        let mut fade_out = vec![0.0_f32; (lat + cold_frames + 240) * 2];
+        mixer.process(&mut fade_out);
+        let q_gain = fade_out[(lat + cold_frames / 4) * 2] / 0.8;
+        let expected_q = perceptual_fade_in(0.25);
+        assert!(
+            (q_gain - expected_q).abs() < 0.003,
+            "quarter gain must match single 700ms perceptual_fade_in(0.25)={expected_q:.5} (double-stacking would crush it to ~0.0013), got {q_gain:.5}"
+        );
+        let mid_gain = fade_out[(lat + cold_frames / 2) * 2] / 0.8;
+        assert!(
+            (mid_gain - 0.1).abs() < 0.005,
+            "midpoint gain must match single 700ms perceptual_fade_in(0.5)=0.10, got {mid_gain:.5}"
+        );
+        assert!(
+            (fade_out[(lat + cold_frames + 100) * 2] - 0.8).abs() < 1e-5,
+            "must reach exact 0.8 unity after 700 ms"
+        );
+
+        // Warm pause/resume (no arm_cold_start_fade) keeps voice Steady and uses single 400 ms pause_gain ramp with no 80 ms pre-roll.
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(true)).is_ok());
+        mixer.process(&mut pause_out);
+        assert!(mixer.is_fully_paused());
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(false)).is_ok());
+        let mut warm_resume = vec![0.0_f32; (lat + resume_frames + 240) * 2];
+        mixer.process(&mut warm_resume);
+        let warm_mid_gain = warm_resume[(lat + resume_frames / 2) * 2] / 0.8;
+        assert!(
+            (warm_mid_gain - 0.1).abs() < 0.01,
+            "warm resume must use single 400ms perceptual_fade_in (midpoint ~0.10), got {warm_mid_gain:.5}"
+        );
+        assert!((warm_resume[(lat + resume_frames + 100) * 2] - 0.8).abs() < 1e-5);
     }
 }

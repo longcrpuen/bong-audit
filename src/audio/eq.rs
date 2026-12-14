@@ -302,11 +302,12 @@ pub struct Eq {
 
 impl Eq {
     pub fn new(params: std::sync::Arc<EqParams>, rate: u32, channels: u16) -> Self {
+        let initial_seen = params.version.load(Ordering::Acquire).wrapping_sub(1);
         let mut eq = Self {
             params,
             rate: rate.max(1) as f64,
             block: (rate as f64 / BLOCKS_PER_SEC).round().max(1.0) as u32,
-            seen: 0,
+            seen: initial_seen,
             from: [0.0; 10],
             from_pre: 0.0,
             target: [0.0; 10],
@@ -327,14 +328,7 @@ impl Eq {
             boosting: false,
         };
         // A device opened mid-song starts at the settings, not gliding up to them.
-        eq.read();
-        eq.step = eq.steps;
-        eq.gains = eq.target;
-        eq.pre = eq.target_pre;
-        eq.pre_gain = 10f64.powf(eq.pre as f64 / 20.0);
-        eq.coefs = design_all(&eq.gains, eq.rate);
-        eq.active = eq.gains.iter().any(|g| *g != 0.0) || eq.pre != 0.0;
-        eq.refresh_boosting();
+        eq.snap_to_latest();
         eq
     }
 
@@ -351,6 +345,48 @@ impl Eq {
     /// Clears filter delay lines without allocating (used on hard pause/device loss).
     pub fn reset_state(&mut self) {
         self.state.fill([[0.0; 2]; 10]);
+    }
+
+    /// Snaps immediately to the latest `EqParams` without gliding (skipping the 7x `partway`
+    /// headroom sweep) and zeroes filter delay lines. Call off the real-time callback before
+    /// opening a stream so Frame 0 is strictly O(1) and already settled on the target curve.
+    pub fn snap_to_latest(&mut self) {
+        let version = self.params.version.load(Ordering::Acquire);
+        if version != self.seen {
+            let p = &self.params;
+            self.seen = version;
+            let on = p.on.load(Ordering::Relaxed);
+            let sliders = if on {
+                std::array::from_fn(|i| f32::from_bits(p.gains[i].load(Ordering::Relaxed)))
+            } else {
+                [0.0; 10]
+            };
+            let no_clip = p.no_clip.load(Ordering::Relaxed);
+            self.target = fit(&sliders, self.rate);
+            self.target_pre = if no_clip {
+                headroom_db(&self.target, self.rate)
+            } else {
+                0.0
+            };
+        } else if self.step == self.steps && self.pre_ramp == 0.0 {
+            self.reset_state();
+            return;
+        }
+        self.from = self.target;
+        self.from_pre = self.target_pre;
+        self.floor = self.target_pre;
+        self.down = 0;
+        self.moving = 0;
+        self.step = 0;
+        self.steps = 0;
+        self.gains = self.target;
+        self.pre = self.target_pre;
+        self.pre_gain = 10f64.powf(self.pre as f64 / 20.0);
+        self.pre_ramp = 0.0;
+        self.coefs = design_all(&self.gains, self.rate);
+        self.active = self.gains.iter().any(|g| *g != 0.0) || self.pre != 0.0;
+        self.refresh_boosting();
+        self.reset_state();
     }
 
     /// Takes the settings, and starts gliding to them from wherever things are now.
@@ -765,5 +801,40 @@ mod tests {
             e.process((k as f32 * 0.05).sin(), 0);
             assert_eq!(e.process(0.0, 1), 0.0, "{k}");
         }
+    }
+
+    #[test]
+    fn snap_to_latest_settles_immediately_with_zero_glide_and_clean_state() {
+        let (mut e, p) = eq(true, PRESETS[4].1, true, 48_000); // Rock
+        // Pump signal so filter delay lines are genuinely non-zero.
+        for k in 0..512 {
+            let _ = e.process((k as f32 * 0.13).sin() * 0.5, 0);
+        }
+        assert!(
+            e.state.iter().flatten().flatten().any(|&d| d != 0.0),
+            "precondition: filter state should be non-zero after audio"
+        );
+
+        // Update EqParams to Bass boost with no_clip and snap off-callback.
+        p.set(true, &PRESETS[1].1, true);
+        e.snap_to_latest();
+
+        let expected_gains = fit(&PRESETS[1].1, 48_000.0);
+        let expected_pre = headroom_db(&expected_gains, 48_000.0);
+        assert_eq!(e.step, e.steps);
+        assert_eq!(e.steps, 0);
+        assert_eq!(e.pre_ramp, 0.0);
+        assert_eq!(e.gains, expected_gains);
+        assert_eq!(e.pre, expected_pre);
+        assert!((e.pre_gain - 10f64.powf(expected_pre as f64 / 20.0)).abs() < 1e-12);
+        assert_eq!(e.coefs, design_all(&expected_gains, 48_000.0));
+        assert!(e.active);
+        assert!(
+            e.state.iter().flatten().flatten().all(|&d| d == 0.0),
+            "snap_to_latest must zero all filter delay states"
+        );
+        // Frame 0 on the audio callback must remain settled with zero pending glide.
+        assert_eq!(e.process(0.0, 0), 0.0);
+        assert_eq!(e.step, e.steps);
     }
 }

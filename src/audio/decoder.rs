@@ -1316,6 +1316,7 @@ async fn feed_progressive(
         req.dst_sample_rate,
         skip_ms,
         req.is_seek,
+        req.yield_while.is_some(),
         req.reject_low_rate_aac,
         pcm_tx,
         Arc::clone(&eof),
@@ -2203,6 +2204,7 @@ async fn feed_hls(
         req.dst_sample_rate,
         skip_ms,
         req.is_seek,
+        req.yield_while.is_some(),
         req.reject_low_rate_aac,
         pcm_tx,
         Arc::clone(&eof),
@@ -2280,12 +2282,18 @@ async fn feed_hls(
     let mut seg0_probe = Vec::<u8>::new();
 
     if let Some(ref sess) = req.session {
-        if start_idx + 1 < segments.len() && (req.is_seek || req.seek_ms > 0) {
-            let seg_end_ms =
-                ((segments[start_idx].start_secs + segments[start_idx].duration_secs) * 1000.0)
-                    .round()
-                    .max(0.0) as u64;
-            if seg_end_ms.saturating_sub(req.seek_ms) < 350 {
+        if start_idx + 1 < segments.len() {
+            let near_seek_boundary = (req.is_seek || req.seek_ms > 0) && {
+                let seg_end_ms =
+                    ((segments[start_idx].start_secs + segments[start_idx].duration_secs) * 1000.0)
+                        .round()
+                        .max(0.0) as u64;
+                seg_end_ms.saturating_sub(req.seek_ms) < 350
+            };
+            let warm_short_seg0 = start_idx == 0
+                && segments[0].duration_secs < 4.0
+                && req.yield_while.is_none();
+            if near_seek_boundary || warm_short_seg0 {
                 let _ = ensure_hls_segment_entry(
                     &client,
                     &rt,
@@ -2717,6 +2725,7 @@ fn spawn_decode_thread(
     dst_sample_rate: u32,
     skip_ms: u64,
     is_seek: bool,
+    is_prefetch: bool,
     reject_low_rate_aac: bool,
     pcm_tx: HeapProd<f32>,
     eof: Arc<AtomicBool>,
@@ -2736,6 +2745,7 @@ fn spawn_decode_thread(
                 dst_sample_rate,
                 skip_ms,
                 is_seek,
+                is_prefetch,
                 reject_low_rate_aac,
                 pcm_tx,
                 &has_audio,
@@ -2787,6 +2797,20 @@ fn hint_from_mime(mime: &str) -> Hint {
     hint
 }
 
+#[inline]
+fn decode_ready_samples(dst_sample_rate: u32, is_seek: bool, is_prefetch: bool) -> usize {
+    let ready_ms = if is_seek {
+        35usize
+    } else if is_prefetch {
+        60usize
+    } else {
+        180usize
+    };
+    (((dst_sample_rate as usize) * ready_ms) / 1000)
+        .saturating_mul(2)
+        .clamp(2, PCM_RINGBUF_SAMPLES / 4)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_stream_loop(
     source: StreamingByteSource,
@@ -2795,6 +2819,7 @@ fn decode_stream_loop(
     dst_sample_rate: u32,
     skip_ms: u64,
     is_seek: bool,
+    is_prefetch: bool,
     reject_low_rate_aac: bool,
     mut pcm_tx: HeapProd<f32>,
     has_audio: &AtomicBool,
@@ -2865,10 +2890,7 @@ fn decode_stream_loop(
         initial_src_rate,
         skip_ms,
     );
-    let ready_ms = if is_seek { 35usize } else { 40usize };
-    let min_ready_samples = (((dst_sample_rate as usize) * ready_ms) / 1000)
-        .saturating_mul(2)
-        .clamp(2, PCM_RINGBUF_SAMPLES / 4);
+    let min_ready_samples = decode_ready_samples(dst_sample_rate, is_seek, is_prefetch);
     let mut signaled_ready = false;
     let mut probed_sample_rate = initial_src_rate;
     let mut checked_decoded_rate = false;
@@ -3069,6 +3091,7 @@ pub fn decode_in_memory_candidates_with_fallback(
             *protocol,
             dst_sample_rate,
             0,
+            false,
             false,
             false,
             pcm_tx,
@@ -4301,6 +4324,7 @@ mod tests {
             48_000,
             0,
             false,
+            false,
             true,
             pcm_tx,
             &has_audio,
@@ -4546,5 +4570,156 @@ mod tests {
 
             srv_cancel.cancel();
         });
+    }
+
+    #[test]
+    fn decode_stream_loop_ready_thresholds_cold_vs_seek_vs_prefetch() {
+        use std::time::Instant;
+
+        assert_eq!(decode_ready_samples(48_000, false, false), 8_640 * 2);
+        assert_eq!(decode_ready_samples(48_000, true, false), 1_680 * 2);
+        assert_eq!(decode_ready_samples(48_000, false, true), 2_880 * 2);
+        assert_eq!(decode_ready_samples(48_000, true, true), 1_680 * 2);
+
+        // 300 ms 48 kHz stereo 16-bit WAV: 44-byte header + 4 bytes/frame.
+        let wav = make_minimal_stereo_wav_48k(14_400);
+        let partial_120ms_bytes = 44 + (48_000 * 120 / 1000) * 4;
+        let full_240ms_bytes = 44 + (48_000 * 240 / 1000) * 4;
+
+        let spawn_case = |is_seek: bool, is_prefetch: bool, initial_len: usize, initial_eof: bool| {
+            let cancel = CancellationToken::new();
+            let shared = Arc::new(SharedByteBuffer::new(
+                MAX_COMPRESSED_BUFFER_BYTES,
+                Some(wav.len() as u64),
+                cancel.clone(),
+            ));
+            {
+                let mut g = shared.state.lock().unwrap();
+                g.buf.extend(&wav[..initial_len]);
+                g.eof = initial_eof;
+            }
+            let rb = HeapRb::<f32>::new(PCM_RINGBUF_SAMPLES);
+            let (pcm_tx, pcm_rx) = rb.split();
+            let has_audio = Arc::new(AtomicBool::new(false));
+            let (init_tx, init_rx) = oneshot::channel();
+            let init_signal: InitSignal = Arc::new(Mutex::new(Some(init_tx)));
+            let shared_c = Arc::clone(&shared);
+            let has_audio_c = Arc::clone(&has_audio);
+            let cancel_c = cancel.clone();
+            let handle = std::thread::spawn(move || {
+                decode_stream_loop(
+                    StreamingByteSource::new(shared_c),
+                    "audio/wav",
+                    StreamProtocol::Progressive,
+                    48_000,
+                    0,
+                    is_seek,
+                    is_prefetch,
+                    false,
+                    pcm_tx,
+                    &has_audio_c,
+                    &init_signal,
+                    &cancel_c,
+                )
+            });
+            (shared, pcm_rx, has_audio, init_rx, cancel, handle)
+        };
+
+        // 1. Seek (35 ms) and prefetch (60 ms) resolve ready with only 120 ms buffered (no EOF).
+        for (is_seek, is_prefetch, label) in [(true, false, "seek"), (false, true, "prefetch")] {
+            let (_shared, _pcm_rx, _has_audio, mut init_rx, cancel, handle) =
+                spawn_case(is_seek, is_prefetch, partial_120ms_bytes, false);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let ready = loop {
+                if let Ok(res) = init_rx.try_recv() {
+                    break res;
+                }
+                assert!(Instant::now() < deadline, "{label} timed out waiting for ready");
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(ready, Ok(48_000), "{label} must resolve 48 kHz ready");
+            cancel.cancel();
+            let _ = handle.join();
+        }
+
+        // 2. Foreground cold load (180 ms) must wait at 120 ms, then resolve once >= 180 ms arrives.
+        {
+            let (shared, pcm_rx, has_audio, mut init_rx, cancel, handle) =
+                spawn_case(false, false, partial_120ms_bytes, false);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !has_audio.load(Ordering::Acquire) || pcm_rx.occupied_len() < 4_096 * 2 {
+                assert!(Instant::now() < deadline, "decoder failed to produce partial PCM");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // Give decoder a brief beat to drain the entire 120 ms slice.
+            std::thread::sleep(Duration::from_millis(15));
+            assert!(
+                init_rx.try_recv().is_err(),
+                "foreground cold load must NOT signal ready before 180 ms is buffered (occupied={})",
+                pcm_rx.occupied_len()
+            );
+
+            {
+                let mut g = shared.state.lock().unwrap();
+                g.buf.extend(&wav[partial_120ms_bytes..full_240ms_bytes]);
+                shared.read_cv.notify_all();
+            }
+            let ready_deadline = Instant::now() + Duration::from_secs(2);
+            let ready = loop {
+                if let Ok(res) = init_rx.try_recv() {
+                    break res;
+                }
+                assert!(
+                    Instant::now() < ready_deadline,
+                    "cold load timed out after pushing 240 ms"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(ready, Ok(48_000));
+            assert!(
+                pcm_rx.occupied_len() >= 8_640 * 2,
+                "cold load must buffer >= 180 ms (17,280 samples), got {}",
+                pcm_rx.occupied_len()
+            );
+            cancel.cancel();
+            let _ = handle.join();
+        }
+
+        // 3. Ultra-short clip (< 180 ms) signals ready immediately on EOF without stalling.
+        {
+            let short_wav = make_minimal_stereo_wav_48k(960); // 20 ms
+            let cancel = CancellationToken::new();
+            let shared = Arc::new(SharedByteBuffer::new(
+                MAX_COMPRESSED_BUFFER_BYTES,
+                Some(short_wav.len() as u64),
+                cancel.clone(),
+            ));
+            {
+                let mut g = shared.state.lock().unwrap();
+                g.buf.extend(&short_wav);
+                g.eof = true;
+            }
+            let rb = HeapRb::<f32>::new(PCM_RINGBUF_SAMPLES);
+            let (pcm_tx, _pcm_rx) = rb.split();
+            let has_audio = AtomicBool::new(false);
+            let (init_tx, mut init_rx) = oneshot::channel();
+            let init_signal: InitSignal = Arc::new(Mutex::new(Some(init_tx)));
+            let res = decode_stream_loop(
+                StreamingByteSource::new(shared),
+                "audio/wav",
+                StreamProtocol::Progressive,
+                48_000,
+                0,
+                false,
+                false,
+                false,
+                pcm_tx,
+                &has_audio,
+                &init_signal,
+                &cancel,
+            );
+            assert!(res.is_ok());
+            assert_eq!(init_rx.try_recv(), Ok(Ok(48_000)));
+        }
     }
 }
