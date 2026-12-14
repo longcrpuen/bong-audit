@@ -1055,6 +1055,7 @@ mod tests {
             shuffle_enabled: false,
             volume: 0.8,
             auto_radio_enabled: true,
+            instant_pause: false,
             generation_id: 1,
             confirmed_generation_id: 1,
             active_voices: 0,

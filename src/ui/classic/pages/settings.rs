@@ -1116,8 +1116,10 @@ fn toggle_row(
             );
             let track_fill = if value {
                 theme.primary
+            } else if resp.hovered() {
+                unorm_ink(theme.is_light, 0.18)
             } else {
-                theme.surface_container_highest
+                unorm_ink(theme.is_light, 0.12)
             };
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(12), track_fill);
@@ -1125,7 +1127,7 @@ fn toggle_row(
             let knob_col = if value {
                 theme.on_primary
             } else {
-                theme.on_surface_variant
+                unorm_ink(theme.is_light, 0.72)
             };
             ui.painter()
                 .circle_filled(pos2(knob_x, rect.center().y), 8.5, knob_col);
@@ -1316,6 +1318,19 @@ fn render_audio_column(
                 theme,
             ) {
                 actions.set_auto_radio_enabled = Some(!state.auto_radio_enabled);
+            }
+
+            ui.add_space(10.0);
+
+            if toggle_row(
+                ui,
+                theme,
+                "bong_settings_instant_pause",
+                "Tạm dừng tức thì",
+                "Tắt hiệu ứng nhỏ dần 200 ms khi tạm dừng và phát tiếp.",
+                state.instant_pause,
+            ) {
+                actions.set_instant_pause = Some(!state.instant_pause);
             }
 
             hairline_divider(ui, theme);
@@ -1554,6 +1569,7 @@ mod tests {
             shuffle_enabled: false,
             volume: 0.8,
             auto_radio_enabled: true,
+            instant_pause: false,
             generation_id: 1,
             confirmed_generation_id: 1,
             active_voices: 0,
@@ -1597,7 +1613,15 @@ mod tests {
             egui::Shape::Text(t) => t.galley.job.text.contains("Hệ giao diện"),
             _ => false,
         }));
-        for expected in ["Auto DJ", "Smooth", "S-Curve êm", "Linear", "Tuyến tính", "20.0s"] {
+        for expected in [
+            "Auto DJ",
+            "Smooth",
+            "S-Curve êm",
+            "Linear",
+            "Tuyến tính",
+            "20.0s",
+            "Tạm dừng tức thì",
+        ] {
             assert!(
                 out.shapes.iter().any(|cs| match &cs.shape {
                     egui::Shape::Text(t) => t.galley.job.text.contains(expected),
@@ -1679,6 +1703,7 @@ mod tests {
                 shuffle_enabled: false,
                 volume: 0.8,
                 auto_radio_enabled: false,
+                instant_pause: false,
                 generation_id: 1,
                 confirmed_generation_id: 1,
                 active_voices: 0,
@@ -1712,7 +1737,13 @@ mod tests {
                     },
                 );
             }
-            for expected in ["Bước âm lượng", "5%", "Lưu trữ & Bộ nhớ đệm", "Xóa bộ nhớ đệm"] {
+            for expected in [
+                "Bước âm lượng",
+                "5%",
+                "Tạm dừng tức thì",
+                "Lưu trữ & Bộ nhớ đệm",
+                "Xóa bộ nhớ đệm",
+            ] {
                 assert!(
                     out.shapes.iter().any(|cs| match &cs.shape {
                         egui::Shape::Text(t) => t.galley.job.text.contains(expected),

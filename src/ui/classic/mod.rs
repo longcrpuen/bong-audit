@@ -869,6 +869,10 @@ fn merge_views_actions(a: ViewsActions, b: ViewsActions, c: ViewsActions) -> Vie
             .set_auto_radio_enabled
             .or(b.set_auto_radio_enabled)
             .or(a.set_auto_radio_enabled),
+        set_instant_pause: c
+            .set_instant_pause
+            .or(b.set_instant_pause)
+            .or(a.set_instant_pause),
         go_search: a.go_search || b.go_search || c.go_search,
         open_artist_detail: c
             .open_artist_detail

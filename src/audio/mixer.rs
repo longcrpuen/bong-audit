@@ -11,11 +11,14 @@ pub use crate::models::{CrossfadeStyle, MAX_CROSSFADE_MS};
 /// Internal anti-click micro-ramp duration in milliseconds (20ms).
 pub const MICRO_RAMP_MS: u32 = 20;
 
-/// Smooth pause/resume micro-fade duration in milliseconds (25ms).
-pub const PAUSE_FADE_MS: u32 = 25;
+/// Smooth pause/resume fade duration in milliseconds (200 ms, matching ytm-rs / foobar2000 / Spotify).
+pub const PAUSE_FADE_MS: u32 = 200;
 
-/// Minimum pause/resume fade duration floor in milliseconds (5ms).
-pub const PAUSE_FADE_FLOOR_MS: u32 = 5;
+/// Fast anti-click pause/resume ramp duration in milliseconds (5 ms) when `instant_pause` is enabled.
+pub const INSTANT_FADE_MS: u32 = 5;
+
+/// Minimum pause/resume fade duration floor in milliseconds (5 ms).
+pub const PAUSE_FADE_FLOOR_MS: u32 = INSTANT_FADE_MS;
 
 /// Overlap crossfade duration in milliseconds for forward & backward seeks (200ms).
 pub const SEEK_CROSSFADE_MS: u32 = 200;
@@ -1691,6 +1694,7 @@ pub enum MixerCmd {
         loudness_match: bool,
     },
     SetPaused(bool),
+    SetInstantPause(bool),
     SetVolume(f32),
     StopAll {
         fade_out_ms: u32,
@@ -1744,7 +1748,9 @@ pub struct MultiVoiceMixer {
     last_committed_generation_id: u64,
     pause_gain: f32,
     paused_target: bool,
+    instant_pause: bool,
     pause_step: f32,
+    instant_step: f32,
     current_volume: f32,
     target_volume: f32,
     volume_slew_step: f32,
@@ -1766,6 +1772,8 @@ impl MultiVoiceMixer {
         let slew_frames = ((rate as f32) * 0.005).max(1.0);
         let pause_fade_ms = PAUSE_FADE_MS.max(PAUSE_FADE_FLOOR_MS);
         let pause_frames = ((u64::from(rate) * u64::from(pause_fade_ms)) / 1000).max(1) as f32;
+        let instant_frames =
+            ((u64::from(rate) * u64::from(INSTANT_FADE_MS.max(1))) / 1000).max(1) as f32;
         Self {
             sample_rate: rate,
             lr4_coeffs: Lr4Coeffs::new(rate, f64::from(AUTO_DJ_CROSSOVER_HZ)),
@@ -1779,7 +1787,9 @@ impl MultiVoiceMixer {
             last_committed_generation_id: 0,
             pause_gain: 1.0,
             paused_target: false,
+            instant_pause: false,
             pause_step: 1.0 / pause_frames,
+            instant_step: 1.0 / instant_frames,
             current_volume: vol,
             target_volume: vol,
             volume_slew_step: 1.0 / slew_frames,
@@ -1810,10 +1820,13 @@ impl MultiVoiceMixer {
         let slew_frames = ((rate as f32) * 0.005).max(1.0);
         let pause_fade_ms = PAUSE_FADE_MS.max(PAUSE_FADE_FLOOR_MS);
         let pause_frames = ((u64::from(rate) * u64::from(pause_fade_ms)) / 1000).max(1) as f32;
+        let instant_frames =
+            ((u64::from(rate) * u64::from(INSTANT_FADE_MS.max(1))) / 1000).max(1) as f32;
         self.sample_rate = rate;
         self.lr4_coeffs = Lr4Coeffs::new(rate, f64::from(AUTO_DJ_CROSSOVER_HZ));
         self.auto_dj = AutoDjAdaptiveState::new(rate);
         self.pause_step = 1.0 / pause_frames;
+        self.instant_step = 1.0 / instant_frames;
         self.volume_slew_step = 1.0 / slew_frames;
         self.limiter = Limiter::new(rate);
     }
@@ -2291,6 +2304,9 @@ impl MultiVoiceMixer {
                 MixerCmd::SetPaused(paused) => {
                     self.paused_target = paused;
                 }
+                MixerCmd::SetInstantPause(instant) => {
+                    self.instant_pause = instant;
+                }
                 MixerCmd::SetVolume(vol) => {
                     self.target_volume = volume_to_gain(vol);
                 }
@@ -2332,10 +2348,15 @@ impl MultiVoiceMixer {
             }
 
             let pause_scale = smoothstep(self.pause_gain);
+            let pause_step = if self.instant_pause {
+                self.instant_step
+            } else {
+                self.pause_step
+            };
             if self.paused_target {
-                self.pause_gain = (self.pause_gain - self.pause_step).max(0.0);
+                self.pause_gain = (self.pause_gain - pause_step).max(0.0);
             } else if self.pause_gain < 1.0 {
-                self.pause_gain = (self.pause_gain + self.pause_step).min(1.0);
+                self.pause_gain = (self.pause_gain + pause_step).min(1.0);
             }
 
             if self.pending_crossfade.is_some() {
@@ -2957,16 +2978,16 @@ mod tests {
         }
         assert!((cold_buf[cold_buf.len() - 2] - 0.8).abs() < 1e-5);
 
-        assert_eq!(PAUSE_FADE_MS, 25, "pause/resume micro-fade must be 25ms");
+        assert_eq!(PAUSE_FADE_MS, 200, "pause/resume smooth fade must be 200ms");
         let pause_frames = (PAUSE_FADE_MS as usize * rate as usize) / 1000;
-        assert_eq!(pause_frames, 1_200);
+        assert_eq!(pause_frames, 9_600);
         assert!(cmd_tx.try_push(MixerCmd::SetPaused(true)).is_ok());
         let mut pause_buf = vec![0.0_f32; (pause_frames + latency + 480) * 2];
         mixer.process(&mut pause_buf);
 
         prev = 0.8_f32;
         for frame in pause_buf.as_chunks::<2>().0 {
-            assert!((frame[0] - prev).abs() < 0.005, "click during pause micro-fade");
+            assert!((frame[0] - prev).abs() < 0.005, "click during pause 200ms fade");
             prev = frame[0];
         }
         assert!(
@@ -2993,7 +3014,7 @@ mod tests {
 
         prev = 0.0;
         for frame in resume_buf.as_chunks::<2>().0 {
-            assert!((frame[0] - prev).abs() < 0.005, "click during resume micro-fade");
+            assert!((frame[0] - prev).abs() < 0.005, "click during resume 200ms fade");
             prev = frame[0];
         }
         assert!(
@@ -3005,19 +3026,103 @@ mod tests {
         assert!(!telemetry.is_master_paused.load(Ordering::Relaxed));
         assert!(telemetry.position_ms.load(Ordering::Relaxed) > pos_while_paused);
 
-        // Mid-fade pause -> immediate resume reverses cleanly from partial pause_gain with zero click.
+        // Mid-fade pause -> immediate resume reverses smoothly from ~0.5 live gain back to 1.0 with zero jump.
         assert!(cmd_tx.try_push(MixerCmd::SetPaused(true)).is_ok());
-        let mut half_pause = vec![0.0_f32; (pause_frames / 2) * 2];
+        let mut half_pause = vec![0.0_f32; (pause_frames / 2 + latency) * 2];
         mixer.process(&mut half_pause);
+        let mid_level = half_pause[half_pause.len() - 2];
+        assert!(
+            (mid_level - 0.4).abs() < 0.02,
+            "expected ~0.4 (~0.5 gain * 0.8 DC) mid-fade-out, got {mid_level}"
+        );
         assert!(cmd_tx.try_push(MixerCmd::SetPaused(false)).is_ok());
-        let mut recover = vec![0.0_f32; (pause_frames + latency) * 2];
+        let mut recover = vec![0.0_f32; (pause_frames / 2 + latency + 240) * 2];
         mixer.process(&mut recover);
-        prev = half_pause[half_pause.len() - 2];
+        prev = mid_level;
         for frame in recover.as_chunks::<2>().0 {
-            assert!((frame[0] - prev).abs() < 0.005, "click on mid-fade resume");
+            assert!((frame[0] - prev).abs() < 0.005, "jump/click on mid-fade resume");
             prev = frame[0];
         }
         assert!((recover[recover.len() - 2] - 0.8).abs() < 1e-5);
+
+        // Symmetric mid-fade-in reversal: Resume halfway up (~0.5 gain) -> Pause ramps smoothly back down to 0.0.
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(true)).is_ok());
+        let mut full_down = vec![0.0_f32; (pause_frames + latency + 240) * 2];
+        mixer.process(&mut full_down);
+        assert!((full_down[full_down.len() - 2]).abs() < 1e-6);
+
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(false)).is_ok());
+        let mut half_resume = vec![0.0_f32; (pause_frames / 2 + latency) * 2];
+        mixer.process(&mut half_resume);
+        let mid_up = half_resume[half_resume.len() - 2];
+        assert!(
+            (mid_up - 0.4).abs() < 0.02,
+            "expected ~0.4 (~0.5 gain * 0.8 DC) mid-fade-in, got {mid_up}"
+        );
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(true)).is_ok());
+        let mut reverse_down = vec![0.0_f32; (pause_frames / 2 + latency + 240) * 2];
+        mixer.process(&mut reverse_down);
+        prev = mid_up;
+        for frame in reverse_down.as_chunks::<2>().0 {
+            assert!((frame[0] - prev).abs() < 0.005, "jump/click on mid-fade-in pause");
+            prev = frame[0];
+        }
+        assert!((reverse_down[reverse_down.len() - 2]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn instant_pause_completes_within_5ms_with_zero_click() {
+        let rate = 48_000u32;
+        let cmd_rb = HeapRb::<MixerCmd>::new(16);
+        let (mut cmd_tx, cmd_rx) = cmd_rb.split();
+        let telemetry = Arc::new(MixerTelemetry::new());
+        let mut mixer = MultiVoiceMixer::new(rate, cmd_rx, Arc::clone(&telemetry), 1.0);
+        let latency = mixer.limiter.lookahead_frames();
+
+        assert_eq!(INSTANT_FADE_MS, 5);
+        let instant_frames = (INSTANT_FADE_MS as usize * rate as usize) / 1000;
+        assert_eq!(instant_frames, 240);
+
+        let voice = make_dc_voice(1, rate as usize * 2, 0.8);
+        assert!(cmd_tx.try_push(MixerCmd::AddVoice { voice, fade_in_ms: 0 }).is_ok());
+        assert!(cmd_tx.try_push(MixerCmd::SetInstantPause(true)).is_ok());
+        let mut warm = vec![0.0_f32; (latency + 256) * 2];
+        mixer.process(&mut warm);
+        assert!((warm[warm.len() - 2] - 0.8).abs() < 1e-5);
+
+        // Instant pause ramps 0.8 -> 0.0 over 5 ms (240 frames) without hard-step click.
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(true)).is_ok());
+        let mut down = vec![0.0_f32; (instant_frames + latency + 64) * 2];
+        mixer.process(&mut down);
+        let mut prev = 0.8_f32;
+        let mut max_step = 0.0_f32;
+        for frame in down.as_chunks::<2>().0 {
+            max_step = max_step.max((frame[0] - prev).abs());
+            prev = frame[0];
+        }
+        assert!(
+            max_step <= 0.006,
+            "instant pause must ramp smoothly without click (max_step={max_step})"
+        );
+        assert!((down[(latency + instant_frames / 2) * 2] - 0.4).abs() < 0.03);
+        assert!(down[(latency + instant_frames) * 2].abs() < 1e-6);
+
+        // Instant resume ramps 0.0 -> 0.8 over 5 ms without click.
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(false)).is_ok());
+        let mut up = vec![0.0_f32; (instant_frames + latency + 64) * 2];
+        mixer.process(&mut up);
+        prev = 0.0_f32;
+        max_step = 0.0_f32;
+        for frame in up.as_chunks::<2>().0 {
+            max_step = max_step.max((frame[0] - prev).abs());
+            prev = frame[0];
+        }
+        assert!(
+            max_step <= 0.006,
+            "instant resume must ramp smoothly without click (max_step={max_step})"
+        );
+        assert!((up[(latency + instant_frames / 2) * 2] - 0.4).abs() < 0.03);
+        assert!((up[(latency + instant_frames) * 2] - 0.8).abs() < 1e-5);
     }
 
     #[test]
@@ -4477,10 +4582,10 @@ mod tests {
         );
         assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 1);
 
-        // Unpause and supply PCM to gen=6 -> plays immediately!
-        prod6.push_slice(&vec![0.5_f32; (rate as usize * 200 / 1000) * 2]);
+        // Unpause and supply PCM to gen=6 -> ramps smoothly over PAUSE_FADE_MS (200 ms) and plays cleanly!
+        prod6.push_slice(&vec![0.5_f32; (rate as usize * 300 / 1000) * 2]);
         assert!(cmd_tx.try_push(MixerCmd::SetPaused(false)).is_ok());
-        let mut resume6 = vec![0.0_f32; (rate as usize * 60 / 1000) * 2];
+        let mut resume6 = vec![0.0_f32; (rate as usize * (PAUSE_FADE_MS as usize + 40) / 1000) * 2];
         mixer.process(&mut resume6);
         assert!(resume6[resume6.len() - 2] > 0.4, "gen=6 must play cleanly after resume");
 

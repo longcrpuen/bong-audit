@@ -1899,6 +1899,9 @@ impl BongApp {
             }
             queue_mutated = true;
         }
+        if let Some(instant) = actions.set_instant_pause {
+            self.engine.set_instant_pause(instant);
+        }
         if actions.go_search {
             let classic = self.shell.classic_mut();
             classic.now_playing_open = false;
@@ -3304,6 +3307,7 @@ mod tests {
             shuffle_enabled: false,
             volume: 1.0,
             auto_radio_enabled: true,
+            instant_pause: false,
             generation_id: 1,
             confirmed_generation_id: 1,
             active_voices: 1,
@@ -3511,6 +3515,7 @@ mod tests {
             shuffle_enabled: false,
             volume: 0.8,
             auto_radio_enabled: true,
+            instant_pause: false,
             generation_id: 1,
             confirmed_generation_id: 1,
             active_voices: 0,
@@ -3913,6 +3918,7 @@ mod tests {
             shuffle_enabled: false,
             volume: 1.0,
             auto_radio_enabled: true,
+            instant_pause: false,
             generation_id: 1,
             confirmed_generation_id: 1,
             active_voices: 1,

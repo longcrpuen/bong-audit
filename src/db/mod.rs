@@ -13,12 +13,14 @@ use crate::models::{
 const DEFAULT_CROSSFADE_MS: u32 = 3500;
 const DEFAULT_VOLUME: f32 = 1.0;
 const DEFAULT_AUTO_RADIO_ENABLED: bool = true;
+const DEFAULT_INSTANT_PAUSE: bool = false;
 const KEY_CROSSFADE_MS: &str = "crossfade_ms";
 const KEY_CROSSFADE_STYLE: &str = "crossfade_style";
 const KEY_REPEAT_MODE: &str = "repeat_mode";
 const KEY_SHUFFLE_ENABLED: &str = "shuffle_enabled";
 const KEY_VOLUME: &str = "volume";
 const KEY_AUTO_RADIO_ENABLED: &str = "auto_radio_enabled";
+const KEY_INSTANT_PAUSE: &str = "instant_pause";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS client_id_cache (
@@ -631,6 +633,27 @@ impl Db {
         )
     }
 
+    pub fn get_instant_pause(&self) -> Result<bool, DbError> {
+        match self.get_setting(KEY_INSTANT_PAUSE)? {
+            Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Ok(true),
+                "false" | "0" => Ok(false),
+                _ => Err(DbError::InvalidSetting {
+                    key: KEY_INSTANT_PAUSE.to_string(),
+                    value,
+                }),
+            },
+            None => Ok(DEFAULT_INSTANT_PAUSE),
+        }
+    }
+
+    pub fn set_instant_pause(&self, enabled: bool) -> Result<(), DbError> {
+        self.set_setting(
+            KEY_INSTANT_PAUSE,
+            if enabled { "true" } else { "false" },
+        )
+    }
+
     pub fn get_crossfade_style(&self) -> Result<CrossfadeStyle, DbError> {
         match self.get_setting(KEY_CROSSFADE_STYLE)? {
             Some(value) => CrossfadeStyle::parse(&value).ok_or(DbError::InvalidSetting {
@@ -1066,6 +1089,12 @@ mod tests {
         assert!(!db.get_auto_radio_enabled().unwrap());
         db.set_auto_radio_enabled(true).unwrap();
         assert!(db.get_auto_radio_enabled().unwrap());
+
+        assert!(!db.get_instant_pause().unwrap());
+        db.set_instant_pause(true).unwrap();
+        assert!(db.get_instant_pause().unwrap());
+        db.set_instant_pause(false).unwrap();
+        assert!(!db.get_instant_pause().unwrap());
     }
 
     #[test]

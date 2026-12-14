@@ -21,8 +21,8 @@ use crate::audio::decoder::{
     start_track_decoder_with_options,
 };
 use crate::audio::mixer::{
-    AUTO_DJ_MAX_ALIGN_DELAY_MS, MAX_LEADING_SILENCE_TRIM_MS, MICRO_RAMP_MS, MixerCmd,
-    MixerTelemetry, MultiVoiceMixer, OUTRO_SILENCE_THRESHOLD_LINEAR, PAUSE_FADE_MS,
+    AUTO_DJ_MAX_ALIGN_DELAY_MS, INSTANT_FADE_MS, MAX_LEADING_SILENCE_TRIM_MS, MICRO_RAMP_MS,
+    MixerCmd, MixerTelemetry, MultiVoiceMixer, OUTRO_SILENCE_THRESHOLD_LINEAR, PAUSE_FADE_MS,
     RAPID_SKIP_CROSSFADE_MS, SEEK_CROSSFADE_MS, Voice,
 };
 use crate::audio::resampler::StereoResampler;
@@ -64,6 +64,24 @@ fn maybe_log_voice2_ram_checkpoint(stage: &str, gen_id: u64, mem_before: Process
 }
 const DEVICE_CHECK: Duration = Duration::from_secs(1);
 const IDLE_CLOSE: Duration = Duration::from_secs(10);
+/// Wait `PAUSE_FADE_MS + 60 ms` (260 ms) for the WASAPI/cpal output buffer to drain the fade tail
+/// cleanly before halting/pausing the hardware stream (1:1 ytm-rs).
+pub(crate) const PAUSE_AFTER: Duration = Duration::from_millis(PAUSE_FADE_MS as u64 + 60);
+/// Wait `INSTANT_FADE_MS + 60 ms` (65 ms) when `instant_pause` is enabled.
+pub(crate) const INSTANT_PAUSE_AFTER: Duration = Duration::from_millis(INSTANT_FADE_MS as u64 + 60);
+
+/// Clamps an in-flight pause deadline when `instant_pause` is toggled on mid-fade (1:1 ytm-rs).
+pub(crate) fn pause_due(
+    pause_at: Option<Instant>,
+    instant: bool,
+    now: Instant,
+) -> Option<Instant> {
+    if instant {
+        pause_at.map(|at| at.min(now + INSTANT_PAUSE_AFTER))
+    } else {
+        pause_at
+    }
+}
 
 /// Snapshot of process Private Working Set, total Working Set, and Private Commit Charge in MiB.
 #[derive(Debug, Clone, Copy, Default)]
@@ -176,6 +194,7 @@ pub struct AudioState {
     pub shuffle_enabled: bool,
     pub volume: f32,
     pub auto_radio_enabled: bool,
+    pub instant_pause: bool,
     pub generation_id: u64,
     pub confirmed_generation_id: u64,
     pub active_voices: usize,
@@ -476,6 +495,7 @@ enum DbWriteCmd {
     SetShuffleEnabled(bool),
     SetVolume(f32),
     SetAutoRadioEnabled(bool),
+    SetInstantPause(bool),
     RecordPlay(Track),
     #[cfg(test)]
     Flush(tokio::sync::oneshot::Sender<()>),
@@ -634,6 +654,7 @@ struct EngineInner {
     state: Mutex<EngineMutableState>,
     audio_thread_error: Arc<Mutex<Option<String>>>,
     host_paused_request: Arc<AtomicBool>,
+    instant_pause: Arc<AtomicBool>,
     monitor_cancel: CancellationToken,
     host_tx: Mutex<Option<mpsc::Sender<AudioHostCmd>>>,
     ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>>,
@@ -688,12 +709,14 @@ impl AudioEngine {
         let shuffle_enabled = db.get_shuffle_enabled().unwrap_or(false);
         let volume = db.get_volume().unwrap_or(1.0).clamp(0.0, 1.0);
         let auto_radio_enabled = db.get_auto_radio_enabled().unwrap_or(true);
+        let instant_pause = db.get_instant_pause().unwrap_or(false);
 
         let cmd_rb = HeapRb::<MixerCmd>::new(64);
         let (cmd_tx, cmd_rx) = cmd_rb.split();
         let telemetry = Arc::new(MixerTelemetry::new());
         let audio_thread_error = Arc::new(Mutex::new(None));
         let host_paused_request = Arc::new(AtomicBool::new(false));
+        let instant_pause_atomic = Arc::new(AtomicBool::new(instant_pause));
         let ui_wakeup = Arc::new(Mutex::new(None));
 
         let active_sample_rate = Arc::new(AtomicU32::new(48_000));
@@ -704,6 +727,7 @@ impl AudioEngine {
             Arc::clone(&active_sample_rate),
             Arc::clone(&audio_thread_error),
             Arc::clone(&host_paused_request),
+            Arc::clone(&instant_pause_atomic),
             Arc::clone(&ui_wakeup),
         );
 
@@ -719,6 +743,8 @@ impl AudioEngine {
             shuffle_enabled,
             volume,
             auto_radio_enabled,
+            instant_pause,
+            instant_pause_atomic,
             telemetry,
             cmd_tx,
             audio_thread_error,
@@ -750,12 +776,14 @@ impl AudioEngine {
             .ok()
             .flatten()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
+        let instant_pause = db.get_instant_pause().unwrap_or(false);
 
         let cmd_rb = HeapRb::<MixerCmd>::new(64);
         let (cmd_tx, cmd_rx) = cmd_rb.split();
         let telemetry = Arc::new(MixerTelemetry::new());
         let audio_thread_error = Arc::new(Mutex::new(None));
         let host_paused_request = Arc::new(AtomicBool::new(false));
+        let instant_pause_atomic = Arc::new(AtomicBool::new(instant_pause));
         let ui_wakeup = Arc::new(Mutex::new(None));
         let rate = sample_rate.max(8_000);
         let active_sample_rate = Arc::new(AtomicU32::new(rate));
@@ -774,6 +802,8 @@ impl AudioEngine {
             shuffle_enabled,
             volume,
             auto_radio_enabled,
+            instant_pause,
+            instant_pause_atomic,
             telemetry,
             cmd_tx,
             audio_thread_error,
@@ -797,14 +827,19 @@ impl AudioEngine {
         shuffle_enabled: bool,
         volume: f32,
         auto_radio_enabled: bool,
+        instant_pause: bool,
+        instant_pause_atomic: Arc<AtomicBool>,
         telemetry: Arc<MixerTelemetry>,
-        cmd_tx: HeapProd<MixerCmd>,
+        mut cmd_tx: HeapProd<MixerCmd>,
         audio_thread_error: Arc<Mutex<Option<String>>>,
         host_paused_request: Arc<AtomicBool>,
         ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>>,
         init_error: Option<String>,
         host_tx: Option<mpsc::Sender<AudioHostCmd>>,
     ) -> Self {
+        if instant_pause {
+            let _ = cmd_tx.try_push(MixerCmd::SetInstantPause(true));
+        }
         let snapshot = AudioState {
             is_playing: false,
             is_buffering: false,
@@ -822,6 +857,7 @@ impl AudioEngine {
             shuffle_enabled,
             volume,
             auto_radio_enabled,
+            instant_pause,
             generation_id: 0,
             confirmed_generation_id: 0,
             active_voices: 0,
@@ -858,6 +894,7 @@ impl AudioEngine {
             }),
             audio_thread_error,
             host_paused_request,
+            instant_pause: instant_pause_atomic,
             monitor_cancel: CancellationToken::new(),
             host_tx: Mutex::new(host_tx),
             ui_wakeup,
@@ -1511,7 +1548,7 @@ impl AudioEngine {
         }
     }
 
-    /// Toggles pause/resume with a smooth ~25ms click-free micro-fade.
+    /// Toggles pause/resume with a smooth 200 ms fade (or 5 ms anti-click ramp when `instant_pause` is enabled).
     pub fn toggle_pause(&self) {
         enum ToggleAction {
             None,
@@ -1803,6 +1840,19 @@ impl AudioEngine {
         }
     }
 
+    /// Enables or disables instant pause (`true` = 5 ms anti-click ramp, `false` = smooth 200 ms fade)
+    /// and persists the setting.
+    pub fn set_instant_pause(&self, enabled: bool) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.snapshot.instant_pause = enabled;
+        }
+        self.inner.instant_pause.store(enabled, Ordering::Relaxed);
+        send_mixer_cmd(&self.inner.cmd_tx, MixerCmd::SetInstantPause(enabled));
+        send_host_cmd(&self.inner.host_tx, AudioHostCmd::SyncPauseTimer);
+        let _ = self.inner.db_tx.send(DbWriteCmd::SetInstantPause(enabled));
+        notify_ui(&self.inner);
+    }
+
     #[cfg(test)]
     pub(crate) async fn flush_db_writes(&self) {
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1843,6 +1893,7 @@ impl AudioEngine {
                     shuffle_enabled: false,
                     volume: 1.0,
                     auto_radio_enabled: true,
+                    instant_pause: false,
                     generation_id: 0,
                     confirmed_generation_id: 0,
                     active_voices: 0,
@@ -2283,6 +2334,11 @@ fn apply_db_write_cmd(db_mutex: &Mutex<Db>, cmd: DbWriteCmd) {
         DbWriteCmd::SetAutoRadioEnabled(enabled) => {
             if let Err(err) = db.set_auto_radio_enabled(enabled) {
                 warn!("failed to persist auto_radio_enabled={enabled}: {err}");
+            }
+        }
+        DbWriteCmd::SetInstantPause(enabled) => {
+            if let Err(err) = db.set_instant_pause(enabled) {
+                warn!("failed to persist instant_pause={enabled}: {err}");
             }
         }
         DbWriteCmd::RecordPlay(track) => {
@@ -3274,6 +3330,7 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
 enum AudioHostCmd {
     EnsureStream,
     SetPlaybackActive(bool),
+    SyncPauseTimer,
     DeviceLost,
     Shutdown,
 }
@@ -3293,6 +3350,8 @@ trait AudioOutputBackend {
         lost: &Arc<AtomicBool>,
         host_tx: &mpsc::Sender<AudioHostCmd>,
     ) -> Result<OpenedDeviceInfo, String>;
+    fn pause_stream(&mut self) -> Result<(), String>;
+    fn play_stream(&mut self) -> Result<(), String>;
     fn close_device(&mut self);
     fn is_open(&self) -> bool;
 }
@@ -3371,15 +3430,19 @@ struct AudioHostController<B: AudioOutputBackend> {
     active_sample_rate: Arc<AtomicU32>,
     audio_thread_error: Arc<Mutex<Option<String>>>,
     host_paused_request: Arc<AtomicBool>,
+    instant_pause: Arc<AtomicBool>,
     ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>>,
     active_device_id: Option<String>,
     playing: bool,
+    stream_paused: bool,
     lost: Arc<AtomicBool>,
     checked_at: Instant,
     idle_since: Option<Instant>,
+    pause_at: Option<Instant>,
 }
 
 impl<B: AudioOutputBackend> AudioHostController<B> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         backend: B,
         mixer_slot: Arc<Mutex<Option<MultiVoiceMixer>>>,
@@ -3387,6 +3450,7 @@ impl<B: AudioOutputBackend> AudioHostController<B> {
         active_sample_rate: Arc<AtomicU32>,
         audio_thread_error: Arc<Mutex<Option<String>>>,
         host_paused_request: Arc<AtomicBool>,
+        instant_pause: Arc<AtomicBool>,
         ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>>,
     ) -> Self {
         Self {
@@ -3396,17 +3460,22 @@ impl<B: AudioOutputBackend> AudioHostController<B> {
             active_sample_rate,
             audio_thread_error,
             host_paused_request,
+            instant_pause,
             ui_wakeup,
             active_device_id: None,
             playing: false,
+            stream_paused: false,
             lost: Arc::new(AtomicBool::new(false)),
             checked_at: Instant::now(),
             idle_since: None,
+            pause_at: None,
         }
     }
 
     fn open_stream(&mut self) -> bool {
         self.checked_at = Instant::now();
+        self.pause_at = None;
+        self.stream_paused = false;
         self.backend.close_device();
         self.active_device_id = None;
         self.lost.store(false, Ordering::Relaxed);
@@ -3444,9 +3513,22 @@ impl<B: AudioOutputBackend> AudioHostController<B> {
             }
         }
         self.playing = false;
+        self.pause_at = None;
+        self.stream_paused = false;
         self.idle_since = Some(Instant::now());
         self.host_paused_request.store(true, Ordering::Release);
         notify_ui_cb(&self.ui_wakeup);
+    }
+
+    fn resume_paused_stream(&mut self) {
+        if self.stream_paused && self.backend.is_open() {
+            if let Err(err) = self.backend.play_stream() {
+                warn!("audio: output stream resume failed ({err}); reopening");
+                self.open_stream();
+            } else {
+                self.stream_paused = false;
+            }
+        }
     }
 
     fn handle_command(&mut self, cmd: AudioHostCmd) -> bool {
@@ -3454,11 +3536,14 @@ impl<B: AudioOutputBackend> AudioHostController<B> {
             AudioHostCmd::EnsureStream => {
                 self.playing = true;
                 self.idle_since = None;
+                self.pause_at = None;
                 if !self.backend.is_open()
                     || self.lost.load(Ordering::Relaxed)
                     || self.default_changed()
                 {
                     self.open_stream();
+                } else {
+                    self.resume_paused_stream();
                 }
                 true
             }
@@ -3466,14 +3551,29 @@ impl<B: AudioOutputBackend> AudioHostController<B> {
                 self.playing = active;
                 if active {
                     self.idle_since = None;
-                } else if self.idle_since.is_none() {
-                    self.idle_since = Some(Instant::now());
+                    self.pause_at = None;
+                    self.resume_paused_stream();
+                } else {
+                    if self.idle_since.is_none() {
+                        self.idle_since = Some(Instant::now());
+                    }
+                    if self.backend.is_open() && !self.stream_paused && self.pause_at.is_none() {
+                        let after = if self.instant_pause.load(Ordering::Relaxed) {
+                            INSTANT_PAUSE_AFTER
+                        } else {
+                            PAUSE_AFTER
+                        };
+                        self.pause_at = Some(Instant::now() + after);
+                    }
                 }
                 true
             }
+            AudioHostCmd::SyncPauseTimer => true,
             AudioHostCmd::DeviceLost => {
                 let was_id = self.active_device_id.clone();
                 let was_playing = self.playing;
+                self.pause_at = None;
+                self.stream_paused = false;
                 self.backend.close_device();
                 self.active_device_id = None;
                 let next_id = self.backend.default_device_id();
@@ -3494,6 +3594,8 @@ impl<B: AudioOutputBackend> AudioHostController<B> {
                 true
             }
             AudioHostCmd::Shutdown => {
+                self.pause_at = None;
+                self.stream_paused = false;
                 self.backend.close_device();
                 self.active_device_id = None;
                 false
@@ -3502,6 +3604,18 @@ impl<B: AudioOutputBackend> AudioHostController<B> {
     }
 
     fn handle_poll_tick(&mut self) {
+        let now = Instant::now();
+        self.pause_at = pause_due(self.pause_at, self.instant_pause.load(Ordering::Relaxed), now);
+        if self.pause_at.is_some_and(|at| at <= now) {
+            self.pause_at = None;
+            if !self.playing && self.backend.is_open() && !self.stream_paused {
+                if let Err(err) = self.backend.pause_stream() {
+                    warn!("audio: output stream pause failed: {err}");
+                } else {
+                    self.stream_paused = true;
+                }
+            }
+        }
         if self.playing
             && self.checked_at.elapsed() >= DEVICE_CHECK
             && !self.lost.load(Ordering::Relaxed)
@@ -3516,13 +3630,15 @@ impl<B: AudioOutputBackend> AudioHostController<B> {
             && self.idle_since.get_or_insert_with(Instant::now).elapsed() >= IDLE_CLOSE
         {
             info!("audio: idle for {:?}, releasing output device", IDLE_CLOSE);
+            self.pause_at = None;
+            self.stream_paused = false;
             self.backend.close_device();
             self.active_device_id = None;
         }
     }
 
     fn next_timeout(&self) -> Duration {
-        if self.playing {
+        let base = if self.playing {
             DEVICE_CHECK
                 .saturating_sub(self.checked_at.elapsed())
                 .max(Duration::from_millis(10))
@@ -3535,6 +3651,10 @@ impl<B: AudioOutputBackend> AudioHostController<B> {
             }
         } else {
             Duration::from_secs(3600)
+        };
+        match self.pause_at {
+            Some(at) => base.min(at.saturating_duration_since(Instant::now())),
+            None => base,
         }
     }
 }
@@ -3655,6 +3775,24 @@ impl AudioOutputBackend for CpalAudioBackend {
         })
     }
 
+    fn pause_stream(&mut self) -> Result<(), String> {
+        if let Some(ref stream) = self.stream {
+            stream
+                .pause()
+                .map_err(|e| format!("failed to pause audio output stream: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn play_stream(&mut self) -> Result<(), String> {
+        if let Some(ref stream) = self.stream {
+            stream
+                .play()
+                .map_err(|e| format!("failed to resume audio output stream: {e}"))?;
+        }
+        Ok(())
+    }
+
     fn close_device(&mut self) {
         self.stream = None;
     }
@@ -3720,6 +3858,7 @@ fn spawn_headless_audio_host_for_test(
     res.ok().map(|_| host_tx)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_persistent_audio_host(
     cmd_rx: HeapCons<MixerCmd>,
     telemetry: Arc<MixerTelemetry>,
@@ -3727,6 +3866,7 @@ fn spawn_persistent_audio_host(
     active_sample_rate: Arc<AtomicU32>,
     audio_thread_error: Arc<Mutex<Option<String>>>,
     host_paused_request: Arc<AtomicBool>,
+    instant_pause: Arc<AtomicBool>,
     ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>>,
 ) -> (u32, Option<String>, Option<mpsc::Sender<AudioHostCmd>>) {
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
@@ -3750,6 +3890,7 @@ fn spawn_persistent_audio_host(
                 active_sample_rate,
                 audio_thread_error,
                 host_paused_request,
+                instant_pause,
                 ui_wakeup,
             );
             run_audio_host_loop(controller, host_rx);
@@ -4618,7 +4759,7 @@ mod tests {
         assert_eq!(prapid_short_track.crossfade_ms, 400);
         assert_eq!(prapid_short_track.style, CrossfadeStyle::Smooth);
 
-        // 4. Bidirectional Seek -> 200ms Smooth crossfade, Pause fade preserved at 25ms.
+        // 4. Bidirectional Seek -> 200ms Smooth crossfade, Pause fade at 200ms (instant = 5ms).
         let pseek = compute_automix_params(
             TransitionKind::Seek,
             false,
@@ -4630,7 +4771,10 @@ mod tests {
         assert_eq!(pseek.crossfade_ms, 200);
         assert_eq!(pseek.style, CrossfadeStyle::Smooth);
         assert!(!pseek.loudness_match);
-        assert_eq!(PAUSE_FADE_MS, 25);
+        assert_eq!(PAUSE_FADE_MS, 200);
+        assert_eq!(INSTANT_FADE_MS, 5);
+        assert_eq!(PAUSE_AFTER, Duration::from_millis(260));
+        assert_eq!(INSTANT_PAUSE_AFTER, Duration::from_millis(65));
     }
 
     #[test]
@@ -5701,6 +5845,9 @@ mod tests {
         default_queries: Arc<AtomicUsize>,
         open_count: Arc<AtomicUsize>,
         close_count: Arc<AtomicUsize>,
+        pause_count: Arc<AtomicUsize>,
+        play_count: Arc<AtomicUsize>,
+        stream_paused: bool,
         fail_open: Arc<AtomicBool>,
         opened_id: Option<String>,
         held_guard: Option<MixerSlotGuard>,
@@ -5716,6 +5863,9 @@ mod tests {
                 default_queries: Arc::new(AtomicUsize::new(0)),
                 open_count: Arc::new(AtomicUsize::new(0)),
                 close_count: Arc::new(AtomicUsize::new(0)),
+                pause_count: Arc::new(AtomicUsize::new(0)),
+                play_count: Arc::new(AtomicUsize::new(0)),
+                stream_paused: false,
                 fail_open: Arc::new(AtomicBool::new(false)),
                 opened_id: None,
                 held_guard: None,
@@ -5764,6 +5914,7 @@ mod tests {
                 mixer: Some(mixer),
             });
             self.opened_id = Some(id.clone());
+            self.stream_paused = false;
             self.lost_flag = Some(Arc::clone(lost));
             self.host_tx = Some(host_tx.clone());
             self.open_count.fetch_add(1, Ordering::SeqCst);
@@ -5774,10 +5925,27 @@ mod tests {
             })
         }
 
+        fn pause_stream(&mut self) -> Result<(), String> {
+            if self.opened_id.is_some() {
+                self.stream_paused = true;
+                self.pause_count.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+
+        fn play_stream(&mut self) -> Result<(), String> {
+            if self.opened_id.is_some() {
+                self.stream_paused = false;
+                self.play_count.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+
         fn close_device(&mut self) {
             if self.opened_id.take().is_some() {
                 self.close_count.fetch_add(1, Ordering::SeqCst);
             }
+            self.stream_paused = false;
             self.held_guard = None;
         }
 
@@ -5807,6 +5975,7 @@ mod tests {
         let active_sample_rate = Arc::new(AtomicU32::new(48_000));
         let audio_thread_error = Arc::new(Mutex::new(None));
         let host_paused_request = Arc::new(AtomicBool::new(false));
+        let instant_pause = Arc::new(AtomicBool::new(false));
         let wakeup_hits = Arc::new(AtomicUsize::new(0));
         let hits_cb = Arc::clone(&wakeup_hits);
         let ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>> =
@@ -5821,6 +5990,7 @@ mod tests {
             Arc::clone(&active_sample_rate),
             audio_thread_error,
             Arc::clone(&host_paused_request),
+            instant_pause,
             ui_wakeup,
         );
         TestHostHarness {
@@ -5912,6 +6082,46 @@ mod tests {
         assert!(ctrl.active_device_id.is_none());
         assert!(mixer_slot.lock().expect("slot").is_some());
         assert_eq!(ctrl.next_timeout(), Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn host_waits_pause_after_before_pausing_stream_and_cancels_on_mid_fade_resume() {
+        let now = Instant::now();
+        let long = Some(now + PAUSE_AFTER);
+        assert_eq!(pause_due(long, false, now), long);
+        assert_eq!(pause_due(long, true, now), Some(now + INSTANT_PAUSE_AFTER));
+        let soon = Some(now + Duration::from_millis(10));
+        assert_eq!(pause_due(soon, true, now), soon);
+        assert_eq!(pause_due(None, true, now), None);
+
+        let TestHostHarness { mut ctrl, .. } = make_test_host_controller(Some("speakers"));
+        assert!(ctrl.handle_command(AudioHostCmd::EnsureStream));
+        assert!(ctrl.backend.is_open());
+        assert!(!ctrl.backend.stream_paused);
+
+        // Pausing schedules `pause_at = now + PAUSE_AFTER` (260 ms) and does NOT halt stream prematurely.
+        assert!(ctrl.handle_command(AudioHostCmd::SetPlaybackActive(false)));
+        assert!(ctrl.pause_at.is_some());
+        ctrl.handle_poll_tick();
+        assert!(!ctrl.backend.stream_paused);
+        assert_eq!(ctrl.backend.pause_count.load(Ordering::SeqCst), 0);
+
+        // Resuming mid-fade cancels `pause_at` so the hardware stream never pauses/chops the fade tail.
+        assert!(ctrl.handle_command(AudioHostCmd::EnsureStream));
+        assert!(ctrl.pause_at.is_none());
+        assert!(!ctrl.backend.stream_paused);
+        assert_eq!(ctrl.backend.pause_count.load(Ordering::SeqCst), 0);
+
+        // Full pause drain: once `pause_at` elapses, hardware stream pauses cleanly, then resumes via `play_stream`.
+        assert!(ctrl.handle_command(AudioHostCmd::SetPlaybackActive(false)));
+        ctrl.pause_at = Some(Instant::now() - Duration::from_millis(1));
+        ctrl.handle_poll_tick();
+        assert!(ctrl.backend.stream_paused);
+        assert_eq!(ctrl.backend.pause_count.load(Ordering::SeqCst), 1);
+
+        assert!(ctrl.handle_command(AudioHostCmd::EnsureStream));
+        assert!(!ctrl.backend.stream_paused);
+        assert_eq!(ctrl.backend.play_count.load(Ordering::SeqCst), 1);
     }
 
     #[test]
