@@ -520,6 +520,7 @@ pub struct SmoothShelf<'a> {
     shelf_id: &'a str,
     card_stride: f32,
     reset_scroll: bool,
+    drag_scroll: bool,
 }
 
 impl<'a> SmoothShelf<'a> {
@@ -528,6 +529,7 @@ impl<'a> SmoothShelf<'a> {
             shelf_id,
             card_stride: 0.0,
             reset_scroll: false,
+            drag_scroll: true,
         }
     }
 
@@ -538,6 +540,13 @@ impl<'a> SmoothShelf<'a> {
 
     pub fn reset(mut self, reset_scroll: bool) -> Self {
         self.reset_scroll = reset_scroll;
+        self
+    }
+
+    /// Enables or disables horizontal mouse click-drag scrolling on the shelf.
+    /// Shift+wheel, horizontal touchpad scrolling, and stepper buttons remain active either way.
+    pub fn drag_scroll(mut self, enabled: bool) -> Self {
+        self.drag_scroll = enabled;
         self
     }
 
@@ -595,7 +604,11 @@ impl<'a> SmoothShelf<'a> {
                 state.apply_wheel_delta(wheel_dx);
             }
 
-            if let Some(drag_rect) = state.last_rect {
+            if !self.drag_scroll {
+                if state.dragging {
+                    state.end_drag(1.0);
+                }
+            } else if let Some(drag_rect) = state.last_rect {
                 let drag_id = Id::new(("bong_smooth_shelf_drag", self.shelf_id));
                 let drag_resp = ui.interact(drag_rect, drag_id, Sense::drag());
                 let started_now = drag_resp.drag_started_by(egui::PointerButton::Primary);
@@ -1305,5 +1318,129 @@ mod tests {
             "settled shelf must strictly stop repainting"
         );
         let _ = last_out;
+    }
+
+    #[test]
+    fn drag_scroll_disabled_yields_mouse_drag_to_row_drag_while_wheel_still_scrolls() {
+        use crate::ui::row_drag::{self, RowDrag};
+        use bong::models::Track;
+
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 260.0));
+        let list_id = Id::new("shelf_row_drag_test");
+        let track = Track {
+            id: 77,
+            title: "Shelf Track".into(),
+            artist: "Shelf Artist".into(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: "https://soundcloud.com/test/shelf-track".into(),
+            transcodings: Vec::new(),
+        };
+        let mut drag: Option<RowDrag> = None;
+
+        let run = |drag: &mut Option<RowDrag>, events: Vec<egui::Event>, time: f64| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    begin_frame(ctx);
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            SmoothShelf::new("queue_open_shelf", &theme)
+                                .card_stride(156.0)
+                                .drag_scroll(false)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 12.0;
+                                        for i in 0..10 {
+                                            let card_rect =
+                                                Rect::from_min_size(ui.cursor().min, vec2(144.0, 180.0));
+                                            row_drag::grip_rect(
+                                                ui,
+                                                drag,
+                                                list_id,
+                                                i,
+                                                &track,
+                                                card_rect,
+                                            );
+                                            let _ = ui.allocate_exact_size(
+                                                vec2(144.0, 180.0),
+                                                Sense::click(),
+                                            );
+                                        }
+                                    });
+                                });
+                        });
+                },
+            );
+        };
+
+        // Prime layout so shelf knows it overflows.
+        run(&mut drag, vec![], 0.0);
+        assert!(shelf_is_overflowing(&ctx, "queue_open_shelf"));
+
+        // Drag card 0 horizontally while drag_scroll(false) -> row_drag picks it up, shelf stays at x=0.
+        let p0 = Pos2::new(60.0, 80.0);
+        run(&mut drag, vec![egui::Event::PointerMoved(p0)], 0.02);
+        run(
+            &mut drag,
+            vec![egui::Event::PointerButton {
+                pos: p0,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.04,
+        );
+        run(&mut drag, vec![egui::Event::PointerMoved(Pos2::new(140.0, 80.0))], 0.06);
+        run(&mut drag, vec![egui::Event::PointerMoved(Pos2::new(220.0, 80.0))], 0.08);
+        assert!(
+            row_drag::is_dragging(&drag),
+            "with drag_scroll(false), dragging a shelf card must engage row_drag"
+        );
+        assert_eq!(
+            shelf_scroll_offset_and_id(&ctx, "queue_open_shelf").0,
+            0.0,
+            "with drag_scroll(false), mouse drag must not horizontally scroll the shelf"
+        );
+
+        // Release and confirm Shift+wheel still scrolls the shelf horizontally.
+        drag = None;
+        run(
+            &mut drag,
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(220.0, 80.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.10,
+        );
+        run(
+            &mut drag,
+            vec![
+                egui::Event::PointerMoved(p0),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -120.0),
+                    modifiers: egui::Modifiers::SHIFT,
+                },
+            ],
+            0.12,
+        );
+        run(&mut drag, vec![], 0.14);
+        assert!(
+            shelf_scroll_offset_and_id(&ctx, "queue_open_shelf").0 > 5.0,
+            "Shift+wheel must still scroll SmoothShelf when drag_scroll is disabled"
+        );
     }
 }

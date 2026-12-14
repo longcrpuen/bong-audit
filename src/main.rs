@@ -1093,7 +1093,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     self.schedule_repaint_from(frame_start, delay.max(floor));
                 }
                 if let Some(vp) = full_output.viewport_output.get(&egui::ViewportId::ROOT) {
-                    if !vp.repaint_delay.is_zero() && vp.repaint_delay <= Duration::from_secs(2) {
+                    if !vp.repaint_delay.is_zero() && vp.repaint_delay < Duration::from_secs(2) {
                         self.schedule_repaint_from(frame_start, vp.repaint_delay.max(floor));
                     }
                 }

@@ -111,11 +111,16 @@ pub fn group(ui: &egui::Ui, key: impl Hash) -> Option<f64> {
             |s| {
                 let k = speed(s.anim_speed, s.preset_motion);
                 let already_settled_since = now - (FADE + MAX_SEQ as f64 * STEP) * k - 1.0;
-                let existing = s.groups.get(&id).copied().or_else(|| {
-                    s.settled
-                        .contains(&id)
-                        .then_some(already_settled_since)
-                });
+                let existing = s
+                    .groups
+                    .get(&id)
+                    .copied()
+                    .map(|since| (since, true))
+                    .or_else(|| {
+                        s.settled
+                            .contains(&id)
+                            .then_some((already_settled_since, false))
+                    });
                 (s.anim_speed, s.preset_motion, existing)
             },
         )
@@ -126,12 +131,12 @@ pub fn group(ui: &egui::Ui, key: impl Hash) -> Option<f64> {
     }
 
     let k = speed(anim_speed, preset_motion);
-    if let Some(since) = recorded {
-        if now - since >= (FADE + MAX_SEQ as f64 * STEP) * k {
+    if let Some((since, in_groups)) = recorded {
+        if in_groups && now - since >= (FADE + MAX_SEQ as f64 * STEP) * k {
             ui.ctx().data_mut(|d| {
-                d.get_temp_mut_or_default::<ArriveState>(state_id())
-                    .settled
-                    .insert(id);
+                let state = d.get_temp_mut_or_default::<ArriveState>(state_id());
+                state.groups.remove(&id);
+                state.settled.insert(id);
             });
         }
         return Some(since);
@@ -140,16 +145,14 @@ pub fn group(ui: &egui::Ui, key: impl Hash) -> Option<f64> {
     let top_y = ui.cursor().min.y;
     let bot_y = top_y + 24.0;
     let clip = ui.clip_rect();
+    let scrolled_down = clip.top() - ui.max_rect().top() > 24.0;
 
-    if bot_y < clip.top() {
+    if bot_y < clip.top() || top_y > clip.bottom() || scrolled_down {
         ui.ctx().data_mut(|d| {
             d.get_temp_mut_or_default::<ArriveState>(state_id())
                 .settled
                 .insert(id);
         });
-        return None;
-    }
-    if top_y > clip.bottom() {
         return None;
     }
 
@@ -485,6 +488,56 @@ mod tests {
                 .values()
                 .any(|v| v.repaint_delay.is_zero()),
             "settled items must not request zero-delay repaints"
+        );
+    }
+
+    #[test]
+    fn below_fold_groups_stay_settled_when_scrolled_into_view() {
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let run_frame = |time: f64, y_offset: f32| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 400.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| {
+                begin_frame(ctx);
+                page(ctx, 0.0);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add_space(y_offset);
+                    let since = group(ui, "below_fold_group");
+                    item(ui, since, 0, RISE, |ui| ui.label("Scrolled-in row"));
+                });
+            })
+        };
+
+        // Initial page render: group starts below the 400px fold -> marked settled, no animation.
+        let _ = run_frame(0.0, 520.0);
+        assert!(!is_active(&ctx));
+        let out_initial = run_frame(0.1, 520.0);
+        assert!(!is_active(&ctx));
+        assert!(
+            !out_initial
+                .viewport_output
+                .values()
+                .any(|v| v.repaint_delay.is_zero())
+        );
+
+        // Later scroll brings the group into view -> must NOT start a new cascade animation.
+        let _ = run_frame(1.5, 40.0);
+        assert!(
+            !is_active(&ctx),
+            "newly scrolled-in groups must not trigger cascade animations"
+        );
+        let out_scrolled = run_frame(1.6, 40.0);
+        assert!(!is_active(&ctx));
+        assert!(
+            !out_scrolled
+                .viewport_output
+                .values()
+                .any(|v| v.repaint_delay.is_zero()),
+            "newly scrolled-in groups must not request continuous repaints"
         );
     }
 }

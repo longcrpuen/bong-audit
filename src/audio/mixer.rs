@@ -1770,16 +1770,21 @@ impl MultiVoiceMixer {
         style: CrossfadeStyle,
         beat_center_x: Option<f32>,
     ) {
-        let declick_frames = self.ms_to_frames(MICRO_RAMP_MS).max(1);
+        let rapid_tail_frames = self
+            .ms_to_frames(RAPID_SKIP_CROSSFADE_MS)
+            .max(self.ms_to_frames(MICRO_RAMP_MS))
+            .max(1);
+        let tail_frames = fade_frames.min(rapid_tail_frames).max(1);
         if style == CrossfadeStyle::AutoDj {
             self.auto_dj.reset();
             self.auto_dj.seed_beat_swap_center(beat_center_x);
         }
         for v in &mut self.voices {
             if v.generation_id != voice.generation_id {
-                // Accelerate any older already-fading tails so rapid skips/scrubs never pile up.
+                // Fade already-outgoing voices smoothly across the rapid-skip window instead of
+                // slashing them down to 20ms while they still dominate the audible mix.
                 if matches!(v.fade, VoiceFadeState::FadeOut { .. }) {
-                    v.begin_fade_out_styled(declick_frames, CrossfadeStyle::Smooth);
+                    v.begin_fade_out_styled(tail_frames, CrossfadeStyle::Smooth);
                 } else {
                     v.begin_fade_out_styled(fade_frames, style);
                 }
@@ -1926,11 +1931,15 @@ impl MultiVoiceMixer {
                     } else if self.has_audible_outgoing_for(voice.generation_id) {
                         let clamped_ms = crossfade_ms.clamp(MICRO_RAMP_MS, MAX_CROSSFADE_MS);
                         let fade_frames = self.ms_to_frames(clamped_ms).max(1);
-                        let declick_frames = self.ms_to_frames(MICRO_RAMP_MS).max(1);
+                        let rapid_tail_frames = self
+                            .ms_to_frames(RAPID_SKIP_CROSSFADE_MS)
+                            .max(self.ms_to_frames(MICRO_RAMP_MS))
+                            .max(1);
+                        let tail_frames = fade_frames.min(rapid_tail_frames).max(1);
                         for v in &mut self.voices {
                             if v.generation_id != voice.generation_id {
                                 if matches!(v.fade, VoiceFadeState::FadeOut { .. }) {
-                                    v.begin_fade_out(declick_frames);
+                                    v.begin_fade_out(tail_frames);
                                 } else {
                                     v.begin_fade_out(fade_frames);
                                 }
@@ -3681,5 +3690,98 @@ mod tests {
             "ambient incoming track must start immediately with 0 ms alignment delay"
         );
         assert!(telemetry2.is_crossfading.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn stacked_mid_fade_switch_a_to_b_to_c_keeps_smooth_crossfade_without_hard_cut() {
+        let rate = 48_000u32;
+        let (mut cmd_tx, cmd_rx) = HeapRb::<MixerCmd>::new(16).split();
+        let telemetry = Arc::new(MixerTelemetry::new());
+        let mut mixer = MultiVoiceMixer::new(rate, cmd_rx, Arc::clone(&telemetry), 1.0);
+
+        // Track A steady at +0.6 DC.
+        let voice_a = make_dc_voice(1, rate as usize * 4, 0.6);
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::AddVoice {
+                    voice: voice_a,
+                    fade_in_ms: 0,
+                })
+                .is_ok()
+        );
+        let mut warm = vec![0.0_f32; (rate as usize * 50 / 1000) * 2];
+        mixer.process(&mut warm);
+
+        // Start a 2500 ms crossfade A -> B (-0.4 DC).
+        let voice_b = make_dc_voice(2, rate as usize * 4, -0.4);
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::AutoMixTo {
+                    voice: voice_b,
+                    crossfade_ms: 2_500,
+                    style: CrossfadeStyle::Smooth,
+                    loudness_match: false,
+                })
+                .is_ok()
+        );
+
+        // Advance only 100 ms into A -> B: Track A is still the dominant audible voice (~99% gain).
+        let mut mid_ab = vec![0.0_f32; (rate as usize * 100 / 1000) * 2];
+        mixer.process(&mut mid_ab);
+        assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 2);
+        assert!(telemetry.is_crossfading.load(Ordering::Relaxed));
+        let mut prev_l = mid_ab[mid_ab.len() - 2];
+
+        // Trigger Track C (+0.5 DC) mid-fade with rapid-skip crossfade (250 ms).
+        let voice_c = make_dc_voice(3, rate as usize * 4, 0.5);
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::AutoMixTo {
+                    voice: voice_c,
+                    crossfade_ms: RAPID_SKIP_CROSSFADE_MS,
+                    style: CrossfadeStyle::Smooth,
+                    loudness_match: false,
+                })
+                .is_ok()
+        );
+
+        // Step 60 ms into the C transition (well past 20 ms MICRO_RAMP_MS):
+        // Track A must STILL be smoothly fading out alongside B and C (never hard-cut in 20 ms!).
+        let mut first_60ms = vec![0.0_f32; (rate as usize * 60 / 1000) * 2];
+        mixer.process(&mut first_60ms);
+        assert_eq!(
+            telemetry.active_voice_count.load(Ordering::Relaxed),
+            3,
+            "dominant outgoing Track A must continue smoothly fading across RAPID_SKIP_CROSSFADE_MS rather than hard-cutting at 20 ms"
+        );
+        assert!(telemetry.is_crossfading.load(Ordering::Relaxed));
+        assert_eq!(telemetry.active_generation.load(Ordering::Relaxed), 3);
+
+        // Complete the remaining 220 ms of the 250 ms crossfade and measure sample continuity.
+        let mut rest = vec![0.0_f32; (rate as usize * 220 / 1000) * 2];
+        mixer.process(&mut rest);
+
+        let mut max_step = 0.0_f32;
+        for frame in first_60ms
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .chain(rest.as_chunks::<2>().0.iter())
+        {
+            max_step = max_step.max((frame[0] - prev_l).abs());
+            prev_l = frame[0];
+        }
+        assert!(
+            max_step < 0.01,
+            "abrupt cut/click detected during stacked A -> B -> C mid-fade switch: max_step={max_step}"
+        );
+        assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 1);
+        assert!(!telemetry.is_crossfading.load(Ordering::Relaxed));
+        assert_eq!(telemetry.active_generation.load(Ordering::Relaxed), 3);
+        assert!(
+            (rest[rest.len() - 2] - 0.5).abs() < 1e-4,
+            "Track C must settle cleanly at 0.5 after stacked crossfade, got {}",
+            rest[rest.len() - 2]
+        );
     }
 }

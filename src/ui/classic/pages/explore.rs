@@ -12,10 +12,12 @@ use crate::ui::classic::widgets::{
     SQUARE_CARD_ART, SQUARE_CARD_GAP, SmoothShelf, empty_box,
     render_error_banner, render_shelf_header, render_shelf_steppers,
     render_skeleton_square_card_shelf, render_skeleton_track_rows, render_square_track_card,
-    render_track_rows_slice, shelf_is_overflowing, show_vertical_scroll, square_card_size,
+    render_track_rows_slice_draggable, shelf_is_overflowing, show_vertical_scroll, square_card_size,
 };
+use crate::ui::row_drag::{self, RowDrag};
 use crate::ui::state::{ExploreState, NavDestination, ViewsActions};
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_explore_view(
     ui: &mut egui::Ui,
@@ -25,6 +27,31 @@ pub fn render_explore_view(
     liked_ids: &HashSet<u64>,
     reset_scroll: bool,
     artwork: &mut ArtworkCache,
+) -> (ViewsActions, f32, Id) {
+    render_explore_view_with_drag(
+        ui,
+        theme,
+        state,
+        explore_state,
+        liked_ids,
+        reset_scroll,
+        artwork,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_explore_view_with_drag(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    state: &AudioState,
+    explore_state: &ExploreState,
+    liked_ids: &HashSet<u64>,
+    reset_scroll: bool,
+    artwork: &mut ArtworkCache,
+    mut row_drag: Option<&mut Option<RowDrag>>,
+    queue_drawer_open: bool,
 ) -> (ViewsActions, f32, Id) {
     let mut actions = ViewsActions::default();
     let selected_vibe = explore_state.selected_vibe();
@@ -112,9 +139,11 @@ pub fn render_explore_view(
                     empty_box(ui, theme, "Chưa có bài hát nào để hiển thị.");
                 } else {
                     let highlights = &tracks[..tracks.len().min(10)];
+                    let hl_list_id = Id::new(("bong_explore_highlights_drag", selected_vibe.id));
                     SmoothShelf::new(highlight_shelf_id, theme)
                         .card_stride(card_sz.x + SQUARE_CARD_GAP)
                         .reset(reset_scroll)
+                        .drag_scroll(!queue_drawer_open)
                         .show(ui, |ui| {
                             let shelf_since =
                                 arrive::group(ui, ("explore_highlights", selected_vibe.id));
@@ -127,6 +156,19 @@ pub fn render_explore_view(
                                         continue;
                                     }
                                     arrive::item(ui, shelf_since, idx, arrive::RISE, |ui| {
+                                        let prev_op = ui.opacity();
+                                        if queue_drawer_open {
+                                            if let Some(drag) = row_drag.as_deref_mut() {
+                                                row_drag::grip_rect(
+                                                    ui,
+                                                    drag,
+                                                    hl_list_id,
+                                                    idx,
+                                                    track,
+                                                    card_rect,
+                                                );
+                                            }
+                                        }
                                         let (clicked, artist_clicked) = render_square_track_card(
                                             ui,
                                             theme,
@@ -138,6 +180,7 @@ pub fn render_explore_view(
                                             active_id == Some(track.id),
                                             state.is_playing,
                                         );
+                                        ui.set_opacity(prev_op);
                                         if artist_clicked {
                                             actions.open_artist_by_name = Some((
                                                 track.artist.clone(),
@@ -151,6 +194,9 @@ pub fn render_explore_view(
                                 }
                             });
                         });
+                    if let Some(drag) = row_drag.as_deref_mut() {
+                        row_drag::carry(ui, drag, hl_list_id, theme, artwork);
+                    }
 
                     ui.add_space(18.0);
                     ui.horizontal(|ui| {
@@ -186,7 +232,7 @@ pub fn render_explore_view(
                     ui.add_space(6.0);
 
                     let group_key = format!("bong_explore_{}", selected_vibe.id);
-                    render_track_rows_slice(
+                    render_track_rows_slice_draggable(
                         ui,
                         theme,
                         tracks,
@@ -197,6 +243,7 @@ pub fn render_explore_view(
                         liked_ids,
                         artwork,
                         &group_key,
+                        row_drag,
                         &mut actions,
                     );
                 }

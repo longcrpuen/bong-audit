@@ -19,7 +19,7 @@ use crate::ui::classic::widgets::{
     render_track_context_menu_button, render_track_rows_slice_draggable, show_vertical_scroll,
 };
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink};
-use crate::ui::row_drag::RowDrag;
+use crate::ui::row_drag::{self, RowDrag};
 use crate::ui::state::{NavDestination, SearchDetailView, SearchState, ViewsActions, format_duration_ms};
 
 #[cfg(test)]
@@ -186,6 +186,7 @@ pub fn render_search_view_with_drag(
                                                 liked_ids.contains(&top.id),
                                                 artwork,
                                                 left_w,
+                                                row_drag.as_deref_mut(),
                                                 &mut actions,
                                             );
                                         }
@@ -224,6 +225,7 @@ pub fn render_search_view_with_drag(
                                     liked_ids.contains(&top.id),
                                     artwork,
                                     avail_w,
+                                    row_drag.as_deref_mut(),
                                     &mut actions,
                                 );
                                 ui.add_space(16.0);
@@ -323,6 +325,7 @@ fn render_top_result_section(
     is_liked: bool,
     artwork: &mut ArtworkCache,
     width: f32,
+    mut row_drag: Option<&mut Option<RowDrag>>,
     actions: &mut ViewsActions,
 ) {
     ui.label(
@@ -333,6 +336,12 @@ fn render_top_result_section(
     ui.add_space(8.0);
 
     let card_h = 224.0_f32;
+    let top_list_id = Id::new("bong_search_top_result_drag");
+    let prev_op = ui.opacity();
+    if let Some(drag) = row_drag.as_deref_mut() {
+        let grip_bounds = Rect::from_min_size(ui.cursor().min, vec2(width, card_h));
+        row_drag::grip_rect(ui, drag, top_list_id, 0, top, grip_bounds);
+    }
     let (card_rect, card_resp) = ui.allocate_exact_size(vec2(width, card_h), Sense::click());
     let pointer_in = card_resp.hovered() || ui.rect_contains_pointer(card_rect);
     if pointer_in {
@@ -532,12 +541,16 @@ fn render_top_result_section(
         },
     );
 
+    ui.set_opacity(prev_op);
     if !secondary_interacted && card_resp.clicked() {
         if let Some(pos) = all_tracks.iter().position(|t| t.id == top.id) {
             actions.set_queue_and_play = Some((all_tracks.to_vec(), pos));
         } else {
             actions.set_queue_and_play = Some((vec![top.clone()], 0));
         }
+    }
+    if let Some(drag) = row_drag {
+        row_drag::carry(ui, drag, top_list_id, theme, artwork);
     }
 }
 

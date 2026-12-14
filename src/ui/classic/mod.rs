@@ -34,9 +34,9 @@ use crate::ui::classic::now_playing::{
     render_now_playing_sheet_full, step_now_playing_state,
 };
 use crate::ui::classic::pages::{
-    artist::render_artist_view, explore::render_explore_view, home::render_home_view,
-    library::render_library_view_with_drag, search::render_search_view_with_drag,
-    settings::render_settings_view_with_storage,
+    artist::render_artist_view_with_drag, explore::render_explore_view_with_drag,
+    home::render_home_view_with_drag, library::render_library_view_with_drag,
+    search::render_search_view_with_drag, settings::render_settings_view_with_storage,
 };
 use crate::ui::classic::player_bar::{
     DISC_ANGLE_KEY, DISC_SLIDE_ANIM_KEY, compute_floating_bar_rect, render_player_bar_ex,
@@ -613,7 +613,7 @@ impl ClassicShell {
                     let panel_rect = ui.max_rect();
                     central_panel_rect = panel_rect;
                     let (actions, page_scrolled, scroll_id) = match self.nav {
-                        NavDestination::Home => render_home_view(
+                        NavDestination::Home => render_home_view_with_drag(
                             ui,
                             &self.theme,
                             input.state,
@@ -624,8 +624,10 @@ impl ClassicShell {
                             input.home_recs_loading,
                             reset_scroll,
                             input.artwork,
+                            Some(input.row_drag),
+                            side_queue_open,
                         ),
-                        NavDestination::Explore => render_explore_view(
+                        NavDestination::Explore => render_explore_view_with_drag(
                             ui,
                             &self.theme,
                             input.state,
@@ -633,6 +635,8 @@ impl ClassicShell {
                             input.liked_ids,
                             reset_scroll,
                             input.artwork,
+                            Some(input.row_drag),
+                            side_queue_open,
                         ),
                         NavDestination::Search => render_search_view_with_drag(
                             ui,
@@ -659,6 +663,7 @@ impl ClassicShell {
                             reset_scroll,
                             input.artwork,
                             Some(input.row_drag),
+                            side_queue_open,
                         ),
                         NavDestination::Settings => {
                             let (actions, scrolled, sid, changed) =
@@ -683,7 +688,7 @@ impl ClassicShell {
                         }
                         NavDestination::Artist => {
                             if let Some(artist_page) = input.artist_page {
-                                render_artist_view(
+                                render_artist_view_with_drag(
                                     ui,
                                     &self.theme,
                                     input.state,
@@ -691,9 +696,10 @@ impl ClassicShell {
                                     input.liked_ids,
                                     reset_scroll,
                                     input.artwork,
+                                    Some(input.row_drag),
                                 )
                             } else {
-                                render_home_view(
+                                render_home_view_with_drag(
                                     ui,
                                     &self.theme,
                                     input.state,
@@ -704,6 +710,8 @@ impl ClassicShell {
                                     input.home_recs_loading,
                                     reset_scroll,
                                     input.artwork,
+                                    Some(input.row_drag),
+                                    side_queue_open,
                                 )
                             }
                         }

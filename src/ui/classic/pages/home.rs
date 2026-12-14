@@ -16,8 +16,10 @@ use crate::ui::classic::widgets::{
     square_card_size,
 };
 use crate::ui::color::unorm_ink;
+use crate::ui::row_drag::{self, RowDrag};
 use crate::ui::state::{NavDestination, ViewsActions};
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_home_view(
     ui: &mut egui::Ui,
@@ -30,6 +32,37 @@ pub fn render_home_view(
     home_recs_loading: bool,
     reset_scroll: bool,
     artwork: &mut ArtworkCache,
+) -> (ViewsActions, f32, Id) {
+    render_home_view_with_drag(
+        ui,
+        theme,
+        state,
+        liked_ids,
+        history,
+        recent_loading,
+        home_recommendations,
+        home_recs_loading,
+        reset_scroll,
+        artwork,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_home_view_with_drag(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    state: &AudioState,
+    liked_ids: &HashSet<u64>,
+    history: &[PlayHistoryEntry],
+    recent_loading: bool,
+    home_recommendations: &[Track],
+    home_recs_loading: bool,
+    reset_scroll: bool,
+    artwork: &mut ArtworkCache,
+    mut row_drag: Option<&mut Option<RowDrag>>,
+    queue_drawer_open: bool,
 ) -> (ViewsActions, f32, Id) {
     let mut actions = ViewsActions::default();
     let active_id = state.active_track.as_ref().map(|t| t.id);
@@ -103,9 +136,11 @@ pub fn render_home_view(
                             });
                         });
                 } else {
+                    let recent_list_id = Id::new("bong_home_recent_drag");
                     SmoothShelf::new("home_recent_shelf", theme)
                         .card_stride(card_sz.x + SQUARE_CARD_GAP)
                         .reset(reset_scroll)
+                        .drag_scroll(!queue_drawer_open)
                         .show(ui, |ui| {
                             let recent_since = arrive::group(ui, "home_recent_shelf_items");
                             ui.horizontal(|ui| {
@@ -117,6 +152,20 @@ pub fn render_home_view(
                                         continue;
                                     }
                                     arrive::item(ui, recent_since, idx, arrive::RISE, |ui| {
+                                        let prev_op = ui.opacity();
+                                        let entry_track = (*entry).to_track();
+                                        if queue_drawer_open {
+                                            if let Some(drag) = row_drag.as_deref_mut() {
+                                                row_drag::grip_rect(
+                                                    ui,
+                                                    drag,
+                                                    recent_list_id,
+                                                    idx,
+                                                    &entry_track,
+                                                    card_rect,
+                                                );
+                                            }
+                                        }
                                         let card_out = render_square_track_card_ex(
                                             ui,
                                             theme,
@@ -129,11 +178,12 @@ pub fn render_home_view(
                                             state.is_playing,
                                             true,
                                         );
+                                        ui.set_opacity(prev_op);
                                         if card_out.play_next_clicked {
-                                            actions.play_next = Some((*entry).to_track());
+                                            actions.play_next = Some(entry_track.clone());
                                         }
                                         if card_out.enqueue_clicked {
-                                            actions.enqueue = Some((*entry).to_track());
+                                            actions.enqueue = Some(entry_track);
                                         }
                                         if card_out.copy_url_clicked {
                                             actions.copy_url = Some(entry.permalink_url.clone());
@@ -150,6 +200,9 @@ pub fn render_home_view(
                                 }
                             });
                         });
+                    if let Some(drag) = row_drag.as_deref_mut() {
+                        row_drag::carry(ui, drag, recent_list_id, theme, artwork);
+                    }
                 }
 
                 ui.add_space(SHELF_HEADING_GAP);
@@ -203,6 +256,7 @@ pub fn render_home_view(
                         .floor()
                         .max(180.0);
                     let recs_since = arrive::group(ui, "home_vibe_recs");
+                    let recs_list_id = Id::new("bong_home_vibe_recs_drag");
 
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
@@ -218,6 +272,21 @@ pub fn render_home_view(
                                 for (col_idx, track) in row.iter().enumerate() {
                                     let idx = row_idx * cols + col_idx;
                                     arrive::item(ui, recs_since, idx, arrive::RISE, |ui| {
+                                        let prev_op = ui.opacity();
+                                        if let Some(drag) = row_drag.as_deref_mut() {
+                                            let tile_rect = Rect::from_min_size(
+                                                ui.cursor().min,
+                                                vec2(tile_w, row_h),
+                                            );
+                                            row_drag::grip_rect(
+                                                ui,
+                                                drag,
+                                                recs_list_id,
+                                                idx,
+                                                track,
+                                                tile_rect,
+                                            );
+                                        }
                                         let is_active = active_id == Some(track.id);
                                         let is_liked = liked_ids.contains(&track.id);
                                         let outcome = render_compact_track_tile(
@@ -231,6 +300,7 @@ pub fn render_home_view(
                                             state.is_playing,
                                             is_liked,
                                         );
+                                        ui.set_opacity(prev_op);
                                         apply_track_row_outcome(
                                             outcome,
                                             track,
@@ -243,6 +313,9 @@ pub fn render_home_view(
                             });
                         }
                     });
+                    if let Some(drag) = row_drag {
+                        row_drag::carry(ui, drag, recs_list_id, theme, artwork);
+                    }
                 }
                 let bottom_sp = theme.page_bottom_spacer();
                 if bottom_sp > 0.0 {

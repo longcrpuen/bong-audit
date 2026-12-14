@@ -2318,7 +2318,7 @@ impl BongApp {
 
         let rest_state = self.engine.snapshot();
         let now_time = ctx.input(|i| i.time);
-        let seek_wait = self.seek_wheel_rest(ctx, &rest_state, now_time);
+        let seek_wait = self.seek_wheel_rest(&rest_state, now_time);
 
         let post_view_key = self.shell.classic().current_view_key(
             &self.explore_state,
@@ -2363,6 +2363,7 @@ impl BongApp {
             pending_seek: classic.seek_latch.pending_seek.is_some(),
             toast_remaining: classic.toast.remaining(now),
         });
+        let seek_wait = if window_hidden { None } else { seek_wait };
         let next_repaint = match (next_repaint, seek_wait) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
@@ -2503,12 +2504,7 @@ impl BongApp {
         ctx.request_repaint();
     }
 
-    fn seek_wheel_rest(
-        &mut self,
-        ctx: &egui::Context,
-        state: &AudioState,
-        now: f64,
-    ) -> Option<Duration> {
+    fn seek_wheel_rest(&mut self, state: &AudioState, now: f64) -> Option<Duration> {
         self.seek_wheel.now = now;
         let song = state.active_track.as_ref().map(|t| t.id);
         self.seek_wheel_keep(song);
@@ -2521,11 +2517,9 @@ impl BongApp {
         {
             self.seek_wheel_drop();
         }
-        self.seek_wheel.wait(now).map(|wait| {
-            let delay = Duration::from_secs_f32(wait.max(0.0));
-            ctx.request_repaint_after(delay);
-            delay
-        })
+        self.seek_wheel
+            .wait(now)
+            .map(|wait| Duration::from_secs_f32(wait.max(0.0)))
     }
 }
 

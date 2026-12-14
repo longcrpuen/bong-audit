@@ -9,12 +9,13 @@ use crate::ui::classic::icons;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
     empty_box, format_compact_count, paint_avatar, render_error_banner, render_skeleton_track_rows,
-    render_track_rows_slice, show_vertical_scroll,
+    render_track_rows_slice_draggable, show_vertical_scroll,
 };
+use crate::ui::row_drag::RowDrag;
 use crate::ui::state::{ArtistPageState, NavDestination, ViewsActions};
 
 #[allow(clippy::too_many_arguments)]
-pub fn render_artist_view(
+pub fn render_artist_view_with_drag(
     ui: &mut egui::Ui,
     theme: &BongTheme,
     state: &AudioState,
@@ -22,6 +23,7 @@ pub fn render_artist_view(
     liked_ids: &HashSet<u64>,
     reset_scroll: bool,
     artwork: &mut ArtworkCache,
+    row_drag: Option<&mut Option<RowDrag>>,
 ) -> (ViewsActions, f32, Id) {
     let mut actions = ViewsActions::default();
     let active_id = state.active_track.as_ref().map(|t| t.id);
@@ -188,7 +190,7 @@ pub fn render_artist_view(
                     empty_box(ui, theme, "Không tìm thấy bài hát công khai của nghệ sĩ này.");
                 } else {
                     let group_key = format!("artist_page_{}", artist.id);
-                    render_track_rows_slice(
+                    render_track_rows_slice_draggable(
                         ui,
                         theme,
                         &artist_page.tracks,
@@ -199,6 +201,7 @@ pub fn render_artist_view(
                         liked_ids,
                         artwork,
                         &group_key,
+                        row_drag,
                         &mut actions,
                     );
                 }

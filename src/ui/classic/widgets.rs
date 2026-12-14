@@ -1506,6 +1506,7 @@ pub fn visible_rows_range(
     (first, last.max(first))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_track_rows_slice(
     ui: &mut Ui,

@@ -28,6 +28,7 @@ pub fn render_library_view_with_drag(
     reset_scroll: bool,
     artwork: &mut ArtworkCache,
     mut row_drag: Option<&mut Option<RowDrag>>,
+    queue_drawer_open: bool,
 ) -> (ViewsActions, f32, Id) {
     let mut actions = ViewsActions::default();
     let active_id = state.active_track.as_ref().map(|t| t.id);
@@ -128,9 +129,11 @@ pub fn render_library_view_with_drag(
                             ui.add_space(8.0);
                             let highlights = &liked_tracks[..liked_tracks.len().min(10)];
                             let card_sz = square_card_size(ui.ctx(), theme);
+                            let liked_hl_list_id = Id::new("bong_lib_liked_hl_drag");
                             SmoothShelf::new(shelf_id, theme)
                                 .card_stride(card_sz.x + SQUARE_CARD_GAP)
                                 .reset(reset_scroll)
+                                .drag_scroll(!queue_drawer_open)
                                 .show(ui, |ui| {
                                     let shelf_since = arrive::group(ui, "lib_liked_highlights");
                                     ui.horizontal(|ui| {
@@ -142,6 +145,19 @@ pub fn render_library_view_with_drag(
                                                 continue;
                                             }
                                             arrive::item(ui, shelf_since, idx, arrive::RISE, |ui| {
+                                                let prev_op = ui.opacity();
+                                                if queue_drawer_open {
+                                                    if let Some(drag) = row_drag.as_deref_mut() {
+                                                        row_drag::grip_rect(
+                                                            ui,
+                                                            drag,
+                                                            liked_hl_list_id,
+                                                            idx,
+                                                            track,
+                                                            card_rect,
+                                                        );
+                                                    }
+                                                }
                                                 let (clicked, artist_clicked) =
                                                     render_square_track_card(
                                                         ui,
@@ -154,6 +170,7 @@ pub fn render_library_view_with_drag(
                                                         active_id == Some(track.id),
                                                         state.is_playing,
                                                     );
+                                                ui.set_opacity(prev_op);
                                                 if artist_clicked {
                                                     actions.open_artist_by_name = Some((
                                                         track.artist.clone(),
@@ -167,6 +184,9 @@ pub fn render_library_view_with_drag(
                                         }
                                     });
                                 });
+                            if let Some(drag) = row_drag.as_deref_mut() {
+                                row_drag::carry(ui, drag, liked_hl_list_id, theme, artwork);
+                            }
 
                             ui.add_space(18.0);
                             ui.label(
@@ -206,9 +226,11 @@ pub fn render_library_view_with_drag(
                             render_shelf_header(ui, theme, "Nổi bật gần đây", shelf_id, true);
                             ui.add_space(8.0);
                             let card_sz = square_card_size(ui.ctx(), theme);
+                            let hist_hl_list_id = Id::new("bong_lib_hist_hl_drag");
                             SmoothShelf::new(shelf_id, theme)
                                 .card_stride(card_sz.x + SQUARE_CARD_GAP)
                                 .reset(reset_scroll)
+                                .drag_scroll(!queue_drawer_open)
                                 .show(ui, |ui| {
                                     let shelf_since = arrive::group(ui, "lib_history_highlights");
                                     ui.horizontal(|ui| {
@@ -220,6 +242,20 @@ pub fn render_library_view_with_drag(
                                                 continue;
                                             }
                                             arrive::item(ui, shelf_since, idx, arrive::RISE, |ui| {
+                                                let prev_op = ui.opacity();
+                                                if queue_drawer_open {
+                                                    if let Some(drag) = row_drag.as_deref_mut() {
+                                                        let entry_track = (*entry).to_track();
+                                                        row_drag::grip_rect(
+                                                            ui,
+                                                            drag,
+                                                            hist_hl_list_id,
+                                                            idx,
+                                                            &entry_track,
+                                                            card_rect,
+                                                        );
+                                                    }
+                                                }
                                                 let (clicked, artist_clicked) =
                                                     render_square_track_card(
                                                         ui,
@@ -232,6 +268,7 @@ pub fn render_library_view_with_drag(
                                                         active_id == Some(entry.track_id),
                                                         state.is_playing,
                                                     );
+                                                ui.set_opacity(prev_op);
                                                 if artist_clicked {
                                                     actions.open_artist_by_name = Some((
                                                         entry.artist.clone(),
@@ -245,6 +282,9 @@ pub fn render_library_view_with_drag(
                                         }
                                     });
                                 });
+                            if let Some(drag) = row_drag.as_deref_mut() {
+                                row_drag::carry(ui, drag, hist_hl_list_id, theme, artwork);
+                            }
 
                             ui.add_space(18.0);
                             ui.label(

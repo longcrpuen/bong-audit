@@ -126,9 +126,23 @@ pub fn grip(
     track: &Track,
     row_h: f32,
 ) {
+    let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width().max(1.0), row_h));
+    grip_rect(ui, drag, list, i, track, rect);
+}
+
+/// Registers a drag handle over an exact `rect` (for grid tiles and shelf cards) without stealing
+/// clicks or touch swipes. Call immediately before rendering the item and restore `ui.opacity()`
+/// afterward.
+pub fn grip_rect(
+    ui: &mut Ui,
+    drag: &mut Option<RowDrag>,
+    list: Id,
+    i: usize,
+    track: &Track,
+    rect: Rect,
+) {
     let id = list.with(("grip", i));
     let is_finger = finger(ui);
-    let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width().max(1.0), row_h));
 
     if is_finger && ui.ctx().is_being_dragged(id) {
         let resp = ui.interact(rect, id, Sense::drag());
