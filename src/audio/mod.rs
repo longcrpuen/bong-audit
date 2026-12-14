@@ -67,8 +67,8 @@ fn maybe_log_voice2_ram_checkpoint(stage: &str, gen_id: u64, mem_before: Process
 }
 const DEVICE_CHECK: Duration = Duration::from_secs(1);
 const IDLE_CLOSE: Duration = Duration::from_secs(10);
-/// Wait `PAUSE_FADE_MS + 60 ms` (260 ms) for the WASAPI/cpal output buffer to drain the fade tail
-/// cleanly before halting/pausing the hardware stream (1:1 ytm-rs).
+/// Wait `PAUSE_FADE_MS + 60 ms` (310 ms) for the WASAPI/cpal output buffer to drain the fade tail
+/// cleanly before halting/pausing the hardware stream.
 pub(crate) const PAUSE_AFTER: Duration = Duration::from_millis(PAUSE_FADE_MS as u64 + 60);
 /// Wait `INSTANT_FADE_MS + 60 ms` (65 ms) when `instant_pause` is enabled.
 pub(crate) const INSTANT_PAUSE_AFTER: Duration = Duration::from_millis(INSTANT_FADE_MS as u64 + 60);
@@ -1564,7 +1564,7 @@ impl AudioEngine {
         }
     }
 
-    /// Toggles pause/resume with a smooth 200 ms fade (or 5 ms anti-click ramp when `instant_pause` is enabled).
+    /// Toggles pause/resume with asymmetric smooth fades (250 ms pause, 400 ms resume; or 5 ms anti-click ramp when `instant_pause` is enabled).
     pub fn toggle_pause(&self) {
         enum ToggleAction {
             None,
@@ -4803,7 +4803,7 @@ mod tests {
         assert_eq!(prapid_short_track.crossfade_ms, 400);
         assert_eq!(prapid_short_track.style, CrossfadeStyle::Smooth);
 
-        // 4. Bidirectional Seek -> 200ms Smooth crossfade, Pause fade at 200ms (instant = 5ms).
+        // 4. Bidirectional Seek -> 200ms Smooth crossfade, Pause fade at 250ms (instant = 5ms).
         let pseek = compute_automix_params(
             TransitionKind::Seek,
             false,
@@ -4815,9 +4815,9 @@ mod tests {
         assert_eq!(pseek.crossfade_ms, 200);
         assert_eq!(pseek.style, CrossfadeStyle::Smooth);
         assert!(!pseek.loudness_match);
-        assert_eq!(PAUSE_FADE_MS, 200);
+        assert_eq!(PAUSE_FADE_MS, 250);
         assert_eq!(INSTANT_FADE_MS, 5);
-        assert_eq!(PAUSE_AFTER, Duration::from_millis(260));
+        assert_eq!(PAUSE_AFTER, Duration::from_millis(310));
         assert_eq!(INSTANT_PAUSE_AFTER, Duration::from_millis(65));
     }
 
@@ -6181,7 +6181,7 @@ mod tests {
         assert!(!ctrl.backend.is_open());
         assert!(mixer_slot.lock().expect("slot").is_some());
 
-        // Reopen stream after IDLE_CLOSE and resume -> must arm 380 ms cubic cold-start fade!
+        // Reopen stream after IDLE_CLOSE and resume -> must arm 700 ms smoothstep(t)^2 cold-start fade!
         assert!(ctrl.handle_command(AudioHostCmd::EnsureStream));
         assert!(cmd_tx.try_push(MixerCmd::SetPaused(false)).is_ok());
         let mixer = ctrl
@@ -6196,12 +6196,12 @@ mod tests {
         mixer.process(&mut resumed);
         let mid_gain = resumed[(cold_frames / 2) * 2] / 0.8;
         assert!(
-            mid_gain <= 0.15,
-            "reopening after IDLE_CLOSE must apply 380ms cubic cold-start fade (midpoint <= 0.15), got {mid_gain}"
+            (mid_gain - 0.25).abs() < 0.02,
+            "reopening after IDLE_CLOSE must apply 700ms smoothstep(t)^2 cold-start fade (midpoint ~0.25), got {mid_gain}"
         );
         assert!(
             resumed[resumed.len() - 2] > 0.75,
-            "reopened stream must reach unity after 380 ms, got {}",
+            "reopened stream must reach unity after 700 ms, got {}",
             resumed[resumed.len() - 2]
         );
     }
@@ -6221,7 +6221,7 @@ mod tests {
         assert!(ctrl.backend.is_open());
         assert!(!ctrl.backend.stream_paused);
 
-        // Pausing schedules `pause_at = now + PAUSE_AFTER` (260 ms) and does NOT halt stream prematurely.
+        // Pausing schedules `pause_at = now + PAUSE_AFTER` (310 ms) and does NOT halt stream prematurely.
         assert!(ctrl.handle_command(AudioHostCmd::SetPlaybackActive(false)));
         assert!(ctrl.pause_at.is_some());
         ctrl.handle_poll_tick();
