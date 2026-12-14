@@ -42,6 +42,86 @@ pub const NOW_PLAYING_CROSSFADE_SECS: f32 = crate::ui::classic::preset::BACKDROP
 const NOW_PLAYING_TOP_STRIP_H: f32 = 44.0;
 const NP_CONTENT_INSET_X: f32 = 36.0;
 const NP_COL_GAP: f32 = 28.0;
+pub const NP_WIDE_MIN_W: f32 = 960.0;
+pub const NP_MEDIUM_MIN_W: f32 = 640.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NowPlayingLayoutMode {
+    Wide,
+    Medium,
+    Narrow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NowPlayingResponsiveLayout {
+    pub mode: NowPlayingLayoutMode,
+    pub inset_x: f32,
+    pub col_gap: f32,
+    pub left_w: f32,
+    pub right_w: f32,
+    pub art_max_side: f32,
+    pub compact_header_h: f32,
+    pub list_h: f32,
+}
+
+/// Computes responsive breakpoints for Now Playing:
+/// - `Wide` (`>= 960px`): preserves existing 42%/58% fullscreen 2-column layout.
+/// - `Medium` (`640..960px`): scales cover column (`170..230px` square art) so Queue/Related stays visible side-by-side.
+/// - `Narrow` (`< 640px`): compact horizontal header on top + full remaining height dedicated to Queue/Related.
+pub fn compute_now_playing_responsive_layout(
+    avail_w: f32,
+    content_h: f32,
+) -> NowPlayingResponsiveLayout {
+    if avail_w >= NP_WIDE_MIN_W {
+        let inset_x = NP_CONTENT_INSET_X;
+        let inner_w = (avail_w - inset_x * 2.0).max(0.0);
+        let left_w = np_col_width(inner_w);
+        let right_w = (inner_w - left_w - NP_COL_GAP).max(0.0);
+        NowPlayingResponsiveLayout {
+            mode: NowPlayingLayoutMode::Wide,
+            inset_x,
+            col_gap: NP_COL_GAP,
+            left_w,
+            right_w,
+            art_max_side: 440.0,
+            compact_header_h: 0.0,
+            list_h: content_h,
+        }
+    } else if avail_w >= NP_MEDIUM_MIN_W {
+        let inset_x = 20.0;
+        let col_gap = 18.0;
+        let inner_w = (avail_w - inset_x * 2.0).max(0.0);
+        let t = ((avail_w - NP_MEDIUM_MIN_W) / (NP_WIDE_MIN_W - NP_MEDIUM_MIN_W)).clamp(0.0, 1.0);
+        let art_max_side = 170.0 + t * 60.0;
+        let left_w = (210.0 + t * 85.0).min(inner_w * 0.40);
+        let right_w = (inner_w - left_w - col_gap).max(260.0);
+        NowPlayingResponsiveLayout {
+            mode: NowPlayingLayoutMode::Medium,
+            inset_x,
+            col_gap,
+            left_w,
+            right_w,
+            art_max_side,
+            compact_header_h: 0.0,
+            list_h: content_h,
+        }
+    } else {
+        let inset_x = 16.0;
+        let inner_w = (avail_w - inset_x * 2.0).max(240.0);
+        let compact_header_h = 74.0;
+        let list_h = (content_h - compact_header_h - 12.0).max(120.0);
+        NowPlayingResponsiveLayout {
+            mode: NowPlayingLayoutMode::Narrow,
+            inset_x,
+            col_gap: 0.0,
+            left_w: inner_w,
+            right_w: inner_w,
+            art_max_side: 56.0,
+            compact_header_h,
+            list_h,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NpTab {
@@ -449,7 +529,7 @@ pub fn render_now_playing_sheet_ex(
     let y_offset = (1.0 - step.slide_t) * avail_h;
     let overlay_rect = Rect::from_min_size(pos2(screen.left(), top + y_offset), vec2(avail_w, avail_h));
     let visible_clip = Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), screen.bottom()));
-    let wide = avail_w >= 900.0;
+    let resp_layout = compute_now_playing_responsive_layout(avail_w, (avail_h - 64.0).max(120.0));
 
     egui::Area::new(Id::new("bong_now_playing_overlay"))
         .order(Order::Middle)
@@ -682,11 +762,12 @@ pub fn render_now_playing_sheet_ex(
 
             let inner_rect = Rect::from_min_max(
                 pos2(
-                    panel_rect.left() + NP_CONTENT_INSET_X,
+                    panel_rect.left() + resp_layout.inset_x,
                     (panel_rect.top() + 48.0).min(panel_rect.bottom()),
                 ),
                 pos2(
-                    (panel_rect.right() - NP_CONTENT_INSET_X).max(panel_rect.left() + NP_CONTENT_INSET_X),
+                    (panel_rect.right() - resp_layout.inset_x)
+                        .max(panel_rect.left() + resp_layout.inset_x),
                     (panel_rect.bottom() - 16.0).max(panel_rect.top() + 48.0),
                 ),
             );
@@ -696,80 +777,143 @@ pub fn render_now_playing_sheet_ex(
                     .layout(Layout::top_down(Align::Min)),
                 |ui| {
                     let content_h = ui.available_height().max(120.0);
-                    if wide {
-                        let gap = NP_COL_GAP;
-                        let left_w = np_col_width(inner_rect.width());
-                        let right_w = (inner_rect.width() - left_w - gap).max(0.0);
-                        let glide = ease_out_cubic(p);
-                        let panel_vis = np_panel_visibility(p, panel_open);
+                    let resp_layout = compute_now_playing_responsive_layout(avail_w, content_h);
+                    match resp_layout.mode {
+                        NowPlayingLayoutMode::Wide | NowPlayingLayoutMode::Medium => {
+                            let gap = resp_layout.col_gap;
+                            let left_w = resp_layout.left_w;
+                            let right_w = resp_layout.right_w;
+                            let glide = ease_out_cubic(p);
+                            let panel_vis = np_panel_visibility(p, panel_open);
 
-                        let col_panel =
-                            Rect::from_min_size(inner_rect.min, vec2(left_w, content_h));
-                        let col_art = Rect::from_center_size(
-                            pos2(inner_rect.center().x, inner_rect.top() + content_h * 0.5),
-                            vec2(left_w, content_h),
-                        );
-                        let stage_rect = Rect::from_min_max(
-                            col_art.min.lerp(col_panel.min, glide),
-                            col_art.max.lerp(col_panel.max, glide),
-                        );
+                            let col_panel =
+                                Rect::from_min_size(inner_rect.min, vec2(left_w, content_h));
+                            let col_art = Rect::from_center_size(
+                                pos2(inner_rect.center().x, inner_rect.top() + content_h * 0.5),
+                                vec2(left_w, content_h),
+                            );
+                            let stage_rect = Rect::from_min_max(
+                                col_art.min.lerp(col_panel.min, glide),
+                                col_art.max.lerp(col_panel.max, glide),
+                            );
 
-                        ui.scope_builder(
-                            UiBuilder::new()
-                                .max_rect(stage_rect)
-                                .layout(Layout::top_down(Align::Center)),
-                            |lui| {
-                                render_now_playing_stage(
-                                    lui,
+                            ui.scope_builder(
+                                UiBuilder::new()
+                                    .max_rect(stage_rect)
+                                    .layout(Layout::top_down(Align::Center)),
+                                |lui| {
+                                    render_now_playing_stage(
+                                        lui,
+                                        theme,
+                                        state,
+                                        cur_tex,
+                                        prev_tex,
+                                        step.accent_blend,
+                                        stage_rect.width(),
+                                        content_h,
+                                        resp_layout.art_max_side,
+                                        &mut actions,
+                                        &mut close_requested,
+                                    );
+                                },
+                            );
+
+                            if panel_vis > 0.001 {
+                                let right_base = Rect::from_min_size(
+                                    pos2(col_panel.right() + gap, inner_rect.top()),
+                                    vec2(right_w, content_h),
+                                );
+                                let right_rect =
+                                    right_base.translate(vec2(28.0 * (1.0 - panel_vis), 0.0));
+                                let tab_secs = theme.scaled_anim_secs(NOW_PLAYING_TAB_ANIM_SECS);
+                                let parent_clip = ui.clip_rect();
+                                for (tab, key) in [
+                                    (NpTab::UpNext, "np-tab-upnext"),
+                                    (NpTab::Related, "np-tab-related"),
+                                ] {
+                                    let is_active = display_panel_tab == tab;
+                                    let w = ctx
+                                        .animate_bool_with_time(Id::new(key), is_active, tab_secs)
+                                        .clamp(0.0, 1.0);
+                                    if w > 0.0 && w < 1.0 {
+                                        np_tab_animating = true;
+                                        ctx.request_repaint_after(Duration::from_millis(16));
+                                    }
+                                    let (vis, rise) = np_tab_transition_frame(w, is_active);
+                                    if vis <= 0.001 {
+                                        continue;
+                                    }
+                                    let r = right_rect.translate(vec2(0.0, rise));
+                                    let mut rui = ui.new_child(
+                                        UiBuilder::new()
+                                            .max_rect(r)
+                                            .layout(Layout::top_down(Align::Min)),
+                                    );
+                                    rui.set_clip_rect(right_rect.intersect(parent_clip));
+                                    rui.multiply_opacity(panel_vis * vis);
+                                    match tab {
+                                        NpTab::Related => render_related_panel(
+                                            &mut rui,
+                                            theme,
+                                            state,
+                                            related_tracks,
+                                            artist_tracks,
+                                            related_loading,
+                                            liked_ids,
+                                            artwork,
+                                            right_w,
+                                            content_h,
+                                            &mut actions,
+                                        ),
+                                        NpTab::UpNext | NpTab::Art => render_up_next_panel(
+                                            &mut rui,
+                                            theme,
+                                            state,
+                                            liked_ids,
+                                            artwork,
+                                            right_w,
+                                            content_h,
+                                            &mut actions,
+                                        ),
+                                    }
+                                }
+                            } else if !panel_open {
+                                for key in ["np-tab-upnext", "np-tab-related"] {
+                                    ctx.animate_bool_with_time(Id::new(key), false, 0.0);
+                                }
+                            }
+                        }
+                        NowPlayingLayoutMode::Narrow => {
+                            let panel_vis = np_panel_visibility(p, panel_open);
+                            if panel_open || panel_vis > 0.001 {
+                                render_now_playing_compact_header(
+                                    ui,
                                     theme,
                                     state,
                                     cur_tex,
                                     prev_tex,
                                     step.accent_blend,
-                                    stage_rect.width(),
-                                    content_h,
+                                    inner_rect.width(),
+                                    resp_layout.compact_header_h,
+                                    np_tab,
                                     &mut actions,
                                     &mut close_requested,
                                 );
-                            },
-                        );
-
-                        if panel_vis > 0.001 {
-                            let right_base = Rect::from_min_size(
-                                pos2(col_panel.right() + gap, inner_rect.top()),
-                                vec2(right_w, content_h),
-                            );
-                            let right_rect =
-                                right_base.translate(vec2(28.0 * (1.0 - panel_vis), 0.0));
-                            let tab_secs = theme.scaled_anim_secs(NOW_PLAYING_TAB_ANIM_SECS);
-                            let parent_clip = ui.clip_rect();
-                            for (tab, key) in [
-                                (NpTab::UpNext, "np-tab-upnext"),
-                                (NpTab::Related, "np-tab-related"),
-                            ] {
-                                let is_active = display_panel_tab == tab;
-                                let w = ctx
-                                    .animate_bool_with_time(Id::new(key), is_active, tab_secs)
-                                    .clamp(0.0, 1.0);
-                                if w > 0.0 && w < 1.0 {
-                                    np_tab_animating = true;
-                                    ctx.request_repaint_after(Duration::from_millis(16));
-                                }
-                                let (vis, rise) = np_tab_transition_frame(w, is_active);
-                                if vis <= 0.001 {
-                                    continue;
-                                }
-                                let r = right_rect.translate(vec2(0.0, rise));
-                                let mut rui = ui.new_child(
+                                ui.add_space(10.0);
+                                let list_top = ui.cursor().min.y;
+                                let list_h = (inner_rect.bottom() - list_top).max(120.0);
+                                let list_rect = Rect::from_min_size(
+                                    pos2(inner_rect.left(), list_top),
+                                    vec2(resp_layout.right_w, list_h),
+                                );
+                                let mut lui = ui.new_child(
                                     UiBuilder::new()
-                                        .max_rect(r)
+                                        .max_rect(list_rect)
                                         .layout(Layout::top_down(Align::Min)),
                                 );
-                                rui.set_clip_rect(right_rect.intersect(parent_clip));
-                                rui.multiply_opacity(panel_vis * vis);
-                                match tab {
+                                match display_panel_tab {
                                     NpTab::Related => render_related_panel(
-                                        &mut rui,
+                                        &mut lui,
                                         theme,
                                         state,
                                         related_tracks,
@@ -777,44 +921,49 @@ pub fn render_now_playing_sheet_ex(
                                         related_loading,
                                         liked_ids,
                                         artwork,
-                                        right_w,
-                                        content_h,
+                                        resp_layout.right_w,
+                                        list_h,
                                         &mut actions,
                                     ),
                                     NpTab::UpNext | NpTab::Art => render_up_next_panel(
-                                        &mut rui,
+                                        &mut lui,
                                         theme,
                                         state,
                                         liked_ids,
                                         artwork,
-                                        right_w,
-                                        content_h,
+                                        resp_layout.right_w,
+                                        list_h,
                                         &mut actions,
                                     ),
                                 }
-                            }
-                        } else if !panel_open {
-                            for key in ["np-tab-upnext", "np-tab-related"] {
-                                ctx.animate_bool_with_time(Id::new(key), false, 0.0);
+                            } else {
+                                for key in ["np-tab-upnext", "np-tab-related"] {
+                                    ctx.animate_bool_with_time(Id::new(key), false, 0.0);
+                                }
+                                let _ = show_vertical_scroll(
+                                    ui,
+                                    "now_playing_compact_scroll",
+                                    false,
+                                    |ui| {
+                                        ui.vertical_centered(|ui| {
+                                            render_now_playing_stage(
+                                                ui,
+                                                theme,
+                                                state,
+                                                cur_tex,
+                                                prev_tex,
+                                                step.accent_blend,
+                                                inner_rect.width().min(560.0),
+                                                content_h,
+                                                440.0,
+                                                &mut actions,
+                                                &mut close_requested,
+                                            );
+                                        });
+                                    },
+                                );
                             }
                         }
-                    } else {
-                        let _ = show_vertical_scroll(ui, "now_playing_compact_scroll", false, |ui| {
-                                ui.vertical_centered(|ui| {
-                                    render_now_playing_stage(
-                                        ui,
-                                        theme,
-                                        state,
-                                        cur_tex,
-                                        prev_tex,
-                                        step.accent_blend,
-                                        inner_rect.width().min(560.0),
-                                        content_h,
-                                        &mut actions,
-                                        &mut close_requested,
-                                    );
-                                });
-                            });
                     }
                 },
             );
@@ -1234,6 +1383,208 @@ fn render_np_top_right_pill(
     (drag_limit(pill_rect.left()), anim)
 }
 
+/// Compact horizontal track header for very narrow (`< 640px`) Now Playing windows so
+/// Queue / Related stays visible underneath with zero wasted space.
+#[allow(clippy::too_many_arguments)]
+fn render_now_playing_compact_header(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    state: &AudioState,
+    cur_tex: Option<egui::TextureId>,
+    prev_tex: Option<egui::TextureId>,
+    blend: f32,
+    header_w: f32,
+    header_h: f32,
+    np_tab: &mut NpTab,
+    actions: &mut ViewsActions,
+    close_requested: &mut bool,
+) {
+    let track_opt = state
+        .active_track
+        .as_ref()
+        .or(state.loading_track.as_ref());
+    let (hdr_rect, _) = ui.allocate_exact_size(vec2(header_w, header_h), Sense::empty());
+    let thumb_side = 56.0_f32.min(header_h - 10.0);
+    let thumb_rect = Rect::from_min_size(
+        pos2(hdr_rect.left(), hdr_rect.center().y - thumb_side * 0.5),
+        vec2(thumb_side, thumb_side),
+    );
+    let thumb_r = CornerRadius::same(theme.classic.cover_radius.min(10));
+    let thumb_size = vec2(thumb_side, thumb_side);
+    if blend < 1.0 {
+        if let Some(prev_id) = prev_tex {
+            egui::Image::from_texture(egui::load::SizedTexture::new(prev_id, thumb_size))
+                .corner_radius(thumb_r)
+                .tint(unorm_white(1.0))
+                .paint_at(ui, thumb_rect);
+        }
+        if let Some(cur_id) = cur_tex {
+            egui::Image::from_texture(egui::load::SizedTexture::new(cur_id, thumb_size))
+                .corner_radius(thumb_r)
+                .tint(unorm_white(blend))
+                .paint_at(ui, thumb_rect);
+        } else {
+            paint_cover_fallback(
+                ui.painter(),
+                thumb_rect,
+                thumb_r,
+                track_opt.and_then(|t| t.title.chars().next()),
+                theme,
+                blend,
+            );
+        }
+    } else if let Some(cur_id) = cur_tex {
+        egui::Image::from_texture(egui::load::SizedTexture::new(cur_id, thumb_size))
+            .corner_radius(thumb_r)
+            .tint(unorm_white(1.0))
+            .paint_at(ui, thumb_rect);
+    } else {
+        paint_cover_fallback(
+            ui.painter(),
+            thumb_rect,
+            thumb_r,
+            track_opt.and_then(|t| t.title.chars().next()),
+            theme,
+            1.0,
+        );
+    }
+
+    let chip_h = 26.0_f32;
+    let chip_gap = 6.0_f32;
+    let chip_font = theme.medium(11.5);
+    let up_galley = ui
+        .painter()
+        .layout_no_wrap("Tiếp theo".to_owned(), chip_font.clone(), unorm_white(0.96));
+    let rel_galley = ui
+        .painter()
+        .layout_no_wrap("Liên quan".to_owned(), chip_font, unorm_white(0.96));
+    let up_w = (up_galley.size().x + 16.0).ceil();
+    let rel_w = (rel_galley.size().x + 16.0).ceil();
+    let chips_total_w = up_w + chip_gap + rel_w;
+
+    let text_left = thumb_rect.right() + 12.0;
+    let text_right = (hdr_rect.right() - chips_total_w - 10.0).max(text_left + 40.0);
+    let text_w = (text_right - text_left).max(40.0);
+
+    let title = track_opt.map_or("Chưa phát bài hát", |t| t.title.as_str());
+    let mut title_job = egui::text::LayoutJob::simple_singleline(
+        title.to_owned(),
+        theme.semibold(14.5),
+        theme.on_surface,
+    );
+    title_job.wrap = egui::text::TextWrapping {
+        max_width: text_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let title_galley = ui.painter().layout_job(title_job);
+    ui.painter().galley(
+        pos2(text_left, thumb_rect.top() + 6.0),
+        title_galley,
+        theme.on_surface,
+    );
+
+    if let Some(tr) = track_opt {
+        let mut artist_job = egui::text::LayoutJob::simple_singleline(
+            tr.artist.clone(),
+            theme.body_font(12.5),
+            unorm_white(0.68),
+        );
+        artist_job.wrap = egui::text::TextWrapping {
+            max_width: text_w,
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        let artist_galley = ui.painter().layout_job(artist_job);
+        let artist_w = artist_galley.size().x.min(text_w).max(1.0);
+        let artist_h = artist_galley.size().y.max(16.0);
+        let artist_rect =
+            Rect::from_min_size(pos2(text_left, thumb_rect.top() + 28.0), vec2(artist_w, artist_h));
+        let artist_resp = ui.interact(
+            artist_rect,
+            ui.make_persistent_id(("np_compact_artist", tr.id)),
+            Sense::click(),
+        );
+        let hovered = artist_resp.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        ui.painter().galley(
+            artist_rect.min,
+            artist_galley,
+            if hovered {
+                unorm_white(0.95)
+            } else {
+                unorm_white(0.68)
+            },
+        );
+        if artist_resp.clicked() {
+            actions.open_artist_by_name = Some((tr.artist.clone(), tr.permalink_url.clone()));
+            *close_requested = true;
+        }
+    }
+
+    let cy = hdr_rect.center().y;
+    let rel_rect = Rect::from_min_size(
+        pos2(hdr_rect.right() - rel_w, cy - chip_h * 0.5),
+        vec2(rel_w, chip_h),
+    );
+    let up_rect = Rect::from_min_size(
+        pos2(rel_rect.left() - chip_gap - up_w, cy - chip_h * 0.5),
+        vec2(up_w, chip_h),
+    );
+    for (tab, rect, galley, id_salt) in [
+        (NpTab::UpNext, up_rect, up_galley, "np_compact_upnext_tab"),
+        (NpTab::Related, rel_rect, rel_galley, "np_compact_related_tab"),
+    ] {
+        let resp = ui.interact(rect, ui.make_persistent_id(id_salt), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let active = *np_tab == tab;
+        let bg = if active {
+            unorm_white(0.16)
+        } else if resp.hovered() {
+            unorm_white(0.08)
+        } else {
+            unorm_white(0.03)
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(13),
+            bg,
+            Stroke::new(1.0_f32, unorm_white(if active { 0.20 } else { 0.08 })),
+            StrokeKind::Inside,
+        );
+        let fg = if active {
+            unorm_white(0.98)
+        } else {
+            unorm_white(0.68)
+        };
+        ui.painter().galley(
+            pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            fg,
+        );
+        if resp.clicked() {
+            *np_tab = tab;
+        }
+    }
+
+    ui.painter().line_segment(
+        [
+            pos2(hdr_rect.left(), hdr_rect.bottom() - 0.5),
+            pos2(hdr_rect.right(), hdr_rect.bottom() - 0.5),
+        ],
+        Stroke::new(1.0_f32, unorm_white(0.10)),
+    );
+}
+
 /// Renders Now Playing artwork + title/artist cleanly with ZERO redundant circular buttons below artist.
 #[allow(clippy::too_many_arguments)]
 fn render_now_playing_stage(
@@ -1245,6 +1596,7 @@ fn render_now_playing_stage(
     blend: f32,
     stage_w: f32,
     stage_h: f32,
+    art_max_side: f32,
     actions: &mut ViewsActions,
     close_requested: &mut bool,
 ) {
@@ -1253,7 +1605,7 @@ fn render_now_playing_stage(
         .as_ref()
         .or(state.loading_track.as_ref());
 
-    let est_art = (stage_w * 0.82).clamp(96.0, 440.0);
+    let est_art = (stage_w * 0.82).clamp(96.0, art_max_side.max(96.0));
     let est_text_w = if theme.classic.title_align == TitleAlign::Left {
         est_art
     } else {
@@ -1271,8 +1623,17 @@ fn render_now_playing_stage(
             .x
             > est_text_w
     });
-    let stage_layout =
+    let mut stage_layout =
         compute_now_playing_stage_layout(stage_w, stage_h, &theme.classic, two_line_title);
+    let art_cap = art_max_side.max(96.0);
+    if stage_layout.art_dim > art_cap {
+        stage_layout.art_dim = art_cap;
+        let reserved = stage_layout.gap_after_art
+            + stage_layout.text_h
+            + stage_layout.extra_controls_h
+            + 12.0;
+        stage_layout.top_pad = ((stage_h - (stage_layout.art_dim + reserved)) * 0.38).max(8.0);
+    }
     let art_dim = stage_layout.art_dim;
     ui.add_space(stage_layout.top_pad);
 
@@ -1290,6 +1651,7 @@ fn render_now_playing_stage(
     let base_tint = Color32::WHITE;
 
     if blend < 1.0 {
+        let base_tint = unorm_white(1.0);
         if let Some(prev_id) = prev_tex {
             egui::Image::from_texture(egui::load::SizedTexture::new(prev_id, art_size))
                 .corner_radius(art_rounding)
@@ -1299,7 +1661,7 @@ fn render_now_playing_stage(
             ui.painter()
                 .rect_filled(art_rect, art_rounding, theme.surface_container_high);
         }
-        let tint = base_tint.gamma_multiply(blend);
+        let tint = unorm_white(blend);
         if let Some(cur_id) = cur_tex {
             egui::Image::from_texture(egui::load::SizedTexture::new(cur_id, art_size))
                 .corner_radius(art_rounding)
@@ -3507,5 +3869,175 @@ mod tests {
             out_from_none_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
             Duration::MAX
         );
+    }
+
+    #[test]
+    fn narrow_and_medium_now_playing_layouts_keep_queue_and_related_visible() {
+        let wide = compute_now_playing_responsive_layout(1280.0, 720.0);
+        assert_eq!(wide.mode, NowPlayingLayoutMode::Wide);
+        assert_eq!(wide.art_max_side, 440.0);
+
+        let med = compute_now_playing_responsive_layout(760.0, 620.0);
+        assert_eq!(med.mode, NowPlayingLayoutMode::Medium);
+        assert!((170.0..=230.0).contains(&med.art_max_side));
+        assert!(med.right_w >= 260.0);
+
+        let narrow = compute_now_playing_responsive_layout(500.0, 620.0);
+        assert_eq!(narrow.mode, NowPlayingLayoutMode::Narrow);
+        assert!(narrow.compact_header_h > 0.0);
+        assert!(narrow.list_h >= 120.0);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let mk_track = |id: u64, title: &str| Track {
+            id,
+            title: title.to_owned(),
+            artist: "Bông Artist".to_owned(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: format!("https://soundcloud.com/bong/{id}"),
+            transcodings: Vec::new(),
+        };
+        let state = AudioState {
+            is_playing: true,
+            is_buffering: false,
+            is_crossfading: false,
+            next_ready: false,
+            position_ms: 10_000,
+            duration_ms: 180_000,
+            active_track: Some(mk_track(1, "Active Track")),
+            loading_track: None,
+            queue: vec![
+                mk_track(1, "Active Track"),
+                mk_track(2, "Next Queue Track"),
+            ]
+            .into(),
+            queue_index: Some(0),
+            crossfade_ms: 2500,
+            crossfade_style: CrossfadeStyle::Smooth,
+            repeat_mode: RepeatMode::Off,
+            shuffle_enabled: false,
+            volume: 0.8,
+            auto_radio_enabled: true,
+            generation_id: 1,
+            confirmed_generation_id: 1,
+            active_voices: 0,
+            last_error: None,
+        };
+        let liked = HashSet::new();
+        let cfg = AppearanceConfig {
+            preset: PresetId::BetterYtm,
+            ..AppearanceConfig::default()
+        };
+        let theme = BongTheme::from_appearance(&cfg, None, Color32::WHITE, false);
+
+        let has_text = |out: &egui::FullOutput, needle: &str| -> bool {
+            out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Text(t) => t.galley.job.text.contains(needle),
+                _ => false,
+            })
+        };
+
+        for width in [760.0_f32, 500.0_f32] {
+            let ctx = egui::Context::default();
+            configure_vietnamese_fonts(&ctx);
+            theme.apply(&ctx);
+            let mut np_tab = NpTab::UpNext;
+            let mut transition = NowPlayingTransition::default();
+            let mut np_bd = CoverBackdrop::new("np_narrow_test");
+            let mut win_actions = WindowActions::default();
+
+            let mut out = egui::FullOutput::default();
+            for i in 0..3 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 680.0))),
+                    time: Some(i as f64 * 0.35),
+                    ..Default::default()
+                };
+                out = ctx.run(raw, |ctx| {
+                    let step = step_now_playing_state(
+                        ctx,
+                        &theme,
+                        &state,
+                        None,
+                        YTM_IDLE_ACCENT,
+                        true,
+                        &mut transition,
+                    );
+                    let _ = render_now_playing_sheet_ex(
+                        ctx,
+                        &theme,
+                        &state,
+                        &liked,
+                        &mut artwork,
+                        step,
+                        &mut np_tab,
+                        &[],
+                        &[],
+                        false,
+                        false,
+                        72.0,
+                        &transition,
+                        &mut np_bd,
+                        &mut win_actions,
+                        0.0,
+                        0.0,
+                    );
+                });
+            }
+            assert!(
+                has_text(&out, "Next Queue Track"),
+                "Up Next list must remain visible at width={width}"
+            );
+
+            // Also verify NpTab::Related stays visible at Medium and Narrow widths.
+            np_tab = NpTab::Related;
+            let related = vec![mk_track(10, "Related Vibe Track")];
+            for i in 3..6 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 680.0))),
+                    time: Some(i as f64 * 0.35),
+                    ..Default::default()
+                };
+                out = ctx.run(raw, |ctx| {
+                    let step = step_now_playing_state(
+                        ctx,
+                        &theme,
+                        &state,
+                        None,
+                        YTM_IDLE_ACCENT,
+                        true,
+                        &mut transition,
+                    );
+                    let _ = render_now_playing_sheet_ex(
+                        ctx,
+                        &theme,
+                        &state,
+                        &liked,
+                        &mut artwork,
+                        step,
+                        &mut np_tab,
+                        &related,
+                        &[],
+                        false,
+                        false,
+                        72.0,
+                        &transition,
+                        &mut np_bd,
+                        &mut win_actions,
+                        0.0,
+                        0.0,
+                    );
+                });
+            }
+            assert!(
+                has_text(&out, "Related Vibe Track"),
+                "Related list must remain visible at width={width}"
+            );
+        }
     }
 }

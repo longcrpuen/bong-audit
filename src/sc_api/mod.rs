@@ -18,6 +18,124 @@ use crate::models::{
 };
 
 pub const CLIENT_ID_TTL_SECS: i64 = 86_400;
+pub const AUTO_VIBE_RELATED_LIMIT: usize = 30;
+pub const AUTO_VIBE_MIN_UPCOMING: usize = 15;
+pub const AUTO_VIBE_MAX_UPCOMING: usize = 20;
+pub const AUTO_VIBE_MAX_BACKFILL_HOPS: usize = 2;
+
+/// Returns `true` when a track has at least one non-snipped playable stream transcoding.
+pub fn is_auto_vibe_playable(track: &Track) -> bool {
+    track.transcodings.iter().any(|t| !t.snipped)
+}
+
+/// Bounded 2-hop Auto-Vibe backfill around `/tracks/{id}/related`:
+/// - Fetches `AUTO_VIBE_RELATED_LIMIT` (30) per hop, skipping non-streamable / 30s snipped previews,
+///   existing queue tracks, and recent play history.
+/// - When the first page yields fewer than `AUTO_VIBE_MIN_UPCOMING` (15) valid tracks, follows up
+///   to `AUTO_VIBE_MAX_BACKFILL_HOPS` (2) additional hops using collected tracks or `fallback_seed_ids`
+///   until `15..=20` valid upcoming tracks are gathered.
+/// - Returns `(backfilled_playable_tracks, first_page_raw_tracks)`.
+pub async fn fetch_auto_vibe_backfill<F, Fut>(
+    initial_seed_id: u64,
+    existing_ids: &HashSet<u64>,
+    recent_history_ids: &HashSet<u64>,
+    existing_upcoming_count: usize,
+    fallback_seed_ids: &[u64],
+    mut fetch_related: F,
+) -> Result<(Vec<Track>, Vec<Track>), ScError>
+where
+    F: FnMut(u64, usize) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Track>, ScError>>,
+{
+    let first_page_raw = fetch_related(initial_seed_id, AUTO_VIBE_RELATED_LIMIT).await?;
+
+    let mut seen: HashSet<u64> = existing_ids.clone();
+    seen.insert(initial_seed_id);
+    let mut history_seen = seen.clone();
+    let mut collected = Vec::new();
+    let mut history_fallback = Vec::new();
+    let mut tried_seeds = HashSet::new();
+    tried_seeds.insert(initial_seed_id);
+
+    let push_batch = |batch: Vec<Track>,
+                      seen: &mut HashSet<u64>,
+                      history_seen: &mut HashSet<u64>,
+                      collected: &mut Vec<Track>,
+                      history_fallback: &mut Vec<Track>| {
+        for track in batch {
+            if existing_upcoming_count + collected.len() >= AUTO_VIBE_MAX_UPCOMING {
+                break;
+            }
+            if !is_auto_vibe_playable(&track) {
+                continue;
+            }
+            if recent_history_ids.contains(&track.id) {
+                if history_seen.insert(track.id) {
+                    history_fallback.push(track);
+                }
+                continue;
+            }
+            if seen.insert(track.id) {
+                collected.push(track);
+            }
+        }
+    };
+
+    push_batch(
+        first_page_raw.clone(),
+        &mut seen,
+        &mut history_seen,
+        &mut collected,
+        &mut history_fallback,
+    );
+
+    let mut hop_cursor = 0usize;
+    let mut fallback_cursor = 0usize;
+    for _ in 0..AUTO_VIBE_MAX_BACKFILL_HOPS {
+        if existing_upcoming_count + collected.len() >= AUTO_VIBE_MIN_UPCOMING {
+            break;
+        }
+        let mut next_seed = None;
+        while hop_cursor < collected.len() {
+            let candidate = collected[hop_cursor].id;
+            hop_cursor += 1;
+            if tried_seeds.insert(candidate) {
+                next_seed = Some(candidate);
+                break;
+            }
+        }
+        if next_seed.is_none() {
+            while fallback_cursor < fallback_seed_ids.len() {
+                let candidate = fallback_seed_ids[fallback_cursor];
+                fallback_cursor += 1;
+                if tried_seeds.insert(candidate) {
+                    next_seed = Some(candidate);
+                    break;
+                }
+            }
+        }
+        let Some(hop_seed) = next_seed else {
+            break;
+        };
+        let Ok(batch) = fetch_related(hop_seed, AUTO_VIBE_RELATED_LIMIT).await else {
+            break;
+        };
+        push_batch(
+            batch,
+            &mut seen,
+            &mut history_seen,
+            &mut collected,
+            &mut history_fallback,
+        );
+    }
+
+    if collected.is_empty() && !history_fallback.is_empty() {
+        let room = AUTO_VIBE_MAX_UPCOMING.saturating_sub(existing_upcoming_count);
+        collected.extend(history_fallback.into_iter().take(room));
+    }
+
+    Ok((collected, first_page_raw))
+}
 
 /// Alias for [`ScClient`] matching SoundCloud API v2 client naming.
 pub type SoundCloudClient = ScClient;
@@ -1078,6 +1196,10 @@ struct ApiTrack {
     #[serde(default)]
     permalink_url: Option<String>,
     #[serde(default)]
+    streamable: Option<bool>,
+    #[serde(default)]
+    policy: Option<String>,
+    #[serde(default)]
     media: Option<ApiMedia>,
 }
 
@@ -1095,11 +1217,17 @@ impl ApiTrack {
             .and_then(|u| u.username)
             .unwrap_or_default();
 
-        let transcodings = media
-            .transcodings
-            .into_iter()
-            .filter_map(ApiTranscoding::into_transcoding)
-            .collect();
+        let blocked = self.streamable == Some(false)
+            || matches!(self.policy.as_deref(), Some("BLOCK"));
+        let transcodings = if blocked {
+            Vec::new()
+        } else {
+            media
+                .transcodings
+                .into_iter()
+                .filter_map(ApiTranscoding::into_transcoding)
+                .collect()
+        };
 
         Some(Track {
             id: self.id,
@@ -1740,5 +1868,93 @@ mod tests {
             std::ptr::eq(sc.http_client(), sc.artwork_http_client()),
             "API and artwork requests must share one reqwest::Client and TLS root store"
         );
+    }
+
+    #[test]
+    fn auto_vibe_backfill_reaches_15_plus_deduped_playable_tracks_when_first_page_yields_3() {
+        let make_track = |id: u64, snipped: bool, has_stream: bool| Track {
+            id,
+            title: format!("Track {id}"),
+            artist: "Bông".into(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: format!("https://soundcloud.com/bong/{id}"),
+            transcodings: if has_stream {
+                vec![Transcoding {
+                    url: format!("https://api-v2.soundcloud.com/media/{id}"),
+                    protocol: StreamProtocol::Progressive,
+                    mime_type: "audio/mpeg".into(),
+                    quality: "sq".into(),
+                    preset: None,
+                    snipped,
+                }]
+            } else {
+                Vec::new()
+            },
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        let mut call_count = 0usize;
+        let existing_ids: HashSet<u64> = [1, 50].into_iter().collect();
+        let history_ids: HashSet<u64> = [99, 100].into_iter().collect();
+
+        let (backfilled, first_raw) = rt
+            .block_on(fetch_auto_vibe_backfill(
+                1,
+                &existing_ids,
+                &history_ids,
+                0,
+                &[],
+                |seed, limit| {
+                    call_count += 1;
+                    assert_eq!(limit, AUTO_VIBE_RELATED_LIMIT);
+                    async move {
+                        let tracks = match seed {
+                            // First page: only 3 valid fresh tracks (10, 11, 12); rest are duplicates,
+                            // history collisions, 30s snipped previews, or non-streamable.
+                            1 => vec![
+                                make_track(1, false, true),   // existing seed
+                                make_track(50, false, true),  // existing queue
+                                make_track(99, false, true),  // recent history
+                                make_track(200, true, true),  // 30s preview -> skip
+                                make_track(201, false, false), // non-streamable -> skip
+                                make_track(10, false, true),
+                                make_track(10, false, true),  // duplicate
+                                make_track(11, false, true),
+                                make_track(12, false, true),
+                            ],
+                            // Hop 1 from track 10: adds 8 valid tracks (13..=20) -> total 11 (< 15)
+                            10 => (13..=20)
+                                .map(|id| make_track(id, false, true))
+                                .chain(std::iter::once(make_track(202, true, true)))
+                                .collect(),
+                            // Hop 2 from track 11: adds 8 valid tracks (21..=28) -> stops within 15..=20
+                            11 => (21..=28).map(|id| make_track(id, false, true)).collect(),
+                            _ => Vec::new(),
+                        };
+                        Ok(tracks)
+                    }
+                },
+            ))
+            .expect("backfill succeeds");
+
+        assert_eq!(call_count, 3); // primary + 2 bounded hops
+        assert_eq!(first_raw.len(), 9);
+        assert!(backfilled.len() >= AUTO_VIBE_MIN_UPCOMING);
+        assert!(backfilled.len() <= AUTO_VIBE_MAX_UPCOMING);
+        let ids: Vec<u64> = backfilled.iter().map(|t| t.id).collect();
+        let unique: HashSet<u64> = ids.iter().copied().collect();
+        assert_eq!(ids.len(), unique.len());
+        assert!(!unique.contains(&1));
+        assert!(!unique.contains(&50));
+        assert!(!unique.contains(&99));
+        assert!(!unique.contains(&200));
+        assert!(!unique.contains(&201));
+        assert!(!unique.contains(&202));
     }
 }

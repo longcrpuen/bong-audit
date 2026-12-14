@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::copy_nonoverlapping;
@@ -72,6 +72,7 @@ const KAWARP_PS_DXBC: &[u8] = include_bytes!("shaders/kawarp_ps.cso");
 const KAWARP_GRID: u32 = 64;
 const KAWARP_VERTEX_COUNT: u32 = KAWARP_GRID * KAWARP_GRID * 6;
 pub(crate) const KAWARP_REDRAW_INTERVAL: Duration = Duration::from_millis(55);
+pub(crate) const GLASS_SCROLL_BLUR_INTERVAL: Duration = Duration::from_millis(27);
 
 pub(crate) const GLASS_LEVELS: usize = 3;
 
@@ -587,11 +588,12 @@ impl KawarpCacheState {
     }
 }
 
-pub(crate) fn kawarp_needs_redraw(
+pub(crate) fn kawarp_needs_redraw_with_settle(
     last_rendered_at: Option<Instant>,
     prev: Option<&KawarpCacheState>,
     next: &KawarpCacheState,
     now: Instant,
+    scroll_just_settled: bool,
 ) -> bool {
     let (Some(last_at), Some(prev)) = (last_rendered_at, prev) else {
         return true;
@@ -599,8 +601,81 @@ pub(crate) fn kawarp_needs_redraw(
     if prev.structural_differs(next) {
         return true;
     }
-    now.saturating_duration_since(last_at) >= KAWARP_REDRAW_INTERVAL
-        && (next.time != prev.time || next.scale != prev.scale)
+    let time_or_scale_changed = next.time != prev.time || next.scale != prev.scale;
+    if scroll_just_settled && time_or_scale_changed {
+        return true;
+    }
+    now.saturating_duration_since(last_at) >= KAWARP_REDRAW_INTERVAL && time_or_scale_changed
+}
+
+#[cfg(test)]
+pub(crate) fn kawarp_needs_redraw(
+    last_rendered_at: Option<Instant>,
+    prev: Option<&KawarpCacheState>,
+    next: &KawarpCacheState,
+    now: Instant,
+) -> bool {
+    kawarp_needs_redraw_with_settle(last_rendered_at, prev, next, now, false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GlassOpSignature {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+    pub vp_left: i32,
+    pub vp_top: i32,
+    pub vp_w: i32,
+    pub vp_h: i32,
+    pub n: usize,
+    pub offset_bits: u32,
+    pub contained: bool,
+}
+
+impl GlassOpSignature {
+    pub fn from_plan(plan: &KawasePlan, contained: bool) -> Self {
+        Self {
+            x0: plan.x0,
+            y0: plan.y0,
+            x1: plan.x1,
+            y1: plan.y1,
+            vp_left: plan.vp_left,
+            vp_top: plan.vp_top,
+            vp_w: plan.vp_w,
+            vp_h: plan.vp_h,
+            n: plan.n,
+            offset_bits: plan.offset.to_bits(),
+            contained,
+        }
+    }
+}
+
+pub(crate) fn glass_ops_have_level0_overlap(plans: &[KawasePlan]) -> bool {
+    for i in 0..plans.len() {
+        let (ax0, ay0, ax1, ay1) = plans[i].level_region(0);
+        for plan_b in &plans[(i + 1)..] {
+            let (bx0, by0, bx1, by1) = plan_b.level_region(0);
+            if ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn glass_blur_needs_refresh(
+    scroll_active: bool,
+    has_valid_cache: bool,
+    ops_match_cache: bool,
+    ops_have_overlap: bool,
+    last_blur_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !scroll_active || !has_valid_cache || !ops_match_cache || ops_have_overlap {
+        return true;
+    }
+    last_blur_at.is_none_or(|t| now.saturating_duration_since(t) >= GLASS_SCROLL_BLUR_INTERVAL)
 }
 
 struct KawarpRt {
@@ -624,6 +699,8 @@ struct GlassPyramid {
     copy_tex: ID3D11Texture2D,
     copy_srv: ID3D11ShaderResourceView,
     levels: [GlassLevel; GLASS_LEVELS],
+    last_blur_at: Option<Instant>,
+    cached_ops: Vec<GlassOpSignature>,
 }
 
 pub(crate) fn kawarp_rt_dims(width: u32, height: u32) -> (u32, u32) {
@@ -985,6 +1062,8 @@ pub struct D3d11Renderer {
     height: u32,
     hidden: bool,
     swapchain_shrunk: bool,
+    scroll_active: bool,
+    prev_scroll_active: bool,
     last_frame_had_kawarp: bool,
     last_screen_size_pts: Option<[f32; 2]>,
     adapter_name: String,
@@ -1020,6 +1099,7 @@ pub struct D3d11Renderer {
     index_capacity: usize,
 
     textures: HashMap<egui::TextureId, D3d11Texture>,
+    mutable_texture_ids: HashSet<egui::TextureId>,
     scratch_vertices: Vec<GpuVertex>,
     scratch_indices: Vec<u32>,
     scratch_ops: Vec<RenderOp>,
@@ -1225,6 +1305,8 @@ impl D3d11Renderer {
                 height: init_h,
                 hidden: false,
                 swapchain_shrunk: false,
+                scroll_active: false,
+                prev_scroll_active: false,
                 last_frame_had_kawarp: false,
                 last_screen_size_pts: None,
                 adapter_name,
@@ -1257,6 +1339,7 @@ impl D3d11Renderer {
                 index_buffer: None,
                 index_capacity: 0,
                 textures: HashMap::new(),
+                mutable_texture_ids: HashSet::new(),
                 scratch_vertices: Vec::with_capacity(4096),
                 scratch_indices: Vec::with_capacity(8192),
                 scratch_ops: Vec::with_capacity(128),
@@ -1286,6 +1369,12 @@ impl D3d11Renderer {
         }
     }
 
+    /// Marks whether `PaceMode::Scroll` is active so Dual Kawase glass blur can refresh at ~36 FPS
+    /// (`>= 27 ms`) while egui 2D scrolling renders at full native 144 Hz.
+    pub fn set_scroll_active(&mut self, active: bool) {
+        self.scroll_active = active;
+    }
+
     pub fn is_hidden(&self) -> bool {
         self.hidden
     }
@@ -1298,6 +1387,8 @@ impl D3d11Renderer {
         }
         self.hidden = hidden;
         if hidden {
+            self.scroll_active = false;
+            self.prev_scroll_active = false;
             self.last_frame_had_kawarp = false;
             self.last_screen_size_pts = None;
             self.glass_pyramid = None;
@@ -1414,6 +1505,7 @@ impl D3d11Renderer {
         }
         for id in &textures_delta.free {
             self.textures.remove(id);
+            self.mutable_texture_ids.remove(id);
         }
         Ok(())
     }
@@ -1446,6 +1538,7 @@ impl D3d11Renderer {
             self.last_frame_had_kawarp = false;
             for id in &textures_delta.free {
                 self.textures.remove(id);
+                self.mutable_texture_ids.remove(id);
             }
             return Ok(());
         }
@@ -1557,6 +1650,34 @@ impl D3d11Renderer {
                 if kawarp_is_full_window_opaque(req, *scissor, ppp, [self.width, self.height])
                     && self.textures.contains_key(&req.tex_a)
                     && self.textures.contains_key(&req.tex_b)
+        );
+
+        let scroll_just_settled = self.prev_scroll_active && !self.scroll_active;
+        let now_frame = Instant::now();
+        let mut glass_sigs = Vec::new();
+        let mut glass_plans = Vec::new();
+        for op in &self.scratch_ops {
+            if let RenderOp::Glass { req, plan, .. } = op {
+                glass_sigs.push(GlassOpSignature::from_plan(plan, req.contained));
+                glass_plans.push(*plan);
+            }
+        }
+        let glass_overlap = glass_ops_have_level0_overlap(&glass_plans);
+        let (has_valid_glass_cache, ops_match_glass_cache, last_blur_at) =
+            if let Some(ref pyr) = self.glass_pyramid {
+                let valid = pyr.size == [self.width, self.height] && pyr.last_blur_at.is_some();
+                let same_ops = pyr.cached_ops == glass_sigs;
+                (valid, same_ops, pyr.last_blur_at)
+            } else {
+                (false, false, None)
+            };
+        let refresh_glass_blur = glass_blur_needs_refresh(
+            self.scroll_active,
+            has_valid_glass_cache,
+            ops_match_glass_cache,
+            glass_overlap,
+            last_blur_at,
+            now_frame,
         );
 
         let mut prof_draw_calls = 0u64;
@@ -1712,7 +1833,13 @@ impl D3d11Renderer {
                                         None
                                     }
                                 });
-                                let kawarp_res = self.render_kawarp(&bb_rtv, req, scissor, ppp)?;
+                                let kawarp_res = self.render_kawarp(
+                                    &bb_rtv,
+                                    req,
+                                    scissor,
+                                    ppp,
+                                    scroll_just_settled,
+                                )?;
                                 if let (Some(s_idx), Some(sp)) = (active_slot, span_idx) {
                                     if let Some(ref mut profiler) = self.gpu_profiler {
                                         let slot = &mut profiler.slots[s_idx];
@@ -1755,6 +1882,7 @@ impl D3d11Renderer {
                                         feather: req.feather,
                                         bright: 1.0,
                                     },
+                                    refresh_glass_blur,
                                 )?;
                                 if let (Some(s_idx), Some(sp)) = (active_slot, span_idx) {
                                     if let Some(ref mut profiler) = self.gpu_profiler {
@@ -1826,7 +1954,20 @@ impl D3d11Renderer {
 
         for id in &textures_delta.free {
             self.textures.remove(id);
+            self.mutable_texture_ids.remove(id);
         }
+        if !glass_sigs.is_empty() {
+            if let Some(ref mut pyr) = self.glass_pyramid {
+                if glass_overlap {
+                    pyr.last_blur_at = None;
+                    pyr.cached_ops.clear();
+                } else if refresh_glass_blur {
+                    pyr.last_blur_at = Some(now_frame);
+                    pyr.cached_ops = glass_sigs;
+                }
+            }
+        }
+        self.prev_scroll_active = self.scroll_active;
 
         Ok(())
     }
@@ -1917,6 +2058,8 @@ impl D3d11Renderer {
                 copy_tex,
                 copy_srv,
                 levels,
+                last_blur_at: None,
+                cached_ops: Vec::new(),
             });
         }
         Ok(())
@@ -1926,6 +2069,7 @@ impl D3d11Renderer {
         if self.kawarp_vs.is_some() && self.kawarp_ps.is_some() {
             return Ok(());
         }
+        let mem_before = bong::audio::read_process_memory_mb();
         // SAFETY: `self.device` is live and Kawarp DXBC blobs are compile-time verified.
         unsafe {
             if self.kawarp_vs.is_none() {
@@ -1941,6 +2085,16 @@ impl D3d11Renderer {
                 self.kawarp_ps = Some(ps.ok_or(D3d11Error::EmptySwapChain)?);
             }
         }
+        let mem_after = bong::audio::read_process_memory_mb();
+        tracing::info!(
+            "[RAM Checkpoint Kawarp] After ensure_kawarp_shaders(): PrivateWS={:.1} MB (delta={:+.1} MB), WS={:.1} MB (delta={:+.1} MB), Commit={:.1} MB (delta={:+.1} MB)",
+            mem_after.private_working_set_mb,
+            mem_after.private_working_set_mb - mem_before.private_working_set_mb,
+            mem_after.working_set_mb,
+            mem_after.working_set_mb - mem_before.working_set_mb,
+            mem_after.private_commit_mb,
+            mem_after.private_commit_mb - mem_before.private_commit_mb,
+        );
         Ok(())
     }
 
@@ -1975,6 +2129,7 @@ impl D3d11Renderer {
         req: KawarpRequest,
         scissor: RECT,
         ppp: f32,
+        scroll_just_settled: bool,
     ) -> Result<Option<bool>, D3d11Error> {
         if !req.rect.is_finite() {
             return Ok(None);
@@ -2013,7 +2168,13 @@ impl D3d11Renderer {
                 return Ok(None);
             };
             (
-                kawarp_needs_redraw(krt.last_rendered_at, krt.cached.as_ref(), &next_cache, now),
+                kawarp_needs_redraw_with_settle(
+                    krt.last_rendered_at,
+                    krt.cached.as_ref(),
+                    &next_cache,
+                    now,
+                    scroll_just_settled,
+                ),
                 krt.rtv.clone(),
                 krt.srv.clone(),
             )
@@ -2191,6 +2352,7 @@ impl D3d11Renderer {
         scissor: RECT,
         ppp: f32,
         edges: KawaseEdges,
+        refresh_blur: bool,
     ) -> Result<(), D3d11Error> {
         let copy_w = (plan.x1 - plan.x0).max(1) as u32;
         let copy_h = (plan.y1 - plan.y0).max(1) as u32;
@@ -2204,28 +2366,6 @@ impl D3d11Renderer {
         let sh = self.height as i32;
 
         unsafe {
-            // Unbind swapchain `back_buffer` RTV before copying only the snapped, padded panel sub-rect to (0, 0).
-            self.context.PSSetShaderResources(0, Some(&[None]));
-            self.context.OMSetRenderTargets(None, None);
-            let copy_box = D3D11_BOX {
-                left: plan.x0 as u32,
-                top: plan.y0 as u32,
-                front: 0,
-                right: plan.x1 as u32,
-                bottom: plan.y1 as u32,
-                back: 1,
-            };
-            self.context.CopySubresourceRegion(
-                &pyr.copy_tex,
-                0,
-                0,
-                0,
-                0,
-                back_buffer,
-                0,
-                Some(&copy_box),
-            );
-
             self.context.IASetInputLayout(None);
             self.context
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -2234,69 +2374,94 @@ impl D3d11Renderer {
                 .PSSetSamplers(0, Some(&[Some(self.linear_sampler.clone())]));
             let pass_cb_opt = [Some(self.pass_cb.clone())];
             self.context.PSSetConstantBuffers(0, Some(&pass_cb_opt));
-            self.context
-                .OMSetBlendState(&self.opaque_blend_state, None, u32::MAX);
-            self.context.RSSetState(&self.no_scissor_rast);
 
-            let (a0, b0, c0, d0) = plan.level_region(0);
-            let (u_src, u_lim) = plan.copy_tex_src_and_lim(copy_size, edges.contained);
-            self.context.PSSetShader(&self.glass_blit_ps, None);
-            self.run_glass_pass(
-                &pyr.copy_srv,
-                &pyr.levels[0].rtv,
-                a0,
-                b0,
-                c0 - a0,
-                d0 - b0,
-                &GlassPassConstants {
-                    u_src,
-                    u_lim,
-                    u_step: [0.0, 0.0],
-                    _pad: [0.0, 0.0],
-                },
-            )?;
+            if refresh_blur {
+                // Unbind swapchain `back_buffer` RTV before copying only the snapped, padded panel sub-rect to (0, 0).
+                self.context.PSSetShaderResources(0, Some(&[None]));
+                self.context.OMSetRenderTargets(None, None);
+                let copy_box = D3D11_BOX {
+                    left: plan.x0 as u32,
+                    top: plan.y0 as u32,
+                    front: 0,
+                    right: plan.x1 as u32,
+                    bottom: plan.y1 as u32,
+                    back: 1,
+                };
+                self.context.CopySubresourceRegion(
+                    &pyr.copy_tex,
+                    0,
+                    0,
+                    0,
+                    0,
+                    back_buffer,
+                    0,
+                    Some(&copy_box),
+                );
 
-            // 2. GLASS_DOWN for i in 1..n: 5-tap (center * 4 + 4 diagonals) / 8.
-            if plan.n > 1 {
-                self.context.PSSetShader(&self.glass_down_ps, None);
-                for i in 1..plan.n {
-                    let (a, b, c, d) = plan.level_region(i);
-                    let (w, h) = KawasePlan::tex_size(sw, sh, i - 1);
-                    self.run_glass_pass(
-                        &pyr.levels[i - 1].srv,
-                        &pyr.levels[i].rtv,
-                        a,
-                        b,
-                        c - a,
-                        d - b,
-                        &GlassPassConstants {
-                            u_src: plan.src_box(i - 1),
-                            u_lim: plan.u_lim(i - 1, edges.contained),
-                            u_step: [plan.offset / w, plan.offset / h],
-                            _pad: [0.0, 0.0],
-                        },
-                    )?;
-                }
+                self.context
+                    .OMSetBlendState(&self.opaque_blend_state, None, u32::MAX);
+                self.context.RSSetState(&self.no_scissor_rast);
 
-                // 3. GLASS_UP for i in (0..n-1).rev(): 8-tap Dual Kawase tent / 12.
-                self.context.PSSetShader(&self.glass_up_ps, None);
-                for i in (0..plan.n - 1).rev() {
-                    let (a, b, c, d) = plan.level_region(i);
-                    let (w, h) = KawasePlan::tex_size(sw, sh, i + 1);
-                    self.run_glass_pass(
-                        &pyr.levels[i + 1].srv,
-                        &pyr.levels[i].rtv,
-                        a,
-                        b,
-                        c - a,
-                        d - b,
-                        &GlassPassConstants {
-                            u_src: plan.src_box(i + 1),
-                            u_lim: plan.u_lim(i + 1, edges.contained),
-                            u_step: [plan.offset * 0.5 / w, plan.offset * 0.5 / h],
-                            _pad: [0.0, 0.0],
-                        },
-                    )?;
+                let (a0, b0, c0, d0) = plan.level_region(0);
+                let (u_src, u_lim) = plan.copy_tex_src_and_lim(copy_size, edges.contained);
+                self.context.PSSetShader(&self.glass_blit_ps, None);
+                self.run_glass_pass(
+                    &pyr.copy_srv,
+                    &pyr.levels[0].rtv,
+                    a0,
+                    b0,
+                    c0 - a0,
+                    d0 - b0,
+                    &GlassPassConstants {
+                        u_src,
+                        u_lim,
+                        u_step: [0.0, 0.0],
+                        _pad: [0.0, 0.0],
+                    },
+                )?;
+
+                // 2. GLASS_DOWN for i in 1..n: 5-tap (center * 4 + 4 diagonals) / 8.
+                if plan.n > 1 {
+                    self.context.PSSetShader(&self.glass_down_ps, None);
+                    for i in 1..plan.n {
+                        let (a, b, c, d) = plan.level_region(i);
+                        let (w, h) = KawasePlan::tex_size(sw, sh, i - 1);
+                        self.run_glass_pass(
+                            &pyr.levels[i - 1].srv,
+                            &pyr.levels[i].rtv,
+                            a,
+                            b,
+                            c - a,
+                            d - b,
+                            &GlassPassConstants {
+                                u_src: plan.src_box(i - 1),
+                                u_lim: plan.u_lim(i - 1, edges.contained),
+                                u_step: [plan.offset / w, plan.offset / h],
+                                _pad: [0.0, 0.0],
+                            },
+                        )?;
+                    }
+
+                    // 3. GLASS_UP for i in (0..n-1).rev(): 8-tap Dual Kawase tent / 12.
+                    self.context.PSSetShader(&self.glass_up_ps, None);
+                    for i in (0..plan.n - 1).rev() {
+                        let (a, b, c, d) = plan.level_region(i);
+                        let (w, h) = KawasePlan::tex_size(sw, sh, i + 1);
+                        self.run_glass_pass(
+                            &pyr.levels[i + 1].srv,
+                            &pyr.levels[i].rtv,
+                            a,
+                            b,
+                            c - a,
+                            d - b,
+                            &GlassPassConstants {
+                                u_src: plan.src_box(i + 1),
+                                u_lim: plan.u_lim(i + 1, edges.contained),
+                                u_step: [plan.offset * 0.5 / w, plan.offset * 0.5 / h],
+                                _pad: [0.0, 0.0],
+                            },
+                        )?;
+                    }
                 }
             }
 
@@ -2441,11 +2606,11 @@ impl D3d11Renderer {
         let row_pitch = width_u32 * 4;
 
         if let Some([x, y]) = delta.pos {
+            self.mutable_texture_ids.insert(id);
             if let Some(existing) = self.textures.get_mut(&id) {
                 let x_u32 = x as u32;
                 let y_u32 = y as u32;
-                if existing.mutable
-                    && x_u32 + width_u32 <= existing.width
+                if x_u32 + width_u32 <= existing.width
                     && y_u32 + height_u32 <= existing.height
                 {
                     let dst_box = D3D11_BOX {
@@ -2456,27 +2621,97 @@ impl D3d11Renderer {
                         bottom: y_u32 + height_u32,
                         back: 1,
                     };
-                    // SAFETY: Subresource update box stays strictly within existing mutable texture bounds.
+                    if existing.mutable {
+                        // SAFETY: Subresource update box stays strictly within existing mutable texture bounds.
+                        unsafe {
+                            self.context.UpdateSubresource(
+                                &existing.texture,
+                                0,
+                                Some(&dst_box),
+                                self.scratch_rgba.as_ptr().cast(),
+                                row_pitch,
+                                0,
+                            );
+                        }
+                        existing.nearest = nearest;
+                        return Ok(());
+                    }
+
+                    // Partial delta arrived for a previously IMMUTABLE texture (e.g., IconAtlas):
+                    // promote it once to a 1-mip D3D11_USAGE_DEFAULT SRV-only texture preserving
+                    // mip 0 contents via GPU CopySubresourceRegion before applying the patch.
+                    let promo_desc = D3D11_TEXTURE2D_DESC {
+                        Width: existing.width,
+                        Height: existing.height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                        CPUAccessFlags: 0,
+                        MiscFlags: 0,
+                    };
+                    let mut promo_tex: Option<ID3D11Texture2D> = None;
+                    let mut promo_srv: Option<ID3D11ShaderResourceView> = None;
+                    // SAFETY: Promotes existing texture mip 0 to D3D11_USAGE_DEFAULT with identical dimensions and format.
                     unsafe {
-                        self.context.UpdateSubresource(
+                        self.device
+                            .CreateTexture2D(&promo_desc, None, Some(&mut promo_tex))?;
+                        let promo_tex_obj = promo_tex.ok_or(D3d11Error::EmptySwapChain)?;
+                        self.context.CopySubresourceRegion(
+                            &promo_tex_obj,
+                            0,
+                            0,
+                            0,
+                            0,
                             &existing.texture,
+                            0,
+                            None,
+                        );
+                        self.context.UpdateSubresource(
+                            &promo_tex_obj,
                             0,
                             Some(&dst_box),
                             self.scratch_rgba.as_ptr().cast(),
                             row_pitch,
                             0,
                         );
+                        let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Texture2D: D3D11_TEX2D_SRV {
+                                    MostDetailedMip: 0,
+                                    MipLevels: 1,
+                                },
+                            },
+                        };
+                        self.device.CreateShaderResourceView(
+                            &promo_tex_obj,
+                            Some(&srv_desc),
+                            Some(&mut promo_srv),
+                        )?;
+                        let promo_srv_obj = promo_srv.ok_or(D3d11Error::EmptySwapChain)?;
+                        existing.texture = promo_tex_obj;
+                        existing.srv = promo_srv_obj;
+                        existing.mutable = true;
+                        existing.nearest = nearest;
                     }
-                    existing.nearest = nearest;
                     return Ok(());
                 }
             }
         }
 
         let is_font = matches!(delta.image, egui::ImageData::Font(_));
-        let gen_mips = should_generate_mipmaps(delta, width_u32, height_u32, nearest);
+        let previously_mutable = self.mutable_texture_ids.contains(&id);
+        let gen_mips =
+            !previously_mutable && should_generate_mipmaps(delta, width_u32, height_u32, nearest);
         let mip_levels = if gen_mips { 2 } else { 1 };
-        let mutable = is_font || delta.pos.is_some();
+        let mutable = is_font || delta.pos.is_some() || mip_levels == 1 || previously_mutable;
         let tex_desc = D3D11_TEXTURE2D_DESC {
             Width: width_u32,
             Height: height_u32,
@@ -3530,7 +3765,7 @@ mod tests {
                 .context
                 .ClearRenderTargetView(&rtv, &[1.0, 0.0, 1.0, 1.0]);
             renderer
-                .render_kawarp(&rtv, mk_req(64.0, 64.0, 0.999), full_scissor(64, 64), 1.0)
+                .render_kawarp(&rtv, mk_req(64.0, 64.0, 0.999), full_scissor(64, 64), 1.0, false)
                 .expect("render opaque kawarp");
             assert!(
                 renderer.kawarp_vs.is_some() && renderer.kawarp_ps.is_some(),
@@ -3556,7 +3791,7 @@ mod tests {
                 .context
                 .ClearRenderTargetView(&rtv, &[0.0, 1.0, 0.0, 1.0]);
             renderer
-                .render_kawarp(&rtv, cached_req, full_scissor(64, 64), 1.0)
+                .render_kawarp(&rtv, cached_req, full_scissor(64, 64), 1.0, false)
                 .expect("render cached kawarp blit");
             assert_eq!(
                 renderer.kawarp_rt.as_ref().and_then(|rt| rt.last_rendered_at),
@@ -3574,7 +3809,7 @@ mod tests {
                 .context
                 .ClearRenderTargetView(&rtv, &[0.0, 0.0, 128.0 / 255.0, 1.0]);
             renderer
-                .render_kawarp(&rtv, mk_req(64.0, 64.0, 0.5), full_scissor(64, 64), 1.0)
+                .render_kawarp(&rtv, mk_req(64.0, 64.0, 0.5), full_scissor(64, 64), 1.0, false)
                 .expect("render translucent kawarp");
             let bb = renderer.back_buffer.as_ref().expect("back_buffer");
             let blend_px = read_tex_px(&renderer, bb, 32, 32);
@@ -4038,5 +4273,244 @@ mod tests {
             drop(renderer);
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn icon_atlas_partial_update_subresource_preserves_existing_pixels_on_default_srv_texture() {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+        use windows::core::w;
+
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("bong_d3d11_icon_atlas_partial_test"),
+                WS_POPUP,
+                0,
+                0,
+                320,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("hidden test HWND");
+            let mut renderer =
+                D3d11Renderer::new(hwnd.0 as isize, 320, 240).expect("D3D11 renderer");
+
+            let read_pixel = |renderer: &D3d11Renderer, id: egui::TextureId, px: usize, py: usize| {
+                let tex = &renderer.textures[&id].texture;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut desc);
+                let staging_desc = D3D11_TEXTURE2D_DESC {
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                    MipLevels: 1,
+                    ..desc
+                };
+                let mut staging: Option<ID3D11Texture2D> = None;
+                renderer
+                    .device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                    .expect("staging texture");
+                let staging = staging.expect("staging instance");
+                renderer
+                    .context
+                    .CopySubresourceRegion(&staging, 0, 0, 0, 0, tex, 0, None);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                renderer
+                    .context
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .expect("map staging");
+                let row_ptr = (mapped.pData as *const u8).add(py * mapped.RowPitch as usize);
+                let off = px * 4;
+                let rgba = [*row_ptr.add(off), *row_ptr.add(off + 1), *row_ptr.add(off + 2), *row_ptr.add(off + 3)];
+                renderer.context.Unmap(&staging, 0);
+                rgba
+            };
+
+            // 1. Font texture and 1-mip Color texture use D3D11_USAGE_DEFAULT + SRV-only.
+            let font_id = egui::TextureId::Managed(0);
+            let mut font_img = egui::FontImage::new([64, 64]);
+            font_img.pixels.fill(1.0);
+            let mut font_delta = egui::TexturesDelta::default();
+            font_delta.set.push((
+                font_id,
+                egui::epaint::ImageDelta::full(font_img, egui::TextureOptions::LINEAR),
+            ));
+            renderer
+                .apply_textures_delta(&font_delta)
+                .expect("upload font");
+            let mut font_desc = D3D11_TEXTURE2D_DESC::default();
+            renderer.textures[&font_id].texture.GetDesc(&mut font_desc);
+            assert_eq!(font_desc.Usage, D3D11_USAGE_DEFAULT);
+            assert_eq!(font_desc.MipLevels, 1);
+            assert_eq!(font_desc.BindFlags, D3D11_BIND_SHADER_RESOURCE.0 as u32);
+            assert_eq!(font_desc.MiscFlags, 0);
+
+            // 2. IconAtlas uploads full 256x256 with icon #1 at [1, 1], then lazily set_partial icon #2 at [30, 1] and #3 at [60, 1].
+            let atlas_id = egui::TextureId::Managed(7);
+            let mut full_atlas = egui::ColorImage::new([256, 256], egui::Color32::TRANSPARENT);
+            for y in 1..27 {
+                for x in 1..27 {
+                    full_atlas.pixels[y * 256 + x] =
+                        egui::Color32::from_rgba_premultiplied(240, 80, 40, 255);
+                }
+            }
+            let mut d1 = egui::TexturesDelta::default();
+            d1.set.push((
+                atlas_id,
+                egui::epaint::ImageDelta::full(full_atlas, egui::TextureOptions::LINEAR),
+            ));
+            renderer.apply_textures_delta(&d1).expect("upload initial atlas");
+
+            let patch2 = egui::ColorImage::new(
+                [26, 26],
+                egui::Color32::from_rgba_premultiplied(40, 200, 120, 255),
+            );
+            let mut d2 = egui::TexturesDelta::default();
+            d2.set.push((
+                atlas_id,
+                egui::epaint::ImageDelta::partial([30, 1], patch2, egui::TextureOptions::LINEAR),
+            ));
+            renderer
+                .apply_textures_delta(&d2)
+                .expect("first partial update promotes to DEFAULT and preserves icon #1");
+
+            let mut atlas_desc = D3D11_TEXTURE2D_DESC::default();
+            renderer.textures[&atlas_id].texture.GetDesc(&mut atlas_desc);
+            assert_eq!((atlas_desc.Width, atlas_desc.Height), (256, 256));
+            assert_eq!(atlas_desc.Usage, D3D11_USAGE_DEFAULT);
+            assert_eq!(atlas_desc.MipLevels, 1);
+            assert_eq!(atlas_desc.BindFlags, D3D11_BIND_SHADER_RESOURCE.0 as u32);
+            assert_eq!(atlas_desc.MiscFlags, 0);
+
+            let patch3 = egui::ColorImage::new(
+                [26, 26],
+                egui::Color32::from_rgba_premultiplied(80, 140, 250, 255),
+            );
+            let mut d3 = egui::TexturesDelta::default();
+            d3.set.push((
+                atlas_id,
+                egui::epaint::ImageDelta::partial([60, 1], patch3, egui::TextureOptions::LINEAR),
+            ));
+            renderer
+                .apply_textures_delta(&d3)
+                .expect("second partial update via UpdateSubresource");
+
+            assert_eq!(read_pixel(&renderer, atlas_id, 10, 10), [240, 80, 40, 255]);
+            assert_eq!(read_pixel(&renderer, atlas_id, 40, 10), [40, 200, 120, 255]);
+            assert_eq!(read_pixel(&renderer, atlas_id, 70, 10), [80, 140, 250, 255]);
+
+            drop(renderer);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn scroll_blur_cache_throttles_during_scroll_and_refreshes_on_settle_or_panel_change() {
+        let t0 = Instant::now();
+        assert_eq!(GLASS_SCROLL_BLUR_INTERVAL, Duration::from_millis(27));
+
+        // During active scroll with matching valid non-overlapping cache: throttled until >= 27 ms.
+        assert!(!glass_blur_needs_refresh(
+            true,
+            true,
+            true,
+            false,
+            Some(t0),
+            t0 + Duration::from_millis(7),
+        ));
+        assert!(!glass_blur_needs_refresh(
+            true,
+            true,
+            true,
+            false,
+            Some(t0),
+            t0 + Duration::from_millis(26),
+        ));
+        assert!(glass_blur_needs_refresh(
+            true,
+            true,
+            true,
+            false,
+            Some(t0),
+            t0 + GLASS_SCROLL_BLUR_INTERVAL,
+        ));
+
+        // Scroll settles, cache invalidated (resize), or panel rects changed -> immediate refresh.
+        assert!(glass_blur_needs_refresh(
+            false,
+            true,
+            true,
+            false,
+            Some(t0),
+            t0 + Duration::from_millis(1),
+        ));
+        assert!(glass_blur_needs_refresh(
+            true,
+            false,
+            true,
+            false,
+            Some(t0),
+            t0 + Duration::from_millis(1),
+        ));
+        assert!(glass_blur_needs_refresh(
+            true,
+            true,
+            false,
+            false,
+            Some(t0),
+            t0 + Duration::from_millis(1),
+        ));
+        assert!(glass_blur_needs_refresh(
+            true,
+            true,
+            true,
+            true,
+            Some(t0),
+            t0 + Duration::from_millis(1),
+        ));
+
+        // Kawarp refreshes immediately on scroll settle if time/scale advanced since last draw.
+        let base = KawarpCacheState {
+            tex_a: egui::TextureId::Managed(1),
+            tex_b: egui::TextureId::Managed(2),
+            pass_w: 480,
+            pass_h: 270,
+            blend: 1.0,
+            intensity: 0.45,
+            saturation: 1.3,
+            dim: 0.72,
+            contrast: 1.05,
+            rotate: 0.1,
+            alpha: 1.0,
+            time: 10.0,
+            scale: 1.0,
+        };
+        let mut moved = base;
+        moved.time += 0.02;
+        assert!(!kawarp_needs_redraw_with_settle(
+            Some(t0),
+            Some(&base),
+            &moved,
+            t0 + Duration::from_millis(10),
+            false,
+        ));
+        assert!(kawarp_needs_redraw_with_settle(
+            Some(t0),
+            Some(&base),
+            &moved,
+            t0 + Duration::from_millis(10),
+            true,
+        ));
     }
 }

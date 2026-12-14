@@ -30,6 +30,52 @@ impl Rect {
     pub const fn is_empty(self) -> bool {
         self.left >= self.right || self.top >= self.bottom
     }
+
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        let r = Self::new(
+            self.left.max(other.left),
+            self.top.max(other.top),
+            self.right.min(other.right),
+            self.bottom.min(other.bottom),
+        );
+        (!r.is_empty()).then_some(r)
+    }
+}
+
+/// Clips `target` against active monitor rectangles so off-screen overhangs or Win11
+/// resize borders outside display bounds never create false uncovered slivers.
+pub fn clip_rect_to_monitors(target: Rect, monitors: &[Rect]) -> Vec<Rect> {
+    if target.is_empty() {
+        return Vec::new();
+    }
+    if monitors.is_empty() {
+        return vec![target];
+    }
+    monitors
+        .iter()
+        .filter_map(|&m| target.intersect(m))
+        .collect()
+}
+
+/// Evaluates `DWMWA_CLOAKED` bitmask (`DWM_CLOAKED_APP | DWM_CLOAKED_SHELL | DWM_CLOAKED_INHERITED`).
+pub const fn is_dwm_cloaked_flags(cloaked: u32) -> bool {
+    cloaked != 0
+}
+
+/// Evaluates `GetLayeredWindowAttributes` opacity (`LWA_COLORKEY` = 0x1, `LWA_ALPHA` = 0x2).
+pub const fn is_layered_attrs_opaque(ok: bool, flags: u32, alpha: u8) -> bool {
+    const LWA_COLORKEY_BITS: u32 = 0x1;
+    const LWA_ALPHA_BITS: u32 = 0x2;
+    if !ok {
+        return false;
+    }
+    if (flags & LWA_COLORKEY_BITS) != 0 {
+        return false;
+    }
+    if (flags & LWA_ALPHA_BITS) != 0 && alpha < 255 {
+        return false;
+    }
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,13 +142,16 @@ fn subtract_rect(uncovered: &mut Vec<Rect>, cover: Rect) -> bool {
     true
 }
 
-/// Exact 2D coverage test: returns `true` iff the union of `coverers` covers 100% of `target`.
+/// Exact 2D coverage test: returns `true` iff `coverers` cover 100% of `target` clipped to `monitors`.
 #[cfg(test)]
-pub fn is_fully_covered(target: Rect, coverers: &[Rect]) -> bool {
+pub fn is_fully_covered_on_monitors(target: Rect, monitors: &[Rect], coverers: &[Rect]) -> bool {
     if target.is_empty() {
         return false;
     }
-    let mut uncovered = vec![target];
+    let mut uncovered = clip_rect_to_monitors(target, monitors);
+    if uncovered.is_empty() {
+        return !monitors.is_empty();
+    }
     for &cover in coverers {
         if !subtract_rect(&mut uncovered, cover) {
             return false;
@@ -112,6 +161,12 @@ pub fn is_fully_covered(target: Rect, coverers: &[Rect]) -> bool {
         }
     }
     uncovered.is_empty()
+}
+
+/// Exact 2D coverage test: returns `true` iff the union of `coverers` covers 100% of `target`.
+#[cfg(test)]
+pub fn is_fully_covered(target: Rect, coverers: &[Rect]) -> bool {
+    is_fully_covered_on_monitors(target, &[], coverers)
 }
 
 /// Polls Windows Z-order occlusion at `POLL_INTERVAL` ONLY while unfocused and not minimized.
@@ -168,15 +223,62 @@ impl Watcher {
 pub fn is_hwnd_occluded(hwnd_raw: isize) -> bool {
     use core::ffi::c_void;
     use std::mem::size_of;
-    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
     use windows::Win32::Graphics::Dwm::{
         DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetLayeredWindowAttributes, GetWindow,
-        GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, LWA_ALPHA, LWA_COLORKEY,
-        WS_CHILD, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, WS_CHILD, WS_EX_LAYERED,
+        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumDisplayMonitors(
+            hdc: *mut c_void,
+            lprc_clip: *const RECT,
+            lpfn_enum: unsafe extern "system" fn(
+                hmonitor: *mut c_void,
+                hdc_monitor: *mut c_void,
+                lprc_monitor: *mut RECT,
+                dw_data: LPARAM,
+            ) -> BOOL,
+            dw_data: LPARAM,
+        ) -> BOOL;
+    }
+
+    unsafe extern "system" fn collect_monitor_rect(
+        _hmonitor: *mut c_void,
+        _hdc_monitor: *mut c_void,
+        lprc_monitor: *mut RECT,
+        dw_data: LPARAM,
+    ) -> BOOL {
+        if !lprc_monitor.is_null() && dw_data.0 != 0 {
+            let rects = &mut *(dw_data.0 as *mut Vec<Rect>);
+            let r = *lprc_monitor;
+            let rect = Rect::new(r.left, r.top, r.right, r.bottom);
+            if !rect.is_empty() {
+                rects.push(rect);
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe fn active_monitor_rects() -> Vec<Rect> {
+        let mut rects = Vec::with_capacity(4);
+        let ok = EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            collect_monitor_rect,
+            LPARAM((&raw mut rects) as isize),
+        );
+        if ok.as_bool() {
+            rects
+        } else {
+            Vec::new()
+        }
+    }
 
     unsafe fn is_cloaked(hwnd: HWND) -> bool {
         let mut cloaked: u32 = 0;
@@ -187,7 +289,7 @@ pub fn is_hwnd_occluded(hwnd_raw: isize) -> bool {
             size_of::<u32>() as u32,
         )
         .is_ok()
-            && cloaked != 0
+            && is_dwm_cloaked_flags(cloaked)
     }
 
     unsafe fn visible_rect(hwnd: HWND) -> Option<Rect> {
@@ -210,21 +312,13 @@ pub fn is_hwnd_occluded(hwnd_raw: isize) -> bool {
     unsafe fn is_layered_opaque(hwnd: HWND) -> bool {
         let mut alpha: u8 = 0;
         let mut flags = windows::Win32::UI::WindowsAndMessaging::LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-        if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_err() {
-            // UpdateLayeredWindow (per-pixel alpha) -> conservatively treat as non-opaque.
-            return false;
-        }
-        if (flags.0 & LWA_COLORKEY.0) != 0 {
-            return false;
-        }
-        if (flags.0 & LWA_ALPHA.0) != 0 && alpha < 255 {
-            return false;
-        }
-        true
+        let ok =
+            GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok();
+        is_layered_attrs_opaque(ok, flags.0, alpha)
     }
 
     let hwnd = HWND(hwnd_raw as *mut c_void);
-    // SAFETY: Win32 window inspection calls operate on OS handles and stack-allocated structs.
+    // SAFETY: Win32 window/monitor inspection calls operate on OS handles and stack-allocated structs.
     unsafe {
         // Window on another Windows 10/11 Virtual Desktop is DWM-cloaked (`DWM_CLOAKED_SHELL`).
         if is_cloaked(hwnd) {
@@ -233,8 +327,12 @@ pub fn is_hwnd_occluded(hwnd_raw: isize) -> bool {
         let Some(target) = visible_rect(hwnd) else {
             return false;
         };
-
-        let mut uncovered = vec![target];
+        let monitors = active_monitor_rects();
+        let mut uncovered = clip_rect_to_monitors(target, &monitors);
+        if uncovered.is_empty() {
+            // Completely off-screen across all active monitors -> occluded.
+            return !monitors.is_empty();
+        }
         let mut cur = GetWindow(hwnd, GW_HWNDPREV).ok();
         let mut steps = 0usize;
         while let Some(w) = cur {
@@ -389,5 +487,49 @@ mod tests {
         assert!(!watcher.sync(false, t0 + Duration::from_secs(2), || { checks += 1; true }));
         assert_eq!(checks, 2);
         assert_eq!(watcher.next_deadline(), None);
+    }
+
+    #[test]
+    fn extended_frame_bounds_and_multimonitor_clipping_handle_win11_overhangs() {
+        let mon_primary = Rect::new(0, 0, 1920, 1080);
+        let mon_secondary = Rect::new(1920, 0, 3840, 1080);
+
+        // Win11 maximized/snapped window with 7px overhang off the left/bottom of monitor 1:
+        // once clipped to active monitor bounds, a maximized Edge window on mon_primary covers 100%.
+        let target_with_overhang = Rect::new(-7, 0, 1280, 1087);
+        assert!(is_fully_covered_on_monitors(
+            target_with_overhang,
+            &[mon_primary],
+            &[Rect::new(0, 0, 1920, 1080)],
+        ));
+
+        // Window spanning across two monitors is NOT occluded if only monitor 1 is covered.
+        let spanning = Rect::new(1600, 100, 2200, 700);
+        assert!(!is_fully_covered_on_monitors(
+            spanning,
+            &[mon_primary, mon_secondary],
+            &[mon_primary],
+        ));
+        // Covering both monitor halves -> occluded.
+        assert!(is_fully_covered_on_monitors(
+            spanning,
+            &[mon_primary, mon_secondary],
+            &[mon_primary, mon_secondary],
+        ));
+
+        // Completely off-screen window across active monitors -> occluded.
+        assert!(is_fully_covered_on_monitors(
+            Rect::new(-2000, 0, -1000, 600),
+            &[mon_primary],
+            &[],
+        ));
+
+        // DWM cloak & layered attribute helpers.
+        assert!(is_dwm_cloaked_flags(0x2)); // DWM_CLOAKED_SHELL
+        assert!(!is_dwm_cloaked_flags(0));
+        assert!(is_layered_attrs_opaque(true, 0x2, 255));
+        assert!(!is_layered_attrs_opaque(true, 0x2, 200));
+        assert!(!is_layered_attrs_opaque(true, 0x1, 255));
+        assert!(!is_layered_attrs_opaque(false, 0, 255));
     }
 }

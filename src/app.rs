@@ -99,6 +99,7 @@ enum SearchOutcome {
         gen_id: u64,
         seed_id: u64,
         tracks: Vec<Track>,
+        first_page_raw: Vec<Track>,
     },
     AutoVibeError {
         gen_id: u64,
@@ -410,7 +411,7 @@ impl BongApp {
     }
 
     pub fn has_active_scroll(&self) -> bool {
-        self.shell.has_active_scroll() || self.shell.has_active_animation()
+        self.shell.has_active_scroll()
     }
 
     pub fn is_shader_only_animating(&self) -> bool {
@@ -1075,7 +1076,10 @@ impl BongApp {
         let tx = self.search_tx.clone();
         let ctx_clone = ctx.clone();
         self.rt.spawn(async move {
-            match sc.fetch_related_tracks(seed_id, 15, &cancel).await {
+            match sc
+                .fetch_related_tracks(seed_id, bong::sc_api::AUTO_VIBE_RELATED_LIMIT, &cancel)
+                .await
+            {
                 Ok(tracks) if !cancel.is_cancelled() => {
                     let _ = tx.send(SearchOutcome::NowPlayingRelated { seed_id, tracks });
                     ctx_clone.request_repaint();
@@ -1163,16 +1167,52 @@ impl BongApp {
         self.auto_vibe_loading = true;
         self.auto_vibe_play_on_arrival = play_on_arrival;
 
+        let snap = self.engine.snapshot();
+        let existing_ids: HashSet<u64> = snap
+            .queue
+            .iter()
+            .map(|t| t.id)
+            .chain(std::iter::once(seed_id))
+            .collect();
+        let recent_ids: HashSet<u64> = self.history.iter().take(50).map(|e| e.track_id).collect();
+        let existing_upcoming = snap
+            .queue_index
+            .map(|idx| snap.queue.len().saturating_sub(idx + 1))
+            .unwrap_or(0);
+        let fallback_seeds: Vec<u64> = snap
+            .queue
+            .iter()
+            .rev()
+            .map(|t| t.id)
+            .chain(self.history.iter().take(10).map(|e| e.track_id))
+            .filter(|&id| id != seed_id)
+            .collect();
+
         let sc = self.sc.clone();
         let tx = self.search_tx.clone();
         let ctx_clone = ctx.clone();
         self.rt.spawn(async move {
-            match sc.fetch_related_tracks(seed_id, 15, &cancel).await {
-                Ok(tracks) if !cancel.is_cancelled() => {
+            let cancel_req = cancel.clone();
+            let res = bong::sc_api::fetch_auto_vibe_backfill(
+                seed_id,
+                &existing_ids,
+                &recent_ids,
+                existing_upcoming,
+                &fallback_seeds,
+                move |s, limit| {
+                    let sc = sc.clone();
+                    let cancel_req = cancel_req.clone();
+                    async move { sc.fetch_related_tracks(s, limit, &cancel_req).await }
+                },
+            )
+            .await;
+            match res {
+                Ok((tracks, first_page_raw)) if !cancel.is_cancelled() => {
                     let _ = tx.send(SearchOutcome::AutoVibeRefill {
                         gen_id,
                         seed_id,
                         tracks,
+                        first_page_raw,
                     });
                     ctx_clone.request_repaint();
                 }
@@ -1351,8 +1391,9 @@ impl BongApp {
                     gen_id,
                     seed_id,
                     tracks,
+                    first_page_raw,
                 } => {
-                    self.insert_np_related_cache(seed_id, tracks.clone());
+                    self.insert_np_related_cache(seed_id, first_page_raw);
                     if gen_id != self.auto_vibe_req_gen {
                         continue;
                     }
@@ -1376,22 +1417,11 @@ impl BongApp {
                         .map(|t| t.id)
                         .chain(std::iter::once(seed_id))
                         .collect();
-                    let recent_ids: HashSet<u64> =
-                        self.history.iter().take(50).map(|e| e.track_id).collect();
-
-                    let mut seen = existing_ids.clone();
-                    let mut fresh_tracks: Vec<Track> = tracks
-                        .iter()
-                        .filter(|t| !recent_ids.contains(&t.id) && seen.insert(t.id))
-                        .cloned()
+                    let mut seen = existing_ids;
+                    let fresh_tracks: Vec<Track> = tracks
+                        .into_iter()
+                        .filter(|t| seen.insert(t.id))
                         .collect();
-                    if fresh_tracks.is_empty() {
-                        let mut fallback_seen = existing_ids;
-                        fresh_tracks = tracks
-                            .into_iter()
-                            .filter(|t| fallback_seen.insert(t.id))
-                            .collect();
-                    }
 
                     if fresh_tracks.is_empty() {
                         continue;
@@ -3646,6 +3676,7 @@ mod tests {
                 gen_id,
                 seed_id: seed.id,
                 tracks: vec![seed.clone(), rel_a.clone(), rel_b.clone()],
+                first_page_raw: Vec::new(),
             })
             .expect("send refill");
         app.poll_async_results();
@@ -3706,6 +3737,7 @@ mod tests {
                 gen_id: next_gen,
                 seed_id: rel_a.id,
                 tracks: vec![rel_c.clone()],
+                first_page_raw: Vec::new(),
             })
             .expect("send on-demand refill");
         app.poll_async_results();

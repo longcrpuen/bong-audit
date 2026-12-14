@@ -95,6 +95,7 @@ struct ShellRuntime {
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     wheel_glide: ui::wheel::Glide,
+    app_start: Instant,
     #[cfg(windows)]
     renderer: renderer::d3d11::D3d11Renderer,
     app: app::BongApp,
@@ -146,9 +147,6 @@ impl VisibilityGate {
     }
 }
 
-/// Wheel input / inertial glide runs at the largest integer VSync divisor at or below this
-/// (72 FPS on 144 Hz, 60 FPS on 120/60 Hz) so high-refresh iGPUs/DWM are never saturated.
-pub(crate) const SCROLL_TARGET_HZ: f64 = 72.0;
 /// Non-scroll UI animations (hover, `arrive::item`, fades) run at the largest integer VSync divisor
 /// of the monitor rate that stays at or below this (72 FPS on 144 Hz, 60 FPS on 60/120 Hz).
 pub(crate) const UI_TARGET_HZ: f64 = 72.0;
@@ -159,7 +157,7 @@ pub(crate) const SEEKBAR_TARGET_HZ: f64 = 4.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaceMode {
-    /// Wheel input / inertial glide: integer VSync divisor capped <= 72 Hz.
+    /// Wheel input / inertial glide: native monitor refresh rate (1:1 VSync, 144 Hz on 144 Hz).
     Scroll,
     /// Hover, arrive, scrollbar fade, Now Playing open/close.
     Ui,
@@ -242,7 +240,7 @@ impl DirectInputKind {
 enum InputRedraw {
     /// Bypass any remaining Seekbar/Shader/Ui gap and render immediately.
     Immediate,
-    /// Pace at the promoted mode (`Ui` or `Scroll`, <= 72 Hz).
+    /// Pace at the promoted mode (`Ui` <= 72 Hz or `Scroll` at native VSync).
     Paced,
 }
 
@@ -294,7 +292,7 @@ impl FramePacer {
     /// Effective frame rate for `mode` on a `monitor_hz` display.
     fn fps(monitor_hz: f64, mode: PaceMode) -> f64 {
         match mode {
-            PaceMode::Scroll => monitor_hz / Self::divisor(monitor_hz, SCROLL_TARGET_HZ),
+            PaceMode::Scroll => monitor_hz,
             PaceMode::Ui => monitor_hz / Self::divisor(monitor_hz, UI_TARGET_HZ),
             PaceMode::Shader => monitor_hz / Self::divisor(monitor_hz, SHADER_TARGET_HZ),
             PaceMode::Seekbar => SEEKBAR_TARGET_HZ,
@@ -763,6 +761,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             egui_ctx,
             egui_state,
             wheel_glide: ui::wheel::Glide::default(),
+            app_start: Instant::now(),
             #[cfg(windows)]
             renderer,
             app,
@@ -884,6 +883,16 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             return;
         };
 
+        if let WindowEvent::MouseWheel { phase, .. } = &event {
+            let egui_phase = match phase {
+                winit::event::TouchPhase::Started => egui::TouchPhase::Start,
+                winit::event::TouchPhase::Moved => egui::TouchPhase::Move,
+                winit::event::TouchPhase::Ended => egui::TouchPhase::End,
+                winit::event::TouchPhase::Cancelled => egui::TouchPhase::Cancel,
+            };
+            rt.wheel_glide.push_phase(egui_phase);
+        }
+
         let resp = rt.egui_state.on_window_event(&rt.window, &event);
         let mut need_paced_redraw =
             resp.repaint && !matches!(event, WindowEvent::RedrawRequested);
@@ -934,10 +943,18 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
 
                 self.trimmed_for_idle = false;
                 let mut raw_input = rt.egui_state.take_egui_input(&rt.window);
-                let glide_active = rt.wheel_glide.filter_with_mode(
+                rt.wheel_glide.smooth = rt.app.smooth_scroll();
+                let frame_time_secs = frame_start
+                    .saturating_duration_since(rt.app_start)
+                    .as_secs_f64();
+                let predicted_dt = (1.0 / self.pacer.monitor_hz.max(1.0) as f32).clamp(0.001, 0.05);
+                let viewport_h = (size.height as f32 / rt.window.scale_factor().max(0.5) as f32)
+                    .max(1.0);
+                let glide_active = rt.wheel_glide.filter(
                     &mut raw_input.events,
-                    frame_start,
-                    rt.app.smooth_scroll(),
+                    frame_time_secs,
+                    predicted_dt,
+                    viewport_h,
                 );
                 let is_maximized = rt.window.is_maximized();
                 let is_fullscreen = rt.window.fullscreen().is_some();
@@ -950,7 +967,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                 });
                 let tab_changed = rt.app.take_tab_changed();
                 if tab_changed {
-                    rt.wheel_glide.clear();
+                    rt.wheel_glide.stop();
                 }
 
                 rt.egui_state
@@ -1023,6 +1040,8 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     if renderer::d3d11::gpu_profile_enabled() {
                         rt.renderer.set_profile_pace_mode(self.pacer.mode.as_str());
                     }
+                    rt.renderer
+                        .set_scroll_active(self.pacer.mode == PaceMode::Scroll);
                     if let Err(err) = rt.renderer.render(
                         rt.app.clear_rgba(),
                         ppp,
@@ -1344,8 +1363,8 @@ mod tests {
         use PaceMode::{Paused, Scroll, Seekbar, Shader, Ui};
         // (monitor Hz, scroll, ui, shader, seekbar, paused)
         for (hz, scroll, ui, shader) in [
-            (144.0, 72.0, 72.0, 18.0),
-            (120.0, 60.0, 60.0, 120.0 / 7.0),
+            (144.0, 144.0, 72.0, 18.0),
+            (120.0, 120.0, 60.0, 120.0 / 7.0),
             (60.0, 60.0, 60.0, 15.0),
         ] {
             assert_eq!(FramePacer::fps(hz, Scroll), scroll);
@@ -1368,20 +1387,20 @@ mod tests {
         let t0 = Instant::now();
         let mut pacer = FramePacer::new(t0);
         pacer.monitor_hz = 144.0;
-        // Exact integer-divisor periods on 144 Hz (no 0.9x overshoot).
+        // Native 1:1 VSync on 144 Hz for Scroll (0.9x slack), exact integer-divisor periods for Ui/Shader.
         pacer.mode = Scroll;
-        assert_eq!(pacer.gap_for(Scroll), Duration::from_secs_f64(1.0 / 72.0));
+        assert_eq!(pacer.gap_for(Scroll), Duration::from_secs_f64(0.9 / 144.0));
         assert_eq!(pacer.min_ui_gap(), pacer.gap_for(Scroll));
         assert_eq!(pacer.gap_for(Ui), Duration::from_secs_f64(1.0 / 72.0));
         assert_eq!(pacer.gap_for(Shader), Duration::from_secs_f64(1.0 / 18.0));
         assert_eq!(pacer.gap_for(Seekbar), Duration::from_millis(250));
 
-        // First frame runs immediately; a 1000 Hz event 1 ms later is held to the 72 FPS scroll gap.
+        // First frame runs immediately; a 1000 Hz event 1 ms later is held to the 144 FPS scroll gap.
         assert_eq!(pacer.remaining_gap(t0), None);
         pacer.mark_frame_start(t0);
         let wait = pacer.remaining_gap(t0 + Duration::from_millis(1)).unwrap();
-        assert!(wait > Duration::from_millis(12) && wait < Duration::from_millis(14));
-        assert_eq!(pacer.remaining_gap(t0 + Duration::from_millis(14)), None);
+        assert!(wait > Duration::from_millis(5) && wait < Duration::from_millis(6));
+        assert_eq!(pacer.remaining_gap(t0 + Duration::from_millis(7)), None);
 
         // In Shader mode, audio/UI wakeups must honor the 18 FPS (~55.56 ms) shader gap.
         pacer.mode = Shader;
@@ -1587,7 +1606,7 @@ mod tests {
         }
 
         // First wake-from-idle MouseWheel in Seekbar/Shader promotes to Scroll and wakes 0 ms;
-        // subsequent wheel events pace at Scroll (<= 72 Hz on 144 Hz).
+        // subsequent wheel events pace at native Scroll (144 Hz on 144 Hz).
         for (mode, deadline) in [(Seekbar, 250), (Shader, 56)] {
             let mut shell = make_shell(t0, mode, deadline);
             assert!(BongShellApp::apply_direct_input(

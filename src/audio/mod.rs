@@ -43,8 +43,25 @@ const RAPID_SKIP_WINDOW: Duration = Duration::from_millis(600);
 /// Deck B ignores the active-fill yield guard once this close (plus crossfade) to the end.
 const PREFETCH_URGENT_LEAD_MS: u64 = 30_000;
 const OUTRO_SILENCE_HOLD: Duration = Duration::from_millis(400);
-const RELATED_FETCH_LIMIT: usize = 15;
 const RELATED_FETCH_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+static VOICE2_RAM_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn maybe_log_voice2_ram_checkpoint(stage: &str, gen_id: u64, mem_before: ProcessMemoryMb) {
+    if !VOICE2_RAM_LOGGED.swap(true, Ordering::AcqRel) {
+        let mem_after = read_process_memory_mb();
+        info!(
+            "[RAM Checkpoint Voice2] Spawned voice 2 ({}, gen={}): PrivateWS={:.1} MB (delta={:+.1} MB), WS={:.1} MB (delta={:+.1} MB), Commit={:.1} MB (delta={:+.1} MB)",
+            stage,
+            gen_id,
+            mem_after.private_working_set_mb,
+            mem_after.private_working_set_mb - mem_before.private_working_set_mb,
+            mem_after.working_set_mb,
+            mem_after.working_set_mb - mem_before.working_set_mb,
+            mem_after.private_commit_mb,
+            mem_after.private_commit_mb - mem_before.private_commit_mb,
+        );
+    }
+}
 const DEVICE_CHECK: Duration = Duration::from_secs(1);
 const IDLE_CLOSE: Duration = Duration::from_secs(10);
 
@@ -1740,6 +1757,11 @@ impl AudioEngine {
                 .cloned()
         });
 
+        let voice2_mem_before = if new_gen == 2 && !VOICE2_RAM_LOGGED.load(Ordering::Acquire) {
+            Some(read_process_memory_mb())
+        } else {
+            None
+        };
         let filling_guard = FillingGuard::acquire(&self.inner.active_filling_count);
         let (session, decoded) = match start_track_decoder_with_options(
             self.inner.sc.clone(),
@@ -1811,6 +1833,9 @@ impl AudioEngine {
             )
             .with_sample_rate(target_rate),
         );
+        if let Some(mem_before) = voice2_mem_before {
+            maybe_log_voice2_ram_checkpoint("foreground", new_gen, mem_before);
+        }
 
         let trim_post_silence_ms = if seek_ms == 0 && !is_rapid_skip {
             self.inner.state.lock().ok().and_then(|st| {
@@ -2230,6 +2255,7 @@ async fn prepare_incoming_voice_post_silence(
 }
 
 /// Filters related tracks against existing queue IDs, recent play history IDs, and duplicates.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn filter_new_related_tracks(
     related: Vec<Track>,
     existing_queue: &[Track],
@@ -2249,10 +2275,63 @@ pub(crate) fn filter_new_related_tracks(
 fn spawn_auto_radio_related_fetch(inner: &Arc<EngineInner>, seed_id: u64, cancel: CancellationToken) {
     let inner_bg = Arc::clone(inner);
     inner.rt.spawn(async move {
-        let fetched = inner_bg
-            .sc
-            .fetch_related_tracks(seed_id, RELATED_FETCH_LIMIT, &cancel)
-            .await;
+        let recent_history_ids: HashSet<u64> = inner_bg
+            .db
+            .lock()
+            .ok()
+            .and_then(|db| db.list_play_history(50).ok())
+            .map(|entries| entries.into_iter().map(|e| e.track_id).collect())
+            .unwrap_or_default();
+
+        let (existing_ids, existing_upcoming, fallback_seeds) = {
+            let Ok(st) = inner_bg.state.lock() else {
+                return;
+            };
+            let existing: HashSet<u64> = st
+                .snapshot
+                .queue
+                .iter()
+                .map(|t| t.id)
+                .chain(std::iter::once(seed_id))
+                .collect();
+            let upcoming = st
+                .snapshot
+                .queue_index
+                .map(|idx| st.snapshot.queue.len().saturating_sub(idx + 1))
+                .unwrap_or(0);
+            let mut seeds: Vec<u64> = st
+                .snapshot
+                .queue
+                .iter()
+                .rev()
+                .map(|t| t.id)
+                .filter(|&id| id != seed_id)
+                .collect();
+            seeds.extend(
+                recent_history_ids
+                    .iter()
+                    .copied()
+                    .take(10)
+                    .filter(|&id| id != seed_id),
+            );
+            (existing, upcoming, seeds)
+        };
+
+        let sc = inner_bg.sc.clone();
+        let cancel_req = cancel.clone();
+        let fetched = crate::sc_api::fetch_auto_vibe_backfill(
+            seed_id,
+            &existing_ids,
+            &recent_history_ids,
+            existing_upcoming,
+            &fallback_seeds,
+            move |s, limit| {
+                let sc = sc.clone();
+                let cancel_req = cancel_req.clone();
+                async move { sc.fetch_related_tracks(s, limit, &cancel_req).await }
+            },
+        )
+        .await;
 
         if cancel.is_cancelled() {
             if let Ok(mut st) = inner_bg.state.lock() {
@@ -2267,16 +2346,8 @@ fn spawn_auto_radio_related_fetch(inner: &Arc<EngineInner>, seed_id: u64, cancel
             return;
         }
 
-        let recent_history_ids: HashSet<u64> = inner_bg
-            .db
-            .lock()
-            .ok()
-            .and_then(|db| db.list_play_history(50).ok())
-            .map(|entries| entries.into_iter().map(|e| e.track_id).collect())
-            .unwrap_or_default();
-
         let appended = match fetched {
-            Ok(related) => {
+            Ok((related, _first_raw)) => {
                 let Ok(mut st) = inner_bg.state.lock() else {
                     return;
                 };
@@ -2294,11 +2365,11 @@ fn spawn_auto_radio_related_fetch(inner: &Arc<EngineInner>, seed_id: u64, cancel
                 if !still_seed {
                     false
                 } else {
-                    let new_tracks = filter_new_related_tracks(
-                        related,
-                        &st.snapshot.queue,
-                        &recent_history_ids,
-                    );
+                    let mut seen: HashSet<u64> = st.snapshot.queue.iter().map(|t| t.id).collect();
+                    let new_tracks: Vec<Track> = related
+                        .into_iter()
+                        .filter(|t| seen.insert(t.id))
+                        .collect();
                     if new_tracks.is_empty() {
                         false
                     } else {
@@ -2471,6 +2542,11 @@ fn maybe_schedule_prefetch(inner: &Arc<EngineInner>) {
     };
     let inner_bg = Arc::clone(inner);
     inner.rt.spawn(async move {
+        let voice2_mem_before = if !VOICE2_RAM_LOGGED.load(Ordering::Acquire) {
+            Some(read_process_memory_mb())
+        } else {
+            None
+        };
         let target_rate = inner_bg.current_sample_rate();
         let verified = start_track_decoder_with_options(
             inner_bg.sc.clone(),
@@ -2504,6 +2580,9 @@ fn maybe_schedule_prefetch(inner: &Arc<EngineInner>) {
                     )
                     .with_sample_rate(target_rate),
                 );
+                if let Some(mem_before) = voice2_mem_before {
+                    maybe_log_voice2_ram_checkpoint("deck_b_prefetch", 0, mem_before);
+                }
 
                 // Always acquire `inner_bg.state` BEFORE `pf` to preserve global lock order.
                 let mut armed_ok = false;
