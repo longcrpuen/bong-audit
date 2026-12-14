@@ -1,10 +1,11 @@
 use std::path::Path;
 
-use bong::audio::{AudioState, ProcessMemoryMb};
+use bong::audio::{AudioState, ProcessMemoryMb, eq};
+use bong::config::AudioDspConfig;
 use bong::models::{CrossfadeStyle, MAX_CROSSFADE_MS};
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect, RichText, Sense,
-    Stroke, StrokeKind, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Pos2, Rect, RichText,
+    Sense, Shape, Stroke, StrokeKind, pos2, vec2,
 };
 
 use crate::cache;
@@ -1356,8 +1357,354 @@ fn render_audio_column(
                     }
                 }
             });
+
+            hairline_divider(ui, theme);
+
+            if toggle_row(
+                ui,
+                theme,
+                "bong_settings_dynamic_loudness",
+                "Dynamic Loudness (ISO 226)",
+                "Tự động bù âm trầm và âm cao theo chuẩn ISO 226 ở âm lượng nhỏ.",
+                cfg.audio_dsp.dynamic_loudness,
+            ) {
+                cfg.audio_dsp.dynamic_loudness = !cfg.audio_dsp.dynamic_loudness;
+                actions.save_dsp_config = true;
+            }
+
+            ui.add_space(10.0);
+
+            if toggle_row(
+                ui,
+                theme,
+                "bong_settings_late_night",
+                "Chế độ ban đêm (Late Night)",
+                "Nén dải động nhẹ, làm dịu đỉnh lớn để nghe thoải mái về đêm.",
+                cfg.audio_dsp.late_night,
+            ) {
+                cfg.audio_dsp.late_night = !cfg.audio_dsp.late_night;
+                actions.save_dsp_config = true;
+            }
+
+            ui.add_space(10.0);
+
+            if toggle_row(
+                ui,
+                theme,
+                "bong_settings_peak_limiter",
+                "Giới hạn đỉnh (Peak Limiter)",
+                "Giới hạn đỉnh -1 dBFS nhìn trước 2 ms chống méo tiếng.",
+                cfg.audio_dsp.peak_limiter,
+            ) {
+                cfg.audio_dsp.peak_limiter = !cfg.audio_dsp.peak_limiter;
+                actions.save_dsp_config = true;
+            }
+
+            ui.add_space(10.0);
+
+            if toggle_row(
+                ui,
+                theme,
+                "bong_settings_taskbar_thumbbar",
+                "Nút điều khiển trên Taskbar",
+                "Hiện nút Trước / Phát-Dừng / Tiếp trên thanh tác vụ Windows.",
+                cfg.audio_dsp.taskbar_thumbbar,
+            ) {
+                cfg.audio_dsp.taskbar_thumbbar = !cfg.audio_dsp.taskbar_thumbbar;
+                actions.save_dsp_config = true;
+            }
         });
     });
+
+    ui.add_space(16.0);
+
+    arrive::item(ui, settings_since, 3, arrive::RISE, |ui| {
+        classic_section_card(ui, theme, |ui| {
+            render_equalizer_section(ui, theme, &mut cfg.audio_dsp, actions);
+        });
+    });
+}
+
+const EQ_BAND_LABELS: [&str; 10] = [
+    "31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
+];
+
+fn render_equalizer_section(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    dsp: &mut AudioDspConfig,
+    actions: &mut ViewsActions,
+) {
+    if toggle_row(
+        ui,
+        theme,
+        "bong_settings_eq_enabled",
+        "Equalizer 10 băng tần",
+        "Cân chỉnh 10 dải tần 31 Hz – 16 kHz chuyển mượt không lách tách.",
+        dsp.eq_enabled,
+    ) {
+        dsp.eq_enabled = !dsp.eq_enabled;
+        actions.save_dsp_config = true;
+    }
+
+    ui.add_space(8.0);
+
+    if toggle_row(
+        ui,
+        theme,
+        "bong_settings_eq_no_clip",
+        "Chống rè (Headroom)",
+        "Tự động giảm tiền khuếch đại theo đỉnh tăng để tránh rè tiếng.",
+        dsp.eq_no_clip,
+    ) {
+        dsp.eq_no_clip = !dsp.eq_no_clip;
+        actions.save_dsp_config = true;
+    }
+
+    hairline_divider(ui, theme);
+
+    let active_preset = eq::preset_name(&dsp.eq_gains);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for &(name, preset_gains) in &eq::PRESETS {
+            let selected = active_preset == Some(name);
+            if chip_option(ui, theme, name, selected) {
+                dsp.eq_gains = preset_gains;
+                if preset_gains.iter().any(|&g| g != 0.0) {
+                    dsp.eq_enabled = true;
+                }
+                actions.save_dsp_config = true;
+            }
+        }
+        let is_flat = dsp.eq_gains == [0.0; 10];
+        let (sec_fill, _, sec_fg) = theme.secondary_button();
+        let reset_btn = egui::Button::new(
+            RichText::new("Reset")
+                .font(theme.medium(12.0))
+                .color(if is_flat {
+                    theme.on_surface_variant
+                } else {
+                    sec_fg
+                }),
+        )
+        .fill(if is_flat {
+            unorm_ink(theme.is_light, 0.04)
+        } else {
+            sec_fill
+        })
+        .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)))
+        .min_size(vec2(0.0, 30.0))
+        .corner_radius(CornerRadius::same(12));
+        let resp = ui.add_enabled(!is_flat, reset_btn);
+        if resp.hovered() && !is_flat {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            dsp.eq_gains = [0.0; 10];
+            actions.save_dsp_config = true;
+        }
+    });
+
+    ui.add_space(10.0);
+    render_eq_response_curve(ui, theme, &dsp.eq_gains, dsp.eq_enabled);
+    ui.add_space(8.0);
+    render_eq_band_sliders(ui, theme, dsp, actions);
+}
+
+fn render_eq_response_curve(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    gains: &eq::Gains,
+    enabled: bool,
+) {
+    let w = ui.available_width().max(120.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 56.0), Sense::empty());
+    let p = ui.painter();
+
+    p.rect_filled(rect, CornerRadius::same(10), unorm_ink(theme.is_light, 0.04));
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)),
+        StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink2(vec2(8.0, 6.0));
+    let mid_y = inner.center().y;
+    p.line_segment(
+        [pos2(inner.left(), mid_y), pos2(inner.right(), mid_y)],
+        Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.14)),
+    );
+
+    let curve = eq::response(gains);
+    const SAMPLES: usize = 60;
+    let f_min = 20.0_f32;
+    let f_ratio = 20_000.0_f32 / f_min;
+    let half_h = inner.height() * 0.5;
+    let mut pts: Vec<Pos2> = Vec::with_capacity(SAMPLES);
+    for i in 0..SAMPLES {
+        let t = i as f32 / (SAMPLES - 1) as f32;
+        let freq = f_min * f_ratio.powf(t);
+        let db = curve(freq).clamp(-14.0, 14.0);
+        let x = inner.left() + t * inner.width();
+        let y = mid_y - (db / 14.0) * half_h;
+        pts.push(pos2(x, y));
+    }
+
+    let line_col = if enabled {
+        theme.primary
+    } else {
+        unorm_ink(theme.is_light, 0.35)
+    };
+    p.add(Shape::line(pts, Stroke::new(1.75_f32, line_col)));
+
+    let label_col = unorm_ink(theme.is_light, 0.40);
+    p.text(
+        pos2(inner.left() + 2.0, inner.top() + 5.0),
+        egui::Align2::LEFT_CENTER,
+        "+12",
+        theme.mono(9.0),
+        label_col,
+    );
+    p.text(
+        pos2(inner.left() + 2.0, inner.bottom() - 5.0),
+        egui::Align2::LEFT_CENTER,
+        "-12",
+        theme.mono(9.0),
+        label_col,
+    );
+}
+
+fn render_eq_band_sliders(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    dsp: &mut AudioDspConfig,
+    actions: &mut ViewsActions,
+) {
+    let total_w = ui.available_width().max(200.0);
+    let col_w = total_w / 10.0;
+    let total_h = 136.0_f32;
+    let (full_rect, _) = ui.allocate_exact_size(vec2(total_w, total_h), Sense::empty());
+    let track_top = full_rect.top() + 18.0;
+    let track_bottom = full_rect.bottom() - 20.0;
+    let track_h = (track_bottom - track_top).max(20.0);
+    let mid_y = (track_top + track_bottom) * 0.5;
+
+    for (i, label) in EQ_BAND_LABELS.iter().enumerate() {
+        let col_left = full_rect.left() + (i as f32) * col_w;
+        let col_rect = Rect::from_min_max(
+            pos2(col_left, full_rect.top()),
+            pos2(col_left + col_w, full_rect.bottom()),
+        );
+        let hit_rect = Rect::from_min_max(
+            pos2(col_left + 1.0, track_top - 4.0),
+            pos2(col_left + col_w - 1.0, track_bottom + 4.0),
+        );
+        let resp = ui.interact(
+            hit_rect,
+            Id::new(("bong_settings_eq_band", i)),
+            Sense::click_and_drag(),
+        );
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+
+        if resp.double_clicked() {
+            dsp.eq_gains[i] = 0.0;
+            actions.save_dsp_config = true;
+        } else if resp.dragged() || resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let norm = ((track_bottom - pos.y) / track_h).clamp(0.0, 1.0);
+                let raw_db = (norm * 2.0 - 1.0) * eq::MAX_DB;
+                let snapped = (raw_db * 2.0).round() * 0.5;
+                let clamped = snapped.clamp(-eq::MAX_DB, eq::MAX_DB);
+                if (dsp.eq_gains[i] - clamped).abs() > f32::EPSILON {
+                    dsp.eq_gains[i] = clamped;
+                }
+            }
+            if resp.clicked() {
+                actions.save_dsp_config = true;
+            }
+        }
+        if resp.drag_stopped() {
+            actions.save_dsp_config = true;
+        }
+
+        let gain = dsp.eq_gains[i].clamp(-eq::MAX_DB, eq::MAX_DB);
+        let norm = (gain + eq::MAX_DB) / (2.0 * eq::MAX_DB);
+        let cx = col_rect.center().x;
+        let knob_y = track_bottom - norm * track_h;
+        let p = ui.painter();
+
+        // Top numeric dB readout.
+        let val_text = if gain.abs() < 0.05 {
+            "0".to_string()
+        } else if (gain.fract()).abs() < 0.05 {
+            format!("{gain:+.0}")
+        } else {
+            format!("{gain:+.1}")
+        };
+        let val_col = if dsp.eq_enabled && gain.abs() >= 0.05 {
+            theme.primary
+        } else {
+            theme.on_surface_variant
+        };
+        p.text(
+            pos2(cx, full_rect.top() + 8.0),
+            egui::Align2::CENTER_CENTER,
+            val_text,
+            theme.mono(9.5),
+            val_col,
+        );
+
+        // Track background + 0 dB center tick.
+        let track_rect = Rect::from_min_max(
+            pos2(cx - 1.75, track_top),
+            pos2(cx + 1.75, track_bottom),
+        );
+        p.rect_filled(track_rect, CornerRadius::same(2), unorm_ink(theme.is_light, 0.14));
+        p.line_segment(
+            [pos2(cx - 4.0, mid_y), pos2(cx + 4.0, mid_y)],
+            Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.22)),
+        );
+
+        // Active segment from 0 dB center to knob.
+        let active_col = if dsp.eq_enabled {
+            theme.primary
+        } else {
+            unorm_ink(theme.is_light, 0.35)
+        };
+        if (knob_y - mid_y).abs() > 0.5 {
+            let active_rect = Rect::from_min_max(
+                pos2(cx - 1.75, knob_y.min(mid_y)),
+                pos2(cx + 1.75, knob_y.max(mid_y)),
+            );
+            p.rect_filled(active_rect, CornerRadius::same(2), active_col);
+        }
+
+        // Thumb knob.
+        let knob_r = if resp.hovered() || resp.dragged() {
+            6.5
+        } else {
+            5.5
+        };
+        let knob_fill = if dsp.eq_enabled {
+            theme.primary
+        } else {
+            unorm_ink(theme.is_light, 0.50)
+        };
+        p.circle_filled(pos2(cx, knob_y), knob_r, knob_fill);
+        p.circle_filled(pos2(cx, knob_y), 2.0, theme.on_primary);
+
+        // Bottom frequency label.
+        p.text(
+            pos2(cx, full_rect.bottom() - 8.0),
+            egui::Align2::CENTER_CENTER,
+            *label,
+            theme.mono(9.5),
+            theme.on_surface_variant,
+        );
+    }
 }
 
 fn format_crossfade_ms(ms: u32) -> String {
@@ -1751,6 +2098,98 @@ mod tests {
                     }),
                     "mode {mode:?} must render '{expected}'"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn settings_audio_dsp_and_eq_render_across_all_presets_dark_and_light() {
+        let state = AudioState {
+            is_playing: false,
+            is_buffering: false,
+            is_crossfading: false,
+            next_ready: false,
+            position_ms: 0,
+            duration_ms: 0,
+            active_track: None,
+            loading_track: None,
+            queue: Vec::new().into(),
+            queue_index: None,
+            crossfade_ms: 3_500,
+            crossfade_style: CrossfadeStyle::AutoDj,
+            repeat_mode: bong::models::RepeatMode::Off,
+            shuffle_enabled: false,
+            volume: 0.8,
+            auto_radio_enabled: true,
+            instant_pause: false,
+            generation_id: 1,
+            confirmed_generation_id: 1,
+            active_voices: 0,
+            last_error: None,
+        };
+        let ram = ProcessMemoryMb::default();
+
+        for preset in PresetId::ALL {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                let mut cfg = AppearanceConfig {
+                    preset,
+                    theme_mode: mode,
+                    ..Default::default()
+                };
+                cfg.audio_dsp.eq_enabled = true;
+                cfg.audio_dsp.eq_gains = eq::PRESETS[1].1;
+                cfg.audio_dsp.dynamic_loudness = true;
+                cfg.audio_dsp.late_night = true;
+                cfg.audio_dsp.peak_limiter = true;
+                cfg.audio_dsp.taskbar_thumbbar = true;
+
+                let theme = BongTheme::from_appearance(&cfg, None, Color32::WHITE, false);
+                let ctx = egui::Context::default();
+                configure_vietnamese_fonts(&ctx);
+                theme.apply(&ctx);
+                let mut out = egui::FullOutput::default();
+                for t in [0.0, 0.5] {
+                    out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(
+                                pos2(0.0, 0.0),
+                                vec2(1280.0, 2400.0),
+                            )),
+                            time: Some(t),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            arrive::begin_frame(ctx);
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                let _ = render_settings_view(
+                                    ui,
+                                    &theme,
+                                    &state,
+                                    &mut cfg,
+                                    ram,
+                                    "Intel UHD",
+                                    false,
+                                );
+                            });
+                        },
+                    );
+                }
+                for expected in [
+                    "Dynamic Loudness (ISO 226)",
+                    "Chế độ ban đêm (Late Night)",
+                    "Giới hạn đỉnh (Peak Limiter)",
+                    "Nút điều khiển trên Taskbar",
+                    "Equalizer 10 băng tần",
+                    "Chống rè (Headroom)",
+                ] {
+                    assert!(
+                        out.shapes.iter().any(|cs| match &cs.shape {
+                            egui::Shape::Text(t) => t.galley.job.text.contains(expected),
+                            _ => false,
+                        }),
+                        "preset {preset:?} mode {mode:?} must render '{expected}'"
+                    );
+                }
             }
         }
     }

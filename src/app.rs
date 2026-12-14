@@ -256,6 +256,7 @@ pub struct BongApp {
     smtc_last_sync: Instant,
     last_screen_rect: Option<egui::Rect>,
     equalizer_active_last_frame: bool,
+    last_applied_dsp: bong::config::AudioDspConfig,
     // Keep runtime last so workers/channels drop before runtime shutdown waits.
     rt: tokio::runtime::Runtime,
 }
@@ -295,6 +296,8 @@ impl BongApp {
             .and_then(|p| p.parent())
             .map(|dir| dir.join("thumbs"));
         let shell = UiShell::Classic(ClassicShell::new(config_path));
+        let last_applied_dsp = shell.classic().appearance.audio_dsp.clone();
+        engine.apply_dsp_config(&last_applied_dsp);
         let theme_preset = ThemePreset::BongWarm;
         let wallpaper_path = None;
 
@@ -393,7 +396,16 @@ impl BongApp {
             smtc_last_sync: now,
             last_screen_rect: None,
             equalizer_active_last_frame: false,
+            last_applied_dsp,
         }
+    }
+
+    pub fn taskbar_thumbbar_enabled(&self) -> bool {
+        self.shell.classic().appearance.audio_dsp.taskbar_thumbbar
+    }
+
+    pub fn audio_engine(&self) -> AudioEngine {
+        self.engine.clone()
     }
 
     pub fn set_window_visibility(&mut self, visible: bool, minimized: bool) {
@@ -2264,6 +2276,12 @@ impl BongApp {
         // Sweep stale/over-budget covers AFTER render_frame updates `drawn` on visible covers.
         self.artwork.sweep(Instant::now());
 
+        if self.shell.classic().appearance.audio_dsp != self.last_applied_dsp {
+            let dsp = self.shell.classic().appearance.audio_dsp.clone();
+            self.engine.apply_dsp_config(&dsp);
+            self.last_applied_dsp = dsp;
+        }
+
         if let Some(dest) = frame_out.nav_switched {
             match dest {
                 NavDestination::Home | NavDestination::Library => {
@@ -2932,6 +2950,63 @@ pub fn consume_shortcut_actions_with_repeat(ctx: &egui::Context) -> Vec<(Shortcu
     actions
 }
 
+/// Shared playback event dispatcher used by both Windows SMTC media keys and Taskbar ThumbBar.
+pub fn dispatch_media_control_event(
+    engine: &AudioEngine,
+    ctx: &egui::Context,
+    event: MediaControlEvent,
+) {
+    match event {
+        MediaControlEvent::Play => engine.set_paused(false),
+        MediaControlEvent::Pause => engine.set_paused(true),
+        MediaControlEvent::Toggle => engine.toggle_pause(),
+        MediaControlEvent::Next => engine.next(),
+        MediaControlEvent::Previous => engine.prev(),
+        MediaControlEvent::Stop => engine.set_paused(true),
+        MediaControlEvent::Seek(SeekDirection::Forward) => {
+            let snap = engine.snapshot();
+            if snap.active_track.is_some() {
+                let next_ms = snap.position_ms.saturating_add(SHORTCUT_SEEK_STEP_MS);
+                let target = if snap.duration_ms > 0 {
+                    next_ms.min(snap.duration_ms)
+                } else {
+                    next_ms
+                };
+                engine.seek(target);
+            }
+        }
+        MediaControlEvent::Seek(SeekDirection::Backward) => {
+            let snap = engine.snapshot();
+            if snap.active_track.is_some() {
+                engine.seek(snap.position_ms.saturating_sub(SHORTCUT_SEEK_STEP_MS));
+            }
+        }
+        MediaControlEvent::SeekBy(dir, dur) => {
+            let snap = engine.snapshot();
+            if snap.active_track.is_some() {
+                let delta = dur.as_millis() as u64;
+                let target = match dir {
+                    SeekDirection::Forward => {
+                        let next_ms = snap.position_ms.saturating_add(delta);
+                        if snap.duration_ms > 0 {
+                            next_ms.min(snap.duration_ms)
+                        } else {
+                            next_ms
+                        }
+                    }
+                    SeekDirection::Backward => snap.position_ms.saturating_sub(delta),
+                };
+                engine.seek(target);
+            }
+        }
+        MediaControlEvent::SetPosition(pos) => {
+            engine.seek(pos.0.as_millis() as u64);
+        }
+        _ => {}
+    }
+    ctx.request_repaint();
+}
+
 /// Wires Windows System Media Transport Controls (SMTC) using the `winit` Win32 `HWND` so
 /// hardware keyboard/headset media keys work globally even when unfocused or minimized.
 pub fn init_media_controls(
@@ -2969,55 +3044,7 @@ pub fn init_media_controls(
     };
 
     if let Err(err) = controls.attach(move |event| {
-        match event {
-            MediaControlEvent::Play => engine.set_paused(false),
-            MediaControlEvent::Pause => engine.set_paused(true),
-            MediaControlEvent::Toggle => engine.toggle_pause(),
-            MediaControlEvent::Next => engine.next(),
-            MediaControlEvent::Previous => engine.prev(),
-            MediaControlEvent::Stop => engine.set_paused(true),
-            MediaControlEvent::Seek(SeekDirection::Forward) => {
-                let snap = engine.snapshot();
-                if snap.active_track.is_some() {
-                    let next_ms = snap.position_ms.saturating_add(SHORTCUT_SEEK_STEP_MS);
-                    let target = if snap.duration_ms > 0 {
-                        next_ms.min(snap.duration_ms)
-                    } else {
-                        next_ms
-                    };
-                    engine.seek(target);
-                }
-            }
-            MediaControlEvent::Seek(SeekDirection::Backward) => {
-                let snap = engine.snapshot();
-                if snap.active_track.is_some() {
-                    engine.seek(snap.position_ms.saturating_sub(SHORTCUT_SEEK_STEP_MS));
-                }
-            }
-            MediaControlEvent::SeekBy(dir, dur) => {
-                let snap = engine.snapshot();
-                if snap.active_track.is_some() {
-                    let delta = dur.as_millis() as u64;
-                    let target = match dir {
-                        SeekDirection::Forward => {
-                            let next_ms = snap.position_ms.saturating_add(delta);
-                            if snap.duration_ms > 0 {
-                                next_ms.min(snap.duration_ms)
-                            } else {
-                                next_ms
-                            }
-                        }
-                        SeekDirection::Backward => snap.position_ms.saturating_sub(delta),
-                    };
-                    engine.seek(target);
-                }
-            }
-            MediaControlEvent::SetPosition(pos) => {
-                engine.seek(pos.0.as_millis() as u64);
-            }
-            _ => {}
-        }
-        ctx.request_repaint();
+        dispatch_media_control_event(&engine, &ctx, event);
     }) {
         tracing::warn!("Failed to attach Windows SMTC media key callback: {err:?}");
         return None;

@@ -5,11 +5,17 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use ringbuf::HeapCons;
 use ringbuf::traits::{Consumer, Observer};
 
+use crate::audio::eq::{Eq, EqParams};
 use crate::audio::limiter::Limiter;
+use crate::audio::loudness::{DynamicLoudness, DynamicLoudnessParams, LateNight, LateNightParams};
+use crate::config::AudioDspConfig;
 pub use crate::models::{CrossfadeStyle, MAX_CROSSFADE_MS};
 
 /// Internal anti-click micro-ramp duration in milliseconds (20ms).
 pub const MICRO_RAMP_MS: u32 = 20;
+
+/// Smooth cold-start fade-in duration in milliseconds (220 ms) when starting from idle/stopped.
+pub const COLD_START_FADE_MS: u32 = 220;
 
 /// Smooth pause/resume fade duration in milliseconds (200 ms, matching ytm-rs / foobar2000 / Spotify).
 pub const PAUSE_FADE_MS: u32 = 200;
@@ -1734,6 +1740,24 @@ struct PendingCrossfade {
     align_computed: bool,
 }
 
+/// Shared lock-free atomic parameters for the post-mixer master DSP chain.
+#[derive(Default)]
+pub struct DspParams {
+    pub eq: Arc<EqParams>,
+    pub loudness: Arc<DynamicLoudnessParams>,
+    pub late_night: Arc<LateNightParams>,
+    pub limiter_on: Arc<AtomicBool>,
+}
+
+impl DspParams {
+    pub fn apply_config(&self, cfg: &AudioDspConfig) {
+        self.eq.set(cfg.eq_enabled, &cfg.eq_gains, cfg.eq_no_clip);
+        self.loudness.set_enabled(cfg.dynamic_loudness);
+        self.late_night.set_enabled(cfg.late_night);
+        self.limiter_on.store(cfg.peak_limiter, Ordering::Relaxed);
+    }
+}
+
 /// Lock-free multi-voice audio mixer executing on the `cpal` callback thread.
 pub struct MultiVoiceMixer {
     sample_rate: u32,
@@ -1743,6 +1767,10 @@ pub struct MultiVoiceMixer {
     telemetry: Arc<MixerTelemetry>,
     voices: Vec<Voice>,
     pending_crossfade: Option<PendingCrossfade>,
+    dsp: Arc<DspParams>,
+    eq: Eq,
+    loudness: DynamicLoudness,
+    late_night: LateNight,
     limiter: Limiter,
     latest_generation_id: u64,
     last_committed_generation_id: u64,
@@ -1766,7 +1794,24 @@ impl MultiVoiceMixer {
         telemetry: Arc<MixerTelemetry>,
         initial_volume: f32,
     ) -> Self {
+        Self::new_with_dsp(
+            sample_rate,
+            cmd_rx,
+            telemetry,
+            initial_volume,
+            Arc::new(DspParams::default()),
+        )
+    }
+
+    pub fn new_with_dsp(
+        sample_rate: u32,
+        cmd_rx: HeapCons<MixerCmd>,
+        telemetry: Arc<MixerTelemetry>,
+        initial_volume: f32,
+        dsp: Arc<DspParams>,
+    ) -> Self {
         let rate = sample_rate.max(1);
+        dsp.loudness.set_volume(initial_volume);
         let vol = volume_to_gain(initial_volume);
         // 5 ms full-scale volume slew avoids zipper noise when dragging volume sliders.
         let slew_frames = ((rate as f32) * 0.005).max(1.0);
@@ -1774,6 +1819,10 @@ impl MultiVoiceMixer {
         let pause_frames = ((u64::from(rate) * u64::from(pause_fade_ms)) / 1000).max(1) as f32;
         let instant_frames =
             ((u64::from(rate) * u64::from(INSTANT_FADE_MS.max(1))) / 1000).max(1) as f32;
+        let eq = Eq::new(Arc::clone(&dsp.eq), rate, 2);
+        let loudness = DynamicLoudness::new(Arc::clone(&dsp.loudness), rate);
+        let late_night = LateNight::new(Arc::clone(&dsp.late_night), rate);
+        let limiter = Limiter::new(Arc::clone(&dsp.limiter_on), rate, 2);
         Self {
             sample_rate: rate,
             lr4_coeffs: Lr4Coeffs::new(rate, f64::from(AUTO_DJ_CROSSOVER_HZ)),
@@ -1782,7 +1831,11 @@ impl MultiVoiceMixer {
             telemetry,
             voices: Vec::with_capacity(6),
             pending_crossfade: None,
-            limiter: Limiter::new(rate),
+            dsp,
+            eq,
+            loudness,
+            late_night,
+            limiter,
             latest_generation_id: 0,
             last_committed_generation_id: 0,
             pause_gain: 1.0,
@@ -1828,7 +1881,10 @@ impl MultiVoiceMixer {
         self.pause_step = 1.0 / pause_frames;
         self.instant_step = 1.0 / instant_frames;
         self.volume_slew_step = 1.0 / slew_frames;
-        self.limiter = Limiter::new(rate);
+        self.eq = Eq::new(Arc::clone(&self.dsp.eq), rate, 2);
+        self.loudness = DynamicLoudness::new(Arc::clone(&self.dsp.loudness), rate);
+        self.late_night = LateNight::new(Arc::clone(&self.dsp.late_night), rate);
+        self.limiter = Limiter::new(Arc::clone(&self.dsp.limiter_on), rate, 2);
     }
 
     /// Immediately pauses at zero gain and clears lookahead delay so switching away from
@@ -1839,6 +1895,9 @@ impl MultiVoiceMixer {
         self.voices
             .retain(|v| !matches!(v.fade, VoiceFadeState::FadeOut { .. }));
         self.promote_pending_while_paused();
+        self.eq.reset_state();
+        self.loudness.reset_state();
+        self.late_night.reset_state();
         self.limiter.reset();
         self.rms_acc = 0.0;
         self.rms_samples = 0;
@@ -2063,16 +2122,16 @@ impl MultiVoiceMixer {
             return;
         }
         if !self.has_audible_outgoing_for(pending.voice.generation_id) {
-            // Deck A finished or went silent; start incoming immediately with anti-click fade-in.
+            // Deck A finished or went silent; start incoming with smooth cold-start fade-in.
             for v in &mut self.voices {
                 if v.generation_id != pending.voice.generation_id {
                     v.begin_fade_out(0);
                 }
             }
-            let anti_click = self.ms_to_frames(MICRO_RAMP_MS).max(1);
+            let cold_start = self.ms_to_frames(COLD_START_FADE_MS).max(1);
             pending
                 .voice
-                .begin_fade_in_styled(anti_click, CrossfadeStyle::Smooth);
+                .begin_fade_in_styled(cold_start, CrossfadeStyle::Smooth);
             self.push_voice(pending.voice);
             return;
         }
@@ -2225,8 +2284,8 @@ impl MultiVoiceMixer {
                                 v.begin_fade_out(0);
                             }
                         }
-                        let anti_click_frames = self.ms_to_frames(MICRO_RAMP_MS).max(1);
-                        voice.begin_fade_in(anti_click_frames);
+                        let cold_start_frames = self.ms_to_frames(COLD_START_FADE_MS).max(1);
+                        voice.begin_fade_in(cold_start_frames);
                         self.push_voice(*voice);
                     }
                 }
@@ -2296,8 +2355,8 @@ impl MultiVoiceMixer {
                                 v.begin_fade_out(0);
                             }
                         }
-                        let anti_click_frames = self.ms_to_frames(MICRO_RAMP_MS).max(1);
-                        voice.begin_fade_in_styled(anti_click_frames, CrossfadeStyle::Smooth);
+                        let cold_start_frames = self.ms_to_frames(COLD_START_FADE_MS).max(1);
+                        voice.begin_fade_in_styled(cold_start_frames, CrossfadeStyle::Smooth);
                         self.push_voice(*voice);
                     }
                 }
@@ -2309,6 +2368,7 @@ impl MultiVoiceMixer {
                 }
                 MixerCmd::SetVolume(vol) => {
                     self.target_volume = volume_to_gain(vol);
+                    self.dsp.loudness.set_volume(vol);
                 }
                 MixerCmd::StopAll { fade_out_ms } => {
                     self.pending_crossfade = None;
@@ -2341,9 +2401,11 @@ impl MultiVoiceMixer {
                     .retain(|v| !matches!(v.fade, VoiceFadeState::FadeOut { .. }));
                 self.promote_pending_while_paused();
                 self.push_rms_frame(0.0, 0.0);
-                let limited = self.limiter.process_frame_gated([0.0, 0.0], false);
-                frame[0] = limited[0];
-                frame[1] = limited[1];
+                let eq_out = [self.eq.process(0.0, 0), self.eq.process(0.0, 1)];
+                let loud_out = self.loudness.process_stereo(eq_out);
+                let ln_out = self.late_night.process_stereo(loud_out);
+                frame[0] = self.limiter.process(ln_out[0], 0);
+                frame[1] = self.limiter.process(ln_out[1], 1);
                 continue;
             }
 
@@ -2422,12 +2484,22 @@ impl MultiVoiceMixer {
 
             self.push_rms_frame(sum_l * pause_scale, sum_r * pause_scale);
             let gain = pause_scale * self.current_volume;
-            let engage_limiter = active_before > 1 || gain > 1.0;
-            let limited = self
-                .limiter
-                .process_frame_gated([sum_l * gain, sum_r * gain], engage_limiter);
-            frame[0] = limited[0];
-            frame[1] = limited[1];
+            // Master post-mixer DSP chain: Mixer -> Eq -> DynamicLoudness -> LateNight -> Limiter.
+            let eq_out = [
+                self.eq.process(sum_l * gain, 0),
+                self.eq.process(sum_r * gain, 1),
+            ];
+            let loud_out = self.loudness.process_stereo(eq_out);
+            let ln_out = self.late_night.process_stereo(loud_out);
+            if active_before > 1
+                || gain > 1.0
+                || self.eq.is_boosting()
+                || self.loudness.is_boosting()
+            {
+                self.limiter.boost();
+            }
+            frame[0] = self.limiter.process(ln_out[0], 0);
+            frame[1] = self.limiter.process(ln_out[1], 1);
         }
 
         if self.voices.is_empty() && self.pending_crossfade.is_some() {
@@ -2955,7 +3027,8 @@ mod tests {
         let mut mixer = MultiVoiceMixer::new(rate, cmd_rx, Arc::clone(&telemetry), 1.0);
         let latency = mixer.limiter.lookahead_frames();
 
-        // Cold-start via AutoMixTo with no outgoing voice must apply 20ms anti-click fade-in.
+        // Cold-start via AutoMixTo with no outgoing voice must apply smooth 220 ms fade-in.
+        assert_eq!(COLD_START_FADE_MS, 220);
         let v1 = make_dc_voice(1, rate as usize * 4, 0.8);
         assert!(
             cmd_tx
@@ -2968,14 +3041,20 @@ mod tests {
                 .is_ok()
         );
 
-        let cold_frames = (MICRO_RAMP_MS as usize * rate as usize) / 1000;
+        let cold_frames = (COLD_START_FADE_MS as usize * rate as usize) / 1000;
         let mut cold_buf = vec![0.0_f32; (cold_frames + latency + 480) * 2];
         mixer.process(&mut cold_buf);
         let mut prev = 0.0_f32;
         for frame in cold_buf.as_chunks::<2>().0 {
-            assert!((frame[0] - prev).abs() < 0.005, "click during cold-start micro fade-in");
+            assert!((frame[0] - prev).abs() < 0.005, "click during cold-start 220ms fade-in");
             prev = frame[0];
         }
+        assert!(cold_buf[latency * 2].abs() < 1e-4, "cold-start must begin at 0.0");
+        assert!(
+            (cold_buf[(latency + cold_frames / 2) * 2] - 0.4).abs() < 0.02,
+            "cold-start midpoint mismatch: {}",
+            cold_buf[(latency + cold_frames / 2) * 2]
+        );
         assert!((cold_buf[cold_buf.len() - 2] - 0.8).abs() < 1e-5);
 
         assert_eq!(PAUSE_FADE_MS, 200, "pause/resume smooth fade must be 200ms");
@@ -4560,9 +4639,9 @@ mod tests {
         );
         assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 1);
 
-        // Supply PCM to gen=5 and verify audible output.
-        prod5.push_slice(&vec![0.45_f32; (rate as usize * 200 / 1000) * 2]);
-        let mut play5 = vec![0.0_f32; (rate as usize * 40 / 1000) * 2];
+        // Supply PCM to gen=5 and verify audible output after the 220 ms cold-start fade-in.
+        prod5.push_slice(&vec![0.45_f32; (rate as usize * (COLD_START_FADE_MS as usize + 120) / 1000) * 2]);
+        let mut play5 = vec![0.0_f32; (rate as usize * (COLD_START_FADE_MS as usize + 40) / 1000) * 2];
         mixer.process(&mut play5);
         assert!(play5[play5.len() - 2] > 0.35, "gen=5 should be audible once PCM arrives");
 
@@ -4603,5 +4682,86 @@ mod tests {
             7,
             "empty EOF gen=7 evicted inside one process() block must still update active_generation"
         );
+    }
+
+    #[test]
+    fn cold_start_220ms_fade_in_and_hotswap_dsp_chain_preserve_params() {
+        let rate = 48_000u32;
+        let (mut cmd_tx, cmd_rx) = HeapRb::<MixerCmd>::new(16).split();
+        let telemetry = Arc::new(MixerTelemetry::new());
+        let dsp = Arc::new(DspParams::default());
+        let mut cfg = AudioDspConfig {
+            eq_enabled: true,
+            eq_gains: crate::audio::eq::PRESETS[1].1, // Bass boost
+            eq_no_clip: false,
+            dynamic_loudness: true,
+            late_night: true,
+            peak_limiter: true,
+            taskbar_thumbbar: true,
+        };
+        dsp.apply_config(&cfg);
+        let mut mixer = MultiVoiceMixer::new_with_dsp(
+            rate,
+            cmd_rx,
+            Arc::clone(&telemetry),
+            0.3,
+            Arc::clone(&dsp),
+        );
+
+        // 1. Hot-swap 48 kHz -> 44.1 kHz -> 48 kHz keeps all Arc<DspParams> active at target without pop/NaN.
+        mixer.reconfigure_sample_rate(44_100);
+        assert_eq!(mixer.sample_rate(), 44_100);
+        assert!(mixer.eq.is_boosting());
+        assert!(mixer.loudness.is_boosting());
+        mixer.reconfigure_sample_rate(48_000);
+        assert_eq!(mixer.sample_rate(), 48_000);
+
+        // 2. Disable DSP to verify exact 220 ms cold-start smoothstep ramp from 0.0 to 1.0 with zero click.
+        cfg = AudioDspConfig {
+            peak_limiter: false,
+            ..Default::default()
+        };
+        dsp.apply_config(&cfg);
+        mixer.reconfigure_sample_rate(44_100);
+        mixer.reconfigure_sample_rate(48_000);
+        assert!(cmd_tx.try_push(MixerCmd::SetVolume(1.0)).is_ok());
+        // Let volume slew finish before starting track.
+        let mut settle = vec![0.0_f32; 480 * 2];
+        mixer.process(&mut settle);
+
+        let v = make_dc_voice(1, rate as usize, 0.8);
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::CrossfadeTo {
+                    voice: v,
+                    crossfade_ms: 1_000,
+                })
+                .is_ok()
+        );
+        let lat = mixer.limiter.lookahead_frames();
+        let cold_frames = (COLD_START_FADE_MS as usize * rate as usize) / 1000;
+        let mut buf = vec![0.0_f32; (lat + cold_frames + 240) * 2];
+        mixer.process(&mut buf);
+
+        assert!(buf[lat * 2].abs() < 1e-4, "must start at 0.0");
+        let mid = buf[(lat + cold_frames / 2) * 2];
+        assert!(
+            (mid - 0.4).abs() < 0.02,
+            "expected smoothstep midpoint ~0.4, got {mid}"
+        );
+        let end = buf[(lat + cold_frames + 100) * 2];
+        assert!(
+            (end - 0.8).abs() < 1e-5,
+            "expected unity 0.8 after 220 ms, got {end}"
+        );
+        let mut prev = 0.0_f32;
+        for f in buf.as_chunks::<2>().0 {
+            assert!(f[0].is_finite() && f[1].is_finite());
+            assert!(
+                (f[0] - prev).abs() < 0.002,
+                "step discontinuity in cold-start ramp"
+            );
+            prev = f[0];
+        }
     }
 }

@@ -278,10 +278,15 @@ impl ClassicShell {
             self.applied_zoom = self.appearance.ui_zoom;
         }
         if force_update {
-            if let Some(ref path) = self.config_path {
-                self.appearance.save(path);
-            }
+            self.save_config();
             ctx.request_repaint();
+        }
+    }
+
+    pub fn save_config(&mut self) {
+        self.appearance.sanitize();
+        if let Some(ref path) = self.config_path {
+            self.appearance.save(path);
         }
     }
 
@@ -755,6 +760,8 @@ impl ClassicShell {
 
         if appearance_changed {
             self.sync_appearance(ctx, raw_cover_accent, input.theme_preset, true);
+        } else if view_actions.save_dsp_config {
+            self.save_config();
         }
 
         let np_bottom_reserve = self.theme.bar_height();
@@ -873,6 +880,7 @@ fn merge_views_actions(a: ViewsActions, b: ViewsActions, c: ViewsActions) -> Vie
             .set_instant_pause
             .or(b.set_instant_pause)
             .or(a.set_instant_pause),
+        save_dsp_config: a.save_dsp_config || b.save_dsp_config || c.save_dsp_config,
         go_search: a.go_search || b.go_search || c.go_search,
         open_artist_detail: c
             .open_artist_detail

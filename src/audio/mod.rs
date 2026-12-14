@@ -1,5 +1,7 @@
 pub mod decoder;
+pub mod eq;
 pub mod limiter;
+pub mod loudness;
 pub mod mixer;
 pub mod resampler;
 
@@ -21,11 +23,12 @@ use crate::audio::decoder::{
     start_track_decoder_with_options,
 };
 use crate::audio::mixer::{
-    AUTO_DJ_MAX_ALIGN_DELAY_MS, INSTANT_FADE_MS, MAX_LEADING_SILENCE_TRIM_MS, MICRO_RAMP_MS,
-    MixerCmd, MixerTelemetry, MultiVoiceMixer, OUTRO_SILENCE_THRESHOLD_LINEAR, PAUSE_FADE_MS,
-    RAPID_SKIP_CROSSFADE_MS, SEEK_CROSSFADE_MS, Voice,
+    AUTO_DJ_MAX_ALIGN_DELAY_MS, DspParams, INSTANT_FADE_MS, MAX_LEADING_SILENCE_TRIM_MS,
+    MICRO_RAMP_MS, MixerCmd, MixerTelemetry, MultiVoiceMixer, OUTRO_SILENCE_THRESHOLD_LINEAR,
+    PAUSE_FADE_MS, RAPID_SKIP_CROSSFADE_MS, SEEK_CROSSFADE_MS, Voice,
 };
 use crate::audio::resampler::StereoResampler;
+use crate::config::AudioDspConfig;
 use crate::db::Db;
 use crate::models::Track;
 pub use crate::models::{CrossfadeStyle, MAX_CROSSFADE_MS, RepeatMode};
@@ -655,6 +658,7 @@ struct EngineInner {
     audio_thread_error: Arc<Mutex<Option<String>>>,
     host_paused_request: Arc<AtomicBool>,
     instant_pause: Arc<AtomicBool>,
+    dsp: Arc<DspParams>,
     monitor_cancel: CancellationToken,
     host_tx: Mutex<Option<mpsc::Sender<AudioHostCmd>>>,
     ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>>,
@@ -717,6 +721,7 @@ impl AudioEngine {
         let audio_thread_error = Arc::new(Mutex::new(None));
         let host_paused_request = Arc::new(AtomicBool::new(false));
         let instant_pause_atomic = Arc::new(AtomicBool::new(instant_pause));
+        let dsp = Arc::new(DspParams::default());
         let ui_wakeup = Arc::new(Mutex::new(None));
 
         let active_sample_rate = Arc::new(AtomicU32::new(48_000));
@@ -724,6 +729,7 @@ impl AudioEngine {
             cmd_rx,
             Arc::clone(&telemetry),
             volume,
+            Arc::clone(&dsp),
             Arc::clone(&active_sample_rate),
             Arc::clone(&audio_thread_error),
             Arc::clone(&host_paused_request),
@@ -745,6 +751,7 @@ impl AudioEngine {
             auto_radio_enabled,
             instant_pause,
             instant_pause_atomic,
+            dsp,
             telemetry,
             cmd_tx,
             audio_thread_error,
@@ -784,11 +791,17 @@ impl AudioEngine {
         let audio_thread_error = Arc::new(Mutex::new(None));
         let host_paused_request = Arc::new(AtomicBool::new(false));
         let instant_pause_atomic = Arc::new(AtomicBool::new(instant_pause));
+        let dsp = Arc::new(DspParams::default());
         let ui_wakeup = Arc::new(Mutex::new(None));
         let rate = sample_rate.max(8_000);
         let active_sample_rate = Arc::new(AtomicU32::new(rate));
-        let host_tx =
-            spawn_headless_audio_host_for_test(rate, cmd_rx, Arc::clone(&telemetry), volume);
+        let host_tx = spawn_headless_audio_host_for_test(
+            rate,
+            cmd_rx,
+            Arc::clone(&telemetry),
+            volume,
+            Arc::clone(&dsp),
+        );
 
         Self::from_parts(
             sc,
@@ -804,6 +817,7 @@ impl AudioEngine {
             auto_radio_enabled,
             instant_pause,
             instant_pause_atomic,
+            dsp,
             telemetry,
             cmd_tx,
             audio_thread_error,
@@ -829,6 +843,7 @@ impl AudioEngine {
         auto_radio_enabled: bool,
         instant_pause: bool,
         instant_pause_atomic: Arc<AtomicBool>,
+        dsp: Arc<DspParams>,
         telemetry: Arc<MixerTelemetry>,
         mut cmd_tx: HeapProd<MixerCmd>,
         audio_thread_error: Arc<Mutex<Option<String>>>,
@@ -895,6 +910,7 @@ impl AudioEngine {
             audio_thread_error,
             host_paused_request,
             instant_pause: instant_pause_atomic,
+            dsp,
             monitor_cancel: CancellationToken::new(),
             host_tx: Mutex::new(host_tx),
             ui_wakeup,
@@ -1816,8 +1832,14 @@ impl AudioEngine {
         if let Ok(mut st) = self.inner.state.lock() {
             st.snapshot.volume = clamped;
         }
+        self.inner.dsp.loudness.set_volume(clamped);
         send_mixer_cmd(&self.inner.cmd_tx, MixerCmd::SetVolume(clamped));
         let _ = self.inner.db_tx.send(DbWriteCmd::SetVolume(clamped));
+    }
+
+    /// Applies master DSP settings (EQ, Dynamic Loudness, Late Night, Peak Limiter) lock-free.
+    pub fn apply_dsp_config(&self, cfg: &AudioDspConfig) {
+        self.inner.dsp.apply_config(cfg);
     }
 
     /// Enables or disables Vibe Auto-Queue (`/tracks/{id}/related` radio) and persists the setting.
@@ -3835,6 +3857,7 @@ fn spawn_headless_audio_host_for_test(
     cmd_rx: HeapCons<MixerCmd>,
     telemetry: Arc<MixerTelemetry>,
     initial_volume: f32,
+    dsp: Arc<DspParams>,
 ) -> Option<mpsc::Sender<AudioHostCmd>> {
     let (host_tx, host_rx) = mpsc::channel::<AudioHostCmd>();
     let block_frames = (sample_rate as usize / 100).max(64);
@@ -3843,7 +3866,13 @@ fn spawn_headless_audio_host_for_test(
         .name("bong-test-audio".to_string())
         .stack_size(AUDIO_HOST_STACK_BYTES)
         .spawn(move || {
-            let mut mixer = MultiVoiceMixer::new(sample_rate, cmd_rx, telemetry, initial_volume);
+            let mut mixer = MultiVoiceMixer::new_with_dsp(
+                sample_rate,
+                cmd_rx,
+                telemetry,
+                initial_volume,
+                dsp,
+            );
             let mut scratch = vec![0.0_f32; block_frames * 2];
             loop {
                 match host_rx.recv_timeout(Duration::from_millis(10)) {
@@ -3863,6 +3892,7 @@ fn spawn_persistent_audio_host(
     cmd_rx: HeapCons<MixerCmd>,
     telemetry: Arc<MixerTelemetry>,
     initial_volume: f32,
+    dsp: Arc<DspParams>,
     active_sample_rate: Arc<AtomicU32>,
     audio_thread_error: Arc<Mutex<Option<String>>>,
     host_paused_request: Arc<AtomicBool>,
@@ -3879,7 +3909,13 @@ fn spawn_persistent_audio_host(
         .spawn(move || {
             let sample_rate = CpalAudioBackend::probe_default_sample_rate();
             active_sample_rate.store(sample_rate.max(1), Ordering::Relaxed);
-            let mixer = MultiVoiceMixer::new(sample_rate, cmd_rx, telemetry, initial_volume);
+            let mixer = MultiVoiceMixer::new_with_dsp(
+                sample_rate,
+                cmd_rx,
+                telemetry,
+                initial_volume,
+                dsp,
+            );
             let mixer_slot = Arc::new(Mutex::new(Some(mixer)));
             let _ = init_tx.send(Ok(sample_rate));
 

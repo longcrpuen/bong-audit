@@ -1,6 +1,8 @@
 mod app;
 mod awake;
 mod cache;
+#[cfg(windows)]
+mod media;
 mod occluded;
 #[cfg(windows)]
 mod renderer;
@@ -28,6 +30,7 @@ use winit::window::{Window, WindowId};
 enum UserEvent {
     RequestRepaint,
     RequestRepaintAfter(Duration),
+    SyncMediaState,
 }
 
 fn resolve_db_path() -> PathBuf {
@@ -90,9 +93,15 @@ struct InitDeps {
 }
 
 struct ShellRuntime {
+    // Declared before `window` so `ThumbBarHandle::drop` detaches the subclass while `HWND` is alive.
+    #[cfg(windows)]
+    thumbbar: Option<media::thumbbar::ThumbBarHandle>,
+    #[cfg(windows)]
+    thumbbar_install_failed: bool,
     window: Window,
     #[cfg(windows)]
     hwnd_raw: isize,
+    proxy: EventLoopProxy<UserEvent>,
     egui_ctx: egui::Context,
     in_egui_run: Arc<AtomicBool>,
     egui_state: egui_winit::State,
@@ -461,6 +470,57 @@ impl BongShellApp {
         }
     }
 
+    #[cfg(windows)]
+    fn install_thumbbar_for(
+        hwnd_raw: isize,
+        initial_playing: bool,
+        engine: AudioEngine,
+        egui_ctx: egui::Context,
+        proxy: EventLoopProxy<UserEvent>,
+    ) -> Option<media::thumbbar::ThumbBarHandle> {
+        let on_event: Arc<dyn Fn(souvlaki::MediaControlEvent) + Send + Sync> =
+            Arc::new(move |ev| {
+                app::dispatch_media_control_event(&engine, &egui_ctx, ev);
+            });
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = proxy.send_event(UserEvent::SyncMediaState);
+        });
+        media::thumbbar::ThumbBarHandle::install(
+            hwnd_raw as *mut core::ffi::c_void,
+            initial_playing,
+            on_event,
+            wake,
+        )
+    }
+
+    #[cfg(windows)]
+    fn sync_thumbbar(&mut self) {
+        let Some(ref mut rt) = self.runtime else {
+            return;
+        };
+        let enabled = rt.app.taskbar_thumbbar_enabled();
+        let playing = rt.app.is_playing_live();
+        if enabled && rt.thumbbar.is_none() && !rt.thumbbar_install_failed {
+            rt.thumbbar = Self::install_thumbbar_for(
+                rt.hwnd_raw,
+                playing,
+                rt.app.audio_engine(),
+                rt.egui_ctx.clone(),
+                rt.proxy.clone(),
+            );
+            if rt.thumbbar.is_none() {
+                rt.thumbbar_install_failed = true;
+            }
+        }
+        if let Some(ref tb) = rt.thumbbar {
+            tb.set_visible(enabled);
+            tb.set_playing(playing);
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn sync_thumbbar(&mut self) {}
+
     fn release_awake(&mut self) {
         if let Ok(mut guard) = self.awake.lock() {
             guard.take();
@@ -562,6 +622,7 @@ impl BongShellApp {
             rt.window.request_redraw();
         }
         self.sync_awake();
+        self.sync_thumbbar();
     }
 
     fn schedule_repaint_at(&mut self, target: Instant) {
@@ -712,10 +773,12 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         });
 
         let proxy_audio = deps.proxy.clone();
+        let proxy_hidden_media = deps.proxy.clone();
         let hidden_audio = Arc::clone(&self.hidden_flag);
         let engine_awake = deps.engine.clone();
         let awake_audio = Arc::clone(&self.awake);
         let awake_sync_queued = Arc::new(AtomicBool::new(false));
+        let last_hidden_playing = Arc::new(AtomicBool::new(false));
         let rt_handle_audio = deps.rt.handle().clone();
         deps.engine.set_ui_wakeup(Arc::new(move || {
             let sent = dispatch_audio_ui_wakeup(&hidden_audio, || {
@@ -723,10 +786,12 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             });
             if !sent && !awake_sync_queued.swap(true, Ordering::AcqRel) {
                 // `notify_ui` can run while `AudioEngine`'s state mutex is held; defer `snapshot()`
-                // onto Tokio so hidden playback keeps `awake` synced without deadlocking or waking UI.
+                // onto Tokio so hidden playback keeps `awake` & ThumbBar synced without waking UI.
                 let engine_bg = engine_awake.clone();
                 let awake_bg = Arc::clone(&awake_audio);
                 let queued_bg = Arc::clone(&awake_sync_queued);
+                let last_playing_bg = Arc::clone(&last_hidden_playing);
+                let proxy_bg = proxy_hidden_media.clone();
                 rt_handle_audio.spawn(async move {
                     queued_bg.store(false, Ordering::Release);
                     let playing = engine_bg.snapshot().is_playing;
@@ -734,6 +799,9 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                         if let Some(ref mut awake) = *guard {
                             awake.set(awake::Keep::of(playing));
                         }
+                    }
+                    if last_playing_bg.swap(playing, Ordering::AcqRel) != playing {
+                        let _ = proxy_bg.send_event(UserEvent::SyncMediaState);
                     }
                 });
             }
@@ -775,6 +843,21 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             mem_c.private_commit_mb - deps.mem_b.private_commit_mb
         );
 
+        #[cfg(windows)]
+        let (thumbbar, thumbbar_install_failed) = if app.taskbar_thumbbar_enabled() {
+            let installed = Self::install_thumbbar_for(
+                hwnd_raw,
+                app.is_playing_live(),
+                app.audio_engine(),
+                egui_ctx.clone(),
+                deps.proxy.clone(),
+            );
+            let failed = installed.is_none();
+            (installed, failed)
+        } else {
+            (None, false)
+        };
+
         window.set_visible(true);
         self.vis_gate = VisibilityGate::default();
         self.hidden_flag.store(false, Ordering::Release);
@@ -783,9 +866,14 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         window.request_redraw();
 
         self.runtime = Some(ShellRuntime {
+            #[cfg(windows)]
+            thumbbar,
+            #[cfg(windows)]
+            thumbbar_install_failed,
             window,
             #[cfg(windows)]
             hwnd_raw,
+            proxy: deps.proxy,
             egui_ctx,
             in_egui_run,
             egui_state,
@@ -796,10 +884,15 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             app,
         });
         self.sync_awake();
+        self.sync_thumbbar();
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         self.sync_awake();
+        self.sync_thumbbar();
+        if matches!(event, UserEvent::SyncMediaState) {
+            return;
+        }
         let Some(transition) = self.sync_visibility_and_trim(Instant::now(), None) else {
             return;
         };
@@ -838,6 +931,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     self.schedule_repaint_at(now + delay.max(min_wait));
                 }
             }
+            UserEvent::SyncMediaState => {}
         }
     }
 
@@ -1130,6 +1224,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     }
                 }
                 self.sync_awake();
+                self.sync_thumbbar();
             }
             _ => {}
         }

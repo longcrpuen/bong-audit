@@ -1201,6 +1201,8 @@ pub struct AppearanceConfig {
     pub queue_drawer_width: f32,
     #[serde(default = "default_volume_step")]
     pub volume_step: u32,
+    #[serde(flatten)]
+    pub audio_dsp: bong::config::AudioDspConfig,
 }
 
 impl Default for AppearanceConfig {
@@ -1229,6 +1231,7 @@ impl Default for AppearanceConfig {
             anim_speed: 1.0,
             queue_drawer_width: QUEUE_DRAWER_DEFAULT_W,
             volume_step: crate::ui::volume_wheel::DEFAULT_STEP,
+            audio_dsp: bong::config::AudioDspConfig::default(),
         }
     }
 }
@@ -1269,6 +1272,8 @@ impl AppearanceConfig {
         if !crate::ui::volume_wheel::STEPS.contains(&self.volume_step) {
             self.volume_step = crate::ui::volume_wheel::DEFAULT_STEP;
         }
+
+        self.audio_dsp.sanitize();
     }
 
     pub fn resolved_font(&self) -> UiFontFamily {
@@ -1799,12 +1804,35 @@ mod tests {
     fn appearance_config_deserializes_empty_and_partial_json_to_defaults() {
         let empty: AppearanceConfig = serde_json::from_str("{}").expect("empty");
         assert_eq!(empty.preset, PresetId::BetterYtm);
+        assert!(!empty.audio_dsp.eq_enabled);
+        assert_eq!(empty.audio_dsp.eq_gains, [0.0; 10]);
+        assert!(empty.audio_dsp.eq_no_clip);
+        assert!(!empty.audio_dsp.dynamic_loudness);
+        assert!(!empty.audio_dsp.late_night);
+        assert!(empty.audio_dsp.peak_limiter);
+        assert!(empty.audio_dsp.taskbar_thumbbar);
+
         let partial: AppearanceConfig =
             serde_json::from_str(r#"{"ui_zoom": 9.0, "bg_speed": -3.0}"#).expect("partial");
         let mut s = partial;
         s.sanitize();
         assert_eq!(s.ui_zoom, 1.5);
         assert_eq!(s.bg_speed, 0.0);
+
+        let dir = std::env::temp_dir().join("bong_dsp_config_roundtrip_test");
+        let path = dir.join("config.json");
+        s.audio_dsp.eq_enabled = true;
+        s.audio_dsp.eq_gains = [6.0, 4.0, 0.0, -2.0, 0.0, 1.5, 2.0, 3.0, 4.0, 5.0];
+        s.audio_dsp.eq_no_clip = false;
+        s.audio_dsp.dynamic_loudness = true;
+        s.audio_dsp.late_night = true;
+        s.audio_dsp.peak_limiter = false;
+        s.audio_dsp.taskbar_thumbbar = false;
+        s.save(&path);
+
+        let reloaded = AppearanceConfig::load(&path);
+        assert_eq!(reloaded.audio_dsp, s.audio_dsp);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

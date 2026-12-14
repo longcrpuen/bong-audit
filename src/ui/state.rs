@@ -291,6 +291,7 @@ pub struct ViewsActions {
     pub set_volume: Option<f32>,
     pub set_auto_radio_enabled: Option<bool>,
     pub set_instant_pause: Option<bool>,
+    pub save_dsp_config: bool,
     pub go_search: bool,
     pub open_artist_detail: Option<ArtistSummary>,
     pub open_artist_by_name: Option<(String, String)>,
