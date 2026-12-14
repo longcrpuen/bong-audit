@@ -21,6 +21,7 @@ use crate::ui::classic::widgets::{
     row_pill_fill_for_theme_with_look, scaled_row_rect, show_vertical_scroll,
 };
 use crate::ui::color::{ease_out_cubic, unorm_black, unorm_ink, unorm_tint};
+use crate::ui::row_drag::{self, RowDrag, Rows};
 use crate::ui::state::{ViewsActions, WindowActions, format_duration_ms};
 use crate::ui::window_frame::handle_drag_response;
 
@@ -289,6 +290,7 @@ fn handle_queue_left_edge_resize(
 
 /// Renders the drag-resizable `0.30s` ease-out animated right Side Queue Drawer (`260..=520px`).
 /// Returns `(actions, close_requested, is_animating, width_changed)`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_queue_drawer(
     ctx: &egui::Context,
@@ -300,6 +302,35 @@ pub fn render_queue_drawer(
     player_bar_h: f32,
     drawer_width: &mut f32,
     win_actions: &mut WindowActions,
+) -> (ViewsActions, bool, bool, bool) {
+    render_queue_drawer_with_drag(
+        ctx,
+        theme,
+        state,
+        liked_ids,
+        artwork,
+        open,
+        player_bar_h,
+        drawer_width,
+        win_actions,
+        None,
+    )
+}
+
+/// Renders the drag-resizable `0.30s` ease-out animated right Side Queue Drawer (`260..=520px`)
+/// with optional cross-list / reorder `RowDrag` support.
+#[allow(clippy::too_many_arguments)]
+pub fn render_queue_drawer_with_drag(
+    ctx: &egui::Context,
+    theme: &BongTheme,
+    state: &AudioState,
+    liked_ids: &HashSet<u64>,
+    artwork: &mut ArtworkCache,
+    open: bool,
+    player_bar_h: f32,
+    drawer_width: &mut f32,
+    win_actions: &mut WindowActions,
+    mut row_drag: Option<&mut Option<RowDrag>>,
 ) -> (ViewsActions, bool, bool, bool) {
     let raw_q = ctx
         .animate_bool_with_time(
@@ -354,6 +385,7 @@ pub fn render_queue_drawer(
                     &mut actions,
                     &mut close_requested,
                     win_actions,
+                    row_drag.as_deref_mut(),
                 );
             });
         if open && !is_animating && side_rect != Rect::NOTHING {
@@ -413,6 +445,7 @@ pub fn render_queue_drawer(
                     &mut actions,
                     &mut close_requested,
                     win_actions,
+                    row_drag,
                 );
             });
         if open && !is_animating {
@@ -448,6 +481,7 @@ fn render_queue_drawer_contents(
     actions: &mut ViewsActions,
     close_requested: &mut bool,
     win_actions: &mut WindowActions,
+    row_drag: Option<&mut Option<RowDrag>>,
 ) {
     let side_pad = theme.classic.queue_look.side_pad;
     let hdr = compute_queue_header_layout(screen, panel_rect, side_pad, theme.classic_titlebar);
@@ -561,6 +595,8 @@ fn render_queue_drawer_contents(
             .layout(Layout::top_down(Align::Min)),
         |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(body_rect));
+            let list_id = Id::new("bong_queue_drawer_list");
+            let row_h = theme.classic.row_look.height;
             if state.queue.is_empty() {
                 Frame::NONE
                     .inner_margin(Margin::symmetric(pad_i8, 0))
@@ -587,9 +623,25 @@ fn render_queue_drawer_contents(
                                 });
                             });
                     });
+                if let Some(drag) = row_drag {
+                    let rows = Rows {
+                        top: body_rect.top() + 8.0,
+                        first: 0,
+                        lowest: 0,
+                        end: 0,
+                        row_stride: row_h + TRACK_ROW_GAP,
+                        item_spacing_y: TRACK_ROW_GAP,
+                        accent: theme.primary,
+                        spaced: None,
+                    };
+                    if let Some((gap, track)) = row_drag::receive(ui, drag, list_id, rows) {
+                        actions.insert_queue_at = Some((gap, track));
+                    }
+                }
             } else {
                 let autoscroll =
                     should_autoscroll_queue(ui.ctx(), "global_queue_scroll", state);
+                let mut row_drag = row_drag;
                 let scroll_out = show_vertical_scroll(ui, "global_queue_scroll", false, |ui| {
                     ui.set_clip_rect(ui.clip_rect().intersect(body_rect));
                             Frame::NONE
@@ -597,7 +649,7 @@ fn render_queue_drawer_contents(
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
                                     let row_w = ui.available_width();
-                                    let row_h = theme.classic.row_look.height;
+                                    let list_top = ui.cursor().min.y;
                                     for (idx, track) in state.queue.iter().enumerate() {
                                         let is_cur = state.queue_index == Some(idx);
                                         let row_top = ui.cursor().min.y;
@@ -617,6 +669,9 @@ fn render_queue_drawer_contents(
                                         ui.scope(|ui| {
                                             if row_alpha < 0.999 {
                                                 ui.multiply_opacity(row_alpha);
+                                            }
+                                            if let Some(drag) = row_drag.as_deref_mut() {
+                                                row_drag::grip(ui, drag, list_id, idx, track, row_h);
                                             }
                                             let row_outcome = render_queue_track_row(
                                                 ui,
@@ -641,6 +696,29 @@ fn render_queue_drawer_contents(
                                                 actions,
                                             );
                                         });
+                                    }
+                                    if let Some(drag) = row_drag {
+                                        let rows = Rows {
+                                            top: list_top,
+                                            first: 0,
+                                            lowest: 0,
+                                            end: state.queue.len(),
+                                            row_stride: row_h + TRACK_ROW_GAP,
+                                            item_spacing_y: TRACK_ROW_GAP,
+                                            accent: theme.primary,
+                                            spaced: None,
+                                        };
+                                        if let Some(dropped) =
+                                            row_drag::feedback(ui, drag, list_id, rows, theme, artwork)
+                                        {
+                                            actions.reorder_queue =
+                                                Some((dropped.from, dropped.gap, dropped.track_id));
+                                        }
+                                        if let Some((gap, track)) =
+                                            row_drag::receive(ui, drag, list_id, rows)
+                                        {
+                                            actions.insert_queue_at = Some((gap, track));
+                                        }
                                     }
                                     let bottom_pad = if cutoff_y.is_some() {
                                         queue_bottom_padding(theme)

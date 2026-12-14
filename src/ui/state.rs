@@ -190,6 +190,7 @@ impl ExploreState {
 #[derive(Debug, Default)]
 pub struct SeekLatchState {
     pub seek_drag_ms: Option<u64>,
+    pub wheel_target_ms: Option<u64>,
     pub pending_seek: Option<(u64, Instant)>,
     pub pending_seek_gen: u64,
     pub last_seek_track_id: Option<u64>,
@@ -200,6 +201,7 @@ pub struct SeekLatchState {
 impl SeekLatchState {
     pub fn clear(&mut self) {
         self.seek_drag_ms = None;
+        self.wheel_target_ms = None;
         self.pending_seek = None;
         self.pending_seek_gen = 0;
         self.last_seek_prefetch = None;
@@ -275,7 +277,10 @@ pub struct ViewsActions {
     pub toggle_like: Option<Track>,
     pub play_queue_index: Option<usize>,
     pub remove_queue_index: Option<usize>,
+    pub reorder_queue: Option<(usize, usize, u64)>,
+    pub insert_queue_at: Option<(usize, Track)>,
     pub clear_queue: bool,
+    pub clear_cache: bool,
     pub play_history_entry: Option<PlayHistoryEntry>,
     pub refresh_history: bool,
     pub switch_library_subtab: Option<LibrarySubTab>,

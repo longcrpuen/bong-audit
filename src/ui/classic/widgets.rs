@@ -21,6 +21,7 @@ pub use crate::ui::classic::shelf::{
 pub use crate::ui::classic::shelf::shelf_scroll_offset_and_id;
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT};
 use crate::ui::color::{anim_bool_timed, ease_out_cubic, unorm_black, unorm_ink, unorm_white};
+use crate::ui::row_drag::{self, RowDrag};
 use crate::ui::state::{ViewsActions, format_duration_ms};
 
 const ROW_MENU_MEMORY_KEY: &str = "bong_track_row_menu";
@@ -1519,11 +1520,44 @@ pub fn render_track_rows_slice(
     group_key: &str,
     actions: &mut ViewsActions,
 ) {
+    render_track_rows_slice_draggable(
+        ui,
+        theme,
+        rows,
+        queue_tracks,
+        index_offset,
+        active_id,
+        is_playing,
+        liked_ids,
+        artwork,
+        group_key,
+        None,
+        actions,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_track_rows_slice_draggable(
+    ui: &mut Ui,
+    theme: &BongTheme,
+    rows: &[Track],
+    queue_tracks: &[Track],
+    index_offset: usize,
+    active_id: Option<u64>,
+    is_playing: bool,
+    liked_ids: &HashSet<u64>,
+    artwork: &mut ArtworkCache,
+    group_key: &str,
+    mut row_drag: Option<&mut Option<RowDrag>>,
+    actions: &mut ViewsActions,
+) {
     if rows.is_empty() {
         return;
     }
     ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
-    let stride = theme.classic.row_look.height + TRACK_ROW_GAP;
+    let row_h = theme.classic.row_look.height;
+    let stride = row_h + TRACK_ROW_GAP;
+    let list_id = Id::new(("bong_track_rows_drag", group_key));
     let list_since = arrive::group(ui, ("track_list", group_key));
     let (first, last) = visible_rows_range(rows.len(), ui.cursor().min.y, stride, ui.clip_rect());
 
@@ -1535,6 +1569,10 @@ pub fn render_track_rows_slice(
     for (local_idx, track) in rows.iter().enumerate().take(last).skip(first) {
         let queue_idx = index_offset + local_idx;
         arrive::item(ui, list_since, local_idx, arrive::RISE, |ui| {
+            let prev_op = ui.opacity();
+            if let Some(drag) = row_drag.as_deref_mut() {
+                row_drag::grip(ui, drag, list_id, queue_idx, track, row_h);
+            }
             let is_active = active_id == Some(track.id);
             let is_liked = liked_ids.contains(&track.id);
             let outcome = render_clickable_track_row(
@@ -1550,6 +1588,7 @@ pub fn render_track_rows_slice(
                 is_playing,
                 is_liked,
             );
+            ui.set_opacity(prev_op);
             apply_track_row_outcome(outcome, track, queue_tracks, queue_idx, actions);
         });
     }
@@ -1558,6 +1597,9 @@ pub fn render_track_rows_slice(
         let rem = rows.len() - last;
         let bot_h = (rem as f32 * stride - TRACK_ROW_GAP).max(0.0);
         ui.allocate_space(vec2(ui.available_width().max(1.0), bot_h));
+    }
+    if let Some(drag) = row_drag {
+        row_drag::carry(ui, drag, list_id, theme, artwork);
     }
 }
 

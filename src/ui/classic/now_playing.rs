@@ -32,7 +32,9 @@ use crate::ui::color::{
     anim_bool_timed, attenuate_wash_color, ease_out_cubic, lerp_color, mix_rgb, unorm_black,
     unorm_ink, unorm_tint, unorm_white,
 };
+use crate::ui::row_drag::{self, RowDrag, Rows};
 use crate::ui::state::{ViewsActions, WindowActions};
+use crate::ui::volume_wheel::VolumeWheel;
 use crate::ui::window_frame::handle_drag_response;
 
 pub const NOW_PLAYING_ANIM_SECS: f32 = 0.4;
@@ -446,6 +448,7 @@ pub fn render_now_playing_sheet(
     (actions, close, ui_anim || bd_anim)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_now_playing_sheet_ex(
     ctx: &egui::Context,
@@ -465,6 +468,51 @@ pub fn render_now_playing_sheet_ex(
     win_actions: &mut WindowActions,
     bg_time: f64,
     audio_level: f32,
+) -> (ViewsActions, bool, bool, bool) {
+    render_now_playing_sheet_full(
+        ctx,
+        theme,
+        state,
+        liked_ids,
+        artwork,
+        step,
+        np_tab,
+        related_tracks,
+        artist_tracks,
+        related_loading,
+        window_fullscreen,
+        player_bar_h,
+        transition,
+        np_backdrop,
+        win_actions,
+        bg_time,
+        audio_level,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_now_playing_sheet_full(
+    ctx: &egui::Context,
+    theme: &BongTheme,
+    state: &AudioState,
+    liked_ids: &HashSet<u64>,
+    artwork: &mut ArtworkCache,
+    step: NowPlayingStep,
+    np_tab: &mut NpTab,
+    related_tracks: &[Track],
+    artist_tracks: &[Track],
+    related_loading: bool,
+    window_fullscreen: bool,
+    player_bar_h: f32,
+    transition: &NowPlayingTransition,
+    np_backdrop: &mut CoverBackdrop,
+    win_actions: &mut WindowActions,
+    bg_time: f64,
+    audio_level: f32,
+    mut volume_wheel: Option<&mut VolumeWheel>,
+    mut row_drag: Option<&mut Option<RowDrag>>,
 ) -> (ViewsActions, bool, bool, bool) {
     if !step.sheet_visible {
         return (ViewsActions::default(), false, false, false);
@@ -812,6 +860,7 @@ pub fn render_now_playing_sheet_ex(
                                         stage_rect.width(),
                                         content_h,
                                         resp_layout.art_max_side,
+                                        volume_wheel.as_deref_mut(),
                                         &mut actions,
                                         &mut close_requested,
                                     );
@@ -873,6 +922,7 @@ pub fn render_now_playing_sheet_ex(
                                             artwork,
                                             right_w,
                                             content_h,
+                                            row_drag.as_deref_mut(),
                                             &mut actions,
                                         ),
                                     }
@@ -896,6 +946,7 @@ pub fn render_now_playing_sheet_ex(
                                     inner_rect.width(),
                                     resp_layout.compact_header_h,
                                     np_tab,
+                                    volume_wheel.as_deref_mut(),
                                     &mut actions,
                                     &mut close_requested,
                                 );
@@ -933,6 +984,7 @@ pub fn render_now_playing_sheet_ex(
                                         artwork,
                                         resp_layout.right_w,
                                         list_h,
+                                        row_drag,
                                         &mut actions,
                                     ),
                                 }
@@ -956,6 +1008,7 @@ pub fn render_now_playing_sheet_ex(
                                                 inner_rect.width().min(560.0),
                                                 content_h,
                                                 440.0,
+                                                volume_wheel,
                                                 &mut actions,
                                                 &mut close_requested,
                                             );
@@ -1396,6 +1449,7 @@ fn render_now_playing_compact_header(
     header_w: f32,
     header_h: f32,
     np_tab: &mut NpTab,
+    volume_wheel: Option<&mut VolumeWheel>,
     actions: &mut ViewsActions,
     close_requested: &mut bool,
 ) {
@@ -1447,6 +1501,9 @@ fn render_now_playing_compact_header(
             theme,
             1.0,
         );
+    }
+    if let Some(vw) = volume_wheel {
+        vw.cover(ui, thumb_rect, false);
     }
 
     let chip_h = 26.0_f32;
@@ -1597,6 +1654,7 @@ fn render_now_playing_stage(
     stage_w: f32,
     stage_h: f32,
     art_max_side: f32,
+    volume_wheel: Option<&mut VolumeWheel>,
     actions: &mut ViewsActions,
     close_requested: &mut bool,
 ) {
@@ -1703,6 +1761,11 @@ fn render_now_playing_stage(
         }
         .as_shape(art_rect, art_rounding),
     );
+
+    if let Some(vw) = volume_wheel {
+        let round = f32::from(theme.classic.cover_radius) >= art_dim * 0.49;
+        vw.cover(ui, art_rect, round);
+    }
 
     if track_opt.is_some() {
         let mut transport_clicked = false;
@@ -2024,6 +2087,7 @@ fn render_up_next_panel(
     artwork: &mut ArtworkCache,
     panel_w: f32,
     panel_h: f32,
+    mut row_drag: Option<&mut Option<RowDrag>>,
     actions: &mut ViewsActions,
 ) {
     ui.set_width(panel_w.max(200.0));
@@ -2051,8 +2115,10 @@ fn render_up_next_panel(
 
     ui.add_space(10.0);
 
+    let list_id = Id::new("bong_np_up_next_list");
+    let row_h = theme.classic.row_look.height;
     if state.queue.is_empty() {
-        Frame::new()
+        let box_rect = Frame::new()
             .fill(unorm_ink(theme.is_light, 0.04))
             .corner_radius(CornerRadius::same(theme.classic.queue_look.radius))
             .stroke(Stroke::NONE)
@@ -2064,7 +2130,24 @@ fn render_up_next_panel(
                         .font(theme.body_font(13.0))
                         .color(theme.on_surface_variant),
                 );
-            });
+            })
+            .response
+            .rect;
+        if let Some(drag) = row_drag {
+            let rows = Rows {
+                top: box_rect.top(),
+                first: 0,
+                lowest: 0,
+                end: 0,
+                row_stride: row_h + TRACK_ROW_GAP,
+                item_spacing_y: TRACK_ROW_GAP,
+                accent: theme.primary,
+                spaced: None,
+            };
+            if let Some((gap, track)) = row_drag::receive(ui, drag, list_id, rows) {
+                actions.insert_queue_at = Some((gap, track));
+            }
+        }
     } else {
         let uses_fade = queue_uses_bottom_fade(theme);
         let screen = ui.ctx().screen_rect();
@@ -2092,7 +2175,7 @@ fn render_up_next_panel(
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
                             let row_w = ui.available_width();
-                            let row_h = theme.classic.row_look.height;
+                            let list_top = ui.cursor().min.y;
                             for (idx, track) in state.queue.iter().enumerate() {
                                 let is_cur = state.queue_index == Some(idx);
                                 let row_top = ui.cursor().min.y;
@@ -2111,6 +2194,9 @@ fn render_up_next_panel(
                                 ui.scope(|ui| {
                                     if row_alpha < 0.999 {
                                         ui.multiply_opacity(row_alpha);
+                                    }
+                                    if let Some(drag) = row_drag.as_deref_mut() {
+                                        row_drag::grip(ui, drag, list_id, idx, track, row_h);
                                     }
                                     let row_outcome = render_queue_track_row(
                                         ui,
@@ -2135,6 +2221,29 @@ fn render_up_next_panel(
                                         actions,
                                     );
                                 });
+                            }
+                            if let Some(drag) = row_drag {
+                                let rows = Rows {
+                                    top: list_top,
+                                    first: 0,
+                                    lowest: 0,
+                                    end: state.queue.len(),
+                                    row_stride: row_h + TRACK_ROW_GAP,
+                                    item_spacing_y: TRACK_ROW_GAP,
+                                    accent: theme.primary,
+                                    spaced: None,
+                                };
+                                if let Some(dropped) =
+                                    row_drag::feedback(ui, drag, list_id, rows, theme, artwork)
+                                {
+                                    actions.reorder_queue =
+                                        Some((dropped.from, dropped.gap, dropped.track_id));
+                                }
+                                if let Some((gap, track)) =
+                                    row_drag::receive(ui, drag, list_id, rows)
+                                {
+                                    actions.insert_queue_at = Some((gap, track));
+                                }
                             }
                             if uses_fade {
                                 ui.add_space(QUEUE_DISSOLVE_H + 12.0);
@@ -4138,6 +4247,7 @@ mod tests {
                                 &mut artwork,
                                 420.0,
                                 520.0,
+                                None,
                                 &mut actions0,
                             );
                         });
@@ -4184,6 +4294,7 @@ mod tests {
                                 &mut artwork,
                                 420.0,
                                 520.0,
+                                None,
                                 &mut ViewsActions::default(),
                             );
                         });
@@ -4210,6 +4321,7 @@ mod tests {
                                 &mut artwork,
                                 420.0,
                                 520.0,
+                                None,
                                 &mut ViewsActions::default(),
                             );
                         });
@@ -4259,6 +4371,7 @@ mod tests {
                                     &mut artwork,
                                     420.0,
                                     520.0,
+                                    None,
                                     &mut actions1,
                                 );
                             });

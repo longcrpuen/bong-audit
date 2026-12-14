@@ -18,7 +18,9 @@ use crate::ui::classic::preset::{
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT, ThemePreset, lerp_premul, np_chrome_t};
 use crate::ui::classic::widgets::paint_artwork_thumb;
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_tint, unorm_white};
+use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{MascotSlots, PlayerBarActions, SeekLatchState, format_duration_ms};
+use crate::ui::volume_wheel::VolumeWheel;
 
 pub const PLAYER_BAR_HEIGHT: f32 = 72.0;
 pub const DISC_ANGLE_KEY: &str = "bong_clarity_disc_angle";
@@ -144,10 +146,12 @@ fn step_seek_interaction(
     latch: &mut SeekLatchState,
     theme: &BongTheme,
     now: Instant,
+    seek_wheel: Option<&mut SeekWheel>,
     calc_track_rect: impl FnOnce(f32) -> (Rect, CornerRadius),
 ) -> (u64, Option<u64>, Option<u64>, Rect) {
     if !has_track {
         latch.seek_drag_ms = None;
+        latch.wheel_target_ms = None;
         latch.pending_seek = None;
         latch.pending_seek_gen = 0;
     }
@@ -172,6 +176,7 @@ fn step_seek_interaction(
     } else {
         latch
             .seek_drag_ms
+            .or(latch.wheel_target_ms)
             .or_else(|| latch.pending_seek.map(|(ms, _)| ms))
             .unwrap_or(state.position_ms)
             .min(duration_ms)
@@ -186,6 +191,9 @@ fn step_seek_interaction(
             Sense::hover()
         },
     );
+    if let Some(sw) = seek_wheel {
+        sw.hover(&seek_resp);
+    }
     let pointer_held = has_track && (seek_resp.is_pointer_button_down_on() || seek_resp.dragged());
     let hovered_or_down = has_track && (seek_resp.hovered() || pointer_held);
     if hovered_or_down {
@@ -198,6 +206,7 @@ fn step_seek_interaction(
 
     if has_track {
         if pointer_held {
+            latch.wheel_target_ms = None;
             let preview_ms = if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 let frac = ((pos.x - left) / (right - left)).clamp(0.0, 1.0);
                 ((duration_ms as f64) * f64::from(frac)).round() as u64
@@ -327,6 +336,7 @@ fn step_seek_interaction(
     (active_ms, committed, preview_out, hit_rect)
 }
 
+#[cfg(test)]
 pub fn step_top_edge_seek_bar(
     ui: &mut egui::Ui,
     bar_rect: Rect,
@@ -335,6 +345,20 @@ pub fn step_top_edge_seek_bar(
     latch: &mut SeekLatchState,
     theme: &BongTheme,
     now: Instant,
+) -> (u64, Option<u64>, Option<u64>, Rect) {
+    step_top_edge_seek_bar_ex(ui, bar_rect, has_track, state, latch, theme, now, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_top_edge_seek_bar_ex(
+    ui: &mut egui::Ui,
+    bar_rect: Rect,
+    has_track: bool,
+    state: &AudioState,
+    latch: &mut SeekLatchState,
+    theme: &BongTheme,
+    now: Instant,
+    seek_wheel: Option<&mut SeekWheel>,
 ) -> (u64, Option<u64>, Option<u64>, Rect) {
     let left = bar_rect.left();
     let right = bar_rect.right().max(left + 1.0);
@@ -364,6 +388,7 @@ pub fn step_top_edge_seek_bar(
         latch,
         theme,
         now,
+        seek_wheel,
         |hover_t| {
             let idle_h = theme.classic.progress_px.max(2.0);
             let hover_h = (idle_h + 2.0).max(5.0);
@@ -399,6 +424,7 @@ fn step_inline_pill_seek_bar(
     latch: &mut SeekLatchState,
     theme: &BongTheme,
     now: Instant,
+    seek_wheel: Option<&mut SeekWheel>,
 ) -> (u64, Option<u64>, Option<u64>) {
     let left = slot_rect.left();
     let right = slot_rect.right().max(left + 1.0);
@@ -420,6 +446,7 @@ fn step_inline_pill_seek_bar(
         latch,
         theme,
         now,
+        seek_wheel,
         |hover_t| {
             let idle_h = theme.classic.progress_px.max(4.0);
             let hover_h = (idle_h + 1.5).max(6.0);
@@ -591,6 +618,7 @@ fn cached_player_bar_shadow_mesh(
     arc
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_player_bar(
     ui: &mut egui::Ui,
@@ -603,6 +631,37 @@ pub fn render_player_bar(
     rail_width: f32,
     mascot_slots: &mut MascotSlots,
     latch: &mut SeekLatchState,
+) -> PlayerBarActions {
+    render_player_bar_ex(
+        ui,
+        theme,
+        state,
+        liked_ids,
+        artwork,
+        queue_drawer_open,
+        now_playing_open,
+        rail_width,
+        mascot_slots,
+        latch,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_player_bar_ex(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    state: &AudioState,
+    liked_ids: &HashSet<u64>,
+    artwork: &mut ArtworkCache,
+    queue_drawer_open: bool,
+    now_playing_open: bool,
+    rail_width: f32,
+    mascot_slots: &mut MascotSlots,
+    latch: &mut SeekLatchState,
+    mut seek_wheel: Option<&mut SeekWheel>,
+    mut volume_wheel: Option<&mut VolumeWheel>,
 ) -> PlayerBarActions {
     let mut actions = PlayerBarActions::default();
 
@@ -723,8 +782,16 @@ pub fn render_player_bar(
             pos2(bar_rect.left() + clamped_inset, bar_rect.top()),
             pos2(bar_rect.right() - clamped_inset, bar_rect.bottom()),
         );
-        let (ms, seek_commit, seek_preview, _) =
-            step_top_edge_seek_bar(ui, seek_bar_bounds, has_track, state, latch, theme, now);
+        let (ms, seek_commit, seek_preview, _) = step_top_edge_seek_bar_ex(
+            ui,
+            seek_bar_bounds,
+            has_track,
+            state,
+            latch,
+            theme,
+            now,
+            seek_wheel.as_deref_mut(),
+        );
         actions.seek_commit_ms = seek_commit;
         actions.seek_preview_ms = seek_preview;
         ms
@@ -844,6 +911,7 @@ pub fn render_player_bar(
                 now_playing_open,
                 false,
                 false,
+                volume_wheel.as_deref_mut(),
                 &mut actions,
             );
             render_transport_zone(
@@ -868,6 +936,7 @@ pub fn render_player_bar(
                 right_rect,
                 queue_drawer_open,
                 now_playing_open,
+                volume_wheel.as_deref_mut(),
                 &mut actions,
             );
         }
@@ -910,6 +979,7 @@ pub fn render_player_bar(
                 now_playing_open,
                 true,
                 false,
+                volume_wheel.as_deref_mut(),
                 &mut actions,
             );
             render_right_controls_zone(
@@ -924,6 +994,7 @@ pub fn render_player_bar(
                 right_rect,
                 queue_drawer_open,
                 now_playing_open,
+                volume_wheel.as_deref_mut(),
                 &mut actions,
             );
         }
@@ -962,6 +1033,7 @@ pub fn render_player_bar(
                 now_playing_open,
                 false,
                 true,
+                volume_wheel.as_deref_mut(),
                 &mut actions,
             );
 
@@ -979,6 +1051,7 @@ pub fn render_player_bar(
                 latch,
                 theme,
                 now,
+                seek_wheel,
             );
             actions.seek_commit_ms = seek_commit;
             actions.seek_preview_ms = seek_preview;
@@ -1022,6 +1095,7 @@ pub fn render_player_bar(
                 right_rect,
                 queue_drawer_open,
                 now_playing_open,
+                volume_wheel,
                 &mut actions,
             );
         }
@@ -1053,6 +1127,7 @@ fn render_track_info_zone(
     now_playing_open: bool,
     song_middle: bool,
     large_art: bool,
+    volume_wheel: Option<&mut VolumeWheel>,
     actions: &mut PlayerBarActions,
 ) {
     let mid_y = zone_rect.center().y;
@@ -1146,6 +1221,12 @@ fn render_track_info_zone(
                 .data(|d| d.get_temp(Id::new(DISC_ANGLE_KEY)))
                 .unwrap_or(0.0);
             paint_mini_disc(ui.painter(), c, r, art_dim, angle);
+            let disc_rect = Rect::from_center_size(c, Vec2::splat(r * 2.0));
+            if let Some(vw) = volume_wheel {
+                if ui.is_enabled() && ui.rect_contains_pointer(disc_rect) {
+                    vw.pointed(disc_rect, Some((c, r)));
+                }
+            }
         }
         art_dim * 0.46
     } else {
@@ -1779,6 +1860,7 @@ fn render_right_controls_zone(
     right_rect: Rect,
     queue_drawer_open: bool,
     now_playing_open: bool,
+    mut volume_wheel: Option<&mut VolumeWheel>,
     actions: &mut PlayerBarActions,
 ) {
     let hover_pill = unorm_ink(theme.is_light, 0.09);
@@ -1876,6 +1958,9 @@ fn render_right_controls_zone(
                     78.0,
                     theme,
                 );
+                if let Some(vw) = volume_wheel.as_deref_mut() {
+                    vw.rect_target(ui, s_resp.rect.expand2(vec2(0.0, 6.0)));
+                }
                 if s_resp.changed() {
                     actions.set_volume = Some((vol_pct / 100.0).clamp(0.0, 1.0));
                 }
@@ -1904,6 +1989,9 @@ fn render_right_controls_zone(
                     icons::paint_volume_icon_level(painter, center, 19.5 * scale, vol_level, fg);
                 },
             );
+            if let Some(vw) = volume_wheel.as_deref_mut() {
+                vw.rect_target(ui, mute_resp.rect);
+            }
             if theme.classic.controls.volume_on_hover {
                 let screen = ui.ctx().screen_rect();
                 let pop_w = 140.0_f32;
@@ -1926,10 +2014,9 @@ fn render_right_controls_zone(
                     .input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()))
                     .is_some_and(|p| pop_rect.union(mute_resp.rect).expand(6.0).contains(p));
                 let open = mute_resp.hovered() || (was_open && (pointer_in || was_dragging));
-                if mute_resp.hovered() || (open && pointer_in) {
-                    let wheel = ui.input(|i| i.smooth_scroll_delta.y);
-                    if wheel.abs() > 0.1 {
-                        actions.set_volume = Some((state.volume + wheel * 0.0025).clamp(0.0, 1.0));
+                if open {
+                    if let Some(vw) = volume_wheel {
+                        vw.rect_target(ui, pop_rect);
                     }
                 }
                 let pop_a = anim_bool_timed(

@@ -77,6 +77,16 @@ impl Glide {
         self.pending_phases.push_back(phase);
     }
 
+    /// Takes the queued `TouchPhase` metadata for pre-glide wheel consumers.
+    pub fn take_phases(&mut self) -> VecDeque<TouchPhase> {
+        std::mem::take(&mut self.pending_phases)
+    }
+
+    /// Restores unconsumed `TouchPhase` metadata back to the glide filter.
+    pub fn restore_phases(&mut self, phases: VecDeque<TouchPhase>) {
+        self.pending_phases = phases;
+    }
+
     /// Rewrites one frame's `events`, at frame time `time` (seconds). `predicted_dt` paces
     /// a wheel glide, as it always has. Returns whether a glide is still going, which
     /// needs another frame.

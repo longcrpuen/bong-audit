@@ -19,6 +19,7 @@ use souvlaki::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::cache;
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::now_playing::NpTab;
 #[cfg(test)]
@@ -26,17 +27,18 @@ use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::theme::ThemePreset;
 use crate::ui::classic::widgets::{close_active_row_menu, equalizer_shown, skeleton_shown};
 use crate::ui::classic::{ClassicFrameInput, ClassicShell, arrive};
+use crate::ui::row_drag::RowDrag;
+use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{
     ArtistPageState, ExploreState, LibrarySubTab, NavDestination, PlayerBarActions,
     SEARCH_DEBOUNCE_MS, SearchDetailView, SearchState, ToastUndoAction, ViewsActions,
     WindowActions, looks_like_soundcloud_url,
 };
+use crate::ui::volume_wheel::{self, VolumeWheel};
 use crate::ui::wallpaper::WallpaperBackdrop;
 use crate::ui::UiShell;
 
 const SHORTCUT_SEEK_STEP_MS: u64 = 5_000;
-const SHORTCUT_VOLUME_STEP: f32 = 0.05;
-const KEY_SEEK_COALESCE_WINDOW: Duration = Duration::from_millis(80);
 const AUTOCOMPLETE_LIMIT: usize = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +198,11 @@ pub struct BongApp {
     wallpaper_path: Option<String>,
     wallpaper_backdrop: WallpaperBackdrop,
     artwork: ArtworkCache,
+    row_drag: Option<RowDrag>,
+    volume_wheel: VolumeWheel,
+    seek_wheel: SeekWheel,
+    cache_storage: cache::Storage,
+    data_dir: PathBuf,
     search_state: SearchState,
     artist_page: Option<ArtistPageState>,
     artist_cancel: Option<CancellationToken>,
@@ -282,6 +289,7 @@ impl BongApp {
         if let Some(last) = history.first() {
             engine.restore_idle_track(last.to_track());
         }
+        let data_dir = cache::resolve_data_dir(config_path.as_deref());
         let thumbs_dir = config_path
             .as_deref()
             .and_then(|p| p.parent())
@@ -327,6 +335,11 @@ impl BongApp {
             wallpaper_path,
             wallpaper_backdrop: WallpaperBackdrop::default(),
             artwork,
+            row_drag: None,
+            volume_wheel: VolumeWheel::default(),
+            seek_wheel: SeekWheel::default(),
+            cache_storage: cache::Storage::default(),
+            data_dir,
             search_state: SearchState::default(),
             artist_page: None,
             artist_cancel: None,
@@ -1593,6 +1606,9 @@ impl BongApp {
             let latch = &mut self.shell.classic_mut().seek_latch;
             latch.last_seek_prefetch = None;
             latch.pending_key_seek = None;
+            let song = state.active_track.as_ref().map(|t| t.id);
+            let now_secs = ctx.input(|i| i.time);
+            self.seek_wheel_seeked(target_ms as f32 / 1000.0, now_secs, song);
             self.engine.seek(target_ms);
         } else if let Some(preview) = actions.seek_preview_ms {
             let now = Instant::now();
@@ -1696,6 +1712,7 @@ impl BongApp {
         let mut queue_mutated = false;
 
         if let Some((tracks, idx)) = actions.set_queue_and_play {
+            self.row_drag = None;
             self.shell.classic_mut().seek_latch.clear();
             self.cancel_auto_vibe_refill();
             self.auto_vibe_last_triggered = None;
@@ -1761,7 +1778,28 @@ impl BongApp {
             self.maybe_trigger_auto_vibe(ctx, &post);
             queue_mutated = true;
         }
+        if let Some((from, gap, expected_id)) = actions.reorder_queue {
+            if self.engine.reorder_queue(from, gap, expected_id) {
+                self.auto_vibe_last_triggered = None;
+                let post = self.engine.snapshot();
+                self.maybe_trigger_auto_vibe(ctx, &post);
+                queue_mutated = true;
+            }
+        }
+        if let Some((gap, track)) = actions.insert_queue_at {
+            let title = track.title.clone();
+            self.engine.insert_in_queue(gap, track);
+            self.auto_vibe_last_triggered = None;
+            let post = self.engine.snapshot();
+            self.maybe_trigger_auto_vibe(ctx, &post);
+            self.shell
+                .classic_mut()
+                .toast
+                .show(format!("Đã thêm vào hàng đợi: \"{title}\""), None, Instant::now());
+            queue_mutated = true;
+        }
         if actions.clear_queue {
+            self.row_drag = None;
             self.engine.clear_queue();
             self.auto_vibe_last_triggered = None;
             if state.auto_radio_enabled {
@@ -1831,6 +1869,11 @@ impl BongApp {
         }
         if actions.clear_error {
             self.error_msg = None;
+        }
+        if actions.clear_cache {
+            self.evict_non_pinned_artwork();
+            self.cache_storage.clear(ctx, &self.data_dir);
+            ctx.request_repaint();
         }
         if let Some(xfade) = actions.set_crossfade_ms {
             self.engine.set_crossfade_ms(xfade);
@@ -1951,7 +1994,7 @@ impl BongApp {
             }
         }
 
-        for action in consume_shortcut_actions(ctx) {
+        for (action, repeat) in consume_shortcut_actions_with_repeat(ctx) {
             match action {
                 ShortcutAction::FocusSearch => {
                     let classic = self.shell.classic_mut();
@@ -1964,49 +2007,10 @@ impl BongApp {
                     self.engine.toggle_pause();
                 }
                 ShortcutAction::SeekBackward => {
-                    if state.active_track.is_some() {
-                        let target = {
-                            let latch = &mut self.shell.classic_mut().seek_latch;
-                            let base_ms = latch
-                                .seek_drag_ms
-                                .or_else(|| latch.pending_key_seek.map(|(ms, _)| ms))
-                                .or_else(|| latch.pending_seek.map(|(ms, _)| ms))
-                                .unwrap_or(state.position_ms);
-                            let target = base_ms.saturating_sub(SHORTCUT_SEEK_STEP_MS);
-                            let now = Instant::now();
-                            latch.seek_drag_ms = None;
-                            latch.pending_seek = Some((target, now));
-                            latch.pending_seek_gen = state.generation_id.saturating_add(1);
-                            latch.pending_key_seek = Some((target, now));
-                            target
-                        };
-                        self.engine.prefetch_seek_target(target);
-                    }
+                    self.seek_by_key(ctx, state, true, repeat);
                 }
                 ShortcutAction::SeekForward => {
-                    if state.active_track.is_some() {
-                        let clamped = {
-                            let latch = &mut self.shell.classic_mut().seek_latch;
-                            let base_ms = latch
-                                .seek_drag_ms
-                                .or_else(|| latch.pending_key_seek.map(|(ms, _)| ms))
-                                .or_else(|| latch.pending_seek.map(|(ms, _)| ms))
-                                .unwrap_or(state.position_ms);
-                            let next_ms = base_ms.saturating_add(SHORTCUT_SEEK_STEP_MS);
-                            let clamped = if state.duration_ms > 0 {
-                                next_ms.min(state.duration_ms)
-                            } else {
-                                next_ms
-                            };
-                            let now = Instant::now();
-                            latch.seek_drag_ms = None;
-                            latch.pending_seek = Some((clamped, now));
-                            latch.pending_seek_gen = state.generation_id.saturating_add(1);
-                            latch.pending_key_seek = Some((clamped, now));
-                            clamped
-                        };
-                        self.engine.prefetch_seek_target(clamped);
-                    }
+                    self.seek_by_key(ctx, state, false, repeat);
                 }
                 ShortcutAction::PreviousTrack => {
                     self.shell.classic_mut().seek_latch.clear();
@@ -2016,12 +2020,12 @@ impl BongApp {
                     self.advance_next_or_auto_vibe(ctx, state);
                 }
                 ShortcutAction::VolumeUp => {
-                    self.engine
-                        .set_volume((state.volume + SHORTCUT_VOLUME_STEP).clamp(0.0, 1.0));
+                    let step = self.shell.classic().appearance.volume_step as f32 / 100.0;
+                    self.engine.set_volume((state.volume + step).clamp(0.0, 1.0));
                 }
                 ShortcutAction::VolumeDown => {
-                    self.engine
-                        .set_volume((state.volume - SHORTCUT_VOLUME_STEP).clamp(0.0, 1.0));
+                    let step = self.shell.classic().appearance.volume_step as f32 / 100.0;
+                    self.engine.set_volume((state.volume - step).clamp(0.0, 1.0));
                 }
                 ShortcutAction::ZoomIn => {
                     let theme_preset = self.theme_preset;
@@ -2151,22 +2155,6 @@ impl BongApp {
             self.spawn_ram_sample(ctx);
         }
 
-        let key_seek_commit = {
-            let latch = &mut self.shell.classic_mut().seek_latch;
-            if let Some((target_ms, last_key_at)) = latch.pending_key_seek {
-                if last_key_at.elapsed() >= KEY_SEEK_COALESCE_WINDOW {
-                    latch.pending_key_seek = None;
-                    Some(target_ms)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some(target_ms) = key_seek_commit {
-            self.engine.seek(target_ms);
-        }
         let state = self.engine.snapshot();
         let active_cover_url = state
             .active_track
@@ -2279,6 +2267,11 @@ impl BongApp {
                     wallpaper_path: self.wallpaper_path.as_deref(),
                     wallpaper_backdrop: &mut self.wallpaper_backdrop,
                     artwork: &mut self.artwork,
+                    row_drag: &mut self.row_drag,
+                    volume_wheel: &mut self.volume_wheel,
+                    seek_wheel: &mut self.seek_wheel,
+                    cache_storage: &mut self.cache_storage,
+                    data_dir: &self.data_dir,
                 },
             )
         };
@@ -2323,6 +2316,10 @@ impl BongApp {
             ctx.request_repaint();
         }
 
+        let rest_state = self.engine.snapshot();
+        let now_time = ctx.input(|i| i.time);
+        let seek_wait = self.seek_wheel_rest(ctx, &rest_state, now_time);
+
         let post_view_key = self.shell.classic().current_view_key(
             &self.explore_state,
             &self.search_state,
@@ -2366,8 +2363,169 @@ impl BongApp {
             pending_seek: classic.seek_latch.pending_seek.is_some(),
             toast_remaining: classic.toast.remaining(now),
         });
+        let next_repaint = match (next_repaint, seek_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
 
         (frame_out.win_actions, next_repaint)
+    }
+
+    pub fn volume_by_wheel(
+        &mut self,
+        ctx: &egui::Context,
+        events: &mut Vec<egui::Event>,
+        phases: &mut VecDeque<egui::TouchPhase>,
+        time: f64,
+    ) -> bool {
+        let bars = std::mem::take(&mut self.seek_wheel.drawn);
+        let (down, pointer) = ctx.input(|i| (i.pointer.any_down(), i.pointer.latest_pos()));
+        if down {
+            self.volume_wheel.cancel_active();
+        }
+        let step = self.shell.classic().appearance.volume_step;
+        let (delta, consumed) = self
+            .volume_wheel
+            .take(events, phases, time, pointer, &bars, volume_wheel::per_px(step));
+        if delta != 0.0 {
+            let vol = self.engine.snapshot().volume;
+            let to = (vol + delta).clamp(0.0, 1.0);
+            if (to - vol).abs() > f32::EPSILON {
+                self.engine.set_volume(to);
+            }
+        }
+        consumed
+    }
+
+    pub fn seek_by_wheel(
+        &mut self,
+        ctx: &egui::Context,
+        events: &mut Vec<egui::Event>,
+        phases: &mut VecDeque<egui::TouchPhase>,
+        time: f64,
+    ) -> bool {
+        let state = self.engine.snapshot();
+        let song = state.active_track.as_ref().map(|t| t.id);
+        self.seek_wheel_keep(song);
+        let total = Self::seek_length(&state);
+        let pos = self
+            .shell
+            .classic()
+            .seek_latch
+            .wheel_target_ms
+            .unwrap_or(state.position_ms) as f32
+            / 1000.0;
+        let (down, pointer) = ctx.input(|i| (i.pointer.any_down(), i.pointer.latest_pos()));
+        if down || state.active_track.is_none() {
+            self.seek_wheel.clear_over();
+        }
+        let consumed = self.seek_wheel.take(
+            events,
+            phases,
+            time,
+            pointer,
+            pos.min(total.max(0.0)),
+            total,
+        );
+        if consumed {
+            if let Some(target_ms) = self.seek_wheel.target_ms() {
+                self.shell.classic_mut().seek_latch.wheel_target_ms = Some(target_ms);
+                self.engine.prefetch_seek_target(target_ms);
+            }
+        }
+        consumed
+    }
+
+    fn seek_length(state: &AudioState) -> f32 {
+        let ms = if state.duration_ms > 0 {
+            state.duration_ms
+        } else {
+            state.active_track.as_ref().map_or(0, |t| t.duration_ms)
+        };
+        ms as f32 / 1000.0
+    }
+
+    fn seek_wheel_drop(&mut self) {
+        self.shell.classic_mut().seek_latch.wheel_target_ms = None;
+        self.seek_wheel.reset();
+    }
+
+    fn seek_wheel_keep(&mut self, song: Option<u64>) {
+        let shown = self.shell.classic().seek_latch.wheel_target_ms;
+        if self.seek_wheel.stale(shown, song) {
+            self.seek_wheel_drop();
+        }
+        self.seek_wheel.set_song(song);
+    }
+
+    fn seek_wheel_seeked(&mut self, at_secs: f32, now: f64, song: Option<u64>) {
+        self.seek_wheel.now = now;
+        if self
+            .seek_wheel
+            .target()
+            .is_some_and(|t| (t - at_secs).abs() > 0.01)
+        {
+            self.seek_wheel_drop();
+        }
+        if self.seek_wheel.target().is_none() && self.seek_wheel.hold(at_secs, song) {
+            self.shell.classic_mut().seek_latch.wheel_target_ms = self.seek_wheel.target_ms();
+        }
+    }
+
+    fn seek_by_key(&mut self, ctx: &egui::Context, state: &AudioState, back: bool, repeat: bool) {
+        let (down, time) = ctx.input(|i| (i.pointer.any_down(), i.time));
+        if state.active_track.is_none() || down {
+            return;
+        }
+        let song = state.active_track.as_ref().map(|t| t.id);
+        self.seek_wheel_keep(song);
+        let total = Self::seek_length(state);
+        let pos = self
+            .shell
+            .classic()
+            .seek_latch
+            .wheel_target_ms
+            .unwrap_or(state.position_ms) as f32
+            / 1000.0;
+        let now_seek = self
+            .seek_wheel
+            .key(back, repeat, time, pos.min(total.max(0.0)), total);
+        if let Some(target_ms) = self.seek_wheel.target_ms() {
+            self.shell.classic_mut().seek_latch.wheel_target_ms = Some(target_ms);
+            if let Some(t) = now_seek {
+                self.engine.seek((t * 1000.0).round().max(0.0) as u64);
+            } else {
+                self.engine.prefetch_seek_target(target_ms);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn seek_wheel_rest(
+        &mut self,
+        ctx: &egui::Context,
+        state: &AudioState,
+        now: f64,
+    ) -> Option<Duration> {
+        self.seek_wheel.now = now;
+        let song = state.active_track.as_ref().map(|t| t.id);
+        self.seek_wheel_keep(song);
+        if let Some(t) = self.seek_wheel.settled(now) {
+            self.engine.seek((t * 1000.0).round().max(0.0) as u64);
+        }
+        if self
+            .seek_wheel
+            .landed(now, state.position_ms as f32 / 1000.0)
+        {
+            self.seek_wheel_drop();
+        }
+        self.seek_wheel.wait(now).map(|wait| {
+            let delay = Duration::from_secs_f32(wait.max(0.0));
+            ctx.request_repaint_after(delay);
+            delay
+        })
     }
 }
 
@@ -2696,48 +2854,79 @@ pub fn build_play_next_queue(
 
 /// Consumes in-app transport & search keyboard shortcuts (`Ctrl+K` always available;
 /// Space/Arrow shortcuts suppressed whenever a `TextEdit` holds keyboard focus).
+#[cfg(test)]
 pub fn consume_shortcut_actions(ctx: &egui::Context) -> Vec<ShortcutAction> {
+    consume_shortcut_actions_with_repeat(ctx)
+        .into_iter()
+        .map(|(action, _)| action)
+        .collect()
+}
+
+pub fn consume_shortcut_actions_with_repeat(ctx: &egui::Context) -> Vec<(ShortcutAction, bool)> {
     let mut actions = Vec::new();
     let wants_kb = ctx.wants_keyboard_input();
 
     ctx.input_mut(|i| {
+        let arrow_left_repeat = i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: egui::Key::ArrowLeft,
+                    pressed: true,
+                    repeat: true,
+                    ..
+                }
+            )
+        });
+        let arrow_right_repeat = i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: egui::Key::ArrowRight,
+                    pressed: true,
+                    repeat: true,
+                    ..
+                }
+            )
+        });
+
         if i.consume_key(egui::Modifiers::CTRL, egui::Key::K) {
-            actions.push(ShortcutAction::FocusSearch);
+            actions.push((ShortcutAction::FocusSearch, false));
         }
         if i.consume_key(egui::Modifiers::CTRL, egui::Key::Equals)
             || i.consume_key(egui::Modifiers::CTRL, egui::Key::Plus)
         {
-            actions.push(ShortcutAction::ZoomIn);
+            actions.push((ShortcutAction::ZoomIn, false));
         }
         if i.consume_key(egui::Modifiers::CTRL, egui::Key::Minus) {
-            actions.push(ShortcutAction::ZoomOut);
+            actions.push((ShortcutAction::ZoomOut, false));
         }
         if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num0) {
-            actions.push(ShortcutAction::ZoomReset);
+            actions.push((ShortcutAction::ZoomReset, false));
         }
         if wants_kb {
             return;
         }
         if i.consume_key(egui::Modifiers::CTRL, egui::Key::ArrowLeft) {
-            actions.push(ShortcutAction::PreviousTrack);
+            actions.push((ShortcutAction::PreviousTrack, false));
         }
         if i.consume_key(egui::Modifiers::CTRL, egui::Key::ArrowRight) {
-            actions.push(ShortcutAction::NextTrack);
+            actions.push((ShortcutAction::NextTrack, false));
         }
         if i.consume_key(egui::Modifiers::NONE, egui::Key::Space) {
-            actions.push(ShortcutAction::TogglePause);
+            actions.push((ShortcutAction::TogglePause, false));
         }
         if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
-            actions.push(ShortcutAction::SeekBackward);
+            actions.push((ShortcutAction::SeekBackward, arrow_left_repeat));
         }
         if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
-            actions.push(ShortcutAction::SeekForward);
+            actions.push((ShortcutAction::SeekForward, arrow_right_repeat));
         }
         if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
-            actions.push(ShortcutAction::VolumeUp);
+            actions.push((ShortcutAction::VolumeUp, false));
         }
         if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
-            actions.push(ShortcutAction::VolumeDown);
+            actions.push((ShortcutAction::VolumeDown, false));
         }
     });
     actions

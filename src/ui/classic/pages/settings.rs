@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use bong::audio::{AudioState, ProcessMemoryMb};
 use bong::models::{CrossfadeStyle, MAX_CROSSFADE_MS};
 use egui::{
@@ -5,6 +7,7 @@ use egui::{
     Stroke, StrokeKind, pos2, vec2,
 };
 
+use crate::cache;
 use crate::ui::ThemeFamily;
 use crate::ui::classic::arrive;
 use crate::ui::classic::player_bar::paint_slim_slider;
@@ -17,6 +20,7 @@ use crate::ui::classic::widgets::{render_auto_vibe_row, show_vertical_scroll};
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_white};
 use crate::ui::fonts::FontChoice;
 use crate::ui::state::{NavDestination, ViewsActions};
+use crate::ui::volume_wheel;
 
 const COLUMN_GAP_X: f32 = 16.0;
 const SECTION_GAP_Y: f32 = 16.0;
@@ -51,6 +55,7 @@ pub fn preset_grid_layout(avail: f32) -> (usize, f32, f32) {
     (cols, card_w, gap)
 }
 
+#[cfg(test)]
 pub fn render_settings_view(
     ui: &mut egui::Ui,
     theme: &BongTheme,
@@ -59,6 +64,29 @@ pub fn render_settings_view(
     ram: ProcessMemoryMb,
     gpu_adapter_name: &str,
     reset_scroll: bool,
+) -> (ViewsActions, f32, Id, bool) {
+    render_settings_view_with_storage(
+        ui,
+        theme,
+        state,
+        appearance,
+        ram,
+        gpu_adapter_name,
+        reset_scroll,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_settings_view_with_storage(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    state: &AudioState,
+    appearance: &mut AppearanceConfig,
+    ram: ProcessMemoryMb,
+    gpu_adapter_name: &str,
+    reset_scroll: bool,
+    storage: Option<(&mut cache::Storage, &Path, &mut Option<String>)>,
 ) -> (ViewsActions, f32, Id, bool) {
     let mut actions = ViewsActions::default();
     let mut appearance_changed = false;
@@ -97,7 +125,15 @@ pub fn render_settings_view(
                             Layout::top_down(Align::Min),
                             |ui| {
                                 ui.set_width(col_w);
-                                render_audio_column(ui, theme, state, settings_since, &mut actions);
+                                render_audio_column(
+                                    ui,
+                                    theme,
+                                    state,
+                                    appearance,
+                                    settings_since,
+                                    &mut appearance_changed,
+                                    &mut actions,
+                                );
                             },
                         );
                         ui.add_space(COLUMN_GAP_X);
@@ -114,12 +150,22 @@ pub fn render_settings_view(
                                     ram,
                                     gpu_adapter_name,
                                     settings_since,
+                                    storage,
+                                    &mut actions,
                                 );
                             },
                         );
                     });
                 } else {
-                    render_audio_column(ui, theme, state, settings_since, &mut actions);
+                    render_audio_column(
+                        ui,
+                        theme,
+                        state,
+                        appearance,
+                        settings_since,
+                        &mut appearance_changed,
+                        &mut actions,
+                    );
                     ui.add_space(16.0);
                     render_system_column(
                         ui,
@@ -129,6 +175,8 @@ pub fn render_settings_view(
                         ram,
                         gpu_adapter_name,
                         settings_since,
+                        storage,
+                        &mut actions,
                     );
                 }
                 let bottom_sp = theme.page_bottom_spacer();
@@ -1093,7 +1141,9 @@ fn render_audio_column(
     ui: &mut egui::Ui,
     theme: &BongTheme,
     state: &AudioState,
+    cfg: &mut AppearanceConfig,
     settings_since: Option<f64>,
+    appearance_changed: &mut bool,
     actions: &mut ViewsActions,
 ) {
     ui.label(
@@ -1267,6 +1317,30 @@ fn render_audio_column(
             ) {
                 actions.set_auto_radio_enabled = Some(!state.auto_radio_enabled);
             }
+
+            hairline_divider(ui, theme);
+
+            ui.label(
+                RichText::new("Bước âm lượng")
+                    .font(theme.medium(14.0))
+                    .color(theme.on_surface),
+            );
+            ui.label(
+                RichText::new("Mức thay đổi khi cuộn chuột trên âm lượng hoặc ảnh bìa.")
+                    .font(theme.regular(12.0))
+                    .color(theme.on_surface_variant),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                for step in volume_wheel::STEPS {
+                    let label = format!("{step}%");
+                    if chip_option(ui, theme, &label, cfg.volume_step == step) {
+                        cfg.volume_step = step;
+                        *appearance_changed = true;
+                    }
+                }
+            });
         });
     });
 }
@@ -1279,6 +1353,7 @@ fn format_crossfade_ms(ms: u32) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_system_column(
     ui: &mut egui::Ui,
     theme: &BongTheme,
@@ -1287,6 +1362,8 @@ fn render_system_column(
     ram: ProcessMemoryMb,
     gpu_adapter_name: &str,
     settings_since: Option<f64>,
+    storage: Option<(&mut cache::Storage, &Path, &mut Option<String>)>,
+    actions: &mut ViewsActions,
 ) {
     ui.label(
         RichText::new("Hệ thống & Hiệu năng")
@@ -1335,6 +1412,84 @@ fn render_system_column(
                 .font(theme.mono(12.0))
                 .color(theme.on_surface_variant),
             );
+        });
+    });
+
+    ui.add_space(16.0);
+    arrive::item(ui, settings_since, 4, arrive::RISE, |ui| {
+        classic_section_card(ui, theme, |ui| {
+            ui.label(
+                RichText::new("Lưu trữ & Bộ nhớ đệm")
+                    .font(theme.medium(14.0))
+                    .color(theme.on_surface),
+            );
+            ui.label(
+                RichText::new("Ảnh bìa và dữ liệu tạm có thể tải lại; thư viện, cài đặt và nhật ký được giữ nguyên.")
+                    .font(theme.regular(12.0))
+                    .color(theme.on_surface_variant),
+            );
+            ui.add_space(10.0);
+
+            let (size_label, clearing, status_text) = if let Some((st, dir, status)) = storage {
+                let now_secs = ui.input(|i| i.time);
+                let sz = st.size(ui.ctx(), dir, now_secs);
+                if let Some(freed) = st.take_freed() {
+                    *status = Some(format!("Đã giải phóng {}", cache::size_text(freed)));
+                }
+                let text = sz.map_or_else(|| "Đang tính...".to_owned(), cache::size_text);
+                (text, st.clearing(), status.as_deref().map(str::to_owned))
+            } else {
+                ("0 MB".to_owned(), false, None)
+            };
+
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(size_label)
+                            .font(theme.mono(13.5))
+                            .color(theme.primary),
+                    );
+                    if let Some(ref msg) = status_text {
+                        ui.label(
+                            RichText::new(msg)
+                                .font(theme.regular(11.5))
+                                .color(theme.on_surface_variant),
+                        );
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (sec_fill, _, sec_fg) = theme.secondary_button();
+                    let btn_label = if clearing {
+                        "Đang xóa..."
+                    } else {
+                        "Xóa bộ nhớ đệm"
+                    };
+                    let btn = egui::Button::new(
+                        RichText::new(btn_label)
+                            .font(theme.medium(12.5))
+                            .color(if clearing {
+                                theme.on_surface_variant
+                            } else {
+                                sec_fg
+                            }),
+                    )
+                    .fill(if clearing {
+                        unorm_ink(theme.is_light, 0.04)
+                    } else {
+                        sec_fill
+                    })
+                    .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)))
+                    .min_size(vec2(0.0, 32.0))
+                    .corner_radius(CornerRadius::same(12));
+                    let resp = ui.add_enabled(!clearing, btn);
+                    if resp.hovered() && !clearing {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        actions.clear_cache = true;
+                    }
+                });
+            });
         });
     });
 }
@@ -1488,5 +1643,84 @@ mod tests {
             })
             .collect();
         assert_eq!(cards.len(), 5);
+    }
+
+    #[test]
+    fn settings_renders_volume_step_and_cache_storage_across_dark_and_light() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let ctx = egui::Context::default();
+            configure_vietnamese_fonts(&ctx);
+            let mut cfg = AppearanceConfig {
+                preset: PresetId::Clarity,
+                theme_mode: mode,
+                ..Default::default()
+            };
+            let theme = BongTheme::from_appearance(
+                &cfg,
+                None,
+                FLUENT_FALLBACK_ACCENT,
+                mode == ThemeMode::Light,
+            );
+            theme.apply(&ctx);
+            let state = AudioState {
+                is_playing: false,
+                is_buffering: false,
+                is_crossfading: false,
+                next_ready: false,
+                position_ms: 0,
+                duration_ms: 0,
+                active_track: None,
+                loading_track: None,
+                queue: Vec::new().into(),
+                queue_index: None,
+                crossfade_ms: 0,
+                crossfade_style: CrossfadeStyle::Smooth,
+                repeat_mode: bong::models::RepeatMode::Off,
+                shuffle_enabled: false,
+                volume: 0.8,
+                auto_radio_enabled: false,
+                generation_id: 1,
+                confirmed_generation_id: 1,
+                active_voices: 0,
+                last_error: None,
+            };
+            let mut storage = cache::Storage::default();
+            let mut cache_status = None;
+            let temp_dir = std::env::temp_dir().join("bong-settings-cache-ui-test");
+            let mut out = egui::FullOutput::default();
+            for t in [0.0, 2.0] {
+                out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 2400.0))),
+                        time: Some(t),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        arrive::begin_frame(ctx);
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let _ = render_settings_view_with_storage(
+                                ui,
+                                &theme,
+                                &state,
+                                &mut cfg,
+                                ProcessMemoryMb::default(),
+                                "TestGPU",
+                                false,
+                                Some((&mut storage, &temp_dir, &mut cache_status)),
+                            );
+                        });
+                    },
+                );
+            }
+            for expected in ["Bước âm lượng", "5%", "Lưu trữ & Bộ nhớ đệm", "Xóa bộ nhớ đệm"] {
+                assert!(
+                    out.shapes.iter().any(|cs| match &cs.shape {
+                        egui::Shape::Text(t) => t.galley.job.text.contains(expected),
+                        _ => false,
+                    }),
+                    "mode {mode:?} must render '{expected}'"
+                );
+            }
+        }
     }
 }

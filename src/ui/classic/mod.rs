@@ -15,13 +15,14 @@ pub mod vector;
 pub mod widgets;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use bong::audio::{AudioState, ProcessMemoryMb};
 use bong::models::{PlayHistoryEntry, Track};
 use egui::{Color32, Id};
 
+use crate::cache;
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::backdrop::CoverBackdrop;
 use crate::ui::classic::chrome::{
@@ -29,29 +30,33 @@ use crate::ui::classic::chrome::{
     paint_page_top_fade, render_floating_search_header, render_nav_rail, render_window_controls,
 };
 use crate::ui::classic::now_playing::{
-    NOW_PLAYING_ANIM_SECS, NowPlayingTransition, NpTab, np_covers_page, render_now_playing_sheet_ex,
-    step_now_playing_state,
+    NOW_PLAYING_ANIM_SECS, NowPlayingTransition, NpTab, np_covers_page,
+    render_now_playing_sheet_full, step_now_playing_state,
 };
 use crate::ui::classic::pages::{
     artist::render_artist_view, explore::render_explore_view, home::render_home_view,
-    library::render_library_view, search::render_search_view, settings::render_settings_view,
+    library::render_library_view_with_drag, search::render_search_view_with_drag,
+    settings::render_settings_view_with_storage,
 };
 use crate::ui::classic::player_bar::{
-    DISC_ANGLE_KEY, DISC_SLIDE_ANIM_KEY, compute_floating_bar_rect, render_player_bar,
+    DISC_ANGLE_KEY, DISC_SLIDE_ANIM_KEY, compute_floating_bar_rect, render_player_bar_ex,
 };
 use crate::ui::classic::preset::{
     AppearanceConfig, BgAnimGuardInput, read_windows_accent_color,
     read_windows_apps_use_light_theme, should_animate_bg, should_spin_disc,
 };
-use crate::ui::classic::queue::render_queue_drawer;
+use crate::ui::classic::queue::render_queue_drawer_with_drag;
 use crate::ui::classic::theme::{BongTheme, ThemePreset, np_chrome_t};
 use crate::ui::classic::toast::render_toast;
 use crate::ui::fonts::install_fonts;
+use crate::ui::row_drag::{self, RowDrag};
+use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{
     ArtistPageState, DetailKindKey, ExploreState, LibrarySubTab, MascotSlots, NavDestination,
     PlayerBarActions, SearchBarAction, SearchBarState, SearchDetailView, SearchState,
     SeekLatchState, ToastState, ToastUndoAction, ViewKey, ViewsActions, WindowActions,
 };
+use crate::ui::volume_wheel::VolumeWheel;
 use crate::ui::wallpaper::WallpaperBackdrop;
 use crate::ui::window_frame::handle_edge_resize_hit_targets;
 
@@ -85,6 +90,11 @@ pub struct ClassicFrameInput<'a> {
     pub wallpaper_path: Option<&'a str>,
     pub wallpaper_backdrop: &'a mut WallpaperBackdrop,
     pub artwork: &'a mut ArtworkCache,
+    pub row_drag: &'a mut Option<RowDrag>,
+    pub volume_wheel: &'a mut VolumeWheel,
+    pub seek_wheel: &'a mut SeekWheel,
+    pub cache_storage: &'a mut cache::Storage,
+    pub data_dir: &'a Path,
 }
 
 #[derive(Default)]
@@ -118,6 +128,7 @@ pub struct ClassicShell {
     pub last_view_key: ViewKey,
     pub arrive_active: bool,
     pub shelf_scroll_active: bool,
+    pub row_drag_active: bool,
     pub queue_drawer_open: bool,
     pub queue_drawer_animating: bool,
     pub now_playing_open: bool,
@@ -134,6 +145,7 @@ pub struct ClassicShell {
     pub toast: ToastState,
     pub search_bar: SearchBarState,
     pub seek_latch: SeekLatchState,
+    pub cache_status: Option<String>,
     pub tab_changed_this_frame: bool,
     pub last_search_header_visible: bool,
     pub last_vertical_scroll_id: Option<Id>,
@@ -179,6 +191,7 @@ impl ClassicShell {
             },
             arrive_active: false,
             shelf_scroll_active: false,
+            row_drag_active: false,
             queue_drawer_open: false,
             queue_drawer_animating: false,
             now_playing_open: false,
@@ -195,6 +208,7 @@ impl ClassicShell {
             toast: ToastState::default(),
             search_bar: SearchBarState::default(),
             seek_latch: SeekLatchState::default(),
+            cache_status: None,
             tab_changed_this_frame: false,
             last_search_header_visible: true,
             last_vertical_scroll_id: None,
@@ -273,6 +287,7 @@ impl ClassicShell {
 
     pub fn has_active_animation(&self) -> bool {
         self.arrive_active
+            || self.row_drag_active
             || self.rail_anim_start.is_some()
             || self.queue_drawer_animating
             || self.now_playing_animating
@@ -306,7 +321,7 @@ impl ClassicShell {
         self.last_frame_at = now;
         let now_secs = ctx.input(|i| i.time);
 
-        arrive::begin_frame(ctx);
+        arrive::begin_frame_with_speed(ctx, self.theme.anim_speed);
         shelf::begin_frame(ctx);
         crate::ui::classic::vector::set_active_preset(ctx, self.theme.classic.id);
 
@@ -439,7 +454,7 @@ impl ClassicShell {
                 .show(ctx, |ui| {
                     ui.set_min_size(float_rect.size());
                     ui.set_max_size(float_rect.size());
-                    render_player_bar(
+                    render_player_bar_ex(
                         ui,
                         &self.theme,
                         input.state,
@@ -450,6 +465,8 @@ impl ClassicShell {
                         self.rail_width,
                         &mut self.mascot_slots,
                         &mut self.seek_latch,
+                        Some(input.seek_wheel),
+                        Some(input.volume_wheel),
                     )
                 })
                 .inner
@@ -468,7 +485,7 @@ impl ClassicShell {
                 .fade_in(false)
                 .show(ctx, |ui| {
                     ui.set_max_size(egui::vec2(ctx.screen_rect().width(), bar_reserve_h));
-                    render_player_bar(
+                    render_player_bar_ex(
                         ui,
                         &self.theme,
                         input.state,
@@ -479,6 +496,8 @@ impl ClassicShell {
                         self.rail_width,
                         &mut self.mascot_slots,
                         &mut self.seek_latch,
+                        Some(input.seek_wheel),
+                        Some(input.volume_wheel),
                     )
                 })
                 .inner
@@ -496,17 +515,19 @@ impl ClassicShell {
             self.theme.bar_height()
         };
         let side_queue_open = self.queue_drawer_open && !self.now_playing_open;
-        let (queue_actions, queue_close, queue_anim, queue_width_changed) = render_queue_drawer(
-            ctx,
-            &self.theme,
-            input.state,
-            input.liked_ids,
-            input.artwork,
-            side_queue_open,
-            drawer_bottom_reserve,
-            &mut self.appearance.queue_drawer_width,
-            &mut out.win_actions,
-        );
+        let (queue_actions, queue_close, queue_anim, queue_width_changed) =
+            render_queue_drawer_with_drag(
+                ctx,
+                &self.theme,
+                input.state,
+                input.liked_ids,
+                input.artwork,
+                side_queue_open,
+                drawer_bottom_reserve,
+                &mut self.appearance.queue_drawer_width,
+                &mut out.win_actions,
+                Some(input.row_drag),
+            );
         self.queue_drawer_animating = queue_anim;
         if queue_close {
             self.queue_drawer_open = false;
@@ -570,6 +591,9 @@ impl ClassicShell {
                 self.last_view_key = cur_view_key;
                 self.pending_scroll_reset = true;
                 self.tab_changed_this_frame = true;
+                if self.nav != NavDestination::Settings {
+                    self.cache_status = None;
+                }
                 arrive::page(ctx, now_secs);
             }
 
@@ -610,7 +634,7 @@ impl ClassicShell {
                             reset_scroll,
                             input.artwork,
                         ),
-                        NavDestination::Search => render_search_view(
+                        NavDestination::Search => render_search_view_with_drag(
                             ui,
                             &self.theme,
                             input.state,
@@ -622,8 +646,9 @@ impl ClassicShell {
                             input.error_msg,
                             input.has_dismissable_error,
                             reset_scroll,
+                            Some(input.row_drag),
                         ),
-                        NavDestination::Library => render_library_view(
+                        NavDestination::Library => render_library_view_with_drag(
                             ui,
                             &self.theme,
                             input.state,
@@ -633,17 +658,24 @@ impl ClassicShell {
                             input.history,
                             reset_scroll,
                             input.artwork,
+                            Some(input.row_drag),
                         ),
                         NavDestination::Settings => {
-                            let (actions, scrolled, sid, changed) = render_settings_view(
-                                ui,
-                                &self.theme,
-                                input.state,
-                                &mut self.appearance,
-                                input.ram,
-                                input.gpu_adapter_name,
-                                reset_scroll,
-                            );
+                            let (actions, scrolled, sid, changed) =
+                                render_settings_view_with_storage(
+                                    ui,
+                                    &self.theme,
+                                    input.state,
+                                    &mut self.appearance,
+                                    input.ram,
+                                    input.gpu_adapter_name,
+                                    reset_scroll,
+                                    Some((
+                                        input.cache_storage,
+                                        input.data_dir,
+                                        &mut self.cache_status,
+                                    )),
+                                );
                             if changed {
                                 appearance_changed = true;
                             }
@@ -715,7 +747,7 @@ impl ClassicShell {
         }
 
         let np_bottom_reserve = self.theme.bar_height();
-        let (np_actions, np_close, np_extra_anim, np_bd_anim) = render_now_playing_sheet_ex(
+        let (np_actions, np_close, np_extra_anim, np_bd_anim) = render_now_playing_sheet_full(
             ctx,
             &self.theme,
             input.state,
@@ -733,6 +765,8 @@ impl ClassicShell {
             &mut out.win_actions,
             self.bg_time,
             input.audio_level,
+            Some(input.volume_wheel),
+            Some(input.row_drag),
         );
         self.now_playing_animating = np_step.slide_animating || np_extra_anim;
         self.backdrop_animating = page_bd_animating || np_bd_anim || np_step.accent_animating;
@@ -767,6 +801,7 @@ impl ClassicShell {
         out.debounce_repaint = debounce_repaint;
         self.arrive_active = arrive::is_active(ctx);
         self.shelf_scroll_active = shelf::is_active(ctx);
+        self.row_drag_active = row_drag::is_dragging(input.row_drag);
         out
     }
 }
@@ -789,7 +824,13 @@ fn merge_views_actions(a: ViewsActions, b: ViewsActions, c: ViewsActions) -> Vie
             .remove_queue_index
             .or(b.remove_queue_index)
             .or(a.remove_queue_index),
+        reorder_queue: c.reorder_queue.or(b.reorder_queue).or(a.reorder_queue),
+        insert_queue_at: c
+            .insert_queue_at
+            .or(b.insert_queue_at)
+            .or(a.insert_queue_at),
         clear_queue: a.clear_queue || b.clear_queue || c.clear_queue,
+        clear_cache: a.clear_cache || b.clear_cache || c.clear_cache,
         play_history_entry: c
             .play_history_entry
             .or(b.play_history_entry)

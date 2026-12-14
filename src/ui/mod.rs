@@ -1,8 +1,12 @@
+pub mod arrive;
 pub mod artwork;
 pub mod classic;
 pub mod color;
 pub mod fonts;
+pub mod row_drag;
+pub mod seek_wheel;
 pub mod state;
+pub mod volume_wheel;
 pub mod wallpaper;
 pub mod wheel;
 pub mod window_frame;

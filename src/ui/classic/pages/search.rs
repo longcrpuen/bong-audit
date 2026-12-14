@@ -16,11 +16,13 @@ use crate::ui::classic::widgets::{
     SmoothShelf, clickable_artist_label, concentric_outer, empty_box, format_compact_count,
     paint_artwork_thumb, paint_artwork_thumb_at, paint_avatar, render_error_banner,
     render_shelf_header, render_skeleton_track_rows, render_skeleton_unified_search,
-    render_track_context_menu_button, render_track_rows_slice, show_vertical_scroll,
+    render_track_context_menu_button, render_track_rows_slice_draggable, show_vertical_scroll,
 };
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink};
+use crate::ui::row_drag::RowDrag;
 use crate::ui::state::{NavDestination, SearchDetailView, SearchState, ViewsActions, format_duration_ms};
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_search_view(
     ui: &mut egui::Ui,
@@ -35,6 +37,37 @@ pub fn render_search_view(
     has_dismissable_error: bool,
     reset_scroll: bool,
 ) -> (ViewsActions, f32, Id) {
+    render_search_view_with_drag(
+        ui,
+        theme,
+        state,
+        search_state,
+        is_searching,
+        liked_ids,
+        artwork,
+        status_msg,
+        error_msg,
+        has_dismissable_error,
+        reset_scroll,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_search_view_with_drag(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    state: &AudioState,
+    search_state: &SearchState,
+    is_searching: bool,
+    liked_ids: &HashSet<u64>,
+    artwork: &mut ArtworkCache,
+    status_msg: &str,
+    error_msg: Option<&str>,
+    has_dismissable_error: bool,
+    reset_scroll: bool,
+    mut row_drag: Option<&mut Option<RowDrag>>,
+) -> (ViewsActions, f32, Id) {
     let mut actions = ViewsActions::default();
 
     if let Some(ref detail) = search_state.detail {
@@ -48,6 +81,7 @@ pub fn render_search_view(
             error_msg,
             has_dismissable_error,
             reset_scroll,
+            row_drag,
             &mut actions,
         );
         return (actions, scrolled, scroll_id);
@@ -173,6 +207,7 @@ pub fn render_search_view(
                                             state.is_playing,
                                             liked_ids,
                                             artwork,
+                                            row_drag.as_deref_mut(),
                                             &mut actions,
                                         );
                                     },
@@ -203,6 +238,7 @@ pub fn render_search_view(
                                     state.is_playing,
                                     liked_ids,
                                     artwork,
+                                    row_drag.as_deref_mut(),
                                     &mut actions,
                                 );
                             }
@@ -252,7 +288,7 @@ pub fn render_search_view(
                             .color(theme.on_surface),
                     );
                     ui.add_space(6.0);
-                    render_track_rows_slice(
+                    render_track_rows_slice_draggable(
                         ui,
                         theme,
                         &results.tracks[4..],
@@ -263,6 +299,7 @@ pub fn render_search_view(
                         liked_ids,
                         artwork,
                         "search_more_tracks",
+                        row_drag,
                         &mut actions,
                     );
                 }
@@ -514,6 +551,7 @@ fn render_featured_tracks_section(
     is_playing: bool,
     liked_ids: &HashSet<u64>,
     artwork: &mut ArtworkCache,
+    row_drag: Option<&mut Option<RowDrag>>,
     actions: &mut ViewsActions,
 ) {
     ui.label(
@@ -522,7 +560,7 @@ fn render_featured_tracks_section(
             .color(theme.on_surface),
     );
     ui.add_space(6.0);
-    render_track_rows_slice(
+    render_track_rows_slice_draggable(
         ui,
         theme,
         top_tracks,
@@ -533,6 +571,7 @@ fn render_featured_tracks_section(
         liked_ids,
         artwork,
         "search_featured_tracks",
+        row_drag,
         actions,
     );
 }
@@ -812,6 +851,7 @@ fn render_search_detail(
     error_msg: Option<&str>,
     has_dismissable_error: bool,
     reset_scroll: bool,
+    row_drag: Option<&mut Option<RowDrag>>,
     actions: &mut ViewsActions,
 ) -> (f32, Id) {
     let salt = "bong_playlist_detail_scroll";
@@ -973,7 +1013,7 @@ fn render_search_detail(
                 } else if tracks.is_empty() {
                     empty_box(ui, theme, "Chưa có bài hát nào để hiển thị.");
                 } else {
-                    render_track_rows_slice(
+                    render_track_rows_slice_draggable(
                         ui,
                         theme,
                         tracks,
@@ -984,6 +1024,7 @@ fn render_search_detail(
                         liked_ids,
                         artwork,
                         group_key,
+                        row_drag,
                         actions,
                     );
                 }

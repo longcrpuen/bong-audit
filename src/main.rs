@@ -1,5 +1,6 @@
 mod app;
 mod awake;
+mod cache;
 mod occluded;
 #[cfg(windows)]
 mod renderer;
@@ -953,12 +954,32 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                 let frame_time_secs = frame_start
                     .saturating_duration_since(rt.app_start)
                     .as_secs_f64();
+                let input_time = raw_input.time.unwrap_or(frame_time_secs);
+                ui::row_drag::note_pointer(&rt.egui_ctx, &raw_input.events);
+                let mut wheel_phases = rt.wheel_glide.take_phases();
+                if rt.app.volume_by_wheel(
+                    &rt.egui_ctx,
+                    &mut raw_input.events,
+                    &mut wheel_phases,
+                    input_time,
+                ) {
+                    rt.wheel_glide.stop();
+                }
+                if rt.app.seek_by_wheel(
+                    &rt.egui_ctx,
+                    &mut raw_input.events,
+                    &mut wheel_phases,
+                    input_time,
+                ) {
+                    rt.wheel_glide.stop_coast();
+                }
+                rt.wheel_glide.restore_phases(wheel_phases);
                 let predicted_dt = (1.0 / self.pacer.monitor_hz.max(1.0) as f32).clamp(0.001, 0.05);
                 let viewport_h = (size.height as f32 / rt.window.scale_factor().max(0.5) as f32)
                     .max(1.0);
                 let glide_active = rt.wheel_glide.filter(
                     &mut raw_input.events,
-                    frame_time_secs,
+                    input_time,
                     predicted_dt,
                     viewport_h,
                 );
@@ -1072,7 +1093,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     self.schedule_repaint_from(frame_start, delay.max(floor));
                 }
                 if let Some(vp) = full_output.viewport_output.get(&egui::ViewportId::ROOT) {
-                    if !vp.repaint_delay.is_zero() && vp.repaint_delay < Duration::from_secs(2) {
+                    if !vp.repaint_delay.is_zero() && vp.repaint_delay <= Duration::from_secs(2) {
                         self.schedule_repaint_from(frame_start, vp.repaint_delay.max(floor));
                     }
                 }

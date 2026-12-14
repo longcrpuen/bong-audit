@@ -9,14 +9,15 @@ use crate::ui::classic::arrive;
 use crate::ui::classic::icons;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
-    SQUARE_CARD_GAP, TRACK_ROW_GAP, SmoothShelf, empty_box,
-    render_clickable_track_row, render_shelf_header, render_square_track_card,
-    render_track_rows_slice, show_vertical_scroll, square_card_size, visible_rows_range,
+    SQUARE_CARD_GAP, TRACK_ROW_GAP, SmoothShelf, empty_box, render_clickable_track_row,
+    render_shelf_header, render_square_track_card, render_track_rows_slice_draggable,
+    show_vertical_scroll, square_card_size, visible_rows_range,
 };
+use crate::ui::row_drag::{self, RowDrag};
 use crate::ui::state::{LibrarySubTab, NavDestination, ViewsActions};
 
 #[allow(clippy::too_many_arguments)]
-pub fn render_library_view(
+pub fn render_library_view_with_drag(
     ui: &mut egui::Ui,
     theme: &BongTheme,
     state: &AudioState,
@@ -26,6 +27,7 @@ pub fn render_library_view(
     history: &[PlayHistoryEntry],
     reset_scroll: bool,
     artwork: &mut ArtworkCache,
+    mut row_drag: Option<&mut Option<RowDrag>>,
 ) -> (ViewsActions, f32, Id) {
     let mut actions = ViewsActions::default();
     let active_id = state.active_track.as_ref().map(|t| t.id);
@@ -173,7 +175,7 @@ pub fn render_library_view(
                                     .color(theme.on_surface),
                             );
                             ui.add_space(6.0);
-                            render_track_rows_slice(
+                            render_track_rows_slice_draggable(
                                 ui,
                                 theme,
                                 liked_tracks,
@@ -184,6 +186,7 @@ pub fn render_library_view(
                                 liked_ids,
                                 artwork,
                                 "bong_lib_liked_rows",
+                                row_drag.as_deref_mut(),
                                 &mut actions,
                             );
                         }
@@ -252,7 +255,9 @@ pub fn render_library_view(
                             ui.add_space(6.0);
 
                             ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
-                            let stride = theme.classic.row_look.height + TRACK_ROW_GAP;
+                            let row_h = theme.classic.row_look.height;
+                            let stride = row_h + TRACK_ROW_GAP;
+                            let list_id = Id::new("bong_lib_history_drag");
                             let hist_since = arrive::group(ui, "lib_history");
                             let (first, last) = visible_rows_range(
                                 history.len(),
@@ -268,6 +273,11 @@ pub fn render_library_view(
 
                             for (idx, entry) in history.iter().enumerate().take(last).skip(first) {
                                 arrive::item(ui, hist_since, idx, arrive::RISE, |ui| {
+                                    let prev_op = ui.opacity();
+                                    let entry_track = entry.to_track();
+                                    if let Some(drag) = row_drag.as_deref_mut() {
+                                        row_drag::grip(ui, drag, list_id, idx, &entry_track, row_h);
+                                    }
                                     let is_active = active_id == Some(entry.track_id);
                                     let is_liked = liked_ids.contains(&entry.track_id);
                                     let outcome = render_clickable_track_row(
@@ -283,21 +293,22 @@ pub fn render_library_view(
                                         state.is_playing,
                                         is_liked,
                                     );
+                                    ui.set_opacity(prev_op);
                                     if outcome.artist_clicked {
                                         actions.open_artist_by_name =
                                             Some((entry.artist.clone(), entry.permalink_url.clone()));
                                     }
                                     if outcome.play_next_clicked {
-                                        actions.play_next = Some(entry.to_track());
+                                        actions.play_next = Some(entry_track.clone());
                                     }
                                     if outcome.enqueue_clicked {
-                                        actions.enqueue = Some(entry.to_track());
+                                        actions.enqueue = Some(entry_track.clone());
                                     }
                                     if outcome.copy_url_clicked {
                                         actions.copy_url = Some(entry.permalink_url.clone());
                                     }
                                     if outcome.like_clicked {
-                                        actions.toggle_like = Some(entry.to_track());
+                                        actions.toggle_like = Some(entry_track.clone());
                                     }
                                     if outcome.row_clicked {
                                         actions.play_history_entry = Some(entry.clone());
@@ -309,6 +320,9 @@ pub fn render_library_view(
                                 let rem = history.len() - last;
                                 let bot_h = (rem as f32 * stride - TRACK_ROW_GAP).max(0.0);
                                 ui.allocate_space(vec2(ui.available_width().max(1.0), bot_h));
+                            }
+                            if let Some(drag) = row_drag {
+                                row_drag::carry(ui, drag, list_id, theme, artwork);
                             }
                         }
                     }

@@ -391,6 +391,28 @@ fn resolve_next_queue_index(
     }
 }
 
+fn remap_index_after_move(cur: usize, from: usize, to: usize) -> usize {
+    if cur == from {
+        to
+    } else if from < cur && cur <= to {
+        cur - 1
+    } else if to <= cur && cur < from {
+        cur + 1
+    } else {
+        cur
+    }
+}
+
+fn next_queued_track_id(st: &EngineMutableState) -> Option<u64> {
+    let next_idx = resolve_next_queue_index(
+        st.snapshot.queue.len(),
+        st.nav_queue_index(),
+        st.snapshot.repeat_mode,
+        false,
+    )?;
+    st.snapshot.queue.get(next_idx).map(|t| t.id)
+}
+
 struct PendingLoad {
     generation_id: u64,
     cancel: CancellationToken,
@@ -1203,6 +1225,88 @@ impl AudioEngine {
             st.snapshot.queue = Arc::from(next_q);
         }
         maybe_schedule_prefetch(&self.inner);
+    }
+
+    /// Reorders a track in the playback queue from `from` to gap `gap` (0 = before first),
+    /// preserving `queue_index` on the active track and re-arming Deck B if the next track changed.
+    pub fn reorder_queue(&self, from: usize, gap: usize, expected_track_id: u64) -> bool {
+        let next_changed;
+        let updated = {
+            let Ok(mut st) = self.inner.state.lock() else {
+                return false;
+            };
+            let len = st.snapshot.queue.len();
+            if from >= len || st.snapshot.queue[from].id != expected_track_id {
+                return false;
+            }
+            if gap == from || gap == from + 1 {
+                return false;
+            }
+            let to = if gap > from { gap - 1 } else { gap }.min(len - 1);
+            if to == from {
+                return false;
+            }
+            let prev_next_id = next_queued_track_id(&st);
+            let mut next_q = st.snapshot.queue.to_vec();
+            let track = next_q.remove(from);
+            next_q.insert(to, track);
+            st.snapshot.queue = Arc::from(next_q);
+            if let Some(cur) = st.snapshot.queue_index {
+                st.snapshot.queue_index = Some(remap_index_after_move(cur, from, to));
+            }
+            if let Some(p_idx) = st.pending_queue_index {
+                st.pending_queue_index = Some(remap_index_after_move(p_idx, from, to));
+            }
+            next_changed = next_queued_track_id(&st) != prev_next_id;
+            if next_changed {
+                st.cancel_prefetch();
+            }
+            true
+        };
+        if updated {
+            if next_changed {
+                maybe_schedule_prefetch(&self.inner);
+            }
+            notify_ui(&self.inner);
+        }
+        updated
+    }
+
+    /// Inserts `track` at queue gap `gap` (0 = before first), preserving `queue_index` on the
+    /// active track and re-arming Deck B if the next track changed.
+    pub fn insert_in_queue(&self, gap: usize, track: Track) {
+        let next_changed = {
+            let Ok(mut st) = self.inner.state.lock() else {
+                return;
+            };
+            let prev_next_id = next_queued_track_id(&st);
+            if let Some(ref mut orig) = st.unshuffled_queue {
+                orig.push(track.clone());
+            }
+            let mut next_q = st.snapshot.queue.to_vec();
+            let insert_at = gap.min(next_q.len());
+            next_q.insert(insert_at, track);
+            st.snapshot.queue = Arc::from(next_q);
+            if let Some(cur) = st.snapshot.queue_index {
+                if insert_at <= cur {
+                    st.snapshot.queue_index = Some(cur + 1);
+                }
+            }
+            if let Some(p_idx) = st.pending_queue_index {
+                if insert_at <= p_idx {
+                    st.pending_queue_index = Some(p_idx + 1);
+                }
+            }
+            let changed = next_queued_track_id(&st) != prev_next_id;
+            if changed {
+                st.cancel_prefetch();
+            }
+            changed
+        };
+        if next_changed {
+            maybe_schedule_prefetch(&self.inner);
+        }
+        notify_ui(&self.inner);
     }
 
     /// Removes the track at `index` from the queue, keeping `queue_index` valid and re-syncing Deck B prefetch.
@@ -6374,5 +6478,75 @@ mod tests {
             assert!(id1.is_some());
             assert_eq!(id1, id2);
         }
+    }
+
+    #[test]
+    fn reorder_and_insert_queue_preserve_current_index_and_detect_next_track_change() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+        rt.block_on(async {
+            let db = Db::open_in_memory().expect("in-memory db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed client_id");
+            let sc = ScClient::new(db.clone()).expect("sc client");
+            let engine = AudioEngine::new_headless_for_test(
+                sc,
+                db,
+                tokio::runtime::Handle::current(),
+                48_000,
+            );
+
+            let track = |id: u64| Track {
+                id,
+                title: format!("Track {id}"),
+                artist: "Bông".into(),
+                duration_ms: 180_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: format!("https://soundcloud.com/bong/{id}"),
+                transcodings: vec![],
+            };
+
+            {
+                let mut st = engine.inner.state.lock().expect("lock");
+                st.snapshot.queue = Arc::from(vec![track(1), track(2), track(3), track(4)]);
+                st.snapshot.queue_index = Some(1);
+            }
+
+            // Moving row 0 past active row 1 -> active track 2 shifts to index 0.
+            assert!(engine.reorder_queue(0, 3, 1));
+            let s1 = engine.snapshot();
+            let ids1: Vec<u64> = s1.queue.iter().map(|t| t.id).collect();
+            assert_eq!(ids1, vec![2, 3, 1, 4]);
+            assert_eq!(s1.queue_index, Some(0));
+            assert_eq!(s1.queue[0].id, 2);
+
+            // Moving active row 0 to gap 4 -> active track 2 moves to index 3.
+            assert!(engine.reorder_queue(0, 4, 2));
+            let s2 = engine.snapshot();
+            let ids2: Vec<u64> = s2.queue.iter().map(|t| t.id).collect();
+            assert_eq!(ids2, vec![3, 1, 4, 2]);
+            assert_eq!(s2.queue_index, Some(3));
+
+            // Mismatched track id is rejected.
+            assert!(!engine.reorder_queue(0, 2, 999));
+
+            // Inserting before active track shifts queue_index by +1.
+            engine.insert_in_queue(1, track(9));
+            let s3 = engine.snapshot();
+            let ids3: Vec<u64> = s3.queue.iter().map(|t| t.id).collect();
+            assert_eq!(ids3, vec![3, 9, 1, 4, 2]);
+            assert_eq!(s3.queue_index, Some(4));
+
+            // Inserting after active track leaves queue_index unchanged.
+            engine.insert_in_queue(5, track(10));
+            let s4 = engine.snapshot();
+            let ids4: Vec<u64> = s4.queue.iter().map(|t| t.id).collect();
+            assert_eq!(ids4, vec![3, 9, 1, 4, 2, 10]);
+            assert_eq!(s4.queue_index, Some(4));
+        });
     }
 }

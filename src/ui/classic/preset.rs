@@ -19,6 +19,10 @@ const fn default_queue_drawer_width() -> f32 {
     QUEUE_DRAWER_DEFAULT_W
 }
 
+const fn default_volume_step() -> u32 {
+    crate::ui::volume_wheel::DEFAULT_STEP
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlassSpec {
     pub blur_px: f32,
@@ -1195,6 +1199,8 @@ pub struct AppearanceConfig {
     pub anim_speed: f32,
     #[serde(default = "default_queue_drawer_width")]
     pub queue_drawer_width: f32,
+    #[serde(default = "default_volume_step")]
+    pub volume_step: u32,
 }
 
 impl Default for AppearanceConfig {
@@ -1222,6 +1228,7 @@ impl Default for AppearanceConfig {
             ui_zoom: 1.0,
             anim_speed: 1.0,
             queue_drawer_width: QUEUE_DRAWER_DEFAULT_W,
+            volume_step: crate::ui::volume_wheel::DEFAULT_STEP,
         }
     }
 }
@@ -1258,6 +1265,10 @@ impl AppearanceConfig {
         self.queue_drawer_width = self
             .queue_drawer_width
             .clamp(QUEUE_DRAWER_MIN_W, QUEUE_DRAWER_MAX_W);
+
+        if !crate::ui::volume_wheel::STEPS.contains(&self.volume_step) {
+            self.volume_step = crate::ui::volume_wheel::DEFAULT_STEP;
+        }
     }
 
     pub fn resolved_font(&self) -> UiFontFamily {
