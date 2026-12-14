@@ -270,12 +270,23 @@ fn compute_automix_params(
                     loudness_match: false,
                 }
             } else if is_rapid_skip {
-                AutoMixParams {
-                    crossfade_ms: RAPID_SKIP_CROSSFADE_MS
-                        .min(user_crossfade_ms)
-                        .max(MICRO_RAMP_MS),
-                    style: CrossfadeStyle::Smooth,
-                    loudness_match: false,
+                let max_for_track = max_crossfade_for_track_duration(track_duration_ms);
+                let ceiling = RAPID_SKIP_CROSSFADE_MS
+                    .min(user_crossfade_ms)
+                    .min(max_for_track);
+                if ceiling == 0 {
+                    AutoMixParams {
+                        crossfade_ms: 0,
+                        style: CrossfadeStyle::Smooth,
+                        loudness_match: false,
+                    }
+                } else {
+                    let min_floor = MICRO_RAMP_MS.min(ceiling);
+                    AutoMixParams {
+                        crossfade_ms: ceiling.max(min_floor),
+                        style: CrossfadeStyle::Smooth,
+                        loudness_match: false,
+                    }
                 }
             } else {
                 let manual_cap = match style {
@@ -527,8 +538,9 @@ impl EngineMutableState {
         self.pending_queue_index.or(self.snapshot.queue_index)
     }
 
-    /// Records a manual switch timestamp and returns `true` when rapid-skip protection should
-    /// cut quickly (within rapid window, superseded pending load, or active manual crossfade).
+    /// Records a manual switch timestamp and returns `true` when rapid/stacked-skip protection
+    /// should use a smooth `RAPID_SKIP_CROSSFADE_MS` (750 ms) transition (within rapid window,
+    /// superseded pending load, or any active crossfade).
     fn detect_and_mark_manual_switch(
         &mut self,
         telemetry_crossfading: bool,
@@ -538,11 +550,13 @@ impl EngineMutableState {
         let within_window = self
             .last_switch_at
             .is_some_and(|t| now.saturating_duration_since(t) < RAPID_SKIP_WINDOW);
-        let active_manual_xfade = self
-            .manual_crossfade_until
-            .is_some_and(|until| now < until && (telemetry_crossfading || self.snapshot.is_crossfading));
+        let active_xfade = telemetry_crossfading
+            || self.snapshot.is_crossfading
+            || self
+                .manual_crossfade_until
+                .is_some_and(|until| now < until);
         self.last_switch_at = Some(now);
-        within_window || had_pending_load || active_manual_xfade
+        within_window || had_pending_load || active_xfade
     }
 
     /// `Some(track)` while the Player Bar shows a startup-restored track that never started playback
@@ -4492,7 +4506,8 @@ mod tests {
             );
         }
 
-        // 3. Rapid consecutive skip (< 600ms) -> snappy 250ms Smooth (never expanding shorter user setting)
+        // 3. Rapid / stacked consecutive skip -> smooth 750ms Smooth (never expanding shorter user setting or short track cap)
+        assert_eq!(RAPID_SKIP_CROSSFADE_MS, 750);
         let prapid = compute_automix_params(
             TransitionKind::ManualSwitch,
             true,
@@ -4512,6 +4527,17 @@ mod tests {
         );
         assert_eq!(prapid_short.crossfade_ms, 100);
         assert_eq!(prapid_short.style, CrossfadeStyle::Smooth);
+
+        // Very short track (1,000ms) clamps 750ms rapid crossfade to 40% (400ms).
+        let prapid_short_track = compute_automix_params(
+            TransitionKind::ManualSwitch,
+            true,
+            3_500,
+            CrossfadeStyle::AutoDj,
+            1_000,
+        );
+        assert_eq!(prapid_short_track.crossfade_ms, 400);
+        assert_eq!(prapid_short_track.style, CrossfadeStyle::Smooth);
 
         // 4. Bidirectional Seek -> 200ms Smooth crossfade, Pause fade preserved at 25ms.
         let pseek = compute_automix_params(
@@ -6431,8 +6457,8 @@ mod tests {
                 "Auto DJ manual weave must stay overlapping past old 1,500 ms cap"
             );
 
-            // Trigger another manual Next mid-weave (well past 600 ms!) -> rapid-skip protection
-            // must cut cleanly in <= ~250 ms instead of starting another 4.5s weave!
+            // Trigger another manual Next mid-weave (well past 600 ms!) -> stacked rapid-skip
+            // uses smooth 750 ms crossfade instead of starting another 4.5s weave!
             engine.next();
             let mut switched_t3 = false;
             for _ in 0..100 {
@@ -6445,9 +6471,9 @@ mod tests {
             }
             assert!(switched_t3, "mid-weave manual Next must switch to Track 3");
 
-            // Rapid-skip cut (250 ms) must settle quickly in audio time (<< 4,500 ms weave)!
+            // Smooth stacked crossfade (750 ms) must settle smoothly well below 4.5s weave!
             let mut settled_t3 = None;
-            for _ in 0..80 {
+            for _ in 0..120 {
                 let s = engine.snapshot();
                 if s.active_track.as_ref().map(|t| t.id) == Some(3)
                     && s.active_voices == 1
@@ -6460,10 +6486,10 @@ mod tests {
             }
             srv_cancel.cancel();
             let settled_pos_ms = settled_t3
-                .expect("mid-weave rapid-skip cut must settle quickly, not run a 4.5s weave");
+                .expect("mid-weave rapid-skip crossfade must settle cleanly, not run a 4.5s weave");
             assert!(
-                settled_pos_ms < 1_000,
-                "mid-weave rapid-skip cut must settle around 250 ms (got {settled_pos_ms} ms)"
+                (500..1_500).contains(&settled_pos_ms),
+                "mid-weave stacked crossfade must settle around 750 ms (got {settled_pos_ms} ms)"
             );
         });
     }
@@ -6547,6 +6573,181 @@ mod tests {
             let ids4: Vec<u64> = s4.queue.iter().map(|t| t.id).collect();
             assert_eq!(ids4, vec![3, 9, 1, 4, 2, 10]);
             assert_eq!(s4.queue_index, Some(4));
+        });
+    }
+
+    #[test]
+    fn rapid_switch_a_to_b_cancelled_while_loading_to_c_preserves_smooth_a_to_c_crossfade() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let wav_a = Arc::new(make_test_wav_48k(0, 48_000 * 6, 330.0));
+            let wav_c = Arc::new(make_test_wav_48k(0, 48_000 * 6, 520.0));
+            let srv_cancel = CancellationToken::new();
+            let srv_cancel_bg = srv_cancel.clone();
+
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else { break };
+                    let wav_a = Arc::clone(&wav_a);
+                    let wav_c = Arc::clone(&wav_c);
+                    let cancel_conn = srv_cancel_bg.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if let Some(rest) = path.strip_prefix("/api/t_") {
+                                let id_str = rest.split('?').next().unwrap_or("1");
+                                if id_str == "2" {
+                                    // Track B stalls while loading until cancelled by Track C.
+                                    tokio::select! {
+                                        _ = cancel_conn.cancelled() => break,
+                                        _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                                    }
+                                    break;
+                                }
+                                let body = format!(r#"{{"url":"http://{addr}/media/{id_str}.wav"}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if let Some(rest) = path.strip_prefix("/media/") {
+                                let payload = if rest.starts_with("3.") { &wav_c } else { &wav_a };
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                                    payload.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(payload).await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed client_id");
+            let sc = ScClient::new(db.clone()).expect("sc");
+            let engine = AudioEngine::new_headless_for_test(sc, db, rt.handle().clone(), 48_000);
+            engine.set_crossfade_ms(3_500);
+            engine.set_crossfade_style(CrossfadeStyle::AutoDj);
+
+            let make_track = |id: u64| Track {
+                id,
+                title: format!("LoadCancel {id}"),
+                artist: "Bông".into(),
+                duration_ms: 6_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: format!("https://soundcloud.com/bong/lc-{id}"),
+                transcodings: vec![Transcoding {
+                    url: format!("http://{addr}/api/t_{id}"),
+                    protocol: StreamProtocol::Progressive,
+                    mime_type: "audio/wav".into(),
+                    quality: "sq".into(),
+                    snipped: false,
+                    preset: None,
+                }],
+            };
+
+            // 1. Start Track A and confirm it is actively playing.
+            engine.set_queue_and_play(vec![make_track(1), make_track(2), make_track(3)], 0);
+            let mut a_ready = false;
+            for _ in 0..80 {
+                let s = engine.snapshot();
+                if !s.is_buffering
+                    && s.active_voices == 1
+                    && s.active_track.as_ref().map(|t| t.id) == Some(1)
+                {
+                    a_ready = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(a_ready, "Track A did not start playing");
+
+            // 2. Switch to Track B (which stalls on HTTP): Track A must stay playing uninterrupted!
+            engine.play_queue_index(1);
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let during_b_load = engine.snapshot();
+            assert_eq!(
+                during_b_load.active_track.as_ref().map(|t| t.id),
+                Some(1),
+                "Track A must remain active while Track B is still loading"
+            );
+            assert_eq!(
+                during_b_load.loading_track.as_ref().map(|t| t.id),
+                Some(2),
+                "Track B should be the pending loading track"
+            );
+            assert_eq!(
+                during_b_load.active_voices, 1,
+                "Track A must keep playing uninterrupted while Track B loads"
+            );
+
+            // 3. Cancel Track B mid-load by switching to Track C:
+            //    Track A must NEVER cut/stop and must smoothly crossfade into Track C over ~750 ms!
+            engine.play_queue_index(2);
+            let mut saw_crossfade_ac = false;
+            let mut ever_stopped = false;
+            let mut settled_c_pos = None;
+            for _ in 0..160 {
+                let s = engine.snapshot();
+                if s.active_voices == 0 {
+                    ever_stopped = true;
+                }
+                if s.active_track.as_ref().map(|t| t.id) == Some(3)
+                    && s.is_crossfading
+                    && s.active_voices >= 2
+                {
+                    saw_crossfade_ac = true;
+                }
+                if saw_crossfade_ac
+                    && s.active_track.as_ref().map(|t| t.id) == Some(3)
+                    && !s.is_crossfading
+                    && s.active_voices == 1
+                {
+                    settled_c_pos = Some(s.position_ms);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            srv_cancel.cancel();
+
+            assert!(
+                !ever_stopped,
+                "Track A must never hard-stop/drop to 0 voices when Track B is cancelled mid-load"
+            );
+            assert!(
+                saw_crossfade_ac,
+                "Track A must smoothly crossfade into Track C after cancelling pending Track B"
+            );
+            let settled_ms = settled_c_pos.expect("Track C did not finish settling after A -> C fade");
+            assert!(
+                (500..1_500).contains(&settled_ms),
+                "A -> (cancelled B) -> C crossfade should settle around 750 ms, got {settled_ms} ms"
+            );
         });
     }
 }

@@ -1,6 +1,7 @@
 //! Staggered page cascade arrival animation: items lay out in-place while their
 //! rendered shapes rise smoothly from below and fade in.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
@@ -12,12 +13,43 @@ pub const MAX_SEQ: usize = 14;
 pub const SLOWEST: f64 = 1.5;
 pub const RISE: f32 = 16.0;
 
+#[derive(Clone, Copy)]
+struct ArriveFrameCache {
+    pass: u64,
+    bypass: bool,
+    now: f64,
+    k: f64,
+    anim_speed: f32,
+    active_marked: bool,
+}
+
+impl Default for ArriveFrameCache {
+    fn default() -> Self {
+        Self {
+            pass: u64::MAX,
+            bypass: false,
+            now: 0.0,
+            k: 1.0,
+            anim_speed: 1.0,
+            active_marked: false,
+        }
+    }
+}
+
+thread_local! {
+    /// Per-frame fast-path cache: once initial page arrival completes or scrolling starts,
+    /// `group`/`item`/`mark_scrolled` short-circuit on a single `bool` without locking `ctx.data`.
+    static FRAME_CACHE: Cell<ArriveFrameCache> = Cell::new(ArriveFrameCache::default());
+}
+
 #[derive(Clone)]
 struct ArriveState {
     page_at: Option<f64>,
     groups: HashMap<Id, f64>,
     settled: HashSet<Id>,
     active: bool,
+    had_arriving_group: bool,
+    page_settled: bool,
     anim_speed: f32,
     preset_motion: f32,
 }
@@ -29,6 +61,8 @@ impl Default for ArriveState {
             groups: HashMap::new(),
             settled: HashSet::new(),
             active: false,
+            had_arriving_group: false,
+            page_settled: false,
             anim_speed: 1.0,
             preset_motion: 1.0,
         }
@@ -58,8 +92,30 @@ pub fn speed(anim_speed: f32, preset_motion: f32) -> f64 {
 /// Clears the per-frame active animation flag while preserving `anim_speed` and `preset_motion`.
 #[cfg(test)]
 pub fn begin_frame(ctx: &egui::Context) {
-    ctx.data_mut(|d| {
-        d.get_temp_mut_or_default::<ArriveState>(state_id()).active = false;
+    let now = ctx.input(|i| i.time);
+    let (bypass, k, anim_speed) = ctx.data_mut(|d| {
+        let state = d.get_temp_mut_or_default::<ArriveState>(state_id());
+        if !state.page_settled
+            && state.had_arriving_group
+            && !state.active
+            && state.groups.is_empty()
+        {
+            state.page_settled = true;
+        }
+        state.active = false;
+        let k = speed(state.anim_speed, state.preset_motion);
+        let bypass = state.anim_speed <= 0.01 || state.page_settled;
+        (bypass, k, state.anim_speed)
+    });
+    FRAME_CACHE.with(|c| {
+        c.set(ArriveFrameCache {
+            pass: ctx.cumulative_pass_nr(),
+            bypass,
+            now,
+            k,
+            anim_speed,
+            active_marked: false,
+        });
     });
 }
 
@@ -70,28 +126,100 @@ pub fn begin_frame_with_speed(ctx: &egui::Context, anim_speed: f32) {
     } else {
         1.0
     };
-    ctx.data_mut(|d| {
+    let now = ctx.input(|i| i.time);
+    let (bypass, k) = ctx.data_mut(|d| {
         let state = d.get_temp_mut_or_default::<ArriveState>(state_id());
+        if !state.page_settled
+            && state.had_arriving_group
+            && !state.active
+            && state.groups.is_empty()
+        {
+            state.page_settled = true;
+        }
         state.anim_speed = anim_speed;
         state.active = false;
+        let k = speed(state.anim_speed, state.preset_motion);
+        let bypass = state.anim_speed <= 0.01 || state.page_settled;
+        (bypass, k)
+    });
+    FRAME_CACHE.with(|c| {
+        c.set(ArriveFrameCache {
+            pass: ctx.cumulative_pass_nr(),
+            bypass,
+            now,
+            k,
+            anim_speed,
+            active_marked: false,
+        });
+    });
+}
+
+/// Marks the current page as settled once scrolling starts so `group`/`item` take the zero-cost
+/// `bool` fast-path and skip `ctx.data` locks and `HashMap` lookups for the rest of the page.
+pub fn mark_scrolled(ctx: &egui::Context) {
+    let pass = ctx.cumulative_pass_nr();
+    if FRAME_CACHE.with(|c| {
+        let cur = c.get();
+        cur.pass == pass && cur.bypass
+    }) {
+        return;
+    }
+    ctx.data_mut(|d| {
+        let state = d.get_temp_mut_or_default::<ArriveState>(state_id());
+        state.page_settled = true;
+        state.groups.clear();
+        state.active = false;
+    });
+    FRAME_CACHE.with(|c| {
+        let mut cur = c.get();
+        if cur.pass == pass {
+            cur.bypass = true;
+            cur.active_marked = false;
+            c.set(cur);
+        }
     });
 }
 
 /// Resets active arrival and settled groups whenever the active page timestamp changes.
 pub fn page(ctx: &egui::Context, changed_time: f64) {
-    ctx.data_mut(|d| {
+    let reset = ctx.data_mut(|d| {
         let state = d.get_temp_mut_or_default::<ArriveState>(state_id());
         if state.page_at != Some(changed_time) {
             state.page_at = Some(changed_time);
             state.groups.clear();
             state.settled.clear();
             state.active = false;
+            state.had_arriving_group = false;
+            state.page_settled = false;
+            true
+        } else {
+            false
         }
     });
+    if reset {
+        let pass = ctx.cumulative_pass_nr();
+        FRAME_CACHE.with(|c| {
+            let mut cur = c.get();
+            if cur.pass == pass {
+                cur.bypass = cur.anim_speed <= 0.01;
+                cur.active_marked = false;
+                c.set(cur);
+            } else {
+                c.set(ArriveFrameCache::default());
+            }
+        });
+    }
 }
 
 /// Returns `true` if any arriving item animated during the current frame.
 pub fn is_active(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    if FRAME_CACHE.with(|c| {
+        let cur = c.get();
+        cur.pass == pass && cur.bypass
+    }) {
+        return false;
+    }
     ctx.data(|d| {
         d.get_temp::<ArriveState>(state_id())
             .is_some_and(|state| state.active)
@@ -102,13 +230,27 @@ pub fn is_active(ctx: &egui::Context) -> bool {
 /// Tests only the vertical Y-axis against `ui.clip_rect()` so horizontal shelves
 /// scrolled offscreen X still receive a valid timestamp.
 pub fn group(ui: &egui::Ui, key: impl Hash) -> Option<f64> {
-    let id = Id::new(("bong_arrive_group", key));
-    let now = ui.input(|i| i.time);
+    let pass = ui.ctx().cumulative_pass_nr();
+    let cached = FRAME_CACHE.with(|c| {
+        let cur = c.get();
+        (cur.pass == pass).then_some(cur)
+    });
+    if let Some(c) = cached {
+        if c.bypass {
+            return None;
+        }
+    }
 
-    let (anim_speed, preset_motion, recorded) = ui.ctx().data(|d| {
+    let id = Id::new(("bong_arrive_group", key));
+    let now = cached.map_or_else(|| ui.input(|i| i.time), |c| c.now);
+
+    let (anim_speed, preset_motion, recorded, page_settled) = ui.ctx().data(|d| {
         d.get_temp::<ArriveState>(state_id()).map_or(
-            (1.0, 1.0, None),
+            (1.0, 1.0, None, false),
             |s| {
+                if s.page_settled {
+                    return (s.anim_speed, s.preset_motion, None, true);
+                }
                 let k = speed(s.anim_speed, s.preset_motion);
                 let already_settled_since = now - (FADE + MAX_SEQ as f64 * STEP) * k - 1.0;
                 let existing = s
@@ -121,12 +263,12 @@ pub fn group(ui: &egui::Ui, key: impl Hash) -> Option<f64> {
                             .contains(&id)
                             .then_some((already_settled_since, false))
                     });
-                (s.anim_speed, s.preset_motion, existing)
+                (s.anim_speed, s.preset_motion, existing, false)
             },
         )
     });
 
-    if anim_speed <= 0.01 {
+    if page_settled || anim_speed <= 0.01 {
         return None;
     }
 
@@ -158,6 +300,7 @@ pub fn group(ui: &egui::Ui, key: impl Hash) -> Option<f64> {
 
     ui.ctx().data_mut(|d| {
         let state = d.get_temp_mut_or_default::<ArriveState>(state_id());
+        state.had_arriving_group = true;
         *state.groups.entry(id).or_insert(now)
     });
     Some(now)
@@ -197,24 +340,48 @@ pub fn item<R>(
         return add(ui);
     };
 
-    let (anim_speed, preset_motion) = ui.ctx().data(|d| {
-        d.get_temp::<ArriveState>(state_id())
-            .map_or((1.0, 1.0), |s| (s.anim_speed, s.preset_motion))
+    let pass = ui.ctx().cumulative_pass_nr();
+    let cached = FRAME_CACHE.with(|c| {
+        let cur = c.get();
+        (cur.pass == pass).then_some(cur)
     });
-    if anim_speed <= 0.01 {
-        return add(ui);
-    }
+    let (k, now) = if let Some(c) = cached {
+        if c.bypass || c.anim_speed <= 0.01 {
+            return add(ui);
+        }
+        (c.k, c.now)
+    } else {
+        let (anim_speed, preset_motion, page_settled) = ui.ctx().data(|d| {
+            d.get_temp::<ArriveState>(state_id())
+                .map_or((1.0, 1.0, false), |s| {
+                    (s.anim_speed, s.preset_motion, s.page_settled)
+                })
+        });
+        if page_settled || anim_speed <= 0.01 {
+            return add(ui);
+        }
+        (
+            speed(anim_speed, preset_motion),
+            ui.input(|i| i.time),
+        )
+    };
 
-    let k = speed(anim_speed, preset_motion);
-    let elapsed = (ui.input(|i| i.time) - since_time).max(0.0);
+    let elapsed = (now - since_time).max(0.0);
     let p = progress_with_speed(elapsed, seq, k);
     if p >= 1.0 {
         return add(ui);
     }
 
-    ui.ctx().data_mut(|d| {
-        d.get_temp_mut_or_default::<ArriveState>(state_id()).active = true;
-    });
+    let need_mark_active = cached.is_none_or(|c| !c.active_marked);
+    if need_mark_active {
+        ui.ctx().data_mut(|d| {
+            d.get_temp_mut_or_default::<ArriveState>(state_id()).active = true;
+        });
+        if let Some(mut c) = cached {
+            c.active_marked = true;
+            FRAME_CACHE.with(|cell| cell.set(c));
+        }
+    }
     ui.ctx().request_repaint();
 
     let layer = ui.layer_id();
@@ -539,5 +706,44 @@ mod tests {
                 .any(|v| v.repaint_delay.is_zero()),
             "newly scrolled-in groups must not request continuous repaints"
         );
+    }
+
+    #[test]
+    fn mark_scrolled_and_completed_arrival_enable_fast_bypass_until_page_switch() {
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let run = |time: f64, page_t: f64, trigger_scroll: bool| {
+            let mut observed = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                begin_frame(ctx);
+                page(ctx, page_t);
+                if trigger_scroll {
+                    mark_scrolled(ctx);
+                }
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    observed = group(ui, "fast_path_group");
+                    item(ui, observed, 0, RISE, |ui| ui.label("Item"));
+                });
+            });
+            observed
+        };
+
+        // Initial render starts arriving.
+        assert_eq!(run(0.0, 0.0, false), Some(0.0));
+        // Scrolling immediately flips the fast-path bypass on (`group` returns None).
+        assert_eq!(run(0.1, 0.0, true), None);
+        assert!(!is_active(&ctx));
+        // Subsequent frames stay bypassed on the same page.
+        assert_eq!(run(0.2, 0.0, false), None);
+        // Switching pages resets bypass and replays arrival.
+        assert_eq!(run(1.0, 1.0, false), Some(1.0));
+        // After full cascade duration settles, next frame enters fast-path bypass automatically.
+        assert!(run(1.0 + FADE + MAX_SEQ as f64 * STEP + 0.1, 1.0, false).is_some());
+        assert_eq!(run(1.0 + FADE + MAX_SEQ as f64 * STEP + 0.2, 1.0, false), None);
     }
 }

@@ -112,6 +112,25 @@ impl VolumeWheel {
         bars: &[Rect],
         per_px: f32,
     ) -> (f32, bool) {
+        // Fast path during normal page scrolling: when no cover/volume target was hovered last
+        // frame and we do not own an active scroll, update notch/last timestamps in-place with
+        // zero heap allocations.
+        if self.over.is_none() && !self.ours {
+            for e in events.iter() {
+                if let Event::MouseWheel {
+                    unit, modifiers, ..
+                } = e
+                {
+                    if matches!(unit, MouseWheelUnit::Line | MouseWheelUnit::Page)
+                        && !(modifiers.command || modifiers.ctrl || modifiers.shift)
+                    {
+                        self.notched = time;
+                    }
+                    self.last = time;
+                }
+            }
+            return (0.0, false);
+        }
         let before = events.len();
         let mut metas: VecDeque<WheelMeta> = events
             .iter()

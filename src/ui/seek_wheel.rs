@@ -94,6 +94,16 @@ impl SeekWheel {
         self.target.map(|s| (s * 1000.0).round().max(0.0) as u64)
     }
 
+    /// Returns `true` if a seek bar was hovered on the previous frame.
+    pub fn is_over(&self) -> bool {
+        self.over.is_some()
+    }
+
+    /// Returns `true` if a wheel/keyboard seek is currently pending or held awaiting playback.
+    pub fn has_pending(&self) -> bool {
+        self.target.is_some() || self.sent.is_some() || self.secs != 0.0
+    }
+
     /// Clears the hovered seek bar rect (e.g. while a pointer button is held down).
     pub fn clear_over(&mut self) {
         self.over = None;

@@ -314,8 +314,8 @@ pub fn render_library_view_with_drag(
                             for (idx, entry) in history.iter().enumerate().take(last).skip(first) {
                                 arrive::item(ui, hist_since, idx, arrive::RISE, |ui| {
                                     let prev_op = ui.opacity();
-                                    let entry_track = entry.to_track();
                                     if let Some(drag) = row_drag.as_deref_mut() {
+                                        let entry_track = entry.to_track();
                                         row_drag::grip(ui, drag, list_id, idx, &entry_track, row_h);
                                     }
                                     let is_active = active_id == Some(entry.track_id);
@@ -339,16 +339,16 @@ pub fn render_library_view_with_drag(
                                             Some((entry.artist.clone(), entry.permalink_url.clone()));
                                     }
                                     if outcome.play_next_clicked {
-                                        actions.play_next = Some(entry_track.clone());
+                                        actions.play_next = Some(entry.to_track());
                                     }
                                     if outcome.enqueue_clicked {
-                                        actions.enqueue = Some(entry_track.clone());
+                                        actions.enqueue = Some(entry.to_track());
                                     }
                                     if outcome.copy_url_clicked {
                                         actions.copy_url = Some(entry.permalink_url.clone());
                                     }
                                     if outcome.like_clicked {
-                                        actions.toggle_like = Some(entry_track.clone());
+                                        actions.toggle_like = Some(entry.to_track());
                                     }
                                     if outcome.row_clicked {
                                         actions.play_history_entry = Some(entry.clone());

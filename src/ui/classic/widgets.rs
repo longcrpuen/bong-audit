@@ -149,6 +149,10 @@ fn run_in_vertical_scroll_scope(
         (moving, prev_hov, outer_m, outer_h)
     });
 
+    if scroll_moving || offset_y > 1.0 {
+        crate::ui::arrive::mark_scrolled(ui.ctx());
+    }
+
     add_contents(ui);
 
     let clear_old_hov = ui.ctx().data_mut(|d| {

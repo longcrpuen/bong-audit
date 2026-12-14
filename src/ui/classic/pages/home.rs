@@ -153,9 +153,9 @@ pub fn render_home_view_with_drag(
                                     }
                                     arrive::item(ui, recent_since, idx, arrive::RISE, |ui| {
                                         let prev_op = ui.opacity();
-                                        let entry_track = (*entry).to_track();
                                         if queue_drawer_open {
                                             if let Some(drag) = row_drag.as_deref_mut() {
+                                                let entry_track = (*entry).to_track();
                                                 row_drag::grip_rect(
                                                     ui,
                                                     drag,
@@ -180,10 +180,10 @@ pub fn render_home_view_with_drag(
                                         );
                                         ui.set_opacity(prev_op);
                                         if card_out.play_next_clicked {
-                                            actions.play_next = Some(entry_track.clone());
+                                            actions.play_next = Some((*entry).to_track());
                                         }
                                         if card_out.enqueue_clicked {
-                                            actions.enqueue = Some(entry_track);
+                                            actions.enqueue = Some((*entry).to_track());
                                         }
                                         if card_out.copy_url_clicked {
                                             actions.copy_url = Some(entry.permalink_url.clone());

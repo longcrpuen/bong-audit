@@ -323,6 +323,7 @@ impl ClassicShell {
 
         arrive::begin_frame_with_speed(ctx, self.theme.anim_speed);
         shelf::begin_frame(ctx);
+        row_drag::begin_frame(ctx);
         crate::ui::classic::vector::set_active_preset(ctx, self.theme.classic.id);
 
         if input.theme_preset == ThemePreset::LinuxRice {
@@ -344,13 +345,11 @@ impl ClassicShell {
             .active_track
             .as_ref()
             .or(input.state.loading_track.as_ref());
-        let cover_url = display_track.and_then(|t| t.artwork_url.clone());
-        if let Some(u) = cover_url.as_deref() {
+        let cover_url = display_track.and_then(|t| t.artwork_url.as_deref());
+        if let Some(u) = cover_url {
             let _ = input.artwork.get_or_request(ctx, u);
         }
-        let raw_cover_accent = cover_url
-            .as_deref()
-            .and_then(|u| input.artwork.accent_color(u));
+        let raw_cover_accent = cover_url.and_then(|u| input.artwork.accent_color(u));
         self.sync_appearance(ctx, raw_cover_accent, input.theme_preset, false);
 
         // Step Now Playing visibility & accent BEFORE Search Bar check (Bug 1 root fix).
@@ -412,9 +411,7 @@ impl ClassicShell {
 
         let mut page_bd_animating = false;
         if !np_opaque_fullscreen && input.theme_preset != ThemePreset::LinuxRice {
-            let small_img = cover_url
-                .as_deref()
-                .and_then(|u| input.artwork.small_image(u).cloned());
+            let small_img = cover_url.and_then(|u| input.artwork.small_image(u).cloned());
             page_bd_animating = paint_ambient_backdrop_ex(
                 ctx,
                 &self.theme,
@@ -423,7 +420,7 @@ impl ClassicShell {
                 self.bg_time,
                 input.audio_level,
                 input.state.is_playing,
-                cover_url.as_deref(),
+                cover_url,
                 small_img.as_ref(),
                 &mut self.page_backdrop,
                 now_secs,
@@ -515,6 +512,9 @@ impl ClassicShell {
             self.theme.bar_height()
         };
         let side_queue_open = self.queue_drawer_open && !self.now_playing_open;
+        if !side_queue_open && !self.now_playing_open {
+            *input.row_drag = None;
+        }
         let (queue_actions, queue_close, queue_anim, queue_width_changed) =
             render_queue_drawer_with_drag(
                 ctx,
@@ -612,6 +612,9 @@ impl ClassicShell {
                 .show(ctx, |ui| {
                     let panel_rect = ui.max_rect();
                     central_panel_rect = panel_rect;
+                    // Gate source-page `row_drag` grips behind Queue Drawer visibility so normal
+                    // 144 FPS browsing/scrolling registers zero extra `Sense::DRAG` hit targets.
+                    let page_row_drag = side_queue_open.then_some(&mut *input.row_drag);
                     let (actions, page_scrolled, scroll_id) = match self.nav {
                         NavDestination::Home => render_home_view_with_drag(
                             ui,
@@ -624,7 +627,7 @@ impl ClassicShell {
                             input.home_recs_loading,
                             reset_scroll,
                             input.artwork,
-                            Some(input.row_drag),
+                            page_row_drag,
                             side_queue_open,
                         ),
                         NavDestination::Explore => render_explore_view_with_drag(
@@ -635,7 +638,7 @@ impl ClassicShell {
                             input.liked_ids,
                             reset_scroll,
                             input.artwork,
-                            Some(input.row_drag),
+                            page_row_drag,
                             side_queue_open,
                         ),
                         NavDestination::Search => render_search_view_with_drag(
@@ -650,7 +653,7 @@ impl ClassicShell {
                             input.error_msg,
                             input.has_dismissable_error,
                             reset_scroll,
-                            Some(input.row_drag),
+                            page_row_drag,
                         ),
                         NavDestination::Library => render_library_view_with_drag(
                             ui,
@@ -662,7 +665,7 @@ impl ClassicShell {
                             input.history,
                             reset_scroll,
                             input.artwork,
-                            Some(input.row_drag),
+                            page_row_drag,
                             side_queue_open,
                         ),
                         NavDestination::Settings => {
@@ -696,7 +699,7 @@ impl ClassicShell {
                                     input.liked_ids,
                                     reset_scroll,
                                     input.artwork,
-                                    Some(input.row_drag),
+                                    page_row_drag,
                                 )
                             } else {
                                 render_home_view_with_drag(
@@ -710,7 +713,7 @@ impl ClassicShell {
                                     input.home_recs_loading,
                                     reset_scroll,
                                     input.artwork,
-                                    Some(input.row_drag),
+                                    page_row_drag,
                                     side_queue_open,
                                 )
                             }

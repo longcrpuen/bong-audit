@@ -20,8 +20,8 @@ pub const PAUSE_FADE_FLOOR_MS: u32 = 5;
 /// Overlap crossfade duration in milliseconds for forward & backward seeks (200ms).
 pub const SEEK_CROSSFADE_MS: u32 = 200;
 
-/// Default crossfade duration in milliseconds for rapid consecutive skips (250ms).
-pub const RAPID_SKIP_CROSSFADE_MS: u32 = 250;
+/// Default crossfade duration in milliseconds for stacked/rapid consecutive skips (750ms).
+pub const RAPID_SKIP_CROSSFADE_MS: u32 = 750;
 
 /// Default fade-out duration in milliseconds for manual track skips / sweeps (350ms).
 pub const MANUAL_SKIP_FADE_MS: u32 = 350;
@@ -1387,6 +1387,15 @@ impl Voice {
                 } => Some((elapsed_frames, total_frames)),
                 _ => None,
             };
+            let split_band_tail = auto_dj_edge.is_none()
+                && matches!(
+                    self.fade,
+                    VoiceFadeState::FadeOut {
+                        start_full_gain,
+                        start_bass_gain,
+                        ..
+                    } if (start_full_gain - start_bass_gain).abs() > 1e-4
+                );
             let mut out = if let Some((edge_frames, total_frames)) = auto_dj_edge {
                 let (lp, hp) = self.lr4.process_frame(pair, lr4_coeffs);
                 self.auto_dj_energy.process_frame(lp, pair, rate);
@@ -1408,6 +1417,14 @@ impl Voice {
                 } else {
                     [wet_l, wet_r]
                 }
+            } else if split_band_tail {
+                // Keep the already-warm LR4 crossover active when an AutoDj voice transitions into
+                // a Smooth stacked fade-out so bass and highs glide to 0 without a band-jump click.
+                let (lp, hp) = self.lr4.process_frame(pair, lr4_coeffs);
+                [
+                    lp[0] * gains.bass + hp[0] * gains.full,
+                    lp[1] * gains.bass + hp[1] * gains.full,
+                ]
             } else {
                 [pair[0] * gains.full, pair[1] * gains.full]
             };
@@ -1600,7 +1617,7 @@ impl MultiVoiceMixer {
             auto_dj: AutoDjAdaptiveState::new(rate),
             cmd_rx,
             telemetry,
-            voices: Vec::with_capacity(4),
+            voices: Vec::with_capacity(6),
             pending_crossfade: None,
             limiter: Limiter::new(rate),
             latest_generation_id: 0,
@@ -2786,7 +2803,7 @@ mod tests {
                 .is_ok()
         );
 
-        let mut tail = vec![0.0_f32; (rate as usize / 2) * 2];
+        let mut tail = vec![0.0_f32; (rate as usize * (RAPID_SKIP_CROSSFADE_MS as usize + 100) / 1000) * 2];
         mixer.process(&mut tail);
         for frame in tail.as_chunks::<2>().0 {
             max_step = max_step.max((frame[0] - prev_l).abs());
@@ -3492,10 +3509,11 @@ mod tests {
         assert!(telemetry.is_crossfading.load(Ordering::Relaxed));
         assert_eq!(telemetry.active_generation.load(Ordering::Relaxed), 3);
 
-        // Finish 250 ms rapid cut -> Deck A drops cleanly, Deck C plays steady at 0.5.
-        let mut quick_finish = vec![0.0_f32; (rate as usize * 260 / 1000) * 2];
+        // Finish 750 ms rapid crossfade -> Deck A drops cleanly, Deck C plays steady at 0.5.
+        let mut quick_finish =
+            vec![0.0_f32; (rate as usize * (RAPID_SKIP_CROSSFADE_MS as usize + 20) / 1000) * 2];
         mixer.process(&mut quick_finish);
-        assert!(!prod_a.read_is_held(), "Deck A must drop after 250 ms rapid skip cut");
+        assert!(!prod_a.read_is_held(), "Deck A must drop after rapid skip crossfade");
         assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 1);
         assert!(!telemetry.is_crossfading.load(Ordering::Relaxed));
         assert!((quick_finish[quick_finish.len() - 2] - 0.5).abs() < 1e-4);
@@ -3732,7 +3750,8 @@ mod tests {
         assert!(telemetry.is_crossfading.load(Ordering::Relaxed));
         let mut prev_l = mid_ab[mid_ab.len() - 2];
 
-        // Trigger Track C (+0.5 DC) mid-fade with rapid-skip crossfade (250 ms).
+        // Trigger Track C (+0.5 DC) mid-fade with smooth stacked crossfade (750 ms).
+        assert_eq!(RAPID_SKIP_CROSSFADE_MS, 750);
         let voice_c = make_dc_voice(3, rate as usize * 4, 0.5);
         assert!(
             cmd_tx
@@ -3745,24 +3764,24 @@ mod tests {
                 .is_ok()
         );
 
-        // Step 60 ms into the C transition (well past 20 ms MICRO_RAMP_MS):
-        // Track A must STILL be smoothly fading out alongside B and C (never hard-cut in 20 ms!).
-        let mut first_60ms = vec![0.0_f32; (rate as usize * 60 / 1000) * 2];
-        mixer.process(&mut first_60ms);
+        // Step 350 ms into the 750 ms C transition (well past 250 ms):
+        // Track A must STILL be smoothly fading out alongside B and C (3 concurrent voices, never hard-cut!).
+        let mut first_350ms = vec![0.0_f32; (rate as usize * 350 / 1000) * 2];
+        mixer.process(&mut first_350ms);
         assert_eq!(
             telemetry.active_voice_count.load(Ordering::Relaxed),
             3,
-            "dominant outgoing Track A must continue smoothly fading across RAPID_SKIP_CROSSFADE_MS rather than hard-cutting at 20 ms"
+            "dominant outgoing Track A must continue smoothly fading across 750 ms RAPID_SKIP_CROSSFADE_MS alongside B and C"
         );
         assert!(telemetry.is_crossfading.load(Ordering::Relaxed));
         assert_eq!(telemetry.active_generation.load(Ordering::Relaxed), 3);
 
-        // Complete the remaining 220 ms of the 250 ms crossfade and measure sample continuity.
-        let mut rest = vec![0.0_f32; (rate as usize * 220 / 1000) * 2];
+        // Complete the remaining 430 ms of the 750 ms crossfade and measure sample continuity.
+        let mut rest = vec![0.0_f32; (rate as usize * 430 / 1000) * 2];
         mixer.process(&mut rest);
 
         let mut max_step = 0.0_f32;
-        for frame in first_60ms
+        for frame in first_350ms
             .as_chunks::<2>()
             .0
             .iter()
@@ -3772,7 +3791,7 @@ mod tests {
             prev_l = frame[0];
         }
         assert!(
-            max_step < 0.01,
+            max_step < 0.005,
             "abrupt cut/click detected during stacked A -> B -> C mid-fade switch: max_step={max_step}"
         );
         assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 1);
@@ -3783,5 +3802,88 @@ mod tests {
             "Track C must settle cleanly at 0.5 after stacked crossfade, got {}",
             rest[rest.len() - 2]
         );
+    }
+
+    #[test]
+    fn stacked_auto_dj_mid_fade_switch_a_to_b_to_c_preserves_3_voices_with_zero_bass_jump() {
+        let rate = 48_000u32;
+        let (mut cmd_tx, cmd_rx) = HeapRb::<MixerCmd>::new(16).split();
+        let telemetry = Arc::new(MixerTelemetry::new());
+        let mut mixer = MultiVoiceMixer::new(rate, cmd_rx, Arc::clone(&telemetry), 1.0);
+
+        // Track A: bass-heavy 90 Hz sine; Track B: 110 Hz sine; Track C: 140 Hz sine.
+        let voice_a = make_sine_voice(1, rate, rate as usize * 5, 90.0, 0.55);
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::AddVoice {
+                    voice: voice_a,
+                    fade_in_ms: 0,
+                })
+                .is_ok()
+        );
+        let mut warm = vec![0.0_f32; (rate as usize * 100 / 1000) * 2];
+        mixer.process(&mut warm);
+
+        // Start a 3,000 ms AutoDj crossfade A -> B and advance 1,950 ms (x = 0.65, past bass swap
+        // where A has bass=0.0, full=0.28 and B has bass=1.0, full=0.72 — maximum band divergence).
+        let voice_b = make_sine_voice(2, rate, rate as usize * 5, 110.0, 0.55);
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::AutoMixTo {
+                    voice: voice_b,
+                    crossfade_ms: 3_000,
+                    style: CrossfadeStyle::AutoDj,
+                    loudness_match: false,
+                })
+                .is_ok()
+        );
+        let mut mid_ab = vec![0.0_f32; (rate as usize * 1_950 / 1000) * 2];
+        mixer.process(&mut mid_ab);
+        assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 2);
+        let mut prev_l = mid_ab[mid_ab.len() - 2];
+
+        // Interrupt mid-AutoDj-swap with Track C using 750 ms Smooth crossfade.
+        let voice_c = make_sine_voice(3, rate, rate as usize * 4, 140.0, 0.55);
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::AutoMixTo {
+                    voice: voice_c,
+                    crossfade_ms: RAPID_SKIP_CROSSFADE_MS,
+                    style: CrossfadeStyle::Smooth,
+                    loudness_match: false,
+                })
+                .is_ok()
+        );
+
+        let mut mid_abc = vec![0.0_f32; (rate as usize * 350 / 1000) * 2];
+        mixer.process(&mut mid_abc);
+        assert_eq!(
+            telemetry.active_voice_count.load(Ordering::Relaxed),
+            3,
+            "AutoDj A + B and incoming C must coexist as 3 voices during 750 ms stacked fade"
+        );
+
+        let mut finish = vec![0.0_f32; (rate as usize * 450 / 1000) * 2];
+        mixer.process(&mut finish);
+
+        // 90/110/140 Hz sines at 0.55 amplitude have max per-sample delta <= ~0.015;
+        // an abrupt LR4/bass-gain cut would produce a step >> 0.10.
+        let mut max_step = 0.0_f32;
+        for frame in mid_abc
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .chain(finish.as_chunks::<2>().0.iter())
+        {
+            assert!(frame[0].is_finite() && frame[1].is_finite());
+            max_step = max_step.max((frame[0] - prev_l).abs());
+            prev_l = frame[0];
+        }
+        assert!(
+            max_step < 0.03,
+            "bass/amplitude discontinuity on AutoDj -> Smooth stacked switch: max_step={max_step}"
+        );
+        assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 1);
+        assert_eq!(telemetry.active_generation.load(Ordering::Relaxed), 3);
     }
 }

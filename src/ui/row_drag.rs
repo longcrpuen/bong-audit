@@ -3,6 +3,8 @@
 //! drag state lives here rather than in per-row widget memory, and drop gaps are computed from
 //! pointer coordinates and fixed row stride.
 
+use std::cell::Cell;
+
 use bong::models::Track;
 use egui::{
     Color32, CornerRadius, CursorIcon, FontId, Id, LayerId, Order, Pos2, Rangef, Rect, Sense,
@@ -95,18 +97,42 @@ pub fn is_dragging(drag: &Option<RowDrag>) -> bool {
     drag.is_some()
 }
 
+thread_local! {
+    /// Per-frame `(cumulative_pass_nr, is_finger)` cache so `grip_rect` avoids locking `ctx.data`
+    /// on every visible row/card.
+    static CACHED_FINGER: Cell<(u64, bool)> = const { Cell::new((u64::MAX, false)) };
+}
+
 fn finger_id() -> Id {
     Id::new("row-drag-finger")
 }
 
+/// Refreshes the per-frame cached touch/mouse pointer mode once per frame.
+pub fn begin_frame(ctx: &egui::Context) {
+    let pass = ctx.cumulative_pass_nr();
+    let is_finger = ctx.data(|d| d.get_temp::<bool>(finger_id())).unwrap_or(false);
+    CACHED_FINGER.with(|c| c.set((pass, is_finger)));
+}
+
 fn finger(ui: &Ui) -> bool {
-    ui.data(|d| d.get_temp::<bool>(finger_id())).unwrap_or(false)
+    let pass = ui.ctx().cumulative_pass_nr();
+    CACHED_FINGER.with(|c| {
+        let (cached_pass, val) = c.get();
+        if cached_pass == pass {
+            val
+        } else {
+            let fresh = ui.data(|d| d.get_temp::<bool>(finger_id())).unwrap_or(false);
+            c.set((pass, fresh));
+            fresh
+        }
+    })
 }
 
 /// Records from raw frame events whether the active pointer is touch (`true`) or mouse (`false`),
 /// so row grips step aside before a touch swipe starts scrolling.
 pub fn note_pointer(ctx: &egui::Context, events: &[egui::Event]) {
     use egui::Event;
+    CACHED_FINGER.with(|c| c.set((u64::MAX, false)));
     let touched = events.iter().any(|e| matches!(e, Event::Touch { .. }));
     let pointed = events
         .iter()

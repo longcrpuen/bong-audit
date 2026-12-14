@@ -2316,9 +2316,16 @@ impl BongApp {
             ctx.request_repaint();
         }
 
-        let rest_state = self.engine.snapshot();
         let now_time = ctx.input(|i| i.time);
-        let seek_wait = self.seek_wheel_rest(&rest_state, now_time);
+        let seek_wait = if self.seek_wheel.has_pending()
+            || self.shell.classic().seek_latch.wheel_target_ms.is_some()
+        {
+            let rest_state = self.engine.snapshot();
+            self.seek_wheel_rest(&rest_state, now_time)
+        } else {
+            self.seek_wheel.now = now_time;
+            None
+        };
 
         let post_view_key = self.shell.classic().current_view_key(
             &self.explore_state,
@@ -2381,15 +2388,20 @@ impl BongApp {
         phases: &mut VecDeque<egui::TouchPhase>,
         time: f64,
     ) -> bool {
-        let bars = std::mem::take(&mut self.seek_wheel.drawn);
         let (down, pointer) = ctx.input(|i| (i.pointer.any_down(), i.pointer.latest_pos()));
         if down {
             self.volume_wheel.cancel_active();
         }
         let step = self.shell.classic().appearance.volume_step;
-        let (delta, consumed) = self
-            .volume_wheel
-            .take(events, phases, time, pointer, &bars, volume_wheel::per_px(step));
+        let (delta, consumed) = self.volume_wheel.take(
+            events,
+            phases,
+            time,
+            pointer,
+            &self.seek_wheel.drawn,
+            volume_wheel::per_px(step),
+        );
+        self.seek_wheel.drawn.clear();
         if delta != 0.0 {
             let vol = self.engine.snapshot().volume;
             let to = (vol + delta).clamp(0.0, 1.0);
@@ -2407,6 +2419,9 @@ impl BongApp {
         phases: &mut VecDeque<egui::TouchPhase>,
         time: f64,
     ) -> bool {
+        if !self.seek_wheel.is_over() {
+            return false;
+        }
         let state = self.engine.snapshot();
         let song = state.active_track.as_ref().map(|t| t.id);
         self.seek_wheel_keep(song);
