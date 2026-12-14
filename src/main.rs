@@ -8,6 +8,8 @@ mod trim;
 mod ui;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bong::audio::{AudioEngine, ProcessMemoryMb, read_process_memory_mb};
@@ -395,14 +397,24 @@ struct BongShellApp {
     next_repaint_at: Option<Instant>,
     trimmed_for_idle: bool,
     vis_gate: VisibilityGate,
+    hidden_flag: Arc<AtomicBool>,
     winit_occluded: bool,
     occlusion_watcher: occluded::Watcher,
     ws_trimmer: trim::Trimmer,
-    awake: Option<awake::Awake>,
+    awake: Arc<Mutex<Option<awake::Awake>>>,
     window_focused: bool,
     pending_resize: Option<(u32, u32)>,
     force_immediate_redraw: bool,
     pacer: FramePacer,
+}
+
+fn dispatch_audio_ui_wakeup(hidden: &AtomicBool, send_repaint: impl FnOnce()) -> bool {
+    if hidden.load(Ordering::Acquire) {
+        false
+    } else {
+        send_repaint();
+        true
+    }
 }
 
 fn compute_wait_deadline(
@@ -423,8 +435,20 @@ fn compute_wait_deadline(
 
 impl BongShellApp {
     fn sync_awake(&mut self) {
-        if let (Some(ref mut awake), Some(ref rt)) = (&mut self.awake, &self.runtime) {
-            awake.set(awake::Keep::of(rt.app.is_playing_live()));
+        let Some(ref rt) = self.runtime else {
+            return;
+        };
+        let playing = rt.app.is_playing_live();
+        if let Ok(mut guard) = self.awake.lock() {
+            if let Some(ref mut awake) = *guard {
+                awake.set(awake::Keep::of(playing));
+            }
+        }
+    }
+
+    fn release_awake(&mut self) {
+        if let Ok(mut guard) = self.awake.lock() {
+            guard.take();
         }
     }
 
@@ -453,6 +477,8 @@ impl BongShellApp {
         let transition = self
             .vis_gate
             .update(combined_occluded, minimized, visible, zero_sized);
+        self.hidden_flag
+            .store(self.vis_gate.is_hidden, Ordering::Release);
         rt.app
             .set_window_visibility(!combined_occluded && visible, minimized || zero_sized);
         self.ws_trimmer.update(self.vis_gate.is_hidden, now);
@@ -460,37 +486,63 @@ impl BongShellApp {
     }
 
     fn enter_hidden(&mut self, force_trim: bool) {
+        self.hidden_flag.store(true, Ordering::Release);
         self.next_repaint_at = None;
         self.force_immediate_redraw = false;
         self.pacer.mode = PaceMode::Paused;
         self.pacer.pending_input_frame = false;
         self.pacer.input_driven_frame = false;
-        #[cfg(windows)]
         if let Some(ref mut rt) = self.runtime {
-            rt.renderer.set_hidden(true);
-            if force_trim || !self.trimmed_for_idle {
-                rt.renderer.trim();
+            let should_trim = force_trim || !self.trimmed_for_idle;
+            if should_trim {
+                rt.app.evict_non_pinned_artwork();
+                let delta = rt.egui_ctx.tex_manager().write().take_delta();
+                #[cfg(windows)]
+                if !delta.is_empty() {
+                    if let Err(err) = rt.renderer.apply_textures_delta(&delta) {
+                        tracing::warn!("D3D11 texture delta flush on hide failed: {err}");
+                    }
+                }
+                #[cfg(not(windows))]
+                let _ = delta;
+            }
+            #[cfg(windows)]
+            {
+                let was_hidden = rt.renderer.is_hidden();
+                rt.renderer.set_hidden(true);
+                if should_trim && was_hidden {
+                    rt.renderer.flush_and_trim();
+                }
+            }
+            if should_trim {
                 self.trimmed_for_idle = true;
             }
         }
-        #[cfg(not(windows))]
-        let _ = force_trim;
     }
 
     fn exit_hidden(&mut self) {
+        self.hidden_flag.store(false, Ordering::Release);
         if let Some(ref mut rt) = self.runtime {
+            let target_size = self.pending_resize.take().or_else(|| {
+                let s = rt.window.inner_size();
+                (s.width > 0 && s.height > 0).then_some((s.width, s.height))
+            });
             #[cfg(windows)]
-            rt.renderer.set_hidden(false);
-            if let Some((w, h)) = self.pending_resize.take() {
-                #[cfg(windows)]
-                if let Err(err) = rt.renderer.resize(w, h) {
-                    tracing::warn!("D3D11 resize on restore failed: {err}");
+            {
+                if let Some((w, h)) = target_size {
+                    if let Err(err) = rt.renderer.resize(w, h) {
+                        tracing::warn!("D3D11 resize on restore failed: {err}");
+                    }
                 }
+                rt.renderer.set_hidden(false);
             }
+            #[cfg(not(windows))]
+            let _ = target_size;
             self.next_repaint_at = None;
             self.force_immediate_redraw = true;
             rt.window.request_redraw();
         }
+        self.sync_awake();
     }
 
     fn schedule_repaint_at(&mut self, target: Instant) {
@@ -634,8 +686,31 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         });
 
         let proxy_audio = deps.proxy.clone();
-        deps.engine.set_ui_wakeup(std::sync::Arc::new(move || {
-            let _ = proxy_audio.send_event(UserEvent::RequestRepaint);
+        let hidden_audio = Arc::clone(&self.hidden_flag);
+        let engine_awake = deps.engine.clone();
+        let awake_audio = Arc::clone(&self.awake);
+        let awake_sync_queued = Arc::new(AtomicBool::new(false));
+        let rt_handle_audio = deps.rt.handle().clone();
+        deps.engine.set_ui_wakeup(Arc::new(move || {
+            let sent = dispatch_audio_ui_wakeup(&hidden_audio, || {
+                let _ = proxy_audio.send_event(UserEvent::RequestRepaint);
+            });
+            if !sent && !awake_sync_queued.swap(true, Ordering::AcqRel) {
+                // `notify_ui` can run while `AudioEngine`'s state mutex is held; defer `snapshot()`
+                // onto Tokio so hidden playback keeps `awake` synced without deadlocking or waking UI.
+                let engine_bg = engine_awake.clone();
+                let awake_bg = Arc::clone(&awake_audio);
+                let queued_bg = Arc::clone(&awake_sync_queued);
+                rt_handle_audio.spawn(async move {
+                    queued_bg.store(false, Ordering::Release);
+                    let playing = engine_bg.snapshot().is_playing;
+                    if let Ok(mut guard) = awake_bg.lock() {
+                        if let Some(ref mut awake) = *guard {
+                            awake.set(awake::Keep::of(playing));
+                        }
+                    }
+                });
+            }
         }));
 
         egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -676,6 +751,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
 
         window.set_visible(true);
         self.vis_gate = VisibilityGate::default();
+        self.hidden_flag.store(false, Ordering::Release);
         self.window_focused = true;
         self.force_immediate_redraw = true;
         window.request_redraw();
@@ -752,7 +828,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         }
 
         if matches!(event, WindowEvent::CloseRequested) {
-            self.awake = None;
+            self.release_awake();
             event_loop.exit();
             return;
         }
@@ -881,7 +957,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     .handle_platform_output(&rt.window, full_output.platform_output);
 
                 if win_actions.close {
-                    self.awake = None;
+                    self.release_awake();
                     event_loop.exit();
                     return;
                 }
@@ -899,6 +975,8 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                         rt.window.is_visible().unwrap_or(true),
                         self.vis_gate.zero_sized,
                     );
+                    self.hidden_flag
+                        .store(self.vis_gate.is_hidden, Ordering::Release);
                     rt.app.set_window_visibility(false, true);
                     self.ws_trimmer.update(true, Instant::now());
                     self.sync_awake();
@@ -1120,10 +1198,11 @@ fn main() {
         next_repaint_at: None,
         trimmed_for_idle: false,
         vis_gate: VisibilityGate::default(),
+        hidden_flag: Arc::new(AtomicBool::new(false)),
         winit_occluded: false,
         occlusion_watcher: occluded::Watcher::default(),
         ws_trimmer: trim::Trimmer::default(),
-        awake: awake::Awake::spawn(),
+        awake: Arc::new(Mutex::new(awake::Awake::spawn())),
         window_focused: true,
         pending_resize: None,
         force_immediate_redraw: false,
@@ -1212,10 +1291,11 @@ mod tests {
                 zero_sized: false,
                 is_hidden: true,
             },
+            hidden_flag: Arc::new(AtomicBool::new(true)),
             winit_occluded: true,
             occlusion_watcher: occluded::Watcher::default(),
             ws_trimmer: trim::Trimmer::default(),
-            awake: None,
+            awake: Arc::new(Mutex::new(None)),
             window_focused: true,
             pending_resize: None,
             force_immediate_redraw: true,
@@ -1241,6 +1321,22 @@ mod tests {
         );
         shell.schedule_repaint_at(now + Duration::from_millis(500));
         assert_eq!(shell.next_repaint_at, Some(now + Duration::from_millis(500)));
+
+        // Audio UI wakeup suppresses UserEvent::RequestRepaint while hidden and resumes on restore.
+        let mut wakeups = 0u32;
+        shell.enter_hidden(true);
+        assert!(shell.hidden_flag.load(Ordering::Acquire));
+        assert!(!dispatch_audio_ui_wakeup(&shell.hidden_flag, || {
+            wakeups += 1;
+        }));
+        assert_eq!(wakeups, 0);
+
+        shell.exit_hidden();
+        assert!(!shell.hidden_flag.load(Ordering::Acquire));
+        assert!(dispatch_audio_ui_wakeup(&shell.hidden_flag, || {
+            wakeups += 1;
+        }));
+        assert_eq!(wakeups, 1);
     }
 
     #[test]
@@ -1362,10 +1458,11 @@ mod tests {
             next_repaint_at: Some(t0 + Duration::from_millis(55)),
             trimmed_for_idle: false,
             vis_gate: VisibilityGate::default(),
+            hidden_flag: Arc::new(AtomicBool::new(false)),
             winit_occluded: false,
             occlusion_watcher: occluded::Watcher::default(),
             ws_trimmer: trim::Trimmer::default(),
-            awake: None,
+            awake: Arc::new(Mutex::new(None)),
             window_focused: true,
             pending_resize: None,
             force_immediate_redraw: true,
@@ -1400,10 +1497,11 @@ mod tests {
                 next_repaint_at: Some(now + Duration::from_millis(deadline_ms)),
                 trimmed_for_idle: false,
                 vis_gate: VisibilityGate::default(),
+                hidden_flag: Arc::new(AtomicBool::new(false)),
                 winit_occluded: false,
                 occlusion_watcher: occluded::Watcher::default(),
                 ws_trimmer: trim::Trimmer::default(),
-                awake: None,
+                awake: Arc::new(Mutex::new(None)),
                 window_focused: true,
                 pending_resize: None,
                 force_immediate_redraw: false,

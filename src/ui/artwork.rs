@@ -358,6 +358,23 @@ impl ArtworkCache {
         self.evict_if_needed();
     }
 
+    /// Evicts every non-pinned cached cover texture while keeping active and backdrop pins.
+    /// Dropped `TextureHandle`s enqueue `textures_delta.free` in `egui::Context` so D3D11
+    /// can release iGPU UMA allocations before `ClearState(); Flush(); Trim();`.
+    pub fn evict_non_pinned(&mut self) {
+        let mut removed_bytes = 0usize;
+        let pinned = &self.pinned;
+        self.entries.retain(|url, entry| {
+            if pinned.contains(url) {
+                true
+            } else {
+                removed_bytes = removed_bytes.saturating_add(entry.bytes);
+                false
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+    }
+
     /// Periodic TTL + budget sweep. Runs at most once per second on active frames and never
     /// requests repaints or wakes idle `0 FPS` mode.
     pub fn sweep(&mut self, now: Instant) {
@@ -1006,5 +1023,46 @@ mod tests {
         assert!(newest.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evict_non_pinned_keeps_active_and_backdrop_and_enqueues_egui_frees() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let ctx = egui::Context::default();
+        let mut cache = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let now = Instant::now();
+
+        let pinned_active = "https://example.com/active.jpg";
+        let pinned_bg = "https://example.com/backdrop.jpg";
+        let unpinned_a = "https://example.com/list-a.jpg";
+        let unpinned_b = "https://example.com/list-b.jpg";
+        cache.set_pinned(&ctx, Some(pinned_active), Some(pinned_bg));
+
+        let chunk = 64 * 1024;
+        cache.insert_with_bytes_at(&ctx, pinned_active.into(), chunk, now);
+        cache.insert_with_bytes_at(&ctx, pinned_bg.into(), chunk, now);
+        cache.insert_with_bytes_at(&ctx, unpinned_a.into(), chunk, now);
+        cache.insert_with_bytes_at(&ctx, unpinned_b.into(), chunk, now);
+        // Drain initial creation deltas so we only observe frees from `evict_non_pinned`.
+        let _ = ctx.tex_manager().write().take_delta();
+
+        cache.evict_non_pinned();
+
+        assert!(cache.contains(pinned_active));
+        assert!(cache.contains(pinned_bg));
+        assert!(!cache.contains(unpinned_a));
+        assert!(!cache.contains(unpinned_b));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 2 * chunk);
+
+        let delta = ctx.tex_manager().write().take_delta();
+        assert_eq!(
+            delta.free.len(),
+            2,
+            "evicted unpinned covers must enqueue egui texture frees for D3D11 release"
+        );
     }
 }

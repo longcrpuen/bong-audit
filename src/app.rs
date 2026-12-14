@@ -385,6 +385,10 @@ impl BongApp {
         self.window_minimized = minimized;
     }
 
+    pub fn evict_non_pinned_artwork(&mut self) {
+        self.artwork.evict_non_pinned();
+    }
+
     pub fn set_window_fullscreen(&mut self, fullscreen: bool) {
         self.window_fullscreen = fullscreen;
     }

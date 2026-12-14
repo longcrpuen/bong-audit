@@ -56,7 +56,6 @@ pub enum ScError {
 #[derive(Clone)]
 pub struct ScClient {
     http: reqwest::Client,
-    artwork_http: reqwest::Client,
     db: Db,
     api_base: String,
     client_id: Arc<RwLock<Option<String>>>,
@@ -89,22 +88,14 @@ impl ScClient {
             .user_agent(USER_AGENT)
             .connect_timeout(CONNECT_TIMEOUT)
             .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(12)
+            .pool_max_idle_per_host(6)
             .http2_keep_alive_interval(Duration::from_secs(20))
-            .http2_keep_alive_while_idle(true)
+            .http2_keep_alive_while_idle(false)
             .tcp_keepalive(Duration::from_secs(30))
-            .build()?;
-
-        let artwork_http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(8)
             .build()?;
 
         Ok(Self {
             http,
-            artwork_http,
             db,
             api_base,
             client_id: Arc::new(RwLock::new(None)),
@@ -119,7 +110,7 @@ impl ScClient {
     }
 
     pub fn artwork_http_client(&self) -> &reqwest::Client {
-        &self.artwork_http
+        &self.http
     }
 
     pub async fn get_client_id(&self, cancel: &CancellationToken) -> Result<String, ScError> {
@@ -1739,5 +1730,15 @@ mod tests {
 
             srv_cancel.cancel();
         });
+    }
+
+    #[test]
+    fn http_and_artwork_clients_share_single_reqwest_instance() {
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db).expect("ScClient");
+        assert!(
+            std::ptr::eq(sc.http_client(), sc.artwork_http_client()),
+            "API and artwork requests must share one reqwest::Client and TLS root store"
+        );
     }
 }

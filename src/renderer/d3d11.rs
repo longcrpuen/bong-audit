@@ -21,11 +21,12 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT, D3D11_QUERY_DESC, D3D11_QUERY_TIMESTAMP,
     D3D11_QUERY_TIMESTAMP_DISJOINT, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
-    D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
     D3D11_SHADER_RESOURCE_VIEW_DESC,
     D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_SRV,
     D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
-    D3D11_VIEWPORT, D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
+    D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer,
+    ID3D11Device,
     ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader, ID3D11Query,
     ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
     ID3D11Texture2D, ID3D11VertexShader,
@@ -619,6 +620,7 @@ struct GlassLevel {
 
 struct GlassPyramid {
     size: [u32; 2],
+    copy_size: [u32; 2],
     copy_tex: ID3D11Texture2D,
     copy_srv: ID3D11ShaderResourceView,
     levels: [GlassLevel; GLASS_LEVELS],
@@ -818,17 +820,26 @@ impl KawasePlan {
         }
     }
 
-    pub fn backbuffer_src_and_lim(&self, contained: bool) -> ([f32; 4], [f32; 4]) {
+    /// Computes `(u_src, u_lim)` into the panel-sized `copy_tex` (`copy_size`), where
+    /// `CopySubresourceRegion` wrote backbuffer `[x0..x1, y0..y1]` to destination `(0, 0)`.
+    pub fn copy_tex_src_and_lim(&self, copy_size: [u32; 2], contained: bool) -> ([f32; 4], [f32; 4]) {
         let (a0, b0, c0, d0) = self.level_region(0);
-        let sw_f = self.sw.max(1) as f32;
-        let sh_f = self.sh.max(1) as f32;
+        let cw_f = copy_size[0].max(1) as f32;
+        let ch_f = copy_size[1].max(1) as f32;
+        let ox = self.x0 as f32;
+        let oy = self.y0 as f32;
         let bx0 = (a0 * 2).min(self.sw) as f32;
         let by0 = (b0 * 2).min(self.sh) as f32;
         let bx1 = (c0 * 2).min(self.sw).max((a0 * 2 + 1).min(self.sw)) as f32;
         let by1 = (d0 * 2).min(self.sh).max((b0 * 2 + 1).min(self.sh)) as f32;
-        let src = [bx0 / sw_f, by0 / sh_f, bx1 / sw_f, by1 / sh_f];
-        let (rxl, rxh) = inset_texels(self.x0 as f32, self.x1 as f32);
-        let (ryl, ryh) = inset_texels(self.y0 as f32, self.y1 as f32);
+        let src = [
+            (bx0 - ox) / cw_f,
+            (by0 - oy) / ch_f,
+            (bx1 - ox) / cw_f,
+            (by1 - oy) / ch_f,
+        ];
+        let (rxl, rxh) = inset_texels(ox, self.x1 as f32);
+        let (ryl, ryh) = inset_texels(oy, self.y1 as f32);
         let lim = if contained {
             let (xl, xh) = inset_texels(
                 self.vp_left.max(0) as f32,
@@ -839,13 +850,18 @@ impl KawasePlan {
                 (self.vp_top + self.vp_h).min(self.sh) as f32,
             );
             [
-                xl.clamp(rxl, rxh) / sw_f,
-                yl.clamp(ryl, ryh) / sh_f,
-                xh.clamp(rxl, rxh) / sw_f,
-                yh.clamp(ryl, ryh) / sh_f,
+                (xl.clamp(rxl, rxh) - ox) / cw_f,
+                (yl.clamp(ryl, ryh) - oy) / ch_f,
+                (xh.clamp(rxl, rxh) - ox) / cw_f,
+                (yh.clamp(ryl, ryh) - oy) / ch_f,
             ]
         } else {
-            [rxl / sw_f, ryl / sh_f, rxh / sw_f, ryh / sh_f]
+            [
+                (rxl - ox) / cw_f,
+                (ryl - oy) / ch_f,
+                (rxh - ox) / cw_f,
+                (ryh - oy) / ch_f,
+            ]
         };
         (src, lim)
     }
@@ -927,6 +943,7 @@ struct D3d11Texture {
     width: u32,
     height: u32,
     nearest: bool,
+    mutable: bool,
 }
 
 struct DrawCall {
@@ -967,6 +984,7 @@ pub struct D3d11Renderer {
     width: u32,
     height: u32,
     hidden: bool,
+    swapchain_shrunk: bool,
     last_frame_had_kawarp: bool,
     last_screen_size_pts: Option<[f32; 2]>,
     adapter_name: String,
@@ -980,8 +998,8 @@ pub struct D3d11Renderer {
     glass_down_ps: ID3D11PixelShader,
     glass_up_ps: ID3D11PixelShader,
     glass_show_ps: ID3D11PixelShader,
-    kawarp_vs: ID3D11VertexShader,
-    kawarp_ps: ID3D11PixelShader,
+    kawarp_vs: Option<ID3D11VertexShader>,
+    kawarp_ps: Option<ID3D11PixelShader>,
     input_layout: ID3D11InputLayout,
     constant_buffer: ID3D11Buffer,
     pass_cb: ID3D11Buffer,
@@ -1096,10 +1114,6 @@ impl D3d11Renderer {
             device.CreateVertexShader(GLASS_VS_DXBC, None, Some(&mut glass_vs))?;
             let glass_vs = glass_vs.ok_or(D3d11Error::EmptySwapChain)?;
 
-            let mut kawarp_vs: Option<ID3D11VertexShader> = None;
-            device.CreateVertexShader(KAWARP_VS_DXBC, None, Some(&mut kawarp_vs))?;
-            let kawarp_vs = kawarp_vs.ok_or(D3d11Error::EmptySwapChain)?;
-
             let load_ps = |dxbc: &[u8]| -> Result<ID3D11PixelShader, D3d11Error> {
                 let mut shader: Option<ID3D11PixelShader> = None;
                 device.CreatePixelShader(dxbc, None, Some(&mut shader))?;
@@ -1109,7 +1123,6 @@ impl D3d11Renderer {
             let glass_down_ps = load_ps(GLASS_DOWN_PS_DXBC)?;
             let glass_up_ps = load_ps(GLASS_UP_PS_DXBC)?;
             let glass_show_ps = load_ps(GLASS_SHOW_PS_DXBC)?;
-            let kawarp_ps = load_ps(KAWARP_PS_DXBC)?;
 
             let layout_desc = [
                 D3D11_INPUT_ELEMENT_DESC {
@@ -1211,6 +1224,7 @@ impl D3d11Renderer {
                 width: init_w,
                 height: init_h,
                 hidden: false,
+                swapchain_shrunk: false,
                 last_frame_had_kawarp: false,
                 last_screen_size_pts: None,
                 adapter_name,
@@ -1223,8 +1237,8 @@ impl D3d11Renderer {
                 glass_down_ps,
                 glass_up_ps,
                 glass_show_ps,
-                kawarp_vs,
-                kawarp_ps,
+                kawarp_vs: None,
+                kawarp_ps: None,
                 input_layout,
                 constant_buffer,
                 pass_cb,
@@ -1272,7 +1286,12 @@ impl D3d11Renderer {
         }
     }
 
-    /// Halts all D3D11 draw/blur passes and swapchain `Present()` while occluded or minimized.
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    /// Halts all D3D11 draw/blur passes and swapchain `Present()` while occluded or minimized,
+    /// releasing transient RTs and shrinking swapchain buffers to 1x1 before `ClearState(); Flush(); Trim()`.
     pub fn set_hidden(&mut self, hidden: bool) {
         if self.hidden == hidden {
             return;
@@ -1280,18 +1299,55 @@ impl D3d11Renderer {
         self.hidden = hidden;
         if hidden {
             self.last_frame_had_kawarp = false;
-            // SAFETY: Single-threaded D3D11 context unbinds targets and drops transient offscreen RTs before DXGI trim.
-            unsafe {
-                self.context.PSSetShaderResources(0, Some(&[None, None]));
-                self.context.OMSetRenderTargets(None, None);
-            }
+            self.last_screen_size_pts = None;
             self.glass_pyramid = None;
             self.kawarp_rt = None;
+            self.rtv = None;
+            self.back_buffer = None;
             if let Some(ref mut profiler) = self.gpu_profiler {
                 profiler.reset();
             }
+            // SAFETY: Single-threaded D3D11 context clears all pipeline bindings and flushes
+            // deferred destruction before shrinking the swapchain to 1x1 and calling `IDXGIDevice3::Trim()`.
+            unsafe {
+                self.context.ClearState();
+                self.context.Flush();
+                match self.swap_chain.ResizeBuffers(
+                    SWAPCHAIN_BUFFER_COUNT,
+                    1,
+                    1,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                ) {
+                    Ok(()) => {
+                        self.swapchain_shrunk = true;
+                    }
+                    Err(err) => {
+                        tracing::warn!("D3D11 hidden 1x1 ResizeBuffers failed: {err}");
+                    }
+                }
+                self.context.ClearState();
+                self.context.Flush();
+            }
             self.trim();
+        } else if (self.swapchain_shrunk || self.rtv.is_none() || self.back_buffer.is_none())
+            && self.width > 0
+            && self.height > 0
+        {
+            if let Err(err) = self.resize(self.width, self.height) {
+                tracing::warn!("D3D11 restore ResizeBuffers failed: {err}");
+            }
         }
+    }
+
+    /// Flushes deferred D3D11 destruction before releasing DXGI/driver scratch memory.
+    pub fn flush_and_trim(&self) {
+        // SAFETY: Single-threaded immediate context flush before DXGI trim.
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+        }
+        self.trim();
     }
 
     /// Releases transient DXGI/driver scratch memory when entering 0 Hz idle.
@@ -1331,7 +1387,7 @@ impl D3d11Renderer {
             self.kawarp_rt = None;
             self.context.Flush();
             self.swap_chain.ResizeBuffers(
-                0,
+                SWAPCHAIN_BUFFER_COUNT,
                 width,
                 height,
                 DXGI_FORMAT_UNKNOWN,
@@ -1340,6 +1396,7 @@ impl D3d11Renderer {
             let (bb, rtv) = create_rtv(&self.device, &self.swap_chain)?;
             self.back_buffer = Some(bb);
             self.rtv = Some(rtv);
+            self.swapchain_shrunk = false;
         }
         Ok(())
     }
@@ -1393,6 +1450,9 @@ impl D3d11Renderer {
             return Ok(());
         }
 
+        if self.swapchain_shrunk {
+            self.resize(self.width, self.height)?;
+        }
         if self.rtv.is_none() || self.back_buffer.is_none() {
             // SAFETY: Device and swap chain are live; recreates RTV if previously cleared.
             unsafe {
@@ -1808,19 +1868,36 @@ impl D3d11Renderer {
         }
     }
 
-    fn ensure_glass_pyramid(&mut self) -> Result<(), D3d11Error> {
+    fn ensure_glass_pyramid(
+        &mut self,
+        min_copy_w: u32,
+        min_copy_h: u32,
+    ) -> Result<(), D3d11Error> {
         let target_size = [self.width, self.height];
-        if self
-            .glass_pyramid
-            .as_ref()
-            .is_some_and(|p| p.size == target_size)
-        {
-            return Ok(());
+        let req_w = min_copy_w.clamp(1, self.width.max(1));
+        let req_h = min_copy_h.clamp(1, self.height.max(1));
+        if let Some(ref mut pyr) = self.glass_pyramid {
+            if pyr.size == target_size {
+                if pyr.copy_size[0] >= req_w && pyr.copy_size[1] >= req_h {
+                    return Ok(());
+                }
+                let new_cw = pyr.copy_size[0].max(req_w).min(self.width.max(1));
+                let new_ch = pyr.copy_size[1].max(req_h).min(self.height.max(1));
+                // SAFETY: Unbinds PS SRV before growing the panel-sized copy texture lazily.
+                unsafe {
+                    self.context.PSSetShaderResources(0, Some(&[None]));
+                    let (copy_tex, _, copy_srv) =
+                        create_glass_tex(&self.device, new_cw, new_ch, false)?;
+                    pyr.copy_tex = copy_tex;
+                    pyr.copy_srv = copy_srv;
+                    pyr.copy_size = [new_cw, new_ch];
+                }
+                return Ok(());
+            }
         }
-        // SAFETY: Allocates reusable sub-rect copy SRV texture + 3-level half..1/8 R8G8B8A8_UNORM pyramid on `self.device`.
+        // SAFETY: Allocates panel-sized copy SRV texture + 3-level half..1/8 R8G8B8A8_UNORM pyramid on `self.device`.
         unsafe {
-            let (copy_tex, _, copy_srv) =
-                create_glass_tex(&self.device, self.width, self.height, false)?;
+            let (copy_tex, _, copy_srv) = create_glass_tex(&self.device, req_w, req_h, false)?;
             let mut vec_levels = Vec::with_capacity(GLASS_LEVELS);
             for i in 0..GLASS_LEVELS {
                 let (lw, lh) = pyramid_level_dims(self.width, self.height, i);
@@ -1836,10 +1913,33 @@ impl D3d11Renderer {
                 .map_err(|_| D3d11Error::EmptySwapChain)?;
             self.glass_pyramid = Some(GlassPyramid {
                 size: target_size,
+                copy_size: [req_w, req_h],
                 copy_tex,
                 copy_srv,
                 levels,
             });
+        }
+        Ok(())
+    }
+
+    fn ensure_kawarp_shaders(&mut self) -> Result<(), D3d11Error> {
+        if self.kawarp_vs.is_some() && self.kawarp_ps.is_some() {
+            return Ok(());
+        }
+        // SAFETY: `self.device` is live and Kawarp DXBC blobs are compile-time verified.
+        unsafe {
+            if self.kawarp_vs.is_none() {
+                let mut vs: Option<ID3D11VertexShader> = None;
+                self.device
+                    .CreateVertexShader(KAWARP_VS_DXBC, None, Some(&mut vs))?;
+                self.kawarp_vs = Some(vs.ok_or(D3d11Error::EmptySwapChain)?);
+            }
+            if self.kawarp_ps.is_none() {
+                let mut ps: Option<ID3D11PixelShader> = None;
+                self.device
+                    .CreatePixelShader(KAWARP_PS_DXBC, None, Some(&mut ps))?;
+                self.kawarp_ps = Some(ps.ok_or(D3d11Error::EmptySwapChain)?);
+            }
         }
         Ok(())
     }
@@ -1933,11 +2033,6 @@ impl D3d11Renderer {
             u_step: [0.0, 0.0],
             _pad: [0.0, 0.0],
         };
-        let composite_blend = if plan.opaque {
-            &self.opaque_blend_state
-        } else {
-            &self.blend_state
-        };
 
         unsafe {
             // Shared IA + sampler setup so cache-hit step 2 stays self-contained after egui draws.
@@ -1948,6 +2043,12 @@ impl D3d11Renderer {
                 .PSSetSamplers(0, Some(&[Some(self.linear_sampler.clone())]));
 
             if needs_redraw {
+                self.ensure_kawarp_shaders()?;
+                let (Some(kawarp_vs), Some(kawarp_ps)) =
+                    (self.kawarp_vs.as_ref(), self.kawarp_ps.as_ref())
+                else {
+                    return Ok(None);
+                };
                 // 1. Render 64x64 procedural Kawarp grid into cached quarter-res offscreen RT (<=24 FPS).
                 let quarter_vp = D3D11_VIEWPORT {
                     TopLeftX: 0.0,
@@ -1989,10 +2090,10 @@ impl D3d11Renderer {
                 self.context.RSSetState(&self.no_scissor_rast);
                 self.context
                     .OMSetBlendState(&self.opaque_blend_state, None, u32::MAX);
-                self.context.VSSetShader(&self.kawarp_vs, None);
+                self.context.VSSetShader(kawarp_vs, None);
                 let kawarp_cb_opt = [Some(self.kawarp_cb.clone())];
                 self.context.VSSetConstantBuffers(0, Some(&kawarp_cb_opt));
-                self.context.PSSetShader(&self.kawarp_ps, None);
+                self.context.PSSetShader(kawarp_ps, None);
                 self.context.PSSetConstantBuffers(0, Some(&kawarp_cb_opt));
                 self.context.Draw(KAWARP_VERTEX_COUNT, 0);
 
@@ -2003,6 +2104,11 @@ impl D3d11Renderer {
             }
 
             // 2. Composite quarter-res Kawarp RT onto `back_buffer` via 1 fullscreen triangle with `linear_sampler`.
+            let composite_blend = if plan.opaque {
+                &self.opaque_blend_state
+            } else {
+                &self.blend_state
+            };
             let mut mapped_pass = D3D11_MAPPED_SUBRESOURCE::default();
             self.context.Map(
                 &self.pass_cb,
@@ -2086,16 +2192,19 @@ impl D3d11Renderer {
         ppp: f32,
         edges: KawaseEdges,
     ) -> Result<(), D3d11Error> {
-        self.ensure_glass_pyramid()?;
+        let copy_w = (plan.x1 - plan.x0).max(1) as u32;
+        let copy_h = (plan.y1 - plan.y0).max(1) as u32;
+        self.ensure_glass_pyramid(copy_w, copy_h)?;
         let Some(ref pyr) = self.glass_pyramid else {
             return Ok(());
         };
+        let copy_size = pyr.copy_size;
 
         let sw = self.width as i32;
         let sh = self.height as i32;
 
         unsafe {
-            // Unbind swapchain `back_buffer` RTV before copying only the snapped, padded panel sub-rect.
+            // Unbind swapchain `back_buffer` RTV before copying only the snapped, padded panel sub-rect to (0, 0).
             self.context.PSSetShaderResources(0, Some(&[None]));
             self.context.OMSetRenderTargets(None, None);
             let copy_box = D3D11_BOX {
@@ -2109,8 +2218,8 @@ impl D3d11Renderer {
             self.context.CopySubresourceRegion(
                 &pyr.copy_tex,
                 0,
-                plan.x0 as u32,
-                plan.y0 as u32,
+                0,
+                0,
                 0,
                 back_buffer,
                 0,
@@ -2130,7 +2239,7 @@ impl D3d11Renderer {
             self.context.RSSetState(&self.no_scissor_rast);
 
             let (a0, b0, c0, d0) = plan.level_region(0);
-            let (u_src, u_lim) = plan.backbuffer_src_and_lim(edges.contained);
+            let (u_src, u_lim) = plan.copy_tex_src_and_lim(copy_size, edges.contained);
             self.context.PSSetShader(&self.glass_blit_ps, None);
             self.run_glass_pass(
                 &pyr.copy_srv,
@@ -2335,7 +2444,10 @@ impl D3d11Renderer {
             if let Some(existing) = self.textures.get_mut(&id) {
                 let x_u32 = x as u32;
                 let y_u32 = y as u32;
-                if x_u32 + width_u32 <= existing.width && y_u32 + height_u32 <= existing.height {
+                if existing.mutable
+                    && x_u32 + width_u32 <= existing.width
+                    && y_u32 + height_u32 <= existing.height
+                {
                     let dst_box = D3D11_BOX {
                         left: x_u32,
                         top: y_u32,
@@ -2344,7 +2456,7 @@ impl D3d11Renderer {
                         bottom: y_u32 + height_u32,
                         back: 1,
                     };
-                    // SAFETY: Subresource update box stays strictly within existing texture bounds.
+                    // SAFETY: Subresource update box stays strictly within existing mutable texture bounds.
                     unsafe {
                         self.context.UpdateSubresource(
                             &existing.texture,
@@ -2361,12 +2473,10 @@ impl D3d11Renderer {
             }
         }
 
+        let is_font = matches!(delta.image, egui::ImageData::Font(_));
         let gen_mips = should_generate_mipmaps(delta, width_u32, height_u32, nearest);
-        let mip_levels = if gen_mips {
-            capped_mip_levels(width_u32, height_u32)
-        } else {
-            1
-        };
+        let mip_levels = if gen_mips { 2 } else { 1 };
+        let mutable = is_font || delta.pos.is_some();
         let tex_desc = D3D11_TEXTURE2D_DESC {
             Width: width_u32,
             Height: height_u32,
@@ -2377,37 +2487,44 @@ impl D3d11Renderer {
                 Count: 1,
                 Quality: 0,
             },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: if gen_mips {
-                (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32
+            Usage: if mutable {
+                D3D11_USAGE_DEFAULT
             } else {
-                D3D11_BIND_SHADER_RESOURCE.0 as u32
+                D3D11_USAGE_IMMUTABLE
             },
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
             CPUAccessFlags: 0,
-            MiscFlags: if gen_mips {
-                D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32
-            } else {
-                0
-            },
+            MiscFlags: 0,
+        };
+
+        let mip1 = if gen_mips {
+            Some(downsample_rgba_2x2(&self.scratch_rgba, width_u32, height_u32))
+        } else {
+            None
         };
 
         let mut texture: Option<ID3D11Texture2D> = None;
         let mut srv: Option<ID3D11ShaderResourceView> = None;
-        // SAFETY: Initial texture data matches `Width * Height * 4` bytes with exact `SysMemPitch`.
+        // SAFETY: Initial texture data matches exact mip dimensions and `SysMemPitch` for each slice.
         unsafe {
-            let texture_obj = if gen_mips {
-                self.device
-                    .CreateTexture2D(&tex_desc, None, Some(&mut texture))?;
-                let tex = texture.ok_or(D3d11Error::EmptySwapChain)?;
-                self.context.UpdateSubresource(
-                    &tex,
-                    0,
-                    None,
-                    self.scratch_rgba.as_ptr().cast(),
-                    row_pitch,
-                    0,
-                );
-                tex
+            if let Some((mip1_w, _mip1_h, ref mip1_rgba)) = mip1 {
+                let init_data = [
+                    D3D11_SUBRESOURCE_DATA {
+                        pSysMem: self.scratch_rgba.as_ptr().cast(),
+                        SysMemPitch: row_pitch,
+                        SysMemSlicePitch: 0,
+                    },
+                    D3D11_SUBRESOURCE_DATA {
+                        pSysMem: mip1_rgba.as_ptr().cast(),
+                        SysMemPitch: mip1_w * 4,
+                        SysMemSlicePitch: 0,
+                    },
+                ];
+                self.device.CreateTexture2D(
+                    &tex_desc,
+                    Some(init_data.as_ptr()),
+                    Some(&mut texture),
+                )?;
             } else {
                 let init_data = D3D11_SUBRESOURCE_DATA {
                     pSysMem: self.scratch_rgba.as_ptr().cast(),
@@ -2416,8 +2533,8 @@ impl D3d11Renderer {
                 };
                 self.device
                     .CreateTexture2D(&tex_desc, Some(&init_data), Some(&mut texture))?;
-                texture.ok_or(D3d11Error::EmptySwapChain)?
-            };
+            }
+            let texture_obj = texture.ok_or(D3d11Error::EmptySwapChain)?;
             let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
                 ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
@@ -2431,9 +2548,6 @@ impl D3d11Renderer {
             self.device
                 .CreateShaderResourceView(&texture_obj, Some(&srv_desc), Some(&mut srv))?;
             let srv_obj = srv.ok_or(D3d11Error::EmptySwapChain)?;
-            if gen_mips {
-                self.context.GenerateMips(&srv_obj);
-            }
             self.textures.insert(
                 id,
                 D3d11Texture {
@@ -2442,6 +2556,7 @@ impl D3d11Renderer {
                     width: width_u32,
                     height: height_u32,
                     nearest,
+                    mutable,
                 },
             );
         }
@@ -2450,19 +2565,37 @@ impl D3d11Renderer {
     }
 }
 
-const MAX_GENERATED_MIP_LEVELS: u32 = 5;
-
-fn max_mip_levels(w: u32, h: u32) -> u32 {
-    let max_dim = w.max(h);
-    if max_dim == 0 {
-        0
-    } else {
-        u32::BITS - max_dim.leading_zeros()
+/// Computes a half-resolution 2x2 RGBA box-filtered mip slice (`(w / 2).max(1) x (h / 2).max(1)`).
+pub(crate) fn downsample_rgba_2x2(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+    let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if w == 0 || h == 0 || src.len() < expected {
+        return (0, 0, Vec::new());
     }
-}
-
-fn capped_mip_levels(w: u32, h: u32) -> u32 {
-    max_mip_levels(w, h).min(MAX_GENERATED_MIP_LEVELS)
+    let dst_w = (w / 2).max(1);
+    let dst_h = (h / 2).max(1);
+    let src_w = w as usize;
+    let src_h = h as usize;
+    let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    for dy in 0..(dst_h as usize) {
+        let sy0 = (dy * 2).min(src_h - 1);
+        let sy1 = (dy * 2 + 1).min(src_h - 1);
+        let row0 = sy0 * src_w * 4;
+        let row1 = sy1 * src_w * 4;
+        let dst_row = dy * (dst_w as usize) * 4;
+        for dx in 0..(dst_w as usize) {
+            let sx0 = (dx * 2).min(src_w - 1) * 4;
+            let sx1 = (dx * 2 + 1).min(src_w - 1) * 4;
+            let out = dst_row + dx * 4;
+            for c in 0..4 {
+                let sum = src[row0 + sx0 + c] as u16
+                    + src[row0 + sx1 + c] as u16
+                    + src[row1 + sx0 + c] as u16
+                    + src[row1 + sx1 + c] as u16;
+                dst[out + c] = ((sum + 2) >> 2) as u8;
+            }
+        }
+    }
+    (dst_w, dst_h, dst)
 }
 
 fn should_generate_mipmaps(
@@ -2839,17 +2972,21 @@ mod tests {
                         assert!(2 * plan.n <= 6);
                         assert!(0 <= plan.x0 && plan.x0 < plan.x1 && plan.x1 <= sw);
                         assert!(0 <= plan.y0 && plan.y0 < plan.y1 && plan.y1 <= sh);
-                        let (_, bb_lim) = plan.backbuffer_src_and_lim(contained);
-                        assert!(
-                            bb_lim[0] >= plan.x0 as f32 / sw as f32
-                                && bb_lim[2] <= plan.x1 as f32 / sw as f32
-                                && bb_lim[0] <= bb_lim[2]
-                        );
-                        assert!(
-                            bb_lim[1] >= plan.y0 as f32 / sh as f32
-                                && bb_lim[3] <= plan.y1 as f32 / sh as f32
-                                && bb_lim[1] <= bb_lim[3]
-                        );
+                        let copy_w = (plan.x1 - plan.x0) as u32;
+                        let copy_h = (plan.y1 - plan.y0) as u32;
+                        for copy_size in [[copy_w, copy_h], [sw_u, sh_u]] {
+                            let (_, bb_lim) = plan.copy_tex_src_and_lim(copy_size, contained);
+                            assert!(
+                                bb_lim[0] >= 0.0
+                                    && bb_lim[2] <= copy_w as f32 / copy_size[0] as f32
+                                    && bb_lim[0] <= bb_lim[2]
+                            );
+                            assert!(
+                                bb_lim[1] >= 0.0
+                                    && bb_lim[3] <= copy_h as f32 / copy_size[1] as f32
+                                    && bb_lim[1] <= bb_lim[3]
+                            );
+                        }
                         for lv in 0..GLASS_LEVELS {
                             let (tw, th) = pyramid_level_dims(sw_u, sh_u, lv);
                             let (ax, ay, cx, cy) = plan.level_region(lv);
@@ -3170,10 +3307,14 @@ mod tests {
             )
             .expect("hidden test HWND");
             let mut renderer = D3d11Renderer::new(hwnd.0 as isize, 64, 64).expect("D3D11 renderer");
-            renderer.ensure_glass_pyramid().expect("glass pyramid");
+            renderer
+                .ensure_glass_pyramid(16, 16)
+                .expect("panel-sized glass pyramid");
             let bb = renderer.back_buffer.clone().expect("back_buffer");
             let rtv = renderer.rtv.clone().expect("rtv");
-            let copy_tex = renderer.glass_pyramid.as_ref().expect("pyr").copy_tex.clone();
+            let pyr = renderer.glass_pyramid.as_ref().expect("pyr");
+            assert_eq!(pyr.copy_size, [16, 16]);
+            let copy_tex = pyr.copy_tex.clone();
 
             renderer
                 .context
@@ -3190,8 +3331,8 @@ mod tests {
             renderer.context.CopySubresourceRegion(
                 &copy_tex,
                 0,
-                16,
-                16,
+                0,
+                0,
                 0,
                 &bb,
                 0,
@@ -3220,11 +3361,11 @@ mod tests {
                 .expect("staging 1x1");
             let staging = staging.expect("staging tex");
             let px_box = D3D11_BOX {
-                left: 20,
-                top: 20,
+                left: 4,
+                top: 4,
                 front: 0,
-                right: 21,
-                bottom: 21,
+                right: 5,
+                bottom: 5,
                 back: 1,
             };
             renderer.context.CopySubresourceRegion(
@@ -3285,6 +3426,10 @@ mod tests {
             assert!(
                 renderer.kawarp_rt.is_none(),
                 "half-res Kawarp RT must stay unallocated until first Kawarp pass"
+            );
+            assert!(
+                renderer.kawarp_vs.is_none() && renderer.kawarp_ps.is_none(),
+                "Kawarp shaders must stay lazy-uncompiled until first Kawarp draw"
             );
 
             let tex_a = egui::TextureId::Managed(10);
@@ -3370,15 +3515,16 @@ mod tests {
                 }]
             };
 
-            // Non-Kawarp frame keeps half-res Kawarp RT unallocated.
+            // Non-Kawarp frame keeps half-res Kawarp RT and Kawarp shaders unallocated.
             let empty_delta = egui::TexturesDelta::default();
             renderer
                 .render([0.0, 0.0, 0.0, 1.0], 1.0, &[], &empty_delta)
                 .expect("empty frame");
             assert!(renderer.kawarp_rt.is_none());
+            assert!(renderer.kawarp_vs.is_none() && renderer.kawarp_ps.is_none());
 
-            // 1. Opaque pass (alpha >= 0.999) allocates 16x16 quarter-res RT and overwrites magenta backbuffer
-            // (sampled before FLIP_DISCARD Present() discards swapchain buffer 0).
+            // 1. Opaque pass (alpha >= 0.999) allocates 16x16 quarter-res RT, lazily compiles Kawarp shaders,
+            // and overwrites magenta backbuffer (sampled before FLIP_DISCARD Present() discards swapchain buffer 0).
             let rtv = renderer.rtv.clone().expect("rtv");
             renderer
                 .context
@@ -3386,6 +3532,10 @@ mod tests {
             renderer
                 .render_kawarp(&rtv, mk_req(64.0, 64.0, 0.999), full_scissor(64, 64), 1.0)
                 .expect("render opaque kawarp");
+            assert!(
+                renderer.kawarp_vs.is_some() && renderer.kawarp_ps.is_some(),
+                "first Kawarp draw must lazily create kawarp_vs and kawarp_ps"
+            );
             assert_eq!(renderer.kawarp_rt.as_ref().map(|rt| rt.size), Some([16, 16]));
             let first_render_at = renderer
                 .kawarp_rt
@@ -3647,30 +3797,31 @@ mod tests {
     }
 
     #[test]
-    fn capped_mip_levels_covers_pot_non_pot_and_small_textures() {
-        assert_eq!(max_mip_levels(0, 0), 0);
-        assert_eq!(capped_mip_levels(0, 0), 0);
-        assert_eq!(max_mip_levels(1, 1), 1);
-        assert_eq!(capped_mip_levels(1, 1), 1);
-        assert_eq!(max_mip_levels(15, 9), 4);
-        assert_eq!(capped_mip_levels(15, 9), 4);
-        assert_eq!(max_mip_levels(16, 16), 5);
-        assert_eq!(capped_mip_levels(16, 16), 5);
-        assert_eq!(max_mip_levels(128, 128), 8);
-        assert_eq!(capped_mip_levels(128, 128), 5);
-        assert_eq!(max_mip_levels(256, 256), 9);
-        assert_eq!(capped_mip_levels(256, 256), 5);
-        assert_eq!(max_mip_levels(500, 500), 9);
-        assert_eq!(capped_mip_levels(500, 500), 5);
-        assert_eq!(max_mip_levels(300, 150), 9);
-        assert_eq!(capped_mip_levels(300, 150), 5);
-        assert_eq!(max_mip_levels(127, 255), 8);
-        assert_eq!(capped_mip_levels(127, 255), 5);
-    }
-
-    #[test]
-    fn d3d11_device_generates_hardware_mipmaps_for_128x128_texture() {
+    fn cpu_2x2_box_filter_and_warp_immutable_two_mip_srv_only_texture() {
         use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+
+        // 4x4 checkerboard of (10, 20, 30, 40) and (50, 60, 70, 80) -> each 2x2 averages to (30, 40, 50, 60).
+        let a = [10u8, 20, 30, 40];
+        let b = [50u8, 60, 70, 80];
+        let mut src_4x4 = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                src_4x4.extend_from_slice(if (x + y) % 2 == 0 { &a } else { &b });
+            }
+        }
+        let (mw, mh, mip1) = downsample_rgba_2x2(&src_4x4, 4, 4);
+        assert_eq!((mw, mh), (2, 2));
+        assert_eq!(mip1.len(), 2 * 2 * 4);
+        for px in mip1.as_chunks::<4>().0 {
+            assert_eq!(*px, [30, 40, 50, 60]);
+        }
+
+        // Odd dimensions clamp cleanly without out-of-bounds.
+        let (ow, oh, odd_mip) = downsample_rgba_2x2(&vec![255u8; 129 * 129 * 4], 129, 129);
+        assert_eq!((ow, oh), (64, 64));
+        assert_eq!(odd_mip.len(), 64 * 64 * 4);
+        assert!(odd_mip.iter().all(|&v| v == 255));
+
         unsafe {
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
@@ -3687,36 +3838,49 @@ mod tests {
             )
             .expect("WARP D3D11 device");
             let dev = device.expect("device instance");
-            let ctx = context.expect("immediate context");
 
-            let mip_levels = capped_mip_levels(128, 128);
-            assert_eq!(mip_levels, 5);
+            let mip0 = vec![0x80u8; 128 * 128 * 4];
+            let (m1_w, m1_h, mip1) = downsample_rgba_2x2(&mip0, 128, 128);
+            assert_eq!((m1_w, m1_h), (64, 64));
+
             let tex_desc = D3D11_TEXTURE2D_DESC {
                 Width: 128,
                 Height: 128,
-                MipLevels: mip_levels,
+                MipLevels: 2,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
                 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                Usage: D3D11_USAGE_IMMUTABLE,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
                 CPUAccessFlags: 0,
-                MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
+                MiscFlags: 0,
             };
+            let init_data = [
+                D3D11_SUBRESOURCE_DATA {
+                    pSysMem: mip0.as_ptr().cast(),
+                    SysMemPitch: 128 * 4,
+                    SysMemSlicePitch: 0,
+                },
+                D3D11_SUBRESOURCE_DATA {
+                    pSysMem: mip1.as_ptr().cast(),
+                    SysMemPitch: m1_w * 4,
+                    SysMemSlicePitch: 0,
+                },
+            ];
             let mut tex: Option<ID3D11Texture2D> = None;
-            dev.CreateTexture2D(&tex_desc, None, Some(&mut tex))
-                .expect("CreateTexture2D with capped MipLevels and GENERATE_MIPS");
-            let tex = tex.expect("mipmapped texture");
+            dev.CreateTexture2D(&tex_desc, Some(init_data.as_ptr()), Some(&mut tex))
+                .expect("CreateTexture2D immutable 2-mip SRV-only");
+            let tex = tex.expect("immutable 2-mip texture");
 
             let mut actual_tex_desc = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut actual_tex_desc);
-            assert_eq!(actual_tex_desc.MipLevels, 5, "128x128 mip chain capped at 5 levels");
-
-            let rgba = vec![0x80u8; 128 * 128 * 4];
-            ctx.UpdateSubresource(&tex, 0, None, rgba.as_ptr().cast(), 128 * 4, 0);
+            assert_eq!(actual_tex_desc.MipLevels, 2);
+            assert_eq!(actual_tex_desc.Usage, D3D11_USAGE_IMMUTABLE);
+            assert_eq!(actual_tex_desc.BindFlags, D3D11_BIND_SHADER_RESOURCE.0 as u32);
+            assert_eq!(actual_tex_desc.MiscFlags, 0);
 
             let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -3724,21 +3888,19 @@ mod tests {
                 Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
                     Texture2D: D3D11_TEX2D_SRV {
                         MostDetailedMip: 0,
-                        MipLevels: mip_levels,
+                        MipLevels: 2,
                     },
                 },
             };
             let mut srv: Option<ID3D11ShaderResourceView> = None;
             dev.CreateShaderResourceView(&tex, Some(&srv_desc), Some(&mut srv))
-                .expect("CreateShaderResourceView with matching capped MipLevels");
-            let srv = srv.expect("mipmapped SRV");
+                .expect("CreateShaderResourceView with MipLevels = 2");
+            let srv = srv.expect("2-mip SRV");
 
             let mut actual_srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC::default();
             srv.GetDesc(&mut actual_srv_desc);
             assert_eq!(actual_srv_desc.Anonymous.Texture2D.MostDetailedMip, 0);
-            assert_eq!(actual_srv_desc.Anonymous.Texture2D.MipLevels, 5);
-
-            ctx.GenerateMips(&srv);
+            assert_eq!(actual_srv_desc.Anonymous.Texture2D.MipLevels, 2);
 
             let sampler = create_sampler(&dev, D3D11_FILTER_MIN_MAG_MIP_LINEAR)
                 .expect("trilinear mip sampler");
@@ -3747,6 +3909,134 @@ mod tests {
             assert_eq!(samp_desc.Filter, D3D11_FILTER_MIN_MAG_MIP_LINEAR);
             assert_eq!(samp_desc.MinLOD, 0.0);
             assert_eq!(samp_desc.MaxLOD, D3D11_FLOAT32_MAX);
+        }
+    }
+
+    #[test]
+    fn panel_sized_glass_copy_tex_grows_lazily_and_hidden_shrinks_and_restores_swapchain() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+        use windows::core::w;
+
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("bong_d3d11_panel_and_hide_test"),
+                WS_POPUP,
+                0,
+                0,
+                1920,
+                1080,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("hidden test HWND");
+            let mut renderer =
+                D3d11Renderer::new(hwnd.0 as isize, 1920, 1080).expect("D3D11 renderer");
+
+            // 1. Player Bar panel-sized copy_tex is strictly smaller than full-screen 1920x1080.
+            let bar_plan = compute_kawase_plan(
+                egui::Rect::from_min_max(egui::pos2(0.0, 984.0), egui::pos2(1920.0, 1080.0)),
+                full_scissor(1920, 1080),
+                18.0,
+                0.85,
+                1.0,
+                [1920, 1080],
+                false,
+            )
+            .expect("player bar plan");
+            let bar_w = (bar_plan.x1 - bar_plan.x0) as u32;
+            let bar_h = (bar_plan.y1 - bar_plan.y0) as u32;
+            renderer
+                .ensure_glass_pyramid(bar_w, bar_h)
+                .expect("player bar glass pyramid");
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            renderer
+                .glass_pyramid
+                .as_ref()
+                .expect("pyr")
+                .copy_tex
+                .GetDesc(&mut desc);
+            assert_eq!((desc.Width, desc.Height), (bar_w, bar_h));
+            assert!(
+                desc.Height < 1080 / 4,
+                "Player Bar copy_tex height {} must be strictly smaller than full-screen 1080",
+                desc.Height
+            );
+            let (u_src_exact, u_lim_exact) = bar_plan.copy_tex_src_and_lim([bar_w, bar_h], false);
+            assert!((u_src_exact[0]).abs() < 1e-6 && (u_src_exact[1]).abs() < 1e-6);
+            assert!((u_src_exact[2] - 1.0).abs() < 1e-6 && (u_src_exact[3] - 1.0).abs() < 1e-6);
+            assert!(u_lim_exact[0] > 0.0 && u_lim_exact[2] < 1.0);
+            assert!(u_lim_exact[1] > 0.0 && u_lim_exact[3] < 1.0);
+
+            // 2. Taller panel lazily grows copy_tex height while keeping pyramid alive.
+            renderer
+                .ensure_glass_pyramid(bar_w, bar_h + 120)
+                .expect("grow copy_tex for taller panel");
+            renderer
+                .glass_pyramid
+                .as_ref()
+                .expect("pyr")
+                .copy_tex
+                .GetDesc(&mut desc);
+            assert_eq!((desc.Width, desc.Height), (bar_w, bar_h + 120));
+            let (u_src_grown, u_lim_grown) =
+                bar_plan.copy_tex_src_and_lim([bar_w, bar_h + 120], false);
+            let expected_v_max = bar_h as f32 / (bar_h + 120) as f32;
+            assert!((u_src_grown[1]).abs() < 1e-6);
+            assert!((u_src_grown[3] - expected_v_max).abs() < 1e-6);
+            assert!(u_lim_grown[3] < expected_v_max);
+
+            // 3. Upload a 128x128 cover and verify upload_texture produces immutable 2-mip SRV-only.
+            let cover_id = egui::TextureId::Managed(42);
+            let mut cover_delta = egui::TexturesDelta::default();
+            cover_delta.set.push((
+                cover_id,
+                egui::epaint::ImageDelta::full(
+                    egui::ColorImage::new([128, 128], egui::Color32::from_rgb(120, 180, 240)),
+                    egui::TextureOptions::LINEAR,
+                ),
+            ));
+            renderer
+                .apply_textures_delta(&cover_delta)
+                .expect("upload 128x128 cover");
+            let mut cover_desc = D3D11_TEXTURE2D_DESC::default();
+            renderer.textures[&cover_id]
+                .texture
+                .GetDesc(&mut cover_desc);
+            assert_eq!(cover_desc.MipLevels, 2);
+            assert_eq!(cover_desc.Usage, D3D11_USAGE_IMMUTABLE);
+            assert_eq!(cover_desc.BindFlags, D3D11_BIND_SHADER_RESOURCE.0 as u32);
+            assert_eq!(cover_desc.MiscFlags, 0);
+
+            // 4. set_hidden(true) drops RTs/RTV and shrinks swapchain to 1x1 keeping BufferCount=3 + FLIP_DISCARD.
+            renderer.set_hidden(true);
+            assert!(renderer.glass_pyramid.is_none());
+            assert!(renderer.kawarp_rt.is_none());
+            assert!(renderer.rtv.is_none());
+            assert!(renderer.back_buffer.is_none());
+            assert!(renderer.swapchain_shrunk);
+            let sc_hidden = renderer.swap_chain.GetDesc1().expect("hidden sc desc");
+            assert_eq!((sc_hidden.Width, sc_hidden.Height), (1, 1));
+            assert_eq!(sc_hidden.BufferCount, SWAPCHAIN_BUFFER_COUNT);
+            assert_eq!(sc_hidden.SwapEffect, DXGI_SWAP_EFFECT_FLIP_DISCARD);
+
+            // 5. set_hidden(false) immediately restores swapchain to 1920x1080 and recreates RTV.
+            renderer.set_hidden(false);
+            assert!(!renderer.swapchain_shrunk);
+            assert!(renderer.rtv.is_some());
+            assert!(renderer.back_buffer.is_some());
+            let sc_restored = renderer.swap_chain.GetDesc1().expect("restored sc desc");
+            assert_eq!((sc_restored.Width, sc_restored.Height), (1920, 1080));
+            assert_eq!(sc_restored.BufferCount, SWAPCHAIN_BUFFER_COUNT);
+            assert_eq!(sc_restored.SwapEffect, DXGI_SWAP_EFFECT_FLIP_DISCARD);
+
+            drop(renderer);
+            let _ = DestroyWindow(hwnd);
         }
     }
 }
