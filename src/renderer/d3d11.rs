@@ -2362,10 +2362,15 @@ impl D3d11Renderer {
         }
 
         let gen_mips = should_generate_mipmaps(delta, width_u32, height_u32, nearest);
+        let mip_levels = if gen_mips {
+            capped_mip_levels(width_u32, height_u32)
+        } else {
+            1
+        };
         let tex_desc = D3D11_TEXTURE2D_DESC {
             Width: width_u32,
             Height: height_u32,
-            MipLevels: if gen_mips { 0 } else { 1 },
+            MipLevels: mip_levels,
             ArraySize: 1,
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
             SampleDesc: DXGI_SAMPLE_DESC {
@@ -2419,7 +2424,7 @@ impl D3d11Renderer {
                 Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
                     Texture2D: D3D11_TEX2D_SRV {
                         MostDetailedMip: 0,
-                        MipLevels: if gen_mips { u32::MAX } else { 1 },
+                        MipLevels: mip_levels,
                     },
                 },
             };
@@ -2443,6 +2448,21 @@ impl D3d11Renderer {
 
         Ok(())
     }
+}
+
+const MAX_GENERATED_MIP_LEVELS: u32 = 5;
+
+fn max_mip_levels(w: u32, h: u32) -> u32 {
+    let max_dim = w.max(h);
+    if max_dim == 0 {
+        0
+    } else {
+        u32::BITS - max_dim.leading_zeros()
+    }
+}
+
+fn capped_mip_levels(w: u32, h: u32) -> u32 {
+    max_mip_levels(w, h).min(MAX_GENERATED_MIP_LEVELS)
 }
 
 fn should_generate_mipmaps(
@@ -3627,6 +3647,28 @@ mod tests {
     }
 
     #[test]
+    fn capped_mip_levels_covers_pot_non_pot_and_small_textures() {
+        assert_eq!(max_mip_levels(0, 0), 0);
+        assert_eq!(capped_mip_levels(0, 0), 0);
+        assert_eq!(max_mip_levels(1, 1), 1);
+        assert_eq!(capped_mip_levels(1, 1), 1);
+        assert_eq!(max_mip_levels(15, 9), 4);
+        assert_eq!(capped_mip_levels(15, 9), 4);
+        assert_eq!(max_mip_levels(16, 16), 5);
+        assert_eq!(capped_mip_levels(16, 16), 5);
+        assert_eq!(max_mip_levels(128, 128), 8);
+        assert_eq!(capped_mip_levels(128, 128), 5);
+        assert_eq!(max_mip_levels(256, 256), 9);
+        assert_eq!(capped_mip_levels(256, 256), 5);
+        assert_eq!(max_mip_levels(500, 500), 9);
+        assert_eq!(capped_mip_levels(500, 500), 5);
+        assert_eq!(max_mip_levels(300, 150), 9);
+        assert_eq!(capped_mip_levels(300, 150), 5);
+        assert_eq!(max_mip_levels(127, 255), 8);
+        assert_eq!(capped_mip_levels(127, 255), 5);
+    }
+
+    #[test]
     fn d3d11_device_generates_hardware_mipmaps_for_128x128_texture() {
         use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
         unsafe {
@@ -3647,10 +3689,12 @@ mod tests {
             let dev = device.expect("device instance");
             let ctx = context.expect("immediate context");
 
+            let mip_levels = capped_mip_levels(128, 128);
+            assert_eq!(mip_levels, 5);
             let tex_desc = D3D11_TEXTURE2D_DESC {
                 Width: 128,
                 Height: 128,
-                MipLevels: 0,
+                MipLevels: mip_levels,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC {
@@ -3664,12 +3708,12 @@ mod tests {
             };
             let mut tex: Option<ID3D11Texture2D> = None;
             dev.CreateTexture2D(&tex_desc, None, Some(&mut tex))
-                .expect("CreateTexture2D with MipLevels=0 and GENERATE_MIPS");
+                .expect("CreateTexture2D with capped MipLevels and GENERATE_MIPS");
             let tex = tex.expect("mipmapped texture");
 
             let mut actual_tex_desc = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut actual_tex_desc);
-            assert_eq!(actual_tex_desc.MipLevels, 8, "128x128 full mip chain has 8 levels");
+            assert_eq!(actual_tex_desc.MipLevels, 5, "128x128 mip chain capped at 5 levels");
 
             let rgba = vec![0x80u8; 128 * 128 * 4];
             ctx.UpdateSubresource(&tex, 0, None, rgba.as_ptr().cast(), 128 * 4, 0);
@@ -3680,19 +3724,19 @@ mod tests {
                 Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
                     Texture2D: D3D11_TEX2D_SRV {
                         MostDetailedMip: 0,
-                        MipLevels: u32::MAX,
+                        MipLevels: mip_levels,
                     },
                 },
             };
             let mut srv: Option<ID3D11ShaderResourceView> = None;
             dev.CreateShaderResourceView(&tex, Some(&srv_desc), Some(&mut srv))
-                .expect("CreateShaderResourceView with MipLevels=u32::MAX");
+                .expect("CreateShaderResourceView with matching capped MipLevels");
             let srv = srv.expect("mipmapped SRV");
 
             let mut actual_srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC::default();
             srv.GetDesc(&mut actual_srv_desc);
             assert_eq!(actual_srv_desc.Anonymous.Texture2D.MostDetailedMip, 0);
-            assert_eq!(actual_srv_desc.Anonymous.Texture2D.MipLevels, 8);
+            assert_eq!(actual_srv_desc.Anonymous.Texture2D.MipLevels, 5);
 
             ctx.GenerateMips(&srv);
 

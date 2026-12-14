@@ -1,16 +1,28 @@
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Color32, ColorImage, TextureHandle, TextureOptions};
 use tokio::sync::Semaphore;
 
-pub const MAX_ARTWORK_TEXTURES: usize = 120;
 pub const ARTWORK_DIM: u32 = 128;
 pub const BACKDROP_DIM: usize = 64;
 pub const PALETTE_SAMPLE_SIZE: usize = 64;
 pub const BACKDROP_TINT: f32 = 0.45;
 pub const BACKDROP_TINT_LUMA: f32 = 110.0;
+/// GPU texture memory budget before least-recently-drawn covers are evicted down to 3/4.
+pub const TEXTURE_BUDGET: usize = 64 * 1024 * 1024;
+pub const TEXTURE_EVICT_TARGET: usize = TEXTURE_BUDGET * 3 / 4;
+/// Covers >= 1 MiB not drawn for 30s are evicted even under budget.
+pub const BIG_TEXTURE_BYTES: usize = 1024 * 1024;
+pub const BIG_UNUSED: Duration = Duration::from_secs(30);
+/// Smaller covers not drawn for 4 minutes are evicted on periodic sweeps.
+pub const SMALL_UNUSED: Duration = Duration::from_secs(4 * 60);
+/// On-disk thumbnail cache cap, trimmed oldest-first at startup.
+pub const DISK_BUDGET: u64 = 64 * 1024 * 1024;
+const DISK_MAX_FILE: usize = 256 * 1024;
+const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_CONCURRENT_FETCHES: usize = 4;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FAILED_CACHE: usize = 256;
@@ -58,23 +70,39 @@ pub fn downscale_backdrop(src: &ColorImage) -> ColorImage {
 struct CachedArtwork {
     texture: TextureHandle,
     accent: Color32,
-    /// `64x64` box downscale (4 KB) feeding blurred page/Now Playing backdrops.
-    small: ColorImage,
+    bytes: usize,
     last_used: u64,
+    drawn: Instant,
 }
 
-struct ArtworkLoadResult {
-    url: String,
-    image: Option<ColorImage>,
+enum ArtworkLoadResult {
+    Full {
+        url: String,
+        image: Option<ColorImage>,
+    },
+    BackdropSmall {
+        url: String,
+        small: Option<ColorImage>,
+    },
 }
 
-/// Pure `128x128` RGBA8 LRU texture cache with deduplicated async HTTP fetching.
+/// GPU-backed artwork texture cache with byte budget, periodic TTL eviction, active-track
+/// pinning, zero retained CPU copies after upload, and bounded on-disk thumbnail cache.
 pub struct ArtworkCache {
     entries: HashMap<String, CachedArtwork>,
-    max_entries: usize,
+    pinned: HashSet<String>,
+    active_url: Option<String>,
+    /// Only the active track's `64x64` backdrop source is kept on CPU (16 KiB max).
+    active_small: Option<(String, ColorImage)>,
+    small_in_flight: Option<String>,
+    small_attempted: Option<String>,
+    total_bytes: usize,
+    max_entries: Option<usize>,
+    last_sweep: Instant,
     access_clock: u64,
     in_flight: HashSet<String>,
     failed: HashSet<String>,
+    disk_dir: Option<PathBuf>,
     semaphore: Arc<Semaphore>,
     http: reqwest::Client,
     rt: tokio::runtime::Handle,
@@ -84,7 +112,18 @@ pub struct ArtworkCache {
 
 impl ArtworkCache {
     pub fn new(http: reqwest::Client, rt: tokio::runtime::Handle) -> Self {
-        Self::create(http, rt, MAX_ARTWORK_TEXTURES)
+        Self::create(http, rt, None, None)
+    }
+
+    pub fn new_with_disk_dir(
+        http: reqwest::Client,
+        rt: tokio::runtime::Handle,
+        disk_dir: PathBuf,
+    ) -> Self {
+        let _ = std::fs::create_dir_all(&disk_dir);
+        let trim_dir = disk_dir.clone();
+        rt.spawn_blocking(move || trim_disk_cache(&trim_dir, DISK_BUDGET));
+        Self::create(http, rt, None, Some(disk_dir))
     }
 
     #[cfg(test)]
@@ -93,17 +132,30 @@ impl ArtworkCache {
         rt: tokio::runtime::Handle,
         max_entries: usize,
     ) -> Self {
-        Self::create(http, rt, max_entries)
+        Self::create(http, rt, Some(max_entries.max(1)), None)
     }
 
-    fn create(http: reqwest::Client, rt: tokio::runtime::Handle, max_entries: usize) -> Self {
+    fn create(
+        http: reqwest::Client,
+        rt: tokio::runtime::Handle,
+        max_entries: Option<usize>,
+        disk_dir: Option<PathBuf>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
             entries: HashMap::new(),
-            max_entries: max_entries.max(1),
+            pinned: HashSet::new(),
+            active_url: None,
+            active_small: None,
+            small_in_flight: None,
+            small_attempted: None,
+            total_bytes: 0,
+            max_entries,
+            last_sweep: Instant::now(),
             access_clock: 0,
             in_flight: HashSet::new(),
             failed: HashSet::new(),
+            disk_dir,
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES)),
             http,
             rt,
@@ -122,87 +174,60 @@ impl ArtworkCache {
         self.entries.contains_key(url)
     }
 
-    /// Returns the pre-computed ambient accent color for a cached artwork URL (O(1) lookup).
-    pub fn accent_color(&self, url: &str) -> Option<Color32> {
-        self.entries.get(url.trim()).map(|entry| entry.accent)
+    #[cfg(test)]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 
-    /// Returns the cached `64x64` box-averaged image for `url` if already decoded.
-    pub fn small_image(&self, url: &str) -> Option<&ColorImage> {
-        self.entries.get(url.trim()).map(|entry| &entry.small)
-    }
+    /// Pins the currently playing/loading cover and active backdrop cover against eviction.
+    /// If the active cover is already in the GPU cache without a `64x64` backdrop image, reloads
+    /// the small image asynchronously from the disk thumbnail cache (or HTTP fallback).
+    pub fn set_pinned(
+        &mut self,
+        ctx: &egui::Context,
+        active_url: Option<&str>,
+        backdrop_url: Option<&str>,
+    ) {
+        let active = active_url.map(str::trim).filter(|s| !s.is_empty());
+        let backdrop = backdrop_url.map(str::trim).filter(|s| !s.is_empty());
 
-    /// Uploads any finished background-decoded thumbnails into `egui` textures.
-    pub fn poll(&mut self, ctx: &egui::Context) {
-        while let Ok(res) = self.rx.try_recv() {
-            self.in_flight.remove(&res.url);
-            match res.image {
-                Some(image) => {
-                    self.insert_image(ctx, res.url, image);
-                }
-                None => {
-                    if self.failed.len() >= MAX_FAILED_CACHE {
-                        self.failed.clear();
-                    }
-                    self.failed.insert(res.url);
-                }
+        self.pinned.clear();
+        if let Some(u) = active {
+            self.pinned.insert(u.to_owned());
+        }
+        if let Some(u) = backdrop {
+            self.pinned.insert(u.to_owned());
+        }
+
+        let active_changed = self.active_url.as_deref() != active;
+        self.active_url = active.map(str::to_owned);
+        if active_changed {
+            self.active_small = None;
+            self.small_in_flight = None;
+            self.small_attempted = None;
+        }
+        if let Some(u) = active {
+            if self.active_small.as_ref().is_some_and(|(k, _)| k == u) {
+                return;
+            }
+            if self.entries.contains_key(u)
+                && !self.in_flight.contains(u)
+                && self.small_in_flight.as_deref() != Some(u)
+                && self.small_attempted.as_deref() != Some(u)
+                && is_http_url(u)
+            {
+                let url_owned = u.to_owned();
+                self.small_in_flight = Some(url_owned.clone());
+                self.small_attempted = Some(url_owned.clone());
+                self.spawn_fetch(ctx, url_owned, true);
             }
         }
     }
 
-    pub fn insert_image(&mut self, ctx: &egui::Context, url: String, image: ColorImage) {
-        self.access_clock = self.access_clock.wrapping_add(1);
-        let clock = self.access_clock;
-        let accent = extract_vivid_accent(&image);
-        let small = downscale_backdrop(&image);
-        let tex_name = format!("art:{url}");
-        let texture = ctx.load_texture(tex_name, image, TextureOptions::LINEAR);
-        self.entries.insert(
-            url,
-            CachedArtwork {
-                texture,
-                accent,
-                small,
-                last_used: clock,
-            },
-        );
-        self.evict_if_needed();
-    }
-
-    fn evict_if_needed(&mut self) {
-        while self.entries.len() > self.max_entries {
-            let lru_key = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(k, _)| k.clone());
-            let Some(key) = lru_key else {
-                break;
-            };
-            self.entries.remove(&key);
-        }
-    }
-
-    pub fn get_or_request(&mut self, ctx: &egui::Context, url: &str) -> Option<egui::TextureId> {
-        if let Some(entry) = self.entries.get_mut(url) {
-            self.access_clock = self.access_clock.wrapping_add(1);
-            entry.last_used = self.access_clock;
-            return Some(entry.texture.id());
-        }
-
-        let trimmed = url.trim();
-        if (!trimmed.starts_with("https://") && !trimmed.starts_with("http://"))
-            || self.in_flight.contains(trimmed)
-            || self.failed.contains(trimmed)
-        {
-            return None;
-        }
-
-        let url_owned = trimmed.to_string();
-        self.in_flight.insert(url_owned.clone());
-
+    fn spawn_fetch(&self, ctx: &egui::Context, url: String, backdrop_only: bool) {
         let sem = self.semaphore.clone();
         let http = self.http.clone();
+        let disk_dir = self.disk_dir.clone();
         let tx = self.tx.clone();
         let repaint_ctx = ctx.clone();
 
@@ -211,21 +236,261 @@ impl ArtworkCache {
                 Ok(p) => p,
                 Err(_) => return,
             };
-
-            let preferred = preferred_artwork_url(&url_owned);
-            let mut decoded = fetch_and_decode(&http, &preferred).await;
-            if decoded.is_none() && preferred != url_owned {
-                decoded = fetch_and_decode(&http, &url_owned).await;
-            }
-
-            let _ = tx.send(ArtworkLoadResult {
-                url: url_owned,
-                image: decoded,
-            });
+            let decoded = fetch_or_load_cached(&http, &url, disk_dir.as_deref()).await;
+            let msg = if backdrop_only {
+                ArtworkLoadResult::BackdropSmall {
+                    url,
+                    small: decoded.map(|img| downscale_backdrop(&img)),
+                }
+            } else {
+                ArtworkLoadResult::Full {
+                    url,
+                    image: decoded,
+                }
+            };
+            let _ = tx.send(msg);
             repaint_ctx.request_repaint();
         });
+    }
+
+    /// Returns the pre-computed ambient accent color for a cached artwork URL (O(1) lookup).
+    pub fn accent_color(&self, url: &str) -> Option<Color32> {
+        self.entries.get(url.trim()).map(|entry| entry.accent)
+    }
+
+    /// Returns the cached `64x64` box-averaged backdrop image for the active cover if ready.
+    pub fn small_image(&self, url: &str) -> Option<&ColorImage> {
+        let trimmed = url.trim();
+        self.active_small
+            .as_ref()
+            .filter(|(k, _)| k == trimmed)
+            .map(|(_, img)| img)
+    }
+
+    /// Uploads any finished background-decoded thumbnails into `egui` textures and drops CPU copies.
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        while let Ok(res) = self.rx.try_recv() {
+            match res {
+                ArtworkLoadResult::Full { url, image } => {
+                    self.in_flight.remove(&url);
+                    match image {
+                        Some(image) => {
+                            self.insert_image(ctx, url, image);
+                        }
+                        None => {
+                            if self.failed.len() >= MAX_FAILED_CACHE {
+                                self.failed.clear();
+                            }
+                            self.failed.insert(url);
+                        }
+                    }
+                }
+                ArtworkLoadResult::BackdropSmall { url, small } => {
+                    if self.small_in_flight.as_deref() == Some(url.as_str()) {
+                        self.small_in_flight = None;
+                    }
+                    if let Some(img) = small {
+                        if self.active_url.as_deref() == Some(url.as_str()) {
+                            self.active_small = Some((url, img));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn insert_image(&mut self, ctx: &egui::Context, url: String, image: ColorImage) {
+        let now = Instant::now();
+        self.access_clock = self.access_clock.wrapping_add(1);
+        let clock = self.access_clock;
+        let accent = extract_vivid_accent(&image);
+        if self.active_url.as_deref() == Some(url.as_str()) {
+            self.active_small = Some((url.clone(), downscale_backdrop(&image)));
+        }
+        let tex_name = format!("art:{url}");
+        // Moves `image` directly into egui's texture delta; no CPU pixel copy stays in cache.
+        let texture = ctx.load_texture(tex_name, image, TextureOptions::LINEAR);
+        let bytes = texture.byte_size();
+        if let Some(prev) = self.entries.insert(
+            url,
+            CachedArtwork {
+                texture,
+                accent,
+                bytes,
+                last_used: clock,
+                drawn: now,
+            },
+        ) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.evict_if_needed();
+    }
+
+    #[cfg(test)]
+    pub fn insert_with_bytes_at(
+        &mut self,
+        ctx: &egui::Context,
+        url: String,
+        bytes: usize,
+        drawn: Instant,
+    ) {
+        self.access_clock = self.access_clock.wrapping_add(1);
+        let clock = self.access_clock;
+        let texture = ctx.load_texture(
+            format!("art:{url}"),
+            ColorImage::new([1, 1], Color32::GRAY),
+            TextureOptions::LINEAR,
+        );
+        if let Some(prev) = self.entries.insert(
+            url,
+            CachedArtwork {
+                texture,
+                accent: Color32::GRAY,
+                bytes,
+                last_used: clock,
+                drawn,
+            },
+        ) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.evict_if_needed();
+    }
+
+    /// Periodic TTL + budget sweep. Runs at most once per second on active frames and never
+    /// requests repaints or wakes idle `0 FPS` mode.
+    pub fn sweep(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_sweep) < SWEEP_INTERVAL {
+            return;
+        }
+        self.sweep_now(now);
+    }
+
+    pub fn sweep_now(&mut self, now: Instant) {
+        self.last_sweep = now;
+        let mut removed_bytes = 0usize;
+        let pinned = &self.pinned;
+        self.entries.retain(|url, entry| {
+            if pinned.contains(url) {
+                return true;
+            }
+            let unused_for = now.saturating_duration_since(entry.drawn);
+            let keep = if entry.bytes >= BIG_TEXTURE_BYTES {
+                unused_for < BIG_UNUSED
+            } else {
+                unused_for < SMALL_UNUSED
+            };
+            if !keep {
+                removed_bytes = removed_bytes.saturating_add(entry.bytes);
+            }
+            keep
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+        self.evict_if_needed();
+    }
+
+    fn evict_if_needed(&mut self) {
+        if self.total_bytes > TEXTURE_BUDGET {
+            let mut candidates: Vec<(u64, String)> = self
+                .entries
+                .iter()
+                .filter(|(k, _)| !self.pinned.contains(*k))
+                .map(|(k, e)| (e.last_used, k.clone()))
+                .collect();
+            candidates.sort_unstable_by_key(|(used, _)| *used);
+            for (_, key) in candidates {
+                if self.total_bytes <= TEXTURE_EVICT_TARGET {
+                    break;
+                }
+                if let Some(evicted) = self.entries.remove(&key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+                }
+            }
+        }
+        if let Some(max_entries) = self.max_entries {
+            while self.entries.len() > max_entries {
+                let lru_key = self
+                    .entries
+                    .iter()
+                    .filter(|(k, _)| !self.pinned.contains(*k))
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(k, _)| k.clone());
+                let Some(key) = lru_key else {
+                    break;
+                };
+                if let Some(evicted) = self.entries.remove(&key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+                }
+            }
+        }
+    }
+
+    pub fn get_or_request(&mut self, ctx: &egui::Context, url: &str) -> Option<egui::TextureId> {
+        let trimmed = url.trim();
+        if let Some(entry) = self.entries.get_mut(trimmed) {
+            self.access_clock = self.access_clock.wrapping_add(1);
+            entry.last_used = self.access_clock;
+            entry.drawn = Instant::now();
+            return Some(entry.texture.id());
+        }
+
+        if !is_http_url(trimmed)
+            || self.in_flight.contains(trimmed)
+            || self.failed.contains(trimmed)
+        {
+            return None;
+        }
+
+        let url_owned = trimmed.to_string();
+        self.in_flight.insert(url_owned.clone());
+        self.spawn_fetch(ctx, url_owned, false);
 
         None
+    }
+}
+
+fn is_http_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+/// Deterministic FNV-1a 64-bit filename so disk cache paths stay stable across launches.
+pub fn disk_cache_path(dir: &Path, url: &str) -> PathBuf {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in url.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    dir.join(format!("{hash:016x}"))
+}
+
+/// Keeps the on-disk thumbnail cache under `budget` bytes by deleting oldest-modified files first.
+pub fn trim_disk_cache(dir: &Path, budget: u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = rd
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            Some((meta.modified().ok()?, meta.len(), entry.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    if total <= budget {
+        return;
+    }
+    files.sort_unstable_by_key(|a| a.0);
+    for (_, len, path) in files {
+        if total <= budget {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            total = total.saturating_sub(len);
+        }
     }
 }
 
@@ -413,7 +678,51 @@ pub fn extract_vivid_accent(image: &ColorImage) -> Color32 {
     extract_cover_palette(image).map_or(Color32::from_rgb(0xFF, 0x30, 0x48), |p| p.clean_accent)
 }
 
-async fn fetch_and_decode(http: &reqwest::Client, url: &str) -> Option<ColorImage> {
+async fn fetch_or_load_cached(
+    http: &reqwest::Client,
+    url: &str,
+    disk_dir: Option<&Path>,
+) -> Option<ColorImage> {
+    if let Some(dir) = disk_dir {
+        let file = disk_cache_path(dir, url);
+        if let Some(decoded) = tokio::task::spawn_blocking(move || read_and_decode_disk(&file))
+            .await
+            .ok()
+            .flatten()
+        {
+            return Some(decoded);
+        }
+    }
+
+    let preferred = preferred_artwork_url(url);
+    let cache_file = disk_dir.map(|dir| disk_cache_path(dir, url));
+    let mut decoded = fetch_and_decode(http, &preferred, cache_file.clone()).await;
+    if decoded.is_none() && preferred != url {
+        decoded = fetch_and_decode(http, url, cache_file).await;
+    }
+    decoded
+}
+
+fn read_and_decode_disk(file: &Path) -> Option<ColorImage> {
+    let bytes = std::fs::read(file).ok()?;
+    let decoded = decode_square_128(&bytes);
+    drop(bytes);
+    if decoded.is_some() {
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(file)
+            .and_then(|f| f.set_modified(SystemTime::now()));
+    } else {
+        let _ = std::fs::remove_file(file);
+    }
+    decoded
+}
+
+async fn fetch_and_decode(
+    http: &reqwest::Client,
+    url: &str,
+    cache_file: Option<PathBuf>,
+) -> Option<ColorImage> {
     let resp = http
         .get(url)
         .timeout(Duration::from_secs(10))
@@ -433,10 +742,22 @@ async fn fetch_and_decode(http: &reqwest::Client, url: &str) -> Option<ColorImag
         return None;
     }
 
-    tokio::task::spawn_blocking(move || decode_square_128(&bytes))
-        .await
-        .ok()
-        .flatten()
+    tokio::task::spawn_blocking(move || {
+        let decoded = decode_square_128(&bytes);
+        if decoded.is_some() && bytes.len() <= DISK_MAX_FILE {
+            if let Some(file) = cache_file {
+                let tmp = file.with_extension("tmp");
+                if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &file).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+        drop(bytes);
+        decoded
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn decode_square_128(bytes: &[u8]) -> Option<ColorImage> {
@@ -584,5 +905,106 @@ mod tests {
         assert!(contrast_ratio(p.light_accent, BG_LIGHT) >= 3.0);
         assert_eq!(BG_LIGHT, Color32::from_rgb(0xf6, 0xf4, 0xf8));
         assert!(extract_cover_palette(&ColorImage::new([4, 4], Color32::TRANSPARENT)).is_none());
+    }
+
+    #[test]
+    fn texture_budget_evicts_lru_down_to_three_quarters_and_respects_pins() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let ctx = egui::Context::default();
+        let mut cache = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let now = Instant::now();
+
+        let pinned_active = "https://example.com/active.jpg";
+        let pinned_bg = "https://example.com/backdrop.jpg";
+        cache.set_pinned(&ctx, Some(pinned_active), Some(pinned_bg));
+
+        let chunk = 16 * 1024 * 1024;
+        cache.insert_with_bytes_at(&ctx, pinned_active.into(), chunk, now);
+        cache.insert_with_bytes_at(&ctx, pinned_bg.into(), chunk, now);
+        cache.insert_with_bytes_at(&ctx, "https://example.com/old-1.jpg".into(), chunk, now);
+        cache.insert_with_bytes_at(&ctx, "https://example.com/old-2.jpg".into(), chunk, now);
+        assert_eq!(cache.total_bytes(), TEXTURE_BUDGET);
+
+        // Exceeds 64 MiB -> evicts oldest unpinned entries down to <= 48 MiB (3/4), keeping pins.
+        cache.insert_with_bytes_at(&ctx, "https://example.com/new.jpg".into(), chunk, now);
+        assert!(cache.total_bytes() <= TEXTURE_EVICT_TARGET);
+        assert!(cache.contains(pinned_active));
+        assert!(cache.contains(pinned_bg));
+        assert!(!cache.contains("https://example.com/old-1.jpg"));
+        assert!(!cache.contains("https://example.com/old-2.jpg"));
+        assert!(cache.contains("https://example.com/new.jpg"));
+    }
+
+    #[test]
+    fn periodic_sweep_evicts_big_30s_and_small_4m_ttl_but_preserves_pinned() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let ctx = egui::Context::default();
+        let mut cache = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let now = Instant::now();
+
+        let pinned_big = "https://example.com/pinned-big.jpg";
+        cache.set_pinned(&ctx, Some(pinned_big), None);
+
+        let stale_big_at = now - BIG_UNUSED - Duration::from_secs(1);
+        let fresh_big_at = now - BIG_UNUSED + Duration::from_secs(5);
+        let stale_small_at = now - SMALL_UNUSED - Duration::from_secs(1);
+        let mid_small_at = now - BIG_UNUSED - Duration::from_secs(10);
+
+        cache.insert_with_bytes_at(&ctx, pinned_big.into(), BIG_TEXTURE_BYTES, stale_big_at);
+        cache.insert_with_bytes_at(&ctx, "https://example.com/stale-big.jpg".into(), BIG_TEXTURE_BYTES, stale_big_at);
+        cache.insert_with_bytes_at(&ctx, "https://example.com/fresh-big.jpg".into(), BIG_TEXTURE_BYTES, fresh_big_at);
+        cache.insert_with_bytes_at(&ctx, "https://example.com/stale-small.jpg".into(), 64 * 1024, stale_small_at);
+        cache.insert_with_bytes_at(&ctx, "https://example.com/mid-small.jpg".into(), 64 * 1024, mid_small_at);
+
+        cache.sweep_now(now);
+
+        assert!(cache.contains(pinned_big), "pinned cover must never be evicted");
+        assert!(!cache.contains("https://example.com/stale-big.jpg"), ">= 1 MiB stale after 30s");
+        assert!(cache.contains("https://example.com/fresh-big.jpg"), ">= 1 MiB fresh under 30s");
+        assert!(!cache.contains("https://example.com/stale-small.jpg"), "small cover stale after 4m");
+        assert!(cache.contains("https://example.com/mid-small.jpg"), "small cover kept under 4m");
+        assert_eq!(cache.total_bytes(), 2 * BIG_TEXTURE_BYTES + 64 * 1024);
+    }
+
+    #[test]
+    fn disk_cache_trims_oldest_files_first_under_budget() {
+        let dir = std::env::temp_dir().join(format!(
+            "bong-thumbs-trim-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp thumbs dir");
+
+        let now = SystemTime::now();
+        let oldest = dir.join("oldest");
+        let middle = dir.join("middle");
+        let newest = dir.join("newest");
+        for (path, age_secs) in [(&oldest, 300u64), (&middle, 100u64), (&newest, 10u64)] {
+            std::fs::write(path, vec![0xABu8; 1024]).expect("write cache file");
+            let t = now - Duration::from_secs(age_secs);
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .expect("open cache file")
+                .set_modified(t)
+                .expect("set mtime");
+        }
+
+        trim_disk_cache(&dir, 2048);
+        assert!(!oldest.exists(), "oldest file should be trimmed first");
+        assert!(middle.exists());
+        assert!(newest.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

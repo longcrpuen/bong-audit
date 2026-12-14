@@ -1,6 +1,10 @@
 mod app;
+mod awake;
+mod occluded;
 #[cfg(windows)]
 mod renderer;
+mod rtss;
+mod trim;
 mod ui;
 
 use std::path::PathBuf;
@@ -84,6 +88,8 @@ struct InitDeps {
 
 struct ShellRuntime {
     window: Window,
+    #[cfg(windows)]
+    hwnd_raw: isize,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     wheel_glide: ui::wheel::Glide,
@@ -135,22 +141,6 @@ impl VisibilityGate {
             (true, true) => VisibilityTransition::StillHidden,
             (false, false) => VisibilityTransition::Visible,
         }
-    }
-
-    fn sync_window(&mut self, window: &Window) -> VisibilityTransition {
-        let size = window.inner_size();
-        self.sync_window_with_size(window, (size.width, size.height))
-    }
-
-    fn sync_window_with_size(
-        &mut self,
-        window: &Window,
-        size: (u32, u32),
-    ) -> VisibilityTransition {
-        let minimized = window.is_minimized().unwrap_or(false);
-        let visible = window.is_visible().unwrap_or(true);
-        let zero_sized = size.0 == 0 || size.1 == 0;
-        self.update(self.window_occluded, minimized, visible, zero_sized)
     }
 }
 
@@ -405,13 +395,70 @@ struct BongShellApp {
     next_repaint_at: Option<Instant>,
     trimmed_for_idle: bool,
     vis_gate: VisibilityGate,
+    winit_occluded: bool,
+    occlusion_watcher: occluded::Watcher,
+    ws_trimmer: trim::Trimmer,
+    awake: Option<awake::Awake>,
     window_focused: bool,
     pending_resize: Option<(u32, u32)>,
     force_immediate_redraw: bool,
     pacer: FramePacer,
 }
 
+fn compute_wait_deadline(
+    is_hidden: bool,
+    next_repaint_at: Option<Instant>,
+    occlusion_deadline: Option<Instant>,
+    trim_deadline: Option<Instant>,
+) -> Option<Instant> {
+    let mut earliest = if is_hidden { None } else { next_repaint_at };
+    for d in [occlusion_deadline, trim_deadline].into_iter().flatten() {
+        earliest = Some(match earliest {
+            Some(prev) => prev.min(d),
+            None => d,
+        });
+    }
+    earliest
+}
+
 impl BongShellApp {
+    fn sync_awake(&mut self) {
+        if let (Some(ref mut awake), Some(ref rt)) = (&mut self.awake, &self.runtime) {
+            awake.set(awake::Keep::of(rt.app.is_playing_live()));
+        }
+    }
+
+    fn sync_visibility_and_trim(
+        &mut self,
+        now: Instant,
+        size_override: Option<(u32, u32)>,
+    ) -> Option<VisibilityTransition> {
+        let rt = self.runtime.as_mut()?;
+        let size = size_override.unwrap_or_else(|| {
+            let s = rt.window.inner_size();
+            (s.width, s.height)
+        });
+        let minimized = rt.window.is_minimized().unwrap_or(false);
+        let visible = rt.window.is_visible().unwrap_or(true);
+        let zero_sized = size.0 == 0 || size.1 == 0;
+        let should_poll_occlusion = !self.window_focused && !minimized && visible && !zero_sized;
+        #[cfg(windows)]
+        let hwnd_raw = rt.hwnd_raw;
+        #[cfg(not(windows))]
+        let hwnd_raw = 0isize;
+        let os_occluded = self
+            .occlusion_watcher
+            .sync(should_poll_occlusion, now, || occluded::is_hwnd_occluded(hwnd_raw));
+        let combined_occluded = self.winit_occluded || os_occluded;
+        let transition = self
+            .vis_gate
+            .update(combined_occluded, minimized, visible, zero_sized);
+        rt.app
+            .set_window_visibility(!combined_occluded && visible, minimized || zero_sized);
+        self.ws_trimmer.update(self.vis_gate.is_hidden, now);
+        Some(transition)
+    }
+
     fn enter_hidden(&mut self, force_trim: bool) {
         self.next_repaint_at = None;
         self.force_immediate_redraw = false;
@@ -535,7 +582,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         apply_win11_dwm_attributes(&window);
 
         #[cfg(windows)]
-        let (renderer, adapter_name, mem_c_renderer) = {
+        let (hwnd_raw, renderer, adapter_name, mem_c_renderer) = {
             let hwnd_raw = match window.window_handle() {
                 Ok(h) => match h.as_raw() {
                     RawWindowHandle::Win32(w32) => w32.hwnd.get(),
@@ -569,7 +616,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                 vid,
                 did
             );
-            (d3d, name, read_process_memory_mb())
+            (hwnd_raw, d3d, name, read_process_memory_mb())
         };
 
         #[cfg(not(windows))]
@@ -635,6 +682,8 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
 
         self.runtime = Some(ShellRuntime {
             window,
+            #[cfg(windows)]
+            hwnd_raw,
             egui_ctx,
             egui_state,
             wheel_glide: ui::wheel::Glide::default(),
@@ -642,14 +691,12 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             renderer,
             app,
         });
+        self.sync_awake();
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
-        let Some(transition) = self
-            .runtime
-            .as_ref()
-            .map(|rt| self.vis_gate.sync_window(&rt.window))
-        else {
+        self.sync_awake();
+        let Some(transition) = self.sync_visibility_and_trim(Instant::now(), None) else {
             return;
         };
         match transition {
@@ -705,14 +752,26 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         }
 
         if matches!(event, WindowEvent::CloseRequested) {
+            self.awake = None;
             event_loop.exit();
             return;
         }
         if let WindowEvent::Focused(focused) = event {
             self.window_focused = focused;
+            if focused {
+                self.occlusion_watcher.clear_on_wake();
+            }
+        }
+        if self.occlusion_watcher.is_occluded()
+            && DirectInputKind::from_window_event(&event).is_some()
+            && !matches!(event, WindowEvent::Focused(false))
+        {
+            // Direct input/pointer/focus event wakes immediately from OS occlusion (0 ms)
+            // without forcing Z-order walks on high-frequency unfocused cursor moves.
+            self.occlusion_watcher.clear_on_wake();
         }
         if let WindowEvent::Occluded(occluded) = event {
-            self.vis_gate.window_occluded = occluded;
+            self.winit_occluded = occluded;
         }
         let resize_dims = if let WindowEvent::Resized(new_size) = event {
             if new_size.width > 0 && new_size.height > 0 {
@@ -723,17 +782,8 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             None
         };
 
-        let transition = {
-            let rt = self.runtime.as_mut().expect("runtime checked above");
-            let transition = match resize_dims {
-                Some(dims) => self.vis_gate.sync_window_with_size(&rt.window, dims),
-                None => self.vis_gate.sync_window(&rt.window),
-            };
-            let minimized = rt.window.is_minimized().unwrap_or(false) || self.vis_gate.zero_sized;
-            let visible = rt.window.is_visible().unwrap_or(true);
-            rt.app
-                .set_window_visibility(!self.vis_gate.window_occluded && visible, minimized);
-            transition
+        let Some(transition) = self.sync_visibility_and_trim(Instant::now(), resize_dims) else {
+            return;
         };
 
         match transition {
@@ -831,6 +881,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     .handle_platform_output(&rt.window, full_output.platform_output);
 
                 if win_actions.close {
+                    self.awake = None;
                     event_loop.exit();
                     return;
                 }
@@ -841,13 +892,16 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                         tracing::warn!("D3D11 texture upload before minimize failed: {err}");
                     }
                     rt.window.set_minimized(true);
+                    self.occlusion_watcher.clear_on_wake();
                     self.vis_gate.update(
-                        self.vis_gate.window_occluded,
+                        self.winit_occluded,
                         true,
                         rt.window.is_visible().unwrap_or(true),
                         self.vis_gate.zero_sized,
                     );
                     rt.app.set_window_visibility(false, true);
+                    self.ws_trimmer.update(true, Instant::now());
+                    self.sync_awake();
                     self.enter_hidden(true);
                     return;
                 }
@@ -920,6 +974,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                         self.schedule_repaint_from(frame_start, vp.repaint_delay.max(floor));
                     }
                 }
+                self.sync_awake();
             }
             _ => {}
         }
@@ -930,11 +985,8 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(transition) = self
-            .runtime
-            .as_ref()
-            .map(|rt| self.vis_gate.sync_window(&rt.window))
-        else {
+        let now = Instant::now();
+        let Some(transition) = self.sync_visibility_and_trim(now, None) else {
             return;
         };
         match transition {
@@ -945,36 +997,38 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             }
             VisibilityTransition::BecameHidden => {
                 self.enter_hidden(true);
-                event_loop.set_control_flow(ControlFlow::Wait);
-                return;
             }
             VisibilityTransition::StillHidden => {
                 self.enter_hidden(false);
-                event_loop.set_control_flow(ControlFlow::Wait);
-                return;
             }
             VisibilityTransition::Visible => {}
         }
 
-        let Some(ref mut rt) = self.runtime else {
-            return;
-        };
-
-        if let Some(deadline) = self.next_repaint_at {
-            if Instant::now() >= deadline {
-                self.next_repaint_at = None;
-                rt.window.request_redraw();
-            } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-            }
-        } else {
-            // Event-driven 0 Hz idle when paused and not animating.
-            if !self.trimmed_for_idle {
+        if !self.vis_gate.is_hidden {
+            let Some(ref mut rt) = self.runtime else {
+                return;
+            };
+            if let Some(deadline) = self.next_repaint_at {
+                if now >= deadline {
+                    self.next_repaint_at = None;
+                    rt.window.request_redraw();
+                    return;
+                }
+            } else if !self.trimmed_for_idle {
                 #[cfg(windows)]
                 rt.renderer.trim();
                 self.trimmed_for_idle = true;
             }
-            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+
+        match compute_wait_deadline(
+            self.vis_gate.is_hidden,
+            self.next_repaint_at,
+            self.occlusion_watcher.next_deadline(),
+            self.ws_trimmer.next_deadline(),
+        ) {
+            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 }
@@ -1066,6 +1120,10 @@ fn main() {
         next_repaint_at: None,
         trimmed_for_idle: false,
         vis_gate: VisibilityGate::default(),
+        winit_occluded: false,
+        occlusion_watcher: occluded::Watcher::default(),
+        ws_trimmer: trim::Trimmer::default(),
+        awake: awake::Awake::spawn(),
         window_focused: true,
         pending_resize: None,
         force_immediate_redraw: false,
@@ -1154,6 +1212,10 @@ mod tests {
                 zero_sized: false,
                 is_hidden: true,
             },
+            winit_occluded: true,
+            occlusion_watcher: occluded::Watcher::default(),
+            ws_trimmer: trim::Trimmer::default(),
+            awake: None,
             window_focused: true,
             pending_resize: None,
             force_immediate_redraw: true,
@@ -1300,6 +1362,10 @@ mod tests {
             next_repaint_at: Some(t0 + Duration::from_millis(55)),
             trimmed_for_idle: false,
             vis_gate: VisibilityGate::default(),
+            winit_occluded: false,
+            occlusion_watcher: occluded::Watcher::default(),
+            ws_trimmer: trim::Trimmer::default(),
+            awake: None,
             window_focused: true,
             pending_resize: None,
             force_immediate_redraw: true,
@@ -1334,6 +1400,10 @@ mod tests {
                 next_repaint_at: Some(now + Duration::from_millis(deadline_ms)),
                 trimmed_for_idle: false,
                 vis_gate: VisibilityGate::default(),
+                winit_occluded: false,
+                occlusion_watcher: occluded::Watcher::default(),
+                ws_trimmer: trim::Trimmer::default(),
+                awake: None,
                 window_focused: true,
                 pending_resize: None,
                 force_immediate_redraw: false,
@@ -1468,5 +1538,32 @@ mod tests {
             )),
             Some(DirectInputKind::Move)
         );
+    }
+
+    #[test]
+    fn compute_wait_deadline_suppresses_repaints_while_hidden_and_picks_earliest_housekeeping() {
+        let t0 = Instant::now();
+        let repaint = t0 + Duration::from_millis(250);
+        let occ = t0 + Duration::from_secs(1);
+        let trim = t0 + Duration::from_secs(60);
+
+        // Hidden suppresses repaint deadlines, keeping only trim / occlusion wakeups.
+        assert_eq!(compute_wait_deadline(true, Some(repaint), None, None), None);
+        assert_eq!(
+            compute_wait_deadline(true, Some(repaint), None, Some(trim)),
+            Some(trim)
+        );
+        assert_eq!(
+            compute_wait_deadline(true, Some(repaint), Some(occ), Some(trim)),
+            Some(occ)
+        );
+
+        // Visible uses the earliest of repaint and occlusion poll.
+        assert_eq!(
+            compute_wait_deadline(false, Some(repaint), Some(occ), None),
+            Some(repaint)
+        );
+        assert_eq!(compute_wait_deadline(false, None, Some(occ), None), Some(occ));
+        assert_eq!(compute_wait_deadline(false, None, None, None), None);
     }
 }

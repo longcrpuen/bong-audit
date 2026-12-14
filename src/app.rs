@@ -280,11 +280,22 @@ impl BongApp {
         if let Some(last) = history.first() {
             engine.restore_idle_track(last.to_track());
         }
+        let thumbs_dir = config_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(|dir| dir.join("thumbs"));
         let shell = UiShell::Classic(ClassicShell::new(config_path));
         let theme_preset = ThemePreset::BongWarm;
         let wallpaper_path = None;
 
-        let artwork = ArtworkCache::new(sc.artwork_http_client().clone(), rt.handle().clone());
+        let artwork = match thumbs_dir {
+            Some(dir) => ArtworkCache::new_with_disk_dir(
+                sc.artwork_http_client().clone(),
+                rt.handle().clone(),
+                dir,
+            ),
+            None => ArtworkCache::new(sc.artwork_http_client().clone(), rt.handle().clone()),
+        };
         let (search_tx, search_rx) = mpsc::channel();
         let (suggest_tx, suggest_rx) = mpsc::channel();
         let (history_backfill_tx, history_backfill_rx) = mpsc::channel();
@@ -400,6 +411,10 @@ impl BongApp {
 
     pub fn is_shader_only_animating(&self) -> bool {
         self.shell.classic().is_shader_only_animating() || self.was_playing_last_frame
+    }
+
+    pub fn is_playing_live(&self) -> bool {
+        self.engine.snapshot().is_playing
     }
 
     pub fn take_tab_changed(&mut self) -> bool {
@@ -2042,7 +2057,6 @@ impl BongApp {
         self.maybe_start_history_backfill(ctx);
         self.maybe_start_home_recommendations(ctx);
         self.poll_async_results();
-        self.artwork.poll(ctx);
         self.maybe_spawn_autocomplete(ctx);
 
         if self.shell.classic().nav == NavDestination::Settings
@@ -2069,6 +2083,20 @@ impl BongApp {
             self.engine.seek(target_ms);
         }
         let state = self.engine.snapshot();
+        let active_cover_url = state
+            .active_track
+            .as_ref()
+            .or(state.loading_track.as_ref())
+            .and_then(|t| t.artwork_url.as_deref());
+        let backdrop_cover_url = self
+            .shell
+            .classic()
+            .np_transition
+            .prev_cover_url
+            .as_deref();
+        self.artwork
+            .set_pinned(ctx, active_cover_url, backdrop_cover_url);
+        self.artwork.poll(ctx);
         // Clear any stale seek latch the exact frame the audible active track changes (Auto-Advance or manual).
         let current_active_id = state.active_track.as_ref().map(|t| t.id);
         if current_active_id != self.last_active_track_id {
@@ -2168,6 +2196,8 @@ impl BongApp {
                 },
             )
         };
+        // Sweep stale/over-budget covers AFTER render_frame updates `drawn` on visible covers.
+        self.artwork.sweep(Instant::now());
 
         if let Some(dest) = frame_out.nav_switched {
             match dest {
