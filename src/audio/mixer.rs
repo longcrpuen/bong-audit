@@ -1705,6 +1705,7 @@ pub struct MixerTelemetry {
     pub active_voice_count: AtomicUsize,
     pub is_master_paused: AtomicBool,
     pub is_crossfading: AtomicBool,
+    pub has_pending_crossfade: AtomicBool,
     pub active_voice_eof: AtomicBool,
     pub active_voice_rms_bits: AtomicU32,
     /// Smoothed master RMS level (`0.0..=1.0`) for audio-reactive Kawarp backdrop.
@@ -1740,6 +1741,7 @@ pub struct MultiVoiceMixer {
     pending_crossfade: Option<PendingCrossfade>,
     limiter: Limiter,
     latest_generation_id: u64,
+    last_committed_generation_id: u64,
     pause_gain: f32,
     paused_target: bool,
     pause_step: f32,
@@ -1774,6 +1776,7 @@ impl MultiVoiceMixer {
             pending_crossfade: None,
             limiter: Limiter::new(rate),
             latest_generation_id: 0,
+            last_committed_generation_id: 0,
             pause_gain: 1.0,
             paused_target: false,
             pause_step: 1.0 / pause_frames,
@@ -1822,6 +1825,7 @@ impl MultiVoiceMixer {
         self.pause_gain = 0.0;
         self.voices
             .retain(|v| !matches!(v.fade, VoiceFadeState::FadeOut { .. }));
+        self.promote_pending_while_paused();
         self.limiter.reset();
         self.rms_acc = 0.0;
         self.rms_samples = 0;
@@ -1864,13 +1868,35 @@ impl MultiVoiceMixer {
         self.paused_target && self.pause_gain <= 0.0
     }
 
+    #[inline]
+    fn push_voice(&mut self, voice: Voice) {
+        self.last_committed_generation_id = self
+            .last_committed_generation_id
+            .max(voice.generation_id);
+        self.voices.push(voice);
+    }
+
+    fn promote_pending_while_paused(&mut self) {
+        let Some(mut pending) = self.pending_crossfade.take() else {
+            return;
+        };
+        if pending.voice.generation_id < self.latest_generation_id {
+            return;
+        }
+        self.voices
+            .retain(|v| v.generation_id == pending.voice.generation_id);
+        pending.voice.begin_fade_in(0);
+        self.push_voice(pending.voice);
+    }
+
     fn has_audible_outgoing_for(&self, incoming_gen: u64) -> bool {
         !self.is_fully_paused()
             && self.voices.iter().any(|v| {
                 v.generation_id != incoming_gen
                     && v.pre_delay_frames == 0
                     && v.current_gain() > 1e-4
-                    && (v.pcm_rx.occupied_len() >= 2 || !v.eof.load(Ordering::Relaxed))
+                    && (v.pcm_rx.occupied_len() >= 2
+                        || (!v.eof.load(Ordering::Relaxed) && !v.underrun_active))
             })
     }
 
@@ -1940,7 +1966,8 @@ impl MultiVoiceMixer {
             if v.generation_id == incoming_gen
                 || v.pre_delay_frames > 0
                 || v.current_gain() <= 1e-4
-                || (v.pcm_rx.occupied_len() < 2 && v.eof.load(Ordering::Relaxed))
+                || (v.pcm_rx.occupied_len() < 2
+                    && (v.eof.load(Ordering::Relaxed) || v.underrun_active))
             {
                 continue;
             }
@@ -1981,7 +2008,7 @@ impl MultiVoiceMixer {
             }
         }
         voice.begin_equal_power_fade_in(stacked_frames, out_rms, declick_frames);
-        self.voices.push(voice);
+        self.push_voice(voice);
     }
 
     fn commit_auto_mix(
@@ -2012,13 +2039,16 @@ impl MultiVoiceMixer {
             }
         }
         voice.begin_fade_in_styled(fade_frames, style);
-        self.voices.push(voice);
+        self.push_voice(voice);
     }
 
     fn step_pending_crossfade(&mut self) {
         let Some(mut pending) = self.pending_crossfade.take() else {
             return;
         };
+        if pending.voice.generation_id < self.latest_generation_id {
+            return;
+        }
         if !self.has_audible_outgoing_for(pending.voice.generation_id) {
             // Deck A finished or went silent; start incoming immediately with anti-click fade-in.
             for v in &mut self.voices {
@@ -2030,15 +2060,25 @@ impl MultiVoiceMixer {
             pending
                 .voice
                 .begin_fade_in_styled(anti_click, CrossfadeStyle::Smooth);
-            self.voices.push(pending.voice);
+            self.push_voice(pending.voice);
             return;
         }
 
-        let has_pcm =
-            pending.voice.pcm_rx.occupied_len() >= 2 || pending.voice.eof.load(Ordering::Acquire);
-        if !has_pcm {
+        let has_buffered_pcm = pending.voice.pcm_rx.occupied_len() >= 2;
+        let is_eof = pending.voice.eof.load(Ordering::Acquire);
+        if !has_buffered_pcm && !is_eof {
             // Hold-Until-Ready: keep Deck A at 100% unity gain until Deck B produces PCM.
             self.pending_crossfade = Some(pending);
+            return;
+        }
+        if !has_buffered_pcm && is_eof {
+            // Producer ended with 0 PCM; commit without alignment hold so telemetry advances cleanly.
+            self.commit_auto_mix(
+                pending.voice,
+                pending.fade_frames,
+                CrossfadeStyle::Smooth,
+                None,
+            );
             return;
         }
 
@@ -2104,7 +2144,7 @@ impl MultiVoiceMixer {
                     }
                     let fade_frames = self.ms_to_frames(fade_in_ms);
                     voice.begin_fade_in(fade_frames);
-                    self.voices.push(*voice);
+                    self.push_voice(*voice);
                 }
                 MixerCmd::BeginFadeOutOthers {
                     keep_generation,
@@ -2149,7 +2189,7 @@ impl MultiVoiceMixer {
                             }
                         }
                         voice.begin_fade_in(0);
-                        self.voices.push(*voice);
+                        self.push_voice(*voice);
                     } else if self.has_audible_outgoing_for(voice.generation_id) {
                         let clamped_ms = crossfade_ms.clamp(MICRO_RAMP_MS, MAX_CROSSFADE_MS);
                         let fade_frames = self.ms_to_frames(clamped_ms).max(1);
@@ -2174,7 +2214,7 @@ impl MultiVoiceMixer {
                         }
                         let anti_click_frames = self.ms_to_frames(MICRO_RAMP_MS).max(1);
                         voice.begin_fade_in(anti_click_frames);
-                        self.voices.push(*voice);
+                        self.push_voice(*voice);
                     }
                 }
                 MixerCmd::AutoMixTo {
@@ -2203,13 +2243,13 @@ impl MultiVoiceMixer {
                             }
                         }
                         voice.begin_fade_in(0);
-                        self.voices.push(*voice);
+                        self.push_voice(*voice);
                     } else if self.has_audible_outgoing_for(voice.generation_id) {
                         let clamped_ms = crossfade_ms.clamp(MICRO_RAMP_MS, MAX_CROSSFADE_MS);
                         let fade_frames = self.ms_to_frames(clamped_ms).max(1);
-                        let has_pcm = voice.pcm_rx.occupied_len() >= 2
-                            || voice.eof.load(Ordering::Acquire);
-                        if !has_pcm {
+                        let has_buffered_pcm = voice.pcm_rx.occupied_len() >= 2;
+                        let is_eof = voice.eof.load(Ordering::Acquire);
+                        if !has_buffered_pcm && !is_eof {
                             // Hold-Until-Ready: keep Deck A at unity gain until Deck B has PCM.
                             self.pending_crossfade = Some(PendingCrossfade {
                                 voice: *voice,
@@ -2218,6 +2258,8 @@ impl MultiVoiceMixer {
                                 align_delay_frames: 0,
                                 align_computed: false,
                             });
+                        } else if !has_buffered_pcm && is_eof {
+                            self.commit_auto_mix(*voice, fade_frames, CrossfadeStyle::Smooth, None);
                         } else if style == CrossfadeStyle::AutoDj && clamped_ms > MICRO_RAMP_MS {
                             let (align_delay, beat_center_x) =
                                 self.compute_auto_dj_align_delay(&voice, fade_frames);
@@ -2243,7 +2285,7 @@ impl MultiVoiceMixer {
                         }
                         let anti_click_frames = self.ms_to_frames(MICRO_RAMP_MS).max(1);
                         voice.begin_fade_in_styled(anti_click_frames, CrossfadeStyle::Smooth);
-                        self.voices.push(*voice);
+                        self.push_voice(*voice);
                     }
                 }
                 MixerCmd::SetPaused(paused) => {
@@ -2278,9 +2320,10 @@ impl MultiVoiceMixer {
 
             if self.paused_target && self.pause_gain <= 0.0 {
                 // While fully paused (0.0 master gain), drop any fading-out voices immediately
-                // so seeking or skipping while paused never retains superseded ring buffers.
+                // and promote any pending voice so skipping/seeking into pause never strands it.
                 self.voices
                     .retain(|v| !matches!(v.fade, VoiceFadeState::FadeOut { .. }));
+                self.promote_pending_while_paused();
                 self.push_rms_frame(0.0, 0.0);
                 let limited = self.limiter.process_frame_gated([0.0, 0.0], false);
                 frame[0] = limited[0];
@@ -2366,11 +2409,20 @@ impl MultiVoiceMixer {
             frame[1] = limited[1];
         }
 
+        if self.voices.is_empty() && self.pending_crossfade.is_some() {
+            if self.is_fully_paused() {
+                self.promote_pending_while_paused();
+            } else {
+                self.step_pending_crossfade();
+            }
+        }
+
         self.publish_telemetry();
     }
 
     fn publish_telemetry(&self) {
         let count = self.voices.len();
+        let has_pending = self.pending_crossfade.is_some();
         self.telemetry
             .active_voice_count
             .store(count, Ordering::Relaxed);
@@ -2380,6 +2432,9 @@ impl MultiVoiceMixer {
         self.telemetry
             .is_crossfading
             .store(count > 1, Ordering::Relaxed);
+        self.telemetry
+            .has_pending_crossfade
+            .store(has_pending, Ordering::Relaxed);
 
         if let Some(primary) = self.voices.iter().max_by_key(|v| {
             let not_fading_out = u8::from(!matches!(v.fade, VoiceFadeState::FadeOut { .. }));
@@ -2408,9 +2463,14 @@ impl MultiVoiceMixer {
                 .active_voice_rms_bits
                 .store(primary.loudness.unweighted_rms().to_bits(), Ordering::Relaxed);
         } else {
+            if !has_pending && self.last_committed_generation_id > 0 {
+                self.telemetry
+                    .active_generation
+                    .store(self.last_committed_generation_id, Ordering::Relaxed);
+            }
             self.telemetry
                 .active_voice_eof
-                .store(true, Ordering::Relaxed);
+                .store(!has_pending, Ordering::Relaxed);
             self.telemetry
                 .active_voice_rms_bits
                 .store(0.0_f32.to_bits(), Ordering::Relaxed);
@@ -4343,5 +4403,100 @@ mod tests {
         assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 1);
         assert!(!telemetry.is_crossfading.load(Ordering::Relaxed));
         assert_eq!(telemetry.active_generation.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn rapid_burst_skip_gen_n_to_n_plus_3_commits_latest_without_pending_crossfade_deadlock() {
+        let rate = 48_000u32;
+        let (mut cmd_tx, cmd_rx) = HeapRb::<MixerCmd>::new(32).split();
+        let telemetry = Arc::new(MixerTelemetry::new());
+        let mut mixer = MultiVoiceMixer::new(rate, cmd_rx, Arc::clone(&telemetry), 1.0);
+
+        // Start gen=1 steady with 100ms of PCM (will enter non-EOF underrun if drained).
+        let (mut prod1, cons1) = HeapRb::<f32>::new(rate as usize * 2 + 16).split();
+        prod1.push_slice(&vec![0.4_f32; (rate as usize * 100 / 1000) * 2]);
+        let v1 = Box::new(Voice::new(1, cons1, Arc::new(AtomicBool::new(false)), 0, 5_000));
+        assert!(cmd_tx.try_push(MixerCmd::AddVoice { voice: v1, fade_in_ms: 0 }).is_ok());
+        let mut warm = vec![0.0_f32; (rate as usize * 20 / 1000) * 2];
+        mixer.process(&mut warm);
+        assert_eq!(telemetry.active_generation.load(Ordering::Relaxed), 1);
+
+        // 1. Rapid burst gen=1 -> 2 (unprimed) -> 3 (unprimed) -> 4 (primed) in one burst.
+        let (_prod2, cons2) = HeapRb::<f32>::new(1024).split();
+        let v2 = Box::new(Voice::new(2, cons2, Arc::new(AtomicBool::new(false)), 0, 5_000));
+        let (_prod3, cons3) = HeapRb::<f32>::new(1024).split();
+        let v3 = Box::new(Voice::new(3, cons3, Arc::new(AtomicBool::new(false)), 0, 5_000));
+        let (mut prod4, cons4) = HeapRb::<f32>::new(rate as usize * 2 + 16).split();
+        // Give gen=4 only 60ms of PCM (non-EOF) so it will run into underrun after 60ms.
+        prod4.push_slice(&vec![0.5_f32; (rate as usize * 60 / 1000) * 2]);
+        let v4 = Box::new(Voice::new(4, cons4, Arc::new(AtomicBool::new(false)), 0, 5_000));
+
+        assert!(cmd_tx.try_push(MixerCmd::AutoMixTo { voice: v2, crossfade_ms: RAPID_SKIP_CROSSFADE_MS, style: CrossfadeStyle::Smooth, loudness_match: false }).is_ok());
+        assert!(cmd_tx.try_push(MixerCmd::AutoMixTo { voice: v3, crossfade_ms: RAPID_SKIP_CROSSFADE_MS, style: CrossfadeStyle::Smooth, loudness_match: false }).is_ok());
+        assert!(cmd_tx.try_push(MixerCmd::AutoMixTo { voice: v4, crossfade_ms: RAPID_SKIP_CROSSFADE_MS, style: CrossfadeStyle::Smooth, loudness_match: false }).is_ok());
+
+        let mut burst_out = vec![0.0_f32; (rate as usize * 800 / 1000) * 2];
+        mixer.process(&mut burst_out);
+        assert_eq!(telemetry.active_generation.load(Ordering::Relaxed), 4);
+        assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 1);
+
+        // 2. Now gen=4 is in non-EOF underrun (0 PCM buffered, silent). Sending unprimed gen=5
+        //    must NOT deadlock behind silent gen=4; gen=5 must commit immediately so as soon as
+        //    PCM arrives it plays cleanly!
+        let (mut prod5, cons5) = HeapRb::<f32>::new(rate as usize * 2 + 16).split();
+        let v5 = Box::new(Voice::new(5, cons5, Arc::new(AtomicBool::new(false)), 0, 5_000));
+        assert!(cmd_tx.try_push(MixerCmd::AutoMixTo { voice: v5, crossfade_ms: 400, style: CrossfadeStyle::Smooth, loudness_match: false }).is_ok());
+        let mut step_buf = vec![0.0_f32; (rate as usize * 20 / 1000) * 2];
+        mixer.process(&mut step_buf);
+        assert_eq!(
+            telemetry.active_generation.load(Ordering::Relaxed),
+            5,
+            "unprimed gen=5 must not deadlock in pending_crossfade behind an underrunning silent voice"
+        );
+        assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 1);
+
+        // Supply PCM to gen=5 and verify audible output.
+        prod5.push_slice(&vec![0.45_f32; (rate as usize * 200 / 1000) * 2]);
+        let mut play5 = vec![0.0_f32; (rate as usize * 40 / 1000) * 2];
+        mixer.process(&mut play5);
+        assert!(play5[play5.len() - 2] > 0.35, "gen=5 should be audible once PCM arrives");
+
+        // 3. Pause immediately while gen=6 is in pending_crossfade -> gen=6 must be promoted
+        //    rather than stranded when all fading-out voices are dropped.
+        let (mut prod6, cons6) = HeapRb::<f32>::new(rate as usize * 2 + 16).split();
+        let v6 = Box::new(Voice::new(6, cons6, Arc::new(AtomicBool::new(false)), 0, 5_000));
+        assert!(cmd_tx.try_push(MixerCmd::AutoMixTo { voice: v6, crossfade_ms: 400, style: CrossfadeStyle::Smooth, loudness_match: false }).is_ok());
+        mixer.drain_commands();
+        mixer.pause_immediately();
+        let mut paused_buf = vec![0.0_f32; (rate as usize * 10 / 1000) * 2];
+        mixer.process(&mut paused_buf);
+        assert_eq!(
+            telemetry.active_generation.load(Ordering::Relaxed),
+            6,
+            "pause_immediately must promote pending_crossfade so latest voice is never stranded"
+        );
+        assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 1);
+
+        // Unpause and supply PCM to gen=6 -> plays immediately!
+        prod6.push_slice(&vec![0.5_f32; (rate as usize * 200 / 1000) * 2]);
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(false)).is_ok());
+        let mut resume6 = vec![0.0_f32; (rate as usize * 60 / 1000) * 2];
+        mixer.process(&mut resume6);
+        assert!(resume6[resume6.len() - 2] > 0.4, "gen=6 must play cleanly after resume");
+
+        // 4. Empty EOF voice gen=7 committed and evicted inside one process() call must still
+        //    advance telemetry.active_generation to 7 so engine telemetry never wedges on gen=6.
+        let (_prod7, cons7) = HeapRb::<f32>::new(64).split();
+        let v7 = Box::new(Voice::new(7, cons7, Arc::new(AtomicBool::new(true)), 0, 5_000));
+        assert!(cmd_tx.try_push(MixerCmd::AutoMixTo { voice: v7, crossfade_ms: 20, style: CrossfadeStyle::Smooth, loudness_match: false }).is_ok());
+        let mut drain7 = vec![0.0_f32; (rate as usize * 60 / 1000) * 2];
+        mixer.process(&mut drain7);
+        assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 0);
+        assert!(telemetry.active_voice_eof.load(Ordering::Relaxed));
+        assert_eq!(
+            telemetry.active_generation.load(Ordering::Relaxed),
+            7,
+            "empty EOF gen=7 evicted inside one process() block must still update active_generation"
+        );
     }
 }
