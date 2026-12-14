@@ -308,6 +308,7 @@ impl ClassicShell {
 
         arrive::begin_frame(ctx);
         shelf::begin_frame(ctx);
+        crate::ui::classic::vector::set_active_preset(ctx, self.theme.classic.id);
 
         if input.theme_preset == ThemePreset::LinuxRice {
             let had_tex = input.wallpaper_backdrop.has_texture();

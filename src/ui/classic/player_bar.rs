@@ -2058,9 +2058,9 @@ fn draw_circle_transport_btn(
     let fg = theme.on_surface;
     let c = rect.center();
     if is_next {
-        icons::paint_next_icon(ui.painter(), c, 22.0 * scale, fg);
+        icons::paint_next_icon_for_preset(ui.painter(), theme.classic.id, c, 22.0 * scale, fg);
     } else {
-        icons::paint_prev_icon(ui.painter(), c, 22.0 * scale, fg);
+        icons::paint_prev_icon_for_preset(ui.painter(), theme.classic.id, c, 22.0 * scale, fg);
     }
     resp
 }
@@ -2421,24 +2421,27 @@ mod tests {
                     });
                 },
             );
-            let pause_bars: Vec<Rect> = playing_out
+            let expected_pause_h = 8.0 * theme.classic.play_scale * 2.75;
+            let pause_quads: Vec<Rect> = playing_out
                 .shapes
                 .iter()
                 .filter_map(|cs| match &cs.shape {
-                    egui::Shape::Rect(r)
-                        if (r.rect.height() >= min_bar_h)
-                            && r.rect.width() >= 4.0
-                            && r.rect.width() <= 6.0 =>
+                    egui::Shape::Mesh(m)
+                        if m.texture_id != egui::TextureId::default() && m.vertices.len() == 4 =>
                     {
-                        Some(r.rect)
+                        let b = m.calc_bounds();
+                        if (b.height() - expected_pause_h).abs() < 1.5 {
+                            Some(b)
+                        } else {
+                            None
+                        }
                     }
                     _ => None,
                 })
                 .collect();
-            assert_eq!(
-                pause_bars.len(),
-                2,
-                "{preset:?} must draw 2 bold pause bars (>= {min_bar_h}px)"
+            assert!(
+                !pause_quads.is_empty(),
+                "{preset:?} must draw SVG pause icon (~{expected_pause_h}px >= {min_bar_h}px)"
             );
             if expect_bare {
                 let has_play_disc = playing_out.shapes.iter().any(|cs| match &cs.shape {
@@ -2471,11 +2474,17 @@ mod tests {
                     });
                 },
             );
-            let has_triangle = paused_out.shapes.iter().any(|cs| match &cs.shape {
-                egui::Shape::Path(path) => path.closed && path.points.len() == 3,
+            let expected_play_h = 8.5 * theme.classic.play_scale * 2.75;
+            let has_play_svg = paused_out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Mesh(m)
+                    if m.texture_id != egui::TextureId::default() && m.vertices.len() == 4 =>
+                {
+                    let b = m.calc_bounds();
+                    (b.height() - expected_play_h).abs() < 1.5
+                }
                 _ => false,
             });
-            assert!(has_triangle, "{preset:?} paused state must draw 3-point play triangle");
+            assert!(has_play_svg, "{preset:?} paused state must draw SVG play icon");
         }
     }
 

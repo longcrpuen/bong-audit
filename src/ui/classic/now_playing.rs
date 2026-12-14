@@ -1781,9 +1781,21 @@ fn render_now_playing_stage(
                     let icon_sz = 20.0 * b_scale;
                     let fg = Color32::WHITE.gamma_multiply(h);
                     if is_next {
-                        icons::paint_next_icon(ui.painter(), c, icon_sz, fg);
+                        icons::paint_next_icon_for_preset(
+                            ui.painter(),
+                            theme.classic.id,
+                            c,
+                            icon_sz,
+                            fg,
+                        );
                     } else {
-                        icons::paint_prev_icon(ui.painter(), c, icon_sz, fg);
+                        icons::paint_prev_icon_for_preset(
+                            ui.painter(),
+                            theme.classic.id,
+                            c,
+                            icon_sz,
+                            fg,
+                        );
                     }
                     if resp.on_hover_text(tip).clicked() {
                         transport_clicked = true;
@@ -2110,7 +2122,7 @@ fn render_up_next_panel(
                                         is_cur,
                                         state.is_playing,
                                         liked_ids.contains(&track.id),
-                                        false,
+                                        !is_cur,
                                     );
                                     if autoscroll && is_cur {
                                         ui.scroll_to_rect(row_outcome.rect, Some(Align::Center));
@@ -2629,9 +2641,12 @@ mod tests {
                 .expect("cover hover scrim");
             let art_center = scrim_rect.center();
             let has_side_transport = out.shapes.iter().any(|cs| match &cs.shape {
-                egui::Shape::Text(t) => {
-                    (t.pos.x - (art_center.x - 74.0)).abs() < 24.0
-                        && (t.pos.y - art_center.y).abs() < 24.0
+                egui::Shape::Mesh(m) if m.vertices.len() == 4 => {
+                    let b = m.calc_bounds();
+                    let mc = b.center();
+                    (mc.x - (art_center.x - 74.0)).abs() < 4.0
+                        && (mc.y - art_center.y).abs() < 4.0
+                        && b.width() >= 18.0
                 }
                 _ => false,
             });
@@ -2641,19 +2656,19 @@ mod tests {
             );
             let expected_pause_sz = theme.classic.cover_play_px * 0.49;
             let has_hollow_pause = out.shapes.iter().any(|cs| match &cs.shape {
-                egui::Shape::Text(t) => {
-                    t.galley.job.text == "\u{e12e}"
-                        && t.galley
-                            .job
-                            .sections
-                            .first()
-                            .is_some_and(|s| s.format.font_id.size >= expected_pause_sz * 0.95)
+                egui::Shape::Mesh(m) if m.vertices.len() == 4 => {
+                    let b = m.calc_bounds();
+                    let mc = b.center();
+                    (mc.x - art_center.x).abs() < 2.0
+                        && (mc.y - art_center.y).abs() < 2.0
+                        && b.width() >= expected_pause_sz * 0.95
+                        && b.height() >= expected_pause_sz * 0.95
                 }
                 _ => false,
             });
             assert!(
                 has_hollow_pause,
-                "{preset:?} cover hover must render hollow Lucide PAUSE glyph at ~{expected_pause_sz}px"
+                "{preset:?} cover hover must render SVG pause icon at ~{expected_pause_sz}px"
             );
             if preset == PresetId::BetterYtm {
                 let expected_btn_r = theme.classic.cover_buttons[0] * 0.5;
@@ -4039,5 +4054,227 @@ mod tests {
                 "Related list must remain visible at width={width}"
             );
         }
+    }
+
+    #[test]
+    fn now_playing_up_next_hover_remove_button_appears_only_on_non_playing_rows_and_aligns_queue() {
+        use bong::audio::AudioEngine;
+        use bong::db::Db;
+        use bong::models::{StreamProtocol, Transcoding};
+        use bong::sc_api::ScClient;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("db");
+        let sc = ScClient::new(db.clone()).expect("sc");
+        let engine = AudioEngine::new(sc, db, rt.handle().clone());
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+
+        let mk_playable = |id: u64, title: &str| Track {
+            id,
+            title: title.to_owned(),
+            artist: "Bông".to_owned(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: format!("https://soundcloud.com/bong/{id}"),
+            transcodings: vec![Transcoding {
+                url: format!("https://api-v2.soundcloud.com/media/{id}"),
+                protocol: StreamProtocol::Progressive,
+                mime_type: "audio/mpeg".into(),
+                quality: "sq".into(),
+                preset: None,
+                snipped: false,
+            }],
+        };
+
+        let tracks = vec![
+            mk_playable(1, "Playing Track 0"),
+            mk_playable(2, "Queued Track 1"),
+            mk_playable(3, "Queued Track 2"),
+        ];
+        engine.set_queue_and_play(tracks, 0);
+        let state = engine.snapshot();
+        let liked = HashSet::new();
+        let theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::BetterYtm,
+                ..AppearanceConfig::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        theme.apply(&ctx);
+
+        let row_h = theme.classic.row_look.height;
+        let panel_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 520.0));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(440.0, 540.0));
+
+        // 1. Hover playing row 0: must NOT show a remove button (no error_container hover circle).
+        let row0_hover = pos2(200.0, 44.0 + row_h * 0.5);
+        let mut actions0 = ViewsActions::default();
+        let out0 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(row0_hover)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(panel_rect), |ui| {
+                            render_up_next_panel(
+                                ui,
+                                &theme,
+                                &state,
+                                &liked,
+                                &mut artwork,
+                                420.0,
+                                520.0,
+                                &mut actions0,
+                            );
+                        });
+                    });
+            },
+        );
+        assert!(actions0.remove_queue_index.is_none());
+        let row0_has_rm_btn = out0.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Circle(c) => (c.radius - 14.0).abs() < 0.5 && c.fill == theme.error_container,
+            _ => false,
+        });
+        assert!(!row0_has_rm_btn, "playing row 0 must not expose remove button");
+
+        // 2. Hover non-playing row 1, then click its remove button (between Heart & More).
+        // Row 1 right_to_left slot: right = 420 - 14(panel_margin) - 12(pad_x) = 394;
+        // More is 28px wide (center 380), 3px gap, Remove is 28px wide (center 349).
+        let row1_title_y = out0
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Queued Track 1" => Some(t.pos.y),
+                _ => None,
+            })
+            .expect("Queued Track 1 label");
+        let rm_pos = pos2(349.0, row1_title_y + 18.0);
+        let mut rm_center_found = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.5),
+                events: vec![egui::Event::PointerMoved(rm_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(panel_rect), |ui| {
+                            render_up_next_panel(
+                                ui,
+                                &theme,
+                                &state,
+                                &liked,
+                                &mut artwork,
+                                420.0,
+                                520.0,
+                                &mut ViewsActions::default(),
+                            );
+                        });
+                    });
+            },
+        );
+        let out_hover = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.6),
+                events: vec![egui::Event::PointerMoved(rm_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(panel_rect), |ui| {
+                            render_up_next_panel(
+                                ui,
+                                &theme,
+                                &state,
+                                &liked,
+                                &mut artwork,
+                                420.0,
+                                520.0,
+                                &mut ViewsActions::default(),
+                            );
+                        });
+                    });
+            },
+        );
+        for cs in &out_hover.shapes {
+            if let egui::Shape::Circle(c) = &cs.shape {
+                if (c.radius - 14.0).abs() < 0.5 && c.fill == theme.error_container {
+                    rm_center_found = Some(c.center);
+                }
+            }
+        }
+        let click_pos = rm_center_found.unwrap_or(rm_pos);
+        assert!(
+            rm_center_found.is_some(),
+            "hovering non-playing row remove button must highlight error_container circle"
+        );
+
+        let mut actions1 = ViewsActions::default();
+        for (t, pressed) in [(0.7, true), (0.75, false)] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(panel_rect), |ui| {
+                                render_up_next_panel(
+                                    ui,
+                                    &theme,
+                                    &state,
+                                    &liked,
+                                    &mut artwork,
+                                    420.0,
+                                    520.0,
+                                    &mut actions1,
+                                );
+                            });
+                        });
+                },
+            );
+        }
+        assert_eq!(actions1.remove_queue_index, Some(1));
+
+        // 3. Apply removal to AudioEngine: queue shrinks cleanly and active track stays uninterrupted.
+        engine.remove_from_queue(1);
+        let after = engine.snapshot();
+        assert_eq!(after.queue.len(), 2);
+        assert_eq!(after.queue[0].id, 1);
+        assert_eq!(after.queue[1].id, 3);
+        assert_eq!(after.queue_index, Some(0));
+        assert_eq!(after.active_track.as_ref().map(|t| t.id), Some(1));
     }
 }

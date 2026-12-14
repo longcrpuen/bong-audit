@@ -230,6 +230,7 @@ pub struct BongApp {
     auto_vibe_seed_id: Option<u64>,
     auto_vibe_loading: bool,
     auto_vibe_play_on_arrival: bool,
+    auto_vibe_last_triggered: Option<(u64, Instant)>,
     np_related_cache: HashMap<u64, Vec<Track>>,
     np_related_order: VecDeque<u64>,
     np_related_loading_for: Option<u64>,
@@ -360,6 +361,7 @@ impl BongApp {
             auto_vibe_seed_id: None,
             auto_vibe_loading: false,
             auto_vibe_play_on_arrival: false,
+            auto_vibe_last_triggered: None,
             np_related_cache: HashMap::new(),
             np_related_order: VecDeque::new(),
             np_related_loading_for: None,
@@ -1035,6 +1037,26 @@ impl BongApp {
         self.auto_vibe_seed_id = None;
     }
 
+    fn maybe_trigger_auto_vibe(&mut self, ctx: &egui::Context, state: &AudioState) {
+        if !should_trigger_auto_vibe(state) {
+            if self.auto_vibe_loading && !self.auto_vibe_play_on_arrival {
+                self.cancel_auto_vibe_refill();
+            }
+            return;
+        }
+        let Some(seed) = state.loading_track.as_ref().or(state.active_track.as_ref()) else {
+            return;
+        };
+        if self.auto_vibe_last_triggered.is_some_and(|(id, at)| {
+            id == seed.id && at.elapsed() < Duration::from_secs(30)
+        }) {
+            return;
+        }
+        self.auto_vibe_last_triggered = Some((seed.id, Instant::now()));
+        let seed_cloned = seed.clone();
+        self.spawn_auto_vibe_refill(ctx, &seed_cloned, false);
+    }
+
     fn insert_np_related_cache(&mut self, seed_id: u64, tracks: Vec<Track>) {
         let mut seen = std::collections::HashSet::with_capacity(tracks.len());
         let deduped: Vec<Track> = tracks
@@ -1188,13 +1210,15 @@ impl BongApp {
             .filter(|&id| id != seed_id)
             .collect();
 
+        let seed_tracks =
+            collect_auto_vibe_seed_tracks(&snap.queue, snap.queue_index, seed_track);
         let sc = self.sc.clone();
         let tx = self.search_tx.clone();
         let ctx_clone = ctx.clone();
         self.rt.spawn(async move {
             let cancel_req = cancel.clone();
-            let res = bong::sc_api::fetch_auto_vibe_backfill(
-                seed_id,
+            let res = bong::sc_api::fetch_auto_vibe_backfill_with_seeds(
+                &seed_tracks,
                 &existing_ids,
                 &recent_ids,
                 existing_upcoming,
@@ -1433,6 +1457,17 @@ impl BongApp {
                         && snap.duration_ms > 0
                         && snap.position_ms + 1_500 >= snap.duration_ms;
 
+                    let has_queued_ahead = snap
+                        .queue_index
+                        .is_some_and(|idx| idx + 1 < snap.queue.len())
+                        || (snap.queue_index.is_none() && !snap.queue.is_empty());
+                    if !play_now
+                        && !track_ended
+                        && (has_queued_ahead || snap.repeat_mode != RepeatMode::Off)
+                    {
+                        continue;
+                    }
+
                     if play_now || track_ended {
                         self.engine.set_queue_and_play(fresh_tracks, 0);
                     } else if snap.queue_index.is_none() {
@@ -1663,7 +1698,13 @@ impl BongApp {
         if let Some((tracks, idx)) = actions.set_queue_and_play {
             self.shell.classic_mut().seek_latch.clear();
             self.cancel_auto_vibe_refill();
+            self.auto_vibe_last_triggered = None;
+            for t in &tracks {
+                bong::sc_api::record_track_vibe_snapshot(t, None, None);
+            }
             self.engine.set_queue_and_play(tracks, idx);
+            let post = self.engine.snapshot();
+            self.maybe_trigger_auto_vibe(ctx, &post);
             queue_mutated = true;
         }
         if let Some(track) = actions.play_next {
@@ -1707,18 +1748,26 @@ impl BongApp {
         }
         if let Some(idx) = actions.play_queue_index {
             self.shell.classic_mut().seek_latch.clear();
+            self.auto_vibe_last_triggered = None;
             self.engine.play_queue_index(idx);
+            let post = self.engine.snapshot();
+            self.maybe_trigger_auto_vibe(ctx, &post);
             queue_mutated = true;
         }
         if let Some(idx) = actions.remove_queue_index {
             self.engine.remove_from_queue(idx);
+            self.auto_vibe_last_triggered = None;
+            let post = self.engine.snapshot();
+            self.maybe_trigger_auto_vibe(ctx, &post);
             queue_mutated = true;
         }
         if actions.clear_queue {
             self.engine.clear_queue();
+            self.auto_vibe_last_triggered = None;
             if state.auto_radio_enabled {
                 if let Some(seed) = state.loading_track.as_ref().or(state.active_track.as_ref()) {
                     if state.is_playing || state.is_buffering || state.loading_track.is_some() {
+                        self.auto_vibe_last_triggered = Some((seed.id, Instant::now()));
                         self.spawn_auto_vibe_refill(ctx, seed, false);
                     }
                 }
@@ -1727,11 +1776,16 @@ impl BongApp {
         }
         if let Some(entry) = actions.play_history_entry {
             self.shell.classic_mut().seek_latch.clear();
+            self.auto_vibe_last_triggered = None;
             if let Some(q_idx) = state.queue.iter().position(|t| t.id == entry.track_id) {
                 self.engine.play_queue_index(q_idx);
+                let post = self.engine.snapshot();
+                self.maybe_trigger_auto_vibe(ctx, &post);
                 queue_mutated = true;
             } else if !entry.transcodings.is_empty() {
                 self.engine.play_track_now(entry.to_track());
+                let post = self.engine.snapshot();
+                self.maybe_trigger_auto_vibe(ctx, &post);
                 queue_mutated = true;
             } else if let Some(track) = self
                 .liked_tracks
@@ -1742,6 +1796,8 @@ impl BongApp {
                 .cloned()
             {
                 self.engine.play_track_now(track);
+                let post = self.engine.snapshot();
+                self.maybe_trigger_auto_vibe(ctx, &post);
                 queue_mutated = true;
             } else if !entry.permalink_url.is_empty() {
                 self.spawn_background_resolve_and_play(ctx, &entry.permalink_url);
@@ -1788,14 +1844,9 @@ impl BongApp {
         if let Some(enabled) = actions.set_auto_radio_enabled {
             self.engine.set_auto_radio_enabled(enabled);
             if enabled {
-                if !Self::has_queued_next_track(state)
-                    && (state.is_playing || state.is_buffering || state.loading_track.is_some())
-                {
-                    if let Some(seed) = state.loading_track.as_ref().or(state.active_track.as_ref())
-                    {
-                        self.spawn_auto_vibe_refill(ctx, seed, false);
-                    }
-                }
+                self.auto_vibe_last_triggered = None;
+                let post = self.engine.snapshot();
+                self.maybe_trigger_auto_vibe(ctx, &post);
             } else {
                 self.cancel_auto_vibe_refill();
             }
@@ -2139,6 +2190,7 @@ impl BongApp {
         }
         self.handle_keyboard_shortcuts(ctx, &state);
         self.maybe_fetch_np_related(ctx, &state);
+        self.maybe_trigger_auto_vibe(ctx, &state);
         if self.was_playing_last_frame
             && !state.is_playing
             && !state.is_buffering
@@ -2566,6 +2618,43 @@ async fn resolve_artist_and_tracks(
         404,
         format!("Không tìm thấy nghệ sĩ \"{artist_name}\""),
     ))
+}
+
+/// Returns `true` only when Auto-Vibe is enabled, Repeat is Off, playback is active/loading,
+/// and playback is currently on the last track of the queue (including single-track play) or an
+/// empty queue — never prematurely appending recommendations while tracks remain ahead in a list.
+pub(crate) fn should_trigger_auto_vibe(state: &AudioState) -> bool {
+    if !state.auto_radio_enabled || state.repeat_mode != RepeatMode::Off {
+        return false;
+    }
+    let live = state.is_playing || state.is_buffering || state.loading_track.is_some();
+    if !live || (state.loading_track.is_none() && state.active_track.is_none()) {
+        return false;
+    }
+    match state.queue_index {
+        Some(idx) => idx < state.queue.len() && idx + 1 >= state.queue.len(),
+        None => state.queue.is_empty(),
+    }
+}
+
+/// Collects `[active_track]` plus up to 2 immediately preceding tracks in `queue` for
+/// multi-seed Vibe-Affinity scoring when finishing a playlist or Liked track list.
+pub(crate) fn collect_auto_vibe_seed_tracks(
+    queue: &[Track],
+    queue_index: Option<usize>,
+    active_track: &Track,
+) -> Vec<Track> {
+    let mut seeds = vec![active_track.clone()];
+    let Some(idx) = queue_index.filter(|&i| i < queue.len()) else {
+        return seeds;
+    };
+    let start = idx.saturating_sub(2);
+    for prev in queue[start..idx].iter().rev() {
+        if !seeds.iter().any(|s| s.id == prev.id) {
+            seeds.push(prev.clone());
+        }
+    }
+    seeds
 }
 
 /// Inserts `track` immediately after `queue_index` without restarting the active track.
@@ -4049,12 +4138,76 @@ mod tests {
                         "Dark Mode {preset:?} must emit Dual Kawase FrostedGlassRequest"
                     );
                 } else {
-                    assert_eq!(
-                        glass_count, 0,
-                        "Light Mode or non-glass preset ({preset:?}, {mode:?}) must emit 0 dark frosted glass callbacks"
-                    );
-                }
+                assert_eq!(
+                    glass_count, 0,
+                    "Light Mode or non-glass preset ({preset:?}, {mode:?}) must emit 0 dark frosted glass callbacks"
+                );
             }
         }
+    }
+}
+
+    #[test]
+    fn playlist_respecting_auto_vibe_only_triggers_on_last_track_or_single_track() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc, db, rt.handle().clone());
+
+        let t0 = sample_track(10, "Liked Song 0");
+        let t1 = sample_track(11, "Liked Song 1");
+        let t2 = sample_track(12, "Liked Song 2");
+
+        // Multi-track Liked/Playlist starting at track 0: must NOT trigger Auto-Vibe prematurely.
+        engine.set_queue_and_play(vec![t0.clone(), t1.clone(), t2.clone()], 0);
+        let mut s = engine.snapshot();
+        s.auto_radio_enabled = true;
+        s.is_playing = true;
+        assert!(!should_trigger_auto_vibe(&s), "index 0 of 3 must not trigger Auto-Vibe");
+
+        // Advancing to middle track 1 of 3: still must NOT trigger.
+        s.queue_index = Some(1);
+        s.active_track = Some(t1.clone());
+        assert!(!should_trigger_auto_vibe(&s), "index 1 of 3 must not trigger Auto-Vibe");
+
+        // Reaching last track 2 of 3: MUST trigger and collect up to 3 seed tracks.
+        s.queue_index = Some(2);
+        s.active_track = Some(t2.clone());
+        assert!(should_trigger_auto_vibe(&s), "last track of playlist must trigger Auto-Vibe");
+        let seeds = collect_auto_vibe_seed_tracks(&s.queue, s.queue_index, &t2);
+        assert_eq!(
+            seeds.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![12, 11, 10]
+        );
+
+        // RepeatMode::All suppresses Auto-Vibe trigger even on last track.
+        s.repeat_mode = RepeatMode::All;
+        assert!(!should_trigger_auto_vibe(&s));
+        s.repeat_mode = RepeatMode::Off;
+
+        // Removing trailing tracks 1 and 2 makes track 0 the last track -> triggers cleanly.
+        engine.remove_from_queue(2);
+        engine.remove_from_queue(1);
+        let mut post_rm = engine.snapshot();
+        post_rm.auto_radio_enabled = true;
+        post_rm.is_playing = true;
+        assert_eq!(post_rm.queue.len(), 1);
+        assert_eq!(post_rm.queue_index, Some(0));
+        assert!(should_trigger_auto_vibe(&post_rm));
+
+        // Single-track play triggers immediately.
+        engine.set_queue_and_play(vec![t0.clone()], 0);
+        let mut single = engine.snapshot();
+        single.auto_radio_enabled = true;
+        single.is_playing = true;
+        assert!(should_trigger_auto_vibe(&single));
+
+        // Disabled Auto-Vibe never triggers.
+        single.auto_radio_enabled = false;
+        assert!(!should_trigger_auto_vibe(&single));
     }
 }

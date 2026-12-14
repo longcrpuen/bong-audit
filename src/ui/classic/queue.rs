@@ -898,7 +898,7 @@ pub(crate) fn render_queue_track_row(
                             } else {
                                 theme.on_surface_variant
                             };
-                            icons::paint_close_icon(p, c, 13.5, fg);
+                            icons::paint_trash_icon(p, c, 14.5, fg);
                         },
                     );
                     if rm_resp.clicked() {

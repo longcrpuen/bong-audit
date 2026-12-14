@@ -1075,10 +1075,18 @@ mod tests {
         assert_eq!(shelf_scroll_offset_and_id(&ctx, "test_ov").0, 0.0);
 
         // Verify 0 edge-fade quad meshes across start, mid-scroll, and max_scroll
+        // (untextured gradient meshes use TextureId::default(), distinct from SVG IconAtlas quads).
         let count_fade_meshes = |out: &egui::FullOutput| {
             out.shapes
                 .iter()
-                .filter(|cs| matches!(&cs.shape, egui::Shape::Mesh(m) if m.vertices.len() == 4 || m.vertices.len() == 8))
+                .filter(|cs| {
+                    matches!(
+                        &cs.shape,
+                        egui::Shape::Mesh(m)
+                            if m.texture_id == egui::TextureId::default()
+                                && (m.vertices.len() == 4 || m.vertices.len() == 8)
+                    )
+                })
                 .count()
         };
         assert_eq!(count_fade_meshes(&f2), 0, "edge-fade mesh must be completely removed at x=0");

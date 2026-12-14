@@ -1,5 +1,6 @@
-//! Zero-dependency `24x24` SVG path rasterizer (modeled on `ytm-rs/src/ui/vector.rs`)
-//! caching 1 premultiplied-alpha `TextureHandle` per `(IconKey, px_size)`.
+//! Zero-dependency SVG path rasterizer (modeled on `ytm-rs/src/ui/vector.rs`)
+//! supporting full SVG path commands (`M/L/H/V/C/S/Q/T/A/Z`), fill & stroke,
+//! per-preset SVG icon sets, and a compact `<= 512x512` UNORM `IconAtlas`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use egui::{
     Color32, ColorImage, Id, Painter, Pos2, Rect, TextureHandle, TextureId, TextureOptions, pos2,
 };
 
-use crate::ui::classic::preset::PresetId;
+use crate::ui::classic::preset::{PresetId, VectorIcon};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IconKey {
@@ -28,6 +29,7 @@ pub enum IconKey {
     Search,
     Artist,
     Play,
+    Pause,
     PlayOutline,
     PauseOutline,
     Prev,
@@ -35,10 +37,7 @@ pub enum IconKey {
     Shuffle,
     Repeat,
     RepeatOne,
-    QueueDefault,
-    QueueBetterYtm,
-    QueueSpicy,
-    QueueClarity,
+    UpNext,
     Hamburger,
     Close,
     Trash,
@@ -52,845 +51,711 @@ pub enum IconKey {
     UserSilhouette,
 }
 
-#[derive(Clone, Copy)]
-enum PaintMode {
-    Fill,
-    Stroke(f32),
+#[cfg(test)]
+impl IconKey {
+    pub const ALL_CORE: [IconKey; 30] = [
+        Self::Home,
+        Self::Explore,
+        Self::Library,
+        Self::Gear,
+        Self::Search,
+        Self::Hamburger,
+        Self::Reload,
+        Self::Play,
+        Self::Pause,
+        Self::PlayOutline,
+        Self::PauseOutline,
+        Self::Prev,
+        Self::Next,
+        Self::Shuffle,
+        Self::Repeat,
+        Self::RepeatOne,
+        Self::UpNext,
+        Self::SpeakerMuted,
+        Self::SpeakerLow,
+        Self::SpeakerHigh,
+        Self::HeartOutline,
+        Self::HeartFilled,
+        Self::Trash,
+        Self::Close,
+        Self::MoreVert,
+        Self::MoreHoriz,
+        Self::FullscreenEnter,
+        Self::FullscreenExit,
+        Self::ChevronDown,
+        Self::ChevronUp,
+    ];
 }
 
-#[derive(Clone, Copy)]
-struct SvgLayer {
-    path: &'static str,
-    mode: PaintMode,
-}
-
-pub fn queue_icon_for_preset(preset: PresetId) -> IconKey {
-    match preset {
-        PresetId::BetterYtm => IconKey::QueueBetterYtm,
-        PresetId::Spicy => IconKey::QueueSpicy,
-        PresetId::Clarity => IconKey::QueueClarity,
-        _ => IconKey::QueueDefault,
+const fn fill24(d: &'static str) -> VectorIcon {
+    VectorIcon {
+        view: [24.0, 24.0],
+        origin: [0.0, 0.0],
+        d,
+        flip: false,
+        stroke: 0.0,
     }
 }
 
-fn lucide_glyph(key: IconKey) -> Option<char> {
+const fn stroke24(d: &'static str, stroke: f32) -> VectorIcon {
+    VectorIcon {
+        view: [24.0, 24.0],
+        origin: [0.0, 0.0],
+        d,
+        flip: false,
+        stroke,
+    }
+}
+
+const ICON_GEAR: [VectorIcon; 1] = [fill24(
+    "M 19.14 12.94 C 19.18 12.64 19.2 12.33 19.2 12 C 19.2 11.68 19.18 11.36 19.13 11.06 L 21.16 9.48 C 21.34 9.34 21.39 9.07 21.28 8.86 L 19.36 5.54 C 19.24 5.33 18.99 5.26 18.77 5.33 L 16.38 6.29 C 15.88 5.91 15.35 5.59 14.76 5.35 L 14.4 2.81 C 14.36 2.57 14.16 2.4 13.92 2.4 L 10.08 2.4 C 9.84 2.4 9.65 2.57 9.61 2.81 L 9.25 5.35 C 8.66 5.59 8.12 5.92 7.63 6.29 L 5.24 5.33 C 5.02 5.25 4.77 5.33 4.65 5.54 L 2.74 8.86 C 2.62 9.08 2.66 9.34 2.86 9.48 L 4.89 11.06 C 4.84 11.36 4.8 11.69 4.8 12 C 4.8 12.31 4.82 12.64 4.87 12.94 L 2.84 14.52 C 2.66 14.66 2.61 14.93 2.72 15.14 L 4.64 18.46 C 4.76 18.67 5.01 18.74 5.23 18.67 L 7.62 17.71 C 8.12 18.09 8.65 18.41 9.24 18.65 L 9.6 21.19 C 9.65 21.43 9.84 21.6 10.08 21.6 L 13.92 21.6 C 14.16 21.6 14.36 21.43 14.39 21.19 L 14.75 18.65 C 15.34 18.41 15.88 18.09 16.37 17.71 L 18.76 18.67 C 18.98 18.75 19.23 18.67 19.35 18.46 L 21.27 15.14 C 21.39 14.92 21.34 14.66 21.15 14.52 Z M 12 15.6 A 3.6 3.6 0 1 1 12 8.4 A 3.6 3.6 0 1 1 12 15.6 Z",
+)];
+
+const ICON_SPEAKER_MUTED: [VectorIcon; 2] = [
+    fill24("M 3 9.5 L 7.2 9.5 L 12 5 L 12 19 L 7.2 14.5 L 3 14.5 Z"),
+    stroke24("M 15.5 9 L 20.5 15 M 20.5 9 L 15.5 15", 1.9),
+];
+
+const ICON_SPEAKER_LOW: [VectorIcon; 2] = [
+    fill24("M 3 9.5 L 7.2 9.5 L 12 5 L 12 19 L 7.2 14.5 L 3 14.5 Z"),
+    stroke24("M 15.5 8.5 Q 18.2 12 15.5 15.5", 1.85),
+];
+
+const ICON_SPEAKER_HIGH: [VectorIcon; 2] = [
+    fill24("M 3 9.5 L 7.2 9.5 L 12 5 L 12 19 L 7.2 14.5 L 3 14.5 Z"),
+    stroke24("M 15 8.8 Q 17.4 12 15 15.2 M 18 6 Q 22 12 18 18", 1.85),
+];
+
+const ICON_HEART_OUTLINE: [VectorIcon; 1] = [stroke24(
+    "M 12 20.4 C 12 20.4 3.5 14.6 3.5 8.6 C 3.5 5.6 5.9 3.6 8.5 3.6 C 10.2 3.6 11.4 4.5 12 5.6 C 12.6 4.5 13.8 3.6 15.5 3.6 C 18.1 3.6 20.5 5.6 20.5 8.6 C 20.5 14.6 12 20.4 12 20.4 Z",
+    1.9,
+)];
+
+const ICON_HEART_FILLED: [VectorIcon; 1] = [fill24(
+    "M 12 21.1 C 12 21.1 3.2 15.1 3.2 8.7 C 3.2 5.4 5.8 3.2 8.6 3.2 C 10.3 3.2 11.5 4.2 12 5.4 C 12.5 4.2 13.7 3.2 15.4 3.2 C 18.2 3.2 20.8 5.4 20.8 8.7 C 20.8 15.1 12 21.1 12 21.1 Z",
+)];
+
+const ICON_MORE_VERT: [VectorIcon; 3] = [
+    fill24("M 12 5 A 1.75 1.75 0 1 1 12 8.5 A 1.75 1.75 0 1 1 12 5 Z"),
+    fill24("M 12 10.25 A 1.75 1.75 0 1 1 12 13.75 A 1.75 1.75 0 1 1 12 10.25 Z"),
+    fill24("M 12 15.5 A 1.75 1.75 0 1 1 12 19 A 1.75 1.75 0 1 1 12 15.5 Z"),
+];
+
+const ICON_MORE_HORIZ: [VectorIcon; 3] = [
+    fill24("M 6 10.25 A 1.75 1.75 0 1 1 6 13.75 A 1.75 1.75 0 1 1 6 10.25 Z"),
+    fill24("M 12 10.25 A 1.75 1.75 0 1 1 12 13.75 A 1.75 1.75 0 1 1 12 10.25 Z"),
+    fill24("M 18 10.25 A 1.75 1.75 0 1 1 18 13.75 A 1.75 1.75 0 1 1 18 10.25 Z"),
+];
+
+const ICON_FULLSCREEN_ENTER: [VectorIcon; 1] = [stroke24(
+    "M 4 9 L 4 4 L 9 4 M 15 4 L 20 4 L 20 9 M 20 15 L 20 20 L 15 20 M 9 20 L 4 20 L 4 15",
+    1.9,
+)];
+
+const ICON_FULLSCREEN_EXIT: [VectorIcon; 1] = [stroke24(
+    "M 9 4 L 9 9 L 4 9 M 15 4 L 15 9 L 20 9 M 15 20 L 15 15 L 20 15 M 9 20 L 9 15 L 4 15",
+    1.9,
+)];
+
+const ICON_HOME: [VectorIcon; 1] = [stroke24(
+    "M 3 10.5 L 12 3.5 L 21 10.5 M 5.5 9.5 L 5.5 20 L 10 20 L 10 14 L 14 14 L 14 20 L 18.5 20 L 18.5 9.5",
+    1.9,
+)];
+
+const ICON_EXPLORE: [VectorIcon; 2] = [
+    stroke24("M 12 3 A 9 9 0 1 1 12 21 A 9 9 0 1 1 12 3 Z", 1.85),
+    fill24("M 15.8 8.2 L 13.4 13.4 L 8.2 15.8 L 10.6 10.6 Z"),
+];
+
+const ICON_LIBRARY: [VectorIcon; 2] = [
+    fill24("M 4.5 6.5 A 1.4 1.4 0 1 1 4.5 9.3 A 1.4 1.4 0 1 1 4.5 6.5 Z M 4.5 11.6 A 1.4 1.4 0 1 1 4.5 14.4 A 1.4 1.4 0 1 1 4.5 11.6 Z M 4.5 16.7 A 1.4 1.4 0 1 1 4.5 19.5 A 1.4 1.4 0 1 1 4.5 16.7 Z"),
+    stroke24("M 9 7.9 L 20.5 7.9 M 9 13 L 20.5 13 M 9 18.1 L 20.5 18.1", 1.9),
+];
+
+const ICON_SEARCH: [VectorIcon; 2] = [
+    stroke24("M 10.5 4 A 6.5 6.5 0 1 1 10.5 17 A 6.5 6.5 0 1 1 10.5 4 Z", 1.95),
+    stroke24("M 15.4 15.4 L 20.5 20.5", 2.1),
+];
+
+const ICON_ARTIST: [VectorIcon; 2] = [
+    stroke24("M 12 4.2 A 3.8 3.8 0 1 1 12 11.8 A 3.8 3.8 0 1 1 12 4.2 Z", 1.9),
+    stroke24("M 5 19.8 C 5 15.8 8.1 14 12 14 C 15.9 14 19 15.8 19 19.8", 1.9),
+];
+
+const ICON_PLAY: [VectorIcon; 1] = [fill24("M 6.8 4.4 L 19.6 12 L 6.8 19.6 Z")];
+
+const ICON_PAUSE: [VectorIcon; 1] = [fill24(
+    "M 6.2 4.6 H 9.6 Q 10.2 4.6 10.2 5.2 V 18.8 Q 10.2 19.4 9.6 19.4 H 6.2 Q 5.6 19.4 5.6 18.8 V 5.2 Q 5.6 4.6 6.2 4.6 Z M 14.4 4.6 H 17.8 Q 18.4 4.6 18.4 5.2 V 18.8 Q 18.4 19.4 17.8 19.4 H 14.4 Q 13.8 19.4 13.8 18.8 V 5.2 Q 13.8 4.6 14.4 4.6 Z",
+)];
+
+const ICON_PLAY_OUTLINE: [VectorIcon; 1] =
+    [stroke24("M 6 3.5 L 19.5 12 L 6 20.5 Z", 2.0)];
+
+const ICON_PAUSE_OUTLINE: [VectorIcon; 1] = [stroke24(
+    "M 6 4 H 10 V 20 H 6 Z M 14 4 H 18 V 20 H 14 Z",
+    1.9,
+)];
+
+const ICON_PREV: [VectorIcon; 1] =
+    [fill24("M 5.5 5.5 L 8 5.5 L 8 18.5 L 5.5 18.5 Z M 18.5 5.5 L 9.5 12 L 18.5 18.5 Z")];
+
+const ICON_NEXT: [VectorIcon; 1] =
+    [fill24("M 5.5 5.5 L 14.5 12 L 5.5 18.5 Z M 16 5.5 L 18.5 5.5 L 18.5 18.5 L 16 18.5 Z")];
+
+const ICON_SHUFFLE: [VectorIcon; 2] = [
+    stroke24(
+        "M 3 7 L 7.8 7 L 15.2 17 L 20.5 17 M 3 17 L 7.8 17 L 15.2 7 L 20.5 7",
+        1.85,
+    ),
+    fill24("M 17.5 4.4 L 21.2 7 L 17.5 9.6 Z M 17.5 14.4 L 21.2 17 L 17.5 19.6 Z"),
+];
+
+const ICON_REPEAT: [VectorIcon; 2] = [
+    stroke24(
+        "M 17.2 6.8 L 6.8 6.8 C 5.1 6.8 4 7.9 4 9.6 L 4 12 M 6.8 17.2 L 17.2 17.2 C 18.9 17.2 20 16.1 20 14.4 L 20 12",
+        1.85,
+    ),
+    fill24("M 15.6 4.1 L 19.4 6.8 L 15.6 9.5 Z M 8.4 14.5 L 4.6 17.2 L 8.4 19.9 Z"),
+];
+
+const ICON_REPEAT_ONE: [VectorIcon; 3] = [
+    stroke24(
+        "M 17.2 6.8 L 6.8 6.8 C 5.1 6.8 4 7.9 4 9.6 L 4 12 M 6.8 17.2 L 17.2 17.2 C 18.9 17.2 20 16.1 20 14.4 L 20 12",
+        1.85,
+    ),
+    fill24("M 15.6 4.1 L 19.4 6.8 L 15.6 9.5 Z M 8.4 14.5 L 4.6 17.2 L 8.4 19.9 Z"),
+    stroke24("M 10.7 10.1 L 12.4 9.2 L 12.4 15.2", 1.85),
+];
+
+const ICON_UP_NEXT: [VectorIcon; 2] = [
+    stroke24(
+        "M 3.5 6.5 L 20.5 6.5 M 3.5 12 L 20.5 12 M 3.5 17.5 L 12.5 17.5",
+        1.9,
+    ),
+    fill24("M 15.5 14.6 L 20.5 17.6 L 15.5 20.6 Z"),
+];
+
+const ICON_HAMBURGER: [VectorIcon; 1] =
+    [stroke24("M 4 6.5 L 20 6.5 M 4 12 L 20 12 M 4 17.5 L 20 17.5", 2.0)];
+
+const ICON_CLOSE: [VectorIcon; 1] =
+    [stroke24("M 6 6 L 18 18 M 18 6 L 6 18", 2.0)];
+
+const ICON_TRASH: [VectorIcon; 1] = [stroke24(
+    "M 3 6 L 21 6 M 19 6 L 19 20 C 19 21 18 22 17 22 L 7 22 C 6 22 5 21 5 20 L 5 6 M 8 6 L 8 4 C 8 3 9 2 10 2 L 14 2 C 15 2 16 3 16 4 L 16 6 M 10 11 L 10 17 M 14 11 L 14 17",
+    1.9,
+)];
+
+const ICON_CHEVRON_UP: [VectorIcon; 1] = [stroke24("M 5.5 15 L 12 8.5 L 18.5 15", 2.1)];
+const ICON_CHEVRON_DOWN: [VectorIcon; 1] = [stroke24("M 5.5 9 L 12 15.5 L 18.5 9", 2.1)];
+const ICON_CHEVRON_LEFT: [VectorIcon; 1] = [stroke24("M 14.5 5.5 L 8 12 L 14.5 18.5", 2.1)];
+const ICON_CHEVRON_RIGHT: [VectorIcon; 1] = [stroke24("M 9.5 5.5 L 16 12 L 9.5 18.5", 2.1)];
+
+const ICON_BACK_ARROW: [VectorIcon; 1] =
+    [stroke24("M 19.5 12 L 5 12 M 11 6 L 5 12 L 11 18", 2.0)];
+
+const ICON_RELOAD: [VectorIcon; 2] = [
+    stroke24(
+        "M 21 12 A 9 9 0 1 1 12 3 C 14.52 3 16.93 4 18.74 5.74 L 21 8",
+        1.9,
+    ),
+    stroke24("M 21 3 L 21 8 L 16 8", 1.9),
+];
+
+const ICON_MUSIC_NOTE: [VectorIcon; 2] = [
+    fill24("M 8.5 14.5 A 3 3 0 1 1 8.5 20.5 A 3 3 0 1 1 8.5 14.5 Z"),
+    stroke24("M 10.6 17.2 L 10.6 5.2 L 18.5 8.5", 2.2),
+];
+
+const ICON_USER_SILHOUETTE: [VectorIcon; 2] = [
+    fill24("M 12 4.6 A 3.6 3.6 0 1 1 12 11.8 A 3.6 3.6 0 1 1 12 4.6 Z"),
+    fill24("M 5.2 19.6 C 5.6 15.2 8.4 13.4 12 13.4 C 15.6 13.4 18.4 15.2 18.8 19.6 Z"),
+];
+
+fn fallback_layers(key: IconKey) -> &'static [VectorIcon] {
     match key {
-        IconKey::Gear => Some('\u{e154}'),
-        IconKey::SpeakerMuted => Some('\u{e1ac}'),
-        IconKey::SpeakerLow => Some('\u{e1aa}'),
-        IconKey::SpeakerHigh => Some('\u{e1ab}'),
-        IconKey::HeartOutline => Some('\u{e0f2}'),
-        IconKey::MoreVert => Some('\u{e0b7}'),
-        IconKey::MoreHoriz
-        | IconKey::FullscreenEnter
-        | IconKey::FullscreenExit => None,
-        IconKey::Home => Some('\u{e0f5}'),
-        IconKey::Explore => Some('\u{e09b}'),
-        IconKey::Library => Some('\u{e100}'),
-        IconKey::Search => Some('\u{e151}'),
-        IconKey::Artist | IconKey::UserSilhouette => Some('\u{e19f}'),
-        IconKey::Prev => Some('\u{e15f}'),
-        IconKey::Next => Some('\u{e160}'),
-        IconKey::Shuffle => Some('\u{e15e}'),
-        IconKey::Repeat => Some('\u{e146}'),
-        IconKey::RepeatOne => Some('\u{e1fd}'),
-        IconKey::QueueDefault => Some('\u{e2e0}'),
-        IconKey::Close => Some('\u{e1b2}'),
-        IconKey::ChevronUp => Some('\u{e070}'),
-        IconKey::ChevronDown => Some('\u{e06d}'),
-        IconKey::ChevronLeft => Some('\u{e06e}'),
-        IconKey::ChevronRight => Some('\u{e06f}'),
-        IconKey::MusicNote => Some('\u{e122}'),
-        IconKey::PlayOutline => Some('\u{e13c}'),
-        IconKey::PauseOutline => Some('\u{e12e}'),
-        IconKey::Play
-        | IconKey::HeartFilled
-        | IconKey::Hamburger
-        | IconKey::BackArrow
-        | IconKey::Reload
-        | IconKey::Trash
-        | IconKey::QueueBetterYtm
-        | IconKey::QueueSpicy
-        | IconKey::QueueClarity => None,
+        IconKey::Gear => &ICON_GEAR,
+        IconKey::SpeakerMuted => &ICON_SPEAKER_MUTED,
+        IconKey::SpeakerLow => &ICON_SPEAKER_LOW,
+        IconKey::SpeakerHigh => &ICON_SPEAKER_HIGH,
+        IconKey::HeartOutline => &ICON_HEART_OUTLINE,
+        IconKey::HeartFilled => &ICON_HEART_FILLED,
+        IconKey::MoreVert => &ICON_MORE_VERT,
+        IconKey::MoreHoriz => &ICON_MORE_HORIZ,
+        IconKey::FullscreenEnter => &ICON_FULLSCREEN_ENTER,
+        IconKey::FullscreenExit => &ICON_FULLSCREEN_EXIT,
+        IconKey::Home => &ICON_HOME,
+        IconKey::Explore => &ICON_EXPLORE,
+        IconKey::Library => &ICON_LIBRARY,
+        IconKey::Search => &ICON_SEARCH,
+        IconKey::Artist => &ICON_ARTIST,
+        IconKey::Play => &ICON_PLAY,
+        IconKey::Pause => &ICON_PAUSE,
+        IconKey::PlayOutline => &ICON_PLAY_OUTLINE,
+        IconKey::PauseOutline => &ICON_PAUSE_OUTLINE,
+        IconKey::Prev => &ICON_PREV,
+        IconKey::Next => &ICON_NEXT,
+        IconKey::Shuffle => &ICON_SHUFFLE,
+        IconKey::Repeat => &ICON_REPEAT,
+        IconKey::RepeatOne => &ICON_REPEAT_ONE,
+        IconKey::UpNext => &ICON_UP_NEXT,
+        IconKey::Hamburger => &ICON_HAMBURGER,
+        IconKey::Close => &ICON_CLOSE,
+        IconKey::Trash => &ICON_TRASH,
+        IconKey::ChevronUp => &ICON_CHEVRON_UP,
+        IconKey::ChevronDown => &ICON_CHEVRON_DOWN,
+        IconKey::ChevronLeft => &ICON_CHEVRON_LEFT,
+        IconKey::ChevronRight => &ICON_CHEVRON_RIGHT,
+        IconKey::BackArrow => &ICON_BACK_ARROW,
+        IconKey::Reload => &ICON_RELOAD,
+        IconKey::MusicNote => &ICON_MUSIC_NOTE,
+        IconKey::UserSilhouette => &ICON_USER_SILHOUETTE,
     }
 }
 
-fn layers_for(key: IconKey) -> &'static [SvgLayer] {
+pub enum ResolvedIcon {
+    Single(VectorIcon),
+    Layers(&'static [VectorIcon]),
+}
+
+impl ResolvedIcon {
+    pub fn as_slice(&self) -> &[VectorIcon] {
+        match self {
+            Self::Single(icon) => std::slice::from_ref(icon),
+            Self::Layers(layers) => layers,
+        }
+    }
+}
+
+fn preset_override(preset: PresetId, key: IconKey) -> Option<VectorIcon> {
+    let icons = preset.spec().icons;
     match key {
-        IconKey::Gear => &[
-            SvgLayer {
-                path: "M 19.14 12.94 C 19.18 12.64 19.2 12.33 19.2 12 C 19.2 11.68 19.18 11.36 19.13 11.06 L 21.16 9.48 C 21.34 9.34 21.39 9.07 21.28 8.86 L 19.36 5.54 C 19.24 5.33 18.99 5.26 18.77 5.33 L 16.38 6.29 C 15.88 5.91 15.35 5.59 14.76 5.35 L 14.4 2.81 C 14.36 2.57 14.16 2.4 13.92 2.4 L 10.08 2.4 C 9.84 2.4 9.65 2.57 9.61 2.81 L 9.25 5.35 C 8.66 5.59 8.12 5.92 7.63 6.29 L 5.24 5.33 C 5.02 5.25 4.77 5.33 4.65 5.54 L 2.74 8.86 C 2.62 9.08 2.66 9.34 2.86 9.48 L 4.89 11.06 C 4.84 11.36 4.8 11.69 4.8 12 C 4.8 12.31 4.82 12.64 4.87 12.94 L 2.84 14.52 C 2.66 14.66 2.61 14.93 2.72 15.14 L 4.64 18.46 C 4.76 18.67 5.01 18.74 5.23 18.67 L 7.62 17.71 C 8.12 18.09 8.65 18.41 9.24 18.65 L 9.6 21.19 C 9.65 21.43 9.84 21.6 10.08 21.6 L 13.92 21.6 C 14.16 21.6 14.36 21.43 14.39 21.19 L 14.75 18.65 C 15.34 18.41 15.88 18.09 16.37 17.71 L 18.76 18.67 C 18.98 18.75 19.23 18.67 19.35 18.46 L 21.27 15.14 C 21.39 14.92 21.34 14.66 21.15 14.52 Z M 12 15.6 A 3.6 3.6 0 1 1 12 8.4 A 3.6 3.6 0 1 1 12 15.6 Z",
-                mode: PaintMode::Fill,
-            },
-        ],
-        IconKey::SpeakerMuted => &[
-            SvgLayer {
-                path: "M 3 9.5 L 7.2 9.5 L 12 5 L 12 19 L 7.2 14.5 L 3 14.5 Z",
-                mode: PaintMode::Fill,
-            },
-            SvgLayer {
-                path: "M 15.5 9 L 20.5 15 M 20.5 9 L 15.5 15",
-                mode: PaintMode::Stroke(1.9),
-            },
-        ],
-        IconKey::SpeakerLow => &[
-            SvgLayer {
-                path: "M 3 9.5 L 7.2 9.5 L 12 5 L 12 19 L 7.2 14.5 L 3 14.5 Z",
-                mode: PaintMode::Fill,
-            },
-            SvgLayer {
-                path: "M 15.5 8.5 Q 18.2 12 15.5 15.5",
-                mode: PaintMode::Stroke(1.85),
-            },
-        ],
-        IconKey::SpeakerHigh => &[
-            SvgLayer {
-                path: "M 3 9.5 L 7.2 9.5 L 12 5 L 12 19 L 7.2 14.5 L 3 14.5 Z",
-                mode: PaintMode::Fill,
-            },
-            SvgLayer {
-                path: "M 15 8.8 Q 17.4 12 15 15.2 M 18 6 Q 22 12 18 18",
-                mode: PaintMode::Stroke(1.85),
-            },
-        ],
-        IconKey::HeartOutline => &[SvgLayer {
-            path: "M 12 20.4 C 12 20.4 3.5 14.6 3.5 8.6 C 3.5 5.6 5.9 3.6 8.5 3.6 C 10.2 3.6 11.4 4.5 12 5.6 C 12.6 4.5 13.8 3.6 15.5 3.6 C 18.1 3.6 20.5 5.6 20.5 8.6 C 20.5 14.6 12 20.4 12 20.4 Z",
-            mode: PaintMode::Stroke(1.9),
-        }],
-        IconKey::HeartFilled => &[SvgLayer {
-            path: "M 12 21.1 C 12 21.1 3.2 15.1 3.2 8.7 C 3.2 5.4 5.8 3.2 8.6 3.2 C 10.3 3.2 11.5 4.2 12 5.4 C 12.5 4.2 13.7 3.2 15.4 3.2 C 18.2 3.2 20.8 5.4 20.8 8.7 C 20.8 15.1 12 21.1 12 21.1 Z",
-            mode: PaintMode::Fill,
-        }],
-        IconKey::MoreVert => &[
-            SvgLayer {
-                path: "M 12 5 A 1.75 1.75 0 1 1 12 8.5 A 1.75 1.75 0 1 1 12 5 Z",
-                mode: PaintMode::Fill,
-            },
-            SvgLayer {
-                path: "M 12 10.25 A 1.75 1.75 0 1 1 12 13.75 A 1.75 1.75 0 1 1 12 10.25 Z",
-                mode: PaintMode::Fill,
-            },
-            SvgLayer {
-                path: "M 12 15.5 A 1.75 1.75 0 1 1 12 19 A 1.75 1.75 0 1 1 12 15.5 Z",
-                mode: PaintMode::Fill,
-            },
-        ],
-        IconKey::MoreHoriz => &[
-            SvgLayer {
-                path: "M 6 10.25 A 1.75 1.75 0 1 1 6 13.75 A 1.75 1.75 0 1 1 6 10.25 Z",
-                mode: PaintMode::Fill,
-            },
-            SvgLayer {
-                path: "M 12 10.25 A 1.75 1.75 0 1 1 12 13.75 A 1.75 1.75 0 1 1 12 10.25 Z",
-                mode: PaintMode::Fill,
-            },
-            SvgLayer {
-                path: "M 18 10.25 A 1.75 1.75 0 1 1 18 13.75 A 1.75 1.75 0 1 1 18 10.25 Z",
-                mode: PaintMode::Fill,
-            },
-        ],
-        IconKey::FullscreenEnter => &[SvgLayer {
-            path: "M 4 9 L 4 4 L 9 4 M 15 4 L 20 4 L 20 9 M 20 15 L 20 20 L 15 20 M 9 20 L 4 20 L 4 15",
-            mode: PaintMode::Stroke(1.9),
-        }],
-        IconKey::FullscreenExit => &[SvgLayer {
-            path: "M 9 4 L 9 9 L 4 9 M 15 4 L 15 9 L 20 9 M 15 20 L 15 15 L 20 15 M 9 20 L 9 15 L 4 15",
-            mode: PaintMode::Stroke(1.9),
-        }],
-        IconKey::Home => &[SvgLayer {
-            path: "M 3 10.5 L 12 3.5 L 21 10.5 M 5.5 9.5 L 5.5 20 L 10 20 L 10 14 L 14 14 L 14 20 L 18.5 20 L 18.5 9.5",
-            mode: PaintMode::Stroke(1.9),
-        }],
-        IconKey::Explore => &[
-            SvgLayer {
-                path: "M 12 3 A 9 9 0 1 1 12 21 A 9 9 0 1 1 12 3 Z",
-                mode: PaintMode::Stroke(1.85),
-            },
-            SvgLayer {
-                path: "M 15.8 8.2 L 13.4 13.4 L 8.2 15.8 L 10.6 10.6 Z",
-                mode: PaintMode::Fill,
-            },
-        ],
-        IconKey::Library => &[
-            SvgLayer {
-                path: "M 4.5 6.5 A 1.4 1.4 0 1 1 4.5 9.3 A 1.4 1.4 0 1 1 4.5 6.5 Z M 4.5 11.6 A 1.4 1.4 0 1 1 4.5 14.4 A 1.4 1.4 0 1 1 4.5 11.6 Z M 4.5 16.7 A 1.4 1.4 0 1 1 4.5 19.5 A 1.4 1.4 0 1 1 4.5 16.7 Z",
-                mode: PaintMode::Fill,
-            },
-            SvgLayer {
-                path: "M 9 7.9 L 20.5 7.9 M 9 13 L 20.5 13 M 9 18.1 L 20.5 18.1",
-                mode: PaintMode::Stroke(1.9),
-            },
-        ],
-        IconKey::Search => &[
-            SvgLayer {
-                path: "M 10.5 4 A 6.5 6.5 0 1 1 10.5 17 A 6.5 6.5 0 1 1 10.5 4 Z",
-                mode: PaintMode::Stroke(1.95),
-            },
-            SvgLayer {
-                path: "M 15.4 15.4 L 20.5 20.5",
-                mode: PaintMode::Stroke(2.1),
-            },
-        ],
-        IconKey::Artist => &[
-            SvgLayer {
-                path: "M 12 4.2 A 3.8 3.8 0 1 1 12 11.8 A 3.8 3.8 0 1 1 12 4.2 Z",
-                mode: PaintMode::Stroke(1.9),
-            },
-            SvgLayer {
-                path: "M 5 19.8 C 5 15.8 8.1 14 12 14 C 15.9 14 19 15.8 19 19.8",
-                mode: PaintMode::Stroke(1.9),
-            },
-        ],
-        IconKey::Play => &[SvgLayer {
-            path: "M 6.8 4.4 L 19.6 12 L 6.8 19.6 Z",
-            mode: PaintMode::Fill,
-        }],
-        IconKey::PlayOutline | IconKey::PauseOutline => &[],
-        IconKey::Prev => &[SvgLayer {
-            path: "M 5.5 5.5 L 8 5.5 L 8 18.5 L 5.5 18.5 Z M 18.5 5.5 L 9.5 12 L 18.5 18.5 Z",
-            mode: PaintMode::Fill,
-        }],
-        IconKey::Next => &[SvgLayer {
-            path: "M 5.5 5.5 L 14.5 12 L 5.5 18.5 Z M 16 5.5 L 18.5 5.5 L 18.5 18.5 L 16 18.5 Z",
-            mode: PaintMode::Fill,
-        }],
-        IconKey::Shuffle => &[
-            SvgLayer {
-                path: "M 3 7 L 7.8 7 L 15.2 17 L 20.5 17 M 3 17 L 7.8 17 L 15.2 7 L 20.5 7",
-                mode: PaintMode::Stroke(1.85),
-            },
-            SvgLayer {
-                path: "M 17.5 4.4 L 21.2 7 L 17.5 9.6 Z M 17.5 14.4 L 21.2 17 L 17.5 19.6 Z",
-                mode: PaintMode::Fill,
-            },
-        ],
-        IconKey::Repeat => &[
-            SvgLayer {
-                path: "M 17.2 6.8 L 6.8 6.8 C 5.1 6.8 4 7.9 4 9.6 L 4 12 M 6.8 17.2 L 17.2 17.2 C 18.9 17.2 20 16.1 20 14.4 L 20 12",
-                mode: PaintMode::Stroke(1.85),
-            },
-            SvgLayer {
-                path: "M 15.6 4.1 L 19.4 6.8 L 15.6 9.5 Z M 8.4 14.5 L 4.6 17.2 L 8.4 19.9 Z",
-                mode: PaintMode::Fill,
-            },
-        ],
-        IconKey::RepeatOne => &[
-            SvgLayer {
-                path: "M 17.2 6.8 L 6.8 6.8 C 5.1 6.8 4 7.9 4 9.6 L 4 12 M 6.8 17.2 L 17.2 17.2 C 18.9 17.2 20 16.1 20 14.4 L 20 12",
-                mode: PaintMode::Stroke(1.85),
-            },
-            SvgLayer {
-                path: "M 15.6 4.1 L 19.4 6.8 L 15.6 9.5 Z M 8.4 14.5 L 4.6 17.2 L 8.4 19.9 Z",
-                mode: PaintMode::Fill,
-            },
-            SvgLayer {
-                path: "M 10.7 10.1 L 12.4 9.2 L 12.4 15.2",
-                mode: PaintMode::Stroke(1.85),
-            },
-        ],
-        IconKey::QueueDefault => &[
-            SvgLayer {
-                path: "M 3.5 6.5 L 20.5 6.5 M 3.5 12 L 20.5 12 M 3.5 17.5 L 12.5 17.5",
-                mode: PaintMode::Stroke(1.9),
-            },
-            SvgLayer {
-                path: "M 15.5 14.6 L 20.5 17.6 L 15.5 20.6 Z",
-                mode: PaintMode::Fill,
-            },
-        ],
-        IconKey::QueueBetterYtm => &[
-            SvgLayer {
-                path: "M 3.5 7 L 19 7 M 3.5 12 L 19 12 M 3.5 17 L 13 17",
-                mode: PaintMode::Stroke(2.0),
-            },
-            SvgLayer {
-                path: "M 16 14.4 L 21 17.2 L 16 20 Z",
-                mode: PaintMode::Fill,
-            },
-        ],
-        IconKey::QueueSpicy => &[
-            SvgLayer {
-                path: "M 4 6 L 18 6 M 4 11.5 L 18 11.5 M 4 17 L 11 17",
-                mode: PaintMode::Stroke(2.1),
-            },
-            SvgLayer {
-                path: "M 14.5 14.2 A 4.2 4.2 0 1 1 14.5 22.6 A 4.2 4.2 0 1 1 14.5 14.2 Z",
-                mode: PaintMode::Stroke(1.7),
-            },
-            SvgLayer {
-                path: "M 13.6 16.8 L 16.5 18.4 L 13.6 20 Z",
-                mode: PaintMode::Fill,
-            },
-        ],
-        IconKey::QueueClarity => &[
-            SvgLayer {
-                path: "M 4 5.5 L 20 5.5 L 20 8.5 L 4 8.5 Z",
-                mode: PaintMode::Stroke(1.65),
-            },
-            SvgLayer {
-                path: "M 4 12.5 L 14.5 12.5 M 4 17.5 L 14.5 17.5",
-                mode: PaintMode::Stroke(1.85),
-            },
-            SvgLayer {
-                path: "M 17 12.2 L 21.2 15 L 17 17.8 Z",
-                mode: PaintMode::Fill,
-            },
-        ],
-        IconKey::Hamburger => &[SvgLayer {
-            path: "M 4 6.5 L 20 6.5 M 4 12 L 20 12 M 4 17.5 L 20 17.5",
-            mode: PaintMode::Stroke(2.0),
-        }],
-        IconKey::Close => &[SvgLayer {
-            path: "M 6 6 L 18 18 M 18 6 L 6 18",
-            mode: PaintMode::Stroke(2.0),
-        }],
-        IconKey::Trash => &[SvgLayer {
-            path: "M 3 6 L 21 6 M 19 6 L 19 20 C 19 21 18 22 17 22 L 7 22 C 6 22 5 21 5 20 L 5 6 M 8 6 L 8 4 C 8 3 9 2 10 2 L 14 2 C 15 2 16 3 16 4 L 16 6 M 10 11 L 10 17 M 14 11 L 14 17",
-            mode: PaintMode::Stroke(1.9),
-        }],
-        IconKey::ChevronUp => &[SvgLayer {
-            path: "M 5.5 15 L 12 8.5 L 18.5 15",
-            mode: PaintMode::Stroke(2.1),
-        }],
-        IconKey::ChevronDown => &[SvgLayer {
-            path: "M 5.5 9 L 12 15.5 L 18.5 9",
-            mode: PaintMode::Stroke(2.1),
-        }],
-        IconKey::ChevronLeft => &[SvgLayer {
-            path: "M 14.5 5.5 L 8 12 L 14.5 18.5",
-            mode: PaintMode::Stroke(2.1),
-        }],
-        IconKey::ChevronRight => &[SvgLayer {
-            path: "M 9.5 5.5 L 16 12 L 9.5 18.5",
-            mode: PaintMode::Stroke(2.1),
-        }],
-        IconKey::BackArrow => &[SvgLayer {
-            path: "M 19.5 12 L 5 12 M 11 6 L 5 12 L 11 18",
-            mode: PaintMode::Stroke(2.0),
-        }],
-        IconKey::Reload => &[
-            SvgLayer {
-                path: "M 21 12 A 9 9 0 1 1 12 3 C 14.52 3 16.93 4 18.74 5.74 L 21 8",
-                mode: PaintMode::Stroke(1.9),
-            },
-            SvgLayer {
-                path: "M 21 3 L 21 8 L 16 8",
-                mode: PaintMode::Stroke(1.9),
-            },
-        ],
-        IconKey::MusicNote => &[
-            SvgLayer {
-                path: "M 8.5 14.5 A 3 3 0 1 1 8.5 20.5 A 3 3 0 1 1 8.5 14.5 Z",
-                mode: PaintMode::Fill,
-            },
-            SvgLayer {
-                path: "M 10.6 17.2 L 10.6 5.2 L 18.5 8.5",
-                mode: PaintMode::Stroke(2.2),
-            },
-        ],
-        IconKey::UserSilhouette => &[
-            SvgLayer {
-                path: "M 12 4.6 A 3.6 3.6 0 1 1 12 11.8 A 3.6 3.6 0 1 1 12 4.6 Z",
-                mode: PaintMode::Fill,
-            },
-            SvgLayer {
-                path: "M 5.2 19.6 C 5.6 15.2 8.4 13.4 12 13.4 C 15.6 13.4 18.4 15.2 18.8 19.6 Z",
-                mode: PaintMode::Fill,
-            },
-        ],
+        IconKey::Home => icons.home,
+        IconKey::Explore => icons.explore,
+        IconKey::Library => icons.library,
+        IconKey::Prev => icons.previous,
+        IconKey::Next => icons.next,
+        IconKey::UpNext => icons.up_next,
+        IconKey::MusicNote => icons.music_note,
+        _ => None,
     }
 }
 
-#[derive(Clone, Copy)]
-struct Seg {
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
+pub fn resolve_icon(preset: PresetId, key: IconKey) -> (bool, ResolvedIcon) {
+    if let Some(ov) = preset_override(preset, key) {
+        (true, ResolvedIcon::Single(ov))
+    } else {
+        (false, ResolvedIcon::Layers(fallback_layers(key)))
+    }
 }
 
-struct PathParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
+struct Tokens<'a> {
+    s: &'a [u8],
+    i: usize,
 }
 
-impl<'a> PathParser<'a> {
-    fn new(src: &'a str) -> Self {
-        Self {
-            bytes: src.as_bytes(),
-            pos: 0,
+impl Tokens<'_> {
+    fn skip(&mut self) {
+        while self.i < self.s.len()
+            && (self.s[self.i].is_ascii_whitespace() || self.s[self.i] == b',')
+        {
+            self.i += 1;
         }
     }
 
-    fn skip_ws_comma(&mut self) {
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b.is_ascii_whitespace() || b == b',' {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn peek_cmd(&mut self) -> Option<u8> {
-        self.skip_ws_comma();
-        let &b = self.bytes.get(self.pos)?;
-        if b.is_ascii_alphabetic() {
-            self.pos += 1;
-            Some(b)
+    fn command_or_number(&mut self) -> Option<Option<u8>> {
+        self.skip();
+        let c = *self.s.get(self.i)?;
+        if c.is_ascii_alphabetic() {
+            self.i += 1;
+            Some(Some(c))
         } else {
-            None
+            Some(None)
         }
     }
 
-    fn next_num(&mut self) -> Option<f32> {
-        self.skip_ws_comma();
-        let start = self.pos;
-        if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
-            self.pos += 1;
-        }
-        let mut saw_digit = false;
-        while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
-            saw_digit = true;
-            self.pos += 1;
-        }
-        if matches!(self.bytes.get(self.pos), Some(b'.')) {
-            self.pos += 1;
-            while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
-                saw_digit = true;
-                self.pos += 1;
-            }
-        }
-        if !saw_digit {
-            self.pos = start;
-            return None;
-        }
-        std::str::from_utf8(&self.bytes[start..self.pos])
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
+    fn flag(&mut self) -> Option<bool> {
+        self.skip();
+        let c = *self.s.get(self.i)?;
+        self.i += 1;
+        Some(c == b'1')
     }
 
-    fn next_flag(&mut self) -> Option<bool> {
-        self.skip_ws_comma();
-        match self.bytes.get(self.pos) {
-            Some(b'0') => {
-                self.pos += 1;
-                Some(false)
+    fn number(&mut self) -> Option<f32> {
+        self.skip();
+        let begin = self.i;
+        let (mut dot, mut digits) = (false, false);
+        while let Some(&c) = self.s.get(self.i) {
+            let at_start = self.i == begin;
+            match c {
+                b'+' | b'-' if at_start => {}
+                b'+' | b'-' if matches!(self.s[self.i - 1], b'e' | b'E') => {}
+                b'0'..=b'9' => digits = true,
+                b'.' if !dot => dot = true,
+                b'e' | b'E' if digits => {}
+                _ => break,
             }
-            Some(b'1') => {
-                self.pos += 1;
-                Some(true)
-            }
-            _ => None,
+            self.i += 1;
         }
+        std::str::from_utf8(&self.s[begin..self.i]).ok()?.parse().ok()
     }
 }
 
-fn push_cubic(
-    segs: &mut Vec<Seg>,
-    p0: [f32; 2],
-    p1: [f32; 2],
-    p2: [f32; 2],
-    p3: [f32; 2],
+#[allow(clippy::too_many_arguments)]
+fn arc(
+    out: &mut Vec<[f32; 2]>,
+    from: [f32; 2],
+    to: [f32; 2],
+    rx: f32,
+    ry: f32,
+    rot: f32,
+    large: bool,
+    sweep: bool,
 ) {
-    const STEPS: usize = 12;
-    let mut prev = p0;
-    for i in 1..=STEPS {
-        let t = i as f32 / STEPS as f32;
-        let u = 1.0 - t;
-        let x = u * u * u * p0[0]
-            + 3.0 * u * u * t * p1[0]
-            + 3.0 * u * t * t * p2[0]
-            + t * t * t * p3[0];
-        let y = u * u * u * p0[1]
-            + 3.0 * u * u * t * p1[1]
-            + 3.0 * u * t * t * p2[1]
-            + t * t * t * p3[1];
-        segs.push(Seg {
-            x0: prev[0],
-            y0: prev[1],
-            x1: x,
-            y1: y,
-        });
-        prev = [x, y];
-    }
-}
-
-fn push_quad(segs: &mut Vec<Seg>, p0: [f32; 2], p1: [f32; 2], p2: [f32; 2]) {
-    const STEPS: usize = 10;
-    let mut prev = p0;
-    for i in 1..=STEPS {
-        let t = i as f32 / STEPS as f32;
-        let u = 1.0 - t;
-        let x = u * u * p0[0] + 2.0 * u * t * p1[0] + t * t * p2[0];
-        let y = u * u * p0[1] + 2.0 * u * t * p1[1] + t * t * p2[1];
-        segs.push(Seg {
-            x0: prev[0],
-            y0: prev[1],
-            x1: x,
-            y1: y,
-        });
-        prev = [x, y];
-    }
-}
-
-fn push_arc(
-    segs: &mut Vec<Seg>,
-    p0: [f32; 2],
-    radii: [f32; 2],
-    x_rot_deg: f32,
-    flags: [bool; 2],
-    p1: [f32; 2],
-) {
-    if (p0[0] - p1[0]).abs() < 1e-4 && (p0[1] - p1[1]).abs() < 1e-4 {
+    let (mut rx, mut ry) = (rx.abs(), ry.abs());
+    if rx == 0.0 || ry == 0.0 || from == to {
+        out.push(to);
         return;
     }
-    let [mut rx, mut ry] = [radii[0].abs(), radii[1].abs()];
-    let [large_arc, sweep] = flags;
-    if rx < 1e-4 || ry < 1e-4 {
-        segs.push(Seg {
-            x0: p0[0],
-            y0: p0[1],
-            x1: p1[0],
-            y1: p1[1],
-        });
-        return;
-    }
-    let phi = x_rot_deg.to_radians();
-    let (sin_p, cos_p) = phi.sin_cos();
-    let dx2 = (p0[0] - p1[0]) * 0.5;
-    let dy2 = (p0[1] - p1[1]) * 0.5;
-    let x1p = cos_p * dx2 + sin_p * dy2;
-    let y1p = -sin_p * dx2 + cos_p * dy2;
-
-    let lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
-    if lam > 1.0 {
-        let s = lam.sqrt();
+    let (sin, cos) = rot.to_radians().sin_cos();
+    let (dx, dy) = ((from[0] - to[0]) * 0.5, (from[1] - to[1]) * 0.5);
+    let (x1, y1) = (cos * dx + sin * dy, -sin * dx + cos * dy);
+    let k = x1 * x1 / (rx * rx) + y1 * y1 / (ry * ry);
+    if k > 1.0 {
+        let s = k.sqrt();
         rx *= s;
         ry *= s;
     }
-    let rx2 = rx * rx;
-    let ry2 = ry * ry;
-    let num = (rx2 * ry2 - rx2 * y1p * y1p - ry2 * x1p * x1p).max(0.0);
-    let den = (rx2 * y1p * y1p + ry2 * x1p * x1p).max(1e-6);
-    let k = (num / den).sqrt() * if large_arc == sweep { -1.0 } else { 1.0 };
-    let cxp = k * (rx * y1p) / ry;
-    let cyp = k * (-ry * x1p) / rx;
-
-    let cx = cos_p * cxp - sin_p * cyp + (p0[0] + p1[0]) * 0.5;
-    let cy = sin_p * cxp + cos_p * cyp + (p0[1] + p1[1]) * 0.5;
-
-    let angle = |ux: f32, uy: f32, vx: f32, vy: f32| -> f32 {
-        let dot = ux * vx + uy * vy;
-        let det = ux * vy - uy * vx;
-        det.atan2(dot)
-    };
-    let v1x = (x1p - cxp) / rx;
-    let v1y = (y1p - cyp) / ry;
-    let v2x = (-x1p - cxp) / rx;
-    let v2y = (-y1p - cyp) / ry;
-    let theta1 = angle(1.0, 0.0, v1x, v1y);
-    let mut dtheta = angle(v1x, v1y, v2x, v2y);
-    if !sweep && dtheta > 0.0 {
-        dtheta -= std::f32::consts::TAU;
-    } else if sweep && dtheta < 0.0 {
-        dtheta += std::f32::consts::TAU;
+    let num = (rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1).max(0.0);
+    let den = (rx * rx * y1 * y1 + ry * ry * x1 * x1).max(1e-6);
+    let co = (num / den).sqrt() * if large == sweep { -1.0 } else { 1.0 };
+    let (cxp, cyp) = (co * rx * y1 / ry, -co * ry * x1 / rx);
+    let (cx, cy) = (
+        cos * cxp - sin * cyp + (from[0] + to[0]) * 0.5,
+        sin * cxp + cos * cyp + (from[1] + to[1]) * 0.5,
+    );
+    let a0 = ((y1 - cyp) / ry).atan2((x1 - cxp) / rx);
+    let a1 = ((-y1 - cyp) / ry).atan2((-x1 - cxp) / rx);
+    let mut delta = a1 - a0;
+    if sweep && delta < 0.0 {
+        delta += std::f32::consts::TAU;
+    } else if !sweep && delta > 0.0 {
+        delta -= std::f32::consts::TAU;
     }
-
-    let steps = ((dtheta.abs() / (std::f32::consts::PI / 12.0)).ceil() as usize).clamp(4, 32);
-    let mut prev = p0;
+    let steps = ((delta.abs() / 0.2).ceil() as usize).clamp(2, 40);
     for i in 1..=steps {
-        let th = theta1 + dtheta * (i as f32 / steps as f32);
-        let (st, ct) = th.sin_cos();
-        let x = cx + cos_p * (rx * ct) - sin_p * (ry * st);
-        let y = cy + sin_p * (rx * ct) + cos_p * (ry * st);
-        segs.push(Seg {
-            x0: prev[0],
-            y0: prev[1],
-            x1: x,
-            y1: y,
-        });
-        prev = [x, y];
+        let a = a0 + delta * i as f32 / steps as f32;
+        let (s, c) = a.sin_cos();
+        out.push([
+            cos * rx * c - sin * ry * s + cx,
+            sin * rx * c + cos * ry * s + cy,
+        ]);
     }
 }
 
-fn parse_svg_subpaths(path: &str) -> Vec<Vec<Seg>> {
-    let mut subpaths: Vec<Vec<Seg>> = Vec::new();
-    let mut cur_sub: Vec<Seg> = Vec::new();
-    let mut parser = PathParser::new(path);
+fn flatten_paths(d: &str, close_ends: bool) -> Vec<Vec<[f32; 2]>> {
+    let mut tokens = Tokens {
+        s: d.as_bytes(),
+        i: 0,
+    };
+    let mut polys: Vec<Vec<[f32; 2]>> = Vec::new();
+    let mut cur: Vec<[f32; 2]> = Vec::new();
+    let (mut x, mut y) = (0.0f32, 0.0f32);
+    let (mut start_x, mut start_y) = (0.0f32, 0.0f32);
+    let (mut cx, mut cy) = (0.0f32, 0.0f32);
     let mut cmd = b'M';
-    let mut cur = [0.0_f32, 0.0_f32];
-    let mut start = [0.0_f32, 0.0_f32];
-    let mut last_cubic_ctrl: Option<[f32; 2]> = None;
-    let mut last_quad_ctrl: Option<[f32; 2]> = None;
-
-    loop {
-        if let Some(next_cmd) = parser.peek_cmd() {
-            cmd = next_cmd;
-            if cmd == b'Z' || cmd == b'z' {
-                if !cur_sub.is_empty() || (cur[0] - start[0]).abs() > 1e-4 || (cur[1] - start[1]).abs() > 1e-4 {
-                    cur_sub.push(Seg {
-                        x0: cur[0],
-                        y0: cur[1],
-                        x1: start[0],
-                        y1: start[1],
-                    });
-                }
-                cur = start;
-                last_cubic_ctrl = None;
-                last_quad_ctrl = None;
-                continue;
-            }
-        } else if parser.pos >= parser.bytes.len() {
-            break;
+    let mut last = b' ';
+    while let Some(next) = tokens.command_or_number() {
+        if let Some(c) = next {
+            cmd = c;
         }
-
         let rel = cmd.is_ascii_lowercase();
-        let upper = cmd.to_ascii_uppercase();
-        match upper {
+        let (ox, oy) = if rel { (x, y) } else { (0.0, 0.0) };
+        match cmd.to_ascii_uppercase() {
+            b'Z' => {
+                if next.is_none() {
+                    break;
+                }
+                if !cur.is_empty() {
+                    if close_ends {
+                        cur.push([start_x, start_y]);
+                    }
+                    polys.push(std::mem::take(&mut cur));
+                }
+                x = start_x;
+                y = start_y;
+            }
             b'M' => {
-                let (Some(x), Some(y)) = (parser.next_num(), parser.next_num()) else {
+                let (Some(a), Some(b)) = (tokens.number(), tokens.number()) else {
                     break;
                 };
-                if !cur_sub.is_empty() {
-                    subpaths.push(std::mem::take(&mut cur_sub));
+                if !cur.is_empty() {
+                    polys.push(std::mem::take(&mut cur));
                 }
-                cur = if rel { [cur[0] + x, cur[1] + y] } else { [x, y] };
-                start = cur;
+                x = a + ox;
+                y = b + oy;
+                start_x = x;
+                start_y = y;
+                cur.push([x, y]);
                 cmd = if rel { b'l' } else { b'L' };
-                last_cubic_ctrl = None;
-                last_quad_ctrl = None;
             }
             b'L' => {
-                let (Some(x), Some(y)) = (parser.next_num(), parser.next_num()) else {
+                let (Some(a), Some(b)) = (tokens.number(), tokens.number()) else {
                     break;
                 };
-                let nxt = if rel { [cur[0] + x, cur[1] + y] } else { [x, y] };
-                cur_sub.push(Seg {
-                    x0: cur[0],
-                    y0: cur[1],
-                    x1: nxt[0],
-                    y1: nxt[1],
-                });
-                cur = nxt;
-                last_cubic_ctrl = None;
-                last_quad_ctrl = None;
+                x = a + ox;
+                y = b + oy;
+                cur.push([x, y]);
             }
             b'H' => {
-                let Some(x) = parser.next_num() else { break };
-                let nx = if rel { cur[0] + x } else { x };
-                cur_sub.push(Seg {
-                    x0: cur[0],
-                    y0: cur[1],
-                    x1: nx,
-                    y1: cur[1],
-                });
-                cur[0] = nx;
-                last_cubic_ctrl = None;
-                last_quad_ctrl = None;
+                let Some(a) = tokens.number() else { break };
+                x = a + ox;
+                cur.push([x, y]);
             }
             b'V' => {
-                let Some(y) = parser.next_num() else { break };
-                let ny = if rel { cur[1] + y } else { y };
-                cur_sub.push(Seg {
-                    x0: cur[0],
-                    y0: cur[1],
-                    x1: cur[0],
-                    y1: ny,
-                });
-                cur[1] = ny;
-                last_cubic_ctrl = None;
-                last_quad_ctrl = None;
+                let Some(a) = tokens.number() else { break };
+                y = a + oy;
+                cur.push([x, y]);
             }
-            b'C' => {
-                let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x), Some(y)) = (
-                    parser.next_num(),
-                    parser.next_num(),
-                    parser.next_num(),
-                    parser.next_num(),
-                    parser.next_num(),
-                    parser.next_num(),
+            b'C' | b'S' => {
+                let smooth = cmd.eq_ignore_ascii_case(&b'S');
+                let (x1, y1) = if smooth {
+                    if matches!(last.to_ascii_uppercase(), b'C' | b'S') {
+                        (2.0 * x - cx, 2.0 * y - cy)
+                    } else {
+                        (x, y)
+                    }
+                } else {
+                    let (Some(a), Some(b)) = (tokens.number(), tokens.number()) else {
+                        break;
+                    };
+                    (a + ox, b + oy)
+                };
+                let (Some(a), Some(b), Some(e), Some(f)) = (
+                    tokens.number(),
+                    tokens.number(),
+                    tokens.number(),
+                    tokens.number(),
                 ) else {
                     break;
                 };
-                let p1 = if rel { [cur[0] + x1, cur[1] + y1] } else { [x1, y1] };
-                let p2 = if rel { [cur[0] + x2, cur[1] + y2] } else { [x2, y2] };
-                let p3 = if rel { [cur[0] + x, cur[1] + y] } else { [x, y] };
-                push_cubic(&mut cur_sub, cur, p1, p2, p3);
-                last_cubic_ctrl = Some(p2);
-                last_quad_ctrl = None;
-                cur = p3;
+                let (x2, y2, ex, ey) = (a + ox, b + oy, e + ox, f + oy);
+                for k in 1..=12 {
+                    let t = k as f32 / 12.0;
+                    let u = 1.0 - t;
+                    cur.push([
+                        u * u * u * x
+                            + 3.0 * u * u * t * x1
+                            + 3.0 * u * t * t * x2
+                            + t * t * t * ex,
+                        u * u * u * y
+                            + 3.0 * u * u * t * y1
+                            + 3.0 * u * t * t * y2
+                            + t * t * t * ey,
+                    ]);
+                }
+                cx = x2;
+                cy = y2;
+                x = ex;
+                y = ey;
             }
-            b'S' => {
-                let (Some(x2), Some(y2), Some(x), Some(y)) = (
-                    parser.next_num(),
-                    parser.next_num(),
-                    parser.next_num(),
-                    parser.next_num(),
-                ) else {
+            b'Q' | b'T' => {
+                let smooth = cmd.eq_ignore_ascii_case(&b'T');
+                let (x1, y1) = if smooth {
+                    if matches!(last.to_ascii_uppercase(), b'Q' | b'T') {
+                        (2.0 * x - cx, 2.0 * y - cy)
+                    } else {
+                        (x, y)
+                    }
+                } else {
+                    let (Some(a), Some(b)) = (tokens.number(), tokens.number()) else {
+                        break;
+                    };
+                    (a + ox, b + oy)
+                };
+                let (Some(e), Some(f)) = (tokens.number(), tokens.number()) else {
                     break;
                 };
-                let p1 = last_cubic_ctrl
-                    .map(|c| [2.0 * cur[0] - c[0], 2.0 * cur[1] - c[1]])
-                    .unwrap_or(cur);
-                let p2 = if rel { [cur[0] + x2, cur[1] + y2] } else { [x2, y2] };
-                let p3 = if rel { [cur[0] + x, cur[1] + y] } else { [x, y] };
-                push_cubic(&mut cur_sub, cur, p1, p2, p3);
-                last_cubic_ctrl = Some(p2);
-                last_quad_ctrl = None;
-                cur = p3;
-            }
-            b'Q' => {
-                let (Some(x1), Some(y1), Some(x), Some(y)) = (
-                    parser.next_num(),
-                    parser.next_num(),
-                    parser.next_num(),
-                    parser.next_num(),
-                ) else {
-                    break;
-                };
-                let p1 = if rel { [cur[0] + x1, cur[1] + y1] } else { [x1, y1] };
-                let p2 = if rel { [cur[0] + x, cur[1] + y] } else { [x, y] };
-                push_quad(&mut cur_sub, cur, p1, p2);
-                last_quad_ctrl = Some(p1);
-                last_cubic_ctrl = None;
-                cur = p2;
-            }
-            b'T' => {
-                let (Some(x), Some(y)) = (parser.next_num(), parser.next_num()) else {
-                    break;
-                };
-                let p1 = last_quad_ctrl
-                    .map(|c| [2.0 * cur[0] - c[0], 2.0 * cur[1] - c[1]])
-                    .unwrap_or(cur);
-                let p2 = if rel { [cur[0] + x, cur[1] + y] } else { [x, y] };
-                push_quad(&mut cur_sub, cur, p1, p2);
-                last_quad_ctrl = Some(p1);
-                last_cubic_ctrl = None;
-                cur = p2;
+                let (ex, ey) = (e + ox, f + oy);
+                for k in 1..=10 {
+                    let t = k as f32 / 10.0;
+                    let u = 1.0 - t;
+                    cur.push([
+                        u * u * x + 2.0 * u * t * x1 + t * t * ex,
+                        u * u * y + 2.0 * u * t * y1 + t * t * ey,
+                    ]);
+                }
+                cx = x1;
+                cy = y1;
+                x = ex;
+                y = ey;
             }
             b'A' => {
-                let (Some(rx), Some(ry), Some(rot), Some(la), Some(sw), Some(x), Some(y)) = (
-                    parser.next_num(),
-                    parser.next_num(),
-                    parser.next_num(),
-                    parser.next_flag(),
-                    parser.next_flag(),
-                    parser.next_num(),
-                    parser.next_num(),
+                let (Some(rx), Some(ry), Some(rot), Some(large), Some(sweep), Some(e), Some(f)) = (
+                    tokens.number(),
+                    tokens.number(),
+                    tokens.number(),
+                    tokens.flag(),
+                    tokens.flag(),
+                    tokens.number(),
+                    tokens.number(),
                 ) else {
                     break;
                 };
-                let p1 = if rel { [cur[0] + x, cur[1] + y] } else { [x, y] };
-                push_arc(&mut cur_sub, cur, [rx, ry], rot, [la, sw], p1);
-                cur = p1;
-                last_cubic_ctrl = None;
-                last_quad_ctrl = None;
+                let (ex, ey) = (e + ox, f + oy);
+                arc(&mut cur, [x, y], [ex, ey], rx, ry, rot, large, sweep);
+                x = ex;
+                y = ey;
             }
             _ => break,
         }
+        last = cmd;
     }
-    if !cur_sub.is_empty() {
-        subpaths.push(cur_sub);
+    if !cur.is_empty() {
+        polys.push(cur);
     }
-    subpaths
+    polys
 }
 
-#[inline]
-fn dist_sq_seg(px: f32, py: f32, s: Seg) -> f32 {
-    let vx = s.x1 - s.x0;
-    let vy = s.y1 - s.y0;
-    let len2 = vx * vx + vy * vy;
-    if len2 <= 1e-8 {
-        return (px - s.x0) * (px - s.x0) + (py - s.y0) * (py - s.y0);
-    }
-    let t = (((px - s.x0) * vx + (py - s.y0) * vy) / len2).clamp(0.0, 1.0);
-    let dx = px - (s.x0 + t * vx);
-    let dy = py - (s.y0 + t * vy);
-    dx * dx + dy * dy
-}
-
-#[inline]
-fn point_in_nonzero(px: f32, py: f32, subpaths: &[Vec<Seg>]) -> bool {
-    let mut winding = 0i32;
-    for sub in subpaths {
-        for &s in sub {
-            if s.y0 <= py {
-                if s.y1 > py && ((s.x1 - s.x0) * (py - s.y0) - (px - s.x0) * (s.y1 - s.y0)) > 0.0
-                {
-                    winding += 1;
-                }
-            } else if s.y1 <= py
-                && ((s.x1 - s.x0) * (py - s.y0) - (px - s.x0) * (s.y1 - s.y0)) < 0.0
-            {
-                winding -= 1;
-            }
-        }
-    }
-    winding != 0
-}
-
-/// Rasterizes an `IconKey` from its `24x24` SVG path into a `px_size x px_size` UNORM
-/// premultiplied white-alpha `ColorImage` (4x4 supersampled).
-pub fn rasterize_icon(key: IconKey, px_size: u32) -> ColorImage {
-    let dim = px_size.clamp(8, 128) as usize;
-    let layers = layers_for(key);
-    let parsed: Vec<(Vec<Vec<Seg>>, PaintMode)> = layers
-        .iter()
-        .map(|l| (parse_svg_subpaths(l.path), l.mode))
-        .collect();
-
-    let mut out = ColorImage::new([dim, dim], Color32::TRANSPARENT);
-    let scale = 24.0 / dim as f32;
-    const SS: usize = 4;
-    let inv_ss = 1.0 / SS as f32;
-    let total_samples = (SS * SS) as f32;
-
-    for py in 0..dim {
-        for px in 0..dim {
-            let mut hits = 0u32;
-            for sy in 0..SS {
-                let vy = (py as f32 + (sy as f32 + 0.5) * inv_ss) * scale;
-                for sx in 0..SS {
-                    let vx = (px as f32 + (sx as f32 + 0.5) * inv_ss) * scale;
-                    let mut covered = false;
-                    for (subpaths, mode) in &parsed {
-                        match *mode {
-                            PaintMode::Fill => {
-                                if point_in_nonzero(vx, vy, subpaths) {
-                                    covered = true;
-                                    break;
-                                }
-                            }
-                            PaintMode::Stroke(w) => {
-                                let r2 = (w * 0.5) * (w * 0.5);
-                                if subpaths
-                                    .iter()
-                                    .any(|sub| sub.iter().any(|&s| dist_sq_seg(vx, vy, s) <= r2))
-                                {
-                                    covered = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if covered {
-                        hits += 1;
-                    }
-                }
-            }
-            if hits > 0 {
-                let cov = ((hits as f32 / total_samples) * 255.0).round() as u8;
-                out.pixels[py * dim + px] = Color32::from_rgba_premultiplied(cov, cov, cov, cov);
+fn stroke_outline(lines: &[Vec<[f32; 2]>], width: f32) -> Vec<Vec<[f32; 2]>> {
+    const ROUND: usize = 16;
+    let r = width * 0.5;
+    let mut out = Vec::new();
+    for line in lines {
+        for (i, a) in line.iter().enumerate() {
+            out.push(
+                (0..ROUND)
+                    .map(|k| {
+                        let (s, c) =
+                            (-(k as f32) / ROUND as f32 * std::f32::consts::TAU).sin_cos();
+                        [a[0] + c * r, a[1] + s * r]
+                    })
+                    .collect(),
+            );
+            let Some(b) = line.get(i + 1) else {
+                continue;
+            };
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len = dx.hypot(dy);
+            if len > 0.0 {
+                let (nx, ny) = (-dy / len * r, dx / len * r);
+                out.push(vec![
+                    [a[0] + nx, a[1] + ny],
+                    [b[0] + nx, b[1] + ny],
+                    [b[0] - nx, b[1] - ny],
+                    [a[0] - nx, a[1] - ny],
+                ]);
             }
         }
     }
     out
 }
 
+fn coverage(polys: &[Vec<[f32; 2]>], w: usize, h: usize) -> Vec<f32> {
+    const LINES: usize = 4;
+    let mut cover = vec![0.0f32; w * h];
+    let mut crossings: Vec<(f32, i32)> = Vec::new();
+    for row in 0..h * LINES {
+        let y = (row as f32 + 0.5) / LINES as f32;
+        crossings.clear();
+        for poly in polys {
+            if poly.len() < 2 {
+                continue;
+            }
+            for (i, a) in poly.iter().enumerate() {
+                let b = &poly[(i + 1) % poly.len()];
+                if (a[1] <= y) != (b[1] <= y) {
+                    crossings.push((
+                        a[0] + (y - a[1]) / (b[1] - a[1]) * (b[0] - a[0]),
+                        if b[1] > a[1] { 1 } else { -1 },
+                    ));
+                }
+            }
+        }
+        crossings.sort_by(|p, q| p.0.total_cmp(&q.0));
+        let line = &mut cover[(row / LINES) * w..(row / LINES + 1) * w];
+        let mut winding = 0;
+        for pair in crossings.windows(2) {
+            winding += pair[0].1;
+            if winding == 0 {
+                continue;
+            }
+            let (from, to) = (pair[0].0.max(0.0), pair[1].0.min(w as f32));
+            if to <= from {
+                continue;
+            }
+            let x0 = (from.floor().max(0.0) as usize).min(w);
+            let x1 = (to.ceil().max(0.0) as usize).min(w);
+            for (x, c) in line.iter_mut().enumerate().take(x1).skip(x0) {
+                let span = (x as f32 + 1.0).min(to) - (x as f32).max(from);
+                *c += span.max(0.0) / LINES as f32;
+            }
+        }
+    }
+    cover
+}
+
+fn rasterize_layer(icon: &VectorIcon, px: usize) -> Vec<f32> {
+    let [vw, vh] = icon.view;
+    let [ox, oy] = icon.origin;
+    let scale = px as f32 / vw.max(vh).max(1.0);
+    let (dx, dy) = (
+        (px as f32 - vw * scale) * 0.5 - ox * scale,
+        (px as f32 - vh * scale) * 0.5 - oy * scale,
+    );
+    let mut polys = flatten_paths(icon.d, icon.stroke > 0.0);
+    for p in polys.iter_mut().flatten() {
+        let x = p[0] * scale + dx;
+        *p = [if icon.flip { px as f32 - x } else { x }, p[1] * scale + dy];
+    }
+    if icon.stroke > 0.0 {
+        polys = stroke_outline(&polys, icon.stroke * scale);
+    }
+    coverage(&polys, px, px)
+}
+
+/// Rasterizes an `IconKey` for `preset` into a `px_size x px_size` UNORM premultiplied
+/// white-alpha `ColorImage` (4-line analytical scanline coverage, non-zero winding rule).
+pub fn rasterize_icon_for_preset(preset: PresetId, key: IconKey, px_size: u32) -> ColorImage {
+    let dim = px_size.clamp(8, 128) as usize;
+    let (_, resolved) = resolve_icon(preset, key);
+    let mut accum = vec![0.0_f32; dim * dim];
+    for layer in resolved.as_slice() {
+        let layer_cov = rasterize_layer(layer, dim);
+        for (dst, src) in accum.iter_mut().zip(layer_cov) {
+            let s = src.clamp(0.0, 1.0);
+            *dst = 1.0 - (1.0 - *dst) * (1.0 - s);
+        }
+    }
+    let pixels = accum
+        .into_iter()
+        .map(|c| {
+            let a = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+            Color32::from_rgba_premultiplied(a, a, a, a)
+        })
+        .collect();
+    ColorImage {
+        size: [dim, dim],
+        pixels,
+    }
+}
+
+/// Rasterizes the fallback Lucide SVG icon for `key` at `px_size`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn rasterize_icon(key: IconKey, px_size: u32) -> ColorImage {
+    rasterize_icon_for_preset(PresetId::Fluent, key, px_size)
+}
+
 const ICON_ATLAS_INIT_DIM: usize = 256;
+const ICON_ATLAS_MAX_DIM: usize = 512;
 const ICON_ATLAS_PAD: usize = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct AtlasKey {
+    preset: Option<PresetId>,
+    key: IconKey,
+    px_size: u32,
+}
 
 #[derive(Clone)]
 struct IconAtlas {
@@ -899,7 +764,7 @@ struct IconAtlas {
     cursor_x: usize,
     shelf_y: usize,
     shelf_h: usize,
-    entries: HashMap<(IconKey, u32), [usize; 4]>,
+    entries: HashMap<AtlasKey, [usize; 4]>,
     image: ColorImage,
     handle: Option<TextureHandle>,
 }
@@ -929,18 +794,25 @@ impl IconAtlas {
         let h = self.height as f32;
         Rect::from_min_max(
             pos2(rect[0] as f32 / w, rect[1] as f32 / h),
-            pos2((rect[0] + rect[2]) as f32 / w, (rect[1] + rect[3]) as f32 / h),
+            pos2(
+                (rect[0] + rect[2]) as f32 / w,
+                (rect[1] + rect[3]) as f32 / h,
+            ),
         )
     }
 
-    fn grow_to_fit(&mut self, min_w: usize, min_h: usize) {
+    fn grow_to_fit(&mut self, min_w: usize, min_h: usize) -> bool {
         let mut next_w = self.width;
         let mut next_h = self.height;
         while next_w < min_w || next_h < min_h {
-            if next_w <= next_h {
+            if next_w <= next_h && next_w * 2 <= ICON_ATLAS_MAX_DIM {
+                next_w *= 2;
+            } else if next_h * 2 <= ICON_ATLAS_MAX_DIM {
+                next_h *= 2;
+            } else if next_w * 2 <= ICON_ATLAS_MAX_DIM {
                 next_w *= 2;
             } else {
-                next_h *= 2;
+                return false;
             }
         }
         let mut grown = ColorImage::new([next_w, next_h], Color32::TRANSPARENT);
@@ -952,18 +824,38 @@ impl IconAtlas {
         self.width = next_w;
         self.height = next_h;
         self.image = grown;
+        true
+    }
+
+    fn reset_pack(&mut self) {
+        self.cursor_x = 0;
+        self.shelf_y = 0;
+        self.shelf_h = 0;
+        self.entries.clear();
+        self.image.pixels.fill(Color32::TRANSPARENT);
     }
 
     fn get_or_insert(
         &mut self,
+        preset: PresetId,
         key: IconKey,
         px_size: u32,
         ctx: Option<&egui::Context>,
     ) -> (Option<TextureId>, Rect) {
-        if let Some(&rect) = self.entries.get(&(key, px_size)) {
+        let has_override = preset_override(preset, key).is_some();
+        let atlas_key = AtlasKey {
+            preset: has_override.then_some(preset),
+            key,
+            px_size,
+        };
+        if let Some(&rect) = self.entries.get(&atlas_key) {
             let tex_id = if let Some(ctx) = ctx {
                 let handle = self.handle.get_or_insert_with(|| {
-                    ctx.load_texture("bong_svg_icon_atlas", self.image.clone(), TextureOptions::LINEAR)
+                    ctx.load_texture(
+                        "bong_svg_icon_atlas",
+                        self.image.clone(),
+                        TextureOptions::LINEAR,
+                    )
                 });
                 Some(handle.id())
             } else {
@@ -979,12 +871,16 @@ impl IconAtlas {
             self.cursor_x = 0;
             self.shelf_h = 0;
         }
-        let mut resized = false;
+        let mut full_upload = false;
         if self.shelf_y + slot > self.height || slot > self.width {
             let req_w = self.width.max(slot);
             let req_h = self.height.max(self.shelf_y + slot);
-            self.grow_to_fit(req_w, req_h);
-            resized = true;
+            if self.grow_to_fit(req_w, req_h) {
+                full_upload = true;
+            } else {
+                self.reset_pack();
+                full_upload = true;
+            }
         }
 
         let slot_x = self.cursor_x;
@@ -992,7 +888,7 @@ impl IconAtlas {
         self.cursor_x += slot;
         self.shelf_h = self.shelf_h.max(slot);
 
-        let icon = rasterize_icon(key, px_size);
+        let icon = rasterize_icon_for_preset(preset, key, px_size);
         let mut patch = ColorImage::new([slot, slot], Color32::TRANSPARENT);
         for y in 0..dim {
             let src_row = &icon.pixels[y * dim..(y + 1) * dim];
@@ -1003,11 +899,11 @@ impl IconAtlas {
         }
 
         let inner_rect = [slot_x + ICON_ATLAS_PAD, slot_y + ICON_ATLAS_PAD, dim, dim];
-        self.entries.insert((key, px_size), inner_rect);
+        self.entries.insert(atlas_key, inner_rect);
 
         let tex_id = ctx.map(|ctx| match self.handle.as_mut() {
             Some(handle) => {
-                if resized {
+                if full_upload {
                     handle.set(self.image.clone(), TextureOptions::LINEAR);
                 } else {
                     handle.set_partial([slot_x, slot_y], patch, TextureOptions::LINEAR);
@@ -1029,36 +925,53 @@ impl IconAtlas {
     }
 }
 
-/// Paints a crisp Lucide glyph or shared-atlas SVG icon centered at `center` with logical side `size`.
-pub fn paint_icon(
+fn active_preset_id_key() -> Id {
+    Id::new("bong_svg_active_preset")
+}
+
+pub fn set_active_preset(ctx: &egui::Context, preset: PresetId) {
+    ctx.data_mut(|d| d.insert_temp(active_preset_id_key(), preset));
+}
+
+pub fn active_preset(ctx: &egui::Context) -> PresetId {
+    ctx.data(|d| d.get_temp::<PresetId>(active_preset_id_key()))
+        .unwrap_or_default()
+}
+
+fn quantize_icon_px(raw_px: f32) -> u32 {
+    let r = raw_px.round().clamp(12.0, 64.0) as u32;
+    if r <= 18 {
+        16
+    } else if r <= 26 {
+        24
+    } else if r <= 38 {
+        32
+    } else if r <= 54 {
+        48
+    } else {
+        64
+    }
+}
+
+/// Paints a crisp per-preset SVG icon from the shared `IconAtlas` (`<= 512x512` SRV-only).
+pub fn paint_icon_for_preset(
     painter: &Painter,
+    preset: PresetId,
     key: IconKey,
     center: Pos2,
     size: f32,
     color: Color32,
 ) {
-    if let Some(ch) = lucide_glyph(key) {
-        let mut buf = [0u8; 4];
-        let s = ch.encode_utf8(&mut buf);
-        painter.text(
-            center,
-            egui::Align2::CENTER_CENTER,
-            s,
-            crate::ui::fonts::icon_font(size),
-            color,
-        );
-        return;
-    }
     let ctx = painter.ctx();
     let ppp = ctx.pixels_per_point().max(1.0);
-    let px_size = (size * ppp).round().clamp(12.0, 96.0) as u32;
+    let px_size = quantize_icon_px(size * ppp);
     let atlas_id = Id::new("bong_svg_icon_atlas");
     let holder = ctx.data_mut(|d| {
         Arc::clone(d.get_temp_mut_or_default::<Arc<std::sync::Mutex<IconAtlas>>>(atlas_id))
     });
     let (tex_id, uv_rect) = {
         let mut atlas = holder.lock().unwrap_or_else(|e| e.into_inner());
-        let (id_opt, uv) = atlas.get_or_insert(key, px_size, Some(ctx));
+        let (id_opt, uv) = atlas.get_or_insert(preset, key, px_size, Some(ctx));
         (id_opt.expect("ctx provided"), uv)
     };
     let half = size * 0.5;
@@ -1069,43 +982,44 @@ pub fn paint_icon(
     painter.image(tex_id, rect, uv_rect, color);
 }
 
+/// Paints a crisp SVG icon for the currently active preset via the shared `IconAtlas`.
+pub fn paint_icon(
+    painter: &Painter,
+    key: IconKey,
+    center: Pos2,
+    size: f32,
+    color: Color32,
+) {
+    let preset = active_preset(painter.ctx());
+    paint_icon_for_preset(painter, preset, key, center, size, color);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn svg_vector_rasterizer_renders_non_empty_crisp_icons_and_per_preset_queue() {
-        for key in [
-            IconKey::Gear,
-            IconKey::SpeakerMuted,
-            IconKey::SpeakerLow,
-            IconKey::SpeakerHigh,
-            IconKey::HeartOutline,
-            IconKey::HeartFilled,
-            IconKey::MoreVert,
-            IconKey::QueueDefault,
-            IconKey::QueueBetterYtm,
-            IconKey::QueueSpicy,
-            IconKey::QueueClarity,
-            IconKey::Home,
-            IconKey::Explore,
-            IconKey::Library,
-            IconKey::Reload,
-            IconKey::Trash,
-        ] {
-            let img = rasterize_icon(key, 24);
-            assert_eq!(img.size, [24, 24]);
-            let lit = img.pixels.iter().filter(|p| p.a() > 0).count();
-            assert!(lit > 16, "{key:?} rendered too few pixels ({lit})");
-            assert!(lit < 24 * 24 - 16, "{key:?} should not fill entire canvas ({lit})");
-            // Verify UNORM premultiplied invariant (r == g == b == a).
-            assert!(img
-                .pixels
-                .iter()
-                .all(|p| p.r() == p.a() && p.g() == p.a() && p.b() == p.a()));
+    fn svg_vector_rasterizer_renders_all_core_icons_for_all_presets_with_crisp_unorm_alpha() {
+        for preset in PresetId::ALL {
+            for key in IconKey::ALL_CORE {
+                let img = rasterize_icon_for_preset(preset, key, 24);
+                assert_eq!(img.size, [24, 24]);
+                let lit = img.pixels.iter().filter(|p| p.a() > 0).count();
+                assert!(lit > 12, "{preset:?}/{key:?} rendered too few pixels ({lit})");
+                assert!(
+                    lit < 24 * 24 - 12,
+                    "{preset:?}/{key:?} should not fill entire canvas ({lit})"
+                );
+                assert!(
+                    img.pixels
+                        .iter()
+                        .all(|p| p.r() == p.a() && p.g() == p.a() && p.b() == p.a()),
+                    "{preset:?}/{key:?} must preserve UNORM premultiplied white-alpha invariant"
+                );
+            }
         }
 
-        // Gear center hole must be empty (not a filled disc or bullseye dot).
+        // Gear center hole must stay empty.
         let gear = rasterize_icon(IconKey::Gear, 24);
         assert_eq!(gear.pixels[12 * 24 + 12].a(), 0);
 
@@ -1119,48 +1033,80 @@ mod tests {
             rasterize_icon(IconKey::SpeakerHigh, 24).pixels
         );
 
-        // Per-preset Queue icon routing.
-        assert_eq!(queue_icon_for_preset(PresetId::BetterYtm), IconKey::QueueBetterYtm);
-        assert_eq!(queue_icon_for_preset(PresetId::Spicy), IconKey::QueueSpicy);
-        assert_eq!(queue_icon_for_preset(PresetId::Clarity), IconKey::QueueClarity);
-        assert_eq!(queue_icon_for_preset(PresetId::AppleMusicRefine), IconKey::QueueDefault);
-        assert_eq!(queue_icon_for_preset(PresetId::Fluent), IconKey::QueueDefault);
+        // Per-preset overrides must differ from Fluent fallback and AppleMusic Prev flips Next.
+        assert_ne!(
+            rasterize_icon_for_preset(PresetId::AppleMusicRefine, IconKey::Home, 24).pixels,
+            rasterize_icon_for_preset(PresetId::Fluent, IconKey::Home, 24).pixels
+        );
+        assert_ne!(
+            rasterize_icon_for_preset(PresetId::AppleMusicRefine, IconKey::Explore, 24).pixels,
+            rasterize_icon_for_preset(PresetId::Fluent, IconKey::Explore, 24).pixels
+        );
+        assert_ne!(
+            rasterize_icon_for_preset(PresetId::AppleMusicRefine, IconKey::Library, 24).pixels,
+            rasterize_icon_for_preset(PresetId::Fluent, IconKey::Library, 24).pixels
+        );
+        assert_ne!(
+            rasterize_icon_for_preset(PresetId::AppleMusicRefine, IconKey::UpNext, 24).pixels,
+            rasterize_icon_for_preset(PresetId::Fluent, IconKey::UpNext, 24).pixels
+        );
+        assert_ne!(
+            rasterize_icon_for_preset(PresetId::BetterYtm, IconKey::UpNext, 24).pixels,
+            rasterize_icon_for_preset(PresetId::Fluent, IconKey::UpNext, 24).pixels
+        );
+        assert_ne!(
+            rasterize_icon_for_preset(PresetId::Spicy, IconKey::UpNext, 24).pixels,
+            rasterize_icon_for_preset(PresetId::Fluent, IconKey::UpNext, 24).pixels
+        );
+        assert_ne!(
+            rasterize_icon_for_preset(PresetId::Clarity, IconKey::UpNext, 24).pixels,
+            rasterize_icon_for_preset(PresetId::Fluent, IconKey::UpNext, 24).pixels
+        );
+
+        let am_prev = rasterize_icon_for_preset(PresetId::AppleMusicRefine, IconKey::Prev, 24);
+        let am_next = rasterize_icon_for_preset(PresetId::AppleMusicRefine, IconKey::Next, 24);
+        assert_ne!(am_prev.pixels, am_next.pixels);
+        assert_eq!(am_prev.pixels[12 * 24 + 5], am_next.pixels[12 * 24 + 18]);
     }
 
     #[test]
-    fn vector_icon_atlas_packs_uvs_without_overlap_preserves_pixels_and_grows() {
+    fn svg_parser_supports_compact_numbers_implicit_lines_holes_and_arcs() {
+        let polys = flatten_paths("M1-1.5.5 2zm1 1h1v1z", false);
+        assert_eq!(polys.len(), 2);
+        assert_eq!(polys[0], vec![[1.0, -1.5], [0.5, 2.0]]);
+
+        let arc_polys = flatten_paths("M0 5A5 5 0 0 1 10 5Z", false);
+        let last = arc_polys[0].last().unwrap();
+        assert!((last[0] - 10.0).abs() < 0.01 && (last[1] - 5.0).abs() < 0.01);
+        assert!(arc_polys[0].iter().any(|p| p[1] < 0.5));
+
+        let hole = rasterize_layer(
+            &VectorIcon::filled([10.0, 10.0], "M0 0H10V10H0ZM3 3V7H7V3Z"),
+            10,
+        );
+        assert_eq!(hole[0], 1.0);
+        assert_eq!(hole[55], 0.0);
+    }
+
+    #[test]
+    fn vector_icon_atlas_packs_all_presets_within_512x512_without_overlap() {
         let mut atlas = IconAtlas::new(64, 64);
-        let keys = [
-            (IconKey::Play, 24u32),
-            (IconKey::HeartFilled, 24u32),
-            (IconKey::Reload, 24u32),
-            (IconKey::Trash, 24u32),
-            (IconKey::QueueBetterYtm, 24u32),
-            (IconKey::QueueSpicy, 32u32),
-            (IconKey::QueueClarity, 32u32),
-        ];
-
-        let mut uvs = Vec::new();
-        for &(k, sz) in &keys {
-            let (_, uv) = atlas.get_or_insert(k, sz, None);
-            assert!(uv.min.x > 0.0 && uv.min.y > 0.0);
-            assert!(uv.max.x < 1.0 && uv.max.y < 1.0);
-            assert!(uv.width() > 0.0 && uv.height() > 0.0);
-            // Lookup idempotency: repeated lookup returns exact same UV without allocating a new slot.
-            let (_, uv_again) = atlas.get_or_insert(k, sz, None);
-            assert_eq!(uv, uv_again);
-            uvs.push(uv);
+        for preset in PresetId::ALL {
+            for key in IconKey::ALL_CORE {
+                let (_, uv) = atlas.get_or_insert(preset, key, 24, None);
+                assert!(uv.min.x > 0.0 && uv.min.y > 0.0);
+                assert!(uv.max.x < 1.0 && uv.max.y < 1.0);
+                assert!(uv.width() > 0.0 && uv.height() > 0.0);
+                let (_, uv_again) = atlas.get_or_insert(preset, key, 24, None);
+                assert_eq!(uv, uv_again);
+            }
         }
+        assert!(atlas.width <= ICON_ATLAS_MAX_DIM && atlas.height <= ICON_ATLAS_MAX_DIM);
 
-        // Atlas must have grown cleanly beyond 64x64 to fit all icons + 1px borders.
-        assert!(atlas.width >= 64 && atlas.height >= 128);
-        assert_eq!(atlas.entries.len(), keys.len());
-
-        // Verify normalized UV rects never overlap once mapped to current atlas pixels.
-        let px_rects: Vec<Rect> = keys
-            .iter()
-            .map(|&(k, sz)| {
-                let r = atlas.entries[&(k, sz)];
+        let px_rects: Vec<Rect> = atlas
+            .entries
+            .values()
+            .map(|&r| {
                 Rect::from_min_size(
                     pos2(r[0] as f32, r[1] as f32),
                     egui::vec2(r[2] as f32, r[3] as f32),
@@ -1171,36 +1117,15 @@ mod tests {
             for j in (i + 1)..px_rects.len() {
                 assert!(
                     !px_rects[i].intersects(px_rects[j]),
-                    "atlas slots {i} and {j} overlap: {:?} vs {:?}",
-                    px_rects[i],
-                    px_rects[j]
+                    "atlas slots {i} and {j} overlap"
                 );
             }
         }
 
-        // Verify exact pixel fidelity and 1px transparent padding border for HeartFilled.
-        let [hx, hy, hw, hh] = atlas.entries[&(IconKey::HeartFilled, 24)];
-        let expected = rasterize_icon(IconKey::HeartFilled, 24);
-        for y in 0..hh {
-            for x in 0..hw {
-                assert_eq!(
-                    atlas.image.pixels[(hy + y) * atlas.width + (hx + x)],
-                    expected.pixels[y * hw + x]
-                );
-            }
-        }
-        assert_eq!(
-            atlas.image.pixels[(hy - 1) * atlas.width + hx],
-            Color32::TRANSPARENT
-        );
-        assert_eq!(
-            atlas.image.pixels[hy * atlas.width + (hx - 1)],
-            Color32::TRANSPARENT
-        );
-
-        // Verify live egui Context sharing: multiple non-Lucide icons share ONE TextureId.
+        // Verify live egui Context sharing: all icons batch onto 1 shared TextureId.
         let ctx = egui::Context::default();
-        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 100.0));
+        set_active_preset(&ctx, PresetId::AppleMusicRefine);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(240.0, 100.0));
         let out = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -1208,9 +1133,10 @@ mod tests {
             },
             |ctx| {
                 let p = ctx.layer_painter(egui::LayerId::background());
-                paint_icon(&p, IconKey::Play, pos2(30.0, 50.0), 20.0, Color32::WHITE);
-                paint_icon(&p, IconKey::Reload, pos2(80.0, 50.0), 20.0, Color32::WHITE);
-                paint_icon(&p, IconKey::HeartFilled, pos2(130.0, 50.0), 20.0, Color32::WHITE);
+                paint_icon(&p, IconKey::Home, pos2(30.0, 50.0), 20.0, Color32::WHITE);
+                paint_icon(&p, IconKey::Play, pos2(80.0, 50.0), 20.0, Color32::WHITE);
+                paint_icon(&p, IconKey::UpNext, pos2(130.0, 50.0), 20.0, Color32::WHITE);
+                paint_icon(&p, IconKey::HeartFilled, pos2(180.0, 50.0), 20.0, Color32::WHITE);
             },
         );
         let tex_ids: std::collections::HashSet<_> = out

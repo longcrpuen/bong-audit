@@ -1322,7 +1322,7 @@ fn render_nav_item_row(
     };
     // inner_margin.left == 12.0, collapsed row_w == 40.0 -> row_rect.left() + 20.0 == 32.0 == rail_rect.center().x!
     let icon_center = pos2(row_rect.left() + 20.0 + slide_x, row_rect.center().y);
-    draw_nav_icon(ui.painter(), dest, icon_center, fg);
+    draw_nav_icon(ui.painter(), theme.classic.id, dest, icon_center, fg);
 
     if label_alpha > 0.02 {
         let text_color = fg.gamma_multiply(label_alpha);
@@ -1354,6 +1354,7 @@ fn render_nav_item_row(
 
 fn draw_nav_icon(
     painter: &egui::Painter,
+    preset: crate::ui::classic::preset::PresetId,
     dest: NavDestination,
     c: Pos2,
     fg: Color32,
@@ -1366,7 +1367,7 @@ fn draw_nav_icon(
         NavDestination::Settings => IconKey::Gear,
         NavDestination::Artist => IconKey::Artist,
     };
-    vector::paint_icon(painter, key, c, 20.0, fg);
+    vector::paint_icon_for_preset(painter, preset, key, c, 20.0, fg);
 }
 
 pub fn top_fade_alpha(page_scrolled: f32) -> f32 {
@@ -2393,7 +2394,7 @@ mod tests {
                 .iter()
                 .filter(|cs| match &cs.shape {
                     egui::Shape::Rect(r) => r.rect.top() <= 1.0 && r.rect.width() > 500.0,
-                    egui::Shape::Mesh(m) => {
+                    egui::Shape::Mesh(m) if m.vertices.len() >= 18 => {
                         m.vertices.first().is_some_and(|v| v.pos.y <= 20.0 && v.pos.x >= 200.0)
                     }
                     _ => false,

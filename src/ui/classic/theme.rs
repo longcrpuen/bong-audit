@@ -865,6 +865,7 @@ impl BongTheme {
     }
 
     pub fn apply(&self, ctx: &egui::Context) {
+        crate::ui::classic::vector::set_active_preset(ctx, self.classic.id);
         let mut style = (*ctx.style()).clone();
         style.visuals = if self.is_light {
             egui::Visuals::light()

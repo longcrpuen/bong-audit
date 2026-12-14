@@ -64,26 +64,12 @@ pub fn paint_play_icon(painter: &Painter, center: Pos2, size: f32, color: Color3
 
 /// Bold rounded vertical pause bars for the Player Bar (`height = 2 * radius`).
 pub fn paint_pause_bars(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
-    let w = (radius * 0.52).max(2.6);
-    let dx = radius * 0.48;
-    let cr = CornerRadius::same((w * 0.28).round().clamp(1.0, 255.0) as u8);
-    for sign in [-1.0_f32, 1.0_f32] {
-        let r = Rect::from_center_size(
-            pos2(center.x + sign * dx, center.y),
-            vec2(w, radius * 2.0),
-        );
-        painter.rect_filled(r, cr, color);
-    }
+    vector::paint_icon(painter, IconKey::Pause, center, radius * 2.75, color);
 }
 
 /// Crisp optically centered right-pointing triangle for the Player Bar (`height = 2 * radius`).
 pub fn paint_play_triangle(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
-    let pts = vec![
-        pos2(center.x - radius * 0.62, center.y - radius),
-        pos2(center.x - radius * 0.62, center.y + radius),
-        pos2(center.x + radius * 0.96, center.y),
-    ];
-    painter.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
+    vector::paint_icon(painter, IconKey::Play, center, radius * 2.75, color);
 }
 
 pub fn paint_lucide_play_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
@@ -94,12 +80,24 @@ pub fn paint_lucide_pause_icon(painter: &Painter, center: Pos2, size: f32, color
     vector::paint_icon(painter, IconKey::PauseOutline, center, size, color);
 }
 
-pub fn paint_prev_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    vector::paint_icon(painter, IconKey::Prev, center, size, color);
+pub fn paint_prev_icon_for_preset(
+    painter: &Painter,
+    preset: PresetId,
+    center: Pos2,
+    size: f32,
+    color: Color32,
+) {
+    vector::paint_icon_for_preset(painter, preset, IconKey::Prev, center, size, color);
 }
 
-pub fn paint_next_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    vector::paint_icon(painter, IconKey::Next, center, size, color);
+pub fn paint_next_icon_for_preset(
+    painter: &Painter,
+    preset: PresetId,
+    center: Pos2,
+    size: f32,
+    color: Color32,
+) {
+    vector::paint_icon_for_preset(painter, preset, IconKey::Next, center, size, color);
 }
 
 pub fn paint_hamburger_icon(painter: &Painter, center: Pos2, color: Color32) {
@@ -235,13 +233,7 @@ pub fn paint_queue_icon_for_preset(
     preset: PresetId,
     color: Color32,
 ) {
-    let key = vector::queue_icon_for_preset(preset);
-    let draw_size = if key == IconKey::QueueDefault {
-        size
-    } else {
-        size * 1.2
-    };
-    vector::paint_icon(painter, key, center, draw_size, color);
+    vector::paint_icon_for_preset(painter, preset, IconKey::UpNext, center, size * 1.1, color);
 }
 
 pub fn paint_back_arrow_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {

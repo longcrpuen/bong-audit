@@ -76,6 +76,7 @@ pub fn display_font_id(size: f32) -> FontId {
     bold(size)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn icon_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("icons".into()))
 }

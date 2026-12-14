@@ -1,8 +1,8 @@
 pub mod client_id;
 pub mod stream;
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use reqwest::StatusCode;
@@ -22,21 +22,412 @@ pub const AUTO_VIBE_RELATED_LIMIT: usize = 30;
 pub const AUTO_VIBE_MIN_UPCOMING: usize = 15;
 pub const AUTO_VIBE_MAX_UPCOMING: usize = 20;
 pub const AUTO_VIBE_MAX_BACKFILL_HOPS: usize = 2;
+pub const LONG_SET_THRESHOLD_MS: u64 = 15 * 60 * 1_000;
+const TRACK_VIBE_CACHE_CAP: usize = 2048;
+
+const STYLE_VIETMIX: u32 = 1 << 0;
+const STYLE_VINAHOUSE: u32 = 1 << 1;
+const STYLE_NONSTOP: u32 = 1 << 2;
+const STYLE_MIXTAPE: u32 = 1 << 3;
+const STYLE_REMIX: u32 = 1 << 4;
+const STYLE_LOFI: u32 = 1 << 5;
+const STYLE_RAP: u32 = 1 << 6;
+const STYLE_BALLAD: u32 = 1 << 7;
+const STYLE_TECHNO: u32 = 1 << 8;
+const STYLE_HOUSE: u32 = 1 << 9;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrackVibeMeta {
+    pub genre: String,
+    pub tag_list: String,
+}
+
+#[derive(Debug, Clone)]
+struct CachedTrackSnapshot {
+    track: Track,
+    meta: TrackVibeMeta,
+}
+
+#[derive(Default)]
+struct TrackVibeCache {
+    by_id: HashMap<u64, CachedTrackSnapshot>,
+    order: VecDeque<u64>,
+}
+
+fn vibe_cache() -> &'static std::sync::Mutex<TrackVibeCache> {
+    static CACHE: OnceLock<std::sync::Mutex<TrackVibeCache>> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(TrackVibeCache::default()))
+}
+
+/// Records track metadata (and optional SoundCloud `genre`/`tag_list`) into the bounded
+/// in-memory Vibe cache without clobbering richer API metadata already captured for `track.id`.
+pub fn record_track_vibe_snapshot(
+    track: &Track,
+    genre: Option<&str>,
+    tag_list: Option<&str>,
+) {
+    let Ok(mut cache) = vibe_cache().lock() else {
+        return;
+    };
+    let clean_genre = genre.map(str::trim).filter(|s| !s.is_empty());
+    let clean_tags = tag_list.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(entry) = cache.by_id.get_mut(&track.id) {
+        if !track.title.is_empty() {
+            entry.track.title = track.title.clone();
+        }
+        if !track.artist.is_empty() {
+            entry.track.artist = track.artist.clone();
+        }
+        if track.duration_ms > 0 {
+            entry.track.duration_ms = track.duration_ms;
+        }
+        if let Some(g) = clean_genre {
+            entry.meta.genre = g.to_string();
+        }
+        if let Some(t) = clean_tags {
+            entry.meta.tag_list = t.to_string();
+        }
+        return;
+    }
+    if cache.order.len() >= TRACK_VIBE_CACHE_CAP {
+        if let Some(oldest) = cache.order.pop_front() {
+            cache.by_id.remove(&oldest);
+        }
+    }
+    cache.order.push_back(track.id);
+    cache.by_id.insert(
+        track.id,
+        CachedTrackSnapshot {
+            track: track.clone(),
+            meta: TrackVibeMeta {
+                genre: clean_genre.unwrap_or_default().to_string(),
+                tag_list: clean_tags.unwrap_or_default().to_string(),
+            },
+        },
+    );
+}
+
+pub fn track_vibe_meta(track_id: u64) -> Option<TrackVibeMeta> {
+    let cache = vibe_cache().lock().ok()?;
+    cache.by_id.get(&track_id).map(|e| e.meta.clone())
+}
+
+fn cached_track_snapshot(track_id: u64) -> Option<(Track, TrackVibeMeta)> {
+    let cache = vibe_cache().lock().ok()?;
+    cache
+        .by_id
+        .get(&track_id)
+        .map(|e| (e.track.clone(), e.meta.clone()))
+}
+
+fn has_vietnamese_diacritics(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            'đ' | 'Đ'
+                | 'ă'
+                | 'Ă'
+                | 'ơ'
+                | 'Ơ'
+                | 'ư'
+                | 'Ư'
+                | '\u{0128}'
+                | '\u{0129}'
+                | '\u{0168}'
+                | '\u{0169}'
+                | '\u{1EA0}'..='\u{1EF9}'
+        )
+    })
+}
+
+fn fold_ascii_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let mapped = match c {
+            'đ' | 'Đ' => 'd',
+            'à'..='å' | 'À'..='Å' | 'ă' | 'Ă' | '\u{1EA0}'..='\u{1EB7}' => 'a',
+            'è'..='ë' | 'È'..='Ë' | '\u{1EB8}'..='\u{1EC7}' => 'e',
+            'ì'..='ï' | 'Ì'..='Ï' | '\u{0128}' | '\u{0129}' | '\u{1EC8}'..='\u{1ECB}' => 'i',
+            'ò'..='ö' | 'Ò'..='Ö' | 'ơ' | 'Ơ' | '\u{1ECC}'..='\u{1EE3}' => 'o',
+            'ù'..='ü' | 'Ù'..='Ü' | 'ư' | 'Ư' | '\u{0168}' | '\u{0169}' | '\u{1EE4}'..='\u{1EF1}' => 'u',
+            'ý' | 'ÿ' | 'Ý' | 'Ÿ' | '\u{1EF2}'..='\u{1EF9}' => 'y',
+            _ => c.to_ascii_lowercase(),
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+fn contains_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let end = idx + needle.len();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn contains_any_token(haystack: &str, tokens: &[&str]) -> bool {
+    tokens.iter().any(|t| contains_token(haystack, t))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VibeProfile {
+    pub duration_ms: u64,
+    pub is_long_set: bool,
+    pub is_vietnamese: bool,
+    pub style_bits: u32,
+    pub genre_norm: String,
+    pub artist_norm: String,
+}
+
+impl VibeProfile {
+    pub fn from_track(track: &Track, meta: Option<&TrackVibeMeta>) -> Self {
+        let genre_raw = meta.map(|m| m.genre.as_str()).unwrap_or("");
+        let tags_raw = meta.map(|m| m.tag_list.as_str()).unwrap_or("");
+        let combined_raw = format!("{} {} {} {}", track.title, track.artist, genre_raw, tags_raw);
+        let folded = fold_ascii_lower(&combined_raw);
+
+        let mut style_bits = 0u32;
+        if contains_any_token(&folded, &["vietmix", "viet mix", "vmix"]) {
+            style_bits |= STYLE_VIETMIX;
+        }
+        if contains_any_token(
+            &folded,
+            &["vinahouse", "vina house", "vnh", "nhac san", "bay phong", "keo ke"],
+        ) {
+            style_bits |= STYLE_VINAHOUSE;
+        }
+        if contains_any_token(
+            &folded,
+            &["nonstop", "non stop", "nst", "nhac bay", "set nhac"],
+        ) {
+            style_bits |= STYLE_NONSTOP;
+        }
+        if contains_any_token(
+            &folded,
+            &["mixtape", "mix tape", "dj set", "live set", "megamix", "mashup"],
+        ) {
+            style_bits |= STYLE_MIXTAPE;
+        }
+        if contains_any_token(&folded, &["remix", "rmx", "bootleg", "vip"]) {
+            style_bits |= STYLE_REMIX;
+        }
+        if contains_any_token(
+            &folded,
+            &["lofi", "lo-fi", "lo fi", "chillhop", "chill beats", "study beats", "ambient"],
+        ) {
+            style_bits |= STYLE_LOFI;
+        }
+        if contains_any_token(
+            &folded,
+            &["rap", "hiphop", "hip-hop", "hip hop", "trap", "drill", "boom bap", "rnb"],
+        ) {
+            style_bits |= STYLE_RAP;
+        }
+        if contains_any_token(
+            &folded,
+            &["ballad", "acoustic", "indie", "piano", "vpop", "v-pop", "bolero"],
+        ) {
+            style_bits |= STYLE_BALLAD;
+        }
+        if contains_any_token(
+            &folded,
+            &["techno", "melodic techno", "hard techno", "minimal techno"],
+        ) {
+            style_bits |= STYLE_TECHNO;
+        }
+        if contains_any_token(
+            &folded,
+            &[
+                "house",
+                "deep house",
+                "tech house",
+                "progressive house",
+                "afro house",
+                "trance",
+                "edm",
+                "electro",
+            ],
+        ) {
+            style_bits |= STYLE_HOUSE;
+        }
+
+        let is_vietnamese = has_vietnamese_diacritics(&combined_raw)
+            || contains_any_token(
+                &folded,
+                &[
+                    "vietmix",
+                    "viet mix",
+                    "vinahouse",
+                    "vina house",
+                    "vpop",
+                    "v-pop",
+                    "nhac bay",
+                    "nhac tre",
+                    "nhac san",
+                    "nhac hoa",
+                    "nhac remix",
+                    "bolero",
+                    "bay phong",
+                    "keo ke",
+                    "cuc cang",
+                    "cuc chay",
+                    "nonstop viet",
+                    "remix viet",
+                    "viet nam",
+                    "vietnam",
+                ],
+            );
+
+        Self {
+            duration_ms: track.duration_ms,
+            is_long_set: track.duration_ms >= LONG_SET_THRESHOLD_MS,
+            is_vietnamese,
+            style_bits,
+            genre_norm: fold_ascii_lower(genre_raw).trim().to_string(),
+            artist_norm: fold_ascii_lower(&track.artist).trim().to_string(),
+        }
+    }
+}
+
+fn pair_vibe_score(seed: &VibeProfile, cand: &VibeProfile) -> f32 {
+    let mut score = 0.0_f32;
+
+    if seed.duration_ms > 0 && cand.duration_ms > 0 {
+        if seed.is_long_set == cand.is_long_set {
+            let max_d = seed.duration_ms.max(cand.duration_ms) as f32;
+            let min_d = seed.duration_ms.min(cand.duration_ms).max(1) as f32;
+            let ratio = max_d / min_d;
+            if seed.is_long_set {
+                score += 30.0 + if ratio <= 2.0 { 8.0 } else { 3.0 };
+            } else {
+                score += 20.0 + if ratio <= 2.0 { 6.0 } else { 0.0 };
+                if (seed.duration_ms < 90_000 && cand.duration_ms >= 150_000)
+                    || (cand.duration_ms < 90_000 && seed.duration_ms >= 150_000)
+                {
+                    score -= 8.0;
+                }
+            }
+        } else {
+            let max_d = seed.duration_ms.max(cand.duration_ms);
+            let min_d = seed.duration_ms.min(cand.duration_ms);
+            let severe = max_d >= 30 * 60 * 1_000 && min_d < 8 * 60 * 1_000;
+            score -= if severe { 65.0 } else { 45.0 };
+        }
+    }
+
+    let cand_electronic_intl = (cand.style_bits & (STYLE_TECHNO | STYLE_HOUSE)) != 0
+        && (cand.style_bits & (STYLE_VIETMIX | STYLE_VINAHOUSE)) == 0;
+    if seed.is_vietnamese && cand.is_vietnamese {
+        score += 22.0;
+    } else if seed.is_vietnamese && !cand.is_vietnamese {
+        score -= if cand_electronic_intl { 28.0 } else { 14.0 };
+    } else if !seed.is_vietnamese && cand.is_vietnamese {
+        score -= 12.0;
+    }
+
+    let shared_bits = (seed.style_bits & cand.style_bits).count_ones();
+    score += (shared_bits as f32 * 16.0).min(40.0);
+
+    if !seed.genre_norm.is_empty() && seed.genre_norm == cand.genre_norm {
+        score += 10.0;
+    }
+    if !seed.artist_norm.is_empty() && seed.artist_norm == cand.artist_norm {
+        score += 8.0;
+    }
+
+    let viet_club_bits = STYLE_VIETMIX | STYLE_VINAHOUSE | STYLE_NONSTOP;
+    let chill_bits = STYLE_LOFI | STYLE_BALLAD;
+    let club_intl_bits = STYLE_TECHNO | STYLE_HOUSE;
+
+    if ((seed.style_bits & viet_club_bits) != 0
+        && (cand.style_bits & viet_club_bits) == 0
+        && (cand.style_bits & (club_intl_bits | chill_bits)) != 0)
+        || ((seed.style_bits & chill_bits) != 0
+            && (cand.style_bits & chill_bits) == 0
+            && (cand.style_bits & (STYLE_VINAHOUSE | STYLE_NONSTOP | STYLE_TECHNO)) != 0)
+    {
+        score -= 25.0;
+    } else if (seed.style_bits & club_intl_bits) != 0
+        && (seed.style_bits & STYLE_VINAHOUSE) == 0
+        && (cand.style_bits & club_intl_bits) == 0
+        && (cand.style_bits & (STYLE_BALLAD | STYLE_LOFI | STYLE_VINAHOUSE)) != 0
+    {
+        score -= 20.0;
+    } else if seed.style_bits != 0 && cand.style_bits != 0 && shared_bits == 0 {
+        score -= 12.0;
+    }
+
+    score
+}
+
+/// Computes deterministic Vibe-Affinity score for `candidate` against up to 3 active seed profiles.
+pub fn score_vibe_candidate(
+    seed_profiles: &[VibeProfile],
+    candidate: &Track,
+    candidate_meta: Option<&TrackVibeMeta>,
+) -> f32 {
+    if seed_profiles.is_empty() {
+        return 0.0;
+    }
+    const SEED_WEIGHTS: [f32; 3] = [1.0, 0.65, 0.40];
+    let cand = VibeProfile::from_track(candidate, candidate_meta);
+    let mut weighted_sum = 0.0_f32;
+    let mut weight_total = 0.0_f32;
+    for (seed, &w) in seed_profiles.iter().take(3).zip(&SEED_WEIGHTS) {
+        weighted_sum += pair_vibe_score(seed, &cand) * w;
+        weight_total += w;
+    }
+    if weight_total > 0.0 {
+        weighted_sum / weight_total
+    } else {
+        0.0
+    }
+}
+
+/// Re-ranks candidate tracks by descending Vibe-Affinity while preserving API order on ties.
+pub fn rank_vibe_candidates(seed_profiles: &[VibeProfile], candidates: Vec<Track>) -> Vec<Track> {
+    if seed_profiles.is_empty() || candidates.len() <= 1 {
+        return candidates;
+    }
+    let mut scored: Vec<(usize, f32, Track)> = candidates
+        .into_iter()
+        .enumerate()
+        .map(|(idx, track)| {
+            let meta = track_vibe_meta(track.id);
+            let s = score_vibe_candidate(seed_profiles, &track, meta.as_ref())
+                - idx as f32 * 0.02;
+            (idx, s, track)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored.into_iter().map(|(_, _, t)| t).collect()
+}
 
 /// Returns `true` when a track has at least one non-snipped playable stream transcoding.
 pub fn is_auto_vibe_playable(track: &Track) -> bool {
     track.transcodings.iter().any(|t| !t.snipped)
 }
 
-/// Bounded 2-hop Auto-Vibe backfill around `/tracks/{id}/related`:
-/// - Fetches `AUTO_VIBE_RELATED_LIMIT` (30) per hop, skipping non-streamable / 30s snipped previews,
-///   existing queue tracks, and recent play history.
-/// - When the first page yields fewer than `AUTO_VIBE_MIN_UPCOMING` (15) valid tracks, follows up
-///   to `AUTO_VIBE_MAX_BACKFILL_HOPS` (2) additional hops using collected tracks or `fallback_seed_ids`
-///   until `15..=20` valid upcoming tracks are gathered.
-/// - Returns `(backfilled_playable_tracks, first_page_raw_tracks)`.
-pub async fn fetch_auto_vibe_backfill<F, Fut>(
+struct BackfillSeeds<'a> {
     initial_seed_id: u64,
+    seed_profiles: &'a [VibeProfile],
+    extra_seed_ids: &'a [u64],
+}
+
+async fn fetch_auto_vibe_backfill_core<F, Fut>(
+    seeds: BackfillSeeds<'_>,
     existing_ids: &HashSet<u64>,
     recent_history_ids: &HashSet<u64>,
     existing_upcoming_count: usize,
@@ -47,6 +438,9 @@ where
     F: FnMut(u64, usize) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<Track>, ScError>>,
 {
+    let initial_seed_id = seeds.initial_seed_id;
+    let seed_profiles = seeds.seed_profiles;
+    let extra_seed_ids = seeds.extra_seed_ids;
     let first_page_raw = fetch_related(initial_seed_id, AUTO_VIBE_RELATED_LIMIT).await?;
 
     let mut seen: HashSet<u64> = existing_ids.clone();
@@ -63,9 +457,6 @@ where
                       collected: &mut Vec<Track>,
                       history_fallback: &mut Vec<Track>| {
         for track in batch {
-            if existing_upcoming_count + collected.len() >= AUTO_VIBE_MAX_UPCOMING {
-                break;
-            }
             if !is_auto_vibe_playable(&track) {
                 continue;
             }
@@ -90,21 +481,34 @@ where
     );
 
     let mut hop_cursor = 0usize;
+    let mut extra_cursor = 0usize;
     let mut fallback_cursor = 0usize;
-    for _ in 0..AUTO_VIBE_MAX_BACKFILL_HOPS {
-        if existing_upcoming_count + collected.len() >= AUTO_VIBE_MIN_UPCOMING {
+    for hop in 0..AUTO_VIBE_MAX_BACKFILL_HOPS {
+        let need_more = existing_upcoming_count + collected.len() < AUTO_VIBE_MIN_UPCOMING;
+        let blend_extra_seed = hop == 0 && extra_cursor < extra_seed_ids.len();
+        if !need_more && !blend_extra_seed {
             break;
         }
         let mut next_seed = None;
-        while hop_cursor < collected.len() {
-            let candidate = collected[hop_cursor].id;
-            hop_cursor += 1;
+        while extra_cursor < extra_seed_ids.len() {
+            let candidate = extra_seed_ids[extra_cursor];
+            extra_cursor += 1;
             if tried_seeds.insert(candidate) {
                 next_seed = Some(candidate);
                 break;
             }
         }
-        if next_seed.is_none() {
+        if next_seed.is_none() && need_more {
+            while hop_cursor < collected.len() {
+                let candidate = collected[hop_cursor].id;
+                hop_cursor += 1;
+                if tried_seeds.insert(candidate) {
+                    next_seed = Some(candidate);
+                    break;
+                }
+            }
+        }
+        if next_seed.is_none() && need_more {
             while fallback_cursor < fallback_seed_ids.len() {
                 let candidate = fallback_seed_ids[fallback_cursor];
                 fallback_cursor += 1;
@@ -129,12 +533,109 @@ where
         );
     }
 
-    if collected.is_empty() && !history_fallback.is_empty() {
-        let room = AUTO_VIBE_MAX_UPCOMING.saturating_sub(existing_upcoming_count);
-        collected.extend(history_fallback.into_iter().take(room));
-    }
+    let room = AUTO_VIBE_MAX_UPCOMING.saturating_sub(existing_upcoming_count);
+    let final_tracks = if !collected.is_empty() {
+        let mut ranked = rank_vibe_candidates(seed_profiles, collected);
+        ranked.truncate(room);
+        ranked
+    } else if !history_fallback.is_empty() {
+        let mut ranked = rank_vibe_candidates(seed_profiles, history_fallback);
+        ranked.truncate(room);
+        ranked
+    } else {
+        Vec::new()
+    };
 
-    Ok((collected, first_page_raw))
+    Ok((final_tracks, first_page_raw))
+}
+
+/// Multi-seed Vibe-Affinity Auto-Vibe backfill around `/tracks/{id}/related`:
+/// - Uses up to 3 active context seeds (`seed_tracks`), blending extra seeds and bounded 2-hop
+///   expansion while preserving `15..=20` high-affinity playable upcoming tracks.
+pub async fn fetch_auto_vibe_backfill_with_seeds<F, Fut>(
+    seed_tracks: &[Track],
+    existing_ids: &HashSet<u64>,
+    recent_history_ids: &HashSet<u64>,
+    existing_upcoming_count: usize,
+    fallback_seed_ids: &[u64],
+    fetch_related: F,
+) -> Result<(Vec<Track>, Vec<Track>), ScError>
+where
+    F: FnMut(u64, usize) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Track>, ScError>>,
+{
+    let Some(primary) = seed_tracks.first() else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    for t in seed_tracks.iter().take(3) {
+        record_track_vibe_snapshot(t, None, None);
+    }
+    let seed_profiles: Vec<VibeProfile> = seed_tracks
+        .iter()
+        .take(3)
+        .map(|t| {
+            let meta = track_vibe_meta(t.id);
+            VibeProfile::from_track(t, meta.as_ref())
+        })
+        .collect();
+    let extra_seed_ids: Vec<u64> = seed_tracks.iter().skip(1).take(2).map(|t| t.id).collect();
+    fetch_auto_vibe_backfill_core(
+        BackfillSeeds {
+            initial_seed_id: primary.id,
+            seed_profiles: &seed_profiles,
+            extra_seed_ids: &extra_seed_ids,
+        },
+        existing_ids,
+        recent_history_ids,
+        existing_upcoming_count,
+        fallback_seed_ids,
+        fetch_related,
+    )
+    .await
+}
+
+/// Bounded 2-hop Auto-Vibe backfill around `/tracks/{id}/related` with Vibe-Affinity re-ranking.
+pub async fn fetch_auto_vibe_backfill<F, Fut>(
+    initial_seed_id: u64,
+    existing_ids: &HashSet<u64>,
+    recent_history_ids: &HashSet<u64>,
+    existing_upcoming_count: usize,
+    fallback_seed_ids: &[u64],
+    fetch_related: F,
+) -> Result<(Vec<Track>, Vec<Track>), ScError>
+where
+    F: FnMut(u64, usize) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Track>, ScError>>,
+{
+    let mut seed_profiles = Vec::new();
+    let mut extra_seed_ids = Vec::new();
+    if let Some((t, meta)) = cached_track_snapshot(initial_seed_id) {
+        seed_profiles.push(VibeProfile::from_track(&t, Some(&meta)));
+        for &fb_id in fallback_seed_ids {
+            if seed_profiles.len() >= 3 {
+                break;
+            }
+            if existing_ids.contains(&fb_id) {
+                if let Some((fb_t, fb_meta)) = cached_track_snapshot(fb_id) {
+                    seed_profiles.push(VibeProfile::from_track(&fb_t, Some(&fb_meta)));
+                    extra_seed_ids.push(fb_id);
+                }
+            }
+        }
+    }
+    fetch_auto_vibe_backfill_core(
+        BackfillSeeds {
+            initial_seed_id,
+            seed_profiles: &seed_profiles,
+            extra_seed_ids: &extra_seed_ids,
+        },
+        existing_ids,
+        recent_history_ids,
+        existing_upcoming_count,
+        fallback_seed_ids,
+        fetch_related,
+    )
+    .await
 }
 
 /// Alias for [`ScClient`] matching SoundCloud API v2 client naming.
@@ -1196,6 +1697,10 @@ struct ApiTrack {
     #[serde(default)]
     permalink_url: Option<String>,
     #[serde(default)]
+    genre: Option<String>,
+    #[serde(default)]
+    tag_list: Option<String>,
+    #[serde(default)]
     streamable: Option<bool>,
     #[serde(default)]
     policy: Option<String>,
@@ -1229,7 +1734,7 @@ impl ApiTrack {
                 .collect()
         };
 
-        Some(Track {
+        let track = Track {
             id: self.id,
             title,
             artist,
@@ -1238,7 +1743,9 @@ impl ApiTrack {
             waveform_url: self.waveform_url,
             permalink_url: self.permalink_url.unwrap_or_default(),
             transcodings,
-        })
+        };
+        record_track_vibe_snapshot(&track, self.genre.as_deref(), self.tag_list.as_deref());
+        Some(track)
     }
 }
 
@@ -1956,5 +2463,124 @@ mod tests {
         assert!(!unique.contains(&200));
         assert!(!unique.contains(&201));
         assert!(!unique.contains(&202));
+    }
+
+    #[test]
+    fn vibe_affinity_ranks_vietmix_long_sets_above_short_melodic_techno_and_standard_above_mixes() {
+        let make_track = |id: u64, title: &str, artist: &str, duration_ms: u64| Track {
+            id,
+            title: title.into(),
+            artist: artist.into(),
+            duration_ms,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: format!("https://soundcloud.com/bong/{id}"),
+            transcodings: vec![Transcoding {
+                url: format!("https://api-v2.soundcloud.com/media/{id}"),
+                protocol: StreamProtocol::Progressive,
+                mime_type: "audio/mpeg".into(),
+                quality: "sq".into(),
+                preset: None,
+                snipped: false,
+            }],
+        };
+
+        // Case A: 1-hour Vietnamese Vietmix seeds rank long Vietmix strictly above short English Melodic Techno.
+        let seed_a1 = make_track(1001, "Nonstop Vietmix Cực Căng 2025", "DJ Bông", 3_600_000);
+        let seed_a2 = make_track(1002, "Vinahouse Bay Phòng Remix", "DJ Việt", 3_200_000);
+        record_track_vibe_snapshot(&seed_a1, Some("Vietmix"), Some("vietmix vinahouse nonstop"));
+        record_track_vibe_snapshot(&seed_a2, Some("Vinahouse"), Some("vietmix nhac bay"));
+
+        let cand_vietmix = make_track(2001, "Set Nhạc Sàn Vietmix Nonstop", "DJ Minh", 3_400_000);
+        let cand_techno = make_track(
+            2002,
+            "Afterlife Melodic Techno Sunset",
+            "Berlin Club",
+            195_000,
+        );
+        record_track_vibe_snapshot(&cand_vietmix, Some("Vietmix"), Some("vietmix nonstop"));
+        record_track_vibe_snapshot(&cand_techno, Some("Melodic Techno"), Some("techno house"));
+
+        let seeds_a = vec![
+            VibeProfile::from_track(&seed_a1, track_vibe_meta(seed_a1.id).as_ref()),
+            VibeProfile::from_track(&seed_a2, track_vibe_meta(seed_a2.id).as_ref()),
+        ];
+        let s_viet = score_vibe_candidate(&seeds_a, &cand_vietmix, track_vibe_meta(2001).as_ref());
+        let s_tech = score_vibe_candidate(&seeds_a, &cand_techno, track_vibe_meta(2002).as_ref());
+        assert!(
+            s_viet > s_tech + 80.0,
+            "Vietnamese long-set Vietmix ({s_viet}) must strictly beat short Melodic Techno ({s_tech})"
+        );
+
+        // Case B: 3-4m standard song seeds rank standard songs strictly above 1-hour mixes.
+        let seed_b = make_track(1003, "Chiều Hôm Ấy Ballad", "Ca Sĩ Indie", 215_000);
+        let cand_song = make_track(2003, "Mưa Rơi Lặng Thầm Acoustic", "Indie Việt", 210_000);
+        let cand_mix = make_track(2004, "1 Hour Nonstop Club Mixtape", "Club DJ", 3_600_000);
+        let seeds_b = vec![VibeProfile::from_track(&seed_b, None)];
+        let s_song = score_vibe_candidate(&seeds_b, &cand_song, None);
+        let s_mix = score_vibe_candidate(&seeds_b, &cand_mix, None);
+        assert!(
+            s_song > s_mix + 60.0,
+            "Standard 3-4m song ({s_song}) must strictly beat 1-hour mix ({s_mix})"
+        );
+
+        // Case C: Multi-seed backfill blends 2-3 seeds, puts high-affinity Vietmix first, filters
+        // snipped/unstreamable, and targets 15..=20 upcoming tracks.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let existing_ids: HashSet<u64> = [seed_a1.id, seed_a2.id].into_iter().collect();
+        let history_ids = HashSet::new();
+        let (ranked, _) = rt
+            .block_on(fetch_auto_vibe_backfill_with_seeds(
+                &[seed_a1.clone(), seed_a2.clone()],
+                &existing_ids,
+                &history_ids,
+                0,
+                &[],
+                |seed_id, _| {
+                    let c_tech = cand_techno.clone();
+                    let c_viet = cand_vietmix.clone();
+                    async move {
+                        let mut out = Vec::new();
+                        if seed_id == 1001 {
+                            out.push(c_tech); // API puts off-vibe techno first!
+                            for i in 0..10_u64 {
+                                out.push(make_track(
+                                    3000 + i,
+                                    &format!("Vietmix Nonstop Vol {i}"),
+                                    "DJ Việt",
+                                    2_700_000 + i * 10_000,
+                                ));
+                            }
+                            let mut snipped = make_track(3999, "Preview Vietmix", "DJ", 3_000_000);
+                            snipped.transcodings[0].snipped = true;
+                            out.push(snipped);
+                        } else if seed_id == 1002 {
+                            out.push(c_viet);
+                            for i in 0..10_u64 {
+                                out.push(make_track(
+                                    4000 + i,
+                                    &format!("Vinahouse Remix Tập {i}"),
+                                    "DJ Bông",
+                                    2_400_000 + i * 10_000,
+                                ));
+                            }
+                        }
+                        Ok(out)
+                    }
+                },
+            ))
+            .expect("multi-seed backfill");
+
+        assert!(ranked.len() >= AUTO_VIBE_MIN_UPCOMING && ranked.len() <= AUTO_VIBE_MAX_UPCOMING);
+        assert_ne!(ranked[0].id, 2002, "off-vibe Melodic Techno must not rank first");
+        assert!(!ranked.iter().any(|t| t.id == 3999));
+        let pos_viet = ranked.iter().position(|t| t.id == 2001).expect("vietmix included");
+        let pos_tech = ranked.iter().position(|t| t.id == 2002);
+        if let Some(pt) = pos_tech {
+            assert!(pos_viet < pt, "Vietmix ({pos_viet}) must outrank Melodic Techno ({pt})");
+        }
     }
 }
