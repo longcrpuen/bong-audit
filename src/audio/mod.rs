@@ -3495,12 +3495,20 @@ impl<B: AudioOutputBackend> AudioHostController<B> {
     }
 
     fn open_stream(&mut self) -> bool {
+        let was_closed = !self.backend.is_open();
         self.checked_at = Instant::now();
         self.pause_at = None;
         self.stream_paused = false;
         self.backend.close_device();
         self.active_device_id = None;
         self.lost.store(false, Ordering::Relaxed);
+        if was_closed {
+            if let Ok(mut guard) = self.mixer_slot.lock() {
+                if let Some(mixer) = guard.as_mut() {
+                    mixer.arm_cold_start_fade();
+                }
+            }
+        }
         match self
             .backend
             .open_default_device(&self.mixer_slot, &self.lost, &self.host_tx)
@@ -6118,6 +6126,84 @@ mod tests {
         assert!(ctrl.active_device_id.is_none());
         assert!(mixer_slot.lock().expect("slot").is_some());
         assert_eq!(ctrl.next_timeout(), Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn host_reopen_after_idle_close_arms_cold_start_fade_even_with_instant_pause() {
+        let TestHostHarness {
+            mut ctrl,
+            mut cmd_tx,
+            mixer_slot,
+            ..
+        } = make_test_host_controller(Some("speakers"));
+        let rate = 48_000u32;
+        let cold_frames = (crate::audio::mixer::COLD_START_FADE_MS as usize * rate as usize) / 1000;
+
+        let rb = HeapRb::<f32>::new(rate as usize * 3 * 2);
+        let (mut prod, cons) = rb.split();
+        prod.push_slice(&vec![0.8_f32; rate as usize * 2 * 2]);
+        let v = Box::new(Voice::new(1, cons, Arc::new(AtomicBool::new(false)), 0, 5_000));
+        assert!(cmd_tx.try_push(MixerCmd::AddVoice { voice: v, fade_in_ms: 0 }).is_ok());
+        assert!(cmd_tx.try_push(MixerCmd::SetInstantPause(true)).is_ok());
+
+        // Open stream, play steady audio, then pause and close after IDLE_CLOSE.
+        assert!(ctrl.handle_command(AudioHostCmd::EnsureStream));
+        {
+            let mixer = ctrl
+                .backend
+                .held_guard
+                .as_mut()
+                .expect("held")
+                .mixer
+                .as_mut()
+                .expect("mixer");
+            let mut steady = vec![0.0_f32; 960 * 2];
+            mixer.process(&mut steady);
+            assert!(steady[steady.len() - 2] > 0.7);
+        }
+
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(true)).is_ok());
+        {
+            let mixer = ctrl
+                .backend
+                .held_guard
+                .as_mut()
+                .expect("held")
+                .mixer
+                .as_mut()
+                .expect("mixer");
+            let mut drain = vec![0.0_f32; (rate as usize * 20 / 1000) * 2];
+            mixer.process(&mut drain);
+        }
+        assert!(ctrl.handle_command(AudioHostCmd::SetPlaybackActive(false)));
+        ctrl.idle_since = Some(Instant::now() - IDLE_CLOSE - Duration::from_millis(50));
+        ctrl.handle_poll_tick();
+        assert!(!ctrl.backend.is_open());
+        assert!(mixer_slot.lock().expect("slot").is_some());
+
+        // Reopen stream after IDLE_CLOSE and resume -> must arm 380 ms cubic cold-start fade!
+        assert!(ctrl.handle_command(AudioHostCmd::EnsureStream));
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(false)).is_ok());
+        let mixer = ctrl
+            .backend
+            .held_guard
+            .as_mut()
+            .expect("held")
+            .mixer
+            .as_mut()
+            .expect("mixer");
+        let mut resumed = vec![0.0_f32; (cold_frames + 960) * 2];
+        mixer.process(&mut resumed);
+        let mid_gain = resumed[(cold_frames / 2) * 2] / 0.8;
+        assert!(
+            mid_gain <= 0.15,
+            "reopening after IDLE_CLOSE must apply 380ms cubic cold-start fade (midpoint <= 0.15), got {mid_gain}"
+        );
+        assert!(
+            resumed[resumed.len() - 2] > 0.75,
+            "reopened stream must reach unity after 380 ms, got {}",
+            resumed[resumed.len() - 2]
+        );
     }
 
     #[test]
