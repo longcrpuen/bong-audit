@@ -1004,6 +1004,7 @@ pub enum VoiceFadeState {
         total_frames: u64,
         style: CrossfadeStyle,
         equal_power: bool,
+        lr4_warm: bool,
     },
 }
 
@@ -1230,6 +1231,7 @@ impl Voice {
                 total_frames,
                 style,
                 equal_power,
+                ..
             } => {
                 if total_frames == 0 {
                     FadeGains {
@@ -1306,6 +1308,7 @@ impl Voice {
                 total_frames: 0,
                 style: CrossfadeStyle::Smooth,
                 equal_power: false,
+                lr4_warm: false,
             };
             return;
         }
@@ -1318,6 +1321,7 @@ impl Voice {
                 total_frames: 0,
                 style: CrossfadeStyle::Smooth,
                 equal_power: false,
+                lr4_warm: false,
             };
             self.last_fade_gains = FadeGains {
                 full: 0.0,
@@ -1336,7 +1340,24 @@ impl Voice {
                 .max(1),
             _ => fade_out_frames,
         };
-        if style == CrossfadeStyle::AutoDj {
+        let already_lr4 = matches!(
+            self.fade,
+            VoiceFadeState::FadeIn {
+                style: CrossfadeStyle::AutoDj,
+                ..
+            } | VoiceFadeState::FadeOut {
+                style: CrossfadeStyle::AutoDj,
+                ..
+            }
+        ) || matches!(
+            self.fade,
+            VoiceFadeState::FadeOut {
+                start_full_gain,
+                start_bass_gain,
+                ..
+            } if (start_full_gain - start_bass_gain).abs() > 1e-4
+        );
+        if style == CrossfadeStyle::AutoDj && !already_lr4 {
             self.lr4.reset();
             self.auto_dj_energy.reset();
         }
@@ -1347,6 +1368,7 @@ impl Voice {
             total_frames: target_frames,
             style,
             equal_power: false,
+            lr4_warm: style == CrossfadeStyle::AutoDj && already_lr4,
         };
     }
 
@@ -1362,6 +1384,7 @@ impl Voice {
                 total_frames: 0,
                 style: CrossfadeStyle::Smooth,
                 equal_power: false,
+                lr4_warm: false,
             };
             return;
         }
@@ -1374,6 +1397,7 @@ impl Voice {
                 total_frames: 0,
                 style: CrossfadeStyle::Smooth,
                 equal_power: false,
+                lr4_warm: false,
             };
             self.last_fade_gains = FadeGains {
                 full: 0.0,
@@ -1388,6 +1412,7 @@ impl Voice {
             total_frames: fade_out_frames,
             style: CrossfadeStyle::Smooth,
             equal_power: true,
+            lr4_warm: false,
         };
     }
 
@@ -1500,8 +1525,12 @@ impl Voice {
                     elapsed_frames,
                     total_frames,
                     style: CrossfadeStyle::AutoDj,
+                    lr4_warm,
                     ..
-                } => Some((elapsed_frames, total_frames)),
+                } => Some((
+                    if lr4_warm { total_frames } else { elapsed_frames },
+                    total_frames,
+                )),
                 _ => None,
             };
             let split_band_tail = auto_dj_edge.is_none()
@@ -1962,7 +1991,14 @@ impl MultiVoiceMixer {
         style: CrossfadeStyle,
         beat_center_x: Option<f32>,
     ) {
-        if self.has_active_crossfade_for(voice.generation_id) {
+        let rapid_cap_frames = self
+            .ms_to_frames(RAPID_SKIP_CROSSFADE_MS)
+            .max(self.ms_to_frames(MICRO_RAMP_MS))
+            .max(1);
+        if self.has_active_crossfade_for(voice.generation_id)
+            && style != CrossfadeStyle::AutoDj
+            && fade_frames <= rapid_cap_frames
+        {
             self.commit_stacked_equal_power(voice, fade_frames);
             return;
         }
@@ -4193,6 +4229,117 @@ mod tests {
             max_step < 0.06,
             "sample discontinuity during A -> B -> C equal-power crossfade: max_step={max_step:.4}"
         );
+        assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 1);
+        assert!(!telemetry.is_crossfading.load(Ordering::Relaxed));
+        assert_eq!(telemetry.active_generation.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn deliberate_mid_weave_click_at_3s_preserves_full_5500ms_auto_dj_weave_and_smooth_multi_voice_glide() {
+        let rate = 48_000u32;
+        let (mut cmd_tx, cmd_rx) = HeapRb::<MixerCmd>::new(16).split();
+        let telemetry = Arc::new(MixerTelemetry::new());
+        let mut mixer = MultiVoiceMixer::new(rate, cmd_rx, Arc::clone(&telemetry), 1.0);
+
+        // Track A (90 Hz bass) & Track B (110 Hz bass) -> 5,500 ms Auto DJ weave.
+        let voice_a = make_sine_voice(1, rate, rate as usize * 8, 90.0, 0.50);
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::AddVoice {
+                    voice: voice_a,
+                    fade_in_ms: 0,
+                })
+                .is_ok()
+        );
+        let mut warm = vec![0.0_f32; (rate as usize * 100 / 1000) * 2];
+        mixer.process(&mut warm);
+
+        let voice_b = make_sine_voice(2, rate, rate as usize * 10, 110.0, 0.50);
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::AutoMixTo {
+                    voice: voice_b,
+                    crossfade_ms: 5_500,
+                    style: CrossfadeStyle::AutoDj,
+                    loudness_match: false,
+                })
+                .is_ok()
+        );
+
+        // Advance 3,000 ms into the 5,500 ms Auto DJ weave (past bass swap).
+        let mut mid_ab = vec![0.0_f32; (rate as usize * 3_000 / 1000) * 2];
+        mixer.process(&mut mid_ab);
+        assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 2);
+        assert!(telemetry.is_crossfading.load(Ordering::Relaxed));
+        let mut prev_l = mid_ab[mid_ab.len() - 2];
+
+        // User clicks Track C (quiet 0:00-0:02 intro, then 140 Hz body) 3.0s into the 5.5s weave:
+        // full 5,500 ms Auto DJ weave must run (NOT 550 ms chop), keeping audio continuous through C's quiet intro!
+        let c_total_frames = rate as usize * 8;
+        let (mut prod_c, cons_c) = HeapRb::<f32>::new(c_total_frames * 2 + 16).split();
+        let mut c_pcm = Vec::with_capacity(c_total_frames * 2);
+        for i in 0..c_total_frames {
+            let amp = if i < rate as usize * 2 { 0.05_f32 } else { 0.50_f32 };
+            let s = (2.0 * std::f64::consts::PI * 140.0 * (i as f64) / f64::from(rate)).sin()
+                as f32
+                * amp;
+            c_pcm.push(s);
+            c_pcm.push(s);
+        }
+        prod_c.push_slice(&c_pcm);
+        let voice_c = Box::new(
+            Voice::new(3, cons_c, Arc::new(AtomicBool::new(true)), 0, 8_000)
+                .with_sample_rate(rate),
+        );
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::AutoMixTo {
+                    voice: voice_c,
+                    crossfade_ms: 5_500,
+                    style: CrossfadeStyle::AutoDj,
+                    loudness_match: false,
+                })
+                .is_ok()
+        );
+
+        // 1,000 ms into Track C (> 550 ms rapid-skip window!): all 3 voices must still be gliding smoothly
+        // with zero bass snap and non-silent RMS carrying across Track C's quiet intro.
+        let mut first_sec = vec![0.0_f32; (rate as usize * 1_000 / 1000) * 2];
+        mixer.process(&mut first_sec);
+        assert_eq!(
+            telemetry.active_voice_count.load(Ordering::Relaxed),
+            3,
+            "deliberate mid-weave switch at 3.0s must keep A, B, and C gliding smoothly past 550 ms"
+        );
+        assert!(telemetry.is_crossfading.load(Ordering::Relaxed));
+
+        let mut max_step = 0.0_f32;
+        let mut intro_energy = 0.0_f64;
+        for frame in first_sec.as_chunks::<2>().0 {
+            assert!(frame[0].is_finite() && frame[1].is_finite());
+            max_step = max_step.max((frame[0] - prev_l).abs());
+            prev_l = frame[0];
+            intro_energy += f64::from(frame[0]) * f64::from(frame[0]);
+        }
+        let intro_rms = (intro_energy / (first_sec.len() as f64 / 2.0)).sqrt() as f32;
+        assert!(
+            max_step < 0.03,
+            "zero bass snap / discontinuity when switching mid-AutoDj-weave: max_step={max_step}"
+        );
+        assert!(
+            intro_rms > 0.12,
+            "outgoing weave must sustain audible level across Track C's quiet intro (no dead hole): intro_rms={intro_rms}"
+        );
+
+        // At 3,000 ms into Track C: Track A finished its remaining 2.5s tail cleanly, while B -> C is still weaving!
+        let mut mid_bc = vec![0.0_f32; (rate as usize * 2_000 / 1000) * 2];
+        mixer.process(&mut mid_bc);
+        assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 2);
+        assert!(telemetry.is_crossfading.load(Ordering::Relaxed));
+
+        // After full 5,500 ms weave finishes (+100 ms margin): only Track C remains steady.
+        let mut finish = vec![0.0_f32; (rate as usize * 2_600 / 1000) * 2];
+        mixer.process(&mut finish);
         assert_eq!(telemetry.active_voice_count.load(Ordering::Relaxed), 1);
         assert!(!telemetry.is_crossfading.load(Ordering::Relaxed));
         assert_eq!(telemetry.active_generation.load(Ordering::Relaxed), 3);

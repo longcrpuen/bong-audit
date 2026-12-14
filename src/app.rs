@@ -255,7 +255,7 @@ pub struct BongApp {
     smtc_last_pos_ms: u64,
     smtc_last_sync: Instant,
     last_screen_rect: Option<egui::Rect>,
-    last_paced_frame: Option<Instant>,
+    equalizer_active_last_frame: bool,
     // Keep runtime last so workers/channels drop before runtime shutdown waits.
     rt: tokio::runtime::Runtime,
 }
@@ -392,7 +392,7 @@ impl BongApp {
             smtc_last_pos_ms: 0,
             smtc_last_sync: now,
             last_screen_rect: None,
-            last_paced_frame: None,
+            equalizer_active_last_frame: false,
         }
     }
 
@@ -431,6 +431,10 @@ impl BongApp {
 
     pub fn is_shader_only_animating(&self) -> bool {
         self.shell.classic().is_shader_only_animating() || self.was_playing_last_frame
+    }
+
+    pub fn is_equalizer_active(&self) -> bool {
+        self.equalizer_active_last_frame
     }
 
     pub fn is_playing_live(&self) -> bool {
@@ -2109,18 +2113,6 @@ impl BongApp {
         }
     }
 
-    fn pace_frame(&mut self, pace: FramePace) {
-        if pace == FramePace::PointerMove {
-            if let Some(wait) = self
-                .last_paced_frame
-                .and_then(|last| POINTER_MOVE_REPAINT.checked_sub(last.elapsed()))
-            {
-                std::thread::sleep(wait);
-            }
-        }
-        self.last_paced_frame = Some(Instant::now());
-    }
-
     /// Runs one egui UI frame and returns `(window_actions, optional_next_repaint_delay)`.
     /// Returns `None` for the repaint delay when paused and idle (0 Hz).
     pub fn update(
@@ -2131,17 +2123,8 @@ impl BongApp {
         let now = Instant::now();
         let window_hidden = !self.window_visible || self.window_minimized;
         // Capture raw input events before shortcuts consume Key events.
+        // Non-blocking pacing is owned by `FramePacer` in `main.rs` (no `thread::sleep` on UI thread).
         let input_activity = detect_input_activity(ctx, &mut self.last_screen_rect);
-        let pre_pace = compute_frame_pace(RepaintScheduleInput {
-            window_hidden,
-            active_interaction: input_activity.active_interaction,
-            pointer_moved: input_activity.pointer_moved,
-            has_active_animation: self.shell.has_active_animation(),
-            active_scroll: self.shell.has_active_scroll(),
-            is_playing: self.was_playing_last_frame,
-            ..Default::default()
-        });
-        self.pace_frame(pre_pace);
 
         self.maybe_start_history_backfill(ctx);
         self.maybe_start_home_recommendations(ctx);
@@ -2346,6 +2329,8 @@ impl BongApp {
         }
 
         let artist_loading = self.artist_page.as_ref().is_some_and(|p| p.is_loading);
+        let eq_shown = equalizer_shown(ctx);
+        self.equalizer_active_last_frame = !window_hidden && eq_shown && state.is_playing;
         let classic = self.shell.classic();
         let next_repaint = compute_next_repaint(RepaintScheduleInput {
             window_hidden,
@@ -2356,7 +2341,7 @@ impl BongApp {
             bg_drift_active: classic.bg_drift_active || classic.backdrop_animating,
             disc_spin_active: classic.disc_spin_active,
             skeleton_shown: skeleton_shown(ctx),
-            equalizer_shown: equalizer_shown(ctx),
+            equalizer_shown: eq_shown,
             pending_key_seek: classic.seek_latch.pending_key_seek.is_some(),
             debounce_repaint: frame_out.debounce_repaint,
             is_playing: state.is_playing,
@@ -2596,8 +2581,10 @@ pub(crate) fn detect_input_activity(
 
 pub(crate) const HIDDEN_BOOKKEEPING_REPAINT: Duration = Duration::from_millis(1_000);
 pub(crate) const PLAYING_IDLE_REPAINT: Duration = Duration::from_millis(33);
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const POINTER_MOVE_REPAINT: Duration = Duration::from_millis(16);
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FramePace {
     /// Paused & no active animations (0 FPS).
@@ -2664,6 +2651,7 @@ fn has_background_bookkeeping(input: RepaintScheduleInput) -> bool {
         || input.toast_remaining.is_some()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn compute_frame_pace(input: RepaintScheduleInput) -> FramePace {
     if input.window_hidden {
         return if has_background_bookkeeping(input) {
@@ -4407,5 +4395,133 @@ mod tests {
         // Disabled Auto-Vibe never triggers.
         single.auto_radio_enabled = false;
         assert!(!should_trigger_auto_vibe(&single));
+    }
+
+    #[test]
+    fn better_ytm_queue_drawer_settles_to_30fps_equalizer_without_zero_ms_repaint_leak() {
+        use crate::ui::classic::ClassicFrameInput;
+        use crate::ui::classic::preset::{PresetId, ThemeMode};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        {
+            let classic = app.shell.classic_mut();
+            classic.appearance.preset = PresetId::BetterYtm;
+            classic.appearance.theme_mode = ThemeMode::Dark;
+            classic.appearance.glass_on = true;
+            classic.queue_drawer_open = true;
+            classic.now_playing_open = false;
+            classic.sync_appearance(&ctx, None, ThemePreset::BongWarm, true);
+        }
+
+        let tracks = vec![
+            sample_track(101, "Alpha"),
+            sample_track(102, "Beta"),
+            sample_track(103, "Gamma"),
+        ];
+        let mut state = app.engine.snapshot();
+        state.is_playing = true;
+        state.is_buffering = false;
+        state.active_track = Some(tracks[0].clone());
+        state.queue = std::sync::Arc::from(tracks);
+        state.queue_index = Some(0);
+        state.duration_ms = 210_000;
+        state.position_ms = 42_000;
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 760.0));
+        let mut clock = 1.0_f64;
+        let mut last_out = egui::FullOutput::default();
+        // Run past the 0.30s drawer slide-in, 0.35s eq_on ramp, and page arrival cascade.
+        for _ in 0..24 {
+            clock += 0.15;
+            last_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(clock),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let UiShell::Classic(ref mut classic) = app.shell;
+                    let _ = classic.render_frame(
+                        ctx,
+                        ClassicFrameInput {
+                            state: &state,
+                            audio_level: 0.0,
+                            liked_ids: &app.liked_ids,
+                            liked_tracks: &app.liked_tracks,
+                            history: &app.history,
+                            home_recommendations: &app.home_recommendations,
+                            home_recs_loading: false,
+                            np_related_tracks: &[],
+                            np_artist_tracks: &[],
+                            np_related_loading: false,
+                            explore_state: &app.explore_state,
+                            search_state: &app.search_state,
+                            artist_page: None,
+                            is_searching: false,
+                            status_msg: "",
+                            error_msg: None,
+                            has_dismissable_error: false,
+                            ram: app.ram,
+                            gpu_adapter_name: &app.gpu_adapter_name,
+                            window_maximized: false,
+                            window_fullscreen: false,
+                            window_visible: true,
+                            window_minimized: false,
+                            theme_preset: app.theme_preset,
+                            wallpaper_path: None,
+                            wallpaper_backdrop: &mut app.wallpaper_backdrop,
+                            artwork: &mut app.artwork,
+                            row_drag: &mut app.row_drag,
+                            volume_wheel: &mut app.volume_wheel,
+                            seek_wheel: &mut app.seek_wheel,
+                            cache_storage: &mut app.cache_storage,
+                            data_dir: &app.data_dir,
+                        },
+                    );
+                },
+            );
+        }
+
+        let vp_delay = last_out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
+
+        assert!(
+            equalizer_shown(&ctx),
+            "Queue Drawer playing row must mark equalizer_shown"
+        );
+        assert!(
+            !app.has_active_animation(),
+            "settled Queue Drawer must not report active UI animation"
+        );
+        assert!(
+            !app.has_active_scroll(),
+            "settled Queue Drawer must not report active scroll"
+        );
+        assert!(
+            !vp_delay.is_zero() && vp_delay <= Duration::from_millis(40),
+            "settled Queue Drawer equalizer must request steady ~33 ms repaints (zero 0ms leak), got {vp_delay:?}"
+        );
+        assert_eq!(
+            compute_next_repaint(RepaintScheduleInput {
+                equalizer_shown: equalizer_shown(&ctx),
+                is_playing: true,
+                ..Default::default()
+            }),
+            Some(Duration::from_millis(33))
+        );
     }
 }

@@ -132,7 +132,7 @@ pub fn paint_equalizer_bars(ui: &Ui, id: Id, rect: Rect, is_playing: bool) {
     }
 
     if is_playing {
-        ctx.request_repaint_after(Duration::from_millis(83));
+        ctx.request_repaint_after(Duration::from_millis(33));
     }
 }
 
@@ -769,9 +769,9 @@ mod tests {
             .get(&egui::ViewportId::ROOT)
             .map(|v| v.repaint_delay);
         assert!(
-            play_delay.is_some_and(|d| d >= Duration::from_millis(50)
-                && d <= Duration::from_millis(100)),
-            "playing equalizer must throttle repaints to ~12 Hz (83ms - 1 frame), got {play_delay:?}"
+            play_delay.is_some_and(|d| d >= Duration::from_millis(16)
+                && d <= Duration::from_millis(40)),
+            "playing equalizer must pace repaints at ~30 FPS (33ms), got {play_delay:?}"
         );
 
         let pause_out = ctx.run(

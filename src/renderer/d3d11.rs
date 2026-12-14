@@ -40,7 +40,8 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_GPU_PREFERENCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
     DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-    IDXGIAdapter, IDXGIAdapter1, IDXGIDevice3, IDXGIFactory2, IDXGIFactory6, IDXGISwapChain1,
+    IDXGIAdapter, IDXGIAdapter1, IDXGIDevice1, IDXGIDevice3, IDXGIFactory2, IDXGIFactory6,
+    IDXGISwapChain1,
 };
 use windows::core::{Interface, PCSTR};
 
@@ -701,14 +702,166 @@ pub(crate) fn glass_blur_needs_refresh(
     scroll_active: bool,
     has_valid_cache: bool,
     ops_match_cache: bool,
+    backdrop_matches_cache: bool,
     ops_have_overlap: bool,
     last_blur_at: Option<Instant>,
     now: Instant,
 ) -> bool {
-    if !scroll_active || !has_valid_cache || !ops_match_cache || ops_have_overlap {
+    if !has_valid_cache || !ops_match_cache || ops_have_overlap {
+        return true;
+    }
+    if backdrop_matches_cache {
+        return false;
+    }
+    if !scroll_active {
         return true;
     }
     last_blur_at.is_none_or(|t| now.saturating_duration_since(t) >= GLASS_SCROLL_BLUR_INTERVAL)
+}
+
+#[inline]
+fn fnv1a_u64(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+#[inline]
+fn rects_intersect(a: RECT, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    a.left < x1 && a.right > x0 && a.top < y1 && a.bottom > y0
+}
+
+#[inline]
+fn hash_texture_id(hash: &mut u64, id: egui::TextureId) {
+    match id {
+        egui::TextureId::Managed(n) => {
+            fnv1a_u64(hash, &[0]);
+            fnv1a_u64(hash, &n.to_le_bytes());
+        }
+        egui::TextureId::User(n) => {
+            fnv1a_u64(hash, &[1]);
+            fnv1a_u64(hash, &n.to_le_bytes());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_glass_backdrop_hash(
+    clear_rgba: [f32; 4],
+    screen_size: [u32; 2],
+    ppp: f32,
+    sig: GlassOpSignature,
+    plan: KawasePlan,
+    ops_before: &[RenderOp],
+    vertices: &[GpuVertex],
+    indices: &[u32],
+    tex_gen: impl Fn(egui::TextureId) -> u64,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for c in clear_rgba {
+        fnv1a_u64(&mut h, &c.to_bits().to_le_bytes());
+    }
+    fnv1a_u64(&mut h, &screen_size[0].to_le_bytes());
+    fnv1a_u64(&mut h, &screen_size[1].to_le_bytes());
+    fnv1a_u64(&mut h, &ppp.to_bits().to_le_bytes());
+    fnv1a_u64(&mut h, &sig.x0.to_le_bytes());
+    fnv1a_u64(&mut h, &sig.y0.to_le_bytes());
+    fnv1a_u64(&mut h, &sig.x1.to_le_bytes());
+    fnv1a_u64(&mut h, &sig.y1.to_le_bytes());
+    fnv1a_u64(&mut h, &sig.n.to_le_bytes());
+    fnv1a_u64(&mut h, &sig.offset_bits.to_le_bytes());
+    fnv1a_u64(&mut h, &[u8::from(sig.contained)]);
+
+    let inv_ppp = 1.0 / ppp.max(0.1);
+    let gx0 = plan.x0 as f32 * inv_ppp;
+    let gy0 = plan.y0 as f32 * inv_ppp;
+    let gx1 = plan.x1 as f32 * inv_ppp;
+    let gy1 = plan.y1 as f32 * inv_ppp;
+
+    for op in ops_before {
+        match op {
+            RenderOp::Kawarp { req, scissor } => {
+                if !rects_intersect(*scissor, plan.x0, plan.y0, plan.x1, plan.y1) {
+                    continue;
+                }
+                fnv1a_u64(&mut h, &[1]);
+                hash_texture_id(&mut h, req.tex_a);
+                fnv1a_u64(&mut h, &tex_gen(req.tex_a).to_le_bytes());
+                hash_texture_id(&mut h, req.tex_b);
+                fnv1a_u64(&mut h, &tex_gen(req.tex_b).to_le_bytes());
+                for v in [
+                    req.rect.min.x,
+                    req.rect.min.y,
+                    req.rect.max.x,
+                    req.rect.max.y,
+                    req.blend,
+                    req.time,
+                    req.intensity,
+                    req.scale,
+                    req.saturation,
+                    req.dim,
+                    req.contrast,
+                    req.dither,
+                    req.rotate,
+                    req.alpha,
+                ] {
+                    fnv1a_u64(&mut h, &v.to_bits().to_le_bytes());
+                }
+            }
+            RenderOp::Draw(draw) => {
+                if !rects_intersect(draw.scissor, plan.x0, plan.y0, plan.x1, plan.y1) {
+                    continue;
+                }
+                let start = draw.index_start as usize;
+                let end = start.saturating_add(draw.index_count as usize).min(indices.len());
+                let Some(idx_slice) = indices.get(start..end) else {
+                    continue;
+                };
+                let base = usize::try_from(draw.base_vertex).unwrap_or(0);
+                let mut draw_header_hashed = false;
+                for tri in idx_slice.as_chunks::<3>().0 {
+                    let i0 = base.saturating_add(tri[0] as usize);
+                    let i1 = base.saturating_add(tri[1] as usize);
+                    let i2 = base.saturating_add(tri[2] as usize);
+                    let (Some(v0), Some(v1), Some(v2)) =
+                        (vertices.get(i0), vertices.get(i1), vertices.get(i2))
+                    else {
+                        continue;
+                    };
+                    let min_x = v0.pos[0].min(v1.pos[0]).min(v2.pos[0]);
+                    let max_x = v0.pos[0].max(v1.pos[0]).max(v2.pos[0]);
+                    if max_x <= gx0 || min_x >= gx1 {
+                        continue;
+                    }
+                    let min_y = v0.pos[1].min(v1.pos[1]).min(v2.pos[1]);
+                    let max_y = v0.pos[1].max(v1.pos[1]).max(v2.pos[1]);
+                    if max_y <= gy0 || min_y >= gy1 {
+                        continue;
+                    }
+                    if !draw_header_hashed {
+                        draw_header_hashed = true;
+                        fnv1a_u64(&mut h, &[2]);
+                        hash_texture_id(&mut h, draw.texture_id);
+                        fnv1a_u64(&mut h, &tex_gen(draw.texture_id).to_le_bytes());
+                        fnv1a_u64(&mut h, &draw.scissor.left.to_le_bytes());
+                        fnv1a_u64(&mut h, &draw.scissor.top.to_le_bytes());
+                        fnv1a_u64(&mut h, &draw.scissor.right.to_le_bytes());
+                        fnv1a_u64(&mut h, &draw.scissor.bottom.to_le_bytes());
+                    }
+                    for v in [v0, v1, v2] {
+                        fnv1a_u64(&mut h, &v.pos[0].to_bits().to_le_bytes());
+                        fnv1a_u64(&mut h, &v.pos[1].to_bits().to_le_bytes());
+                        fnv1a_u64(&mut h, &v.uv[0].to_bits().to_le_bytes());
+                        fnv1a_u64(&mut h, &v.uv[1].to_bits().to_le_bytes());
+                        fnv1a_u64(&mut h, &v.color);
+                    }
+                }
+            }
+            RenderOp::Glass { .. } => {}
+        }
+    }
+    h
 }
 
 struct KawarpRt {
@@ -734,6 +887,7 @@ struct GlassPyramid {
     levels: [GlassLevel; GLASS_LEVELS],
     last_blur_at: Option<Instant>,
     cached_ops: Vec<GlassOpSignature>,
+    cached_hashes: Vec<u64>,
 }
 
 pub(crate) fn kawarp_rt_dims(width: u32, height: u32) -> (u32, u32) {
@@ -1054,6 +1208,7 @@ struct D3d11Texture {
     height: u32,
     nearest: bool,
     mutable: bool,
+    upload_gen: u64,
 }
 
 struct DrawCall {
@@ -1133,6 +1288,7 @@ pub struct D3d11Renderer {
 
     textures: HashMap<egui::TextureId, D3d11Texture>,
     mutable_texture_ids: HashSet<egui::TextureId>,
+    texture_upload_gen: u64,
     scratch_vertices: Vec<GpuVertex>,
     scratch_indices: Vec<u32>,
     scratch_ops: Vec<RenderOp>,
@@ -1189,6 +1345,10 @@ impl D3d11Renderer {
 
             let device = device.ok_or(D3d11Error::EmptySwapChain)?;
             let context = context.ok_or(D3d11Error::EmptySwapChain)?;
+            // Cap DXGI queued frames to 1 so clicks/hover never lag 2-3 frames behind iGPU backpressure.
+            if let Ok(dxgi_dev1) = device.cast::<IDXGIDevice1>() {
+                let _ = dxgi_dev1.SetMaximumFrameLatency(1);
+            }
 
             let _ = factory2.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
@@ -1373,6 +1533,7 @@ impl D3d11Renderer {
                 index_capacity: 0,
                 textures: HashMap::new(),
                 mutable_texture_ids: HashSet::new(),
+                texture_upload_gen: 1,
                 scratch_vertices: Vec::with_capacity(4096),
                 scratch_indices: Vec::with_capacity(8192),
                 scratch_ops: Vec::with_capacity(128),
@@ -1689,29 +1850,59 @@ impl D3d11Renderer {
         let now_frame = Instant::now();
         let mut glass_sigs = Vec::new();
         let mut glass_plans = Vec::new();
-        for op in &self.scratch_ops {
+        let mut glass_hashes = Vec::new();
+        let screen_size = [self.width, self.height];
+        for (op_idx, op) in self.scratch_ops.iter().enumerate() {
             if let RenderOp::Glass { req, plan, .. } = op {
-                glass_sigs.push(GlassOpSignature::from_plan(plan, req.contained));
+                let sig = GlassOpSignature::from_plan(plan, req.contained);
+                let hash = compute_glass_backdrop_hash(
+                    clear_rgba,
+                    screen_size,
+                    ppp,
+                    sig,
+                    *plan,
+                    &self.scratch_ops[..op_idx],
+                    &self.scratch_vertices,
+                    &self.scratch_indices,
+                    |tid| self.textures.get(&tid).map_or(0, |t| t.upload_gen),
+                );
+                glass_sigs.push(sig);
                 glass_plans.push(*plan);
+                glass_hashes.push(hash);
             }
         }
         let glass_overlap = glass_ops_have_level0_overlap(&glass_plans);
         let (has_valid_glass_cache, ops_match_glass_cache, last_blur_at) =
             if let Some(ref pyr) = self.glass_pyramid {
-                let valid = pyr.size == [self.width, self.height] && pyr.last_blur_at.is_some();
+                let valid = pyr.size == [self.width, self.height]
+                    && pyr.last_blur_at.is_some()
+                    && pyr.cached_hashes.len() == glass_hashes.len();
                 let same_ops = pyr.cached_ops == glass_sigs;
                 (valid, same_ops, pyr.last_blur_at)
             } else {
                 (false, false, None)
             };
-        let refresh_glass_blur = glass_blur_needs_refresh(
-            self.scroll_active,
-            has_valid_glass_cache,
-            ops_match_glass_cache,
-            glass_overlap,
-            last_blur_at,
-            now_frame,
-        );
+        let glass_refresh_flags: Vec<bool> = glass_hashes
+            .iter()
+            .enumerate()
+            .map(|(i, &hash)| {
+                let backdrop_matches = self
+                    .glass_pyramid
+                    .as_ref()
+                    .and_then(|pyr| pyr.cached_hashes.get(i).copied())
+                    .is_some_and(|prev| prev == hash);
+                glass_blur_needs_refresh(
+                    self.scroll_active,
+                    has_valid_glass_cache,
+                    ops_match_glass_cache,
+                    backdrop_matches,
+                    glass_overlap,
+                    last_blur_at,
+                    now_frame,
+                )
+            })
+            .collect();
+        let any_glass_refreshed = glass_refresh_flags.iter().any(|&f| f);
 
         let mut prof_draw_calls = 0u64;
         let mut prof_kawarp_full = 0u64;
@@ -1815,6 +2006,7 @@ impl D3d11Renderer {
                     let mut last_scissor: Option<RECT> = None;
                     let mut last_tex_id: Option<egui::TextureId> = None;
                     let mut last_nearest: Option<bool> = None;
+                    let mut glass_op_cursor = 0usize;
 
                     for idx in 0..self.scratch_ops.len() {
                         match self.scratch_ops[idx] {
@@ -1902,6 +2094,11 @@ impl D3d11Renderer {
                                         None
                                     }
                                 });
+                                let refresh_this_glass = glass_refresh_flags
+                                    .get(glass_op_cursor)
+                                    .copied()
+                                    .unwrap_or(true);
+                                glass_op_cursor += 1;
                                 self.render_frosted_glass(
                                     &back_buffer,
                                     &bb_rtv,
@@ -1915,7 +2112,7 @@ impl D3d11Renderer {
                                         feather: req.feather,
                                         bright: 1.0,
                                     },
-                                    refresh_glass_blur,
+                                    refresh_this_glass,
                                 )?;
                                 if let (Some(s_idx), Some(sp)) = (active_slot, span_idx) {
                                     if let Some(ref mut profiler) = self.gpu_profiler {
@@ -1994,9 +2191,19 @@ impl D3d11Renderer {
                 if glass_overlap {
                     pyr.last_blur_at = None;
                     pyr.cached_ops.clear();
-                } else if refresh_glass_blur {
+                    pyr.cached_hashes.clear();
+                } else if any_glass_refreshed {
                     pyr.last_blur_at = Some(now_frame);
-                    pyr.cached_ops = glass_sigs;
+                    if pyr.cached_ops != glass_sigs || pyr.cached_hashes.len() != glass_hashes.len() {
+                        pyr.cached_ops = glass_sigs;
+                        pyr.cached_hashes = glass_hashes;
+                    } else {
+                        for (i, &refreshed) in glass_refresh_flags.iter().enumerate() {
+                            if refreshed {
+                                pyr.cached_hashes[i] = glass_hashes[i];
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2093,6 +2300,7 @@ impl D3d11Renderer {
                 levels,
                 last_blur_at: None,
                 cached_ops: Vec::new(),
+                cached_hashes: Vec::new(),
             });
         }
         Ok(())
@@ -2668,6 +2876,8 @@ impl D3d11Renderer {
                             );
                         }
                         existing.nearest = nearest;
+                        self.texture_upload_gen = self.texture_upload_gen.wrapping_add(1).max(1);
+                        existing.upload_gen = self.texture_upload_gen;
                         return Ok(());
                     }
 
@@ -2734,6 +2944,8 @@ impl D3d11Renderer {
                         existing.srv = promo_srv_obj;
                         existing.mutable = true;
                         existing.nearest = nearest;
+                        self.texture_upload_gen = self.texture_upload_gen.wrapping_add(1).max(1);
+                        existing.upload_gen = self.texture_upload_gen;
                     }
                     return Ok(());
                 }
@@ -2817,6 +3029,7 @@ impl D3d11Renderer {
             self.device
                 .CreateShaderResourceView(&texture_obj, Some(&srv_desc), Some(&mut srv))?;
             let srv_obj = srv.ok_or(D3d11Error::EmptySwapChain)?;
+            self.texture_upload_gen = self.texture_upload_gen.wrapping_add(1).max(1);
             self.textures.insert(
                 id,
                 D3d11Texture {
@@ -2826,6 +3039,7 @@ impl D3d11Renderer {
                     height: height_u32,
                     nearest,
                     mutable,
+                    upload_gen: self.texture_upload_gen,
                 },
             );
         }
@@ -4454,11 +4668,12 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(GLASS_SCROLL_BLUR_INTERVAL, Duration::from_millis(27));
 
-        // During active scroll with matching valid non-overlapping cache: throttled until >= 27 ms.
+        // During active scroll with changed backdrop and valid non-overlapping cache: throttled until >= 27 ms.
         assert!(!glass_blur_needs_refresh(
             true,
             true,
             true,
+            false,
             false,
             Some(t0),
             t0 + Duration::from_millis(7),
@@ -4468,6 +4683,7 @@ mod tests {
             true,
             true,
             false,
+            false,
             Some(t0),
             t0 + Duration::from_millis(26),
         ));
@@ -4476,12 +4692,35 @@ mod tests {
             true,
             true,
             false,
+            false,
             Some(t0),
             t0 + GLASS_SCROLL_BLUR_INTERVAL,
         ));
 
-        // Scroll settles, cache invalidated (resize), or panel rects changed -> immediate refresh.
+        // Unchanged backdrop (e.g., 30 FPS EQ above Player Bar or seekbar tick on top of Player Bar):
+        // cache hits cleanly with zero Dual Kawase pyramid passes even when NOT scrolling!
+        assert!(!glass_blur_needs_refresh(
+            false,
+            true,
+            true,
+            true,
+            false,
+            Some(t0),
+            t0 + Duration::from_secs(5),
+        ));
+
+        // Scroll settles with changed backdrop, cache invalidated (resize), or panel rects/overlap changed -> immediate refresh.
         assert!(glass_blur_needs_refresh(
+            false,
+            true,
+            true,
+            false,
+            false,
+            Some(t0),
+            t0 + Duration::from_millis(1),
+        ));
+        assert!(glass_blur_needs_refresh(
+            true,
             false,
             true,
             true,
@@ -4491,16 +4730,9 @@ mod tests {
         ));
         assert!(glass_blur_needs_refresh(
             true,
-            false,
             true,
             false,
-            Some(t0),
-            t0 + Duration::from_millis(1),
-        ));
-        assert!(glass_blur_needs_refresh(
             true,
-            true,
-            false,
             false,
             Some(t0),
             t0 + Duration::from_millis(1),
@@ -4510,9 +4742,102 @@ mod tests {
             true,
             true,
             true,
+            true,
             Some(t0),
             t0 + Duration::from_millis(1),
         ));
+
+        // Backdrop hash ignores draws outside the frosted bar's padded source box (e.g. Queue Drawer EQ)
+        // and detects any draw/color/texture change inside the frosted bar's source box.
+        let bar_rect = egui::Rect::from_min_max(egui::pos2(16.0, 662.0), egui::pos2(1264.0, 752.0));
+        let full_scissor = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 760,
+        };
+        let bar_plan = compute_kawase_plan(bar_rect, full_scissor, 16.0, 1.0, 1.0, [1280, 760], false)
+            .expect("bar plan");
+        let bar_sig = GlassOpSignature::from_plan(&bar_plan, false);
+        let quad = |x0: f32, y0: f32, x1: f32, y1: f32, col: [u8; 4]| -> Vec<GpuVertex> {
+            vec![
+                GpuVertex { pos: [x0, y0], uv: [0.0, 0.0], color: col },
+                GpuVertex { pos: [x1, y0], uv: [1.0, 0.0], color: col },
+                GpuVertex { pos: [x1, y1], uv: [1.0, 1.0], color: col },
+                GpuVertex { pos: [x0, y1], uv: [0.0, 1.0], color: col },
+            ]
+        };
+        // Quad 0: static card behind Player Bar; Quad 1: animated 3-bar EQ well above Player Bar.
+        let mut verts_a = quad(100.0, 680.0, 260.0, 740.0, [40, 40, 40, 255]);
+        verts_a.extend(quad(1020.0, 180.0, 1040.0, 200.0, [255, 255, 255, 255]));
+        let mut verts_b = quad(100.0, 680.0, 260.0, 740.0, [40, 40, 40, 255]);
+        verts_b.extend(quad(1020.0, 186.0, 1040.0, 200.0, [255, 255, 255, 255]));
+        let mut verts_behind_moved = quad(100.0, 672.0, 260.0, 732.0, [40, 40, 40, 255]);
+        verts_behind_moved.extend(quad(1020.0, 186.0, 1040.0, 200.0, [255, 255, 255, 255]));
+        let indices = vec![0u32, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let ops = vec![RenderOp::Draw(DrawCall {
+            base_vertex: 0,
+            index_start: 0,
+            index_count: 12,
+            texture_id: egui::TextureId::Managed(1),
+            scissor: full_scissor,
+        })];
+        let h_a = compute_glass_backdrop_hash(
+            [0.01, 0.01, 0.01, 1.0],
+            [1280, 760],
+            1.0,
+            bar_sig,
+            bar_plan,
+            &ops,
+            &verts_a,
+            &indices,
+            |_| 1,
+        );
+        let h_b = compute_glass_backdrop_hash(
+            [0.01, 0.01, 0.01, 1.0],
+            [1280, 760],
+            1.0,
+            bar_sig,
+            bar_plan,
+            &ops,
+            &verts_b,
+            &indices,
+            |_| 1,
+        );
+        let h_moved = compute_glass_backdrop_hash(
+            [0.01, 0.01, 0.01, 1.0],
+            [1280, 760],
+            1.0,
+            bar_sig,
+            bar_plan,
+            &ops,
+            &verts_behind_moved,
+            &indices,
+            |_| 1,
+        );
+        let h_tex_changed = compute_glass_backdrop_hash(
+            [0.01, 0.01, 0.01, 1.0],
+            [1280, 760],
+            1.0,
+            bar_sig,
+            bar_plan,
+            &ops,
+            &verts_a,
+            &indices,
+            |_| 2,
+        );
+        assert_eq!(
+            h_a, h_b,
+            "animating EQ bars above the floating Player Bar must not invalidate cached frost blur"
+        );
+        assert_ne!(
+            h_a, h_moved,
+            "moving content behind the floating Player Bar must invalidate cached frost blur"
+        );
+        assert_ne!(
+            h_a, h_tex_changed,
+            "updating a texture drawn behind the floating Player Bar must invalidate cached frost blur"
+        );
 
         // Kawarp refreshes immediately on scroll settle if time/scale advanced since last draw.
         let base = KawarpCacheState {

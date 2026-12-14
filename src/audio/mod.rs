@@ -39,7 +39,7 @@ const AUTO_DJ_MANUAL_MAX_CROSSFADE_MS: u32 = 5_500;
 const SHORT_TRACK_MAX_CROSSFADE_PCT: u64 = 40;
 const AUDIO_HOST_STACK_BYTES: usize = 256 * 1024;
 const PREFETCH_RETRY_BACKOFF: Duration = Duration::from_secs(5);
-const RAPID_SKIP_WINDOW: Duration = Duration::from_millis(600);
+const RAPID_SKIP_WINDOW: Duration = Duration::from_millis(800);
 /// Deck B ignores the active-fill yield guard once this close (plus crossfade) to the end.
 const PREFETCH_URGENT_LEAD_MS: u64 = 30_000;
 const OUTRO_SILENCE_HOLD: Duration = Duration::from_millis(400);
@@ -518,8 +518,6 @@ struct EngineMutableState {
     related_fetch: Option<RelatedFetchState>,
     transition_gate: TransitionGate,
     last_switch_at: Option<Instant>,
-    /// End time of an active manual crossfade so a second skip mid-weave triggers rapid-skip cut.
-    manual_crossfade_until: Option<Instant>,
     outro_silence_started_at: Option<Instant>,
     logged_playback_mem_gen: u64,
     host_active_reported: bool,
@@ -538,25 +536,17 @@ impl EngineMutableState {
         self.pending_queue_index.or(self.snapshot.queue_index)
     }
 
-    /// Records a manual switch timestamp and returns `true` when rapid/stacked-skip protection
-    /// should use a `RAPID_SKIP_CROSSFADE_MS` (550 ms) transition (within rapid window,
-    /// superseded pending load, or any active crossfade).
-    fn detect_and_mark_manual_switch(
-        &mut self,
-        telemetry_crossfading: bool,
-        had_pending_load: bool,
-    ) -> bool {
+    /// Records a manual switch timestamp and returns `true` ONLY for frantic rapid-skips
+    /// (`< RAPID_SKIP_WINDOW` = 800 ms apart) or cancelling an unstarted pending load.
+    /// Deliberate mid-weave switches (`>= 800 ms` after the previous switch) keep the full
+    /// smooth manual weave duration & style instead of chopping down to 550 ms.
+    fn detect_and_mark_manual_switch(&mut self, had_pending_load: bool) -> bool {
         let now = Instant::now();
         let within_window = self
             .last_switch_at
             .is_some_and(|t| now.saturating_duration_since(t) < RAPID_SKIP_WINDOW);
-        let active_xfade = telemetry_crossfading
-            || self.snapshot.is_crossfading
-            || self
-                .manual_crossfade_until
-                .is_some_and(|until| now < until);
         self.last_switch_at = Some(now);
-        within_window || had_pending_load || active_xfade
+        within_window || had_pending_load
     }
 
     /// `Some(track)` while the Player Bar shows a startup-restored track that never started playback
@@ -821,7 +811,6 @@ impl AudioEngine {
                 related_fetch: None,
                 transition_gate: TransitionGate::Idle,
                 last_switch_at: None,
-                manual_crossfade_until: None,
                 outro_silence_started_at: None,
                 logged_playback_mem_gen: 0,
                 host_active_reported: false,
@@ -1047,10 +1036,7 @@ impl AudioEngine {
         } else {
             false
         };
-        let is_rapid_skip = st.detect_and_mark_manual_switch(
-            self.inner.telemetry.is_crossfading.load(Ordering::Relaxed),
-            had_pending,
-        );
+        let is_rapid_skip = st.detect_and_mark_manual_switch(had_pending);
 
         let new_gen = st.next_generation_id();
         let cancel = CancellationToken::new();
@@ -1781,12 +1767,8 @@ impl AudioEngine {
             }
 
             let is_rapid_skip = if kind == TransitionKind::ManualSwitch {
-                st.detect_and_mark_manual_switch(
-                    self.inner.telemetry.is_crossfading.load(Ordering::Relaxed),
-                    had_pending,
-                )
+                st.detect_and_mark_manual_switch(had_pending)
             } else {
-                st.manual_crossfade_until = None;
                 false
             };
 
@@ -2047,25 +2029,6 @@ impl AudioEngine {
             }
             if active_now && prev.is_some() && params.crossfade_ms > 0 {
                 st.snapshot.is_crossfading = true;
-                if kind == TransitionKind::ManualSwitch {
-                    let align_extra = if params.style == CrossfadeStyle::AutoDj
-                        && params.crossfade_ms > MICRO_RAMP_MS
-                    {
-                        AUTO_DJ_MAX_ALIGN_DELAY_MS
-                    } else {
-                        0
-                    };
-                    st.manual_crossfade_until = Some(
-                        Instant::now()
-                            + Duration::from_millis(
-                                u64::from(params.crossfade_ms) + u64::from(align_extra),
-                            ),
-                    );
-                } else {
-                    st.manual_crossfade_until = None;
-                }
-            } else {
-                st.manual_crossfade_until = None;
             }
             (prev, active_now, params)
         };
@@ -2827,13 +2790,9 @@ fn try_trigger_prefetched_transition(
             if let Some((_, claimed_rapid)) = claimed {
                 claimed_rapid
             } else {
-                st.detect_and_mark_manual_switch(
-                    inner.telemetry.is_crossfading.load(Ordering::Relaxed),
-                    had_pending,
-                )
+                st.detect_and_mark_manual_switch(had_pending)
             }
         } else {
-            st.manual_crossfade_until = None;
             false
         };
 
@@ -2896,28 +2855,7 @@ fn try_trigger_prefetched_transition(
             st.host_active_reported = true;
             if prev_cancel.is_some() && params.crossfade_ms > 0 {
                 st.snapshot.is_crossfading = true;
-                if !is_auto_advance {
-                    let align_extra = if params.style == CrossfadeStyle::AutoDj
-                        && params.crossfade_ms > MICRO_RAMP_MS
-                    {
-                        AUTO_DJ_MAX_ALIGN_DELAY_MS
-                    } else {
-                        0
-                    };
-                    st.manual_crossfade_until = Some(
-                        Instant::now()
-                            + Duration::from_millis(
-                                u64::from(params.crossfade_ms) + u64::from(align_extra),
-                            ),
-                    );
-                } else {
-                    st.manual_crossfade_until = None;
-                }
-            } else {
-                st.manual_crossfade_until = None;
             }
-        } else {
-            st.manual_crossfade_until = None;
         }
 
         ArmedHandoff {
@@ -6426,8 +6364,8 @@ mod tests {
             }
             assert!(t1_ready, "Track 1 did not start");
 
-            // Wait past RAPID_SKIP_WINDOW (600 ms) so manual Next triggers full Auto DJ weave.
-            tokio::time::sleep(Duration::from_millis(650)).await;
+            // Wait past RAPID_SKIP_WINDOW (800 ms) so manual Next triggers full Auto DJ weave.
+            tokio::time::sleep(Duration::from_millis(850)).await;
             engine.next();
 
             let mut entered_t2 = None;
@@ -6449,7 +6387,7 @@ mod tests {
                 "Manual Auto DJ switch must trim leading silence (expected >= 350ms, got {pos_t2}ms)"
             );
 
-            // Sleep 1,700 ms (> old 1,500 ms manual cap!) -> must STILL be weaving (4,500 ms window)!
+            // Sleep 1,700 ms (> 800 ms rapid-skip window & > old 1,500 ms manual cap) -> must STILL be weaving!
             tokio::time::sleep(Duration::from_millis(1_700)).await;
             let mid_weave = engine.snapshot();
             assert!(
@@ -6457,39 +6395,63 @@ mod tests {
                 "Auto DJ manual weave must stay overlapping past old 1,500 ms cap"
             );
 
-            // Trigger another manual Next mid-weave (well past 600 ms!) -> stacked rapid-skip
-            // uses smooth 750 ms crossfade instead of starting another 4.5s weave!
+            // Trigger a deliberate manual Next mid-weave (>= 800 ms after Track 2 click):
+            // must keep the FULL smooth manual Auto DJ weave duration (NOT 550 ms rapid-skip chop)!
             engine.next();
             let mut switched_t3 = false;
             for _ in 0..100 {
                 let s = engine.snapshot();
-                if !s.is_buffering && s.active_track.as_ref().map(|t| t.id) == Some(3) {
+                if !s.is_buffering
+                    && s.active_track.as_ref().map(|t| t.id) == Some(3)
+                    && s.is_crossfading
+                    && s.active_voices >= 2
+                {
                     switched_t3 = true;
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            assert!(switched_t3, "mid-weave manual Next must switch to Track 3");
+            assert!(switched_t3, "mid-weave manual Next must enter smooth weave into Track 3");
 
-            // Smooth stacked crossfade (750 ms) must settle smoothly well below 4.5s weave!
-            let mut settled_t3 = None;
+            // 1,200 ms into Track 3 (> 550 ms rapid-skip cap!) Track 3 must STILL be smoothly weaving!
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+            let still_weaving_t3 = engine.snapshot();
+            assert!(
+                still_weaving_t3.is_crossfading && still_weaving_t3.active_voices >= 2,
+                "deliberate mid-weave switch (>= 800 ms apart) must keep full manual Auto DJ weave, not 550 ms chop"
+            );
+
+            // Now trigger a frantic rapid-skip (< 800 ms apart): two immediate switches back-to-back
+            // must still engage the crisp 550 ms equal-power rapid-skip crossfade!
+            engine.play_queue_index(0);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            engine.play_queue_index(2);
+            let mut rapid_settled = None;
+            let mut saw_rapid_xfade = false;
             for _ in 0..120 {
                 let s = engine.snapshot();
                 if s.active_track.as_ref().map(|t| t.id) == Some(3)
-                    && s.active_voices == 1
-                    && !s.is_crossfading
+                    && s.is_crossfading
+                    && s.active_voices >= 2
                 {
-                    settled_t3 = Some(s.position_ms);
+                    saw_rapid_xfade = true;
+                }
+                if saw_rapid_xfade
+                    && s.active_track.as_ref().map(|t| t.id) == Some(3)
+                    && !s.is_crossfading
+                    && s.active_voices == 1
+                {
+                    rapid_settled = Some(s.position_ms);
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             srv_cancel.cancel();
-            let settled_pos_ms = settled_t3
-                .expect("mid-weave rapid-skip crossfade must settle cleanly, not run a 4.5s weave");
+            let settled_pos_ms =
+                rapid_settled.expect("frantic rapid-skip (< 800 ms) must settle smoothly");
             assert!(
-                (500..1_500).contains(&settled_pos_ms),
-                "mid-weave stacked crossfade must settle around 750 ms (got {settled_pos_ms} ms)"
+                (350..1_300).contains(&settled_pos_ms),
+                "frantic rapid-skip (< 800 ms) must settle around 550 ms, not 4.5s (got {settled_pos_ms} ms)"
             );
         });
     }
