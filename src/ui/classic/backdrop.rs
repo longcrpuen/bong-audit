@@ -539,19 +539,30 @@ pub fn paint_kawarp_frame(
     let t = frame.blend.clamp(0.0, 1.0);
     match (frame.prev.filter(|_| t < 1.0), frame.cur.tex) {
         (Some(prev), Some(cur_tex)) => {
-            painter.rect_filled(rect, egui::CornerRadius::ZERO, prev.surface);
-            if frame.cur.surface != prev.surface {
-                painter.rect_filled(
-                    rect,
-                    egui::CornerRadius::ZERO,
-                    unorm_tint(frame.cur.surface, t),
-                );
-            }
             if let Some(prev_tex) = prev.tex {
                 let alpha = prev.cover_alpha + (frame.cur.cover_alpha - prev.cover_alpha) * t;
+                let opaque_kawarp = alpha >= 0.999 && rect.width() > 1.0 && rect.height() > 1.0;
+                if !opaque_kawarp {
+                    painter.rect_filled(rect, egui::CornerRadius::ZERO, prev.surface);
+                    if frame.cur.surface != prev.surface {
+                        painter.rect_filled(
+                            rect,
+                            egui::CornerRadius::ZERO,
+                            unorm_tint(frame.cur.surface, t),
+                        );
+                    }
+                }
                 let dim = prev.dim() + (frame.cur.dim() - prev.dim()) * t;
                 emit_kawarp(painter, rect, (cur_tex, prev_tex), t, dim, alpha, uniforms);
             } else {
+                painter.rect_filled(rect, egui::CornerRadius::ZERO, prev.surface);
+                if frame.cur.surface != prev.surface {
+                    painter.rect_filled(
+                        rect,
+                        egui::CornerRadius::ZERO,
+                        unorm_tint(frame.cur.surface, t),
+                    );
+                }
                 emit_kawarp(
                     painter,
                     rect,
@@ -583,7 +594,11 @@ pub fn paint_kawarp_frame(
             );
         }
         (None, Some(cur_tex)) => {
-            painter.rect_filled(rect, egui::CornerRadius::ZERO, frame.cur.surface);
+            let opaque_kawarp =
+                frame.cur.cover_alpha >= 0.999 && rect.width() > 1.0 && rect.height() > 1.0;
+            if !opaque_kawarp {
+                painter.rect_filled(rect, egui::CornerRadius::ZERO, frame.cur.surface);
+            }
             emit_kawarp(
                 painter,
                 rect,

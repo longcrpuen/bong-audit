@@ -572,22 +572,58 @@ pub(crate) struct KawarpCacheState {
 }
 
 impl KawarpCacheState {
-    fn structural_differs(&self, other: &Self) -> bool {
+    fn hard_structural_differs(&self, other: &Self) -> bool {
         let differs = |a: f32, b: f32| !a.is_finite() || !b.is_finite() || (a - b).abs() > 1e-4;
         self.tex_a != other.tex_a
             || self.tex_b != other.tex_b
             || self.pass_w != other.pass_w
             || self.pass_h != other.pass_h
-            || differs(self.blend, other.blend)
             || differs(self.intensity, other.intensity)
             || differs(self.saturation, other.saturation)
-            || differs(self.dim, other.dim)
             || differs(self.contrast, other.contrast)
             || differs(self.rotate, other.rotate)
+    }
+
+    fn transition_differs(&self, other: &Self) -> bool {
+        let differs = |a: f32, b: f32| !a.is_finite() || !b.is_finite() || (a - b).abs() > 1e-4;
+        differs(self.blend, other.blend)
+            || differs(self.dim, other.dim)
             || differs(self.alpha, other.alpha)
     }
 }
 
+pub(crate) fn kawarp_needs_redraw_with_scroll(
+    last_rendered_at: Option<Instant>,
+    prev: Option<&KawarpCacheState>,
+    next: &KawarpCacheState,
+    now: Instant,
+    scroll_active: bool,
+    scroll_just_settled: bool,
+) -> bool {
+    let (Some(last_at), Some(prev)) = (last_rendered_at, prev) else {
+        return true;
+    };
+    if prev.hard_structural_differs(next) {
+        return true;
+    }
+    let transition_changed = prev.transition_differs(next);
+    let time_or_scale_changed = next.time != prev.time || next.scale != prev.scale;
+    if scroll_active {
+        // Pause ambient Kawarp shader re-evaluation during active 144 FPS scroll and blit the
+        // cached quarter-res texture; cap in-flight cover crossfades to KAWARP_REDRAW_INTERVAL (~18 FPS).
+        return transition_changed
+            && now.saturating_duration_since(last_at) >= KAWARP_REDRAW_INTERVAL;
+    }
+    if transition_changed {
+        return true;
+    }
+    if scroll_just_settled && time_or_scale_changed {
+        return true;
+    }
+    now.saturating_duration_since(last_at) >= KAWARP_REDRAW_INTERVAL && time_or_scale_changed
+}
+
+#[cfg(test)]
 pub(crate) fn kawarp_needs_redraw_with_settle(
     last_rendered_at: Option<Instant>,
     prev: Option<&KawarpCacheState>,
@@ -595,17 +631,14 @@ pub(crate) fn kawarp_needs_redraw_with_settle(
     now: Instant,
     scroll_just_settled: bool,
 ) -> bool {
-    let (Some(last_at), Some(prev)) = (last_rendered_at, prev) else {
-        return true;
-    };
-    if prev.structural_differs(next) {
-        return true;
-    }
-    let time_or_scale_changed = next.time != prev.time || next.scale != prev.scale;
-    if scroll_just_settled && time_or_scale_changed {
-        return true;
-    }
-    now.saturating_duration_since(last_at) >= KAWARP_REDRAW_INTERVAL && time_or_scale_changed
+    kawarp_needs_redraw_with_scroll(
+        last_rendered_at,
+        prev,
+        next,
+        now,
+        false,
+        scroll_just_settled,
+    )
 }
 
 #[cfg(test)]
@@ -615,7 +648,7 @@ pub(crate) fn kawarp_needs_redraw(
     next: &KawarpCacheState,
     now: Instant,
 ) -> bool {
-    kawarp_needs_redraw_with_settle(last_rendered_at, prev, next, now, false)
+    kawarp_needs_redraw_with_scroll(last_rendered_at, prev, next, now, false, false)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2168,11 +2201,12 @@ impl D3d11Renderer {
                 return Ok(None);
             };
             (
-                kawarp_needs_redraw_with_settle(
+                kawarp_needs_redraw_with_scroll(
                     krt.last_rendered_at,
                     krt.cached.as_ref(),
                     &next_cache,
                     now,
+                    self.scroll_active,
                     scroll_just_settled,
                 ),
                 krt.rtv.clone(),
@@ -4511,6 +4545,48 @@ mod tests {
             &moved,
             t0 + Duration::from_millis(10),
             true,
+        ));
+
+        // During active 144 FPS scroll (`scroll_active == true`), ambient time/scale drift pauses
+        // Kawarp shader re-evaluation (even past KAWARP_REDRAW_INTERVAL) and reuses cached RT.
+        assert!(!kawarp_needs_redraw_with_scroll(
+            Some(t0),
+            Some(&base),
+            &moved,
+            t0 + Duration::from_millis(200),
+            true,
+            false,
+        ));
+
+        // Cover crossfade (`blend`/`dim`/`alpha`) during active scroll is capped to KAWARP_REDRAW_INTERVAL (~18 FPS),
+        // never running at 144 Hz, and hard structural changes (`tex_a`/`pass_w`) still redraw immediately.
+        let mut fading = base;
+        fading.blend = 0.5;
+        assert!(!kawarp_needs_redraw_with_scroll(
+            Some(t0),
+            Some(&base),
+            &fading,
+            t0 + Duration::from_millis(7),
+            true,
+            false,
+        ));
+        assert!(kawarp_needs_redraw_with_scroll(
+            Some(t0),
+            Some(&base),
+            &fading,
+            t0 + KAWARP_REDRAW_INTERVAL,
+            true,
+            false,
+        ));
+        let mut resized = base;
+        resized.pass_w = 320;
+        assert!(kawarp_needs_redraw_with_scroll(
+            Some(t0),
+            Some(&base),
+            &resized,
+            t0 + Duration::from_millis(1),
+            true,
+            false,
         ));
     }
 }

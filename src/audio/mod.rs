@@ -539,7 +539,7 @@ impl EngineMutableState {
     }
 
     /// Records a manual switch timestamp and returns `true` when rapid/stacked-skip protection
-    /// should use a smooth `RAPID_SKIP_CROSSFADE_MS` (750 ms) transition (within rapid window,
+    /// should use a `RAPID_SKIP_CROSSFADE_MS` (550 ms) transition (within rapid window,
     /// superseded pending load, or any active crossfade).
     fn detect_and_mark_manual_switch(
         &mut self,
@@ -4506,8 +4506,8 @@ mod tests {
             );
         }
 
-        // 3. Rapid / stacked consecutive skip -> smooth 750ms Smooth (never expanding shorter user setting or short track cap)
-        assert_eq!(RAPID_SKIP_CROSSFADE_MS, 750);
+        // 3. Rapid / stacked consecutive skip -> 550ms equal-power/smooth cap (never expanding shorter user setting or short track cap)
+        assert_eq!(RAPID_SKIP_CROSSFADE_MS, 550);
         let prapid = compute_automix_params(
             TransitionKind::ManualSwitch,
             true,
@@ -4528,7 +4528,7 @@ mod tests {
         assert_eq!(prapid_short.crossfade_ms, 100);
         assert_eq!(prapid_short.style, CrossfadeStyle::Smooth);
 
-        // Very short track (1,000ms) clamps 750ms rapid crossfade to 40% (400ms).
+        // Very short track (1,000ms) clamps 550ms rapid crossfade to 40% (400ms).
         let prapid_short_track = compute_automix_params(
             TransitionKind::ManualSwitch,
             true,
