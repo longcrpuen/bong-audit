@@ -41,6 +41,28 @@ pub enum LibrarySubTab {
     Liked,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    Appearance,
+    Audio,
+    Equalizer,
+    System,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 4] = [Self::Appearance, Self::Audio, Self::Equalizer, Self::System];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Giao diện",
+            Self::Audio => "Âm thanh",
+            Self::Equalizer => "Equalizer",
+            Self::System => "Hệ thống",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetailKindKey {
     None,
@@ -52,6 +74,7 @@ pub enum DetailKindKey {
 pub struct ViewKey {
     pub nav: NavDestination,
     pub library_subtab: LibrarySubTab,
+    pub settings_tab: SettingsTab,
     pub explore_vibe: &'static str,
     pub detail: DetailKindKey,
     pub search_gen: u64,

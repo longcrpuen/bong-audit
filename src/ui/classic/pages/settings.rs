@@ -20,7 +20,7 @@ use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT};
 use crate::ui::classic::widgets::{render_auto_vibe_row, show_vertical_scroll};
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_white};
 use crate::ui::fonts::FontChoice;
-use crate::ui::state::{NavDestination, ViewsActions};
+use crate::ui::state::{NavDestination, SettingsTab, ViewsActions};
 use crate::ui::volume_wheel;
 
 const COLUMN_GAP_X: f32 = 16.0;
@@ -57,11 +57,13 @@ pub fn preset_grid_layout(avail: f32) -> (usize, f32, f32) {
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn render_settings_view(
     ui: &mut egui::Ui,
     theme: &BongTheme,
     state: &AudioState,
     appearance: &mut AppearanceConfig,
+    active_tab: &mut SettingsTab,
     ram: ProcessMemoryMb,
     gpu_adapter_name: &str,
     reset_scroll: bool,
@@ -71,6 +73,7 @@ pub fn render_settings_view(
         theme,
         state,
         appearance,
+        active_tab,
         ram,
         gpu_adapter_name,
         reset_scroll,
@@ -84,6 +87,7 @@ pub fn render_settings_view_with_storage(
     theme: &BongTheme,
     state: &AudioState,
     appearance: &mut AppearanceConfig,
+    active_tab: &mut SettingsTab,
     ram: ProcessMemoryMb,
     gpu_adapter_name: &str,
     reset_scroll: bool,
@@ -105,60 +109,21 @@ pub fn render_settings_view_with_storage(
                 );
                 ui.add_space(10.0);
 
+                render_settings_tab_bar(ui, theme, active_tab);
+                ui.add_space(16.0);
+
                 let settings_since = arrive::group(ui, "settings_cards");
 
-                render_appearance_section(
-                    ui,
-                    theme,
-                    appearance,
-                    settings_since,
-                    &mut appearance_changed,
-                );
-                ui.add_space(20.0);
-
-                let avail_w = ui.available_width();
-                let two_cols = avail_w >= 720.0;
-                if two_cols {
-                    let col_w = ((avail_w - COLUMN_GAP_X) * 0.5).max(260.0);
-                    ui.horizontal_top(|ui| {
-                        ui.allocate_ui_with_layout(
-                            vec2(col_w, 0.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.set_width(col_w);
-                                render_audio_column(
-                                    ui,
-                                    theme,
-                                    state,
-                                    appearance,
-                                    settings_since,
-                                    &mut appearance_changed,
-                                    &mut actions,
-                                );
-                            },
-                        );
-                        ui.add_space(COLUMN_GAP_X);
-                        ui.allocate_ui_with_layout(
-                            vec2(col_w, 0.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.set_width(col_w);
-                                render_system_column(
-                                    ui,
-                                    theme,
-                                    state,
-                                    appearance,
-                                    ram,
-                                    gpu_adapter_name,
-                                    settings_since,
-                                    storage,
-                                    &mut actions,
-                                );
-                            },
-                        );
-                    });
-                } else {
-                    render_audio_column(
+                match *active_tab {
+                    SettingsTab::Appearance => render_appearance_section(
+                        ui,
+                        theme,
+                        appearance,
+                        settings_since,
+                        &mut appearance_changed,
+                        &mut actions,
+                    ),
+                    SettingsTab::Audio => render_audio_tab(
                         ui,
                         theme,
                         state,
@@ -166,9 +131,15 @@ pub fn render_settings_view_with_storage(
                         settings_since,
                         &mut appearance_changed,
                         &mut actions,
-                    );
-                    ui.add_space(16.0);
-                    render_system_column(
+                    ),
+                    SettingsTab::Equalizer => render_equalizer_tab(
+                        ui,
+                        theme,
+                        &mut appearance.audio_dsp,
+                        settings_since,
+                        &mut actions,
+                    ),
+                    SettingsTab::System => render_system_tab(
                         ui,
                         theme,
                         state,
@@ -178,8 +149,9 @@ pub fn render_settings_view_with_storage(
                         settings_since,
                         storage,
                         &mut actions,
-                    );
+                    ),
                 }
+
                 let bottom_sp = theme.page_bottom_spacer();
                 if bottom_sp > 0.0 {
                     ui.add_space(bottom_sp);
@@ -193,6 +165,71 @@ pub fn render_settings_view_with_storage(
         scroll_out.id,
         appearance_changed,
     )
+}
+
+fn render_settings_tab_bar(ui: &mut egui::Ui, theme: &BongTheme, active_tab: &mut SettingsTab) {
+    let outer_radius = CornerRadius::same(theme.classic.chip_radius.saturating_add(4));
+    let pill_radius = CornerRadius::same(theme.classic.chip_radius);
+    let (active_fill, _, active_fg) = theme.chip(true);
+
+    Frame::new()
+        .fill(unorm_ink(theme.is_light, 0.05))
+        .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)))
+        .corner_radius(outer_radius)
+        .inner_margin(Margin::same(4))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                for tab in SettingsTab::ALL {
+                    let selected = *active_tab == tab;
+                    let font = if selected {
+                        theme.medium(13.0)
+                    } else {
+                        theme.ui_font(13.0)
+                    };
+                    let galley = ui.painter().layout_no_wrap(
+                        tab.label().to_owned(),
+                        font,
+                        Color32::PLACEHOLDER,
+                    );
+                    let text_size = galley.size();
+                    let size = vec2(text_size.x + 28.0, theme.classic.chip_height);
+                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                    let hovered = resp.hovered();
+                    if hovered {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+
+                    let fill = if selected {
+                        active_fill
+                    } else if hovered {
+                        unorm_ink(theme.is_light, 0.09)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let fg = if selected {
+                        active_fg
+                    } else if hovered {
+                        theme.on_surface
+                    } else {
+                        theme.on_surface_variant
+                    };
+
+                    if fill != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(rect, pill_radius, fill);
+                    }
+                    let text_pos = pos2(
+                        rect.center().x - text_size.x * 0.5,
+                        rect.center().y - text_size.y * 0.5,
+                    );
+                    ui.painter().galley(text_pos, galley, fg);
+
+                    if resp.clicked() && !selected {
+                        *active_tab = tab;
+                    }
+                }
+            });
+        });
 }
 
 fn render_theme_family_header(ui: &mut egui::Ui, theme: &BongTheme, cfg: &mut AppearanceConfig) {
@@ -235,6 +272,7 @@ fn render_appearance_section(
     cfg: &mut AppearanceConfig,
     settings_since: Option<f64>,
     changed: &mut bool,
+    actions: &mut ViewsActions,
 ) {
     ui.label(
         RichText::new("Giao diện & Chủ đề")
@@ -357,7 +395,7 @@ fn render_appearance_section(
                         Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_width(col_w);
-                            render_display_toggles_col(ui, theme, cfg, changed);
+                            render_display_toggles_col(ui, theme, cfg, changed, actions);
                         },
                     );
                     ui.add_space(COLUMN_GAP_X);
@@ -371,7 +409,7 @@ fn render_appearance_section(
                     );
                 });
             } else {
-                render_display_toggles_col(ui, theme, cfg, changed);
+                render_display_toggles_col(ui, theme, cfg, changed, actions);
                 ui.add_space(12.0);
                 render_display_sliders_col(ui, theme, cfg, changed);
             }
@@ -773,6 +811,7 @@ fn render_display_toggles_col(
     theme: &BongTheme,
     cfg: &mut AppearanceConfig,
     changed: &mut bool,
+    actions: &mut ViewsActions,
 ) {
     if toggle_row(
         ui,
@@ -921,6 +960,20 @@ fn render_display_toggles_col(
                 *changed = true;
             }
         });
+    }
+
+    ui.add_space(10.0);
+
+    if toggle_row(
+        ui,
+        theme,
+        "bong_settings_taskbar_thumbbar",
+        "Nút điều khiển trên Taskbar",
+        "Hiện nút Trước / Phát-Dừng / Tiếp trên thanh tác vụ Windows.",
+        cfg.audio_dsp.taskbar_thumbbar,
+    ) {
+        cfg.audio_dsp.taskbar_thumbbar = !cfg.audio_dsp.taskbar_thumbbar;
+        actions.save_dsp_config = true;
     }
 }
 
@@ -1140,7 +1193,53 @@ fn toggle_row(
     toggled
 }
 
-fn render_audio_column(
+fn render_audio_tab(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    state: &AudioState,
+    cfg: &mut AppearanceConfig,
+    settings_since: Option<f64>,
+    appearance_changed: &mut bool,
+    actions: &mut ViewsActions,
+) {
+    let avail_w = ui.available_width();
+    if avail_w >= 720.0 {
+        let col_w = ((avail_w - COLUMN_GAP_X) * 0.5).max(260.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                render_audio_playback_card(
+                    ui,
+                    theme,
+                    state,
+                    cfg,
+                    settings_since,
+                    appearance_changed,
+                    actions,
+                );
+            });
+            ui.add_space(COLUMN_GAP_X);
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                render_audio_dsp_card(ui, theme, &mut cfg.audio_dsp, settings_since, actions);
+            });
+        });
+    } else {
+        render_audio_playback_card(
+            ui,
+            theme,
+            state,
+            cfg,
+            settings_since,
+            appearance_changed,
+            actions,
+        );
+        ui.add_space(SECTION_GAP_Y);
+        render_audio_dsp_card(ui, theme, &mut cfg.audio_dsp, settings_since, actions);
+    }
+}
+
+fn render_audio_playback_card(
     ui: &mut egui::Ui,
     theme: &BongTheme,
     state: &AudioState,
@@ -1150,13 +1249,13 @@ fn render_audio_column(
     actions: &mut ViewsActions,
 ) {
     ui.label(
-        RichText::new("Âm thanh & Phát lại")
+        RichText::new("Phát lại & Chuyển bài")
             .font(theme.semibold(16.0))
             .color(theme.on_surface),
     );
     ui.add_space(8.0);
 
-    arrive::item(ui, settings_since, 2, arrive::RISE, |ui| {
+    arrive::item(ui, settings_since, 0, arrive::RISE, |ui| {
         classic_section_card(ui, theme, |ui| {
             ui.label(
                 RichText::new("Auto-Mix mặc định")
@@ -1357,18 +1456,35 @@ fn render_audio_column(
                     }
                 }
             });
+        });
+    });
+}
 
-            hairline_divider(ui, theme);
+fn render_audio_dsp_card(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    dsp: &mut AudioDspConfig,
+    settings_since: Option<f64>,
+    actions: &mut ViewsActions,
+) {
+    ui.label(
+        RichText::new("Xử lý âm thanh (DSP)")
+            .font(theme.semibold(16.0))
+            .color(theme.on_surface),
+    );
+    ui.add_space(8.0);
 
+    arrive::item(ui, settings_since, 1, arrive::RISE, |ui| {
+        classic_section_card(ui, theme, |ui| {
             if toggle_row(
                 ui,
                 theme,
                 "bong_settings_dynamic_loudness",
                 "Dynamic Loudness (ISO 226)",
                 "Tự động bù âm trầm và âm cao theo chuẩn ISO 226 ở âm lượng nhỏ.",
-                cfg.audio_dsp.dynamic_loudness,
+                dsp.dynamic_loudness,
             ) {
-                cfg.audio_dsp.dynamic_loudness = !cfg.audio_dsp.dynamic_loudness;
+                dsp.dynamic_loudness = !dsp.dynamic_loudness;
                 actions.save_dsp_config = true;
             }
 
@@ -1380,9 +1496,9 @@ fn render_audio_column(
                 "bong_settings_late_night",
                 "Chế độ ban đêm (Late Night)",
                 "Nén dải động nhẹ, làm dịu đỉnh lớn để nghe thoải mái về đêm.",
-                cfg.audio_dsp.late_night,
+                dsp.late_night,
             ) {
-                cfg.audio_dsp.late_night = !cfg.audio_dsp.late_night;
+                dsp.late_night = !dsp.late_night;
                 actions.save_dsp_config = true;
             }
 
@@ -1394,33 +1510,32 @@ fn render_audio_column(
                 "bong_settings_peak_limiter",
                 "Giới hạn đỉnh (Peak Limiter)",
                 "Giới hạn đỉnh -1 dBFS nhìn trước 2 ms chống méo tiếng.",
-                cfg.audio_dsp.peak_limiter,
+                dsp.peak_limiter,
             ) {
-                cfg.audio_dsp.peak_limiter = !cfg.audio_dsp.peak_limiter;
-                actions.save_dsp_config = true;
-            }
-
-            ui.add_space(10.0);
-
-            if toggle_row(
-                ui,
-                theme,
-                "bong_settings_taskbar_thumbbar",
-                "Nút điều khiển trên Taskbar",
-                "Hiện nút Trước / Phát-Dừng / Tiếp trên thanh tác vụ Windows.",
-                cfg.audio_dsp.taskbar_thumbbar,
-            ) {
-                cfg.audio_dsp.taskbar_thumbbar = !cfg.audio_dsp.taskbar_thumbbar;
+                dsp.peak_limiter = !dsp.peak_limiter;
                 actions.save_dsp_config = true;
             }
         });
     });
+}
 
-    ui.add_space(16.0);
+fn render_equalizer_tab(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    dsp: &mut AudioDspConfig,
+    settings_since: Option<f64>,
+    actions: &mut ViewsActions,
+) {
+    ui.label(
+        RichText::new("Equalizer 10 băng tần")
+            .font(theme.semibold(17.0))
+            .color(theme.on_surface),
+    );
+    ui.add_space(8.0);
 
-    arrive::item(ui, settings_since, 3, arrive::RISE, |ui| {
+    arrive::item(ui, settings_since, 0, arrive::RISE, |ui| {
         classic_section_card(ui, theme, |ui| {
-            render_equalizer_section(ui, theme, &mut cfg.audio_dsp, actions);
+            render_equalizer_section(ui, theme, dsp, actions);
         });
     });
 }
@@ -1518,7 +1633,7 @@ fn render_eq_response_curve(
     enabled: bool,
 ) {
     let w = ui.available_width().max(120.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 56.0), Sense::empty());
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 84.0), Sense::empty());
     let p = ui.painter();
 
     p.rect_filled(rect, CornerRadius::same(10), unorm_ink(theme.is_light, 0.04));
@@ -1583,7 +1698,7 @@ fn render_eq_band_sliders(
 ) {
     let total_w = ui.available_width().max(200.0);
     let col_w = total_w / 10.0;
-    let total_h = 136.0_f32;
+    let total_h = 176.0_f32;
     let (full_rect, _) = ui.allocate_exact_size(vec2(total_w, total_h), Sense::empty());
     let track_top = full_rect.top() + 18.0;
     let track_bottom = full_rect.bottom() - 20.0;
@@ -1716,7 +1831,7 @@ fn format_crossfade_ms(ms: u32) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_system_column(
+fn render_system_tab(
     ui: &mut egui::Ui,
     theme: &BongTheme,
     state: &AudioState,
@@ -1727,66 +1842,66 @@ fn render_system_column(
     storage: Option<(&mut cache::Storage, &Path, &mut Option<String>)>,
     actions: &mut ViewsActions,
 ) {
+    let avail_w = ui.available_width();
+    if avail_w >= 720.0 {
+        let col_w = ((avail_w - COLUMN_GAP_X) * 0.5).max(260.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                render_storage_card(ui, theme, settings_since, storage, actions);
+            });
+            ui.add_space(COLUMN_GAP_X);
+            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(col_w);
+                render_system_info_card(
+                    ui,
+                    theme,
+                    state,
+                    cfg,
+                    ram,
+                    gpu_adapter_name,
+                    settings_since,
+                );
+            });
+        });
+    } else {
+        render_storage_card(ui, theme, settings_since, storage, actions);
+        ui.add_space(SECTION_GAP_Y);
+        render_system_info_card(
+            ui,
+            theme,
+            state,
+            cfg,
+            ram,
+            gpu_adapter_name,
+            settings_since,
+        );
+    }
+}
+
+fn render_storage_card(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    settings_since: Option<f64>,
+    storage: Option<(&mut cache::Storage, &Path, &mut Option<String>)>,
+    actions: &mut ViewsActions,
+) {
     ui.label(
-        RichText::new("Hệ thống & Hiệu năng")
+        RichText::new("Lưu trữ & Bộ nhớ đệm")
             .font(theme.semibold(16.0))
             .color(theme.on_surface),
     );
     ui.add_space(8.0);
 
-    arrive::item(ui, settings_since, 3, arrive::RISE, |ui| {
+    arrive::item(ui, settings_since, 0, arrive::RISE, |ui| {
         classic_section_card(ui, theme, |ui| {
             ui.label(
-                RichText::new("Thông tin hệ thống & Typography")
-                    .font(theme.medium(14.0))
-                    .color(theme.on_surface),
-            );
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!(
-                    "Giao diện: {}  |  Preset: {}  |  Font: {}  |  Mono: JetBrains Mono",
-                    cfg.theme_family.display_name(),
-                    cfg.preset.display_name(),
-                    cfg.resolved_font().display_name()
-                ))
-                .font(theme.regular(12.0))
-                .color(theme.on_surface_variant),
-            );
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!("GPU Adapter (D3D11): {gpu_adapter_name}"))
-                    .font(theme.mono(12.0))
-                    .color(theme.on_surface),
-            );
-            ui.label(
-                RichText::new(format!(
-                    "RAM PrivateWS: {:.1} MB  |  WS: {:.1} MB  |  Commit: {:.1} MB",
-                    ram.private_working_set_mb, ram.working_set_mb, ram.private_commit_mb
-                ))
-                .font(theme.mono(12.0))
-                .color(theme.primary),
-            );
-            ui.label(
-                RichText::new(format!(
-                    "Engine generation_id: {}  |  active_voices: {}",
-                    state.generation_id, state.active_voices
-                ))
-                .font(theme.mono(12.0))
-                .color(theme.on_surface_variant),
-            );
-        });
-    });
-
-    ui.add_space(16.0);
-    arrive::item(ui, settings_since, 4, arrive::RISE, |ui| {
-        classic_section_card(ui, theme, |ui| {
-            ui.label(
-                RichText::new("Lưu trữ & Bộ nhớ đệm")
+                RichText::new("Bộ nhớ đệm có thể tạo lại")
                     .font(theme.medium(14.0))
                     .color(theme.on_surface),
             );
             ui.label(
-                RichText::new("Ảnh bìa và dữ liệu tạm có thể tải lại; thư viện, cài đặt và nhật ký được giữ nguyên.")
+                RichText::new("Ảnh bìa và dữ liệu tạm (thumbs, http_cache, stream_cache) có thể tải lại; thư viện, cài đặt và nhật ký được giữ nguyên.")
                     .font(theme.regular(12.0))
                     .color(theme.on_surface_variant),
             );
@@ -1852,6 +1967,66 @@ fn render_system_column(
                     }
                 });
             });
+        });
+    });
+}
+
+fn render_system_info_card(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    state: &AudioState,
+    cfg: &AppearanceConfig,
+    ram: ProcessMemoryMb,
+    gpu_adapter_name: &str,
+    settings_since: Option<f64>,
+) {
+    ui.label(
+        RichText::new("Thông tin ứng dụng & Hệ thống")
+            .font(theme.semibold(16.0))
+            .color(theme.on_surface),
+    );
+    ui.add_space(8.0);
+
+    arrive::item(ui, settings_since, 1, arrive::RISE, |ui| {
+        classic_section_card(ui, theme, |ui| {
+            ui.label(
+                RichText::new(format!("Bông v{}", env!("CARGO_PKG_VERSION")))
+                    .font(theme.medium(14.0))
+                    .color(theme.on_surface),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "Giao diện: {}  |  Preset: {}  |  Font: {}  |  Mono: JetBrains Mono",
+                    cfg.theme_family.display_name(),
+                    cfg.preset.display_name(),
+                    cfg.resolved_font().display_name()
+                ))
+                .font(theme.regular(12.0))
+                .color(theme.on_surface_variant),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("GPU Adapter (D3D11): {gpu_adapter_name}"))
+                    .font(theme.mono(12.0))
+                    .color(theme.on_surface),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "RAM PrivateWS: {:.1} MB  |  WS: {:.1} MB  |  Commit: {:.1} MB",
+                    ram.private_working_set_mb, ram.working_set_mb, ram.private_commit_mb
+                ))
+                .font(theme.mono(12.0))
+                .color(theme.primary),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Engine generation_id: {}  |  active_voices: {}",
+                    state.generation_id, state.active_voices
+                ))
+                .font(theme.mono(12.0))
+                .color(theme.on_surface_variant),
+            );
         });
     });
 }
@@ -1924,6 +2099,7 @@ mod tests {
         };
         let ram = ProcessMemoryMb::default();
 
+        let mut tab = SettingsTab::Appearance;
         let mut out = egui::FullOutput::default();
         for t in [0.0, 0.5] {
             out = ctx.run(
@@ -1940,6 +2116,7 @@ mod tests {
                             &theme,
                             &state,
                             &mut cfg,
+                            &mut tab,
                             ram,
                             "TestGPU",
                             false,
@@ -1956,10 +2133,54 @@ mod tests {
             });
             assert!(found, "preset card '{}' must render", id.display_name());
         }
-        assert!(out.shapes.iter().any(|cs| match &cs.shape {
-            egui::Shape::Text(t) => t.galley.job.text.contains("Hệ giao diện"),
+        for expected in [
+            "Hệ giao diện",
+            "Nút điều khiển trên Taskbar",
+            "Giao diện",
+            "Âm thanh",
+            "Equalizer",
+            "Hệ thống",
+        ] {
+            assert!(
+                out.shapes.iter().any(|cs| match &cs.shape {
+                    egui::Shape::Text(t) => t.galley.job.text.contains(expected),
+                    _ => false,
+                }),
+                "settings appearance tab must render '{expected}'"
+            );
+        }
+        assert!(!out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Text(t) => t.galley.job.text.contains("Plus Jakarta Sans")
+                || t.galley.job.text.contains("Font 4-weight"),
             _ => false,
         }));
+
+        tab = SettingsTab::Audio;
+        for t in [1.0, 1.5] {
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 1600.0))),
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |ctx| {
+                    arrive::begin_frame(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (_, _, _, changed) = render_settings_view(
+                            ui,
+                            &theme,
+                            &state,
+                            &mut cfg,
+                            &mut tab,
+                            ram,
+                            "TestGPU",
+                            false,
+                        );
+                        assert!(!changed);
+                    });
+                },
+            );
+        }
         for expected in [
             "Auto DJ",
             "Smooth",
@@ -1974,14 +2195,9 @@ mod tests {
                     egui::Shape::Text(t) => t.galley.job.text.contains(expected),
                     _ => false,
                 }),
-                "settings audio section must render '{expected}'"
+                "settings audio tab must render '{expected}'"
             );
         }
-        assert!(!out.shapes.iter().any(|cs| match &cs.shape {
-            egui::Shape::Text(t) => t.galley.job.text.contains("Plus Jakarta Sans")
-                || t.galley.job.text.contains("Font 4-weight"),
-            _ => false,
-        }));
     }
 
     #[test]
@@ -2059,9 +2275,11 @@ mod tests {
             let mut storage = cache::Storage::default();
             let mut cache_status = None;
             let temp_dir = std::env::temp_dir().join("bong-settings-cache-ui-test");
-            let mut out = egui::FullOutput::default();
+
+            let mut tab = SettingsTab::Audio;
+            let mut audio_out = egui::FullOutput::default();
             for t in [0.0, 2.0] {
-                out = ctx.run(
+                audio_out = ctx.run(
                     egui::RawInput {
                         screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 2400.0))),
                         time: Some(t),
@@ -2075,6 +2293,44 @@ mod tests {
                                 &theme,
                                 &state,
                                 &mut cfg,
+                                &mut tab,
+                                ProcessMemoryMb::default(),
+                                "TestGPU",
+                                false,
+                                Some((&mut storage, &temp_dir, &mut cache_status)),
+                            );
+                        });
+                    },
+                );
+            }
+            for expected in ["Bước âm lượng", "5%", "Tạm dừng tức thì"] {
+                assert!(
+                    audio_out.shapes.iter().any(|cs| match &cs.shape {
+                        egui::Shape::Text(t) => t.galley.job.text.contains(expected),
+                        _ => false,
+                    }),
+                    "mode {mode:?} audio tab must render '{expected}'"
+                );
+            }
+
+            tab = SettingsTab::System;
+            let mut sys_out = egui::FullOutput::default();
+            for t in [2.5, 4.5] {
+                sys_out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 2400.0))),
+                        time: Some(t),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        arrive::begin_frame(ctx);
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let _ = render_settings_view_with_storage(
+                                ui,
+                                &theme,
+                                &state,
+                                &mut cfg,
+                                &mut tab,
                                 ProcessMemoryMb::default(),
                                 "TestGPU",
                                 false,
@@ -2085,18 +2341,16 @@ mod tests {
                 );
             }
             for expected in [
-                "Bước âm lượng",
-                "5%",
-                "Tạm dừng tức thì",
                 "Lưu trữ & Bộ nhớ đệm",
+                "thumbs, http_cache, stream_cache",
                 "Xóa bộ nhớ đệm",
             ] {
                 assert!(
-                    out.shapes.iter().any(|cs| match &cs.shape {
+                    sys_out.shapes.iter().any(|cs| match &cs.shape {
                         egui::Shape::Text(t) => t.galley.job.text.contains(expected),
                         _ => false,
                     }),
-                    "mode {mode:?} must render '{expected}'"
+                    "mode {mode:?} system tab must render '{expected}'"
                 );
             }
         }
@@ -2143,51 +2397,182 @@ mod tests {
                 cfg.audio_dsp.peak_limiter = true;
                 cfg.audio_dsp.taskbar_thumbbar = true;
 
-                let theme = BongTheme::from_appearance(&cfg, None, Color32::WHITE, false);
+                let theme = BongTheme::from_appearance(
+                    &cfg,
+                    None,
+                    Color32::WHITE,
+                    mode == ThemeMode::Light,
+                );
                 let ctx = egui::Context::default();
                 configure_vietnamese_fonts(&ctx);
                 theme.apply(&ctx);
-                let mut out = egui::FullOutput::default();
-                for t in [0.0, 0.5] {
-                    out = ctx.run(
-                        egui::RawInput {
-                            screen_rect: Some(Rect::from_min_size(
-                                pos2(0.0, 0.0),
-                                vec2(1280.0, 2400.0),
-                            )),
-                            time: Some(t),
-                            ..Default::default()
-                        },
-                        |ctx| {
-                            arrive::begin_frame(ctx);
-                            egui::CentralPanel::default().show(ctx, |ui| {
-                                let _ = render_settings_view(
-                                    ui,
-                                    &theme,
-                                    &state,
-                                    &mut cfg,
-                                    ram,
-                                    "Intel UHD",
-                                    false,
-                                );
-                            });
-                        },
-                    );
+
+                let tab_expectations: [(SettingsTab, &[&str]); 4] = [
+                    (
+                        SettingsTab::Appearance,
+                        &["Giao diện & Chủ đề", "Nút điều khiển trên Taskbar"],
+                    ),
+                    (
+                        SettingsTab::Audio,
+                        &[
+                            "Auto DJ",
+                            "Bước âm lượng",
+                            "Tạm dừng tức thì",
+                            "Dynamic Loudness (ISO 226)",
+                            "Chế độ ban đêm (Late Night)",
+                            "Giới hạn đỉnh (Peak Limiter)",
+                        ],
+                    ),
+                    (
+                        SettingsTab::Equalizer,
+                        &["Equalizer 10 băng tần", "Chống rè (Headroom)", "Reset", "31", "16k"],
+                    ),
+                    (
+                        SettingsTab::System,
+                        &[
+                            "Lưu trữ & Bộ nhớ đệm",
+                            "Xóa bộ nhớ đệm",
+                            "Thông tin ứng dụng & Hệ thống",
+                        ],
+                    ),
+                ];
+
+                let mut t = 0.0_f64;
+                for (tab_kind, expected_labels) in tab_expectations {
+                    let mut tab = tab_kind;
+                    let mut out = egui::FullOutput::default();
+                    for width in [1280.0_f32, 640.0_f32] {
+                        for _ in 0..2 {
+                            t += 0.5;
+                            out = ctx.run(
+                                egui::RawInput {
+                                    screen_rect: Some(Rect::from_min_size(
+                                        pos2(0.0, 0.0),
+                                        vec2(width, 2400.0),
+                                    )),
+                                    time: Some(t),
+                                    ..Default::default()
+                                },
+                                |ctx| {
+                                    arrive::begin_frame(ctx);
+                                    egui::CentralPanel::default().show(ctx, |ui| {
+                                        let _ = render_settings_view(
+                                            ui,
+                                            &theme,
+                                            &state,
+                                            &mut cfg,
+                                            &mut tab,
+                                            ram,
+                                            "Intel UHD",
+                                            false,
+                                        );
+                                    });
+                                },
+                            );
+                        }
+                        for tab_label in SettingsTab::ALL.map(SettingsTab::label) {
+                            assert!(
+                                out.shapes.iter().any(|cs| match &cs.shape {
+                                    egui::Shape::Text(txt) => txt.galley.job.text.contains(tab_label),
+                                    _ => false,
+                                }),
+                                "preset {preset:?} mode {mode:?} tab {tab_kind:?} w={width} must render tab '{tab_label}'"
+                            );
+                        }
+                        for expected in expected_labels {
+                            assert!(
+                                out.shapes.iter().any(|cs| match &cs.shape {
+                                    egui::Shape::Text(txt) => txt.galley.job.text.contains(expected),
+                                    _ => false,
+                                }),
+                                "preset {preset:?} mode {mode:?} tab {tab_kind:?} w={width} must render '{expected}'"
+                            );
+                        }
+                    }
                 }
-                for expected in [
-                    "Dynamic Loudness (ISO 226)",
-                    "Chế độ ban đêm (Late Night)",
-                    "Giới hạn đỉnh (Peak Limiter)",
-                    "Nút điều khiển trên Taskbar",
-                    "Equalizer 10 băng tần",
-                    "Chống rè (Headroom)",
-                ] {
+            }
+        }
+    }
+
+    #[test]
+    fn settings_tabs_isolate_controls_without_duplication() {
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let mut cfg = AppearanceConfig::default();
+        let theme = BongTheme::from_appearance(&cfg, None, FLUENT_FALLBACK_ACCENT, false);
+        theme.apply(&ctx);
+        let state = AudioState {
+            is_playing: false,
+            is_buffering: false,
+            is_crossfading: false,
+            next_ready: false,
+            position_ms: 0,
+            duration_ms: 0,
+            active_track: None,
+            loading_track: None,
+            queue: Vec::new().into(),
+            queue_index: None,
+            crossfade_ms: 2_000,
+            crossfade_style: CrossfadeStyle::AutoDj,
+            repeat_mode: bong::models::RepeatMode::Off,
+            shuffle_enabled: false,
+            volume: 0.8,
+            auto_radio_enabled: true,
+            instant_pause: false,
+            generation_id: 1,
+            confirmed_generation_id: 1,
+            active_voices: 0,
+            last_error: None,
+        };
+        let ram = ProcessMemoryMb::default();
+
+        let markers = [
+            (SettingsTab::Appearance, "Nút điều khiển trên Taskbar"),
+            (SettingsTab::Audio, "Dynamic Loudness (ISO 226)"),
+            (SettingsTab::Equalizer, "Chống rè (Headroom)"),
+            (SettingsTab::System, "Xóa bộ nhớ đệm"),
+        ];
+
+        let mut t = 0.0_f64;
+        for (active, expected_marker) in markers {
+            let mut tab = active;
+            let mut out = egui::FullOutput::default();
+            for _ in 0..2 {
+                t += 0.5;
+                out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 1600.0))),
+                        time: Some(t),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        arrive::begin_frame(ctx);
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let _ = render_settings_view(
+                                ui,
+                                &theme,
+                                &state,
+                                &mut cfg,
+                                &mut tab,
+                                ram,
+                                "TestGPU",
+                                false,
+                            );
+                        });
+                    },
+                );
+            }
+            for (other_tab, marker) in markers {
+                let present = out.shapes.iter().any(|cs| match &cs.shape {
+                    egui::Shape::Text(txt) => txt.galley.job.text.contains(marker),
+                    _ => false,
+                });
+                if other_tab == active {
+                    assert!(present, "tab {active:?} must render '{expected_marker}'");
+                } else {
                     assert!(
-                        out.shapes.iter().any(|cs| match &cs.shape {
-                            egui::Shape::Text(t) => t.galley.job.text.contains(expected),
-                            _ => false,
-                        }),
-                        "preset {preset:?} mode {mode:?} must render '{expected}'"
+                        !present,
+                        "tab {active:?} must not duplicate '{marker}' from {other_tab:?}"
                     );
                 }
             }

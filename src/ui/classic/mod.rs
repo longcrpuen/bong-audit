@@ -54,7 +54,7 @@ use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{
     ArtistPageState, DetailKindKey, ExploreState, LibrarySubTab, MascotSlots, NavDestination,
     PlayerBarActions, SearchBarAction, SearchBarState, SearchDetailView, SearchState,
-    SeekLatchState, ToastState, ToastUndoAction, ViewKey, ViewsActions, WindowActions,
+    SeekLatchState, SettingsTab, ToastState, ToastUndoAction, ViewKey, ViewsActions, WindowActions,
 };
 use crate::ui::volume_wheel::VolumeWheel;
 use crate::ui::wallpaper::WallpaperBackdrop;
@@ -121,6 +121,7 @@ pub struct ClassicShell {
     pub mascot_slots: MascotSlots,
     pub nav: NavDestination,
     pub library_subtab: LibrarySubTab,
+    pub settings_tab: SettingsTab,
     pub pending_scroll_reset: bool,
     pub rail_expanded: bool,
     pub rail_width: f32,
@@ -178,6 +179,7 @@ impl ClassicShell {
             mascot_slots: MascotSlots::default(),
             nav: NavDestination::Home,
             library_subtab: LibrarySubTab::History,
+            settings_tab: SettingsTab::default(),
             pending_scroll_reset: false,
             rail_expanded: true,
             rail_width: RAIL_EXPANDED_W,
@@ -185,6 +187,7 @@ impl ClassicShell {
             last_view_key: ViewKey {
                 nav: NavDestination::Home,
                 library_subtab: LibrarySubTab::History,
+                settings_tab: SettingsTab::default(),
                 explore_vibe,
                 detail: DetailKindKey::None,
                 search_gen: 0,
@@ -239,6 +242,7 @@ impl ClassicShell {
         ViewKey {
             nav: self.nav,
             library_subtab: self.library_subtab,
+            settings_tab: self.settings_tab,
             explore_vibe: explore_state.selected_vibe_id,
             detail,
             search_gen,
@@ -680,6 +684,7 @@ impl ClassicShell {
                                     &self.theme,
                                     input.state,
                                     &mut self.appearance,
+                                    &mut self.settings_tab,
                                     input.ram,
                                     input.gpu_adapter_name,
                                     reset_scroll,
