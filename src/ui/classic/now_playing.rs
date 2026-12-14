@@ -640,7 +640,7 @@ pub fn render_now_playing_sheet_ex(
                         mix_rgb(theme.on_surface_variant, theme.on_surface, h),
                         step.ctrl_alpha,
                     );
-                    icons::paint_chevron_up_down_icon(painter, close_center, 16.0, true, chev_fg);
+                    icons::paint_chevron_up_down_icon(painter, close_center, 19.0, true, chev_fg);
                     if close_resp.on_hover_text("Thu gọn (Esc)").clicked()
                         && step.ctrl_alpha >= 0.5
                     {
@@ -706,7 +706,7 @@ pub fn render_now_playing_sheet_ex(
                     icons::paint_chevron_up_down_icon(
                         &gfx,
                         close_pill_rect.center(),
-                        16.0,
+                        18.0,
                         true,
                         chev_fg,
                     );
@@ -1246,7 +1246,7 @@ fn render_np_top_right_pill(
             },
             ctrl_alpha,
         );
-        icons::paint_more_horiz_icon(ui.painter(), trigger_rect.center(), 17.0, icon_fg);
+        icons::paint_more_horiz_icon(ui.painter(), trigger_rect.center(), 18.0, icon_fg);
         ui.ctx().data_mut(|d| {
             d.insert_temp(state_id, (false, any_focus, shown));
         });
@@ -1295,7 +1295,7 @@ fn render_np_top_right_pill(
         icons::paint_fullscreen_icon(
             strip_ui.painter(),
             fs_rect.center(),
-            15.0,
+            if in_notch { 16.5 } else { 18.0 },
             window_fullscreen,
             fs_fg,
         );
@@ -1369,7 +1369,7 @@ fn render_np_top_right_pill(
     icons::paint_more_horiz_icon(
         ui.painter(),
         trigger_rect.center(),
-        17.0,
+        18.0,
         if trig_resp.hovered() {
             Color32::WHITE
         } else {
@@ -1778,7 +1778,7 @@ fn render_now_playing_stage(
                     if fill_a > 0.002 {
                         ui.painter().circle_filled(c, r, unorm_black(fill_a));
                     }
-                    let icon_sz = 20.0 * b_scale;
+                    let icon_sz = 22.0 * b_scale;
                     let fg = Color32::WHITE.gamma_multiply(h);
                     if is_next {
                         icons::paint_next_icon_for_preset(

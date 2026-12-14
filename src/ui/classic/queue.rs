@@ -506,7 +506,7 @@ fn render_queue_drawer_contents(
     } else {
         theme.on_surface_variant
     };
-    icons::paint_trash_icon(ui.painter(), hdr.trash_rect.center(), 18.5, trash_fg);
+    icons::paint_trash_icon(ui.painter(), hdr.trash_rect.center(), 19.5, trash_fg);
     if !queue_empty && trash_resp.on_hover_text("Xóa hàng đợi").clicked() {
         actions.clear_queue = true;
     }
@@ -527,7 +527,7 @@ fn render_queue_drawer_contents(
     } else {
         theme.on_surface_variant
     };
-    icons::paint_close_icon(ui.painter(), hdr.close_rect.center(), 19.0, close_fg);
+    icons::paint_close_icon(ui.painter(), hdr.close_rect.center(), 20.0, close_fg);
     if close_resp.on_hover_text("Đóng hàng đợi").clicked() {
         *close_requested = true;
     }
@@ -898,7 +898,7 @@ pub(crate) fn render_queue_track_row(
                             } else {
                                 theme.on_surface_variant
                             };
-                            icons::paint_trash_icon(p, c, 14.5, fg);
+                            icons::paint_trash_icon(p, c, 16.5, fg);
                         },
                     );
                     if rm_resp.clicked() {
@@ -914,7 +914,7 @@ pub(crate) fn render_queue_track_row(
                     heart_id,
                     is_liked,
                     vec2(28.0, 28.0),
-                    17.0,
+                    18.0,
                     theme,
                 );
                 if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {

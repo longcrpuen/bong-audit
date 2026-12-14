@@ -120,7 +120,7 @@ pub fn render_search_bar_ex(
             } else {
                 theme.on_surface_variant
             };
-            vector::paint_icon(ui.painter(), IconKey::Search, icon_rect.center(), 17.0, icon_fg);
+            vector::paint_icon(ui.painter(), IconKey::Search, icon_rect.center(), 19.0, icon_fg);
 
             if (has_focus || state.suggestions_open) && !state.suggestions.is_empty() {
                 let mut down = false;
@@ -197,7 +197,7 @@ pub fn render_search_bar_ex(
                     crate::ui::classic::icons::paint_close_icon(
                         ui.painter(),
                         clr_rect.center(),
-                        14.0,
+                        16.0,
                         fg,
                     );
                     if clr_resp.clicked() {

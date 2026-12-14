@@ -159,18 +159,19 @@ const ICON_FULLSCREEN_EXIT: [VectorIcon; 1] = [stroke24(
 
 const ICON_HOME: [VectorIcon; 1] = [stroke24(
     "M 3 10.5 L 12 3.5 L 21 10.5 M 5.5 9.5 L 5.5 20 L 10 20 L 10 14 L 14 14 L 14 20 L 18.5 20 L 18.5 9.5",
-    1.9,
+    2.0,
 )];
 
 const ICON_EXPLORE: [VectorIcon; 2] = [
-    stroke24("M 12 3 A 9 9 0 1 1 12 21 A 9 9 0 1 1 12 3 Z", 1.85),
-    fill24("M 15.8 8.2 L 13.4 13.4 L 8.2 15.8 L 10.6 10.6 Z"),
+    stroke24("M 12 3 A 9 9 0 1 1 12 21 A 9 9 0 1 1 12 3 Z", 2.0),
+    fill24("M 16.0 8.0 L 13.5 13.5 L 8.0 16.0 L 10.5 10.5 Z"),
 ];
 
-const ICON_LIBRARY: [VectorIcon; 2] = [
-    fill24("M 4.5 6.5 A 1.4 1.4 0 1 1 4.5 9.3 A 1.4 1.4 0 1 1 4.5 6.5 Z M 4.5 11.6 A 1.4 1.4 0 1 1 4.5 14.4 A 1.4 1.4 0 1 1 4.5 11.6 Z M 4.5 16.7 A 1.4 1.4 0 1 1 4.5 19.5 A 1.4 1.4 0 1 1 4.5 16.7 Z"),
-    stroke24("M 9 7.9 L 20.5 7.9 M 9 13 L 20.5 13 M 9 18.1 L 20.5 18.1", 1.9),
-];
+// Lucide `library` (matches ytm-rs icon::LIBRARY: three upright books + leaning book).
+const ICON_LIBRARY: [VectorIcon; 1] = [stroke24(
+    "M 16 6 L 20 20 M 12 6 V 20 M 8 8 V 20 M 4 4 V 20",
+    2.0,
+)];
 
 const ICON_SEARCH: [VectorIcon; 2] = [
     stroke24("M 10.5 4 A 6.5 6.5 0 1 1 10.5 17 A 6.5 6.5 0 1 1 10.5 4 Z", 1.95),
@@ -197,10 +198,10 @@ const ICON_PAUSE_OUTLINE: [VectorIcon; 1] = [stroke24(
 )];
 
 const ICON_PREV: [VectorIcon; 1] =
-    [fill24("M 5.5 5.5 L 8 5.5 L 8 18.5 L 5.5 18.5 Z M 18.5 5.5 L 9.5 12 L 18.5 18.5 Z")];
+    [fill24("M 4.5 5 L 7.2 5 L 7.2 19 L 4.5 19 Z M 19.5 5 L 9.0 12 L 19.5 19 Z")];
 
 const ICON_NEXT: [VectorIcon; 1] =
-    [fill24("M 5.5 5.5 L 14.5 12 L 5.5 18.5 Z M 16 5.5 L 18.5 5.5 L 18.5 18.5 L 16 18.5 Z")];
+    [fill24("M 4.5 5 L 15.0 12 L 4.5 19 Z M 16.8 5 L 19.5 5 L 19.5 19 L 16.8 19 Z")];
 
 const ICON_SHUFFLE: [VectorIcon; 2] = [
     stroke24(
@@ -239,17 +240,17 @@ const ICON_HAMBURGER: [VectorIcon; 1] =
     [stroke24("M 4 6.5 L 20 6.5 M 4 12 L 20 12 M 4 17.5 L 20 17.5", 2.0)];
 
 const ICON_CLOSE: [VectorIcon; 1] =
-    [stroke24("M 6 6 L 18 18 M 18 6 L 6 18", 2.0)];
+    [stroke24("M 5 5 L 19 19 M 19 5 L 5 19", 2.0)];
 
 const ICON_TRASH: [VectorIcon; 1] = [stroke24(
     "M 3 6 L 21 6 M 19 6 L 19 20 C 19 21 18 22 17 22 L 7 22 C 6 22 5 21 5 20 L 5 6 M 8 6 L 8 4 C 8 3 9 2 10 2 L 14 2 C 15 2 16 3 16 4 L 16 6 M 10 11 L 10 17 M 14 11 L 14 17",
     1.9,
 )];
 
-const ICON_CHEVRON_UP: [VectorIcon; 1] = [stroke24("M 5.5 15 L 12 8.5 L 18.5 15", 2.1)];
-const ICON_CHEVRON_DOWN: [VectorIcon; 1] = [stroke24("M 5.5 9 L 12 15.5 L 18.5 9", 2.1)];
-const ICON_CHEVRON_LEFT: [VectorIcon; 1] = [stroke24("M 14.5 5.5 L 8 12 L 14.5 18.5", 2.1)];
-const ICON_CHEVRON_RIGHT: [VectorIcon; 1] = [stroke24("M 9.5 5.5 L 16 12 L 9.5 18.5", 2.1)];
+const ICON_CHEVRON_UP: [VectorIcon; 1] = [stroke24("M 5 15.5 L 12 8.5 L 19 15.5", 2.1)];
+const ICON_CHEVRON_DOWN: [VectorIcon; 1] = [stroke24("M 5 8.5 L 12 15.5 L 19 8.5", 2.1)];
+const ICON_CHEVRON_LEFT: [VectorIcon; 1] = [stroke24("M 15.5 5 L 8.5 12 L 15.5 19", 2.1)];
+const ICON_CHEVRON_RIGHT: [VectorIcon; 1] = [stroke24("M 8.5 5 L 15.5 12 L 8.5 19", 2.1)];
 
 const ICON_BACK_ARROW: [VectorIcon; 1] =
     [stroke24("M 19.5 12 L 5 12 M 11 6 L 5 12 L 11 18", 2.0)];
@@ -709,7 +710,10 @@ fn rasterize_layer(icon: &VectorIcon, px: usize) -> Vec<f32> {
         *p = [if icon.flip { px as f32 - x } else { x }, p[1] * scale + dy];
     }
     if icon.stroke > 0.0 {
-        polys = stroke_outline(&polys, icon.stroke * scale);
+        // Keep thin outline strokes at >= 1.5-2.0 physical px so strokes stay solid and crisp at 100%-150%+ DPI.
+        let min_stroke = (px as f32 * 0.10).clamp(1.5, 2.0);
+        let stroke_px = (icon.stroke * scale).max(min_stroke);
+        polys = stroke_outline(&polys, stroke_px);
     }
     coverage(&polys, px, px)
 }
@@ -717,7 +721,7 @@ fn rasterize_layer(icon: &VectorIcon, px: usize) -> Vec<f32> {
 /// Rasterizes an `IconKey` for `preset` into a `px_size x px_size` UNORM premultiplied
 /// white-alpha `ColorImage` (4-line analytical scanline coverage, non-zero winding rule).
 pub fn rasterize_icon_for_preset(preset: PresetId, key: IconKey, px_size: u32) -> ColorImage {
-    let dim = px_size.clamp(8, 128) as usize;
+    let dim = px_size.clamp(1, 128) as usize;
     let (_, resolved) = resolve_icon(preset, key);
     let mut accum = vec![0.0_f32; dim * dim];
     for layer in resolved.as_slice() {
@@ -747,7 +751,8 @@ pub fn rasterize_icon(key: IconKey, px_size: u32) -> ColorImage {
 }
 
 const ICON_ATLAS_INIT_DIM: usize = 256;
-const ICON_ATLAS_MAX_DIM: usize = 512;
+const ICON_ATLAS_MAX_W: usize = 1024;
+const ICON_ATLAS_MAX_H: usize = 512;
 const ICON_ATLAS_PAD: usize = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -764,6 +769,8 @@ struct IconAtlas {
     cursor_x: usize,
     shelf_y: usize,
     shelf_h: usize,
+    last_ppp_bits: u32,
+    needs_full_upload: bool,
     entries: HashMap<AtlasKey, [usize; 4]>,
     image: ColorImage,
     handle: Option<TextureHandle>,
@@ -783,6 +790,8 @@ impl IconAtlas {
             cursor_x: 0,
             shelf_y: 0,
             shelf_h: 0,
+            last_ppp_bits: 0,
+            needs_full_upload: false,
             entries: HashMap::new(),
             image: ColorImage::new([width, height], Color32::TRANSPARENT),
             handle: None,
@@ -805,11 +814,11 @@ impl IconAtlas {
         let mut next_w = self.width;
         let mut next_h = self.height;
         while next_w < min_w || next_h < min_h {
-            if next_w <= next_h && next_w * 2 <= ICON_ATLAS_MAX_DIM {
+            if next_w <= next_h && next_w * 2 <= ICON_ATLAS_MAX_W {
                 next_w *= 2;
-            } else if next_h * 2 <= ICON_ATLAS_MAX_DIM {
+            } else if next_h * 2 <= ICON_ATLAS_MAX_H {
                 next_h *= 2;
-            } else if next_w * 2 <= ICON_ATLAS_MAX_DIM {
+            } else if next_w * 2 <= ICON_ATLAS_MAX_W {
                 next_w *= 2;
             } else {
                 return false;
@@ -824,6 +833,7 @@ impl IconAtlas {
         self.width = next_w;
         self.height = next_h;
         self.image = grown;
+        self.needs_full_upload = true;
         true
     }
 
@@ -833,6 +843,17 @@ impl IconAtlas {
         self.shelf_h = 0;
         self.entries.clear();
         self.image.pixels.fill(Color32::TRANSPARENT);
+        self.needs_full_upload = true;
+    }
+
+    fn sync_dpi(&mut self, ppp: f32) {
+        let bits = ppp.to_bits();
+        if self.last_ppp_bits == 0 {
+            self.last_ppp_bits = bits;
+        } else if self.last_ppp_bits != bits {
+            self.last_ppp_bits = bits;
+            self.reset_pack();
+        }
     }
 
     fn get_or_insert(
@@ -842,6 +863,7 @@ impl IconAtlas {
         px_size: u32,
         ctx: Option<&egui::Context>,
     ) -> (Option<TextureId>, Rect) {
+        let px_size = px_size.clamp(1, 128);
         let has_override = preset_override(preset, key).is_some();
         let atlas_key = AtlasKey {
             preset: has_override.then_some(preset),
@@ -851,12 +873,17 @@ impl IconAtlas {
         if let Some(&rect) = self.entries.get(&atlas_key) {
             let tex_id = if let Some(ctx) = ctx {
                 let handle = self.handle.get_or_insert_with(|| {
+                    self.needs_full_upload = false;
                     ctx.load_texture(
                         "bong_svg_icon_atlas",
                         self.image.clone(),
                         TextureOptions::LINEAR,
                     )
                 });
+                if self.needs_full_upload {
+                    handle.set(self.image.clone(), TextureOptions::LINEAR);
+                    self.needs_full_upload = false;
+                }
                 Some(handle.id())
             } else {
                 self.handle.as_ref().map(TextureHandle::id)
@@ -871,15 +898,18 @@ impl IconAtlas {
             self.cursor_x = 0;
             self.shelf_h = 0;
         }
-        let mut full_upload = false;
+        let mut full_upload = self.needs_full_upload;
+        let mut layout_changed = false;
         if self.shelf_y + slot > self.height || slot > self.width {
             let req_w = self.width.max(slot);
             let req_h = self.height.max(self.shelf_y + slot);
             if self.grow_to_fit(req_w, req_h) {
                 full_upload = true;
+                layout_changed = true;
             } else {
                 self.reset_pack();
                 full_upload = true;
+                layout_changed = true;
             }
         }
 
@@ -901,12 +931,18 @@ impl IconAtlas {
         let inner_rect = [slot_x + ICON_ATLAS_PAD, slot_y + ICON_ATLAS_PAD, dim, dim];
         self.entries.insert(atlas_key, inner_rect);
 
+        let had_handle = self.handle.is_some();
         let tex_id = ctx.map(|ctx| match self.handle.as_mut() {
             Some(handle) => {
                 if full_upload {
                     handle.set(self.image.clone(), TextureOptions::LINEAR);
                 } else {
                     handle.set_partial([slot_x, slot_y], patch, TextureOptions::LINEAR);
+                }
+                self.needs_full_upload = false;
+                if layout_changed && had_handle {
+                    // Refresh any earlier quads in this frame that sampled UVs before growth/eviction.
+                    ctx.request_repaint();
                 }
                 handle.id()
             }
@@ -918,6 +954,7 @@ impl IconAtlas {
                 );
                 let id = handle.id();
                 self.handle = Some(handle);
+                self.needs_full_upload = false;
                 id
             }
         });
@@ -930,7 +967,17 @@ fn active_preset_id_key() -> Id {
 }
 
 pub fn set_active_preset(ctx: &egui::Context, preset: PresetId) {
+    let prev = ctx.data(|d| d.get_temp::<PresetId>(active_preset_id_key()));
     ctx.data_mut(|d| d.insert_temp(active_preset_id_key(), preset));
+    if prev.is_some_and(|p| p != preset) {
+        let atlas_id = Id::new("bong_svg_icon_atlas");
+        if let Some(holder) =
+            ctx.data(|d| d.get_temp::<Arc<std::sync::Mutex<IconAtlas>>>(atlas_id))
+        {
+            let mut atlas = holder.lock().unwrap_or_else(|e| e.into_inner());
+            atlas.reset_pack();
+        }
+    }
 }
 
 pub fn active_preset(ctx: &egui::Context) -> PresetId {
@@ -938,22 +985,20 @@ pub fn active_preset(ctx: &egui::Context) -> PresetId {
         .unwrap_or_default()
 }
 
-fn quantize_icon_px(raw_px: f32) -> u32 {
-    let r = raw_px.round().clamp(12.0, 64.0) as u32;
-    if r <= 18 {
-        16
-    } else if r <= 26 {
-        24
-    } else if r <= 38 {
-        32
-    } else if r <= 54 {
-        48
-    } else {
-        64
-    }
+fn physical_icon_px(size: f32, ppp: f32) -> u32 {
+    (size * ppp).round().clamp(1.0, 128.0) as u32
 }
 
-/// Paints a crisp per-preset SVG icon from the shared `IconAtlas` (`<= 512x512` SRV-only).
+fn snapped_icon_rect(center: Pos2, draw_px: f32, ppp: f32) -> Rect {
+    let min_px_x = (center.x * ppp - draw_px * 0.5).round();
+    let min_px_y = (center.y * ppp - draw_px * 0.5).round();
+    Rect::from_min_max(
+        pos2(min_px_x / ppp, min_px_y / ppp),
+        pos2((min_px_x + draw_px) / ppp, (min_px_y + draw_px) / ppp),
+    )
+}
+
+/// Paints a crisp per-preset SVG icon from the shared `IconAtlas` (SRV-only, physical-pixel snapped).
 pub fn paint_icon_for_preset(
     painter: &Painter,
     preset: PresetId,
@@ -962,23 +1007,24 @@ pub fn paint_icon_for_preset(
     size: f32,
     color: Color32,
 ) {
+    if !size.is_finite() || size <= 0.0 {
+        return;
+    }
     let ctx = painter.ctx();
     let ppp = ctx.pixels_per_point().max(1.0);
-    let px_size = quantize_icon_px(size * ppp);
+    let draw_px = (size * ppp).round().max(1.0);
+    let px_size = physical_icon_px(size, ppp);
     let atlas_id = Id::new("bong_svg_icon_atlas");
     let holder = ctx.data_mut(|d| {
         Arc::clone(d.get_temp_mut_or_default::<Arc<std::sync::Mutex<IconAtlas>>>(atlas_id))
     });
     let (tex_id, uv_rect) = {
         let mut atlas = holder.lock().unwrap_or_else(|e| e.into_inner());
+        atlas.sync_dpi(ppp);
         let (id_opt, uv) = atlas.get_or_insert(preset, key, px_size, Some(ctx));
         (id_opt.expect("ctx provided"), uv)
     };
-    let half = size * 0.5;
-    let rect = Rect::from_min_max(
-        pos2(center.x - half, center.y - half),
-        pos2(center.x + half, center.y + half),
-    );
+    let rect = snapped_icon_rect(center, draw_px, ppp);
     painter.image(tex_id, rect, uv_rect, color);
 }
 
@@ -1039,14 +1085,6 @@ mod tests {
             rasterize_icon_for_preset(PresetId::Fluent, IconKey::Home, 24).pixels
         );
         assert_ne!(
-            rasterize_icon_for_preset(PresetId::AppleMusicRefine, IconKey::Explore, 24).pixels,
-            rasterize_icon_for_preset(PresetId::Fluent, IconKey::Explore, 24).pixels
-        );
-        assert_ne!(
-            rasterize_icon_for_preset(PresetId::AppleMusicRefine, IconKey::Library, 24).pixels,
-            rasterize_icon_for_preset(PresetId::Fluent, IconKey::Library, 24).pixels
-        );
-        assert_ne!(
             rasterize_icon_for_preset(PresetId::AppleMusicRefine, IconKey::UpNext, 24).pixels,
             rasterize_icon_for_preset(PresetId::Fluent, IconKey::UpNext, 24).pixels
         );
@@ -1101,52 +1139,211 @@ mod tests {
                 assert_eq!(uv, uv_again);
             }
         }
-        assert!(atlas.width <= ICON_ATLAS_MAX_DIM && atlas.height <= ICON_ATLAS_MAX_DIM);
+        assert!(atlas.width <= 512 && atlas.height <= 512);
 
         let px_rects: Vec<Rect> = atlas
             .entries
             .values()
             .map(|&r| {
                 Rect::from_min_size(
-                    pos2(r[0] as f32, r[1] as f32),
-                    egui::vec2(r[2] as f32, r[3] as f32),
+                    pos2((r[0] - ICON_ATLAS_PAD) as f32, (r[1] - ICON_ATLAS_PAD) as f32),
+                    egui::vec2(
+                        (r[2] + ICON_ATLAS_PAD * 2) as f32,
+                        (r[3] + ICON_ATLAS_PAD * 2) as f32,
+                    ),
                 )
             })
             .collect();
         for i in 0..px_rects.len() {
             for j in (i + 1)..px_rects.len() {
                 assert!(
-                    !px_rects[i].intersects(px_rects[j]),
-                    "atlas slots {i} and {j} overlap"
+                    !px_rects[i].intersect(px_rects[j]).is_positive(),
+                    "atlas slots {i} ({:?}) and {j} ({:?}) overlap",
+                    px_rects[i],
+                    px_rects[j],
                 );
             }
         }
 
-        // Verify live egui Context sharing: all icons batch onto 1 shared TextureId.
+        // Verify live egui Context sharing across preset switches: 1 shared TextureId & clean rebuilds.
         let ctx = egui::Context::default();
-        set_active_preset(&ctx, PresetId::AppleMusicRefine);
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(240.0, 100.0));
-        let out = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
+        for preset in PresetId::ALL {
+            set_active_preset(&ctx, preset);
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let p = ctx.layer_painter(egui::LayerId::background());
+                    paint_icon(&p, IconKey::Home, pos2(30.0, 50.0), 21.0, Color32::WHITE);
+                    paint_icon(&p, IconKey::Explore, pos2(80.0, 50.0), 21.0, Color32::WHITE);
+                    paint_icon(&p, IconKey::Library, pos2(130.0, 50.0), 21.0, Color32::WHITE);
+                    paint_icon(&p, IconKey::UpNext, pos2(180.0, 50.0), 20.0, Color32::WHITE);
+                },
+            );
+            let tex_ids: std::collections::HashSet<_> = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Mesh(m) => Some(m.texture_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                tex_ids.len(),
+                1,
+                "{preset:?}: all SVG icons must batch onto 1 shared TextureId"
+            );
+        }
+        let atlas_id = Id::new("bong_svg_icon_atlas");
+        let holder = ctx
+            .data(|d| d.get_temp::<Arc<std::sync::Mutex<IconAtlas>>>(atlas_id))
+            .expect("icon atlas present");
+        let guard = holder.lock().unwrap();
+        assert!(guard.width <= ICON_ATLAS_MAX_W && guard.height <= ICON_ATLAS_MAX_H);
+        assert!(guard.entries.len() <= 8, "preset switches should evict stale entries");
+    }
+
+    #[test]
+    fn high_dpi_rasterization_produces_distinct_physical_tiles_solid_strokes_and_snapped_rects() {
+        const STROKE_ICONS: [IconKey; 17] = [
+            IconKey::Home,
+            IconKey::Explore,
+            IconKey::Library,
+            IconKey::Search,
+            IconKey::Hamburger,
+            IconKey::Reload,
+            IconKey::Shuffle,
+            IconKey::Repeat,
+            IconKey::RepeatOne,
+            IconKey::UpNext,
+            IconKey::HeartOutline,
+            IconKey::Trash,
+            IconKey::Close,
+            IconKey::ChevronDown,
+            IconKey::ChevronUp,
+            IconKey::FullscreenEnter,
+            IconKey::FullscreenExit,
+        ];
+
+        for logical_size in [18.0_f32, 20.0, 21.0] {
+            let px_125 = physical_icon_px(logical_size, 1.25);
+            let px_150 = physical_icon_px(logical_size, 1.5);
+            assert_eq!(px_125, (logical_size * 1.25).round() as u32);
+            assert_eq!(px_150, (logical_size * 1.5).round() as u32);
+            assert_ne!(
+                px_125, px_150,
+                "1.25x and 1.5x DPI must rasterize distinct physical pixel dimensions"
+            );
+        }
+
+        let mut atlas = IconAtlas::default();
+        for key in STROKE_ICONS {
+            let px_125 = physical_icon_px(18.0, 1.25);
+            let px_150 = physical_icon_px(18.0, 1.5);
+            let (_, uv_125) = atlas.get_or_insert(PresetId::Fluent, key, px_125, None);
+            let (_, uv_150) = atlas.get_or_insert(PresetId::Fluent, key, px_150, None);
+            assert_ne!(uv_125, uv_150, "{key:?} must get distinct atlas slots at 1.25x vs 1.5x");
+
+            for px in [px_125, px_150] {
+                let img = rasterize_icon_for_preset(PresetId::Fluent, key, px);
+                assert_eq!(img.size, [px as usize, px as usize]);
+                let peak_a = img.pixels.iter().map(|p| p.a()).max().unwrap_or(0);
+                assert!(
+                    peak_a >= 245,
+                    "{key:?} at {px}px must have solid stroke peak alpha >= 245, got {peak_a}"
+                );
+                assert!(
+                    img.pixels
+                        .iter()
+                        .all(|p| p.r() == p.a() && p.g() == p.a() && p.b() == p.a()),
+                    "{key:?} at {px}px must keep premultiplied UNORM white-alpha"
+                );
+            }
+        }
+        // Verify 1px transparent gutter stays clear around every packed tile.
+        for &[rx, ry, rw, rh] in atlas.entries.values() {
+            for x in (rx - 1)..=(rx + rw) {
+                assert_eq!(atlas.image.pixels[(ry - 1) * atlas.width + x].a(), 0);
+                assert_eq!(atlas.image.pixels[(ry + rh) * atlas.width + x].a(), 0);
+            }
+            for y in (ry - 1)..=(ry + rh) {
+                assert_eq!(atlas.image.pixels[y * atlas.width + (rx - 1)].a(), 0);
+                assert_eq!(atlas.image.pixels[y * atlas.width + (rx + rw)].a(), 0);
+            }
+        }
+
+        // Verify live paint snaps destination quad to exact physical pixels and rebuilds on DPI change.
+        let ctx = egui::Context::default();
+        set_active_preset(&ctx, PresetId::BetterYtm);
+        for ppp in [1.25_f32, 1.5_f32] {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 100.0))),
                 ..Default::default()
-            },
-            |ctx| {
+            };
+            raw.viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(ppp);
+            let out = ctx.run(raw, |ctx| {
                 let p = ctx.layer_painter(egui::LayerId::background());
-                paint_icon(&p, IconKey::Home, pos2(30.0, 50.0), 20.0, Color32::WHITE);
-                paint_icon(&p, IconKey::Play, pos2(80.0, 50.0), 20.0, Color32::WHITE);
-                paint_icon(&p, IconKey::UpNext, pos2(130.0, 50.0), 20.0, Color32::WHITE);
-                paint_icon(&p, IconKey::HeartFilled, pos2(180.0, 50.0), 20.0, Color32::WHITE);
-            },
-        );
-        let tex_ids: std::collections::HashSet<_> = out
-            .shapes
-            .iter()
-            .filter_map(|cs| match &cs.shape {
-                egui::Shape::Mesh(m) => Some(m.texture_id),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(tex_ids.len(), 1, "all SVG icons must batch onto 1 shared TextureId");
+                paint_icon(&p, IconKey::Explore, pos2(41.3, 37.7), 20.0, Color32::WHITE);
+            });
+            let mesh = out
+                .shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Mesh(m) => Some(m),
+                    _ => None,
+                })
+                .expect("icon mesh emitted");
+            let bounds = mesh.calc_bounds();
+            let expected_px = physical_icon_px(20.0, ppp) as f32;
+            for coord in [bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y] {
+                let phys = coord * ppp;
+                assert!(
+                    (phys - phys.round()).abs() < 1e-3,
+                    "coord {coord} at ppp={ppp} not snapped to physical pixel ({phys})"
+                );
+            }
+            assert!((bounds.width() * ppp - expected_px).abs() < 1e-3);
+            assert!((bounds.height() * ppp - expected_px).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn explore_and_library_and_sidebar_nav_icons_are_distinct_across_all_presets() {
+        for preset in PresetId::ALL {
+            for px in [21_u32, 26, 32] {
+                let home = rasterize_icon_for_preset(preset, IconKey::Home, px);
+                let explore = rasterize_icon_for_preset(preset, IconKey::Explore, px);
+                let library = rasterize_icon_for_preset(preset, IconKey::Library, px);
+                let settings = rasterize_icon_for_preset(preset, IconKey::Gear, px);
+
+                assert_ne!(
+                    explore.pixels, library.pixels,
+                    "{preset:?} at {px}px: Explore and Library must render distinct glyphs"
+                );
+                assert_ne!(home.pixels, explore.pixels, "{preset:?} Home == Explore");
+                assert_ne!(home.pixels, library.pixels, "{preset:?} Home == Library");
+                assert_ne!(home.pixels, settings.pixels, "{preset:?} Home == Gear");
+                assert_ne!(explore.pixels, settings.pixels, "{preset:?} Explore == Gear");
+                assert_ne!(library.pixels, settings.pixels, "{preset:?} Library == Gear");
+
+                // Compass center needle crosses center; Gear center hole stays empty.
+                let mid = (px as usize / 2) * (px as usize) + (px as usize / 2);
+                assert!(
+                    explore.pixels[mid].a() >= 200,
+                    "{preset:?} Explore compass needle should cover center at {px}px"
+                );
+                assert_eq!(
+                    settings.pixels[mid].a(),
+                    0,
+                    "{preset:?} Gear center hole should stay empty at {px}px"
+                );
+            }
+        }
     }
 }

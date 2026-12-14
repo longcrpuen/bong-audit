@@ -198,7 +198,7 @@ fn render_reload_button(ui: &mut egui::Ui, theme: &BongTheme, hover_pill: Color3
             } else {
                 theme.on_surface_variant
             };
-            icons::paint_reload_icon(p, c, 18.0, fg);
+            icons::paint_reload_icon(p, c, 19.0, fg);
         },
     )
     .clicked()
@@ -1367,7 +1367,7 @@ fn draw_nav_icon(
         NavDestination::Settings => IconKey::Gear,
         NavDestination::Artist => IconKey::Artist,
     };
-    vector::paint_icon_for_preset(painter, preset, key, c, 20.0, fg);
+    vector::paint_icon_for_preset(painter, preset, key, c, 21.0, fg);
 }
 
 pub fn top_fade_alpha(page_scrolled: f32) -> f32 {

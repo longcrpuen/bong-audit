@@ -64,12 +64,12 @@ pub fn paint_play_icon(painter: &Painter, center: Pos2, size: f32, color: Color3
 
 /// Bold rounded vertical pause bars for the Player Bar (`height = 2 * radius`).
 pub fn paint_pause_bars(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
-    vector::paint_icon(painter, IconKey::Pause, center, radius * 2.75, color);
+    vector::paint_icon(painter, IconKey::Pause, center, radius * 3.0, color);
 }
 
 /// Crisp optically centered right-pointing triangle for the Player Bar (`height = 2 * radius`).
 pub fn paint_play_triangle(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
-    vector::paint_icon(painter, IconKey::Play, center, radius * 2.75, color);
+    vector::paint_icon(painter, IconKey::Play, center, radius * 3.0, color);
 }
 
 pub fn paint_lucide_play_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
@@ -101,7 +101,7 @@ pub fn paint_next_icon_for_preset(
 }
 
 pub fn paint_hamburger_icon(painter: &Painter, center: Pos2, color: Color32) {
-    vector::paint_icon(painter, IconKey::Hamburger, center, 19.0, color);
+    vector::paint_icon(painter, IconKey::Hamburger, center, 20.0, color);
 }
 
 /// `ytm-rs` 3-bar dual-sine equalizer: bars ease between `rest` and the wave over 0.35 s.
@@ -233,7 +233,7 @@ pub fn paint_queue_icon_for_preset(
     preset: PresetId,
     color: Color32,
 ) {
-    vector::paint_icon_for_preset(painter, preset, IconKey::UpNext, center, size * 1.1, color);
+    vector::paint_icon_for_preset(painter, preset, IconKey::UpNext, center, size * 1.05, color);
 }
 
 pub fn paint_back_arrow_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {

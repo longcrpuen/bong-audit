@@ -1329,7 +1329,7 @@ fn render_track_info_zone(
                     ("player_bar_like", track.id),
                     liked,
                     vec2(34.0, 34.0),
-                    18.0,
+                    19.5,
                     theme,
                 );
                 if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {
@@ -1351,7 +1351,7 @@ fn render_track_info_zone(
                         } else {
                             theme.on_surface_variant
                         };
-                        icons::paint_more_vert_icon(p, c, 18.0, fg);
+                        icons::paint_more_vert_icon(p, c, 19.5, fg);
                     },
                 );
                 more_rect = more_resp.rect;
@@ -1585,7 +1585,7 @@ fn render_transport_zone(
                     } else {
                         theme.on_surface_variant
                     };
-                    icons::paint_shuffle_icon(painter, center, 18.0 * scale, fg);
+                    icons::paint_shuffle_icon(painter, center, 19.5 * scale, fg);
                     if state.shuffle_enabled {
                         let dot_y = (center.y + 19.0).min(dot_floor);
                         painter.circle_filled(pos2(center.x, dot_y), 2.0, theme.primary);
@@ -1727,7 +1727,7 @@ fn render_transport_zone(
                     icons::paint_repeat_icon(
                         painter,
                         center,
-                        18.0 * scale,
+                        19.5 * scale,
                         state.repeat_mode,
                         fg,
                     );
@@ -1818,7 +1818,7 @@ fn render_right_controls_zone(
                     icons::paint_chevron_up_down_icon(
                         painter,
                         center,
-                        18.0 * scale,
+                        20.0 * scale,
                         now_playing_open,
                         fg,
                     );
@@ -1851,7 +1851,7 @@ fn render_right_controls_zone(
                     icons::paint_queue_icon_for_preset(
                         painter,
                         center,
-                        18.0 * scale,
+                        19.0 * scale,
                         theme.classic.id,
                         fg,
                     );
@@ -1901,7 +1901,7 @@ fn render_right_controls_zone(
                     } else {
                         theme.on_surface_variant
                     };
-                    icons::paint_volume_icon_level(painter, center, 18.0 * scale, vol_level, fg);
+                    icons::paint_volume_icon_level(painter, center, 19.5 * scale, vol_level, fg);
                 },
             );
             if theme.classic.controls.volume_on_hover {
@@ -2421,7 +2421,7 @@ mod tests {
                     });
                 },
             );
-            let expected_pause_h = 8.0 * theme.classic.play_scale * 2.75;
+            let expected_pause_h = 8.0 * theme.classic.play_scale * 3.0;
             let pause_quads: Vec<Rect> = playing_out
                 .shapes
                 .iter()
@@ -2474,7 +2474,7 @@ mod tests {
                     });
                 },
             );
-            let expected_play_h = 8.5 * theme.classic.play_scale * 2.75;
+            let expected_play_h = 8.5 * theme.classic.play_scale * 3.0;
             let has_play_svg = paused_out.shapes.iter().any(|cs| match &cs.shape {
                 egui::Shape::Mesh(m)
                     if m.texture_id != egui::TextureId::default() && m.vertices.len() == 4 =>
