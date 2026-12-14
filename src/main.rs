@@ -121,6 +121,7 @@ pub(crate) fn compute_is_hidden(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VisibilityGate {
     pub window_occluded: bool,
+    pub is_minimized: bool,
     pub zero_sized: bool,
     pub is_hidden: bool,
 }
@@ -134,6 +135,7 @@ impl VisibilityGate {
         zero_sized: bool,
     ) -> VisibilityTransition {
         self.window_occluded = window_occluded;
+        self.is_minimized = is_minimized;
         self.zero_sized = zero_sized;
         let now_hidden = compute_is_hidden(window_occluded, is_minimized, is_visible, zero_sized);
         let prev = self.is_hidden;
@@ -516,10 +518,14 @@ impl BongShellApp {
                 self.trimmed_for_idle = true;
             }
         }
+        if self.vis_gate.is_minimized {
+            self.ws_trimmer.trim_now(Instant::now());
+        }
     }
 
     fn exit_hidden(&mut self) {
         self.hidden_flag.store(false, Ordering::Release);
+        self.ws_trimmer.reset();
         if let Some(ref mut rt) = self.runtime {
             let target_size = self.pending_resize.take().or_else(|| {
                 let s = rt.window.inner_size();
@@ -995,7 +1001,6 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     self.hidden_flag
                         .store(self.vis_gate.is_hidden, Ordering::Release);
                     rt.app.set_window_visibility(false, true);
-                    self.ws_trimmer.update(true, Instant::now());
                     self.sync_awake();
                     self.enter_hidden(true);
                     return;
@@ -1307,6 +1312,7 @@ mod tests {
             trimmed_for_idle: false,
             vis_gate: VisibilityGate {
                 window_occluded: true,
+                is_minimized: false,
                 zero_sized: false,
                 is_hidden: true,
             },
@@ -1492,6 +1498,8 @@ mod tests {
             VisibilityTransition::BecameHidden
         );
         shell.enter_hidden(true);
+        assert!(shell.ws_trimmer.is_trimmed());
+        assert_eq!(shell.ws_trimmer.next_deadline(), None);
         assert_eq!(shell.pacer.mode, Paused);
         assert_eq!(FramePacer::fps(144.0, shell.pacer.mode), 0.0);
         assert_eq!(shell.next_repaint_at, None);
@@ -1499,6 +1507,8 @@ mod tests {
         shell.request_paced_redraw();
         assert_eq!(shell.next_repaint_at, None);
         assert!(!shell.force_immediate_redraw);
+        shell.exit_hidden();
+        assert!(!shell.ws_trimmer.is_trimmed());
     }
 
     #[test]
@@ -1662,7 +1672,7 @@ mod tests {
         let t0 = Instant::now();
         let repaint = t0 + Duration::from_millis(250);
         let occ = t0 + Duration::from_secs(1);
-        let trim = t0 + Duration::from_secs(60);
+        let trim = t0 + trim::AFTER;
 
         // Hidden suppresses repaint deadlines, keeping only trim / occlusion wakeups.
         assert_eq!(compute_wait_deadline(true, Some(repaint), None, None), None);
@@ -1682,5 +1692,69 @@ mod tests {
         );
         assert_eq!(compute_wait_deadline(false, None, Some(occ), None), Some(occ));
         assert_eq!(compute_wait_deadline(false, None, None, None), None);
+    }
+
+    #[test]
+    fn minimize_trims_immediately_while_occlusion_schedules_2s_wait_until_and_resets_on_restore() {
+        let t0 = Instant::now();
+        let mut shell = BongShellApp {
+            pending: None,
+            runtime: None,
+            next_repaint_at: Some(t0 + Duration::from_millis(16)),
+            trimmed_for_idle: false,
+            vis_gate: VisibilityGate::default(),
+            hidden_flag: Arc::new(AtomicBool::new(false)),
+            winit_occluded: false,
+            occlusion_watcher: occluded::Watcher::default(),
+            ws_trimmer: trim::Trimmer::default(),
+            awake: Arc::new(Mutex::new(None)),
+            window_focused: false,
+            pending_resize: None,
+            force_immediate_redraw: false,
+            pacer: FramePacer::new(t0),
+        };
+
+        // Fullscreen occlusion (not minimized): does NOT trim immediately, schedules 2s WaitUntil.
+        assert_eq!(
+            shell.vis_gate.update(true, false, true, false),
+            VisibilityTransition::BecameHidden
+        );
+        assert!(!shell.ws_trimmer.update(true, t0));
+        shell.enter_hidden(true);
+        assert!(!shell.ws_trimmer.is_trimmed());
+        assert_eq!(shell.ws_trimmer.next_deadline(), Some(t0 + Duration::from_secs(2)));
+        assert_eq!(
+            compute_wait_deadline(
+                shell.vis_gate.is_hidden,
+                shell.next_repaint_at,
+                None,
+                shell.ws_trimmer.next_deadline(),
+            ),
+            Some(t0 + Duration::from_secs(2))
+        );
+
+        // 2s deadline fires trim once and clears WaitUntil deadline.
+        assert!(shell.ws_trimmer.update(true, t0 + Duration::from_secs(2)));
+        assert!(shell.ws_trimmer.is_trimmed());
+        assert_eq!(shell.ws_trimmer.next_deadline(), None);
+
+        // Restore resets ws_trimmer so a subsequent minimize cycle trims immediately again.
+        assert_eq!(
+            shell.vis_gate.update(false, false, true, false),
+            VisibilityTransition::Restored
+        );
+        shell.exit_hidden();
+        assert!(!shell.ws_trimmer.is_trimmed());
+        assert_eq!(shell.ws_trimmer.next_deadline(), None);
+
+        // Minimize trims immediately inside enter_hidden and schedules no 2s WaitUntil.
+        assert_eq!(
+            shell.vis_gate.update(false, true, true, false),
+            VisibilityTransition::BecameHidden
+        );
+        shell.enter_hidden(true);
+        assert!(shell.ws_trimmer.is_trimmed());
+        assert_eq!(shell.ws_trimmer.next_deadline(), None);
+        assert!(!shell.ws_trimmer.update(true, t0 + Duration::from_secs(5)));
     }
 }
