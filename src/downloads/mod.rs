@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -246,8 +247,18 @@ pub fn atomic_replace_file(part: &Path, target: &Path) -> std::io::Result<()> {
     }
 }
 
+fn path_track_id(path: &Path) -> Option<u64> {
+    let stem = path.file_stem()?.to_str()?;
+    let id_str = stem.split('.').next().unwrap_or(stem);
+    id_str.parse::<u64>().ok()
+}
+
 /// Deletes any orphaned `*.part` files inside `downloads/audio/` and `downloads/covers/`.
 pub fn cleanup_orphan_parts(root_dir: &Path) -> usize {
+    cleanup_orphan_parts_excluding(root_dir, &HashSet::new())
+}
+
+fn cleanup_orphan_parts_excluding(root_dir: &Path, active_ids: &HashSet<u64>) -> usize {
     let mut removed = 0usize;
     for sub in ["audio", "covers"] {
         let dir = root_dir.join(sub);
@@ -260,7 +271,10 @@ pub fn cleanup_orphan_parts(root_dir: &Path) -> usize {
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("part"));
-            if is_part && std::fs::remove_file(&path).is_ok() {
+            if is_part
+                && !path_track_id(&path).is_some_and(|tid| active_ids.contains(&tid))
+                && std::fs::remove_file(&path).is_ok()
+            {
                 removed += 1;
             }
         }
@@ -271,7 +285,16 @@ pub fn cleanup_orphan_parts(root_dir: &Path) -> usize {
 /// Sweeps orphaned `.part` files and deletes SQLite `downloads` rows whose `audio_path`
 /// no longer exists on disk, syncing `DownloadIndex` with the clean truth.
 pub fn reconcile_storage(db: &Db, root_dir: &Path, index: &DownloadIndex) -> Vec<u64> {
-    let cleaned_parts = cleanup_orphan_parts(root_dir);
+    reconcile_storage_with_active(db, root_dir, index, &HashSet::new())
+}
+
+fn reconcile_storage_with_active(
+    db: &Db,
+    root_dir: &Path,
+    index: &DownloadIndex,
+    active_ids: &HashSet<u64>,
+) -> Vec<u64> {
+    let cleaned_parts = cleanup_orphan_parts_excluding(root_dir, active_ids);
     if cleaned_parts > 0 {
         info!("downloads: swept {cleaned_parts} orphaned .part file(s)");
     }
@@ -280,14 +303,17 @@ pub fn reconcile_storage(db: &Db, root_dir: &Path, index: &DownloadIndex) -> Vec
         return Vec::new();
     };
     let mut stale_ids = Vec::new();
-    let mut valid_items = Vec::with_capacity(items.len());
 
     for mut item in items {
+        if active_ids.contains(&item.track_id) {
+            continue;
+        }
         let audio_ok = std::fs::metadata(&item.audio_path)
             .map(|m| m.is_file() && m.len() > 0)
             .unwrap_or(false);
         if !audio_ok {
             let _ = db.delete_download(item.track_id);
+            index.remove(item.track_id);
             if let Some(ref cover) = item.cover_path {
                 let _ = std::fs::remove_file(cover);
             }
@@ -298,11 +324,18 @@ pub fn reconcile_storage(db: &Db, root_dir: &Path, index: &DownloadIndex) -> Vec
                     item.cover_path = None;
                 }
             }
-            valid_items.push(item);
+            index.insert(
+                item.track_id,
+                LocalDownloadEntry {
+                    audio_path: PathBuf::from(&item.audio_path),
+                    cover_path: item.cover_path.as_ref().map(PathBuf::from),
+                    mime: item.mime.clone(),
+                    preset: item.preset.clone(),
+                },
+            );
         }
     }
 
-    index.load_from_downloads(&valid_items);
     if !stale_ids.is_empty() {
         info!(
             "downloads: reconciled {} stale DB row(s) missing on disk",
@@ -320,7 +353,10 @@ pub struct DownloadManager {
     rt: tokio::runtime::Handle,
     semaphore: Arc<Semaphore>,
     index: Arc<DownloadIndex>,
-    active: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+    active: Arc<Mutex<HashMap<u64, (u64, CancellationToken)>>>,
+    next_job_id: Arc<AtomicU64>,
+    /// Serializes short commit/remove/clear/reconcile transitions across DB, index, and events.
+    commit_lock: Arc<Mutex<()>>,
     event_tx: mpsc::Sender<DownloadEvent>,
     ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>>,
 }
@@ -345,6 +381,8 @@ impl DownloadManager {
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
             index,
             active: Arc::new(Mutex::new(HashMap::new())),
+            next_job_id: Arc::new(AtomicU64::new(0)),
+            commit_lock: Arc::new(Mutex::new(())),
             event_tx,
             ui_wakeup: Arc::new(Mutex::new(None)),
         };
@@ -392,17 +430,28 @@ impl DownloadManager {
     pub fn spawn_startup_reconcile(&self) {
         let mgr = self.clone();
         self.rt.spawn(async move {
-            let db = mgr.db.clone();
-            let root = mgr.root_dir.clone();
-            let index = Arc::clone(&mgr.index);
-            let stale_ids = tokio::task::spawn_blocking(move || {
-                reconcile_storage(&db, &root, &index)
+            let mgr_bg = mgr.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let Ok(_commit) = mgr_bg.commit_lock.lock() else {
+                    return;
+                };
+                let active_ids: HashSet<u64> = mgr_bg
+                    .active
+                    .lock()
+                    .ok()
+                    .map(|g| g.keys().copied().collect())
+                    .unwrap_or_default();
+                let stale_ids = reconcile_storage_with_active(
+                    &mgr_bg.db,
+                    &mgr_bg.root_dir,
+                    &mgr_bg.index,
+                    &active_ids,
+                );
+                for track_id in stale_ids {
+                    mgr_bg.emit(DownloadEvent::Removed { track_id });
+                }
             })
-            .await
-            .unwrap_or_default();
-            for track_id in stale_ids {
-                mgr.emit(DownloadEvent::Removed { track_id });
-            }
+            .await;
         });
     }
 
@@ -411,32 +460,39 @@ impl DownloadManager {
         if track.id == 0 {
             return false;
         }
-        if let Some(existing) = self.index.get(track.id) {
-            if existing.audio_path.is_file() {
+        let (job_id, token, was_stale) = {
+            let Ok(_commit) = self.commit_lock.lock() else {
                 return false;
+            };
+            let mut was_stale = false;
+            if let Some(existing) = self.index.get(track.id) {
+                if existing.audio_path.is_file() {
+                    return false;
+                }
+                // Stale entry on disk: drop synchronously so no async Removed event races Queued.
+                self.index.remove(track.id);
+                was_stale = true;
             }
-            // Stale entry on disk: remove it before re-enqueueing.
-            self.reconcile_missing_track(track.id);
-        }
 
-        let token = CancellationToken::new();
-        {
             let Ok(mut active) = self.active.lock() else {
                 return false;
             };
             if active.contains_key(&track.id) {
                 return false;
             }
-            active.insert(track.id, token.clone());
-        }
-
-        self.emit(DownloadEvent::Queued {
-            track: track.clone(),
-        });
+            let job_id = self.next_job_id.fetch_add(1, Ordering::AcqRel) + 1;
+            let token = CancellationToken::new();
+            active.insert(track.id, (job_id, token.clone()));
+            self.emit(DownloadEvent::Queued {
+                track: track.clone(),
+            });
+            (job_id, token, was_stale)
+        };
 
         let mgr = self.clone();
         self.rt.spawn(async move {
-            mgr.run_job(track, playlist_id, token).await;
+            mgr.run_job(track, playlist_id, job_id, token, was_stale)
+                .await;
         });
         true
     }
@@ -457,7 +513,7 @@ impl DownloadManager {
             .active
             .lock()
             .ok()
-            .and_then(|g| g.get(&track_id).cloned());
+            .and_then(|g| g.get(&track_id).map(|(_, tok)| tok.clone()));
         if let Some(tok) = token {
             tok.cancel();
             true
@@ -468,21 +524,40 @@ impl DownloadManager {
 
     pub fn cancel_all(&self) {
         if let Ok(active) = self.active.lock() {
-            for tok in active.values() {
+            for (_, tok) in active.values() {
                 tok.cancel();
             }
         }
     }
 
     pub fn remove_download(&self, track_id: u64) {
-        let _ = self.cancel_download(track_id);
-        let removed_entry = self.index.remove(track_id);
+        let (removed_entry, cutoff_job_id) = {
+            let Ok(_commit) = self.commit_lock.lock() else {
+                return;
+            };
+            let _ = self.cancel_download(track_id);
+            let removed = self.index.remove(track_id);
+            let cutoff = self.next_job_id.load(Ordering::Acquire);
+            (removed, cutoff)
+        };
         let mgr = self.clone();
         self.rt.spawn(async move {
-            let db = mgr.db.clone();
+            let mgr_bg = mgr.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let db_item = db.get_download_by_track_id(track_id).ok().flatten();
-                let _ = db.delete_download(track_id);
+                let Ok(_commit) = mgr_bg.commit_lock.lock() else {
+                    return;
+                };
+                let superseded = mgr_bg
+                    .active
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.get(&track_id).is_some_and(|(id, _)| *id > cutoff_job_id));
+                if superseded {
+                    return;
+                }
+                let db_item = mgr_bg.db.get_download_by_track_id(track_id).ok().flatten();
+                let _ = mgr_bg.db.delete_download(track_id);
+                let _ = mgr_bg.index.remove(track_id);
                 if let Some(entry) = removed_entry {
                     let _ = std::fs::remove_file(&entry.audio_path);
                     if let Some(cover) = entry.cover_path {
@@ -495,70 +570,122 @@ impl DownloadManager {
                         let _ = std::fs::remove_file(cover);
                     }
                 }
+                mgr_bg.emit(DownloadEvent::Removed { track_id });
             })
             .await;
-            mgr.emit(DownloadEvent::Removed { track_id });
         });
     }
 
     pub fn clear_all_downloads(&self) {
-        self.cancel_all();
-        self.index.clear();
+        let cutoff_job_id = {
+            let Ok(_commit) = self.commit_lock.lock() else {
+                return;
+            };
+            self.cancel_all();
+            self.index.clear();
+            self.next_job_id.load(Ordering::Acquire)
+        };
         let mgr = self.clone();
         self.rt.spawn(async move {
-            let db = mgr.db.clone();
-            let root = mgr.root_dir.clone();
-            let removed_count = tokio::task::spawn_blocking(move || {
-                let rows = db.list_downloads().unwrap_or_default();
-                let count = db.clear_all_downloads().unwrap_or(rows.len());
+            let mgr_bg = mgr.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let Ok(_commit) = mgr_bg.commit_lock.lock() else {
+                    return;
+                };
+                let mut keep_ids = HashSet::new();
+                if let Ok(active) = mgr_bg.active.lock() {
+                    for (&tid, (jid, tok)) in active.iter() {
+                        if *jid <= cutoff_job_id {
+                            tok.cancel();
+                        } else {
+                            keep_ids.insert(tid);
+                        }
+                    }
+                }
+                let rows = mgr_bg.db.list_downloads().unwrap_or_default();
+                let mut removed_count = 0usize;
                 for item in rows {
+                    if keep_ids.contains(&item.track_id) {
+                        continue;
+                    }
+                    if mgr_bg.db.delete_download(item.track_id).unwrap_or(false) {
+                        removed_count += 1;
+                    }
+                    let _ = mgr_bg.index.remove(item.track_id);
                     let _ = std::fs::remove_file(&item.audio_path);
                     if let Some(cover) = item.cover_path {
                         let _ = std::fs::remove_file(cover);
                     }
                 }
+                if keep_ids.is_empty() {
+                    mgr_bg.index.clear();
+                }
                 for sub in ["audio", "covers"] {
-                    let dir = root.join(sub);
+                    let dir = mgr_bg.root_dir.join(sub);
                     if let Ok(rd) = std::fs::read_dir(&dir) {
                         for entry in rd.flatten() {
                             let path = entry.path();
-                            if path.is_file() {
+                            if path.is_file()
+                                && !path_track_id(&path)
+                                    .is_some_and(|tid| keep_ids.contains(&tid))
+                            {
                                 let _ = std::fs::remove_file(&path);
                             }
                         }
                     }
                 }
-                count
+                mgr_bg.emit(DownloadEvent::ClearedAll { removed_count });
             })
-            .await
-            .unwrap_or(0);
-            mgr.emit(DownloadEvent::ClearedAll { removed_count });
+            .await;
         });
     }
 
     pub fn reconcile_missing_track(&self, track_id: u64) {
-        self.index.remove(track_id);
+        let cutoff_job_id = {
+            let Ok(_commit) = self.commit_lock.lock() else {
+                return;
+            };
+            self.index.remove(track_id);
+            self.next_job_id.load(Ordering::Acquire)
+        };
         let mgr = self.clone();
         self.rt.spawn(async move {
-            let db = mgr.db.clone();
+            let mgr_bg = mgr.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = db.delete_download(track_id);
+                let Ok(_commit) = mgr_bg.commit_lock.lock() else {
+                    return;
+                };
+                let superseded = mgr_bg
+                    .active
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.get(&track_id).is_some_and(|(id, _)| *id > cutoff_job_id));
+                if superseded || mgr_bg.index.contains(track_id) {
+                    return;
+                }
+                let _ = mgr_bg.db.delete_download(track_id);
+                mgr_bg.emit(DownloadEvent::Removed { track_id });
             })
             .await;
-            mgr.emit(DownloadEvent::Removed { track_id });
         });
     }
 
-    async fn run_job(&self, mut track: Track, playlist_id: Option<String>, cancel: CancellationToken) {
+    async fn run_job(
+        &self,
+        mut track: Track,
+        playlist_id: Option<String>,
+        job_id: u64,
+        cancel: CancellationToken,
+        was_stale: bool,
+    ) {
         let track_id = track.id;
-        let result = self.execute_job(&mut track, playlist_id, &cancel).await;
-
-        if let Ok(mut active) = self.active.lock() {
-            active.remove(&track_id);
-        }
+        let result = self
+            .execute_job(&mut track, playlist_id, job_id, &cancel, was_stale)
+            .await;
 
         match result {
             Ok(item) => {
+                // Commit, active-map removal, and Completed emission already ran atomically under commit_lock.
                 info!(
                     track_id = item.track_id,
                     title = %item.title,
@@ -566,19 +693,32 @@ impl DownloadManager {
                     path = %item.audio_path,
                     "download completed"
                 );
-                self.emit(DownloadEvent::Completed { item });
             }
             Err(JobError::Cancelled) => {
+                if let Ok(_commit) = self.commit_lock.lock() {
+                    if let Ok(mut active) = self.active.lock() {
+                        if active.get(&track_id).is_some_and(|(id, _)| *id == job_id) {
+                            active.remove(&track_id);
+                        }
+                    }
+                    self.emit(DownloadEvent::Cancelled { track_id });
+                }
                 debug!(track_id, "download cancelled");
-                self.emit(DownloadEvent::Cancelled { track_id });
             }
             Err(JobError::Failed(error)) => {
+                if let Ok(_commit) = self.commit_lock.lock() {
+                    if let Ok(mut active) = self.active.lock() {
+                        if active.get(&track_id).is_some_and(|(id, _)| *id == job_id) {
+                            active.remove(&track_id);
+                        }
+                    }
+                    self.emit(DownloadEvent::Failed {
+                        track_id,
+                        title: track.title.clone(),
+                        error: error.clone(),
+                    });
+                }
                 warn!(track_id, title = %track.title, error = %error, "download failed");
-                self.emit(DownloadEvent::Failed {
-                    track_id,
-                    title: track.title,
-                    error,
-                });
             }
         }
     }
@@ -587,7 +727,9 @@ impl DownloadManager {
         &self,
         track: &mut Track,
         playlist_id: Option<String>,
+        job_id: u64,
         cancel: &CancellationToken,
+        was_stale: bool,
     ) -> Result<DownloadedTrack, JobError> {
         let _permit = tokio::select! {
             _ = cancel.cancelled() => return Err(JobError::Cancelled),
@@ -609,7 +751,11 @@ impl DownloadManager {
         let covers_dir = self.covers_dir();
         let audio_dir_mkdir = audio_dir.clone();
         let covers_dir_mkdir = covers_dir.clone();
+        let stale_cleanup = was_stale.then(|| (self.db.clone(), track.id));
         tokio::task::spawn_blocking(move || {
+            if let Some((db, tid)) = stale_cleanup {
+                let _ = db.delete_download(tid);
+            }
             std::fs::create_dir_all(&audio_dir_mkdir)?;
             std::fs::create_dir_all(&covers_dir_mkdir)
         })
@@ -767,12 +913,6 @@ impl DownloadManager {
             .path()
             .cloned()
             .ok_or_else(|| JobError::Failed("missing part file".to_string()))?;
-        let target_dst = audio_target_path.clone();
-        tokio::task::spawn_blocking(move || atomic_replace_file(&part_src, &target_dst))
-            .await
-            .map_err(|e| JobError::Failed(format!("atomic rename join failed: {e}")))?
-            .map_err(|e| JobError::Failed(format!("atomic audio commit failed: {e}")))?;
-        audio_part_guard.disarm();
 
         let audio_path_str = audio_target_path.to_string_lossy().into_owned();
         let cover_path_str = cover_path.as_ref().map(|p| p.to_string_lossy().into_owned());
@@ -798,57 +938,65 @@ impl DownloadManager {
             playlist_id,
         };
 
-        let db = self.db.clone();
-        let item_db = item.clone();
-        let cancel_db = cancel.clone();
-        let committed = tokio::task::spawn_blocking(move || {
-            if cancel_db.is_cancelled() {
-                let _ = std::fs::remove_file(&item_db.audio_path);
-                if let Some(ref cover) = item_db.cover_path {
+        let mgr_commit = self.clone();
+        let item_commit = item.clone();
+        let cancel_commit = cancel.clone();
+        let target_dst = audio_target_path.clone();
+        let cover_commit = cover_path.clone();
+        // Hold `commit_lock` across rename + DB + index + active removal + Completed emit so
+        // `remove_download` / `clear_all_downloads` can never interleave and leave ghost state.
+        let commit_res = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            let _commit = mgr_commit
+                .commit_lock
+                .lock()
+                .map_err(|_| "commit lock poisoned".to_string())?;
+            if cancel_commit.is_cancelled() {
+                if let Some(ref cover) = cover_commit {
                     let _ = std::fs::remove_file(cover);
                 }
                 return Ok(false);
             }
-            db.upsert_download(&item_db).map(|()| true)
-        })
-        .await
-        .map_err(|e| JobError::Failed(format!("DB upsert join failed: {e}")))?
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&item.audio_path);
-            if let Some(ref cover) = item.cover_path {
-                let _ = std::fs::remove_file(cover);
-            }
-            JobError::Failed(format!("failed to save download record: {e}"))
-        })?;
-        if !committed {
-            return Err(JobError::Cancelled);
-        }
-
-        if cancel.is_cancelled() {
-            let db_cleanup = self.db.clone();
-            let track_id = item.track_id;
-            let audio_p = item.audio_path.clone();
-            let cover_p = item.cover_path.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = db_cleanup.delete_download(track_id);
-                let _ = std::fs::remove_file(&audio_p);
-                if let Some(ref cover) = cover_p {
+            atomic_replace_file(&part_src, &target_dst).map_err(|e| {
+                if let Some(ref cover) = cover_commit {
                     let _ = std::fs::remove_file(cover);
                 }
-            })
-            .await;
+                format!("atomic audio commit failed: {e}")
+            })?;
+            if let Err(e) = mgr_commit.db.upsert_download(&item_commit) {
+                let _ = std::fs::remove_file(&target_dst);
+                if let Some(ref cover) = cover_commit {
+                    let _ = std::fs::remove_file(cover);
+                }
+                return Err(format!("failed to save download record: {e}"));
+            }
+            mgr_commit.index.insert(
+                item_commit.track_id,
+                LocalDownloadEntry {
+                    audio_path: target_dst,
+                    cover_path: cover_commit,
+                    mime: item_commit.mime.clone(),
+                    preset: item_commit.preset.clone(),
+                },
+            );
+            if let Ok(mut active) = mgr_commit.active.lock() {
+                if active
+                    .get(&item_commit.track_id)
+                    .is_some_and(|(id, _)| *id == job_id)
+                {
+                    active.remove(&item_commit.track_id);
+                }
+            }
+            mgr_commit.emit(DownloadEvent::Completed { item: item_commit });
+            Ok(true)
+        })
+        .await
+        .map_err(|e| JobError::Failed(format!("commit join failed: {e}")))?
+        .map_err(JobError::Failed)?;
+
+        if !commit_res {
             return Err(JobError::Cancelled);
         }
-
-        self.index.insert(
-            item.track_id,
-            LocalDownloadEntry {
-                audio_path: audio_target_path,
-                cover_path,
-                mime: item.mime.clone(),
-                preset: item.preset.clone(),
-            },
-        );
+        audio_part_guard.disarm();
 
         Ok(item)
     }
@@ -922,7 +1070,9 @@ impl DownloadManager {
             reporter.maybe_emit(downloaded, total_bytes, progress);
         }
 
-        flush_and_sync_writer(writer)?;
+        tokio::task::spawn_blocking(move || flush_and_sync_writer(writer))
+            .await
+            .map_err(|e| JobError::Failed(format!("disk sync join error: {e}")))??;
         if downloaded == 0 {
             return Err(JobError::Failed("downloaded audio stream was empty".to_string()));
         }
@@ -1079,7 +1229,9 @@ impl DownloadManager {
             reporter.maybe_emit(stream_offset, None, progress);
         }
 
-        flush_and_sync_writer(writer)?;
+        tokio::task::spawn_blocking(move || flush_and_sync_writer(writer))
+            .await
+            .map_err(|e| JobError::Failed(format!("disk sync join error: {e}")))??;
         if stream_offset == 0 {
             return Err(JobError::Failed("assembled HLS stream was empty".to_string()));
         }
@@ -2031,6 +2183,256 @@ mod tests {
                 })
                 .unwrap_or(false);
             assert!(!has_parts, ".part file must be cleaned up on cancellation");
+
+            srv_cancel.cancel();
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn download_blocks_ssrf_redirect_before_contacting_untrusted_host() {
+        let root = temp_test_dir("ssrf_redirect");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api_addr = api_listener.local_addr().unwrap();
+            let base = format!("http://127.0.0.1:{}", api_addr.port());
+
+            let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target_addr = target_listener.local_addr().unwrap();
+            let ssrf_hits = Arc::new(AtomicU64::new(0));
+            let ssrf_hits_srv = Arc::clone(&ssrf_hits);
+            let srv_cancel = CancellationToken::new();
+
+            let c1 = srv_cancel.clone();
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = c1.cancelled() => break,
+                        res = target_listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else { break };
+                    ssrf_hits_srv.fetch_add(1, Ordering::AcqRel);
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nleak")
+                        .await;
+                }
+            });
+
+            let c2 = srv_cancel.clone();
+            let base_srv = base.clone();
+            let target_port = target_addr.port();
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = c2.cancelled() => break,
+                        res = api_listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else { break };
+                    let b = base_srv.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let Ok(n) = sock.read(&mut buf).await else { return };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        if path.starts_with("/resolve-redir") {
+                            let body = format!(r#"{{"url":"{b}/redir.wav"}}"#);
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else if path.starts_with("/redir.wav") {
+                            let resp = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{target_port}/internal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().unwrap();
+            db.set_cached_client_id("dl-ssrf-cid").unwrap();
+            let sc = ScClient::new_with_api_base(db.clone(), &base).unwrap();
+            let (mgr, rx) =
+                DownloadManager::new(root.clone(), db.clone(), sc, tokio::runtime::Handle::current());
+
+            let track = Track {
+                id: 5004,
+                title: "Redirect SSRF Track".into(),
+                artist: "Artist S".into(),
+                duration_ms: 1_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: "https://soundcloud.com/s/5004".into(),
+                transcodings: vec![Transcoding {
+                    url: format!("{base}/resolve-redir"),
+                    protocol: StreamProtocol::Progressive,
+                    mime_type: "audio/wav".into(),
+                    quality: "hq".into(),
+                    preset: None,
+                    snipped: false,
+                }],
+            };
+
+            assert!(mgr.enqueue(track, None));
+            let mut failed = false;
+            for _ in 0..100 {
+                while let Ok(ev) = rx.try_recv() {
+                    if matches!(ev, DownloadEvent::Failed { track_id: 5004, .. }) {
+                        failed = true;
+                    }
+                }
+                if failed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(failed, "redirect to untrusted host must fail");
+            assert_eq!(
+                ssrf_hits.load(Ordering::Acquire),
+                0,
+                "untrusted redirect target must never be contacted"
+            );
+
+            srv_cancel.cancel();
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn re_enqueue_after_deleted_file_emits_no_racing_removed_event() {
+        let root = temp_test_dir("re_enqueue_stale");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let wav = make_wav_bytes(6_000);
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://127.0.0.1:{}", addr.port());
+            let srv_cancel = CancellationToken::new();
+            let srv_cancel_c = srv_cancel.clone();
+            let base_srv = base.clone();
+            let wav_srv = wav.clone();
+
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_c.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else { break };
+                    let b = base_srv.clone();
+                    let w = wav_srv.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let Ok(n) = sock.read(&mut buf).await else { return };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        if path.starts_with("/resolve-re") {
+                            let body = format!(r#"{{"url":"{b}/re.wav"}}"#);
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else if path.starts_with("/re.wav") {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                w.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&w).await;
+                        }
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().unwrap();
+            db.set_cached_client_id("dl-re-cid").unwrap();
+            db.upsert_download(&DownloadedTrack {
+                track_id: 5005,
+                title: "Stale Song".into(),
+                artist: "Artist R".into(),
+                artist_url: None,
+                artwork_url: None,
+                duration_ms: 125,
+                audio_path: root.join("audio/5005.wav").to_string_lossy().into_owned(),
+                cover_path: None,
+                preset: None,
+                mime: Some("audio/wav".into()),
+                file_bytes: 100,
+                downloaded_at: 1,
+                playlist_id: None,
+            })
+            .unwrap();
+            let sc = ScClient::new_with_api_base(db.clone(), &base).unwrap();
+            let (mgr, rx) =
+                DownloadManager::new(root.clone(), db.clone(), sc, tokio::runtime::Handle::current());
+            assert!(mgr.index().contains(5005));
+
+            let track = Track {
+                id: 5005,
+                title: "Stale Song".into(),
+                artist: "Artist R".into(),
+                duration_ms: 125,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: "https://soundcloud.com/r/5005".into(),
+                transcodings: vec![Transcoding {
+                    url: format!("{base}/resolve-re"),
+                    protocol: StreamProtocol::Progressive,
+                    mime_type: "audio/wav".into(),
+                    quality: "hq".into(),
+                    preset: None,
+                    snipped: false,
+                }],
+            };
+
+            assert!(mgr.enqueue(track, None));
+            let mut saw_removed = false;
+            let mut completed = false;
+            for _ in 0..100 {
+                while let Ok(ev) = rx.try_recv() {
+                    match ev {
+                        DownloadEvent::Removed { track_id: 5005 } => saw_removed = true,
+                        DownloadEvent::Completed { item } if item.track_id == 5005 => {
+                            completed = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if completed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(completed, "re-enqueued stale track must complete");
+            assert!(!saw_removed, "stale re-enqueue must not emit racing Removed event");
+            assert!(db.get_download_by_track_id(5005).unwrap().is_some());
+            assert!(mgr.index().contains(5005));
 
             srv_cancel.cancel();
         });

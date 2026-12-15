@@ -3141,6 +3141,21 @@ async fn try_start_local_or_network_decoder(
                     if cancel.is_cancelled() {
                         return Err("cancelled".to_string());
                     }
+                    let file_intact = std::fs::metadata(&entry.audio_path)
+                        .is_ok_and(|m| m.is_file() && m.len() > 0);
+                    if seek_ms > 0
+                        && file_intact
+                        && err.contains("ended before producing decodable audio")
+                    {
+                        warn!(
+                            track_id = track.id,
+                            path = %entry.audio_path.display(),
+                            seek_ms,
+                            error = %err,
+                            "local offline audio seek reached EOF while file is intact; preserving download"
+                        );
+                        return Err(err);
+                    }
                     warn!(
                         track_id = track.id,
                         path = %entry.audio_path.display(),
@@ -8168,6 +8183,37 @@ mod tests {
                 "local-first playback must make zero network requests"
             );
             drop(decoded1);
+
+            // 1b. Seeking past EOF on a valid local file must NOT evict the download or call stale callback.
+            let cancel_eof = CancellationToken::new();
+            let eof_seek = try_start_local_or_network_decoder(
+                &engine.inner,
+                &track,
+                99,
+                5_000,
+                48_000,
+                None,
+                512 * 1024,
+                true,
+                false,
+                None,
+                cancel_eof,
+            )
+            .await;
+            assert!(eof_seek.is_err(), "seeking past EOF should return error");
+            assert!(
+                !stale_notified.load(Ordering::Acquire),
+                "seeking past EOF on an intact local file must not trigger stale deletion"
+            );
+            assert!(
+                dl_index.contains(777),
+                "seeking past EOF on an intact local file must keep DownloadIndex entry"
+            );
+            assert_eq!(
+                net_hits.load(Ordering::Acquire),
+                0,
+                "seeking past EOF on an intact local file must not hit network"
+            );
 
             // 2. Delete local file -> invokes stale callback, clears index, falls back to network!
             std::fs::remove_file(&local_wav_path).unwrap();

@@ -751,6 +751,9 @@ impl ScClient {
             {
                 return attempt.stop();
             }
+            if validate_media_url(attempt.url().as_str(), base_parsed.as_ref()).is_err() {
+                return attempt.error("blocked redirect to untrusted host");
+            }
             attempt.follow()
         });
         let http = reqwest::Client::builder()

@@ -255,14 +255,11 @@ impl ArtworkCache {
     }
 
     fn resolve_local_cover_path(&self, url: &str) -> Option<PathBuf> {
-        if let Some(path) = self.local_covers.get(url) {
-            return Some(path.clone());
-        }
-        url.strip_prefix("file://").map(PathBuf::from)
+        self.local_covers.get(url).cloned()
     }
 
     fn is_fetchable_url(&self, url: &str) -> bool {
-        is_http_url(url) || self.local_covers.contains_key(url) || url.starts_with("file://")
+        is_http_url(url) || self.local_covers.contains_key(url)
     }
 
     /// Pins the currently playing/loading cover and active backdrop cover against eviction.
@@ -1550,6 +1547,21 @@ mod tests {
         assert!(
             cache.contains(&file_url),
             "file:// cover URL must decode from local disk"
+        );
+
+        // Unregistered arbitrary file:// URLs (including UNC paths) must be rejected.
+        let unregistered = format!("file://{}", dir.join("unregistered.jpg").display());
+        assert!(cache.get_or_request(&ctx, &unregistered).is_none());
+        assert_eq!(
+            cache.in_flight_len(),
+            0,
+            "unregistered file:// path must never be fetched"
+        );
+        assert!(cache.get_or_request(&ctx, "file://\\\\attacker.invalid\\share\\leak.jpg").is_none());
+        assert_eq!(
+            cache.in_flight_len(),
+            0,
+            "unregistered UNC file:// path must never be fetched"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
