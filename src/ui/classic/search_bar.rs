@@ -87,9 +87,12 @@ pub fn render_search_bar_ex(
                     .frame(false)
                     .text_color(theme.on_surface)
                     .hint_text(
-                        RichText::new("Tìm kiếm SoundCloud hoặc dán URL... (Ctrl+K)")
-                            .font(theme.regular(13.5))
-                            .color(theme.on_surface_variant),
+                        RichText::new(theme.tr(
+                            "Tìm kiếm SoundCloud hoặc dán URL... (Ctrl+K)",
+                            "Search SoundCloud or paste URL... (Ctrl+K)",
+                        ))
+                        .font(theme.regular(13.5))
+                        .color(theme.on_surface_variant),
                     ),
             );
 

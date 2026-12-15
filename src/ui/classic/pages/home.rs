@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 
 use bong::audio::AudioState;
-use bong::config::{ShelfTitleLanguage, localize_soundcloud_shelf_title};
 use bong::models::{MixedSelection, PlayHistoryEntry};
 #[cfg(test)]
 use bong::models::Track;
@@ -20,6 +19,7 @@ use crate::ui::classic::widgets::{
     render_square_track_card_with_download, show_vertical_scroll, square_card_size,
 };
 use crate::ui::color::unorm_ink;
+use crate::ui::i18n::{AppLanguage, localize_soundcloud_shelf_title};
 use crate::ui::row_drag::{self, RowDrag};
 use crate::ui::state::{HomeFeedState, NavDestination, ViewsActions};
 
@@ -51,7 +51,7 @@ pub fn render_home_view(
         recent_loading,
         &feed,
         false,
-        ShelfTitleLanguage::Vi,
+        theme.lang,
         reset_scroll,
         artwork,
         None,
@@ -100,7 +100,7 @@ fn render_mixed_selection_shelf(
     theme: &BongTheme,
     sel_idx: usize,
     sel: &MixedSelection,
-    shelf_title_lang: ShelfTitleLanguage,
+    shelf_title_lang: AppLanguage,
     card_sz: egui::Vec2,
     reset_scroll: bool,
     queue_drawer_open: bool,
@@ -124,12 +124,12 @@ fn render_mixed_selection_shelf(
         }
     }
     ui.add_space(8.0);
+    let mix_since = arrive::group(ui, ("home_mixed_items", sel_idx, &sel.id));
     SmoothShelf::new(&shelf_id, theme)
         .card_stride(card_sz.x + SQUARE_CARD_GAP)
         .reset(reset_scroll)
         .drag_scroll(!queue_drawer_open)
         .show(ui, |ui| {
-            let mix_since = arrive::group(ui, ("home_mixed_items", sel_idx, &sel.id));
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                 for (idx, pl) in sel.playlists.iter().enumerate() {
@@ -168,7 +168,7 @@ pub fn render_home_view_with_drag(
     recent_loading: bool,
     home_feed: &HomeFeedState,
     is_signed_in: bool,
-    shelf_title_lang: ShelfTitleLanguage,
+    shelf_title_lang: AppLanguage,
     reset_scroll: bool,
     artwork: &mut ArtworkCache,
     mut row_drag: Option<&mut Option<RowDrag>>,
@@ -221,11 +221,11 @@ pub fn render_home_view_with_drag(
                         .take(14)
                         .collect();
 
-                    // Guest mode Section 1: local Nghe gần đây
+                    // Guest mode Section 1: local Recently Played
                     render_shelf_header(
                         ui,
                         theme,
-                        "Nghe gần đây",
+                        theme.tr("Nghe gần đây", "Recently Played"),
                         "home_recent_shelf",
                         !deduped_recent.is_empty(),
                     );
@@ -251,16 +251,19 @@ pub fn render_home_view_with_drag(
                                 ui.vertical(|ui| {
                                     ui.set_width(ui.available_width());
                                     ui.label(
-                                        RichText::new("Chưa có lịch sử nghe gần đây.")
-                                            .font(theme.body_font(13.5))
-                                            .color(theme.on_surface_variant),
+                                        RichText::new(theme.tr(
+                                            "Chưa có lịch sử nghe gần đây.",
+                                            "No recent listening history yet.",
+                                        ))
+                                        .font(theme.body_font(13.5))
+                                        .color(theme.on_surface_variant),
                                     );
                                     ui.add_space(10.0);
                                     let (cta_fill, cta_hover, cta_fg) = theme.primary_cta();
                                     if icons::pill_icon_button(
                                         ui,
                                         theme,
-                                        "Khám phá tìm kiếm",
+                                        theme.tr("Khám phá tìm kiếm", "Explore & search"),
                                         13.0,
                                         cta_fill,
                                         cta_hover,
@@ -276,12 +279,12 @@ pub fn render_home_view_with_drag(
                             });
                     } else {
                         let recent_list_id = Id::new("bong_home_recent_drag");
+                        let recent_since = arrive::group(ui, "home_recent_shelf_items");
                         SmoothShelf::new("home_recent_shelf", theme)
                             .card_stride(card_sz.x + SQUARE_CARD_GAP)
                             .reset(reset_scroll)
                             .drag_scroll(!queue_drawer_open)
                             .show(ui, |ui| {
-                                let recent_since = arrive::group(ui, "home_recent_shelf_items");
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                                     for (idx, entry) in deduped_recent.iter().enumerate() {
@@ -363,17 +366,17 @@ pub fn render_home_view_with_drag(
                     ui.add_space(SHELF_HEADING_GAP);
                 }
 
-                // Section 2: Gợi ý nhanh (Quick Picks)
+                // Section 2: Quick Picks
                 let quick_picks = &home_feed.quick_picks;
                 ui.horizontal(|ui| {
-                    ui.label(theme.heading_rich_text("Gợi ý nhanh"));
+                    ui.label(theme.heading_rich_text(theme.tr("Gợi ý nhanh", "Quick Picks")));
                     if !quick_picks.is_empty() {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let (cta_fill, cta_hover, cta_fg) = theme.primary_cta();
                             if icons::pill_icon_button(
                                 ui,
                                 theme,
-                                "Phát tất cả",
+                                theme.tr("Phát tất cả", "Play all"),
                                 12.5,
                                 cta_fill,
                                 cta_hover,
@@ -396,7 +399,10 @@ pub fn render_home_view_with_drag(
                     empty_box(
                         ui,
                         theme,
-                        "Nghe một bài hát hoặc vào Khám phá để nhận gợi ý.",
+                        theme.tr(
+                            "Nghe một bài hát hoặc vào Khám phá để nhận gợi ý.",
+                            "Play a track or visit Explore to get recommendations.",
+                        ),
                     );
                 } else {
                     let avail_w = ui.available_width();
@@ -477,7 +483,13 @@ pub fn render_home_view_with_drag(
                 // Section 3: Dynamic Mixed Selections shelves from /mixed-selections
                 if home_feed.is_loading && !has_any_mixed {
                     ui.add_space(SHELF_HEADING_GAP);
-                    render_shelf_header(ui, theme, "Tuyển chọn & Mix", "home_mixed_shelf", false);
+                    render_shelf_header(
+                        ui,
+                        theme,
+                        theme.tr("Tuyển chọn & Mix", "Selections & Mixes"),
+                        "home_mixed_shelf",
+                        false,
+                    );
                     ui.add_space(8.0);
                     render_skeleton_square_card_shelf(
                         ui,
@@ -505,14 +517,14 @@ pub fn render_home_view_with_drag(
                     }
                 }
 
-                // Section 4: Từ nghệ sĩ bạn hay nghe (More from Artists You Listen To)
+                // Section 4: More from Artists You Listen To
                 let artist_picks = &home_feed.artist_picks;
                 if home_feed.is_loading && artist_picks.is_empty() {
                     ui.add_space(SHELF_HEADING_GAP);
                     render_shelf_header(
                         ui,
                         theme,
-                        "Từ nghệ sĩ bạn hay nghe",
+                        theme.tr("Từ nghệ sĩ bạn hay nghe", "More from Artists You Listen To"),
                         "home_artist_picks_shelf",
                         false,
                     );
@@ -530,7 +542,7 @@ pub fn render_home_view_with_drag(
                     render_shelf_header(
                         ui,
                         theme,
-                        "Từ nghệ sĩ bạn hay nghe",
+                        theme.tr("Từ nghệ sĩ bạn hay nghe", "More from Artists You Listen To"),
                         "home_artist_picks_shelf",
                         true,
                     );
@@ -547,12 +559,12 @@ pub fn render_home_view_with_drag(
                     }
                     ui.add_space(8.0);
                     let artist_list_id = Id::new("bong_home_artist_picks_drag");
+                    let ap_since = arrive::group(ui, "home_artist_picks_items");
                     SmoothShelf::new("home_artist_picks_shelf", theme)
                         .card_stride(card_sz.x + SQUARE_CARD_GAP)
                         .reset(reset_scroll)
                         .drag_scroll(!queue_drawer_open)
                         .show(ui, |ui| {
-                            let ap_since = arrive::group(ui, "home_artist_picks_items");
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                                 for (idx, track) in artist_picks.iter().enumerate() {
@@ -896,7 +908,7 @@ mod tests {
                     false,
                     &feed,
                     false,
-                    ShelfTitleLanguage::Vi,
+                    AppLanguage::Vi,
                     false,
                     &mut artwork,
                     None,
@@ -1014,7 +1026,7 @@ mod tests {
                                         false,
                                         &feed,
                                         false,
-                                        ShelfTitleLanguage::Vi,
+                                        AppLanguage::Vi,
                                         false,
                                         &mut artwork,
                                         None,
@@ -1175,7 +1187,7 @@ mod tests {
                                     false,
                                     &feed,
                                     false,
-                                    ShelfTitleLanguage::Vi,
+                                    AppLanguage::Vi,
                                     false,
                                     &mut artwork,
                                     None,
@@ -1387,7 +1399,7 @@ mod tests {
                             false,
                             &feed,
                             false,
-                            ShelfTitleLanguage::Vi,
+                            AppLanguage::Vi,
                             false,
                             &mut artwork,
                             None,
@@ -1700,7 +1712,7 @@ mod tests {
             false,
         );
 
-        let run_home = |is_signed_in: bool, lang: ShelfTitleLanguage, art: &mut ArtworkCache| {
+        let run_home = |is_signed_in: bool, lang: AppLanguage, art: &mut ArtworkCache| {
             let ctx = egui::Context::default();
             configure_vietnamese_fonts(&ctx);
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 2600.0));
@@ -1750,7 +1762,7 @@ mod tests {
         };
 
         // 1. Signed-in + Vi (default): local recent hidden, no duplicate "Nghe gần đây", strict order.
-        let vi_signed_in = run_home(true, ShelfTitleLanguage::Vi, &mut artwork);
+        let vi_signed_in = run_home(true, AppLanguage::Vi, &mut artwork);
         assert!(
             find_y(&vi_signed_in, "Local History Track Only").is_none(),
             "signed-in Home must hide local recent history shelf"
@@ -1772,7 +1784,7 @@ mod tests {
         );
 
         // 2. Signed-in + En: original English SoundCloud shelf titles in the same clean order.
-        let en_signed_in = run_home(true, ShelfTitleLanguage::En, &mut artwork);
+        let en_signed_in = run_home(true, AppLanguage::En, &mut artwork);
         assert!(find_y(&en_signed_in, "Local History Track Only").is_none());
         let y_en_hero = find_y(&en_signed_in, "More of what you like").expect("hero En");
         let y_en_qp = find_y(&en_signed_in, "Gợi ý nhanh").expect("qp");
@@ -1784,7 +1796,7 @@ mod tests {
         );
 
         // 3. Guest mode (signed out): local `Nghe gần đây` shelf remains visible at top.
-        let guest_out = run_home(false, ShelfTitleLanguage::Vi, &mut artwork);
+        let guest_out = run_home(false, AppLanguage::Vi, &mut artwork);
         assert!(
             find_y(&guest_out, "Local History Track Only").is_some(),
             "guest Home must keep local recent history shelf"

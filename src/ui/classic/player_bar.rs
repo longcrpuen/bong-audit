@@ -17,8 +17,8 @@ use crate::ui::classic::preset::{
 };
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT, ThemePreset, lerp_premul, np_chrome_t};
 use crate::ui::classic::widgets::{
-    REVEAL_MENU_LABEL, download_menu_item, frame_download_status, paint_artwork_thumb,
-    paint_progress_pill,
+    download_menu_item, frame_download_status, paint_artwork_thumb, paint_progress_pill,
+    reveal_menu_label,
 };
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_tint, unorm_white};
 use crate::ui::seek_wheel::SeekWheel;
@@ -1214,7 +1214,10 @@ fn render_track_info_zone(
     let left_pad = if song_middle {
         let (t, s) = match state.active_track.as_ref().or(state.loading_track.as_ref()) {
             Some(tr) => (tr.title.as_str(), tr.artist.as_str()),
-            None => ("Chưa phát bài nào", "Tìm kiếm để bắt đầu"),
+            None => (
+                theme.tr("Chưa phát bài nào", "Nothing playing"),
+                theme.tr("Tìm kiếm để bắt đầu", "Search to start listening"),
+            ),
         };
         let p = ui.painter();
         let tw = p
@@ -1323,9 +1326,9 @@ fn render_track_info_zone(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let cover_tip = if now_playing_open {
-        "Thu gọn Đang phát"
+        theme.tr("Thu gọn Đang phát", "Collapse Now Playing")
     } else {
-        "Mở Đang phát"
+        theme.tr("Mở Đang phát", "Open Now Playing")
     };
     if art_resp.on_hover_text(cover_tip).clicked() {
         actions.toggle_now_playing = true;
@@ -1358,9 +1361,9 @@ fn render_track_info_zone(
             )
         } else {
             (
-                "Chưa phát bài nào",
+                theme.tr("Chưa phát bài nào", "Nothing playing"),
                 theme.on_surface_variant,
-                "Tìm kiếm để bắt đầu",
+                theme.tr("Tìm kiếm để bắt đầu", "Search to start listening"),
                 11.5_f32,
                 None,
             )
@@ -1522,7 +1525,7 @@ fn render_track_info_zone(
                             15.0,
                             theme.primary,
                         );
-                        resp.on_hover_text("Đã tải xuống");
+                        resp.on_hover_text(theme.tr("Đã tải xuống", "Downloaded"));
                     }
                     TrackDownloadStatus::Queued | TrackDownloadStatus::Downloading { .. } => {
                         let progress = match bar_dl_status {
@@ -1540,7 +1543,15 @@ fn render_track_info_zone(
                         if resp.clicked() {
                             actions.cancel_download = Some(track.id);
                         }
-                        resp.on_hover_text(format!("Đang tải xuống ({pct}%) · bấm để hủy"));
+                        let dl_tip = match theme.lang {
+                            crate::ui::i18n::AppLanguage::Vi => {
+                                format!("Đang tải xuống ({pct}%) · bấm để hủy")
+                            }
+                            crate::ui::i18n::AppLanguage::En => {
+                                format!("Downloading ({pct}%) · click to cancel")
+                            }
+                        };
+                        resp.on_hover_text(dl_tip);
                     }
                 }
             });
@@ -1556,7 +1567,7 @@ fn render_track_info_zone(
                     CornerRadius::same(17),
                     if menu_open { hover_pill } else { Color32::TRANSPARENT },
                     hover_pill,
-                    Some("Tùy chọn bài hát"),
+                    Some(theme.tr("Tùy chọn bài hát", "Track options")),
                     |p, c, hovered| {
                         let fg = if hovered || menu_open {
                             theme.on_surface
@@ -1577,7 +1588,7 @@ fn render_track_info_zone(
         let is_open_now = ui.ctx().data(|d| d.get_temp::<bool>(menu_id)).unwrap_or(false);
         if is_open_now {
             let dl_status = frame_download_status(ui.ctx(), track.id);
-            let (dl_label, dl_action) = download_menu_item(dl_status);
+            let (dl_label, dl_action) = download_menu_item(dl_status, theme.lang);
             let menu_w = 198.0_f32;
             let downloaded = matches!(dl_status, TrackDownloadStatus::Downloaded);
             let approx_h = if downloaded { 182.0_f32 } else { 148.0_f32 };
@@ -1613,13 +1624,13 @@ fn render_track_info_zone(
                             ui.set_width(menu_w - 12.0);
                             ui.spacing_mut().item_spacing.y = 2.0;
                             let mut items = vec![
-                                "Sao chép liên kết",
-                                "Mở nghệ sĩ",
-                                "Mở trên SoundCloud",
+                                theme.tr("Sao chép liên kết", "Copy link"),
+                                theme.tr("Mở nghệ sĩ", "Go to artist"),
+                                theme.tr("Mở trên SoundCloud", "Open on SoundCloud"),
                                 dl_label,
                             ];
                             if downloaded {
-                                items.push(REVEAL_MENU_LABEL);
+                                items.push(reveal_menu_label(theme.lang));
                             }
                             for (idx, label) in items.iter().enumerate() {
                                 let item_w = ui.available_width();
@@ -1803,9 +1814,9 @@ fn render_transport_zone(
             }
 
             let shuf_tip = if state.shuffle_enabled {
-                "Tắt phát ngẫu nhiên"
+                theme.tr("Tắt phát ngẫu nhiên", "Disable shuffle")
             } else {
-                "Phát ngẫu nhiên"
+                theme.tr("Phát ngẫu nhiên", "Shuffle")
             };
             if scaled_control_icon_button(
                 ui,
@@ -1835,7 +1846,7 @@ fn render_transport_zone(
             }
 
             if draw_circle_transport_btn(ui, theme, false, true, hover_pill)
-                .on_hover_text("Bài trước")
+                .on_hover_text(theme.tr("Bài trước", "Previous"))
                 .clicked()
             {
                 actions.prev = true;
@@ -1921,9 +1932,9 @@ fn render_transport_zone(
             }
             let play_clicked = if has_track {
                 let tip = if state.is_playing {
-                    "Tạm dừng"
+                    theme.tr("Tạm dừng", "Pause")
                 } else {
-                    "Phát"
+                    theme.tr("Phát", "Play")
                 };
                 play_resp.on_hover_text(tip).clicked()
             } else {
@@ -1934,7 +1945,7 @@ fn render_transport_zone(
             }
 
             if draw_circle_transport_btn(ui, theme, true, true, hover_pill)
-                .on_hover_text("Bài tiếp")
+                .on_hover_text(theme.tr("Bài tiếp", "Next"))
                 .clicked()
             {
                 actions.next = true;
@@ -1942,9 +1953,9 @@ fn render_transport_zone(
 
             let repeat_active = state.repeat_mode != RepeatMode::Off;
             let rep_tip = match state.repeat_mode {
-                RepeatMode::Off => "Lặp lại: Tắt",
-                RepeatMode::All => "Lặp lại: Tất cả",
-                RepeatMode::One => "Lặp lại: Một bài",
+                RepeatMode::Off => theme.tr("Lặp lại: Tắt", "Repeat: Off"),
+                RepeatMode::All => theme.tr("Lặp lại: Tất cả", "Repeat: All"),
+                RepeatMode::One => theme.tr("Lặp lại: Một bài", "Repeat: One"),
             };
             if scaled_control_icon_button(
                 ui,
@@ -2034,9 +2045,9 @@ fn render_right_controls_zone(
             ui.spacing_mut().item_spacing.x = 6.0;
 
             let np_tip = if now_playing_open {
-                "Đóng Đang phát"
+                theme.tr("Đóng Đang phát", "Close Now Playing")
             } else {
-                "Mở Đang phát"
+                theme.tr("Mở Đang phát", "Open Now Playing")
             };
             if scaled_control_icon_button(
                 ui,
@@ -2077,7 +2088,7 @@ fn render_right_controls_zone(
                 "bong_bar_queue_btn",
                 vec2(34.0, 34.0),
                 hover_pill,
-                "Hàng đợi",
+                theme.tr("Hàng đợi", "Queue"),
                 |painter, center, hovered, scale| {
                     let fg = if queue_drawer_open {
                         active_fg
@@ -2125,9 +2136,9 @@ fn render_right_controls_zone(
             let vol_level = volume_icon_level(state.volume);
             let is_muted = vol_level == VolumeIconLevel::Muted;
             let mute_tip = if is_muted {
-                "Bật tiếng"
+                theme.tr("Bật tiếng", "Unmute")
             } else {
-                "Tắt tiếng"
+                theme.tr("Tắt tiếng", "Mute")
             };
             let mute_resp = scaled_control_icon_button(
                 ui,

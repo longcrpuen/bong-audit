@@ -646,7 +646,7 @@ impl BongApp {
             liked_tracks,
             liked_ids,
             history,
-            status_msg: "Sẵn sàng. Tìm kiếm bài hát hoặc dán link SoundCloud.".to_string(),
+            status_msg: String::new(),
             error_msg: None,
             is_searching: false,
             search_cancel: None,
@@ -703,6 +703,16 @@ impl BongApp {
         }
     }
 
+    #[inline]
+    fn lang(&self) -> bong::config::AppLanguage {
+        self.shell.classic().appearance.language
+    }
+
+    #[inline]
+    fn tr<'a>(&self, vi: &'a str, en: &'a str) -> &'a str {
+        crate::ui::i18n::tr(self.lang(), vi, en)
+    }
+
     pub fn taskbar_thumbbar_enabled(&self) -> bool {
         self.shell.classic().appearance.audio_dsp.taskbar_thumbbar
     }
@@ -721,18 +731,21 @@ impl BongApp {
                             Path::new(cover),
                         );
                     }
-                    self.shell.classic_mut().toast.show(
-                        format!("Đã tải xong: {}", item.title),
-                        None,
-                        Instant::now(),
-                    );
+                    let msg = format!("{}: {}", self.tr("Đã tải xong", "Downloaded"), item.title);
+                    self.shell
+                        .classic_mut()
+                        .toast
+                        .show(msg, None, Instant::now());
                 }
                 DownloadEvent::Failed { title, error, .. } => {
-                    self.shell.classic_mut().toast.show(
-                        format!("Tải thất bại ({title}): {error}"),
-                        None,
-                        Instant::now(),
+                    let msg = format!(
+                        "{} ({title}): {error}",
+                        self.tr("Tải thất bại", "Download failed")
                     );
+                    self.shell
+                        .classic_mut()
+                        .toast
+                        .show(msg, None, Instant::now());
                 }
                 DownloadEvent::Removed { track_id } => {
                     if let Some(prev) = self
@@ -749,14 +762,23 @@ impl BongApp {
                 }
                 DownloadEvent::ClearedAll { removed_count } => {
                     self.artwork.clear_local_covers();
-                    self.shell.classic_mut().toast.show(
-                        format!("Đã xóa {removed_count} bài hát đã tải"),
-                        None,
-                        Instant::now(),
-                    );
+                    let msg = match self.lang() {
+                        bong::config::AppLanguage::Vi => {
+                            format!("Đã xóa {removed_count} bài hát đã tải")
+                        }
+                        bong::config::AppLanguage::En => {
+                            format!("Removed {removed_count} downloaded tracks")
+                        }
+                    };
+                    self.shell
+                        .classic_mut()
+                        .toast
+                        .show(msg, None, Instant::now());
                 }
                 DownloadEvent::Queued { track } => {
-                    self.shell.classic_mut().toast.show_download(
+                    let lang = self.lang();
+                    self.shell.classic_mut().toast.show_download_lang(
+                        lang,
                         track.id,
                         &track.title,
                         0.0,
@@ -766,11 +788,13 @@ impl BongApp {
                 DownloadEvent::Progress {
                     track_id, progress, ..
                 } => {
+                    let lang = self.lang();
                     let toast = &mut self.shell.classic_mut().toast;
                     if toast.download.is_some_and(|(id, _)| id == *track_id) {
                         let job = self.downloads_ui.active.iter().find(|j| j.track.id == *track_id);
                         if let Some(job) = job {
-                            toast.show_download(
+                            toast.show_download_lang(
+                                lang,
                                 *track_id,
                                 &job.track.title,
                                 *progress,
@@ -1362,9 +1386,10 @@ impl BongApp {
         }
         if show_toast {
             let msg = if now_liked {
-                format!("Đã thích \"{}\"", track.title)
+                format!("{} \"{}\"", self.tr("Đã thích", "Liked"), track.title)
             } else {
-                "Đã bỏ khỏi bài hát đã thích".to_string()
+                self.tr("Đã bỏ khỏi bài hát đã thích", "Removed from likes")
+                    .to_string()
             };
             self.shell.classic_mut().toast.show(
                 msg,
@@ -1398,6 +1423,7 @@ impl BongApp {
             let auth_tx = self.auth_tx.clone();
             let auth_gen = self.auth_gen;
             let track_id = track.id;
+            let lang = self.lang();
             let repaint_ctx = ctx.clone();
             let cancel = CancellationToken::new();
             self.rt.spawn(async move {
@@ -1413,9 +1439,14 @@ impl BongApp {
                         repaint_ctx.request_repaint();
                     }
                     Err(err) => {
+                        let prefix = crate::ui::i18n::tr(
+                            lang,
+                            "Không đồng bộ được lượt thích lên SoundCloud",
+                            "Failed to sync like to SoundCloud",
+                        );
                         let _ = auth_tx.send(AuthOutcome::RemoteLikeSyncFailed {
                             auth_gen,
-                            message: format!("Không đồng bộ được lượt thích lên SoundCloud: {err}"),
+                            message: format!("{prefix}: {err}"),
                         });
                         repaint_ctx.request_repaint();
                     }
@@ -1951,14 +1982,25 @@ impl BongApp {
         let tx = self.search_tx.clone();
         let repaint_ctx = ctx.clone();
 
+        let lang = self.lang();
         if looks_like_soundcloud_url(&query) {
-            self.status_msg = "Đang giải mã link SoundCloud...".to_string();
+            self.status_msg = crate::ui::i18n::tr(
+                lang,
+                "Đang giải mã link SoundCloud...",
+                "Resolving SoundCloud URL...",
+            )
+            .to_string();
             self.rt.spawn(async move {
                 let outcome = match sc.resolve_url(&query, &cancel).await {
                     Ok(ResolvedResource::Track(track)) => SearchOutcome::UnifiedSearch {
                         gen_id,
                         query,
-                        status: format!("Đã tải bài: {} — {}", track.artist, track.title),
+                        status: format!(
+                            "{}: {} — {}",
+                            crate::ui::i18n::tr(lang, "Đã tải bài", "Loaded track"),
+                            track.artist,
+                            track.title
+                        ),
                         results: UnifiedSearchResults {
                             top_track: Some(track.clone()),
                             tracks: vec![track],
@@ -1992,8 +2034,9 @@ impl BongApp {
                             gen_id,
                             query,
                             status: format!(
-                                "Playlist \"{title}\" • {creator} ({} bài)",
-                                tracks.len()
+                                "Playlist \"{title}\" • {creator} ({} {})",
+                                tracks.len(),
+                                crate::ui::i18n::tr(lang, "bài", "tracks")
                             ),
                             results: UnifiedSearchResults {
                                 top_track,
@@ -2024,7 +2067,12 @@ impl BongApp {
                         SearchOutcome::UnifiedSearch {
                             gen_id,
                             query,
-                            status: format!("Nghệ sĩ \"{username}\" ({} bài)", tracks.len()),
+                            status: format!(
+                                "{} \"{username}\" ({} {})",
+                                crate::ui::i18n::tr(lang, "Nghệ sĩ", "Artist"),
+                                tracks.len(),
+                                crate::ui::i18n::tr(lang, "bài", "tracks")
+                            ),
                             results: UnifiedSearchResults {
                                 top_track,
                                 tracks,
@@ -2048,15 +2096,21 @@ impl BongApp {
                 repaint_ctx.request_repaint();
             });
         } else {
-            self.status_msg = format!("Đang tìm \"{query}\"...");
+            self.status_msg = format!(
+                "{} \"{query}\"...",
+                crate::ui::i18n::tr(lang, "Đang tìm", "Searching")
+            );
             self.rt.spawn(async move {
                 let outcome = match sc.search_all_paged(&query, &cancel).await {
                     Ok((results, tracks_next, artists_next, playlists_next)) => {
                         let status = format!(
-                            "\"{query}\": {} bài hát • {} nghệ sĩ • {} playlist",
+                            "\"{query}\": {} {} • {} {} • {} {}",
                             results.tracks.len(),
+                            crate::ui::i18n::tr(lang, "bài hát", "tracks"),
                             results.artists.len(),
-                            results.playlists.len()
+                            crate::ui::i18n::tr(lang, "nghệ sĩ", "artists"),
+                            results.playlists.len(),
+                            crate::ui::i18n::tr(lang, "playlist", "playlists")
                         );
                         SearchOutcome::UnifiedSearch {
                             gen_id,
@@ -3403,7 +3457,7 @@ impl BongApp {
                     self.search_state.tab_loading = None;
                     self.search_state.loading_more_tab = None;
                     self.error_msg = Some(message);
-                    self.status_msg = "Yêu cầu thất bại.".to_string();
+                    self.status_msg = self.tr("Yêu cầu thất bại.", "Request failed.").to_string();
                 }
             }
         }
@@ -3423,6 +3477,7 @@ impl BongApp {
             self.history = entries;
         }
 
+        let lang = self.lang();
         while let Ok(bg) = self.bg_rx.try_recv() {
             match bg {
                 BgOutcome::LikedLoaded(Ok(tracks)) => {
@@ -3430,16 +3485,29 @@ impl BongApp {
                     self.liked_tracks = tracks;
                 }
                 BgOutcome::LikedLoaded(Err(err)) => {
-                    self.error_msg = Some(format!("Không tải được bài đã thích: {err}"));
+                    self.error_msg = Some(format!(
+                        "{}: {err}",
+                        crate::ui::i18n::tr(
+                            lang,
+                            "Không tải được bài đã thích",
+                            "Failed to load liked tracks"
+                        )
+                    ));
                 }
                 BgOutcome::HistoryLoaded(Ok(entries)) => {
                     self.history = entries;
                 }
                 BgOutcome::HistoryLoaded(Err(err)) => {
-                    self.error_msg = Some(format!("Không tải được lịch sử: {err}"));
+                    self.error_msg = Some(format!(
+                        "{}: {err}",
+                        crate::ui::i18n::tr(lang, "Không tải được lịch sử", "Failed to load history")
+                    ));
                 }
                 BgOutcome::LikeToggleFailed(err) => {
-                    self.error_msg = Some(format!("Không cập nhật được thích: {err}"));
+                    self.error_msg = Some(format!(
+                        "{}: {err}",
+                        crate::ui::i18n::tr(lang, "Không cập nhật được thích", "Failed to update like")
+                    ));
                 }
                 BgOutcome::RamSampled(ram) => {
                     self.ram = ram;
@@ -3475,11 +3543,13 @@ impl BongApp {
             repaint_ctx.request_repaint();
         });
         self.signin_rx = Some(bong::auth::spawn_soundcloud_signin(wv_dir, Some(wakeup)));
-        self.shell.classic_mut().toast.show(
-            "Đang mở cửa sổ đăng nhập SoundCloud...",
-            None,
-            Instant::now(),
-        );
+        let msg = self
+            .tr(
+                "Đang mở cửa sổ đăng nhập SoundCloud...",
+                "Opening SoundCloud sign-in window...",
+            )
+            .to_string();
+        self.shell.classic_mut().toast.show(msg, None, Instant::now());
     }
 
     fn complete_sign_in_with_token(&mut self, ctx: &egui::Context, token: SecretToken) {
@@ -3511,6 +3581,7 @@ impl BongApp {
         self.account_cancel = Some(cancel.clone());
         self.account.is_loading_profile = true;
         let auth_gen = self.auth_gen;
+        let lang = self.lang();
         let sc = self.sc.clone();
         let tx = self.auth_tx.clone();
         let repaint_ctx = ctx.clone();
@@ -3525,7 +3596,14 @@ impl BongApp {
                 Err(ScError::Unauthorized) => AuthOutcome::SessionExpired { auth_gen },
                 Err(err) => AuthOutcome::ProfileError {
                     auth_gen,
-                    message: format!("Không tải được hồ sơ SoundCloud: {err}"),
+                    message: format!(
+                        "{}: {err}",
+                        crate::ui::i18n::tr(
+                            lang,
+                            "Không tải được hồ sơ SoundCloud",
+                            "Failed to load SoundCloud profile"
+                        )
+                    ),
                 },
             };
             let _ = tx.send(outcome);
@@ -3583,6 +3661,7 @@ impl BongApp {
         self.feed_cancel = Some(cancel.clone());
         let auth_gen = self.auth_gen;
         let req_gen = self.feed_state.request_gen;
+        let lang = self.lang();
         let sc = self.sc.clone();
         let tx = self.auth_tx.clone();
         let repaint_ctx = ctx.clone();
@@ -3609,7 +3688,10 @@ impl BongApp {
                 Err(err) => AuthOutcome::FeedError {
                     auth_gen,
                     req_gen,
-                    message: format!("Không tải được Bảng tin: {err}"),
+                    message: format!(
+                        "{}: {err}",
+                        crate::ui::i18n::tr(lang, "Không tải được Bảng tin", "Failed to load Feed")
+                    ),
                 },
             };
             let _ = tx.send(outcome);
@@ -3813,11 +3895,13 @@ impl BongApp {
         let _ = self.db_ui_tx.send(Box::new(move |_db| {
             let _ = bong::auth::delete_saved_token_at(&auth_path);
         }));
-        self.shell.classic_mut().toast.show(
-            "Phiên đăng nhập SoundCloud đã hết hạn. Vui lòng đăng nhập lại.",
-            None,
-            Instant::now(),
-        );
+        let msg = self
+            .tr(
+                "Phiên đăng nhập SoundCloud đã hết hạn. Vui lòng đăng nhập lại.",
+                "SoundCloud session expired. Please sign in again.",
+            )
+            .to_string();
+        self.shell.classic_mut().toast.show(msg, None, Instant::now());
         ctx.request_repaint();
     }
 
@@ -3834,11 +3918,10 @@ impl BongApp {
             bong::auth::clear_auth_data_at(&data_dir);
         }));
         self.maybe_start_home_feed(ctx, true);
-        self.shell.classic_mut().toast.show(
-            "Đã đăng xuất khỏi SoundCloud",
-            None,
-            Instant::now(),
-        );
+        let msg = self
+            .tr("Đã đăng xuất khỏi SoundCloud", "Signed out of SoundCloud")
+            .to_string();
+        self.shell.classic_mut().toast.show(msg, None, Instant::now());
         ctx.request_repaint();
     }
 
@@ -3851,11 +3934,10 @@ impl BongApp {
                 }
                 Ok(SignInResult::Cancelled) => {
                     self.account.is_signing_in = false;
-                    self.shell.classic_mut().toast.show(
-                        "Đã hủy đăng nhập SoundCloud",
-                        None,
-                        Instant::now(),
-                    );
+                    let msg = self
+                        .tr("Đã hủy đăng nhập SoundCloud", "SoundCloud sign-in cancelled")
+                        .to_string();
+                    self.shell.classic_mut().toast.show(msg, None, Instant::now());
                 }
                 Ok(SignInResult::Unavailable(reason)) => {
                     self.account.is_signing_in = false;
@@ -3894,11 +3976,11 @@ impl BongApp {
                     self.account.status_error = None;
                     self.account.profile = Some(profile);
                     if is_fresh_login {
-                        self.shell.classic_mut().toast.show(
-                            format!("Đã đăng nhập: {name}"),
-                            None,
-                            Instant::now(),
-                        );
+                        let msg = format!("{}: {name}", self.tr("Đã đăng nhập", "Signed in as"));
+                        self.shell
+                            .classic_mut()
+                            .toast
+                            .show(msg, None, Instant::now());
                     }
                     self.sync_all_account_data(ctx, true);
                 }
@@ -4187,10 +4269,10 @@ impl BongApp {
         }
         if let Some(url) = actions.copy_url {
             ctx.copy_text(url);
-            self.shell
-                .classic_mut()
-                .toast
-                .show("Đã sao chép liên kết SoundCloud", None, Instant::now());
+            let msg = self
+                .tr("Đã sao chép liên kết SoundCloud", "Copied SoundCloud link")
+                .to_string();
+            self.shell.classic_mut().toast.show(msg, None, Instant::now());
         }
         if let Some(url) = actions.open_external_url {
             if let Ok(parsed) = reqwest::Url::parse(url.trim()) {
@@ -4247,10 +4329,10 @@ impl BongApp {
         }
         if let Some(track_id) = actions.remove_download {
             self.download_mgr.remove_download(track_id);
-            self.shell
-                .classic_mut()
-                .toast
-                .show("Đã xóa bản tải xuống", None, Instant::now());
+            let msg = self
+                .tr("Đã xóa bản tải xuống", "Removed download")
+                .to_string();
+            self.shell.classic_mut().toast.show(msg, None, Instant::now());
         }
     }
 
@@ -4299,27 +4381,26 @@ impl BongApp {
             } else {
                 self.engine.enqueue(track);
             }
-            self.shell
-                .classic_mut()
-                .toast
-                .show(format!("Sẽ phát tiếp theo: \"{title}\""), None, Instant::now());
+            let msg = format!("{}: \"{title}\"", self.tr("Sẽ phát tiếp theo", "Playing next"));
+            self.shell.classic_mut().toast.show(msg, None, Instant::now());
             queue_mutated = true;
         }
         if let Some(track) = actions.enqueue {
             let title = track.title.clone();
             self.engine.enqueue(track);
-            self.shell
-                .classic_mut()
-                .toast
-                .show(format!("Đã thêm vào hàng đợi: \"{title}\""), None, Instant::now());
+            let msg = format!(
+                "{}: \"{title}\"",
+                self.tr("Đã thêm vào hàng đợi", "Added to queue")
+            );
+            self.shell.classic_mut().toast.show(msg, None, Instant::now());
             queue_mutated = true;
         }
         if let Some(url) = actions.copy_url {
             ctx.copy_text(url);
-            self.shell
-                .classic_mut()
-                .toast
-                .show("Đã sao chép liên kết SoundCloud", None, Instant::now());
+            let msg = self
+                .tr("Đã sao chép liên kết SoundCloud", "Copied SoundCloud link")
+                .to_string();
+            self.shell.classic_mut().toast.show(msg, None, Instant::now());
         }
         if let Some(track) = actions.toggle_like {
             self.toggle_like_track_with_toast(ctx, &track, true);
@@ -4354,10 +4435,11 @@ impl BongApp {
             self.auto_vibe_last_triggered = None;
             let post = self.engine.snapshot();
             self.maybe_trigger_auto_vibe(ctx, &post);
-            self.shell
-                .classic_mut()
-                .toast
-                .show(format!("Đã thêm vào hàng đợi: \"{title}\""), None, Instant::now());
+            let msg = format!(
+                "{}: \"{title}\"",
+                self.tr("Đã thêm vào hàng đợi", "Added to queue")
+            );
+            self.shell.classic_mut().toast.show(msg, None, Instant::now());
             queue_mutated = true;
         }
         if actions.clear_queue {
@@ -4495,11 +4577,11 @@ impl BongApp {
                 for t in tracks {
                     self.engine.enqueue(t);
                 }
-                self.shell.classic_mut().toast.show(
-                    format!("Đã thêm {count} bài vào hàng đợi"),
-                    None,
-                    Instant::now(),
-                );
+                let msg = match self.lang() {
+                    bong::config::AppLanguage::Vi => format!("Đã thêm {count} bài vào hàng đợi"),
+                    bong::config::AppLanguage::En => format!("Added {count} tracks to queue"),
+                };
+                self.shell.classic_mut().toast.show(msg, None, Instant::now());
                 queue_mutated = true;
             }
         }
@@ -4648,7 +4730,9 @@ impl BongApp {
             if let Some(secret) = SecretToken::new(raw_token) {
                 self.complete_sign_in_with_token(ctx, secret);
             } else {
-                let msg = "oauth_token không hợp lệ.".to_string();
+                let msg = self
+                    .tr("oauth_token không hợp lệ.", "Invalid oauth_token.")
+                    .to_string();
                 self.account.status_error = Some(msg.clone());
                 self.shell.classic_mut().toast.show(msg, None, Instant::now());
             }
@@ -4701,17 +4785,28 @@ impl BongApp {
         }
         if let Some(track_id) = actions.remove_download {
             self.download_mgr.remove_download(track_id);
-            self.shell
-                .classic_mut()
-                .toast
-                .show("Đã xóa bản tải xuống", None, Instant::now());
+            let msg = self
+                .tr("Đã xóa bản tải xuống", "Removed download")
+                .to_string();
+            self.shell.classic_mut().toast.show(msg, None, Instant::now());
         }
         if let Some((playlist_id, tracks)) = actions.download_playlist_tracks {
             let queued = self.download_mgr.enqueue_batch(tracks, Some(playlist_id));
             let msg = if queued > 0 {
-                format!("Đã thêm {queued} bài hát vào hàng tải")
+                match self.lang() {
+                    bong::config::AppLanguage::Vi => {
+                        format!("Đã thêm {queued} bài hát vào hàng tải")
+                    }
+                    bong::config::AppLanguage::En => {
+                        format!("Queued {queued} tracks for download")
+                    }
+                }
             } else {
-                "Tất cả bài hát trong playlist đã tải hoặc đang tải".to_string()
+                self.tr(
+                    "Tất cả bài hát trong playlist đã tải hoặc đang tải",
+                    "All tracks in this playlist are already downloaded or queued",
+                )
+                .to_string()
             };
             self.shell.classic_mut().toast.show(msg, None, Instant::now());
         }
@@ -5019,6 +5114,16 @@ impl BongApp {
         let combined_search_err = self.error_msg.clone().or_else(|| state.last_error.clone());
         let frame_out = {
             let is_search = self.shell.classic().nav == NavDestination::Search;
+            let active_lang = self.shell.classic().appearance.language;
+            let status_msg = if self.status_msg.is_empty() {
+                crate::ui::i18n::tr(
+                    active_lang,
+                    "Sẵn sàng. Tìm kiếm bài hát hoặc dán link SoundCloud.",
+                    "Ready. Search for tracks or paste a SoundCloud URL.",
+                )
+            } else {
+                &self.status_msg
+            };
             let err_ref = if is_search {
                 combined_search_err.as_deref()
             } else {
@@ -5044,7 +5149,7 @@ impl BongApp {
                     artist_page: self.artist_page.as_ref(),
                     playlist_page: self.playlist_page.as_ref(),
                     is_searching: self.is_searching,
-                    status_msg: &self.status_msg,
+                    status_msg,
                     error_msg: err_ref,
                     has_dismissable_error: self.error_msg.is_some(),
                     ram: self.ram,

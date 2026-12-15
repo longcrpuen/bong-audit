@@ -25,6 +25,7 @@ use crate::ui::color::{
     anim_bool_timed, attenuate_wash_color, lerp_color, mix_rgb, unorm_black, unorm_ink, unorm_tint,
     unorm_white,
 };
+use crate::ui::i18n;
 use crate::ui::state::{
     AccountUiState, MascotSlots, NavDestination, SearchBarAction, SearchBarState, ViewsActions,
     WindowActions,
@@ -198,7 +199,7 @@ fn render_reload_button(ui: &mut egui::Ui, theme: &BongTheme, hover_pill: Color3
         CornerRadius::same(17),
         Color32::TRANSPARENT,
         hover_pill,
-        Some("Tải lại trang"),
+        Some(theme.tr("Tải lại trang", "Reload page")),
         |p, c, hov| {
             let fg = if hov {
                 theme.on_surface
@@ -885,9 +886,13 @@ fn paint_avatar_slot(
             format!("{} (@{})", prof.display_name(), prof.permalink)
         }
     } else if account.is_signing_in || account.is_loading_profile {
-        "Đang đăng nhập SoundCloud...".to_string()
+        theme
+            .tr("Đang đăng nhập SoundCloud...", "Signing in to SoundCloud...")
+            .to_string()
     } else {
-        "Đăng nhập SoundCloud".to_string()
+        theme
+            .tr("Đăng nhập SoundCloud", "Sign in to SoundCloud")
+            .to_string()
     };
     let resp = ui
         .interact(rect, id, Sense::click())
@@ -1177,10 +1182,13 @@ fn render_account_popover(
                         ui.add_space(10.0);
                         ui.label(
                             egui::RichText::new(format!(
-                                "{} người theo dõi • {} đang theo dõi • {} playlist",
+                                "{} {} • {} {} • {} {}",
                                 format_compact_count(prof.followers_count),
+                                theme.tr("người theo dõi", "followers"),
                                 format_compact_count(prof.followings_count),
-                                prof.playlist_count
+                                theme.tr("đang theo dõi", "following"),
+                                prof.playlist_count,
+                                theme.tr("playlist", "playlists")
                             ))
                             .font(theme.ui_font(11.5))
                             .color(theme.on_surface_variant),
@@ -1191,7 +1199,7 @@ fn render_account_popover(
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new("Hồ sơ của tôi")
+                                    egui::RichText::new(theme.tr("Hồ sơ của tôi", "My profile"))
                                         .font(theme.medium(13.0))
                                         .color(sec_fg),
                                 )
@@ -1208,9 +1216,9 @@ fn render_account_popover(
                         }
                         ui.add_space(6.0);
                         let sync_label = if account.is_syncing {
-                            "Đang đồng bộ..."
+                            theme.tr("Đang đồng bộ...", "Syncing...")
                         } else {
-                            "Đồng bộ lại"
+                            theme.tr("Đồng bộ lại", "Sync now")
                         };
                         if ui
                             .add_enabled(
@@ -1234,7 +1242,7 @@ fn render_account_popover(
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new("Đăng xuất")
+                                    egui::RichText::new(theme.tr("Đăng xuất", "Sign out"))
                                         .font(theme.medium(13.0))
                                         .color(theme.on_surface),
                                 )
@@ -1251,15 +1259,16 @@ fn render_account_popover(
                         }
                     } else {
                         ui.label(
-                            egui::RichText::new("Tài khoản SoundCloud")
+                            egui::RichText::new(theme.tr("Tài khoản SoundCloud", "SoundCloud Account"))
                                 .font(theme.semibold(14.5))
                                 .color(theme.on_surface),
                         );
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new(
+                            egui::RichText::new(theme.tr(
                                 "Đăng nhập để đồng bộ Bảng tin, Bài đã thích và Playlist của bạn.",
-                            )
+                                "Sign in to sync your Feed, Likes, and Playlists.",
+                            ))
                             .font(theme.ui_font(12.0))
                             .color(theme.on_surface_variant),
                         );
@@ -1268,11 +1277,11 @@ fn render_account_popover(
                         let btn_w = ui.available_width();
                         let busy = account.is_signing_in || account.is_loading_profile;
                         let primary_label = if account.is_signing_in {
-                            "Đang mở cửa sổ đăng nhập..."
+                            theme.tr("Đang mở cửa sổ đăng nhập...", "Opening sign-in window...")
                         } else if account.is_loading_profile {
-                            "Đang tải hồ sơ..."
+                            theme.tr("Đang tải hồ sơ...", "Loading profile...")
                         } else {
-                            "Đăng nhập SoundCloud"
+                            theme.tr("Đăng nhập SoundCloud", "Sign in to SoundCloud")
                         };
                         if ui
                             .add_enabled(
@@ -1296,9 +1305,15 @@ fn render_account_popover(
 
                         ui.add_space(8.0);
                         let toggle_text = if account.manual_token_open {
-                            "▾ Nhập oauth_token thủ công"
+                            theme.tr(
+                                "▾ Nhập oauth_token thủ công",
+                                "▾ Enter oauth_token manually",
+                            )
                         } else {
-                            "▸ Nhập oauth_token thủ công"
+                            theme.tr(
+                                "▸ Nhập oauth_token thủ công",
+                                "▸ Enter oauth_token manually",
+                            )
                         };
                         if ui
                             .add(
@@ -1319,7 +1334,10 @@ fn render_account_popover(
                             ui.add_space(4.0);
                             let edit = egui::TextEdit::singleline(&mut account.manual_token_input)
                                 .password(true)
-                                .hint_text("Dán cookie oauth_token...")
+                                .hint_text(theme.tr(
+                                    "Dán cookie oauth_token...",
+                                    "Paste oauth_token cookie...",
+                                ))
                                 .desired_width(btn_w);
                             let resp = ui.add(edit);
                             let submit_enter = resp.lost_focus()
@@ -1331,7 +1349,7 @@ fn render_account_popover(
                                 .add_enabled(
                                     can_submit,
                                     egui::Button::new(
-                                        egui::RichText::new("Xác nhận")
+                                        egui::RichText::new(theme.tr("Xác nhận", "Confirm"))
                                             .font(theme.medium(12.5))
                                             .color(sec_fg),
                                     )
@@ -1721,7 +1739,8 @@ pub(crate) fn render_nav_rail_measured(
 
             ui.add_space(6.0);
 
-            for (dest, label) in NAV_MAIN_ITEMS {
+            for (dest, _) in NAV_MAIN_ITEMS {
+                let label = i18n::nav_label(theme.lang, dest);
                 let (d, icon_center) = render_nav_item_row(
                     ui,
                     theme,
@@ -1748,7 +1767,7 @@ pub(crate) fn render_nav_rail_measured(
                     ui,
                     theme,
                     NavDestination::Settings,
-                    "Cài đặt",
+                    i18n::nav_label(theme.lang, NavDestination::Settings),
                     active,
                     label_alpha,
                     show_tooltip,

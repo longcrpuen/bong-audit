@@ -3,6 +3,7 @@ pub mod artwork;
 pub mod classic;
 pub mod color;
 pub mod fonts;
+pub mod i18n;
 pub mod row_drag;
 pub mod seek_wheel;
 pub mod state;

@@ -16,6 +16,7 @@ use crate::ui::classic::widgets::{
     render_skeleton_track_rows, render_track_rows_slice_draggable, show_vertical_scroll,
     visible_rows_range,
 };
+use crate::ui::i18n;
 use crate::ui::row_drag::RowDrag;
 use crate::ui::state::{ArtistPageState, ArtistSubTab, NavDestination, ViewsActions};
 
@@ -44,7 +45,7 @@ pub fn render_artist_view_with_drag(
                     if icons::pill_icon_button(
                         ui,
                         theme,
-                        "Quay lại",
+                        theme.tr("Quay lại", "Back"),
                         13.0,
                         sec_fill,
                         sec_hover,
@@ -131,7 +132,7 @@ pub fn render_artist_view_with_drag(
                                         theme.primary
                                     };
                                     ui.label(
-                                        RichText::new("NGHỆ SĨ")
+                                        RichText::new(theme.tr("NGHỆ SĨ", "ARTIST"))
                                             .font(theme.mono(10.5))
                                             .color(strap_col),
                                     );
@@ -147,16 +148,26 @@ pub fn render_artist_view_with_drag(
                                     let meta = if artist.followers_count > 0 || artist.track_count > 0
                                     {
                                         format!(
-                                            "{} người theo dõi • {} bài hát",
+                                            "{} {} • {} {}",
                                             format_compact_count(artist.followers_count),
-                                            artist.track_count.max(fallback_count)
+                                            theme.tr("người theo dõi", "followers"),
+                                            artist.track_count.max(fallback_count),
+                                            theme.tr("bài hát", "tracks")
                                         )
                                     } else if artist_page.is_profile_loading
                                         || artist_page.top_tracks.loading
                                     {
-                                        "Đang tải thông tin nghệ sĩ...".to_string()
+                                        theme
+                                            .tr(
+                                                "Đang tải thông tin nghệ sĩ...",
+                                                "Loading artist profile...",
+                                            )
+                                            .to_string()
                                     } else {
-                                        format!("{fallback_count} bài hát")
+                                        format!(
+                                            "{fallback_count} {}",
+                                            theme.tr("bài hát", "tracks")
+                                        )
                                     };
                                     ui.add(
                                         egui::Label::new(
@@ -196,7 +207,7 @@ pub fn render_artist_view_with_drag(
                                         if icons::pill_icon_button(
                                             ui,
                                             theme,
-                                            "Phát tất cả",
+                                            theme.tr("Phát tất cả", "Play all"),
                                             13.0,
                                             cta_fill,
                                             cta_hover,
@@ -218,7 +229,7 @@ pub fn render_artist_view_with_drag(
                                 if icons::pill_icon_button(
                                     ui,
                                     theme,
-                                    "Phát tất cả",
+                                    theme.tr("Phát tất cả", "Play all"),
                                     13.0,
                                     cta_fill,
                                     cta_hover,
@@ -237,7 +248,7 @@ pub fn render_artist_view_with_drag(
                 ui.add_space(14.0);
                 let tab_items: Vec<(ArtistSubTab, &str)> = ArtistSubTab::ALL
                     .iter()
-                    .map(|&t| (t, t.label()))
+                    .map(|&t| (t, i18n::artist_subtab_label(theme.lang, t)))
                     .collect();
                 if let Some(picked) = render_filter_chips(
                     ui,
@@ -257,7 +268,14 @@ pub fn render_artist_view_with_drag(
                         if list.loading && list.items.is_empty() {
                             render_skeleton_track_rows(ui, theme, 6);
                         } else if list.items.is_empty() {
-                            empty_box(ui, theme, "Nghệ sĩ này chưa có playlist hoặc album công khai.");
+                            empty_box(
+                                ui,
+                                theme,
+                                theme.tr(
+                                    "Nghệ sĩ này chưa có playlist hoặc album công khai.",
+                                    "This artist has no public playlists or albums yet.",
+                                ),
+                            );
                         } else {
                             ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
                             let stride = theme.classic.row_look.height + TRACK_ROW_GAP;
@@ -271,20 +289,35 @@ pub fn render_artist_view_with_drag(
                                 let top_h = (first as f32 * stride - TRACK_ROW_GAP).max(0.0);
                                 ui.allocate_space(vec2(ui.available_width().max(1.0), top_h));
                             }
-                            for pl in list.items.iter().take(last).skip(first) {
-                                let pl_out = render_playlist_row(
+                            const ARTIST_PL_CHUNK: usize = 6;
+                            for (idx, pl) in list.items.iter().enumerate().take(last).skip(first) {
+                                let chunk_since = arrive::group(
                                     ui,
-                                    theme,
-                                    artwork,
-                                    ("artist_pl_row", artist.id, pl.id),
-                                    pl,
+                                    ("artist_pl_rows", artist.id, idx / ARTIST_PL_CHUNK),
                                 );
-                                if pl_out.artist_clicked {
-                                    actions.open_artist_by_name =
-                                        Some((pl.creator.clone(), pl.permalink_url.clone()));
-                                } else if pl_out.clicked {
-                                    actions.open_playlist_detail = Some(pl.clone());
-                                }
+                                arrive::item(
+                                    ui,
+                                    chunk_since,
+                                    idx % ARTIST_PL_CHUNK,
+                                    arrive::RISE,
+                                    |ui| {
+                                        let pl_out = render_playlist_row(
+                                            ui,
+                                            theme,
+                                            artwork,
+                                            ("artist_pl_row", artist.id, pl.id),
+                                            pl,
+                                        );
+                                        if pl_out.artist_clicked {
+                                            actions.open_artist_by_name = Some((
+                                                pl.creator.clone(),
+                                                pl.permalink_url.clone(),
+                                            ));
+                                        } else if pl_out.clicked {
+                                            actions.open_playlist_detail = Some(pl.clone());
+                                        }
+                                    },
+                                );
                             }
                             if last < list.items.len() {
                                 let rem = list.items.len() - last;
@@ -305,15 +338,24 @@ pub fn render_artist_view_with_drag(
                         let (list, empty_msg) = match active_tab {
                             ArtistSubTab::LatestTracks => (
                                 &artist_page.latest_tracks,
-                                "Không tìm thấy bài hát công khai của nghệ sĩ này.",
+                                theme.tr(
+                                    "Không tìm thấy bài hát công khai của nghệ sĩ này.",
+                                    "No public tracks found for this artist.",
+                                ),
                             ),
                             ArtistSubTab::Reposts => (
                                 &artist_page.reposts,
-                                "Nghệ sĩ này chưa có bài repost nào.",
+                                theme.tr(
+                                    "Nghệ sĩ này chưa có bài repost nào.",
+                                    "This artist has no reposts yet.",
+                                ),
                             ),
                             _ => (
                                 &artist_page.top_tracks,
-                                "Không tìm thấy bài hát công khai của nghệ sĩ này.",
+                                theme.tr(
+                                    "Không tìm thấy bài hát công khai của nghệ sĩ này.",
+                                    "No public tracks found for this artist.",
+                                ),
                             ),
                         };
                         if list.loading && list.items.is_empty() {

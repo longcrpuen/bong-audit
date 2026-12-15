@@ -2,19 +2,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::eq::{Gains, MAX_DB};
 
-/// Display language for SoundCloud `/mixed-selections` shelf titles.
+/// Global application display language (`Vi` default, `En`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ShelfTitleLanguage {
+pub enum AppLanguage {
     #[default]
     Vi,
     En,
 }
 
+/// Backward-compatible alias for code that previously referenced `ShelfTitleLanguage`.
+pub type ShelfTitleLanguage = AppLanguage;
+
 /// Localizes standard SoundCloud `/mixed-selections` shelf titles when `Vi` is active.
 /// Unknown/custom titles stay intact; `En` returns the original SoundCloud title.
-pub fn localize_soundcloud_shelf_title(title: &str, lang: ShelfTitleLanguage) -> String {
-    if lang == ShelfTitleLanguage::En {
+pub fn localize_soundcloud_shelf_title(title: &str, lang: AppLanguage) -> String {
+    if lang == AppLanguage::En {
         return title.to_string();
     }
     let trimmed = title.trim();

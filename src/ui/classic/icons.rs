@@ -385,7 +385,8 @@ pub fn render_unlike_hold_hint(ctx: &egui::Context, theme: &BongTheme) {
     let font = theme.medium(11.5);
     let fg = theme.on_surface.gamma_multiply(fade);
     let bg = theme.surface_container_highest.gamma_multiply(fade);
-    let galley = painter.layout_no_wrap(UNLIKE_HINT_TEXT.to_owned(), font, fg);
+    let hint_text = theme.tr(UNLIKE_HINT_TEXT, "Hold to unlike");
+    let galley = painter.layout_no_wrap(hint_text.to_owned(), font, fg);
     let pill_size = galley.size() + vec2(14.0, 8.0);
     let screen = ctx.screen_rect();
     let cx = hint.anchor.x.clamp(

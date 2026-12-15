@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use bong::audio::{AudioState, ProcessMemoryMb, eq};
-use bong::config::{AudioDspConfig, ShelfTitleLanguage};
+use bong::config::{AppLanguage, AudioDspConfig};
 use bong::models::{CrossfadeStyle, MAX_CROSSFADE_MS, format_bytes_human};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Pos2, Rect, RichText,
@@ -21,6 +21,7 @@ use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT};
 use crate::ui::classic::widgets::{render_auto_vibe_row, show_vertical_scroll};
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_white};
 use crate::ui::fonts::FontChoice;
+use crate::ui::i18n;
 use crate::ui::state::{DownloadsUiState, NavDestination, SettingsTab, ViewsActions};
 use crate::ui::volume_wheel;
 
@@ -132,7 +133,7 @@ pub fn render_settings_view_with_downloads(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    RichText::new("Cài đặt")
+                    RichText::new(theme.tr("Cài đặt", "Settings"))
                         .font(theme.display(24.0))
                         .color(theme.on_surface),
                 );
@@ -218,7 +219,7 @@ fn render_settings_tab_bar(ui: &mut egui::Ui, theme: &BongTheme, active_tab: &mu
                         theme.ui_font(13.0)
                     };
                     let galley = ui.painter().layout_no_wrap(
-                        tab.label().to_owned(),
+                        i18n::settings_tab_label(theme.lang, tab).to_owned(),
                         font,
                         Color32::PLACEHOLDER,
                     );
@@ -266,7 +267,7 @@ fn render_theme_family_header(ui: &mut egui::Ui, theme: &BongTheme, cfg: &mut Ap
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
         ui.label(
-            RichText::new("Hệ giao diện:")
+            RichText::new(theme.tr("Hệ giao diện:", "UI Shell:"))
                 .font(theme.medium(13.5))
                 .color(theme.on_surface),
         );
@@ -278,7 +279,11 @@ fn render_theme_family_header(ui: &mut egui::Ui, theme: &BongTheme, cfg: &mut Ap
             let label = if available {
                 fam.display_name().to_string()
             } else {
-                format!("{} • Sắp ra mắt", fam.display_name())
+                format!(
+                    "{} • {}",
+                    fam.display_name(),
+                    theme.tr("Sắp ra mắt", "Coming soon")
+                )
             };
             let btn = egui::Button::new(RichText::new(label).font(theme.medium(12.0)).color(fg))
                 .fill(fill)
@@ -305,7 +310,7 @@ fn render_appearance_section(
     actions: &mut ViewsActions,
 ) {
     ui.label(
-        RichText::new("Giao diện & Chủ đề")
+        RichText::new(theme.tr("Giao diện & Chủ đề", "Appearance & Theme"))
             .font(theme.semibold(17.0))
             .color(theme.on_surface),
     );
@@ -350,7 +355,7 @@ fn render_appearance_section(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                     ui.label(
-                        RichText::new("Màu tùy chỉnh:")
+                        RichText::new(theme.tr("Màu tùy chỉnh:", "Custom color:"))
                             .font(theme.regular(12.5))
                             .color(theme.on_surface_variant),
                     );
@@ -385,8 +390,11 @@ fn render_appearance_section(
                 ui,
                 theme,
                 "accent_controls_toggle",
-                "Nút điều khiển theo màu nhấn",
-                "Tô màu nhấn cho nút Phát/Tạm dừng và các nút kích hoạt.",
+                theme.tr("Nút điều khiển theo màu nhấn", "Accent-tinted playback controls"),
+                theme.tr(
+                    "Tô màu nhấn cho nút Phát/Tạm dừng và các nút kích hoạt.",
+                    "Tint Play/Pause and active transport buttons with the accent color.",
+                ),
                 cfg.accent_controls,
             ) {
                 cfg.accent_controls = !cfg.accent_controls;
@@ -395,7 +403,7 @@ fn render_appearance_section(
 
             ui.add_space(14.0);
             ui.label(
-                RichText::new("Classic Presets (5 mẫu)")
+                RichText::new(theme.tr("Classic Presets (5 mẫu)", "Classic Presets (5 styles)"))
                     .font(theme.semibold(14.0))
                     .color(theme.on_surface),
             );
@@ -409,7 +417,7 @@ fn render_appearance_section(
     arrive::item(ui, settings_since, 1, arrive::RISE, |ui| {
         classic_section_card(ui, theme, |ui| {
             ui.label(
-                RichText::new("Giao diện & Hiển thị")
+                RichText::new(theme.tr("Giao diện & Hiển thị", "Interface & Display"))
                     .font(theme.semibold(15.0))
                     .color(theme.on_surface),
             );
@@ -454,15 +462,15 @@ fn render_theme_mode_selector(
     changed: &mut bool,
 ) {
     ui.label(
-        RichText::new("Chế độ màu")
+        RichText::new(theme.tr("Chế độ màu", "Color mode"))
             .font(theme.medium(13.5))
             .color(theme.on_surface),
     );
     ui.add_space(6.0);
     let modes = [
-        (ThemeMode::System, "Theo hệ thống"),
-        (ThemeMode::Light, "Sáng"),
-        (ThemeMode::Dark, "Tối"),
+        (ThemeMode::System, theme.tr("Theo hệ thống", "System")),
+        (ThemeMode::Light, theme.tr("Sáng", "Light")),
+        (ThemeMode::Dark, theme.tr("Tối", "Dark")),
     ];
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
@@ -482,15 +490,15 @@ fn render_accent_source_selector(
     changed: &mut bool,
 ) {
     ui.label(
-        RichText::new("Màu nhấn")
+        RichText::new(theme.tr("Màu nhấn", "Accent color"))
             .font(theme.medium(13.5))
             .color(theme.on_surface),
     );
     ui.add_space(6.0);
     let sources = [
-        (AccentSource::Cover, "Theo ảnh bìa"),
-        (AccentSource::Preset, "Mặc định theme"),
-        (AccentSource::Custom, "Tùy chỉnh"),
+        (AccentSource::Cover, theme.tr("Theo ảnh bìa", "From cover")),
+        (AccentSource::Preset, theme.tr("Mặc định theme", "Preset default")),
+        (AccentSource::Custom, theme.tr("Tùy chỉnh", "Custom")),
     ];
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
@@ -816,7 +824,7 @@ fn render_preset_card(
     let title_h = title.size().y;
     p.galley(title_pos, title, title_col);
     let mut blurb = egui::text::LayoutJob::simple(
-        preset_id.blurb().to_owned(),
+        i18n::preset_blurb(theme.lang, preset_id).to_owned(),
         theme.regular(11.0),
         theme.on_surface_variant,
         text_w,
@@ -847,8 +855,11 @@ fn render_display_toggles_col(
         ui,
         theme,
         "classic_titlebar_toggle",
-        "Thanh tiêu đề cổ điển",
-        "Dùng 3 nút cửa sổ phẳng 46px góc phải và nút thu gọn tròn.",
+        theme.tr("Thanh tiêu đề cổ điển", "Classic titlebar"),
+        theme.tr(
+            "Dùng 3 nút cửa sổ phẳng 46px góc phải và nút thu gọn tròn.",
+            "Use 46px flat window controls in the top-right corner.",
+        ),
         cfg.classic_titlebar,
     ) {
         cfg.classic_titlebar = !cfg.classic_titlebar;
@@ -860,8 +871,11 @@ fn render_display_toggles_col(
         ui,
         theme,
         "centered_search_toggle",
-        "Căn giữa thanh tìm kiếm",
-        "Đặt thanh tìm kiếm ở chính giữa thanh tiêu đề trên cùng.",
+        theme.tr("Căn giữa thanh tìm kiếm", "Center search bar"),
+        theme.tr(
+            "Đặt thanh tìm kiếm ở chính giữa thanh tiêu đề trên cùng.",
+            "Place the search bar centered in the top header bar.",
+        ),
         cfg.centered_search_bar,
     ) {
         cfg.centered_search_bar = !cfg.centered_search_bar;
@@ -873,8 +887,11 @@ fn render_display_toggles_col(
         ui,
         theme,
         "smooth_scroll_toggle",
-        "Cuộn mượt",
-        "Nội suy mượt cho con lăn chuột và đà trượt touchpad.",
+        theme.tr("Cuộn mượt", "Smooth scrolling"),
+        theme.tr(
+            "Nội suy mượt cho con lăn chuột và đà trượt touchpad.",
+            "Smooth interpolation for mouse wheel and touchpad momentum.",
+        ),
         cfg.smooth_scroll,
     ) {
         cfg.smooth_scroll = !cfg.smooth_scroll;
@@ -886,8 +903,11 @@ fn render_display_toggles_col(
         ui,
         theme,
         "seek_knob_toggle",
-        "Luôn hiện núm thanh tiến trình",
-        "Giữ chấm tròn tua nhạc luôn hiển thị kể cả khi không di chuột.",
+        theme.tr("Luôn hiện núm thanh tiến trình", "Always show seek knob"),
+        theme.tr(
+            "Giữ chấm tròn tua nhạc luôn hiển thị kể cả khi không di chuột.",
+            "Keep the seek handle visible even when not hovering.",
+        ),
         cfg.seek_knob_always,
     ) {
         cfg.seek_knob_always = !cfg.seek_knob_always;
@@ -899,8 +919,11 @@ fn render_display_toggles_col(
         ui,
         theme,
         "glass_on_toggle",
-        "Hiệu ứng kính mờ",
-        "Làm mờ trong suốt thanh bên và thanh điều khiển phát nhạc.",
+        theme.tr("Hiệu ứng kính mờ", "Frosted glass"),
+        theme.tr(
+            "Làm mờ trong suốt thanh bên và thanh điều khiển phát nhạc.",
+            "Apply translucent glass blur to sidebar and player bar.",
+        ),
         cfg.glass_on,
     ) {
         cfg.glass_on = !cfg.glass_on;
@@ -912,8 +935,11 @@ fn render_display_toggles_col(
         ui,
         theme,
         "dim_bright_toggle",
-        "Làm tối ảnh bìa quá sáng",
-        "Tự động giảm chói màu nền từ ảnh bìa để giữ chữ luôn rõ nét.",
+        theme.tr("Làm tối ảnh bìa quá sáng", "Dim bright cover art"),
+        theme.tr(
+            "Tự động giảm chói màu nền từ ảnh bìa để giữ chữ luôn rõ nét.",
+            "Automatically soften bright cover backdrops to keep text legible.",
+        ),
         cfg.dim_bright,
     ) {
         cfg.dim_bright = !cfg.dim_bright;
@@ -925,8 +951,11 @@ fn render_display_toggles_col(
         ui,
         theme,
         "sync_page_bg_toggle",
-        "Đồng bộ màu nền ở trang chính",
-        "Phủ nhẹ màu sắc từ ảnh bìa lên các trang chính (mặc định chỉ áp dụng ở Đang phát).",
+        theme.tr("Đồng bộ màu nền ở trang chính", "Sync backdrop on main pages"),
+        theme.tr(
+            "Phủ nhẹ màu sắc từ ảnh bìa lên các trang chính (mặc định chỉ áp dụng ở Đang phát).",
+            "Tint main pages with cover art colors (default: Now Playing only).",
+        ),
         cfg.sync_page_bg,
     ) {
         cfg.sync_page_bg = !cfg.sync_page_bg;
@@ -938,8 +967,11 @@ fn render_display_toggles_col(
         ui,
         theme,
         "flat_bg_toggle",
-        "Nền phẳng 1 màu",
-        "Tắt dải màu từ ảnh bìa và dùng một màu nền đồng nhất.",
+        theme.tr("Nền phẳng 1 màu", "Flat solid background"),
+        theme.tr(
+            "Tắt dải màu từ ảnh bìa và dùng một màu nền đồng nhất.",
+            "Disable cover gradients and use a single flat background color.",
+        ),
         cfg.flat_bg,
     ) {
         cfg.flat_bg = !cfg.flat_bg;
@@ -956,7 +988,7 @@ fn render_display_toggles_col(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             ui.label(
-                RichText::new("Màu nền phẳng:")
+                RichText::new(theme.tr("Màu nền phẳng:", "Flat color:"))
                     .font(theme.regular(12.0))
                     .color(theme.on_surface_variant),
             );
@@ -998,8 +1030,11 @@ fn render_display_toggles_col(
         ui,
         theme,
         "bong_settings_taskbar_thumbbar",
-        "Nút điều khiển trên Taskbar",
-        "Hiện nút Trước / Phát-Dừng / Tiếp trên thanh tác vụ Windows.",
+        theme.tr("Nút điều khiển trên Taskbar", "Taskbar playback buttons"),
+        theme.tr(
+            "Hiện nút Trước / Phát-Dừng / Tiếp trên thanh tác vụ Windows.",
+            "Show Prev / Play-Pause / Next buttons in Windows Taskbar preview.",
+        ),
         cfg.audio_dsp.taskbar_thumbbar,
     ) {
         cfg.audio_dsp.taskbar_thumbbar = !cfg.audio_dsp.taskbar_thumbbar;
@@ -1017,8 +1052,11 @@ fn render_display_sliders_col(
         ui,
         theme,
         "anim_bg_toggle",
-        "Nền chuyển động nhẹ",
-        "Các vùng màu dịu nhẹ trôi chậm khi đang phát (0% CPU khi tạm dừng).",
+        theme.tr("Nền chuyển động nhẹ", "Animated backdrop"),
+        theme.tr(
+            "Các vùng màu dịu nhẹ trôi chậm khi đang phát (0% CPU khi tạm dừng).",
+            "Subtle drifting color clouds while playing (0% CPU when paused).",
+        ),
         cfg.anim_bg,
     ) {
         cfg.anim_bg = !cfg.anim_bg;
@@ -1031,7 +1069,7 @@ fn render_display_sliders_col(
         ui,
         theme,
         "bong_settings_bg_speed",
-        "Tốc độ nền",
+        theme.tr("Tốc độ nền", "Backdrop speed"),
         &mut bg_speed_pct,
         0.0..=200.0,
         10.0,
@@ -1046,7 +1084,7 @@ fn render_display_sliders_col(
         ui,
         theme,
         "bong_settings_bg_brightness",
-        "Độ sáng nền",
+        theme.tr("Độ sáng nền", "Backdrop brightness"),
         &mut bg_bright_pct,
         20.0..=150.0,
         10.0,
@@ -1057,13 +1095,13 @@ fn render_display_sliders_col(
     ui.add_space(12.0);
 
     ui.label(
-        RichText::new("Font chữ")
+        RichText::new(theme.tr("Font chữ", "Font family"))
             .font(theme.medium(13.5))
             .color(theme.on_surface),
     );
     ui.add_space(6.0);
     let font_opts = [
-        (FontChoice::Preset, "Theo preset"),
+        (FontChoice::Preset, theme.tr("Theo preset", "Preset default")),
         (FontChoice::Inter, "Inter"),
         (FontChoice::SegoeUi, "Segoe UI"),
     ];
@@ -1079,20 +1117,20 @@ fn render_display_sliders_col(
     ui.add_space(12.0);
 
     ui.label(
-        RichText::new("Ngôn ngữ tiêu đề SoundCloud")
+        RichText::new(theme.tr("Ngôn ngữ", "Language"))
             .font(theme.medium(13.5))
             .color(theme.on_surface),
     );
     ui.add_space(6.0);
     let lang_opts = [
-        (ShelfTitleLanguage::Vi, "Tiếng Việt"),
-        (ShelfTitleLanguage::En, "Tiếng Anh"),
+        (AppLanguage::Vi, "Tiếng Việt"),
+        (AppLanguage::En, "English"),
     ];
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
         for (lang, label) in lang_opts {
-            if chip_option(ui, theme, label, cfg.shelf_title_lang == lang) {
-                cfg.shelf_title_lang = lang;
+            if chip_option(ui, theme, label, cfg.language == lang) {
+                cfg.language = lang;
                 *changed = true;
             }
         }
@@ -1104,7 +1142,7 @@ fn render_display_sliders_col(
         ui,
         theme,
         "bong_settings_ui_zoom",
-        "Tỷ lệ giao diện (Ctrl + / - / 0)",
+        theme.tr("Tỷ lệ giao diện (Ctrl + / - / 0)", "UI Scale (Ctrl + / - / 0)"),
         &mut zoom_pct,
         80.0..=150.0,
         5.0,
@@ -1119,7 +1157,7 @@ fn render_display_sliders_col(
         ui,
         theme,
         "bong_settings_anim_speed",
-        "Tốc độ hiệu ứng",
+        theme.tr("Tốc độ hiệu ứng", "Animation speed"),
         &mut anim_pct,
         0.0..=200.0,
         25.0,
@@ -1300,7 +1338,7 @@ fn render_audio_playback_card(
     actions: &mut ViewsActions,
 ) {
     ui.label(
-        RichText::new("Phát lại & Chuyển bài")
+        RichText::new(theme.tr("Phát lại & Chuyển bài", "Playback & Crossfade"))
             .font(theme.semibold(16.0))
             .color(theme.on_surface),
     );
@@ -1309,14 +1347,17 @@ fn render_audio_playback_card(
     arrive::item(ui, settings_since, 0, arrive::RISE, |ui| {
         classic_section_card(ui, theme, |ui| {
             ui.label(
-                RichText::new("Auto-Mix mặc định")
+                RichText::new(theme.tr("Auto-Mix mặc định", "Default Auto-Mix"))
                     .font(theme.medium(14.0))
                     .color(theme.on_surface),
             );
             ui.label(
-                RichText::new("Thời lượng chồng âm giữa hai bài hát (0 - 20s).")
-                    .font(theme.regular(12.0))
-                    .color(theme.on_surface_variant),
+                RichText::new(theme.tr(
+                    "Thời lượng chồng âm giữa hai bài hát (0 - 20s).",
+                    "Crossfade overlap duration between tracks (0 - 20s).",
+                ))
+                .font(theme.regular(12.0))
+                .color(theme.on_surface_variant),
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -1352,21 +1393,32 @@ fn render_audio_playback_card(
             hairline_divider(ui, theme);
 
             ui.label(
-                RichText::new("Kiểu chuyển tiếp")
+                RichText::new(theme.tr("Kiểu chuyển tiếp", "Crossfade curve"))
                     .font(theme.medium(14.0))
                     .color(theme.on_surface),
             );
             ui.label(
-                RichText::new("Chọn đường cong gain & bộ lọc tần số khi chuyển bài tự động.")
-                    .font(theme.regular(12.0))
-                    .color(theme.on_surface_variant),
+                RichText::new(theme.tr(
+                    "Chọn đường cong gain & bộ lọc tần số khi chuyển bài tự động.",
+                    "Choose the gain curve & frequency filter for automatic transitions.",
+                ))
+                .font(theme.regular(12.0))
+                .color(theme.on_surface_variant),
             );
             ui.add_space(6.0);
 
             let styles = [
                 (CrossfadeStyle::AutoDj, "Auto DJ", "LR4 230 Hz"),
-                (CrossfadeStyle::Smooth, "Smooth", "S-Curve êm"),
-                (CrossfadeStyle::Linear, "Linear", "Tuyến tính"),
+                (
+                    CrossfadeStyle::Smooth,
+                    "Smooth",
+                    theme.tr("S-Curve êm", "Soft S-Curve"),
+                ),
+                (
+                    CrossfadeStyle::Linear,
+                    "Linear",
+                    theme.tr("Tuyến tính", "Linear fade"),
+                ),
             ];
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
@@ -1429,7 +1481,7 @@ fn render_audio_playback_card(
             hairline_divider(ui, theme);
 
             ui.label(
-                RichText::new("Âm lượng tổng")
+                RichText::new(theme.tr("Âm lượng tổng", "Master volume"))
                     .font(theme.medium(14.0))
                     .color(theme.on_surface),
             );
@@ -1465,7 +1517,10 @@ fn render_audio_playback_card(
                 "bong_settings_auto_vibe",
                 None,
                 state.auto_radio_enabled,
-                Some("Tự động nối bài liên quan khi sắp hết hàng đợi."),
+                Some(theme.tr(
+                    "Tự động nối bài liên quan khi sắp hết hàng đợi.",
+                    "Automatically append related tracks near the end of the queue.",
+                )),
                 theme,
             ) {
                 actions.set_auto_radio_enabled = Some(!state.auto_radio_enabled);
@@ -1477,8 +1532,11 @@ fn render_audio_playback_card(
                 ui,
                 theme,
                 "bong_settings_instant_pause",
-                "Tạm dừng tức thì",
-                "Tắt hiệu ứng nhỏ dần 200 ms khi tạm dừng và phát tiếp.",
+                theme.tr("Tạm dừng tức thì", "Instant pause"),
+                theme.tr(
+                    "Tắt hiệu ứng nhỏ dần 200 ms khi tạm dừng và phát tiếp.",
+                    "Disable the 200 ms fade ramp when pausing and resuming.",
+                ),
                 state.instant_pause,
             ) {
                 actions.set_instant_pause = Some(!state.instant_pause);
@@ -1487,14 +1545,17 @@ fn render_audio_playback_card(
             hairline_divider(ui, theme);
 
             ui.label(
-                RichText::new("Bước âm lượng")
+                RichText::new(theme.tr("Bước âm lượng", "Volume step"))
                     .font(theme.medium(14.0))
                     .color(theme.on_surface),
             );
             ui.label(
-                RichText::new("Mức thay đổi khi cuộn chuột trên âm lượng hoặc ảnh bìa.")
-                    .font(theme.regular(12.0))
-                    .color(theme.on_surface_variant),
+                RichText::new(theme.tr(
+                    "Mức thay đổi khi cuộn chuột trên âm lượng hoặc ảnh bìa.",
+                    "Step size when scrolling the mouse wheel over volume or artwork.",
+                ))
+                .font(theme.regular(12.0))
+                .color(theme.on_surface_variant),
             );
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
@@ -1519,7 +1580,7 @@ fn render_audio_dsp_card(
     actions: &mut ViewsActions,
 ) {
     ui.label(
-        RichText::new("Xử lý âm thanh (DSP)")
+        RichText::new(theme.tr("Xử lý âm thanh (DSP)", "Audio Processing (DSP)"))
             .font(theme.semibold(16.0))
             .color(theme.on_surface),
     );
@@ -1532,7 +1593,10 @@ fn render_audio_dsp_card(
                 theme,
                 "bong_settings_dynamic_loudness",
                 "Dynamic Loudness (ISO 226)",
-                "Tự động bù âm trầm và âm cao theo chuẩn ISO 226 ở âm lượng nhỏ.",
+                theme.tr(
+                    "Tự động bù âm trầm và âm cao theo chuẩn ISO 226 ở âm lượng nhỏ.",
+                    "Automatically compensate bass and treble per ISO 226 at low volume.",
+                ),
                 dsp.dynamic_loudness,
             ) {
                 dsp.dynamic_loudness = !dsp.dynamic_loudness;
@@ -1545,8 +1609,11 @@ fn render_audio_dsp_card(
                 ui,
                 theme,
                 "bong_settings_late_night",
-                "Chế độ ban đêm (Late Night)",
-                "Nén dải động nhẹ, làm dịu đỉnh lớn để nghe thoải mái về đêm.",
+                theme.tr("Chế độ ban đêm (Late Night)", "Late Night Mode"),
+                theme.tr(
+                    "Nén dải động nhẹ, làm dịu đỉnh lớn để nghe thoải mái về đêm.",
+                    "Gentle dynamic compression to tame loud peaks for late-night listening.",
+                ),
                 dsp.late_night,
             ) {
                 dsp.late_night = !dsp.late_night;
@@ -1559,8 +1626,11 @@ fn render_audio_dsp_card(
                 ui,
                 theme,
                 "bong_settings_peak_limiter",
-                "Giới hạn đỉnh (Peak Limiter)",
-                "Giới hạn đỉnh -1 dBFS nhìn trước 2 ms chống méo tiếng.",
+                theme.tr("Giới hạn đỉnh (Peak Limiter)", "Peak Limiter"),
+                theme.tr(
+                    "Giới hạn đỉnh -1 dBFS nhìn trước 2 ms chống méo tiếng.",
+                    "2 ms lookahead -1 dBFS peak limiter to prevent clipping.",
+                ),
                 dsp.peak_limiter,
             ) {
                 dsp.peak_limiter = !dsp.peak_limiter;
@@ -1578,7 +1648,7 @@ fn render_equalizer_tab(
     actions: &mut ViewsActions,
 ) {
     ui.label(
-        RichText::new("Equalizer 10 băng tần")
+        RichText::new(theme.tr("Equalizer 10 băng tần", "10-Band Equalizer"))
             .font(theme.semibold(17.0))
             .color(theme.on_surface),
     );
@@ -1605,8 +1675,11 @@ fn render_equalizer_section(
         ui,
         theme,
         "bong_settings_eq_enabled",
-        "Equalizer 10 băng tần",
-        "Cân chỉnh 10 dải tần 31 Hz – 16 kHz chuyển mượt không lách tách.",
+        theme.tr("Equalizer 10 băng tần", "10-Band Equalizer"),
+        theme.tr(
+            "Cân chỉnh 10 dải tần 31 Hz – 16 kHz chuyển mượt không lách tách.",
+            "Smooth click-free 10-band EQ across 31 Hz – 16 kHz.",
+        ),
         dsp.eq_enabled,
     ) {
         dsp.eq_enabled = !dsp.eq_enabled;
@@ -1619,8 +1692,11 @@ fn render_equalizer_section(
         ui,
         theme,
         "bong_settings_eq_no_clip",
-        "Chống rè (Headroom)",
-        "Tự động giảm tiền khuếch đại theo đỉnh tăng để tránh rè tiếng.",
+        theme.tr("Chống rè (Headroom)", "Anti-Clip Headroom"),
+        theme.tr(
+            "Tự động giảm tiền khuếch đại theo đỉnh tăng để tránh rè tiếng.",
+            "Automatically reduce preamp gain by peak boost to prevent distortion.",
+        ),
         dsp.eq_no_clip,
     ) {
         dsp.eq_no_clip = !dsp.eq_no_clip;
@@ -1947,7 +2023,7 @@ fn render_downloads_storage_card(
     actions: &mut ViewsActions,
 ) {
     ui.label(
-        RichText::new("Tải xuống ngoại tuyến")
+        RichText::new(theme.tr("Tải xuống ngoại tuyến", "Offline Downloads"))
             .font(theme.semibold(16.0))
             .color(theme.on_surface),
     );
@@ -1957,15 +2033,16 @@ fn render_downloads_storage_card(
         classic_section_card(ui, theme, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Nhạc đã tải xuống")
+                    RichText::new(theme.tr("Nhạc đã tải xuống", "Downloaded music"))
                         .font(theme.medium(14.0))
                         .color(theme.on_surface),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!(
-                            "{} bài • {}",
+                            "{} {} • {}",
                             downloads.items.len(),
+                            theme.tr("bài", "tracks"),
                             format_bytes_human(downloads.total_bytes)
                         ))
                         .font(theme.mono(13.0))
@@ -1993,7 +2070,7 @@ fn render_downloads_storage_card(
                 if icons::pill_icon_button(
                     ui,
                     theme,
-                    "Mở thư mục tải xuống",
+                    theme.tr("Mở thư mục tải xuống", "Open downloads folder"),
                     12.5,
                     sec_fill,
                     sec_hover,
@@ -2009,7 +2086,7 @@ fn render_downloads_storage_card(
                 let has_any = !downloads.items.is_empty() || !downloads.active.is_empty();
                 if downloads.confirm_clear_all {
                     let confirm_btn = egui::Button::new(
-                        RichText::new("Xác nhận xóa tất cả?")
+                        RichText::new(theme.tr("Xác nhận xóa tất cả?", "Confirm delete all?"))
                             .font(theme.medium(12.5))
                             .color(Color32::WHITE),
                     )
@@ -2027,7 +2104,7 @@ fn render_downloads_storage_card(
                     }
 
                     let cancel_btn = egui::Button::new(
-                        RichText::new("Hủy")
+                        RichText::new(theme.tr("Hủy", "Cancel"))
                             .font(theme.medium(12.5))
                             .color(sec_fg),
                     )
@@ -2040,7 +2117,7 @@ fn render_downloads_storage_card(
                     }
                 } else {
                     let btn = egui::Button::new(
-                        RichText::new("Xóa toàn bộ bài đã tải")
+                        RichText::new(theme.tr("Xóa toàn bộ bài đã tải", "Clear all downloads"))
                             .font(theme.medium(12.5))
                             .color(if has_any {
                                 theme.error
@@ -2077,7 +2154,7 @@ fn render_storage_card(
     actions: &mut ViewsActions,
 ) {
     ui.label(
-        RichText::new("Lưu trữ & Bộ nhớ đệm")
+        RichText::new(theme.tr("Lưu trữ & Bộ nhớ đệm", "Storage & Cache"))
             .font(theme.semibold(16.0))
             .color(theme.on_surface),
     );
@@ -2086,14 +2163,17 @@ fn render_storage_card(
     arrive::item(ui, settings_since, 0, arrive::RISE, |ui| {
         classic_section_card(ui, theme, |ui| {
             ui.label(
-                RichText::new("Bộ nhớ đệm có thể tạo lại")
+                RichText::new(theme.tr("Bộ nhớ đệm có thể tạo lại", "Rebuildable cache"))
                     .font(theme.medium(14.0))
                     .color(theme.on_surface),
             );
             ui.label(
-                RichText::new("Ảnh bìa và dữ liệu tạm (thumbs, http_cache, stream_cache) có thể tải lại; thư viện, cài đặt và nhật ký được giữ nguyên.")
-                    .font(theme.regular(12.0))
-                    .color(theme.on_surface_variant),
+                RichText::new(theme.tr(
+                    "Ảnh bìa và dữ liệu tạm (thumbs, http_cache, stream_cache) có thể tải lại; thư viện, cài đặt và nhật ký được giữ nguyên.",
+                    "Thumbnails and temporary caches (thumbs, http_cache, stream_cache) can be redownloaded; library, settings, and logs are kept.",
+                ))
+                .font(theme.regular(12.0))
+                .color(theme.on_surface_variant),
             );
             ui.add_space(10.0);
 
@@ -2101,9 +2181,16 @@ fn render_storage_card(
                 let now_secs = ui.input(|i| i.time);
                 let sz = st.size(ui.ctx(), dir, now_secs);
                 if let Some(freed) = st.take_freed() {
-                    *status = Some(format!("Đã giải phóng {}", cache::size_text(freed)));
+                    *status = Some(format!(
+                        "{} {}",
+                        theme.tr("Đã giải phóng", "Freed"),
+                        cache::size_text(freed)
+                    ));
                 }
-                let text = sz.map_or_else(|| "Đang tính...".to_owned(), cache::size_text);
+                let text = sz.map_or_else(
+                    || theme.tr("Đang tính...", "Calculating...").to_owned(),
+                    cache::size_text,
+                );
                 (text, st.clearing(), status.as_deref().map(str::to_owned))
             } else {
                 ("0 MB".to_owned(), false, None)
@@ -2127,9 +2214,9 @@ fn render_storage_card(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (sec_fill, _, sec_fg) = theme.secondary_button();
                     let btn_label = if clearing {
-                        "Đang xóa..."
+                        theme.tr("Đang xóa...", "Clearing...")
                     } else {
-                        "Xóa bộ nhớ đệm"
+                        theme.tr("Xóa bộ nhớ đệm", "Clear cache")
                     };
                     let btn = egui::Button::new(
                         RichText::new(btn_label)
@@ -2171,7 +2258,7 @@ fn render_system_info_card(
     settings_since: Option<f64>,
 ) {
     ui.label(
-        RichText::new("Thông tin ứng dụng & Hệ thống")
+        RichText::new(theme.tr("Thông tin ứng dụng & Hệ thống", "App & System Info"))
             .font(theme.semibold(16.0))
             .color(theme.on_surface),
     );
@@ -2187,7 +2274,8 @@ fn render_system_info_card(
             ui.add_space(6.0);
             ui.label(
                 RichText::new(format!(
-                    "Giao diện: {}  |  Preset: {}  |  Font: {}  |  Mono: JetBrains Mono",
+                    "{}: {}  |  Preset: {}  |  Font: {}  |  Mono: JetBrains Mono",
+                    theme.tr("Giao diện", "Shell"),
                     cfg.theme_family.display_name(),
                     cfg.preset.display_name(),
                     cfg.resolved_font().display_name()
@@ -2660,7 +2748,7 @@ mod tests {
                                 },
                             );
                         }
-                        for tab_label in SettingsTab::ALL.map(SettingsTab::label) {
+                        for tab_label in SettingsTab::ALL.map(|t| i18n::settings_tab_label(theme.lang, t)) {
                             assert!(
                                 out.shapes.iter().any(|cs| match &cs.shape {
                                     egui::Shape::Text(txt) => txt.galley.job.text.contains(tab_label),

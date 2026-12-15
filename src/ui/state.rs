@@ -190,15 +190,6 @@ pub enum SettingsTab {
 
 impl SettingsTab {
     pub const ALL: [Self; 4] = [Self::Appearance, Self::Audio, Self::Equalizer, Self::System];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Appearance => "Giao diện",
-            Self::Audio => "Âm thanh",
-            Self::Equalizer => "Equalizer",
-            Self::System => "Hệ thống",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -212,15 +203,6 @@ pub enum SearchTab {
 
 impl SearchTab {
     pub const ALL: [Self; 4] = [Self::All, Self::Tracks, Self::Playlists, Self::Artists];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "Tất cả",
-            Self::Tracks => "Bài hát",
-            Self::Playlists => "Playlist & Album",
-            Self::Artists => "Nghệ sĩ",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -742,10 +724,27 @@ pub struct ToastState {
 }
 
 impl ToastState {
-    pub fn show_download(&mut self, track_id: u64, title: &str, progress: f32, now: Instant) {
+    pub fn show_download_lang(
+        &mut self,
+        lang: bong::config::AppLanguage,
+        track_id: u64,
+        title: &str,
+        progress: f32,
+        now: Instant,
+    ) {
         let p = progress.clamp(0.0, 1.0);
-        self.show(format!("Đang tải {}% · {title}", (p * 100.0).round() as u32), None, now);
+        let prefix = crate::ui::i18n::tr(lang, "Đang tải", "Downloading");
+        self.show(
+            format!("{prefix} {}% · {title}", (p * 100.0).round() as u32),
+            None,
+            now,
+        );
         self.download = Some((track_id, p));
+    }
+
+    #[cfg(test)]
+    pub fn show_download(&mut self, track_id: u64, title: &str, progress: f32, now: Instant) {
+        self.show_download_lang(bong::config::AppLanguage::Vi, track_id, title, progress, now);
     }
 
     pub fn show(

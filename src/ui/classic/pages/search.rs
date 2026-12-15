@@ -32,6 +32,7 @@ use crate::ui::classic::widgets::{
     square_card_size, visible_rows_range,
 };
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink};
+use crate::ui::i18n;
 use crate::ui::row_drag::{self, RowDrag};
 use crate::ui::state::{
     NavDestination, SearchState, SearchTab, ViewsActions, format_duration_ms,
@@ -107,7 +108,7 @@ pub fn render_search_view_with_drag(
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Tìm kiếm")
+                        RichText::new(theme.tr("Tìm kiếm", "Search"))
                             .font(theme.display(24.0))
                             .color(theme.on_surface),
                     );
@@ -128,7 +129,7 @@ pub fn render_search_view_with_drag(
                             if icons::pill_icon_button(
                                 ui,
                                 theme,
-                                "Phát tất cả",
+                                theme.tr("Phát tất cả", "Play all"),
                                 13.0,
                                 cta_fill,
                                 cta_hover,
@@ -145,8 +146,10 @@ pub fn render_search_view_with_drag(
                 });
 
                 ui.add_space(8.0);
-                let tab_items: Vec<(SearchTab, &str)> =
-                    SearchTab::ALL.iter().map(|&t| (t, t.label())).collect();
+                let tab_items: Vec<(SearchTab, &str)> = SearchTab::ALL
+                    .iter()
+                    .map(|&t| (t, i18n::search_tab_label(theme.lang, t)))
+                    .collect();
                 if let Some(picked) = render_filter_chips(
                     ui,
                     theme,
@@ -170,7 +173,10 @@ pub fn render_search_view_with_drag(
                                 empty_box(
                                     ui,
                                     theme,
-                                    "Nhập từ khóa hoặc dán link SoundCloud để tìm bài hát, nghệ sĩ và playlist.",
+                                    theme.tr(
+                                        "Nhập từ khóa hoặc dán link SoundCloud để tìm bài hát, nghệ sĩ và playlist.",
+                                        "Enter keywords or paste a SoundCloud URL to search tracks, artists, and playlists.",
+                                    ),
                                 );
                             }
                             return;
@@ -271,7 +277,13 @@ pub fn render_search_view_with_drag(
                         }
 
                         if !results.artists.is_empty() {
-                            render_shelf_header(ui, theme, "Nghệ sĩ", "search_artists_shelf", true);
+                            render_shelf_header(
+                                ui,
+                                theme,
+                                theme.tr("Nghệ sĩ", "Artists"),
+                                "search_artists_shelf",
+                                true,
+                            );
                             ui.add_space(8.0);
                             render_artists_shelf(
                                 ui,
@@ -289,18 +301,18 @@ pub fn render_search_view_with_drag(
                             render_shelf_header(
                                 ui,
                                 theme,
-                                "Album & Playlist",
+                                theme.tr("Album & Playlist", "Albums & Playlists"),
                                 "search_playlists_shelf",
                                 true,
                             );
                             ui.add_space(8.0);
                             let card_sz = square_card_size(ui.ctx(), theme);
+                            let since = arrive::group(ui, "search_playlists_shelf_items");
                             SmoothShelf::new("search_playlists_shelf", theme)
                                 .card_stride(card_sz.x + SQUARE_CARD_GAP)
                                 .reset(reset_scroll)
                                 .drag_scroll(!queue_drawer_open)
                                 .show(ui, |ui| {
-                                    let since = arrive::group(ui, "search_playlists_shelf_items");
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                                         for (idx, pl) in results.playlists.iter().enumerate() {
@@ -334,7 +346,7 @@ pub fn render_search_view_with_drag(
 
                         if results.tracks.len() > 4 {
                             ui.label(
-                                RichText::new("Thêm bài hát")
+                                RichText::new(theme.tr("Thêm bài hát", "More tracks"))
                                     .font(theme.display(18.0))
                                     .color(theme.on_surface),
                             );
@@ -359,7 +371,14 @@ pub fn render_search_view_with_drag(
                         if tab_loading && results.tracks.is_empty() {
                             render_skeleton_track_rows(ui, theme, 8);
                         } else if results.tracks.is_empty() {
-                            empty_box(ui, theme, "Không tìm thấy bài hát phù hợp.");
+                            empty_box(
+                                ui,
+                                theme,
+                                theme.tr(
+                                    "Không tìm thấy bài hát phù hợp.",
+                                    "No matching tracks found.",
+                                ),
+                            );
                         } else {
                             render_search_tracks_with_plays(
                                 ui,
@@ -378,7 +397,14 @@ pub fn render_search_view_with_drag(
                         if tab_loading && results.playlists.is_empty() {
                             render_skeleton_track_rows(ui, theme, 7);
                         } else if results.playlists.is_empty() {
-                            empty_box(ui, theme, "Không tìm thấy playlist hoặc album phù hợp.");
+                            empty_box(
+                                ui,
+                                theme,
+                                theme.tr(
+                                    "Không tìm thấy playlist hoặc album phù hợp.",
+                                    "No matching playlists or albums found.",
+                                ),
+                            );
                         } else {
                             ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
                             let stride = theme.classic.row_look.height + TRACK_ROW_GAP;
@@ -392,20 +418,37 @@ pub fn render_search_view_with_drag(
                                 let top_h = (first as f32 * stride - TRACK_ROW_GAP).max(0.0);
                                 ui.allocate_space(vec2(ui.available_width().max(1.0), top_h));
                             }
-                            for pl in results.playlists.iter().take(last).skip(first) {
-                                let pl_out = render_playlist_row(
+                            const SEARCH_ROW_CHUNK: usize = 6;
+                            for (idx, pl) in
+                                results.playlists.iter().enumerate().take(last).skip(first)
+                            {
+                                let chunk_since = arrive::group(
                                     ui,
-                                    theme,
-                                    artwork,
-                                    ("search_pl_row", pl.id),
-                                    pl,
+                                    ("search_playlists_tab_rows", idx / SEARCH_ROW_CHUNK),
                                 );
-                                if pl_out.artist_clicked {
-                                    actions.open_artist_by_name =
-                                        Some((pl.creator.clone(), pl.permalink_url.clone()));
-                                } else if pl_out.clicked {
-                                    actions.open_playlist_detail = Some(pl.clone());
-                                }
+                                arrive::item(
+                                    ui,
+                                    chunk_since,
+                                    idx % SEARCH_ROW_CHUNK,
+                                    arrive::RISE,
+                                    |ui| {
+                                        let pl_out = render_playlist_row(
+                                            ui,
+                                            theme,
+                                            artwork,
+                                            ("search_pl_row", pl.id),
+                                            pl,
+                                        );
+                                        if pl_out.artist_clicked {
+                                            actions.open_artist_by_name = Some((
+                                                pl.creator.clone(),
+                                                pl.permalink_url.clone(),
+                                            ));
+                                        } else if pl_out.clicked {
+                                            actions.open_playlist_detail = Some(pl.clone());
+                                        }
+                                    },
+                                );
                             }
                             if last < results.playlists.len() {
                                 let rem = results.playlists.len() - last;
@@ -418,7 +461,14 @@ pub fn render_search_view_with_drag(
                         if tab_loading && results.artists.is_empty() {
                             render_skeleton_track_rows(ui, theme, 7);
                         } else if results.artists.is_empty() {
-                            empty_box(ui, theme, "Không tìm thấy nghệ sĩ phù hợp.");
+                            empty_box(
+                                ui,
+                                theme,
+                                theme.tr(
+                                    "Không tìm thấy nghệ sĩ phù hợp.",
+                                    "No matching artists found.",
+                                ),
+                            );
                         } else {
                             ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
                             let stride = theme.classic.row_look.height + TRACK_ROW_GAP;
@@ -432,16 +482,31 @@ pub fn render_search_view_with_drag(
                                 let top_h = (first as f32 * stride - TRACK_ROW_GAP).max(0.0);
                                 ui.allocate_space(vec2(ui.available_width().max(1.0), top_h));
                             }
-                            for artist in results.artists.iter().take(last).skip(first) {
-                                if render_artist_row(
+                            const SEARCH_ARTIST_CHUNK: usize = 6;
+                            for (idx, artist) in
+                                results.artists.iter().enumerate().take(last).skip(first)
+                            {
+                                let chunk_since = arrive::group(
                                     ui,
-                                    theme,
-                                    artwork,
-                                    ("search_artist_row", artist.id),
-                                    artist,
-                                ) {
-                                    actions.open_artist_detail = Some(artist.clone());
-                                }
+                                    ("search_artists_tab_rows", idx / SEARCH_ARTIST_CHUNK),
+                                );
+                                arrive::item(
+                                    ui,
+                                    chunk_since,
+                                    idx % SEARCH_ARTIST_CHUNK,
+                                    arrive::RISE,
+                                    |ui| {
+                                        if render_artist_row(
+                                            ui,
+                                            theme,
+                                            artwork,
+                                            ("search_artist_row", artist.id),
+                                            artist,
+                                        ) {
+                                            actions.open_artist_detail = Some(artist.clone());
+                                        }
+                                    },
+                                );
                             }
                             if last < results.artists.len() {
                                 let rem = results.artists.len() - last;
@@ -501,7 +566,7 @@ fn render_top_result_section(
     actions: &mut ViewsActions,
 ) {
     ui.label(
-        RichText::new("Kết quả hàng đầu")
+        RichText::new(theme.tr("Kết quả hàng đầu", "Top result"))
             .font(theme.display(18.0))
             .color(theme.on_surface),
     );
@@ -727,7 +792,10 @@ fn render_top_result_section(
                             if resp.hovered() || resp.is_pointer_button_down_on() {
                                 secondary_interacted = true;
                             }
-                            resp.on_hover_text("Đang tải... (bấm để hủy)");
+                            resp.on_hover_text(theme.tr(
+                                "Đang tải... (bấm để hủy)",
+                                "Downloading... (click to cancel)",
+                            ));
                         }
                         Dl::Downloaded | Dl::NotDownloaded => {
                             let done = dl_status == Dl::Downloaded;
@@ -738,9 +806,12 @@ fn render_top_result_section(
                                 Color32::TRANSPARENT,
                                 hover_bg,
                                 Some(if done {
-                                    "Đã tải xuống (phát ngoại tuyến)"
+                                    theme.tr(
+                                        "Đã tải xuống (phát ngoại tuyến)",
+                                        "Downloaded (offline playback)",
+                                    )
                                 } else {
-                                    "Tải xuống"
+                                    theme.tr("Tải xuống", "Download")
                                 }),
                                 |p, c, hovered| {
                                     if done {
@@ -792,7 +863,7 @@ fn render_top_result_section(
                     let resp = icons::pill_icon_button(
                         ui,
                         theme,
-                        "Phát",
+                        theme.tr("Phát", "Play"),
                         13.0,
                         cta_fill,
                         cta_hover,
@@ -842,7 +913,7 @@ fn render_featured_tracks_section(
     actions: &mut ViewsActions,
 ) {
     ui.label(
-        RichText::new("Bài hát nổi bật")
+        RichText::new(theme.tr("Bài hát nổi bật", "Featured tracks"))
             .font(theme.display(18.0))
             .color(theme.on_surface),
     );
@@ -879,7 +950,6 @@ fn render_search_tracks_with_plays(
     let row_h = theme.classic.row_look.height;
     let stride = row_h + TRACK_ROW_GAP;
     let list_id = Id::new("bong_search_tracks_tab_drag");
-    let list_since = arrive::group(ui, "search_tracks_tab_rows");
     let (first, last) = visible_rows_range(tracks.len(), ui.cursor().min.y, stride, ui.clip_rect());
 
     if first > 0 {
@@ -887,8 +957,10 @@ fn render_search_tracks_with_plays(
         ui.allocate_space(vec2(ui.available_width().max(1.0), top_h));
     }
 
+    const SEARCH_TRACK_CHUNK: usize = 6;
     for (idx, track) in tracks.iter().enumerate().take(last).skip(first) {
-        arrive::item(ui, list_since, idx, arrive::RISE, |ui| {
+        let chunk_since = arrive::group(ui, ("search_tracks_tab_rows", idx / SEARCH_TRACK_CHUNK));
+        arrive::item(ui, chunk_since, idx % SEARCH_TRACK_CHUNK, arrive::RISE, |ui| {
             let prev_op = ui.opacity();
             if let Some(drag) = row_drag.as_deref_mut() {
                 row_drag::grip(ui, drag, list_id, idx, track, row_h);
@@ -1080,9 +1152,13 @@ fn render_search_tracks_with_plays(
                 if let Some(pc) = plays.filter(|_| row_w >= 460.0) {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!("{} lượt", format_compact_count(pc)))
-                                .font(theme.mono(11.5))
-                                .color(theme.on_surface_variant),
+                            RichText::new(format!(
+                                "{} {}",
+                                format_compact_count(pc),
+                                theme.tr("lượt", "plays")
+                            ))
+                            .font(theme.mono(11.5))
+                            .color(theme.on_surface_variant),
                         )
                         .selectable(false),
                     );
@@ -1117,12 +1193,12 @@ fn render_artists_shelf(
     let m = square_card_metrics(ui.ctx(), theme);
     let card_w = m.card_w;
     let card_h = m.card_h;
+    let since = arrive::group(ui, "search_artists_shelf_items");
     SmoothShelf::new("search_artists_shelf", theme)
         .card_stride(card_w + SQUARE_CARD_GAP)
         .reset(reset_scroll)
         .drag_scroll(!queue_drawer_open)
         .show(ui, |ui| {
-        let since = arrive::group(ui, "search_artists_shelf_items");
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
             for (idx, artist) in artists.iter().enumerate() {
@@ -1214,8 +1290,9 @@ fn render_artists_shelf(
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(format!(
-                                                "{} theo dõi",
-                                                format_compact_count(artist.followers_count)
+                                                "{} {}",
+                                                format_compact_count(artist.followers_count),
+                                                theme.tr("theo dõi", "followers")
                                             ))
                                             .font(theme.body_font(SQUARE_CARD_ARTIST_FONT_PX))
                                             .color(theme.card_subtitle_color()),

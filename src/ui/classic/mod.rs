@@ -372,7 +372,10 @@ impl ClassicShell {
                 .ensure_loaded(ctx, input.wallpaper_path);
             if !had_tex {
                 self.theme = BongTheme::linux_rice_from_seed(seed);
+                self.theme.lang = self.appearance.language;
                 self.theme.apply(ctx);
+            } else {
+                self.theme.lang = self.appearance.language;
             }
             input.wallpaper_backdrop.paint(ctx);
         } else if input.wallpaper_backdrop.has_texture() {
@@ -683,7 +686,7 @@ impl ClassicShell {
                                     false,
                                     input.home_feed,
                                     input.account.is_signed_in(),
-                                    self.appearance.shelf_title_lang,
+                                    self.appearance.language,
                                     reset_scroll,
                                     input.artwork,
                                     page_row_drag,
@@ -788,7 +791,7 @@ impl ClassicShell {
                                             false,
                                             input.home_feed,
                                             input.account.is_signed_in(),
-                                            self.appearance.shelf_title_lang,
+                                            self.appearance.language,
                                             reset_scroll,
                                             input.artwork,
                                             page_row_drag,

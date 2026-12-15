@@ -366,16 +366,6 @@ impl PresetId {
         }
     }
 
-    pub const fn blurb(self) -> &'static str {
-        match self {
-            Self::AppleMusicRefine => "Viên thuốc nổi 60px có bóng, bài hát ở giữa, Đang phát gọn với tiêu đề không viền.",
-            Self::BetterYtm => "Thanh nổi 90px bo nhẹ, bìa trái 60px, tiến trình ngắn đặt giữa.",
-            Self::Spicy => "Kính mờ 84px, nền bìa bão hòa, Đang phát tiêu đề lớn ở giữa.",
-            Self::Clarity => "Kính tối sâu sắc, nhấn xanh Spotify, đĩa than nhỏ xoay cạnh bìa.",
-            Self::Fluent => "Lấy màu hệ thống Windows, chỉ báo thanh bên dạng vạch.",
-        }
-    }
-
     pub const fn spec(self) -> ClassicPreset {
         match self {
             Self::AppleMusicRefine => ClassicPreset {
@@ -1201,8 +1191,8 @@ pub struct AppearanceConfig {
     pub queue_drawer_width: f32,
     #[serde(default = "default_volume_step")]
     pub volume_step: u32,
-    #[serde(default)]
-    pub shelf_title_lang: bong::config::ShelfTitleLanguage,
+    #[serde(default, alias = "shelf_title_lang")]
+    pub language: bong::config::AppLanguage,
     #[serde(flatten)]
     pub audio_dsp: bong::config::AudioDspConfig,
 }
@@ -1233,7 +1223,7 @@ impl Default for AppearanceConfig {
             anim_speed: 1.0,
             queue_drawer_width: QUEUE_DRAWER_DEFAULT_W,
             volume_step: crate::ui::volume_wheel::DEFAULT_STEP,
-            shelf_title_lang: bong::config::ShelfTitleLanguage::default(),
+            language: bong::config::AppLanguage::default(),
             audio_dsp: bong::config::AudioDspConfig::default(),
         }
     }
@@ -1814,10 +1804,15 @@ mod tests {
         assert!(!empty.audio_dsp.late_night);
         assert!(empty.audio_dsp.peak_limiter);
         assert!(empty.audio_dsp.taskbar_thumbbar);
-        assert_eq!(
-            empty.shelf_title_lang,
-            bong::config::ShelfTitleLanguage::Vi
-        );
+        assert_eq!(empty.language, bong::config::AppLanguage::Vi);
+
+        // Backward compatibility: legacy `shelf_title_lang` key maps to `language`.
+        let legacy_en: AppearanceConfig =
+            serde_json::from_str(r#"{"shelf_title_lang": "en"}"#).expect("legacy shelf_title_lang");
+        assert_eq!(legacy_en.language, bong::config::AppLanguage::En);
+        let modern_en: AppearanceConfig =
+            serde_json::from_str(r#"{"language": "en"}"#).expect("language key");
+        assert_eq!(modern_en.language, bong::config::AppLanguage::En);
 
         let partial: AppearanceConfig =
             serde_json::from_str(r#"{"ui_zoom": 9.0, "bg_speed": -3.0}"#).expect("partial");
@@ -1828,7 +1823,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join("bong_dsp_config_roundtrip_test");
         let path = dir.join("config.json");
-        s.shelf_title_lang = bong::config::ShelfTitleLanguage::En;
+        s.language = bong::config::AppLanguage::En;
         s.audio_dsp.eq_enabled = true;
         s.audio_dsp.eq_gains = [6.0, 4.0, 0.0, -2.0, 0.0, 1.5, 2.0, 3.0, 4.0, 5.0];
         s.audio_dsp.eq_no_clip = false;
@@ -1840,7 +1835,7 @@ mod tests {
 
         let reloaded = AppearanceConfig::load(&path);
         assert_eq!(reloaded.audio_dsp, s.audio_dsp);
-        assert_eq!(reloaded.shelf_title_lang, bong::config::ShelfTitleLanguage::En);
+        assert_eq!(reloaded.language, bong::config::AppLanguage::En);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

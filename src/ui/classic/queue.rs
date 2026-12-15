@@ -505,7 +505,7 @@ fn render_queue_drawer_contents(
 
     let max_title_w = hdr.title_rect.width().max(16.0);
     let mut title_job = egui::text::LayoutJob::simple_singleline(
-        "Hàng đợi".to_owned(),
+        theme.tr("Hàng đợi", "Queue").to_owned(),
         theme.display(20.0),
         theme.on_surface,
     );
@@ -542,7 +542,11 @@ fn render_queue_drawer_contents(
         theme.on_surface_variant
     };
     icons::paint_trash_icon(ui.painter(), hdr.trash_rect.center(), 19.5, trash_fg);
-    if !queue_empty && trash_resp.on_hover_text("Xóa hàng đợi").clicked() {
+    if !queue_empty
+        && trash_resp
+            .on_hover_text(theme.tr("Xóa hàng đợi", "Clear queue"))
+            .clicked()
+    {
         actions.clear_queue = true;
     }
 
@@ -563,7 +567,10 @@ fn render_queue_drawer_contents(
         theme.on_surface_variant
     };
     icons::paint_close_icon(ui.painter(), hdr.close_rect.center(), 20.0, close_fg);
-    if close_resp.on_hover_text("Đóng hàng đợi").clicked() {
+    if close_resp
+        .on_hover_text(theme.tr("Đóng hàng đợi", "Close queue"))
+        .clicked()
+    {
         *close_requested = true;
     }
 
@@ -611,15 +618,21 @@ fn render_queue_drawer_contents(
                                 ui.vertical(|ui| {
                                     ui.set_width(ui.available_width());
                                     ui.label(
-                                        RichText::new("Hàng đợi đang trống.")
-                                            .font(theme.ui_font(13.0))
-                                            .color(theme.on_surface),
+                                        RichText::new(theme.tr(
+                                            "Hàng đợi đang trống.",
+                                            "Queue is empty.",
+                                        ))
+                                        .font(theme.ui_font(13.0))
+                                        .color(theme.on_surface),
                                     );
                                     ui.add_space(2.0);
                                     ui.label(
-                                        RichText::new("Nhấn vào bài hát để phát hoặc nhấn + để thêm.")
-                                            .font(theme.body_font(12.0))
-                                            .color(theme.on_surface_variant),
+                                        RichText::new(theme.tr(
+                                            "Nhấn vào bài hát để phát hoặc nhấn + để thêm.",
+                                            "Click a track to play or add tracks to your queue.",
+                                        ))
+                                        .font(theme.body_font(12.0))
+                                        .color(theme.on_surface_variant),
                                     );
                                 });
                             });
@@ -1013,7 +1026,7 @@ pub(crate) fn render_queue_track_row(
                         CornerRadius::same(14),
                         Color32::TRANSPARENT,
                         theme.error_container,
-                        Some("Xóa khỏi hàng đợi"),
+                        Some(theme.tr("Xóa khỏi hàng đợi", "Remove from queue")),
                         |p, c, hovered| {
                             let fg = if hovered {
                                 theme.error

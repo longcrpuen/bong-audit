@@ -46,7 +46,7 @@ pub fn render_playlist_view_with_drag(
                     if icons::pill_icon_button(
                         ui,
                         theme,
-                        "Quay lại",
+                        theme.tr("Quay lại", "Back"),
                         13.0,
                         sec_fill,
                         sec_hover,
@@ -144,11 +144,12 @@ pub fn render_playlist_view_with_drag(
                                     let total_ms = page.total_duration_ms();
                                     let meta = if total_ms > 0 {
                                         format!(
-                                            "{count_shown} bài hát • {}",
+                                            "{count_shown} {} • {}",
+                                            theme.tr("bài hát", "tracks"),
                                             format_duration_ms(total_ms)
                                         )
                                     } else {
-                                        format!("{count_shown} bài hát")
+                                        format!("{count_shown} {}", theme.tr("bài hát", "tracks"))
                                     };
                                     ui.add(
                                         egui::Label::new(
@@ -205,8 +206,10 @@ pub fn render_playlist_view_with_drag(
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!(
-                                "Đang tải đầy đủ danh sách ({}/{})...",
-                                page.hydrated_count, page.total_expected
+                                "{} ({}/{})...",
+                                theme.tr("Đang tải đầy đủ danh sách", "Loading full playlist"),
+                                page.hydrated_count,
+                                page.total_expected
                             ))
                             .font(theme.regular(12.0))
                             .color(theme.on_surface_variant),
@@ -231,7 +234,11 @@ pub fn render_playlist_view_with_drag(
                 if (page.is_initial_loading || page.is_hydrating_more) && page.tracks.is_empty() {
                     render_skeleton_track_rows(ui, theme, 8);
                 } else if page.tracks.is_empty() {
-                    empty_box(ui, theme, "Chưa có bài hát nào để hiển thị.");
+                    empty_box(
+                        ui,
+                        theme,
+                        theme.tr("Chưa có bài hát nào để hiển thị.", "No tracks to display."),
+                    );
                 } else {
                     let group_key = format!("bong_playlist_page_{}", pl.id);
                     render_track_rows_slice_draggable(
@@ -272,7 +279,7 @@ fn render_playlist_action_buttons(
     if icons::pill_icon_button(
         ui,
         theme,
-        "Phát tất cả",
+        theme.tr("Phát tất cả", "Play all"),
         13.0,
         cta_fill,
         cta_hover,
@@ -288,7 +295,7 @@ fn render_playlist_action_buttons(
     if icons::pill_icon_button(
         ui,
         theme,
-        "Thêm vào hàng đợi",
+        theme.tr("Thêm vào hàng đợi", "Add to queue"),
         12.5,
         sec_fill,
         sec_hover,
@@ -319,11 +326,14 @@ fn render_playlist_action_buttons(
         .count();
     let all_downloaded = total > 0 && downloaded_count == total;
     let dl_label = if all_downloaded {
-        "Đã tải xong".to_string()
+        theme.tr("Đã tải xong", "Downloaded").to_string()
     } else if active_count > 0 {
-        format!("Đang tải ({downloaded_count}/{total})")
+        format!(
+            "{} ({downloaded_count}/{total})",
+            theme.tr("Đang tải", "Downloading")
+        )
     } else {
-        "Tải playlist".to_string()
+        theme.tr("Tải playlist", "Download playlist").to_string()
     };
     let resp = icons::pill_icon_button(
         ui,

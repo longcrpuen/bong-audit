@@ -689,7 +689,9 @@ pub fn render_now_playing_sheet_full(
                         step.ctrl_alpha,
                     );
                     icons::paint_chevron_up_down_icon(painter, close_center, 19.0, true, chev_fg);
-                    if close_resp.on_hover_text("Thu gọn (Esc)").clicked()
+                    if close_resp
+                        .on_hover_text(theme.tr("Thu gọn (Esc)", "Collapse (Esc)"))
+                        .clicked()
                         && step.ctrl_alpha >= 0.5
                     {
                         close_requested = true;
@@ -732,7 +734,9 @@ pub fn render_now_playing_sheet_full(
                             if close_hovered {
                                 nui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                             }
-                            close_clicked = close_resp.on_hover_text("Thu gọn (Esc)").clicked();
+                            close_clicked = close_resp
+                                .on_hover_text(theme.tr("Thu gọn (Esc)", "Collapse (Esc)"))
+                                .clicked();
                         });
                     let h = anim_bool_timed(
                         ctx,
@@ -1164,12 +1168,12 @@ fn render_np_top_right_pill(
         theme.medium(12.5)
     };
     let up_galley = ui.painter().layout_no_wrap(
-        "Tiếp theo".to_owned(),
+        theme.tr("Tiếp theo", "Up Next").to_owned(),
         strip_font.clone(),
         Color32::PLACEHOLDER,
     );
     let rel_galley = ui.painter().layout_no_wrap(
-        "Liên quan".to_owned(),
+        theme.tr("Liên quan", "Related").to_owned(),
         strip_font,
         Color32::PLACEHOLDER,
     );
@@ -1353,9 +1357,9 @@ fn render_np_top_right_pill(
             fs_fg,
         );
         let fs_tip = if window_fullscreen {
-            "Thoát toàn màn hình"
+            theme.tr("Thoát toàn màn hình", "Exit fullscreen")
         } else {
-            "Toàn màn hình"
+            theme.tr("Toàn màn hình", "Fullscreen")
         };
         if fs_resp.on_hover_text(fs_tip).clicked() {
             win_actions.toggle_fullscreen = true;
@@ -1509,12 +1513,16 @@ fn render_now_playing_compact_header(
     let chip_h = 26.0_f32;
     let chip_gap = 6.0_f32;
     let chip_font = theme.medium(11.5);
-    let up_galley = ui
-        .painter()
-        .layout_no_wrap("Tiếp theo".to_owned(), chip_font.clone(), unorm_white(0.96));
-    let rel_galley = ui
-        .painter()
-        .layout_no_wrap("Liên quan".to_owned(), chip_font, unorm_white(0.96));
+    let up_galley = ui.painter().layout_no_wrap(
+        theme.tr("Tiếp theo", "Up Next").to_owned(),
+        chip_font.clone(),
+        unorm_white(0.96),
+    );
+    let rel_galley = ui.painter().layout_no_wrap(
+        theme.tr("Liên quan", "Related").to_owned(),
+        chip_font,
+        unorm_white(0.96),
+    );
     let up_w = (up_galley.size().x + 16.0).ceil();
     let rel_w = (rel_galley.size().x + 16.0).ceil();
     let chips_total_w = up_w + chip_gap + rel_w;
@@ -1523,7 +1531,9 @@ fn render_now_playing_compact_header(
     let text_right = (hdr_rect.right() - chips_total_w - 10.0).max(text_left + 40.0);
     let text_w = (text_right - text_left).max(40.0);
 
-    let title = track_opt.map_or("Chưa phát bài hát", |t| t.title.as_str());
+    let title = track_opt.map_or(theme.tr("Chưa phát bài hát", "Nothing playing"), |t| {
+        t.title.as_str()
+    });
     let mut title_job = egui::text::LayoutJob::simple_singleline(
         title.to_owned(),
         theme.semibold(14.5),
@@ -1821,8 +1831,8 @@ fn render_now_playing_stage(
             if theme.classic.cover_controls {
                 let [btn_px, btn_a, btn_grow] = theme.classic.cover_buttons;
                 for (dx, is_next, tip) in [
-                    (-74.0_f32, false, "Bài trước"),
-                    (74.0_f32, true, "Bài tiếp"),
+                    (-74.0_f32, false, theme.tr("Bài trước", "Previous")),
+                    (74.0_f32, true, theme.tr("Bài tiếp", "Next")),
                 ] {
                     let c = pos2(center.x + dx, center.y);
                     let btn_rect = Rect::from_center_size(c, vec2(btn_px, btn_px));
@@ -1930,7 +1940,7 @@ fn render_now_playing_stage(
         );
     } else {
         ui.label(
-            RichText::new("Chưa có bài hát đang phát")
+            RichText::new(theme.tr("Chưa có bài hát đang phát", "No track currently playing"))
                 .font(theme.semibold(20.0))
                 .color(theme.on_surface_variant),
         );
@@ -2135,9 +2145,12 @@ fn render_up_next_panel(
             .show(ui, |ui| {
                 ui.set_width((ui.available_width() - 14.0).max(120.0));
                 ui.label(
-                    RichText::new("Chưa có bài tiếp theo trong hàng đợi.")
-                        .font(theme.body_font(13.0))
-                        .color(theme.on_surface_variant),
+                    RichText::new(theme.tr(
+                        "Chưa có bài tiếp theo trong hàng đợi.",
+                        "No upcoming tracks in queue.",
+                    ))
+                    .font(theme.body_font(13.0))
+                    .color(theme.on_surface_variant),
                 );
             })
             .response
@@ -2380,7 +2393,7 @@ fn render_related_panel(
                 })
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new("Có thể bạn cũng thích")
+                        RichText::new(theme.tr("Có thể bạn cũng thích", "You might also like"))
                             .font(theme.display(16.0))
                             .color(theme.on_surface),
                     );
@@ -2398,9 +2411,15 @@ fn render_related_panel(
                                 ui.set_width(ui.available_width().max(120.0));
                                 ui.label(
                                     RichText::new(if active_track.is_some() {
-                                        "Chưa tìm thấy bài hát liên quan."
+                                        theme.tr(
+                                            "Chưa tìm thấy bài hát liên quan.",
+                                            "No related tracks found.",
+                                        )
                                     } else {
-                                        "Phát một bài hát để xem gợi ý liên quan."
+                                        theme.tr(
+                                            "Phát một bài hát để xem gợi ý liên quan.",
+                                            "Play a track to see related suggestions.",
+                                        )
                                     })
                                     .font(theme.body_font(13.0))
                                     .color(theme.on_surface_variant),
@@ -2425,9 +2444,13 @@ fn render_related_panel(
                         if let Some(active) = active_track {
                             ui.add_space(16.0);
                             ui.label(
-                                RichText::new(format!("Thêm từ {}", active.artist))
-                                    .font(theme.display(16.0))
-                                    .color(theme.on_surface),
+                                RichText::new(format!(
+                                    "{} {}",
+                                    theme.tr("Thêm từ", "More from"),
+                                    active.artist
+                                ))
+                                .font(theme.display(16.0))
+                                .color(theme.on_surface),
                             );
                             ui.add_space(8.0);
                             render_np_track_list_rows(

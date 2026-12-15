@@ -40,7 +40,7 @@ pub fn render_toast(
     let undo_galley = has_undo.then(|| {
         ctx.fonts(|f| {
             f.layout_no_wrap(
-                "Hoàn tác".to_string(),
+                theme.tr("Hoàn tác", "Undo").to_string(),
                 theme.semibold(12.5),
                 theme.on_primary_container,
             )

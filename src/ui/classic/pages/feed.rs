@@ -8,6 +8,7 @@ use egui::{
 };
 
 use crate::ui::artwork::ArtworkCache;
+use crate::ui::classic::arrive;
 use crate::ui::classic::icons;
 use crate::ui::classic::pages::{render_load_more_button, render_playlist_row};
 use crate::ui::classic::theme::BongTheme;
@@ -52,7 +53,7 @@ pub fn render_feed_view_with_drag(
                 if !account.is_signed_in() {
                     if account.is_loading_profile || account.is_signing_in {
                         ui.label(
-                            RichText::new("Bảng tin")
+                            RichText::new(theme.tr("Bảng tin", "Feed"))
                                 .font(theme.display(22.0))
                                 .color(theme.on_surface),
                         );
@@ -61,43 +62,54 @@ pub fn render_feed_view_with_drag(
                         return;
                     }
                     ui.label(
-                        RichText::new("Bảng tin")
+                        RichText::new(theme.tr("Bảng tin", "Feed"))
                             .font(theme.display(22.0))
                             .color(theme.on_surface),
                     );
                     ui.add_space(28.0);
-                    Frame::new()
-                        .fill(theme.panel_fill(theme.surface_container))
-                        .corner_radius(CornerRadius::same(18))
-                        .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)))
-                        .inner_margin(Margin::symmetric(28, 32))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    RichText::new(
-                                        "Đăng nhập SoundCloud để xem bài mới từ nghệ sĩ bạn theo dõi",
-                                    )
-                                    .font(theme.body_font(14.5))
-                                    .color(theme.on_surface_variant),
-                                );
-                                ui.add_space(14.0);
-                                let (cta_fill, cta_hover, cta_fg) = theme.primary_cta();
-                                let btn = egui::Button::new(
-                                    RichText::new("Đăng nhập SoundCloud")
+                    let cta_since = arrive::group(ui, "feed_signin_cta");
+                    arrive::item(ui, cta_since, 0, arrive::RISE, |ui| {
+                        Frame::new()
+                            .fill(theme.panel_fill(theme.surface_container))
+                            .corner_radius(CornerRadius::same(18))
+                            .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)))
+                            .inner_margin(Margin::symmetric(28, 32))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new(theme.tr(
+                                            "Đăng nhập SoundCloud để xem bài mới từ nghệ sĩ bạn theo dõi",
+                                            "Sign in to SoundCloud to see new releases from artists you follow",
+                                        ))
+                                        .font(theme.body_font(14.5))
+                                        .color(theme.on_surface_variant),
+                                    );
+                                    ui.add_space(14.0);
+                                    let (cta_fill, cta_hover, cta_fg) = theme.primary_cta();
+                                    let btn = egui::Button::new(
+                                        RichText::new(theme.tr(
+                                            "Đăng nhập SoundCloud",
+                                            "Sign in to SoundCloud",
+                                        ))
                                         .font(theme.semibold(13.5))
                                         .color(cta_fg),
-                                )
-                                .fill(cta_fill)
-                                .stroke(Stroke::NONE)
-                                .min_size(vec2(180.0, 38.0))
-                                .corner_radius(CornerRadius::same(theme.classic.chip_radius));
-                                if ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                    actions.start_signin_webview = true;
-                                }
-                                let _ = cta_hover;
+                                    )
+                                    .fill(cta_fill)
+                                    .stroke(Stroke::NONE)
+                                    .min_size(vec2(180.0, 38.0))
+                                    .corner_radius(CornerRadius::same(theme.classic.chip_radius));
+                                    if ui
+                                        .add(btn)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        actions.start_signin_webview = true;
+                                    }
+                                    let _ = cta_hover;
+                                });
                             });
-                        });
+                    });
                     return;
                 }
 
@@ -109,7 +121,7 @@ pub fn render_feed_view_with_drag(
 
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Bảng tin")
+                        RichText::new(theme.tr("Bảng tin", "Feed"))
                             .font(theme.display(22.0))
                             .color(theme.on_surface),
                     );
@@ -117,7 +129,7 @@ pub fn render_feed_view_with_drag(
 
                     let (chip_fill, _, chip_fg) = theme.chip(feed.show_reposts);
                     let repost_btn = egui::Button::new(
-                        RichText::new("Hiện Repost")
+                        RichText::new(theme.tr("Hiện Repost", "Show Reposts"))
                             .font(theme.ui_font(13.0))
                             .color(chip_fg),
                     )
@@ -139,7 +151,7 @@ pub fn render_feed_view_with_drag(
                             if icons::pill_icon_button(
                                 ui,
                                 theme,
-                                "Phát tất cả",
+                                theme.tr("Phát tất cả", "Play all"),
                                 13.0,
                                 cta_fill,
                                 cta_hover,
@@ -165,9 +177,15 @@ pub fn render_feed_view_with_drag(
 
                 if visible.is_empty() {
                     let empty_msg = if feed.items.is_empty() {
-                        "Bảng tin chưa có bài mới nào từ nghệ sĩ bạn theo dõi."
+                        theme.tr(
+                            "Bảng tin chưa có bài mới nào từ nghệ sĩ bạn theo dõi.",
+                            "No new posts in your feed from artists you follow yet.",
+                        )
                     } else {
-                        "Không có bài gốc nào trong bảng tin hiện tại (bật Hiện Repost để xem thêm)."
+                        theme.tr(
+                            "Không có bài gốc nào trong bảng tin hiện tại (bật Hiện Repost để xem thêm).",
+                            "No original posts in this feed (enable Show Reposts to see more).",
+                        )
                     };
                     empty_box(ui, theme, empty_msg);
                     return;
@@ -203,107 +221,117 @@ pub fn render_feed_view_with_drag(
                     ui.add_space(top_skip_h);
                 }
 
+                const FEED_ARRIVE_CHUNK: usize = 6;
                 for (local_idx, item) in visible[vis_start..vis_end].iter().enumerate() {
                     let idx = vis_start + local_idx;
-                    if item.is_repost {
-                        let repost_label = match item.reposted_by.as_deref() {
-                            Some(name) if !name.trim().is_empty() => {
-                                format!("Đăng lại bởi {name}")
-                            }
-                            _ => "Đã đăng lại".to_string(),
-                        };
-                        ui.horizontal(|ui| {
-                            ui.add_space(6.0);
-                            Frame::new()
-                                .fill(unorm_ink(theme.is_light, 0.06))
-                                .corner_radius(CornerRadius::same(8))
-                                .stroke(Stroke::NONE)
-                                .inner_margin(Margin::symmetric(8, 2))
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(repost_label)
-                                                .font(theme.ui_font(11.0))
-                                                .color(theme.on_surface_variant),
-                                        )
-                                        .selectable(false),
-                                    );
-                                });
-                        });
-                        ui.add_space(3.0);
-                    }
+                    let chunk_since =
+                        arrive::group(ui, ("feed_rows", feed.show_reposts, idx / FEED_ARRIVE_CHUNK));
+                    arrive::item(ui, chunk_since, idx % FEED_ARRIVE_CHUNK, arrive::RISE, |ui| {
+                        if item.is_repost {
+                            let repost_label = match item.reposted_by.as_deref() {
+                                Some(name) if !name.trim().is_empty() => {
+                                    format!("{} {name}", theme.tr("Đăng lại bởi", "Reposted by"))
+                                }
+                                _ => theme.tr("Đã đăng lại", "Reposted").to_string(),
+                            };
+                            ui.horizontal(|ui| {
+                                ui.add_space(6.0);
+                                Frame::new()
+                                    .fill(unorm_ink(theme.is_light, 0.06))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .stroke(Stroke::NONE)
+                                    .inner_margin(Margin::symmetric(8, 2))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(repost_label)
+                                                    .font(theme.ui_font(11.0))
+                                                    .color(theme.on_surface_variant),
+                                            )
+                                            .selectable(false),
+                                        );
+                                    });
+                            });
+                            ui.add_space(3.0);
+                        }
 
-                    match &item.kind {
-                        FeedEntryKind::Track(track) => {
-                            let is_liked = liked_ids.contains(&track.id);
-                            let dl_status = frame_download_status(ui.ctx(), track.id);
-                            if let Some(drag) = row_drag.as_deref_mut() {
-                                row_drag::grip(
+                        match &item.kind {
+                            FeedEntryKind::Track(track) => {
+                                let is_liked = liked_ids.contains(&track.id);
+                                let dl_status = frame_download_status(ui.ctx(), track.id);
+                                if let Some(drag) = row_drag.as_deref_mut() {
+                                    row_drag::grip(
+                                        ui,
+                                        drag,
+                                        drag_list_id,
+                                        idx,
+                                        track,
+                                        theme.classic.row_look.height,
+                                    );
+                                }
+                                let out = render_clickable_track_row_with_status(
                                     ui,
-                                    drag,
-                                    drag_list_id,
-                                    idx,
+                                    theme,
+                                    artwork,
+                                    ("feed_track", idx, track.id, item.is_repost),
+                                    &track.title,
+                                    &track.artist,
+                                    track.duration_ms,
+                                    track.artwork_url.as_deref(),
+                                    active_id == Some(track.id),
+                                    state.is_playing,
+                                    is_liked,
+                                    dl_status,
+                                );
+                                if out.row_clicked {
+                                    if let Some(pos) =
+                                        visible_tracks.iter().position(|t| t.id == track.id)
+                                    {
+                                        actions.set_queue_and_play =
+                                            Some((visible_tracks.clone(), pos));
+                                    } else {
+                                        actions.set_queue_and_play =
+                                            Some((vec![track.clone()], 0));
+                                    }
+                                } else if out.artist_clicked {
+                                    actions.open_artist_by_name =
+                                        Some((track.artist.clone(), track.permalink_url.clone()));
+                                }
+                                if out.play_next_clicked {
+                                    actions.play_next = Some(track.clone());
+                                }
+                                if out.enqueue_clicked {
+                                    actions.enqueue = Some(track.clone());
+                                }
+                                if out.copy_url_clicked {
+                                    actions.copy_url = Some(track.permalink_url.clone());
+                                }
+                                if out.like_clicked {
+                                    actions.toggle_like = Some(track.clone());
+                                }
+                                apply_download_menu_action(
+                                    out.download_action,
                                     track,
-                                    theme.classic.row_look.height,
+                                    &mut actions,
                                 );
                             }
-                            let out = render_clickable_track_row_with_status(
-                                ui,
-                                theme,
-                                artwork,
-                                ("feed_track", idx, track.id, item.is_repost),
-                                &track.title,
-                                &track.artist,
-                                track.duration_ms,
-                                track.artwork_url.as_deref(),
-                                active_id == Some(track.id),
-                                state.is_playing,
-                                is_liked,
-                                dl_status,
-                            );
-                            if out.row_clicked {
-                                if let Some(pos) =
-                                    visible_tracks.iter().position(|t| t.id == track.id)
-                                {
-                                    actions.set_queue_and_play =
-                                        Some((visible_tracks.clone(), pos));
-                                } else {
-                                    actions.set_queue_and_play = Some((vec![track.clone()], 0));
+                            FeedEntryKind::Playlist(pl) => {
+                                let pl_out = render_playlist_row(
+                                    ui,
+                                    theme,
+                                    artwork,
+                                    ("feed_pl", idx, pl.id, item.is_repost),
+                                    pl,
+                                );
+                                if pl_out.artist_clicked {
+                                    actions.open_artist_by_name =
+                                        Some((pl.creator.clone(), pl.permalink_url.clone()));
+                                } else if pl_out.clicked {
+                                    actions.open_playlist_detail = Some(pl.clone());
                                 }
-                            } else if out.artist_clicked {
-                                actions.open_artist_by_name =
-                                    Some((track.artist.clone(), track.permalink_url.clone()));
-                            }
-                            if out.play_next_clicked {
-                                actions.play_next = Some(track.clone());
-                            }
-                            if out.enqueue_clicked {
-                                actions.enqueue = Some(track.clone());
-                            }
-                            if out.copy_url_clicked {
-                                actions.copy_url = Some(track.permalink_url.clone());
-                            }
-                            if out.like_clicked {
-                                actions.toggle_like = Some(track.clone());
-                            }
-                            apply_download_menu_action(out.download_action, track, &mut actions);
-                        }
-                        FeedEntryKind::Playlist(pl) => {
-                            let pl_out = render_playlist_row(
-                                ui,
-                                theme,
-                                artwork,
-                                ("feed_pl", idx, pl.id, item.is_repost),
-                                pl,
-                            );
-                            if pl_out.artist_clicked {
-                                actions.open_artist_by_name =
-                                    Some((pl.creator.clone(), pl.permalink_url.clone()));
-                            } else if pl_out.clicked {
-                                actions.open_playlist_detail = Some(pl.clone());
                             }
                         }
-                    }
+                    });
 
                     ui.add_space(TRACK_ROW_GAP);
                 }

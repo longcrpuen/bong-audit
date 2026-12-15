@@ -63,36 +63,48 @@ pub fn render_library_view_with_drag(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                     ui.label(
-                        RichText::new("Thư viện")
+                        RichText::new(theme.tr("Thư viện", "Library"))
                             .font(theme.display(22.0))
                             .color(theme.on_surface),
                     );
                     ui.add_space(4.0);
 
                     let playlists_label = if account.is_signed_in() {
-                        format!("Playlist ({})", account.playlists.items.len())
+                        format!(
+                            "{} ({})",
+                            theme.tr("Playlist", "Playlists"),
+                            account.playlists.items.len()
+                        )
                     } else {
-                        "Playlist".to_string()
+                        theme.tr("Playlist", "Playlists").to_string()
                     };
                     let followings_label = if account.is_signed_in() {
-                        format!("Đang theo dõi ({})", account.followings.items.len())
+                        format!(
+                            "{} ({})",
+                            theme.tr("Đang theo dõi", "Followings"),
+                            account.followings.items.len()
+                        )
                     } else {
-                        "Đang theo dõi".to_string()
+                        theme.tr("Đang theo dõi", "Followings").to_string()
                     };
                     for (tab, label) in [
                         (
                             LibrarySubTab::History,
-                            format!("Lịch sử ({})", history.len()),
+                            format!("{} ({})", theme.tr("Lịch sử", "History"), history.len()),
                         ),
                         (
                             LibrarySubTab::Liked,
-                            format!("Đã thích ({})", liked_tracks.len()),
+                            format!("{} ({})", theme.tr("Đã thích", "Likes"), liked_tracks.len()),
                         ),
                         (LibrarySubTab::Playlists, playlists_label),
                         (LibrarySubTab::Followings, followings_label),
                         (
                             LibrarySubTab::Downloads,
-                            format!("Đã tải xuống ({})", downloads.items.len()),
+                            format!(
+                                "{} ({})",
+                                theme.tr("Đã tải xuống", "Downloads"),
+                                downloads.items.len()
+                            ),
                         ),
                     ] {
                         let selected = sub_tab == tab;
@@ -131,7 +143,7 @@ pub fn render_library_view_with_drag(
                             && icons::pill_icon_button(
                                 ui,
                                 theme,
-                                "Phát tất cả",
+                                theme.tr("Phát tất cả", "Play all"),
                                 13.0,
                                 cta_fill,
                                 cta_hover,
@@ -148,7 +160,7 @@ pub fn render_library_view_with_drag(
                             && ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Mở thư mục")
+                                        RichText::new(theme.tr("Mở thư mục", "Open folder"))
                                             .font(theme.medium(12.0))
                                             .color(sec_fg),
                                     )
@@ -165,7 +177,7 @@ pub fn render_library_view_with_drag(
                             && ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Làm mới")
+                                        RichText::new(theme.tr("Làm mới", "Refresh"))
                                             .font(theme.medium(12.0))
                                             .color(sec_fg),
                                     )
@@ -185,20 +197,30 @@ pub fn render_library_view_with_drag(
                 match sub_tab {
                     LibrarySubTab::Liked => {
                         if liked_tracks.is_empty() {
-                            empty_box(ui, theme, "Chưa có bài hát đã thích nào.");
+                            empty_box(
+                                ui,
+                                theme,
+                                theme.tr("Chưa có bài hát đã thích nào.", "No liked tracks yet."),
+                            );
                         } else {
                             let shelf_id = "lib_liked_highlights_shelf";
-                            render_shelf_header(ui, theme, "Yêu thích nổi bật", shelf_id, true);
+                            render_shelf_header(
+                                ui,
+                                theme,
+                                theme.tr("Yêu thích nổi bật", "Liked highlights"),
+                                shelf_id,
+                                true,
+                            );
                             ui.add_space(8.0);
                             let highlights = &liked_tracks[..liked_tracks.len().min(10)];
                             let card_sz = square_card_size(ui.ctx(), theme);
                             let liked_hl_list_id = Id::new("bong_lib_liked_hl_drag");
+                            let shelf_since = arrive::group(ui, "lib_liked_highlights");
                             SmoothShelf::new(shelf_id, theme)
                                 .card_stride(card_sz.x + SQUARE_CARD_GAP)
                                 .reset(reset_scroll)
                                 .drag_scroll(!queue_drawer_open)
                                 .show(ui, |ui| {
-                                    let shelf_since = arrive::group(ui, "lib_liked_highlights");
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                                         for (idx, track) in highlights.iter().enumerate() {
@@ -270,7 +292,7 @@ pub fn render_library_view_with_drag(
 
                             ui.add_space(18.0);
                             ui.label(
-                                RichText::new("Tất cả bài đã thích")
+                                RichText::new(theme.tr("Tất cả bài đã thích", "All liked tracks"))
                                     .font(theme.display(18.0))
                                     .color(theme.on_surface),
                             );
@@ -307,13 +329,23 @@ pub fn render_library_view_with_drag(
                             render_library_signin_prompt(
                                 ui,
                                 theme,
-                                "Đăng nhập SoundCloud để xem và phát Playlist của bạn",
+                                theme.tr(
+                                    "Đăng nhập SoundCloud để xem và phát Playlist của bạn",
+                                    "Sign in to SoundCloud to view and play your Playlists",
+                                ),
                                 &mut actions,
                             );
                         } else if account.playlists.loading && account.playlists.items.is_empty() {
                             render_skeleton_track_rows(ui, theme, 6);
                         } else if account.playlists.items.is_empty() {
-                            empty_box(ui, theme, "Tài khoản chưa có playlist nào.");
+                            empty_box(
+                                ui,
+                                theme,
+                                theme.tr(
+                                    "Tài khoản chưa có playlist nào.",
+                                    "Your account has no playlists yet.",
+                                ),
+                            );
                         } else {
                             let pl_items = &account.playlists.items;
                             let row_step = theme.classic.row_look.height + TRACK_ROW_GAP;
@@ -326,21 +358,34 @@ pub fn render_library_view_with_drag(
                             if vis_start > 0 {
                                 ui.add_space(vis_start as f32 * row_step);
                             }
+                            const LIB_PL_CHUNK: usize = 6;
                             for (local_idx, pl) in pl_items[vis_start..vis_end].iter().enumerate() {
                                 let idx = vis_start + local_idx;
-                                let out = render_playlist_row(
+                                let chunk_since =
+                                    arrive::group(ui, ("lib_my_playlists", idx / LIB_PL_CHUNK));
+                                arrive::item(
                                     ui,
-                                    theme,
-                                    artwork,
-                                    ("lib_my_pl", idx, pl.id),
-                                    pl,
+                                    chunk_since,
+                                    idx % LIB_PL_CHUNK,
+                                    arrive::RISE,
+                                    |ui| {
+                                        let out = render_playlist_row(
+                                            ui,
+                                            theme,
+                                            artwork,
+                                            ("lib_my_pl", idx, pl.id),
+                                            pl,
+                                        );
+                                        if out.artist_clicked {
+                                            actions.open_artist_by_name = Some((
+                                                pl.creator.clone(),
+                                                pl.permalink_url.clone(),
+                                            ));
+                                        } else if out.clicked {
+                                            actions.open_playlist_detail = Some(pl.clone());
+                                        }
+                                    },
                                 );
-                                if out.artist_clicked {
-                                    actions.open_artist_by_name =
-                                        Some((pl.creator.clone(), pl.permalink_url.clone()));
-                                } else if out.clicked {
-                                    actions.open_playlist_detail = Some(pl.clone());
-                                }
                                 ui.add_space(TRACK_ROW_GAP);
                             }
                             if vis_end < pl_items.len() {
@@ -363,13 +408,23 @@ pub fn render_library_view_with_drag(
                             render_library_signin_prompt(
                                 ui,
                                 theme,
-                                "Đăng nhập SoundCloud để xem danh sách nghệ sĩ bạn đang theo dõi",
+                                theme.tr(
+                                    "Đăng nhập SoundCloud để xem danh sách nghệ sĩ bạn đang theo dõi",
+                                    "Sign in to SoundCloud to see the artists you follow",
+                                ),
                                 &mut actions,
                             );
                         } else if account.followings.loading && account.followings.items.is_empty() {
                             render_skeleton_track_rows(ui, theme, 6);
                         } else if account.followings.items.is_empty() {
-                            empty_box(ui, theme, "Bạn chưa theo dõi nghệ sĩ nào.");
+                            empty_box(
+                                ui,
+                                theme,
+                                theme.tr(
+                                    "Bạn chưa theo dõi nghệ sĩ nào.",
+                                    "You are not following any artists yet.",
+                                ),
+                            );
                         } else {
                             let artists = &account.followings.items;
                             let row_step = theme.classic.row_look.height + TRACK_ROW_GAP;
@@ -382,18 +437,31 @@ pub fn render_library_view_with_drag(
                             if vis_start > 0 {
                                 ui.add_space(vis_start as f32 * row_step);
                             }
+                            const LIB_FOLLOW_CHUNK: usize = 6;
                             for (local_idx, artist) in artists[vis_start..vis_end].iter().enumerate()
                             {
                                 let idx = vis_start + local_idx;
-                                if render_artist_row(
+                                let chunk_since = arrive::group(
                                     ui,
-                                    theme,
-                                    artwork,
-                                    ("lib_my_following", idx, artist.id),
-                                    artist,
-                                ) {
-                                    actions.open_artist_detail = Some(artist.clone());
-                                }
+                                    ("lib_my_followings", idx / LIB_FOLLOW_CHUNK),
+                                );
+                                arrive::item(
+                                    ui,
+                                    chunk_since,
+                                    idx % LIB_FOLLOW_CHUNK,
+                                    arrive::RISE,
+                                    |ui| {
+                                        if render_artist_row(
+                                            ui,
+                                            theme,
+                                            artwork,
+                                            ("lib_my_following", idx, artist.id),
+                                            artist,
+                                        ) {
+                                            actions.open_artist_detail = Some(artist.clone());
+                                        }
+                                    },
+                                );
                                 ui.add_space(TRACK_ROW_GAP);
                             }
                             if vis_end < artists.len() {
@@ -413,7 +481,11 @@ pub fn render_library_view_with_drag(
                     }
                     LibrarySubTab::History => {
                         if history.is_empty() {
-                            empty_box(ui, theme, "Chưa có lịch sử nghe.");
+                            empty_box(
+                                ui,
+                                theme,
+                                theme.tr("Chưa có lịch sử nghe.", "No listening history yet."),
+                            );
                         } else {
                             let mut seen_ids = HashSet::new();
                             let deduped_highlights: Vec<&PlayHistoryEntry> = history
@@ -423,16 +495,22 @@ pub fn render_library_view_with_drag(
                                 .collect();
 
                             let shelf_id = "lib_history_highlights_shelf";
-                            render_shelf_header(ui, theme, "Nổi bật gần đây", shelf_id, true);
+                            render_shelf_header(
+                                ui,
+                                theme,
+                                theme.tr("Nổi bật gần đây", "Recent highlights"),
+                                shelf_id,
+                                true,
+                            );
                             ui.add_space(8.0);
                             let card_sz = square_card_size(ui.ctx(), theme);
                             let hist_hl_list_id = Id::new("bong_lib_hist_hl_drag");
+                            let shelf_since = arrive::group(ui, "lib_history_highlights");
                             SmoothShelf::new(shelf_id, theme)
                                 .card_stride(card_sz.x + SQUARE_CARD_GAP)
                                 .reset(reset_scroll)
                                 .drag_scroll(!queue_drawer_open)
                                 .show(ui, |ui| {
-                                    let shelf_since = arrive::group(ui, "lib_history_highlights");
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                                         for (idx, entry) in deduped_highlights.iter().enumerate() {
@@ -509,7 +587,7 @@ pub fn render_library_view_with_drag(
 
                             ui.add_space(18.0);
                             ui.label(
-                                RichText::new("Lịch sử phát")
+                                RichText::new(theme.tr("Lịch sử phát", "Play history"))
                                     .font(theme.display(18.0))
                                     .color(theme.on_surface),
                             );
@@ -519,7 +597,6 @@ pub fn render_library_view_with_drag(
                             let row_h = theme.classic.row_look.height;
                             let stride = row_h + TRACK_ROW_GAP;
                             let list_id = Id::new("bong_lib_history_drag");
-                            let hist_since = arrive::group(ui, "lib_history");
                             let (first, last) = visible_rows_range(
                                 history.len(),
                                 ui.cursor().min.y,
@@ -532,8 +609,16 @@ pub fn render_library_view_with_drag(
                                 ui.allocate_space(vec2(ui.available_width().max(1.0), top_h));
                             }
 
+                            const LIB_HIST_CHUNK: usize = 6;
                             for (idx, entry) in history.iter().enumerate().take(last).skip(first) {
-                                arrive::item(ui, hist_since, idx, arrive::RISE, |ui| {
+                                let hist_since =
+                                    arrive::group(ui, ("lib_history", idx / LIB_HIST_CHUNK));
+                                arrive::item(
+                                    ui,
+                                    hist_since,
+                                    idx % LIB_HIST_CHUNK,
+                                    arrive::RISE,
+                                    |ui| {
                                     let prev_op = ui.opacity();
                                     if let Some(drag) = row_drag.as_deref_mut() {
                                         let entry_track = entry.to_track();
@@ -652,8 +737,9 @@ fn render_downloads_subtab(
         ui.spacing_mut().item_spacing.y = 8.0;
 
         let summary_text = format!(
-            "{} bài hát • {}",
+            "{} {} • {}",
             downloads.items.len(),
+            theme.tr("bài hát", "tracks"),
             format_bytes_human(downloads.total_bytes)
         );
         ui.label(
@@ -670,7 +756,7 @@ fn render_downloads_subtab(
                     CornerRadius::same(13),
                     unorm_ink(theme.is_light, 0.06),
                     unorm_ink(theme.is_light, 0.14),
-                    Some("Xóa bộ lọc"),
+                    Some(theme.tr("Xóa bộ lọc", "Clear filter")),
                     |p, c, _| icons::paint_close_icon(p, c, 12.0, theme.on_surface_variant),
                 );
                 if clear_resp.clicked() {
@@ -692,9 +778,12 @@ fn render_downloads_subtab(
                             .font(theme.body_font(12.5))
                             .text_color(theme.on_surface)
                             .hint_text(
-                                RichText::new("Lọc theo tên bài hoặc nghệ sĩ...")
-                                    .font(theme.body_font(12.5))
-                                    .color(theme.on_surface_variant),
+                                RichText::new(theme.tr(
+                                    "Lọc theo tên bài hoặc nghệ sĩ...",
+                                    "Filter by track or artist...",
+                                ))
+                                .font(theme.body_font(12.5))
+                                .color(theme.on_surface_variant),
                             ),
                     );
                 });
@@ -706,15 +795,19 @@ fn render_downloads_subtab(
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!("Đang tải xuống ({})", downloads.active.len()))
-                    .font(theme.display(16.0))
-                    .color(theme.on_surface),
+                RichText::new(format!(
+                    "{} ({})",
+                    theme.tr("Đang tải xuống", "Downloading"),
+                    downloads.active.len()
+                ))
+                .font(theme.display(16.0))
+                .color(theme.on_surface),
             );
             if downloads.active.len() >= 2 {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (sec_fill, _, sec_fg) = theme.secondary_button();
                     let btn = egui::Button::new(
-                        RichText::new("Hủy tất cả")
+                        RichText::new(theme.tr("Hủy tất cả", "Cancel all"))
                             .font(theme.medium(12.0))
                             .color(sec_fg),
                     )
@@ -730,107 +823,110 @@ fn render_downloads_subtab(
         });
         ui.add_space(6.0);
 
-        for job in &downloads.active {
-            Frame::new()
-                .fill(theme.panel_fill(theme.surface_container))
-                .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let art_sz = vec2(38.0, 38.0);
-                        let (art_rect, _) = ui.allocate_exact_size(art_sz, Sense::empty());
-                        paint_artwork_thumb_at(
-                            ui,
-                            artwork,
-                            job.track.artwork_url.as_deref(),
-                            job.track.title.chars().next(),
-                            art_rect,
-                            CornerRadius::same(theme.classic.thumb_radius),
-                            theme,
-                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                        );
-                        ui.add_space(10.0);
+        let active_since = arrive::group(ui, "lib_downloads_active");
+        for (job_idx, job) in downloads.active.iter().enumerate() {
+            arrive::item(ui, active_since, job_idx, arrive::RISE, |ui| {
+                Frame::new()
+                    .fill(theme.panel_fill(theme.surface_container))
+                    .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let art_sz = vec2(38.0, 38.0);
+                            let (art_rect, _) = ui.allocate_exact_size(art_sz, Sense::empty());
+                            paint_artwork_thumb_at(
+                                ui,
+                                artwork,
+                                job.track.artwork_url.as_deref(),
+                                job.track.title.chars().next(),
+                                art_rect,
+                                CornerRadius::same(theme.classic.thumb_radius),
+                                theme,
+                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            );
+                            ui.add_space(10.0);
 
-                        let cancel_w = 64.0_f32;
-                        let center_w = (ui.available_width() - cancel_w - 12.0).max(80.0);
-                        ui.allocate_ui_with_layout(
-                            vec2(center_w, 38.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.y = 4.0;
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&job.track.title)
-                                                .font(theme.semibold(13.5))
-                                                .color(theme.on_surface),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let pct_text = if !job.started {
-                                            "Đang chờ...".to_string()
-                                        } else if job.progress > 0.0 {
-                                            format!("{}%", (job.progress * 100.0).round() as u32)
-                                        } else {
-                                            format_bytes_human(job.bytes_downloaded)
-                                        };
-                                        ui.label(
-                                            RichText::new(pct_text)
-                                                .font(theme.regular(11.5))
-                                                .color(theme.primary),
+                            let cancel_w = 64.0_f32;
+                            let center_w = (ui.available_width() - cancel_w - 12.0).max(80.0);
+                            ui.allocate_ui_with_layout(
+                                vec2(center_w, 38.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&job.track.title)
+                                                    .font(theme.semibold(13.5))
+                                                    .color(theme.on_surface),
+                                            )
+                                            .truncate(),
                                         );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let pct_text = if !job.started {
+                                                theme.tr("Đang chờ...", "Queued...").to_string()
+                                            } else if job.progress > 0.0 {
+                                                format!("{}%", (job.progress * 100.0).round() as u32)
+                                            } else {
+                                                format_bytes_human(job.bytes_downloaded)
+                                            };
+                                            ui.label(
+                                                RichText::new(pct_text)
+                                                    .font(theme.regular(11.5))
+                                                    .color(theme.primary),
+                                            );
+                                        });
                                     });
-                                });
 
-                                let bar_w = ui.available_width().max(60.0);
-                                let (bar_rect, _) =
-                                    ui.allocate_exact_size(vec2(bar_w, 4.0), Sense::empty());
-                                ui.painter().rect_filled(
-                                    bar_rect,
-                                    CornerRadius::same(2),
-                                    unorm_ink(theme.is_light, 0.12),
-                                );
-                                let frac = if job.started {
-                                    job.progress.clamp(0.06, 1.0)
-                                } else {
-                                    0.06
-                                };
-                                let fill_rect = Rect::from_min_size(
-                                    bar_rect.min,
-                                    vec2((bar_rect.width() * frac).max(6.0), bar_rect.height()),
-                                );
-                                ui.painter().rect_filled(
-                                    fill_rect,
-                                    CornerRadius::same(2),
-                                    theme.primary,
-                                );
-                            },
-                        );
+                                    let bar_w = ui.available_width().max(60.0);
+                                    let (bar_rect, _) =
+                                        ui.allocate_exact_size(vec2(bar_w, 4.0), Sense::empty());
+                                    ui.painter().rect_filled(
+                                        bar_rect,
+                                        CornerRadius::same(2),
+                                        unorm_ink(theme.is_light, 0.12),
+                                    );
+                                    let frac = if job.started {
+                                        job.progress.clamp(0.06, 1.0)
+                                    } else {
+                                        0.06
+                                    };
+                                    let fill_rect = Rect::from_min_size(
+                                        bar_rect.min,
+                                        vec2((bar_rect.width() * frac).max(6.0), bar_rect.height()),
+                                    );
+                                    ui.painter().rect_filled(
+                                        fill_rect,
+                                        CornerRadius::same(2),
+                                        theme.primary,
+                                    );
+                                },
+                            );
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let (sec_fill, _, sec_fg) = theme.secondary_button();
-                            let cancel_btn = egui::Button::new(
-                                RichText::new("Hủy")
-                                    .font(theme.medium(12.0))
-                                    .color(sec_fg),
-                            )
-                            .fill(sec_fill)
-                            .stroke(Stroke::NONE)
-                            .min_size(vec2(52.0, 28.0))
-                            .corner_radius(CornerRadius::same(10));
-                            let resp = ui.add(cancel_btn);
-                            if resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            if resp.clicked() {
-                                actions.cancel_download = Some(job.track.id);
-                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let (sec_fill, _, sec_fg) = theme.secondary_button();
+                                let cancel_btn = egui::Button::new(
+                                    RichText::new(theme.tr("Hủy", "Cancel"))
+                                        .font(theme.medium(12.0))
+                                        .color(sec_fg),
+                                )
+                                .fill(sec_fill)
+                                .stroke(Stroke::NONE)
+                                .min_size(vec2(52.0, 28.0))
+                                .corner_radius(CornerRadius::same(10));
+                                let resp = ui.add(cancel_btn);
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    actions.cancel_download = Some(job.track.id);
+                                }
+                            });
                         });
                     });
-                });
+            });
             ui.add_space(6.0);
         }
     }
@@ -841,12 +937,22 @@ fn render_downloads_subtab(
         empty_box(
             ui,
             theme,
-            "Chưa có bài hát nào được tải xuống. Nhấn ⋮ ở bài hát hoặc 'Tải playlist' để nghe ngoại tuyến.",
+            theme.tr(
+                "Chưa có bài hát nào được tải xuống. Nhấn ⋮ ở bài hát hoặc 'Tải playlist' để nghe ngoại tuyến.",
+                "No downloaded tracks yet. Click ⋮ on a track or 'Download playlist' for offline playback.",
+            ),
         );
         return;
     }
     if filtered.is_empty() {
-        empty_box(ui, theme, "Không tìm thấy bài hát đã tải phù hợp.");
+        empty_box(
+            ui,
+            theme,
+            theme.tr(
+                "Không tìm thấy bài hát đã tải phù hợp.",
+                "No matching downloaded tracks found.",
+            ),
+        );
         return;
     }
 
@@ -855,7 +961,6 @@ fn render_downloads_subtab(
     let row_h = theme.classic.row_look.height;
     let stride = row_h + TRACK_ROW_GAP;
     let list_id = Id::new("bong_lib_downloads_drag");
-    let dl_since = arrive::group(ui, "lib_downloads");
     let (first, last) =
         visible_rows_range(filtered.len(), ui.cursor().min.y, stride, ui.clip_rect());
 
@@ -864,9 +969,11 @@ fn render_downloads_subtab(
         ui.allocate_space(vec2(ui.available_width().max(1.0), top_h));
     }
 
+    const LIB_DL_CHUNK: usize = 6;
     for (idx, item) in filtered.iter().enumerate().take(last).skip(first) {
         let track = &queue_tracks[idx];
-        arrive::item(ui, dl_since, idx, arrive::RISE, |ui| {
+        let dl_since = arrive::group(ui, ("lib_downloads", idx / LIB_DL_CHUNK));
+        arrive::item(ui, dl_since, idx % LIB_DL_CHUNK, arrive::RISE, |ui| {
             let prev_op = ui.opacity();
             if let Some(drag) = row_drag.as_deref_mut() {
                 row_drag::grip(ui, drag, list_id, idx, track, row_h);
@@ -1124,7 +1231,7 @@ fn render_downloaded_track_row(
                 CornerRadius::same(14),
                 Color32::TRANSPARENT,
                 theme.error_container,
-                Some("Xóa bản tải"),
+                Some(theme.tr("Xóa bản tải", "Remove download")),
                 |p, c, hovered| {
                     let fg = if hovered {
                         theme.error
@@ -1215,35 +1322,38 @@ fn render_library_signin_prompt(
     actions: &mut ViewsActions,
 ) {
     ui.add_space(12.0);
-    Frame::new()
-        .fill(theme.panel_fill(theme.surface_container))
-        .corner_radius(CornerRadius::same(16))
-        .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)))
-        .inner_margin(Margin::symmetric(24, 28))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new(message)
-                        .font(theme.body_font(14.0))
-                        .color(theme.on_surface_variant),
-                );
-                ui.add_space(12.0);
-                let (cta_fill, _, cta_fg) = theme.primary_cta();
-                let btn = egui::Button::new(
-                    RichText::new("Đăng nhập SoundCloud")
-                        .font(theme.semibold(13.0))
-                        .color(cta_fg),
-                )
-                .fill(cta_fill)
-                .stroke(Stroke::NONE)
-                .min_size(vec2(176.0, 36.0))
-                .corner_radius(CornerRadius::same(theme.classic.chip_radius));
-                if ui.add(btn).on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    actions.start_signin_webview = true;
-                }
+    let cta_since = arrive::group(ui, "lib_signin_cta");
+    arrive::item(ui, cta_since, 0, arrive::RISE, |ui| {
+        Frame::new()
+            .fill(theme.panel_fill(theme.surface_container))
+            .corner_radius(CornerRadius::same(16))
+            .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)))
+            .inner_margin(Margin::symmetric(24, 28))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(message)
+                            .font(theme.body_font(14.0))
+                            .color(theme.on_surface_variant),
+                    );
+                    ui.add_space(12.0);
+                    let (cta_fill, _, cta_fg) = theme.primary_cta();
+                    let btn = egui::Button::new(
+                        RichText::new(theme.tr("Đăng nhập SoundCloud", "Sign in to SoundCloud"))
+                            .font(theme.semibold(13.0))
+                            .color(cta_fg),
+                    )
+                    .fill(cta_fill)
+                    .stroke(Stroke::NONE)
+                    .min_size(vec2(176.0, 36.0))
+                    .corner_radius(CornerRadius::same(theme.classic.chip_radius));
+                    if ui.add(btn).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        actions.start_signin_webview = true;
+                    }
+                });
             });
-        });
+    });
 }
 
 #[cfg(test)]
