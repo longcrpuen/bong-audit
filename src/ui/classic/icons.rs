@@ -458,7 +458,8 @@ pub fn borderless_heart_button(
             UnlikePhase::Idle | UnlikePhase::Returning { .. } => {
                 phase = UnlikePhase::Pressed(now);
                 drain_progress = 0.0;
-                ui.ctx().request_repaint_after(Duration::from_millis(16));
+                // Immediate repaint => PaceMode::Ui; a delayed one is floored to 4 FPS when idle.
+                ui.ctx().request_repaint();
             }
             UnlikePhase::Pressed(start) => {
                 let p = (((now - start) * 1000.0) / DEFAULT_UNLIKE_MS).clamp(0.0, 1.0) as f32;
@@ -470,7 +471,7 @@ pub fn borderless_heart_button(
                         .data_mut(|d| d.remove_temp::<UnlikeHintState>(hint_state_id()));
                 } else {
                     drain_progress = p;
-                    ui.ctx().request_repaint_after(Duration::from_millis(16));
+                    ui.ctx().request_repaint();
                 }
             }
             UnlikePhase::Accepted => {
@@ -491,7 +492,13 @@ pub fn borderless_heart_button(
                         },
                     );
                 });
-                if from > 0.01 {
+                if from >= 1.0 {
+                    // Released after the threshold but before a frame saw it: still a full hold.
+                    phase = UnlikePhase::Idle;
+                    action = HeartAction::Unlike;
+                    ui.ctx()
+                        .data_mut(|d| d.remove_temp::<UnlikeHintState>(hint_state_id()));
+                } else if from > 0.01 {
                     phase = UnlikePhase::Returning { since: now, from };
                     drain_progress = from;
                 } else {
@@ -705,6 +712,73 @@ mod tests {
         );
         assert!(!liked, "holding >= 600ms must trigger Unlike");
         assert!(!out_unlike.shapes.is_empty());
+    }
+
+    #[test]
+    fn like_release_then_first_hold_unlikes_with_immediate_repaint_and_late_release() {
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(260.0, 120.0));
+        let mut liked = false;
+        let mut center = pos2(30.0, 40.0);
+        let mut step = |t: f64, ev: Option<bool>, liked: &mut bool| {
+            let mut events = vec![egui::Event::PointerMoved(center)];
+            if let Some(pressed) = ev {
+                events.push(egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            }
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (act, resp) = borderless_heart_button(
+                            ui,
+                            "hold_first",
+                            *liked,
+                            vec2(30.0, 30.0),
+                            15.0,
+                            &theme,
+                        );
+                        center = resp.rect.center();
+                        match act {
+                            HeartAction::Like => *liked = true,
+                            HeartAction::Unlike => *liked = false,
+                            HeartAction::None => {}
+                        }
+                    });
+                },
+            )
+        };
+        step(0.0, None, &mut liked);
+        step(0.1, Some(true), &mut liked);
+        step(0.12, Some(false), &mut liked);
+        assert!(liked);
+        step(0.5, None, &mut liked);
+        let press = step(1.0, Some(true), &mut liked);
+        assert_eq!(
+            press.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::ZERO,
+            "holding must request an immediate repaint so idle 4 FPS pacing cannot starve it"
+        );
+        let mid = step(1.2, None, &mut liked);
+        assert_eq!(
+            mid.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::ZERO
+        );
+        assert!(liked);
+        // Release at 0.7s without any intermediate frame: still counts as a full hold.
+        step(1.7, Some(false), &mut liked);
+        assert!(!liked, "first hold after liking must unlike");
     }
 
     #[test]

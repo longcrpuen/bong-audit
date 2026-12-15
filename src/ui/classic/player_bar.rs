@@ -1122,6 +1122,60 @@ pub fn render_player_bar_ex(
     actions
 }
 
+const CLUSTER_BTN: f32 = 34.0;
+const CLUSTER_GAP: f32 = 2.0;
+const TEXT_GAP: f32 = 8.0;
+const BADGE_W: f32 = 24.0;
+const PILL_SLOT_W: f32 = 44.0;
+/// `♡` + pill slot + `⋮` plus gaps: the widest the action cluster ever gets.
+const CLUSTER_MAX_W: f32 = CLUSTER_BTN * 2.0 + PILL_SLOT_W + CLUSTER_GAP * 2.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DlSlot {
+    None,
+    Badge,
+    Pill,
+}
+
+struct ClusterRects {
+    heart: Rect,
+    download: Option<Rect>,
+    more: Rect,
+    text_max_x: f32,
+}
+
+/// Disjoint rects for `♡`, optional `✓`/`%`, `⋮`, left to right. `♡` never moves when the download
+/// state changes (so a hold on it survives a state flip); text is clamped to `text_max_x`.
+fn left_cluster_rects(
+    text_left: f32,
+    text_w: f32,
+    right_edge: f32,
+    mid_y: f32,
+    dl: DlSlot,
+) -> ClusterRects {
+    let heart_left = (text_left + text_w + TEXT_GAP)
+        .min(right_edge - CLUSTER_MAX_W)
+        .max(text_left + TEXT_GAP);
+    let top = mid_y - CLUSTER_BTN * 0.5;
+    let btn = |x: f32, w: f32| Rect::from_min_size(pos2(x, top), vec2(w, CLUSTER_BTN));
+    let heart = btn(heart_left, CLUSTER_BTN);
+    let mut x = heart.right() + CLUSTER_GAP;
+    let download = match dl {
+        DlSlot::None => None,
+        DlSlot::Badge => Some(btn(x, BADGE_W)),
+        DlSlot::Pill => Some(btn(x, PILL_SLOT_W)),
+    };
+    if let Some(d) = download {
+        x = d.right() + CLUSTER_GAP;
+    }
+    ClusterRects {
+        heart,
+        download,
+        more: btn(x, CLUSTER_BTN),
+        text_max_x: heart_left - TEXT_GAP,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_track_info_zone(
     ui: &mut egui::Ui,
@@ -1152,7 +1206,11 @@ fn render_track_info_zone(
         theme.classic.thumb_radius.max(5)
     });
 
-    let actions_reserve = if state.active_track.is_some() { 76.0 } else { 0.0 };
+    let actions_reserve = if state.active_track.is_some() {
+        CLUSTER_MAX_W + TEXT_GAP
+    } else {
+        0.0
+    };
     let left_pad = if song_middle {
         let (t, s) = match state.active_track.as_ref().or(state.loading_track.as_ref()) {
             Some(tr) => (tr.title.as_str(), tr.artist.as_str()),
@@ -1279,7 +1337,7 @@ fn render_track_info_zone(
         12.0
     };
     let text_left = (art_rect.right() + text_gap).min(zone_rect.right());
-    let max_text_w = (zone_rect.right() - text_left - actions_reserve - left_pad).clamp(64.0, 280.0);
+    let max_text_w = (zone_rect.right() - text_left - actions_reserve - left_pad).clamp(24.0, 280.0);
 
     let (title_text, title_color, sub_text, sub_font_sz, artist_target) =
         if let Some(ref track) = state.active_track {
@@ -1354,8 +1412,24 @@ fn render_track_info_zone(
     let stack_w = title_sz.x.max(sub_sz.x).clamp(1.0, max_text_w);
     let stack_top = (mid_y - stack_h * 0.5).max(zone_rect.top() + 2.0);
 
-    ui.painter()
-        .galley(pos2(text_left, stack_top), title_galley, title_color);
+    // Everything painted left of the heart is clipped to `text_max_x` so text never touches `♡`.
+    let text_max_x = if state.active_track.is_some() {
+        left_cluster_rects(
+            text_left,
+            stack_w,
+            zone_rect.right() - left_pad,
+            mid_y,
+            DlSlot::None,
+        )
+        .text_max_x
+    } else {
+        zone_rect.right()
+    };
+    let text_painter = ui.painter().with_clip_rect(
+        ui.clip_rect()
+            .intersect(Rect::from_min_max(zone_rect.min, pos2(text_max_x, zone_rect.max.y))),
+    );
+    text_painter.galley(pos2(text_left, stack_top), title_galley, title_color);
 
     let sub_top = stack_top + title_sz.y + line_gap;
     if let Some((artist_name, permalink)) = artist_target {
@@ -1377,7 +1451,7 @@ fn render_track_info_zone(
         } else {
             artist_base
         };
-        ui.painter().galley(
+        text_painter.galley(
             pos2(artist_rect.left(), artist_rect.center().y - sub_sz.y * 0.5),
             sub_galley,
             artist_fg,
@@ -1393,30 +1467,34 @@ fn render_track_info_zone(
             actions.open_artist = Some((artist_name, permalink));
         }
     } else {
-        ui.painter()
-            .galley(pos2(text_left, sub_top), sub_galley, theme.on_surface_variant);
+        text_painter.galley(pos2(text_left, sub_top), sub_galley, theme.on_surface_variant);
     }
 
     if let Some(ref track) = state.active_track {
         let liked = liked_ids.contains(&track.id);
         let bar_dl_status = frame_download_status(ui.ctx(), track.id);
-        let slot_w = if matches!(bar_dl_status, TrackDownloadStatus::NotDownloaded) {
-            70.0_f32
-        } else {
-            118.0_f32
+        let dl_slot = match bar_dl_status {
+            TrackDownloadStatus::NotDownloaded => DlSlot::None,
+            TrackDownloadStatus::Downloaded => DlSlot::Badge,
+            _ => DlSlot::Pill,
         };
-        let actions_x = (text_left + stack_w + 6.0)
-            .min((zone_rect.right() - slot_w - left_pad).max(text_left));
-        let actions_slot = Rect::from_min_size(pos2(actions_x, mid_y - 17.0), vec2(slot_w, 34.0));
+        let cluster = left_cluster_rects(
+            text_left,
+            stack_w,
+            zone_rect.right() - left_pad,
+            mid_y,
+            dl_slot,
+        );
         let hover_pill = unorm_ink(theme.is_light, 0.09);
         let mut more_rect = Rect::NOTHING;
 
-        ui.scope_builder(
+        let scoped = |r: Rect| {
             UiBuilder::new()
-                .max_rect(actions_slot)
-                .layout(Layout::left_to_right(Align::Center)),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                .max_rect(r)
+                .layout(Layout::left_to_right(Align::Center))
+        };
+        ui.scope_builder(scoped(cluster.heart), |ui| {
+            {
                 let (heart_act, _) = icons::borderless_heart_button(
                     ui,
                     ("player_bar_like", track.id),
@@ -1428,7 +1506,11 @@ fn render_track_info_zone(
                 if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {
                     actions.toggle_like_track = Some(track.clone());
                 }
+            }
+        });
 
+        if let Some(dl_rect) = cluster.download {
+            ui.scope_builder(scoped(dl_rect), |ui| {
                 match bar_dl_status {
                     TrackDownloadStatus::NotDownloaded => {}
                     TrackDownloadStatus::Downloaded => {
@@ -1461,7 +1543,11 @@ fn render_track_info_zone(
                         resp.on_hover_text(format!("Đang tải xuống ({pct}%) · bấm để hủy"));
                     }
                 }
+            });
+        }
 
+        ui.scope_builder(scoped(cluster.more), |ui| {
+            {
                 let menu_id = Id::new(BAR_MENU_MEMORY_KEY);
                 let menu_open = ui.ctx().data(|d| d.get_temp::<bool>(menu_id)).unwrap_or(false);
                 let more_resp = icons::icon_only_button(
@@ -1484,8 +1570,8 @@ fn render_track_info_zone(
                 if more_resp.clicked() {
                     ui.ctx().data_mut(|d| d.insert_temp(menu_id, !menu_open));
                 }
-            },
-        );
+            }
+        });
 
         let menu_id = Id::new(BAR_MENU_MEMORY_KEY);
         let is_open_now = ui.ctx().data(|d| d.get_temp::<bool>(menu_id)).unwrap_or(false);
@@ -2313,6 +2399,30 @@ mod tests {
         assert_eq!(volume_icon_level(0.006), VolumeIconLevel::Low);
         assert_eq!(volume_icon_level(0.5), VolumeIconLevel::Low);
         assert_eq!(volume_icon_level(0.51), VolumeIconLevel::High);
+    }
+
+    #[test]
+    fn left_cluster_rects_are_strictly_disjoint_in_all_download_states_and_widths() {
+        for zone_right in [300.0_f32, 420.0, 600.0, 900.0] {
+            for text_w in [0.0_f32, 40.0, 150.0, 280.0] {
+                let text_left = 70.0;
+                let mut heart_x = None;
+                for dl in [DlSlot::None, DlSlot::Pill, DlSlot::Badge] {
+                    let c = left_cluster_rects(text_left, text_w, zone_right, 40.0, dl);
+                    let text_right = text_left + text_w.min(c.text_max_x - text_left);
+                    assert!(text_right <= c.heart.left(), "text touches heart");
+                    assert!(c.text_max_x <= c.heart.left() - TEXT_GAP + 1e-3);
+                    let mut prev_right = c.heart.right();
+                    if let Some(d) = c.download {
+                        assert!(c.heart.right() <= d.left(), "heart/download overlap");
+                        prev_right = d.right();
+                    }
+                    assert!(prev_right <= c.more.left(), "download/more overlap");
+                    assert!(c.heart.right() <= c.more.left());
+                    assert_eq!(*heart_x.get_or_insert(c.heart.left()), c.heart.left());
+                }
+            }
+        }
     }
 
     #[test]
