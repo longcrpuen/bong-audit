@@ -7,7 +7,7 @@ pub mod resampler;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -24,8 +24,9 @@ use crate::audio::decoder::{
 };
 use crate::audio::mixer::{
     AUTO_DJ_MAX_ALIGN_DELAY_MS, DspParams, INSTANT_FADE_MS, MAX_LEADING_SILENCE_TRIM_MS,
-    MICRO_RAMP_MS, MixerCmd, MixerTelemetry, MultiVoiceMixer, OUTRO_SILENCE_THRESHOLD_LINEAR,
-    PAUSE_FADE_MS, RAPID_SKIP_CROSSFADE_MS, SEEK_CROSSFADE_MS, Voice,
+    MICRO_RAMP_MS, MixerCmd, MixerTelemetry, MixerTelemetrySnapshot, MultiVoiceMixer,
+    OUTRO_SILENCE_THRESHOLD_LINEAR, PAUSE_FADE_MS, RAPID_SKIP_CROSSFADE_MS, SEEK_CROSSFADE_MS,
+    Voice,
 };
 use crate::audio::resampler::StereoResampler;
 use crate::config::AudioDspConfig;
@@ -596,13 +597,12 @@ impl EngineMutableState {
         if self.pending_load.is_some() {
             return None;
         }
-        if telemetry.active_voice_count.load(Ordering::Relaxed) > 0
-            || telemetry.has_pending_crossfade.load(Ordering::Relaxed)
-        {
+        let tel = telemetry.snapshot();
+        if tel.active_voice_count > 0 || tel.has_pending_crossfade {
             return None;
         }
-        let tel_gen = telemetry.active_generation.load(Ordering::Relaxed);
-        let tel_eof = telemetry.active_voice_eof.load(Ordering::Relaxed);
+        let tel_gen = tel.active_generation;
+        let tel_eof = tel.active_voice_eof;
         let active_load_still_fresh = self.active_load.as_ref().is_some_and(|load| {
             !load.cancel.is_cancelled()
                 && self.snapshot.last_error.is_none()
@@ -722,6 +722,8 @@ impl AudioEngine {
         let host_paused_request = Arc::new(AtomicBool::new(false));
         let instant_pause_atomic = Arc::new(AtomicBool::new(instant_pause));
         let dsp = Arc::new(DspParams::default());
+        dsp.set_master_volume(volume);
+        dsp.set_instant_pause(instant_pause);
         let ui_wakeup = Arc::new(Mutex::new(None));
 
         let active_sample_rate = Arc::new(AtomicU32::new(48_000));
@@ -792,6 +794,8 @@ impl AudioEngine {
         let host_paused_request = Arc::new(AtomicBool::new(false));
         let instant_pause_atomic = Arc::new(AtomicBool::new(instant_pause));
         let dsp = Arc::new(DspParams::default());
+        dsp.set_master_volume(volume);
+        dsp.set_instant_pause(instant_pause);
         let ui_wakeup = Arc::new(Mutex::new(None));
         let rate = sample_rate.max(8_000);
         let active_sample_rate = Arc::new(AtomicU32::new(rate));
@@ -845,16 +849,15 @@ impl AudioEngine {
         instant_pause_atomic: Arc<AtomicBool>,
         dsp: Arc<DspParams>,
         telemetry: Arc<MixerTelemetry>,
-        mut cmd_tx: HeapProd<MixerCmd>,
+        cmd_tx: HeapProd<MixerCmd>,
         audio_thread_error: Arc<Mutex<Option<String>>>,
         host_paused_request: Arc<AtomicBool>,
         ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>>,
         init_error: Option<String>,
         host_tx: Option<mpsc::Sender<AudioHostCmd>>,
     ) -> Self {
-        if instant_pause {
-            let _ = cmd_tx.try_push(MixerCmd::SetInstantPause(true));
-        }
+        dsp.set_master_volume(volume);
+        dsp.set_instant_pause(instant_pause);
         let snapshot = AudioState {
             is_playing: false,
             is_buffering: false,
@@ -956,7 +959,7 @@ impl AudioEngine {
             }
         });
 
-        spawn_monitor_loop(Arc::clone(&inner), &rt);
+        spawn_monitor_loop(Arc::downgrade(&inner), inner.monitor_cancel.clone(), &rt);
         let mem = read_process_memory_mb();
         info!(
             "AudioEngine initialized (sample_rate={} Hz): PrivateWS={:.1} MB, WS={:.1} MB, Commit={:.1} MB",
@@ -970,6 +973,13 @@ impl AudioEngine {
     pub fn set_ui_wakeup(&self, wakeup: UiWakeupCallback) {
         if let Ok(mut guard) = self.inner.ui_wakeup.lock() {
             *guard = Some(wakeup);
+        }
+    }
+
+    /// Clears the UI wakeup callback (breaks any closure-held `AudioEngine` reference on shutdown).
+    pub fn clear_ui_wakeup(&self) {
+        if let Ok(mut guard) = self.inner.ui_wakeup.lock() {
+            *guard = None;
         }
     }
 
@@ -1832,8 +1842,8 @@ impl AudioEngine {
         if let Ok(mut st) = self.inner.state.lock() {
             st.snapshot.volume = clamped;
         }
-        self.inner.dsp.loudness.set_volume(clamped);
-        send_mixer_cmd(&self.inner.cmd_tx, MixerCmd::SetVolume(clamped));
+        // Lock-free atomic update avoids flooding the 64-slot `cmd_tx` ringbuf while paused/idle.
+        self.inner.dsp.set_master_volume(clamped);
         let _ = self.inner.db_tx.send(DbWriteCmd::SetVolume(clamped));
     }
 
@@ -1869,7 +1879,7 @@ impl AudioEngine {
             st.snapshot.instant_pause = enabled;
         }
         self.inner.instant_pause.store(enabled, Ordering::Relaxed);
-        send_mixer_cmd(&self.inner.cmd_tx, MixerCmd::SetInstantPause(enabled));
+        self.inner.dsp.set_instant_pause(enabled);
         send_host_cmd(&self.inner.host_tx, AudioHostCmd::SyncPauseTimer);
         let _ = self.inner.db_tx.send(DbWriteCmd::SetInstantPause(enabled));
         notify_ui(&self.inner);
@@ -1922,7 +1932,7 @@ impl AudioEngine {
                     last_error: Some("audio state lock poisoned".to_string()),
                 };
             };
-            let mem_cp = sync_state_from_telemetry(&self.inner, &mut st);
+            let (mem_cp, _) = sync_state_from_telemetry(&self.inner, &mut st);
             (st.snapshot.clone(), mem_cp)
         };
         if let Some((gen_id, voices)) = mem_checkpoint {
@@ -2391,7 +2401,7 @@ fn send_mixer_cmd(cmd_tx: &Mutex<HeapProd<MixerCmd>>, cmd: MixerCmd) {
 fn sync_state_from_telemetry(
     inner: &EngineInner,
     st: &mut EngineMutableState,
-) -> Option<(u64, usize)> {
+) -> (Option<(u64, usize)>, MixerTelemetrySnapshot) {
     let mut should_notify_ui = false;
     let mut mem_checkpoint = None;
 
@@ -2399,6 +2409,7 @@ fn sync_state_from_telemetry(
         st.desired_paused = true;
         st.snapshot.is_playing = false;
         st.host_active_reported = false;
+        send_mixer_cmd(&inner.cmd_tx, MixerCmd::SetPaused(true));
         should_notify_ui = true;
     }
 
@@ -2408,6 +2419,8 @@ fn sync_state_from_telemetry(
             should_notify_ui = true;
         }
     }
+
+    let tel = inner.telemetry.snapshot();
 
     if let Some(ref load) = st.active_load {
         if load.generation_id == st.snapshot.generation_id {
@@ -2421,7 +2434,7 @@ fn sync_state_from_telemetry(
                 if let Some(err_msg) = err_guard.take() {
                     st.snapshot.last_error = Some(err_msg);
                     st.snapshot.is_buffering = false;
-                    if inner.telemetry.active_voice_count.load(Ordering::Relaxed) == 0 {
+                    if tel.active_voice_count == 0 {
                         st.snapshot.is_playing = false;
                     }
                     should_notify_ui = true;
@@ -2430,11 +2443,11 @@ fn sync_state_from_telemetry(
         }
     }
 
-    let active_voices = inner.telemetry.active_voice_count.load(Ordering::Relaxed);
-    let tel_gen = inner.telemetry.active_generation.load(Ordering::Relaxed);
-    let tel_pos = inner.telemetry.position_ms.load(Ordering::Relaxed);
-    let tel_paused = inner.telemetry.is_master_paused.load(Ordering::Relaxed);
-    let tel_crossfading = inner.telemetry.is_crossfading.load(Ordering::Relaxed);
+    let active_voices = tel.active_voice_count;
+    let tel_gen = tel.active_generation;
+    let tel_pos = tel.position_ms;
+    let tel_paused = tel.is_master_paused;
+    let tel_crossfading = tel.is_crossfading;
 
     st.snapshot.active_voices = active_voices;
     st.snapshot.is_crossfading = tel_crossfading;
@@ -2468,7 +2481,7 @@ fn sync_state_from_telemetry(
             mem_checkpoint = Some((tel_gen, active_voices));
         }
     } else if active_voices == 0
-        && !inner.telemetry.has_pending_crossfade.load(Ordering::Relaxed)
+        && !tel.has_pending_crossfade
         && !st.snapshot.is_buffering
         && st.pending_load.is_none()
     {
@@ -2489,11 +2502,14 @@ fn sync_state_from_telemetry(
     if should_notify_ui {
         notify_ui(inner);
     }
-    mem_checkpoint
+    (mem_checkpoint, tel)
 }
 
-fn spawn_monitor_loop(inner: Arc<EngineInner>, rt: &tokio::runtime::Handle) {
-    let cancel = inner.monitor_cancel.clone();
+fn spawn_monitor_loop(
+    inner: Weak<EngineInner>,
+    cancel: CancellationToken,
+    rt: &tokio::runtime::Handle,
+) {
     rt.spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(50));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2503,7 +2519,10 @@ fn spawn_monitor_loop(inner: Arc<EngineInner>, rt: &tokio::runtime::Handle) {
                 _ = cancel.cancelled() => break,
                 _ = interval.tick() => {}
             }
-            monitor_tick(&inner);
+            let Some(strong) = inner.upgrade() else {
+                break;
+            };
+            monitor_tick(&strong);
         }
     });
 }
@@ -3144,7 +3163,7 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
         let Ok(mut st) = inner.state.lock() else {
             return;
         };
-        let mem_checkpoint = sync_state_from_telemetry(inner, &mut st);
+        let (mem_checkpoint, tel) = sync_state_from_telemetry(inner, &mut st);
 
         let cur_rate = inner.current_sample_rate();
         let rate_changed = cur_rate != st.last_synced_sample_rate;
@@ -3176,11 +3195,10 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
                 TickAction::None { notify: false }
             }
         } else {
-            let active_voices = st.snapshot.active_voices;
-            let tel_gen = inner.telemetry.active_generation.load(Ordering::Relaxed);
-            let tel_eof = inner.telemetry.active_voice_eof.load(Ordering::Relaxed);
-            let active_rms =
-                f32::from_bits(inner.telemetry.active_voice_rms_bits.load(Ordering::Relaxed));
+            let active_voices = tel.active_voice_count;
+            let tel_gen = tel.active_generation;
+            let tel_eof = tel.active_voice_eof;
+            let active_rms = tel.active_voice_rms;
             let cur_gen = st.snapshot.generation_id;
             let duration_ms = st.snapshot.duration_ms;
             let pos_ms = st.snapshot.position_ms;
@@ -3214,10 +3232,7 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
 
             // Decoded tail covers metadata-vs-decoded duration drift: once the decoder hit EOF,
             // start the overlap when only `effective_crossfade_ms` of real audio remains.
-            let tail_ms_plus1 = inner
-                .telemetry
-                .active_voice_tail_ms_plus1
-                .load(Ordering::Relaxed);
+            let tail_ms_plus1 = tel.active_voice_tail_ms_plus1;
             let decoded_tail_hit = tail_ms_plus1 > 0
                 && tel_gen == cur_gen
                 && active_voices > 0
@@ -3537,10 +3552,21 @@ impl<B: AudioOutputBackend> AudioHostController<B> {
     }
 
     fn pause_from_device_lost(&mut self) {
-        if let Ok(mut guard) = self.mixer_slot.lock() {
-            if let Some(mixer) = guard.as_mut() {
-                mixer.pause_immediately();
+        // Wait briefly for `MixerSlotGuard::drop` to return `mixer` after `close_device()`.
+        let waited = Instant::now();
+        loop {
+            if let Ok(mut guard) = self.mixer_slot.lock() {
+                if let Some(mixer) = guard.as_mut() {
+                    mixer.pause_immediately();
+                    break;
+                }
+            } else {
+                break;
             }
+            if waited.elapsed() > Duration::from_millis(100) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
         self.playing = false;
         self.pause_at = None;
@@ -3618,6 +3644,12 @@ impl<B: AudioOutputBackend> AudioHostController<B> {
                     let opened = self.open_stream();
                     if was_playing && !disappeared && (!opened || self.active_device_id != was_id) {
                         info!("audio: output device failed to recover ({was_id:?}), pausing playback");
+                        // Close any fallback stream first so `mixer` returns to `mixer_slot`
+                        // before `pause_from_device_lost` calls `mixer.pause_immediately()`.
+                        if opened {
+                            self.backend.close_device();
+                            self.active_device_id = None;
+                        }
                         self.pause_from_device_lost();
                     }
                 }
@@ -7563,6 +7595,53 @@ mod tests {
                 engine.snapshot()
             );
             assert_eq!(engine.snapshot().queue.len(), 2, "recovery must preserve queue");
+        });
+    }
+
+    #[test]
+    fn volume_drag_while_paused_does_not_fill_cmd_queue_and_engine_drops_cleanly() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+        rt.block_on(async {
+            let db = Db::open_in_memory().expect("in-memory db");
+            let sc = ScClient::new(db.clone()).expect("sc client");
+            let engine = AudioEngine::new_headless_for_test(
+                sc,
+                db,
+                tokio::runtime::Handle::current(),
+                48_000,
+            );
+            for i in 0..200 {
+                engine.set_volume((i as f32) / 200.0);
+                engine.set_instant_pause(i % 2 == 0);
+            }
+            let occupied = engine
+                .inner
+                .cmd_tx
+                .lock()
+                .expect("cmd_tx lock")
+                .occupied_len();
+            assert_eq!(
+                occupied, 0,
+                "volume/instant_pause updates must stay lock-free and never flood cmd_tx"
+            );
+
+            let weak = Arc::downgrade(&engine.inner);
+            drop(engine);
+            // Allow monitor task / db worker a brief yield to drop any temporary upgrade.
+            for _ in 0..40 {
+                if weak.upgrade().is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                weak.upgrade().is_none(),
+                "EngineInner must not be kept alive by spawn_monitor_loop cycle"
+            );
         });
     }
 }

@@ -276,6 +276,11 @@ pub struct SharedStreamingSegment {
     notify_tx: watch::Sender<u64>,
 }
 
+/// Hard per-segment byte cap to prevent unbounded RAM growth from malformed CDN responses.
+const MAX_HLS_SEGMENT_BYTES: usize = 4 * 1024 * 1024;
+/// Cap speculative scrub-prefetch concurrency so rapid scrubbing stays inside RAM budget.
+const MAX_PREFETCH_INFLIGHT: usize = 4;
+
 impl SharedStreamingSegment {
     pub fn new() -> Self {
         let (notify_tx, _rx) = watch::channel(0u64);
@@ -293,17 +298,29 @@ impl SharedStreamingSegment {
         self.notify_tx.subscribe()
     }
 
-    pub fn append_bytes(&self, chunk: &[u8]) {
+    pub fn append_bytes(&self, chunk: &[u8]) -> Result<(), String> {
         if chunk.is_empty() {
-            return;
+            return Ok(());
         }
-        if let Ok(mut guard) = self.buf.lock() {
+        let res = if let Ok(mut guard) = self.buf.lock() {
             if guard.completed.is_some() || guard.error.is_some() {
-                return;
+                return Ok(());
             }
-            guard.bytes.extend_from_slice(chunk);
+            if guard.bytes.len().saturating_add(chunk.len()) > MAX_HLS_SEGMENT_BYTES {
+                Err(format!(
+                    "HLS segment exceeded {MAX_HLS_SEGMENT_BYTES} byte limit"
+                ))
+            } else {
+                guard.bytes.extend_from_slice(chunk);
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+        if res.is_ok() {
+            self.notify_tx.send_modify(|v| *v = v.wrapping_add(1));
         }
-        self.notify_tx.send_modify(|v| *v = v.wrapping_add(1));
+        res
     }
 
     pub fn mark_done(&self) -> Arc<[u8]> {
@@ -376,6 +393,13 @@ impl HlsSegmentCache {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub fn inflight_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|e| matches!(e, SegmentCacheEntry::InFlight(_)))
+            .count()
     }
 
     pub fn get(&mut self, seg_idx: usize) -> Option<SegmentCacheEntry> {
@@ -965,6 +989,13 @@ pub fn prefetch_hls_seek_target(
     }
 
     let (idx, _) = select_hls_seek_target(&playlist.segments, preview_ms);
+    if session
+        .segment_cache
+        .lock()
+        .is_ok_and(|c| c.inflight_count() >= MAX_PREFETCH_INFLIGHT)
+    {
+        return;
+    }
     let client = sc.http_client().clone();
     let cache = Arc::clone(&session.segment_cache);
     let session_cancel = session.session_cancel.clone();
@@ -1437,15 +1468,15 @@ fn ensure_hls_segment_entry(
             let client_c = client.clone();
             let cache_c = Arc::clone(cache);
             let session_cancel_c = session_cancel.clone();
-            let req_cancel_c = req_cancel.clone();
             let seg_c = Arc::clone(shared_seg);
             let url_c = seg_url.to_string();
+            // Bind shared segment downloads to `session_cancel` (never per-request `req_cancel`)
+            // so cancelling an outgoing voice never aborts an overlapping seek/playback reader.
             rt.spawn(async move {
                 download_hls_segment_into_cache(
                     client_c,
                     cache_c,
                     session_cancel_c,
-                    req_cancel_c,
                     yield_while,
                     seg_idx,
                     url_c,
@@ -1475,14 +1506,12 @@ async fn download_hls_segment_into_cache(
     client: reqwest::Client,
     cache: Arc<Mutex<HlsSegmentCache>>,
     session_cancel: CancellationToken,
-    req_cancel: CancellationToken,
     yield_while: Option<Arc<AtomicUsize>>,
     seg_idx: usize,
     url: String,
     shared_seg: Arc<SharedStreamingSegment>,
 ) {
-    let is_cancelled = || session_cancel.is_cancelled() || req_cancel.is_cancelled();
-    if is_cancelled() {
+    if session_cancel.is_cancelled() {
         fail_and_remove_inflight(&cache, seg_idx, &shared_seg, "cancelled".to_string());
         return;
     }
@@ -1497,10 +1526,6 @@ async fn download_hls_segment_into_cache(
                 fail_and_remove_inflight(&cache, seg_idx, &shared_seg, "cancelled".to_string());
                 return;
             }
-            _ = req_cancel.cancelled() => {
-                fail_and_remove_inflight(&cache, seg_idx, &shared_seg, "cancelled".to_string());
-                return;
-            }
             _ = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
     }
@@ -1508,10 +1533,6 @@ async fn download_hls_segment_into_cache(
     let resp_res = tokio::select! {
         biased;
         _ = session_cancel.cancelled() => {
-            fail_and_remove_inflight(&cache, seg_idx, &shared_seg, "cancelled".to_string());
-            return;
-        }
-        _ = req_cancel.cancelled() => {
             fail_and_remove_inflight(&cache, seg_idx, &shared_seg, "cancelled".to_string());
             return;
         }
@@ -1561,10 +1582,6 @@ async fn download_hls_segment_into_cache(
                     fail_and_remove_inflight(&cache, seg_idx, &shared_seg, "cancelled".to_string());
                     return;
                 }
-                _ = req_cancel.cancelled() => {
-                    fail_and_remove_inflight(&cache, seg_idx, &shared_seg, "cancelled".to_string());
-                    return;
-                }
                 _ = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
         }
@@ -1575,16 +1592,15 @@ async fn download_hls_segment_into_cache(
                 fail_and_remove_inflight(&cache, seg_idx, &shared_seg, "cancelled".to_string());
                 return;
             }
-            _ = req_cancel.cancelled() => {
-                fail_and_remove_inflight(&cache, seg_idx, &shared_seg, "cancelled".to_string());
-                return;
-            }
             chunk = tokio::time::timeout(STREAM_STALL_TIMEOUT, resp.chunk()) => chunk,
         };
 
         match chunk_res {
             Ok(Ok(Some(bytes))) => {
-                shared_seg.append_bytes(&bytes);
+                if let Err(err) = shared_seg.append_bytes(&bytes) {
+                    fail_and_remove_inflight(&cache, seg_idx, &shared_seg, err);
+                    return;
+                }
             }
             Ok(Ok(None)) => {
                 let arc = shared_seg.mark_done();
@@ -1945,18 +1961,22 @@ pub fn unpack_mpeg_ts_audio(segment: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn read_mp4_box_header(data: &[u8], pos: usize) -> Option<(usize, [u8; 4], usize)> {
-    let hdr = data.get(pos..pos + 8)?;
+    let hdr_end = pos.checked_add(8)?;
+    let hdr = data.get(pos..hdr_end)?;
     let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
     let box_type: [u8; 4] = [hdr[4], hdr[5], hdr[6], hdr[7]];
     if size32 == 0 {
         Some((data.len() - pos, box_type, 8))
     } else if size32 == 1 {
-        let ext = data.get(pos + 8..pos + 16)?;
-        let size64 = u64::from_be_bytes(ext.try_into().ok()?) as usize;
-        (size64 >= 16 && pos + size64 <= data.len()).then_some((size64, box_type, 16))
+        let ext_end = pos.checked_add(16)?;
+        let ext = data.get(hdr_end..ext_end)?;
+        let size64 = usize::try_from(u64::from_be_bytes(ext.try_into().ok()?)).ok()?;
+        (size64 >= 16 && pos.checked_add(size64).is_some_and(|end| end <= data.len()))
+            .then_some((size64, box_type, 16))
     } else {
         let size = size32 as usize;
-        (size >= 8 && pos + size <= data.len()).then_some((size, box_type, 8))
+        (size >= 8 && pos.checked_add(size).is_some_and(|end| end <= data.len()))
+            .then_some((size, box_type, 8))
     }
 }
 
@@ -2479,8 +2499,16 @@ async fn fetch_segment_bytes_with_timeout(
     if !resp.status().is_success() {
         return Err(format!("HLS segment HTTP error: {}", resp.status()));
     }
-    let mut out = Vec::with_capacity(resp.content_length().unwrap_or(0) as usize);
+    let init_cap = usize::try_from(resp.content_length().unwrap_or(0))
+        .unwrap_or(0)
+        .min(256 * 1024);
+    let mut out = Vec::with_capacity(init_cap);
     while let Some(chunk) = next_chunk_with_timeout(&mut resp, timeout, cancel, "HLS segment").await? {
+        if out.len().saturating_add(chunk.len()) > MAX_HLS_SEGMENT_BYTES {
+            return Err(format!(
+                "HLS segment exceeded {MAX_HLS_SEGMENT_BYTES} byte limit"
+            ));
+        }
         out.extend_from_slice(&chunk);
     }
     Ok(out)
@@ -3670,13 +3698,13 @@ mod tests {
         rt.block_on(async {
             let mut rx = shared_2.subscribe();
             let _ = *rx.borrow_and_update();
-            shared_1.append_bytes(b"hello-");
+            shared_1.append_bytes(b"hello-").expect("append 1");
             rx.changed().await.expect("chunk notification");
             {
                 let g = shared_2.buf.lock().expect("buf lock");
                 assert_eq!(&g.bytes, b"hello-");
             }
-            shared_1.append_bytes(b"bong");
+            shared_1.append_bytes(b"bong").expect("append 2");
             let done_arc = shared_1.mark_done();
             assert_eq!(&*done_arc, b"hello-bong");
             cache.finish_inflight(9, &shared_1, done_arc);
@@ -3703,6 +3731,21 @@ mod tests {
         drop(session);
         assert!(cancel_probe.is_cancelled());
         assert_eq!(cache_probe.lock().expect("cache lock").len(), 0);
+    }
+
+    #[test]
+    fn mp4_box_header_rejects_u64_size_overflow_without_panic() {
+        let mut buf = vec![0u8; 32];
+        // Box at offset 8 with size32 == 1 (extended 64-bit size = u64::MAX)
+        buf[8..12].copy_from_slice(&1u32.to_be_bytes());
+        buf[12..16].copy_from_slice(b"moof");
+        buf[16..24].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(read_mp4_box_header(&buf, 8), None);
+        assert_eq!(read_mp4_box_header(&buf, usize::MAX - 2), None);
+
+        let seg = SharedStreamingSegment::new();
+        let huge = vec![0u8; MAX_HLS_SEGMENT_BYTES + 1];
+        assert!(seg.append_bytes(&huge).is_err());
     }
 
     #[test]

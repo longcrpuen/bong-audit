@@ -1,6 +1,6 @@
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 use ringbuf::HeapCons;
 use ringbuf::traits::{Consumer, Observer};
@@ -1813,9 +1813,25 @@ pub enum MixerCmd {
     },
 }
 
+/// Consistent point-in-time snapshot of [`MixerTelemetry`], read via lock-free seqlock.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MixerTelemetrySnapshot {
+    pub position_ms: u64,
+    pub active_generation: u64,
+    pub active_voice_count: usize,
+    pub is_master_paused: bool,
+    pub is_crossfading: bool,
+    pub has_pending_crossfade: bool,
+    pub active_voice_eof: bool,
+    pub active_voice_rms: f32,
+    pub level: f32,
+    pub active_voice_tail_ms_plus1: u64,
+}
+
 /// Atomic telemetry written by the real-time mixer and read by the UI/monitor loop.
 #[derive(Debug, Default)]
 pub struct MixerTelemetry {
+    seq: AtomicU64,
     pub position_ms: AtomicU64,
     pub active_generation: AtomicU64,
     pub active_voice_count: AtomicUsize,
@@ -1834,6 +1850,39 @@ impl MixerTelemetry {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Reads all telemetry fields consistently without torn cross-generation state.
+    pub fn snapshot(&self) -> MixerTelemetrySnapshot {
+        for _ in 0..64 {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let snap = self.read_raw();
+            fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) == s1 {
+                return snap;
+            }
+        }
+        self.read_raw()
+    }
+
+    #[inline]
+    fn read_raw(&self) -> MixerTelemetrySnapshot {
+        MixerTelemetrySnapshot {
+            position_ms: self.position_ms.load(Ordering::Relaxed),
+            active_generation: self.active_generation.load(Ordering::Relaxed),
+            active_voice_count: self.active_voice_count.load(Ordering::Relaxed),
+            is_master_paused: self.is_master_paused.load(Ordering::Relaxed),
+            is_crossfading: self.is_crossfading.load(Ordering::Relaxed),
+            has_pending_crossfade: self.has_pending_crossfade.load(Ordering::Relaxed),
+            active_voice_eof: self.active_voice_eof.load(Ordering::Relaxed),
+            active_voice_rms: f32::from_bits(self.active_voice_rms_bits.load(Ordering::Relaxed)),
+            level: f32::from_bits(self.level_bits.load(Ordering::Relaxed)),
+            active_voice_tail_ms_plus1: self.active_voice_tail_ms_plus1.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// Incoming voice held while Deck A stays at unity gain (either awaiting first PCM frames
@@ -1846,13 +1895,27 @@ struct PendingCrossfade {
     align_computed: bool,
 }
 
-/// Shared lock-free atomic parameters for the post-mixer master DSP chain.
-#[derive(Default)]
+/// Shared lock-free atomic parameters for the post-mixer master DSP chain and master controls.
 pub struct DspParams {
     pub eq: Arc<EqParams>,
     pub loudness: Arc<DynamicLoudnessParams>,
     pub late_night: Arc<LateNightParams>,
     pub limiter_on: Arc<AtomicBool>,
+    pub master_volume_bits: Arc<AtomicU32>,
+    pub instant_pause: Arc<AtomicBool>,
+}
+
+impl Default for DspParams {
+    fn default() -> Self {
+        Self {
+            eq: Arc::default(),
+            loudness: Arc::default(),
+            late_night: Arc::default(),
+            limiter_on: Arc::default(),
+            master_volume_bits: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            instant_pause: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 impl DspParams {
@@ -1861,6 +1924,29 @@ impl DspParams {
         self.loudness.set_enabled(cfg.dynamic_loudness);
         self.late_night.set_enabled(cfg.late_night);
         self.limiter_on.store(cfg.peak_limiter, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_master_volume(&self, vol: f32) {
+        let clamped = vol.clamp(0.0, 1.0);
+        self.master_volume_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+        self.loudness.set_volume(clamped);
+    }
+
+    #[inline]
+    pub fn master_volume(&self) -> f32 {
+        f32::from_bits(self.master_volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    pub fn set_instant_pause(&self, enabled: bool) {
+        self.instant_pause.store(enabled, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn instant_pause(&self) -> bool {
+        self.instant_pause.load(Ordering::Relaxed)
     }
 }
 
@@ -1920,7 +2006,8 @@ impl MultiVoiceMixer {
         dsp: Arc<DspParams>,
     ) -> Self {
         let rate = sample_rate.max(1);
-        dsp.loudness.set_volume(initial_volume);
+        dsp.set_master_volume(initial_volume);
+        let initial_instant_pause = dsp.instant_pause();
         let vol = volume_to_gain(initial_volume);
         // 5 ms full-scale volume slew avoids zipper noise when dragging volume sliders.
         let slew_frames = ((rate as f32) * 0.005).max(1.0);
@@ -1948,7 +2035,7 @@ impl MultiVoiceMixer {
             last_committed_generation_id: 0,
             pause_gain: 1.0,
             paused_target: false,
-            instant_pause: false,
+            instant_pause: initial_instant_pause,
             preroll_silence_frames: 0,
             cold_reopen_armed: false,
             pause_step,
@@ -2337,6 +2424,8 @@ impl MultiVoiceMixer {
     }
 
     pub fn drain_commands(&mut self) {
+        self.target_volume = volume_to_gain(self.dsp.master_volume());
+        self.instant_pause = self.dsp.instant_pause();
         while let Some(cmd) = self.cmd_rx.try_pop() {
             match cmd {
                 MixerCmd::AddVoice {
@@ -2518,11 +2607,12 @@ impl MultiVoiceMixer {
                     }
                 }
                 MixerCmd::SetInstantPause(instant) => {
+                    self.dsp.set_instant_pause(instant);
                     self.instant_pause = instant;
                 }
                 MixerCmd::SetVolume(vol) => {
+                    self.dsp.set_master_volume(vol);
                     self.target_volume = volume_to_gain(vol);
-                    self.dsp.loudness.set_volume(vol);
                 }
                 MixerCmd::StopAll { fade_out_ms } => {
                     self.pending_crossfade = None;
@@ -2682,6 +2772,12 @@ impl MultiVoiceMixer {
     }
 
     fn publish_telemetry(&self) {
+        let s = self.telemetry.seq.load(Ordering::Relaxed);
+        self.telemetry
+            .seq
+            .store(s.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+
         let count = self.voices.len();
         let has_pending = self.pending_crossfade.is_some();
         self.telemetry
@@ -2733,9 +2829,17 @@ impl MultiVoiceMixer {
                 .active_voice_eof
                 .store(!has_pending, Ordering::Relaxed);
             self.telemetry
+                .active_voice_tail_ms_plus1
+                .store(0, Ordering::Relaxed);
+            self.telemetry
                 .active_voice_rms_bits
                 .store(0.0_f32.to_bits(), Ordering::Relaxed);
         }
+
+        fence(Ordering::Release);
+        self.telemetry
+            .seq
+            .store(s.wrapping_add(2), Ordering::Release);
     }
 }
 
@@ -5221,5 +5325,27 @@ mod tests {
             "warm resume must use single 400ms perceptual_fade_in (midpoint ~0.10), got {warm_mid_gain:.5}"
         );
         assert!((warm_resume[(lat + resume_frames + 100) * 2] - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn telemetry_seqlock_clears_tail_when_empty_and_atomic_volume_bypasses_cmd_queue() {
+        let cmd_rb = HeapRb::<MixerCmd>::new(8);
+        let (_cmd_tx, cmd_rx) = cmd_rb.split();
+        let tel = Arc::new(MixerTelemetry::new());
+        let dsp = Arc::new(DspParams::default());
+        let mut mixer = MultiVoiceMixer::new_with_dsp(48_000, cmd_rx, Arc::clone(&tel), 1.0, Arc::clone(&dsp));
+
+        // Seed a stale non-zero tail and verify empty publish_telemetry resets it to 0.
+        tel.active_voice_tail_ms_plus1.store(500, Ordering::Relaxed);
+        dsp.set_master_volume(0.5);
+        dsp.set_instant_pause(true);
+        let mut out = [0.0_f32; 64];
+        mixer.process(&mut out);
+
+        let snap = tel.snapshot();
+        assert_eq!(snap.active_voice_count, 0);
+        assert_eq!(snap.active_voice_tail_ms_plus1, 0);
+        assert!((mixer.target_volume - volume_to_gain(0.5)).abs() < 1e-6);
+        assert!(mixer.instant_pause);
     }
 }
