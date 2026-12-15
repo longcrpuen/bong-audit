@@ -18,6 +18,7 @@ use crate::ui::classic::preset::{
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT, ThemePreset, lerp_premul, np_chrome_t};
 use crate::ui::classic::widgets::{
     REVEAL_MENU_LABEL, download_menu_item, frame_download_status, paint_artwork_thumb,
+    paint_progress_pill,
 };
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_tint, unorm_white};
 use crate::ui::seek_wheel::SeekWheel;
@@ -1398,9 +1399,15 @@ fn render_track_info_zone(
 
     if let Some(ref track) = state.active_track {
         let liked = liked_ids.contains(&track.id);
+        let bar_dl_status = frame_download_status(ui.ctx(), track.id);
+        let slot_w = if matches!(bar_dl_status, TrackDownloadStatus::NotDownloaded) {
+            70.0_f32
+        } else {
+            118.0_f32
+        };
         let actions_x = (text_left + stack_w + 6.0)
-            .min((zone_rect.right() - 70.0 - left_pad).max(text_left));
-        let actions_slot = Rect::from_min_size(pos2(actions_x, mid_y - 17.0), vec2(70.0, 34.0));
+            .min((zone_rect.right() - slot_w - left_pad).max(text_left));
+        let actions_slot = Rect::from_min_size(pos2(actions_x, mid_y - 17.0), vec2(slot_w, 34.0));
         let hover_pill = unorm_ink(theme.is_light, 0.09);
         let mut more_rect = Rect::NOTHING;
 
@@ -1420,6 +1427,39 @@ fn render_track_info_zone(
                 );
                 if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {
                     actions.toggle_like_track = Some(track.clone());
+                }
+
+                match bar_dl_status {
+                    TrackDownloadStatus::NotDownloaded => {}
+                    TrackDownloadStatus::Downloaded => {
+                        let (rect, resp) =
+                            ui.allocate_exact_size(vec2(24.0, 34.0), Sense::hover());
+                        icons::paint_downloaded_badge_icon(
+                            ui.painter(),
+                            rect.center(),
+                            15.0,
+                            theme.primary,
+                        );
+                        resp.on_hover_text("Đã tải xuống");
+                    }
+                    TrackDownloadStatus::Queued | TrackDownloadStatus::Downloading { .. } => {
+                        let progress = match bar_dl_status {
+                            TrackDownloadStatus::Downloading { progress } => progress,
+                            _ => 0.0,
+                        };
+                        let pct = (progress * 100.0).round() as u32;
+                        let (slot, _) = ui.allocate_exact_size(vec2(44.0, 34.0), Sense::hover());
+                        let rect = Rect::from_center_size(slot.center(), vec2(44.0, 20.0));
+                        let resp = ui.interact(rect, Id::new(("player_bar_dl_pill", track.id)), Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        paint_progress_pill(ui.painter(), rect, pct, theme);
+                        if resp.clicked() {
+                            actions.cancel_download = Some(track.id);
+                        }
+                        resp.on_hover_text(format!("Đang tải xuống ({pct}%) · bấm để hủy"));
+                    }
                 }
 
                 let menu_id = Id::new(BAR_MENU_MEMORY_KEY);

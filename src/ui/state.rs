@@ -634,9 +634,17 @@ pub struct ToastState {
     pub message: Option<String>,
     pub undo: Option<ToastUndoAction>,
     pub expires_at: Option<Instant>,
+    /// Active download shown in the toast: (track_id, 0..=1). Keeps the toast visible.
+    pub download: Option<(u64, f32)>,
 }
 
 impl ToastState {
+    pub fn show_download(&mut self, track_id: u64, title: &str, progress: f32, now: Instant) {
+        let p = progress.clamp(0.0, 1.0);
+        self.show(format!("Đang tải {}% · {title}", (p * 100.0).round() as u32), None, now);
+        self.download = Some((track_id, p));
+    }
+
     pub fn show(
         &mut self,
         message: impl Into<String>,
@@ -645,6 +653,7 @@ impl ToastState {
     ) {
         self.message = Some(message.into());
         self.undo = undo;
+        self.download = None;
         self.expires_at = Some(now + TOAST_DURATION);
     }
 
@@ -652,10 +661,11 @@ impl ToastState {
         self.message = None;
         self.undo = None;
         self.expires_at = None;
+        self.download = None;
     }
 
     pub fn is_visible(&self, now: Instant) -> bool {
-        self.message.is_some() && self.expires_at.is_some_and(|exp| exp > now)
+        self.message.is_some() && (self.download.is_some() || self.expires_at.is_some_and(|exp| exp > now))
     }
 
     pub fn remaining(&self, now: Instant) -> Option<Duration> {

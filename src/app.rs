@@ -645,13 +645,35 @@ impl BongApp {
                     );
                 }
                 DownloadEvent::Queued { track } => {
-                    self.shell.classic_mut().toast.show(
-                        format!("Đang tải: {}", track.title),
-                        None,
+                    self.shell.classic_mut().toast.show_download(
+                        track.id,
+                        &track.title,
+                        0.0,
                         Instant::now(),
                     );
                 }
-                DownloadEvent::Progress { .. } | DownloadEvent::Cancelled { .. } => {}
+                DownloadEvent::Progress {
+                    track_id, progress, ..
+                } => {
+                    let toast = &mut self.shell.classic_mut().toast;
+                    if toast.download.is_some_and(|(id, _)| id == *track_id) {
+                        let job = self.downloads_ui.active.iter().find(|j| j.track.id == *track_id);
+                        if let Some(job) = job {
+                            toast.show_download(
+                                *track_id,
+                                &job.track.title,
+                                *progress,
+                                Instant::now(),
+                            );
+                        }
+                    }
+                }
+                DownloadEvent::Cancelled { track_id } => {
+                    let toast = &mut self.shell.classic_mut().toast;
+                    if toast.download.is_some_and(|(id, _)| id == *track_id) {
+                        toast.clear();
+                    }
+                }
             }
             self.downloads_ui.apply_event(&ev);
         }

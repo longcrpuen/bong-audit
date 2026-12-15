@@ -1,8 +1,8 @@
 use std::time::Instant;
 
 use egui::{
-    Align, Align2, CornerRadius, CursorIcon, Frame, Layout, Order, Sense, Stroke, UiBuilder, Vec2,
-    pos2, vec2,
+    Align, Align2, CornerRadius, CursorIcon, Frame, Layout, Order, Rect, Sense, Stroke, UiBuilder,
+    Vec2, pos2, vec2,
 };
 
 use crate::ui::classic::icons;
@@ -28,6 +28,7 @@ pub fn render_toast(
         return None;
     };
     let has_undo = toast.undo.is_some();
+    let download = toast.download;
     let mut triggered_undo: Option<ToastUndoAction> = None;
     let mut dismiss = false;
 
@@ -113,6 +114,19 @@ pub fn render_toast(
                 toast_painter.rect_filled(rect, rounding, theme.menu_fill());
             }
 
+            if let Some((_, p)) = download {
+                let bar = Rect::from_min_size(
+                    pos2(rect.left() + 14.0, rect.bottom() - 4.0),
+                    vec2(rect.width() - 28.0, 2.5),
+                );
+                toast_painter.rect_filled(bar, CornerRadius::same(1), unorm_ink(theme.is_light, 0.12));
+                toast_painter.rect_filled(
+                    Rect::from_min_size(bar.min, vec2(bar.width() * p, bar.height())),
+                    CornerRadius::same(1),
+                    theme.primary,
+                );
+            }
+
             let content_rect = rect.shrink2(vec2(pad_x, pad_y));
             ui.scope_builder(
                 UiBuilder::new()
@@ -194,6 +208,19 @@ mod tests {
     use crate::ui::classic::theme::ThemePreset;
     use crate::ui::fonts::configure_vietnamese_fonts;
     use crate::ui::state::TOAST_DURATION;
+
+    #[test]
+    fn download_toast_stays_visible_until_replaced() {
+        let now = Instant::now();
+        let later = now + TOAST_DURATION * 3;
+        let mut toast = ToastState::default();
+        toast.show_download(7, "Song", 0.42, now);
+        assert_eq!(toast.message.as_deref(), Some("Đang tải 42% · Song"));
+        assert!(toast.is_visible(later));
+        toast.show("Đã tải xong: Song", None, now);
+        assert!(toast.download.is_none());
+        assert!(!toast.is_visible(later));
+    }
 
     #[test]
     fn toast_state_show_remaining_and_center_width_cap() {
