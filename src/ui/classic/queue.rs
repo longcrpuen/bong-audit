@@ -746,6 +746,9 @@ pub(crate) fn apply_queue_row_outcome(
     current: Option<usize>,
     actions: &mut ViewsActions,
 ) {
+    if outcome.artist_clicked {
+        actions.open_artist_by_name = Some((track.artist.clone(), track.permalink_url.clone()));
+    }
     if outcome.like_clicked {
         actions.toggle_like = Some(track.clone());
     }
@@ -772,6 +775,7 @@ fn child_no_advance(ui: &mut Ui, builder: UiBuilder, f: impl FnOnce(&mut Ui)) {
 
 pub(crate) struct QueueRowOutcome {
     pub row_clicked: bool,
+    pub artist_clicked: bool,
     pub remove_clicked: bool,
     pub like_clicked: bool,
     pub play_next_clicked: bool,
@@ -803,6 +807,7 @@ pub(crate) fn render_queue_track_row(
     if !ui.is_rect_visible(row_rect) {
         return QueueRowOutcome {
             row_clicked: false,
+            artist_clicked: false,
             remove_clicked: false,
             like_clicked: false,
             play_next_clicked: false,
@@ -917,28 +922,58 @@ pub(crate) fn render_queue_track_row(
     ui.painter()
         .galley(pos2(text_x, cy - 18.0), title_galley, title_color);
 
-    let artist_color = theme.on_surface_variant;
-    let mut artist_job = egui::text::LayoutJob::simple_singleline(
-        track.artist.clone(),
-        theme.body_font(13.0),
-        artist_color,
-    );
-    artist_job.wrap = egui::text::TextWrapping {
-        max_width: text_w,
-        max_rows: 1,
-        break_anywhere: true,
-        overflow_character: Some('…'),
-    };
-    let artist_galley = ui.painter().layout_job(artist_job);
-    ui.painter()
-        .galley(pos2(text_x, cy + 2.0), artist_galley, artist_color);
-
+    let mut artist_clicked = false;
     let mut remove_clicked = false;
     let mut like_clicked = false;
     let mut play_next_clicked = false;
     let mut enqueue_clicked = false;
     let mut copy_url_clicked = false;
     let mut secondary_interacted = false;
+
+    if !track.artist.trim().is_empty() {
+        let mut artist_job = egui::text::LayoutJob::simple_singleline(
+            track.artist.clone(),
+            theme.body_font(13.0),
+            theme.on_surface_variant,
+        );
+        artist_job.wrap = egui::text::TextWrapping {
+            max_width: text_w,
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        let artist_galley = ui.painter().layout_job(artist_job);
+        let artist_sz = vec2(
+            artist_galley.size().x.min(text_w).max(1.0),
+            artist_galley.size().y.max(15.0),
+        );
+        let artist_rect = Rect::from_min_size(pos2(text_x, cy + 2.0), artist_sz);
+        let artist_resp = ui.interact(artist_rect, row_id.with("artist"), Sense::click());
+        let artist_hovered = !is_pointer_dragging(ui) && ui.rect_contains_pointer(artist_rect);
+        if artist_hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let artist_color = if artist_hovered {
+            theme.on_surface
+        } else {
+            theme.on_surface_variant
+        };
+        ui.painter()
+            .galley(pos2(text_x, cy + 2.0), artist_galley, artist_color);
+        if artist_hovered {
+            let ul_y = (artist_rect.bottom() - 1.0).min(cy + 16.0);
+            ui.painter().line_segment(
+                [pos2(artist_rect.left(), ul_y), pos2(artist_rect.right(), ul_y)],
+                Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.75)),
+            );
+        }
+        if artist_resp.clicked() {
+            artist_clicked = true;
+            secondary_interacted = true;
+        } else if artist_hovered || artist_resp.is_pointer_button_down_on() {
+            secondary_interacted = true;
+        }
+    }
     child_no_advance(
         ui,
         UiBuilder::new()
@@ -1019,6 +1054,7 @@ pub(crate) fn render_queue_track_row(
 
     QueueRowOutcome {
         row_clicked: !secondary_interacted && row_resp.clicked(),
+        artist_clicked,
         remove_clicked,
         like_clicked,
         play_next_clicked,
@@ -1930,5 +1966,106 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn queue_row_artist_click_triggers_artist_navigation_without_playing_row() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let theme = BongTheme::from_appearance(
+            &AppearanceConfig::default(),
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let track = Track {
+            id: 77,
+            title: "Queue Song".into(),
+            artist: "Queue Artist".into(),
+            duration_ms: 195_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: "https://soundcloud.com/queue-artist/queue-song".into(),
+            transcodings: Vec::new(),
+        };
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0));
+
+        let mut run_row = |time: f64, events: Vec<egui::Event>| {
+            let mut outcome = None;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        outcome = Some(render_queue_track_row(
+                            ui,
+                            &theme,
+                            &mut artwork,
+                            ("test_q_row", track.id),
+                            &track,
+                            360.0,
+                            false,
+                            false,
+                            false,
+                            true,
+                        ));
+                    });
+                },
+            );
+            (out, outcome.expect("outcome"))
+        };
+
+        let (settled, _) = run_row(0.0, Vec::new());
+        let artist_pt = settled
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Queue Artist" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("Queue Artist text");
+
+        let _ = run_row(
+            0.1,
+            vec![
+                egui::Event::PointerMoved(artist_pt),
+                egui::Event::PointerButton {
+                    pos: artist_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let (_, click_out) = run_row(
+            0.12,
+            vec![egui::Event::PointerButton {
+                pos: artist_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(click_out.artist_clicked);
+        assert!(!click_out.row_clicked);
+
+        let mut actions = ViewsActions::default();
+        apply_queue_row_outcome(click_out, &track, 0, None, &mut actions);
+        assert_eq!(
+            actions.open_artist_by_name,
+            Some((track.artist.clone(), track.permalink_url.clone()))
+        );
+        assert!(actions.play_queue_index.is_none());
     }
 }

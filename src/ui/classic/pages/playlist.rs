@@ -324,6 +324,7 @@ mod tests {
             let page = PlaylistPageState {
                 playlist: PlaylistSummary {
                     id: 555,
+                    system_urn: None,
                     title: "Vietmix Nonstop Full 120 Tracks".into(),
                     creator: "DJ Bông".into(),
                     artwork_url: None,

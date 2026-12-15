@@ -97,7 +97,7 @@ pub fn square_card_size(ctx: &egui::Context, theme: &BongTheme) -> Vec2 {
     vec2(m.card_w, m.card_h)
 }
 
-fn collapse_line_breaks(s: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn collapse_line_breaks(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains(['\r', '\n']) {
         return std::borrow::Cow::Borrowed(s);
     }
@@ -675,9 +675,16 @@ pub fn clickable_artist_label_colored(
     let max_w = ui.available_width().max(24.0);
     let clean_artist = collapse_line_breaks(artist);
     let font_id = theme.body_font(font_size);
+    let line_h = ui
+        .fonts(|f| f.row_height(&font_id))
+        .max(font_size + 2.0)
+        .ceil();
+    if clean_artist.trim().is_empty() {
+        return ui.allocate_exact_size(vec2(0.0, line_h), Sense::empty()).1;
+    }
     let mut job = egui::text::LayoutJob::simple_singleline(
         clean_artist.into_owned(),
-        font_id.clone(),
+        font_id,
         rest_color,
     );
     job.wrap = egui::text::TextWrapping {
@@ -687,10 +694,6 @@ pub fn clickable_artist_label_colored(
         overflow_character: Some('…'),
     };
     let galley = ui.painter().layout_job(job);
-    let line_h = ui
-        .fonts(|f| f.row_height(&font_id))
-        .max(font_size + 2.0)
-        .ceil();
     let size = vec2(galley.size().x.min(max_w), line_h);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hovered = resp.hovered();
@@ -1290,47 +1293,49 @@ fn render_track_row_core(
     ui.painter()
         .galley(pos2(text_x, cy - 18.0), title_galley, title_color);
 
-    let mut artist_job = egui::text::LayoutJob::simple_singleline(
-        artist.to_owned(),
-        theme.body_font(13.0),
-        theme.on_surface_variant,
-    );
-    artist_job.wrap = egui::text::TextWrapping {
-        max_width: text_w,
-        max_rows: 1,
-        break_anywhere: true,
-        overflow_character: Some('…'),
-    };
-    let artist_galley = ui.painter().layout_job(artist_job);
-    let artist_sz = vec2(
-        artist_galley.size().x.min(text_w).max(1.0),
-        artist_galley.size().y.max(15.0),
-    );
-    let artist_rect = Rect::from_min_size(pos2(text_x, cy + 2.0), artist_sz);
-    let artist_resp = ui.interact(artist_rect, base_id.with("artist"), Sense::click());
-    let artist_hovered = !dragging && ui.rect_contains_pointer(artist_rect);
-    if artist_hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let artist_fg = if artist_hovered {
-        theme.on_surface
-    } else {
-        theme.on_surface_variant
-    };
-    ui.painter()
-        .galley(pos2(text_x, cy + 2.0), artist_galley, artist_fg);
-    if artist_hovered {
-        let ul_y = (artist_rect.bottom() - 1.0).min(cy + 16.0);
-        ui.painter().line_segment(
-            [pos2(artist_rect.left(), ul_y), pos2(artist_rect.right(), ul_y)],
-            Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.75)),
+    if !artist.trim().is_empty() {
+        let mut artist_job = egui::text::LayoutJob::simple_singleline(
+            artist.to_owned(),
+            theme.body_font(13.0),
+            theme.on_surface_variant,
         );
-    }
-    if artist_resp.clicked() {
-        artist_clicked = true;
-        secondary_interacted = true;
-    } else if artist_hovered || artist_resp.is_pointer_button_down_on() {
-        secondary_interacted = true;
+        artist_job.wrap = egui::text::TextWrapping {
+            max_width: text_w,
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        let artist_galley = ui.painter().layout_job(artist_job);
+        let artist_sz = vec2(
+            artist_galley.size().x.min(text_w).max(1.0),
+            artist_galley.size().y.max(15.0),
+        );
+        let artist_rect = Rect::from_min_size(pos2(text_x, cy + 2.0), artist_sz);
+        let artist_resp = ui.interact(artist_rect, base_id.with("artist"), Sense::click());
+        let artist_hovered = !dragging && ui.rect_contains_pointer(artist_rect);
+        if artist_hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let artist_fg = if artist_hovered {
+            theme.on_surface
+        } else {
+            theme.on_surface_variant
+        };
+        ui.painter()
+            .galley(pos2(text_x, cy + 2.0), artist_galley, artist_fg);
+        if artist_hovered {
+            let ul_y = (artist_rect.bottom() - 1.0).min(cy + 16.0);
+            ui.painter().line_segment(
+                [pos2(artist_rect.left(), ul_y), pos2(artist_rect.right(), ul_y)],
+                Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.75)),
+            );
+        }
+        if artist_resp.clicked() {
+            artist_clicked = true;
+            secondary_interacted = true;
+        } else if artist_hovered || artist_resp.is_pointer_button_down_on() {
+            secondary_interacted = true;
+        }
     }
 
     let (play_next_clicked, enqueue_clicked, copy_url_clicked) = {
@@ -1792,7 +1797,7 @@ pub fn render_square_track_card_ex(
             let (card_rect, card_resp) =
                 ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
             let menu_open = enable_context_menu && is_row_menu_open(ui.ctx(), menu_id);
-            let dragging_any = ui.ctx().dragged_id().is_some();
+            let dragging_any = is_pointer_dragging(ui);
             let pointer_in = (!dragging_any
                 && (card_resp.hovered() || ui.rect_contains_pointer(card_rect)))
                 || menu_open;
@@ -1965,6 +1970,7 @@ pub fn render_square_track_card_ex(
                     .circle_filled(btn_rect.center(), 13.0, unorm_black(0.55));
                 let mut menu_ui = ui.new_child(
                     UiBuilder::new()
+                        .id_salt(base_id.with("card_menu_slot"))
                         .max_rect(btn_rect)
                         .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
                 );
@@ -2023,6 +2029,7 @@ pub fn render_square_track_card_ex(
                 Rect::from_min_size(pos2(text_left, sub_y), vec2(text_w, m.artist_line_h));
             let mut artist_ui = ui.new_child(
                 UiBuilder::new()
+                    .id_salt(base_id.with("artist_slot"))
                     .max_rect(artist_rect)
                     .layout(Layout::left_to_right(Align::Min)),
             );
@@ -2421,7 +2428,8 @@ pub fn render_skeleton_unified_search(ui: &mut Ui, theme: &BongTheme) {
             .color(theme.on_surface),
     );
     ui.add_space(8.0);
-    render_skeleton_square_card_shelf(ui, theme, 142.0, 204.0, 128.0, 6);
+    let card_sz = square_card_size(ui.ctx(), theme);
+    render_skeleton_square_card_shelf(ui, theme, card_sz.x, card_sz.y, SQUARE_CARD_ART, 6);
 }
 
 #[allow(dead_code)]

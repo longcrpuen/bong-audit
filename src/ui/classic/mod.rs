@@ -696,6 +696,7 @@ impl ClassicShell {
                                     input.has_dismissable_error,
                                     reset_scroll,
                                     page_row_drag,
+                                    side_queue_open,
                                 ),
                                 NavDestination::Library => render_library_view_with_drag(
                                     ui,
@@ -892,7 +893,6 @@ fn merge_views_actions(a: ViewsActions, b: ViewsActions, c: ViewsActions) -> Vie
             .or(b.play_history_entry)
             .or(a.play_history_entry),
         refresh_history: a.refresh_history || b.refresh_history || c.refresh_history,
-        refresh_home_feed: a.refresh_home_feed || b.refresh_home_feed || c.refresh_home_feed,
         switch_library_subtab: c
             .switch_library_subtab
             .or(b.switch_library_subtab)

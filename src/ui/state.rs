@@ -500,7 +500,6 @@ pub struct ViewsActions {
     pub clear_cache: bool,
     pub play_history_entry: Option<PlayHistoryEntry>,
     pub refresh_history: bool,
-    pub refresh_home_feed: bool,
     pub switch_library_subtab: Option<LibrarySubTab>,
     pub select_explore_vibe: Option<&'static str>,
     pub select_explore_kind: Option<ChartKind>,

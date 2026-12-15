@@ -813,7 +813,7 @@ impl BongApp {
                     }
                 }
             };
-            let mixed_fut = sc.fetch_mixed_selections(8, &cancel);
+            let mixed_fut = sc.fetch_mixed_selections(12, &cancel);
             let artists_fut = async {
                 let fetched: Vec<_> = fut_stream::iter(artist_seeds)
                     .map(|(name, url)| {
@@ -952,7 +952,7 @@ impl BongApp {
         self.explore_cancel = Some(cancel.clone());
 
         self.rt.spawn(async move {
-            let outcome = match sc.fetch_charts(kind, genre, 25, &cancel).await {
+            let outcome = match sc.fetch_charts(kind, genre, 50, &cancel).await {
                 Ok(page) => SearchOutcome::ExploreChartLoaded {
                     gen_id,
                     kind,
@@ -1588,6 +1588,7 @@ impl BongApp {
                         let top_track = tracks.first().cloned();
                         let playlists = vec![PlaylistSummary {
                             id,
+                            system_urn: None,
                             title: title.clone(),
                             creator: creator.clone(),
                             artwork_url: top_track.as_ref().and_then(|t| t.artwork_url.clone()),
@@ -1891,6 +1892,7 @@ impl BongApp {
         self.playlist_req_gen = self.playlist_req_gen.wrapping_add(1);
         let gen_id = self.playlist_req_gen;
         let playlist_id = playlist.id;
+        let system_urn = playlist.system_urn.clone();
         let total_expected = playlist.track_count as usize;
 
         self.playlist_page = Some(PlaylistPageState {
@@ -1912,7 +1914,12 @@ impl BongApp {
         let repaint_ctx = ctx.clone();
 
         self.rt.spawn(async move {
-            let raw = match sc.fetch_playlist_raw(playlist_id, &cancel).await {
+            let raw_res = if let Some(ref urn) = system_urn {
+                sc.fetch_system_playlist_raw(urn, &cancel).await
+            } else {
+                sc.fetch_playlist_raw(playlist_id, &cancel).await
+            };
+            let raw = match raw_res {
                 Ok(raw) => raw,
                 Err(ScError::Cancelled) => return,
                 Err(err) => {
@@ -3244,12 +3251,6 @@ impl BongApp {
         if actions.refresh_history {
             self.refresh_history(ctx);
         }
-        if actions.refresh_home_feed {
-            self.refresh_history(ctx);
-            self.refresh_liked(ctx);
-            self.maybe_start_home_feed(ctx, true);
-            ctx.request_repaint();
-        }
         if let Some(sub) = actions.switch_library_subtab {
             {
                 let classic = self.shell.classic_mut();
@@ -4241,6 +4242,12 @@ fn extract_sc_user_profile_url(permalink_url: &str) -> Option<String> {
         return None;
     }
     let user_slug = parsed.path_segments()?.find(|s| !s.is_empty())?;
+    if matches!(
+        user_slug.to_ascii_lowercase().as_str(),
+        "discover" | "charts" | "stream" | "search" | "sets" | "stations" | "you" | "upload" | "pages" | "terms-of-use"
+    ) {
+        return None;
+    }
     Some(format!("https://soundcloud.com/{user_slug}"))
 }
 
@@ -6087,5 +6094,43 @@ mod tests {
             }),
             Some(Duration::from_millis(33))
         );
+    }
+
+    #[test]
+    fn top_bar_reload_on_home_bypasses_ttl_cache_and_bumps_request_gen() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        let ctx = egui::Context::default();
+        app.shell.classic_mut().nav = NavDestination::Home;
+        app.home_feed.last_fetched_at = Some(Instant::now());
+        app.home_feed_auto_started = true;
+        let gen_before = app.home_feed.request_gen;
+
+        // Non-forced call respects 5-minute TTL cache.
+        app.maybe_start_home_feed(&ctx, false);
+        assert_eq!(app.home_feed.request_gen, gen_before);
+
+        // Top Bar reload (`reload_page`) on Home bypasses TTL cache and forces a new fetch.
+        let state = app.engine.snapshot();
+        app.apply_views_actions(
+            &ctx,
+            &state,
+            ViewsActions {
+                reload_page: true,
+                ..Default::default()
+            },
+        );
+        assert!(app.home_feed.is_loading);
+        assert_eq!(app.home_feed.request_gen, gen_before.wrapping_add(1));
+        if let Some(cancel) = app.home_feed_cancel.take() {
+            cancel.cancel();
+        }
     }
 }

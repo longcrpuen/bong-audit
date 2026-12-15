@@ -17,7 +17,9 @@ use egui::{
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
-    SmoothShelf, concentric_outer, format_compact_count, paint_artwork_thumb_at, paint_avatar,
+    SQUARE_CARD_ARTIST_FONT_PX, SQUARE_CARD_TITLE_FONT_PX, SmoothShelf, clickable_artist_label,
+    clickable_artist_label_colored, collapse_line_breaks, concentric_outer, format_compact_count,
+    is_pointer_dragging, paint_artwork_thumb_at, paint_avatar, square_card_metrics,
 };
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink};
 
@@ -93,23 +95,30 @@ pub fn render_load_more_button(
     clicked
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlaylistCardOutcome {
+    pub clicked: bool,
+    pub artist_clicked: bool,
+}
+
 pub fn render_playlist_card(
     ui: &mut egui::Ui,
     theme: &BongTheme,
     artwork: &mut ArtworkCache,
     id_salt: impl Hash,
     pl: &PlaylistSummary,
-) -> bool {
-    let card_w = 142.0_f32;
-    let card_h = 212.0_f32;
+) -> PlaylistCardOutcome {
+    let m = square_card_metrics(ui.ctx(), theme);
+    let card_w = m.card_w;
+    let card_h = m.card_h;
     let expected = Rect::from_min_size(ui.cursor().min, vec2(card_w, card_h));
     if !ui.is_rect_visible(expected) {
         ui.allocate_space(vec2(card_w, card_h));
-        return false;
+        return PlaylistCardOutcome::default();
     }
 
     let base_id = ui.make_persistent_id(id_salt);
-    let mut clicked = false;
+    let mut out = PlaylistCardOutcome::default();
     ui.allocate_ui_with_layout(
         vec2(card_w, card_h),
         Layout::top_down(Align::Min),
@@ -118,7 +127,9 @@ pub fn render_playlist_card(
             ui.set_max_size(vec2(card_w, card_h));
             let (card_rect, card_resp) =
                 ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
-            let pointer_in = card_resp.hovered() || ui.rect_contains_pointer(card_rect);
+            let dragging_any = is_pointer_dragging(ui);
+            let pointer_in =
+                !dragging_any && (card_resp.hovered() || ui.rect_contains_pointer(card_rect));
             if pointer_in {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
@@ -129,122 +140,169 @@ pub fn render_playlist_card(
                 theme.scaled_anim_secs(0.15),
             );
             let card_look = theme.classic.card_look;
-            let art_corner = CornerRadius::same(theme.classic.cover_radius.min(16));
-            if h > 0.004 && card_look.hover_bg_alpha > 0.001 {
+            let art_corner = CornerRadius::same(theme.classic.cover_radius.min(24));
+            let card_corner = CornerRadius::same(concentric_outer(art_corner.nw, m.pad_x));
+            if theme.classic.card_fill > 0.0 {
+                let a = (theme.classic.card_fill + card_look.hover_bg_alpha * 0.5 * h)
+                    .clamp(0.0, 0.25);
+                ui.painter()
+                    .rect_filled(card_rect, card_corner, unorm_ink(theme.is_light, a));
+            } else if h > 0.004 && card_look.hover_bg_alpha > 0.001 {
                 ui.painter().rect_filled(
                     card_rect,
-                    CornerRadius::same(concentric_outer(art_corner.nw, 6.0)),
+                    card_corner,
                     unorm_ink(theme.is_light, card_look.hover_bg_alpha * h),
                 );
             }
+            if theme.classic.card_stroke > 0.0 {
+                ui.painter().rect_stroke(
+                    card_rect,
+                    card_corner,
+                    Stroke::new(1.0_f32, unorm_ink(theme.is_light, theme.classic.card_stroke)),
+                    StrokeKind::Inside,
+                );
+            }
 
-            let inner = card_rect.shrink2(vec2(7.0, 6.0));
+            let art_slot = Rect::from_min_size(
+                card_rect.min + vec2(m.pad_x, m.pad_top),
+                vec2(m.img_size, m.img_size),
+            );
+            let scale_grow = (card_look.hover_scale - 1.0).max(0.0) * h;
+            let art_rect = if scale_grow > 0.0005 {
+                art_slot.expand(art_slot.width() * scale_grow * 0.5)
+            } else {
+                art_slot
+            };
+            if card_look.shadow_rest || h > 0.004 {
+                if let Some([dy, blur, alpha]) = card_look.hover_shadow {
+                    let k = if card_look.shadow_rest { 1.0 } else { h };
+                    ui.painter().add(
+                        egui::epaint::Shadow {
+                            offset: [0, (dy * k).round() as i8],
+                            blur: (blur * k).round().min(255.0) as u8,
+                            spread: 0,
+                            color: unorm_black(alpha * k),
+                        }
+                        .as_shape(art_rect, art_corner),
+                    );
+                }
+            }
+            let z = (card_look.image_zoom * 0.5 * h).clamp(0.0, 0.25);
+            let uv = Rect::from_min_max(pos2(z, z), pos2(1.0 - z, 1.0 - z));
+            paint_artwork_thumb_at(
+                ui,
+                artwork,
+                pl.artwork_url.as_deref(),
+                pl.title.chars().next(),
+                art_rect,
+                art_corner,
+                theme,
+                uv,
+            );
+            if h > 0.004 {
+                ui.painter().rect_filled(
+                    art_rect,
+                    art_corner,
+                    unorm_black(card_look.image_dim * h),
+                );
+            }
+            if card_look.image_outline > 0.001 {
+                ui.painter().rect_stroke(
+                    art_rect,
+                    art_corner,
+                    Stroke::new(1.0_f32, unorm_ink(theme.is_light, card_look.image_outline)),
+                    StrokeKind::Inside,
+                );
+            }
+
+            let text_left = art_slot.left();
+            let text_w = m.img_size;
+            let clean_title = collapse_line_breaks(&pl.title).into_owned();
+            let title_font = theme.semibold(SQUARE_CARD_TITLE_FONT_PX);
+            let make_title_job = |break_anywhere: bool| {
+                let mut job = egui::text::LayoutJob::simple(
+                    clean_title.clone(),
+                    title_font.clone(),
+                    theme.on_surface,
+                    text_w,
+                );
+                job.wrap = egui::text::TextWrapping {
+                    max_width: text_w,
+                    max_rows: 2,
+                    break_anywhere,
+                    overflow_character: Some('…'),
+                };
+                job
+            };
+            let mut title_galley = ui.painter().layout_job(make_title_job(false));
+            if title_galley.size().x > text_w + 0.5 {
+                title_galley = ui.painter().layout_job(make_title_job(true));
+            }
+            let title_h = title_galley.size().y.min(2.0 * m.title_line_h);
+            let title_pos = pos2(text_left, art_slot.bottom() + m.title_gap);
+            ui.painter().galley(title_pos, title_galley, theme.on_surface);
+
+            let sub_y = title_pos.y + title_h + m.artist_gap;
+            let sub_rect =
+                Rect::from_min_size(pos2(text_left, sub_y), vec2(text_w, m.artist_line_h));
+            let mut secondary_interacted = false;
             ui.scope_builder(
                 UiBuilder::new()
-                    .max_rect(inner)
-                    .layout(Layout::top_down(Align::Min)),
+                    .id_salt(base_id.with("sub_slot"))
+                    .max_rect(sub_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
                 |ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    let (art_slot, _) = ui.allocate_exact_size(vec2(128.0, 128.0), Sense::empty());
-                    let scale_grow = (card_look.hover_scale - 1.0).max(0.0) * h;
-                    let art_rect = if scale_grow > 0.0005 {
-                        art_slot.expand(art_slot.width() * scale_grow * 0.5)
-                    } else {
-                        art_slot
-                    };
-                    if card_look.shadow_rest || h > 0.004 {
-                        if let Some([dy, blur, alpha]) = card_look.hover_shadow {
-                            let k = if card_look.shadow_rest { 1.0 } else { h };
-                            ui.painter().add(
-                                egui::epaint::Shadow {
-                                    offset: [0, (dy * k).round() as i8],
-                                    blur: (blur * k).round().min(255.0) as u8,
-                                    spread: 0,
-                                    color: unorm_black(alpha * k),
-                                }
-                                .as_shape(art_rect, art_corner),
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let kind = if pl.is_album { "Album" } else { "Playlist" };
+                    Frame::new()
+                        .fill(theme.secondary_container)
+                        .corner_radius(CornerRadius::same(6))
+                        .stroke(Stroke::NONE)
+                        .inner_margin(Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(kind)
+                                        .font(theme.ui_font(10.0))
+                                        .color(theme.on_secondary_container),
+                                )
+                                .selectable(false),
                             );
+                        });
+                    if !pl.creator.trim().is_empty() {
+                        let artist_resp = clickable_artist_label_colored(
+                            ui,
+                            theme,
+                            &pl.creator,
+                            SQUARE_CARD_ARTIST_FONT_PX,
+                            theme.card_subtitle_color(),
+                        );
+                        if artist_resp.clicked() {
+                            out.artist_clicked = true;
+                            secondary_interacted = true;
+                        } else if artist_resp.hovered() || artist_resp.is_pointer_button_down_on() {
+                            secondary_interacted = true;
                         }
-                    }
-                    let z = (card_look.image_zoom * 0.5 * h).clamp(0.0, 0.25);
-                    let uv = Rect::from_min_max(pos2(z, z), pos2(1.0 - z, 1.0 - z));
-                    paint_artwork_thumb_at(
-                        ui,
-                        artwork,
-                        pl.artwork_url.as_deref(),
-                        pl.title.chars().next(),
-                        art_rect,
-                        art_corner,
-                        theme,
-                        uv,
-                    );
-                    if h > 0.004 && card_look.image_outline > 0.001 {
-                        ui.painter().rect_stroke(
-                            art_rect,
-                            art_corner,
-                            Stroke::new(1.0_f32, unorm_ink(theme.is_light, card_look.image_outline * h)),
-                            StrokeKind::Inside,
-                        );
-                    }
-                    if h > 0.004 {
-                        ui.painter().rect_filled(
-                            art_rect,
-                            art_corner,
-                            unorm_black(card_look.image_dim * h),
-                        );
-                    }
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&pl.title)
-                                .font(theme.semibold(13.0))
-                                .color(theme.on_surface),
-                        )
-                        .truncate()
-                        .selectable(false),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        let kind = if pl.is_album { "Album" } else { "Playlist" };
-                        Frame::new()
-                            .fill(theme.secondary_container)
-                            .corner_radius(CornerRadius::same(6))
-                            .stroke(Stroke::NONE)
-                            .inner_margin(Margin::symmetric(5, 1))
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(kind)
-                                            .font(theme.ui_font(10.0))
-                                            .color(theme.on_secondary_container),
-                                    )
-                                    .selectable(false),
-                                );
-                            });
-                        let sub = if pl.creator.is_empty() {
-                            format!("{} bài", pl.track_count)
-                        } else {
-                            pl.creator.clone()
-                        };
+                    } else {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(sub)
-                                    .font(theme.body_font(11.0))
+                                RichText::new(format!("{} bài", pl.track_count))
+                                    .font(theme.body_font(SQUARE_CARD_ARTIST_FONT_PX))
                                     .color(theme.card_subtitle_color()),
                             )
                             .truncate()
                             .selectable(false),
                         );
-                    });
+                    }
                 },
             );
 
-            if card_resp.clicked() {
-                clicked = true;
+            if !secondary_interacted && card_resp.clicked() {
+                out.clicked = true;
             }
         },
     );
-    clicked
+    out
 }
 
 pub fn render_playlist_row(
@@ -253,13 +311,13 @@ pub fn render_playlist_row(
     artwork: &mut ArtworkCache,
     id_salt: impl Hash,
     pl: &PlaylistSummary,
-) -> bool {
+) -> PlaylistCardOutcome {
     let row_w = ui.available_width().max(180.0);
     let row_h = theme.classic.row_look.height;
     let base_id = ui.make_persistent_id(id_salt);
     let (row_rect, row_resp) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::click());
     if !ui.is_rect_visible(row_rect) {
-        return false;
+        return PlaylistCardOutcome::default();
     }
     let pointer_in = ui.rect_contains_pointer(row_rect);
     if pointer_in {
@@ -307,8 +365,11 @@ pub fn render_playlist_row(
         pos2(text_right, row_rect.bottom() - 8.0),
     );
 
+    let mut out = PlaylistCardOutcome::default();
+    let mut secondary_interacted = false;
     ui.scope_builder(
         UiBuilder::new()
+            .id_salt(base_id.with("text_slot"))
             .max_rect(text_rect)
             .layout(Layout::top_down(Align::Min)),
         |ui| {
@@ -333,16 +394,22 @@ pub fn render_playlist_row(
                     )
                     .selectable(false),
                 );
-                if !pl.creator.is_empty() {
+                if !pl.creator.trim().is_empty() {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!("• {}", pl.creator))
+                            RichText::new("•")
                                 .font(theme.body_font(12.5))
                                 .color(theme.on_surface_variant),
                         )
-                        .truncate()
                         .selectable(false),
                     );
+                    let artist_resp = clickable_artist_label(ui, theme, &pl.creator, 12.5);
+                    if artist_resp.clicked() {
+                        out.artist_clicked = true;
+                        secondary_interacted = true;
+                    } else if artist_resp.hovered() || artist_resp.is_pointer_button_down_on() {
+                        secondary_interacted = true;
+                    }
                 }
             });
         },
@@ -368,7 +435,8 @@ pub fn render_playlist_row(
         },
     );
 
-    row_resp.clicked()
+    out.clicked = !secondary_interacted && row_resp.clicked();
+    out
 }
 
 pub fn render_artist_row(

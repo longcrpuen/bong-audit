@@ -272,13 +272,17 @@ pub fn render_artist_view_with_drag(
                                 ui.allocate_space(vec2(ui.available_width().max(1.0), top_h));
                             }
                             for pl in list.items.iter().take(last).skip(first) {
-                                if render_playlist_row(
+                                let pl_out = render_playlist_row(
                                     ui,
                                     theme,
                                     artwork,
                                     ("artist_pl_row", artist.id, pl.id),
                                     pl,
-                                ) {
+                                );
+                                if pl_out.artist_clicked {
+                                    actions.open_artist_by_name =
+                                        Some((pl.creator.clone(), pl.permalink_url.clone()));
+                                } else if pl_out.clicked {
                                     actions.open_playlist_detail = Some(pl.clone());
                                 }
                             }
@@ -407,6 +411,7 @@ mod tests {
                 playlists: PagedListState {
                     items: vec![PlaylistSummary {
                         id: 88,
+                        system_urn: None,
                         title: "Show Của Đen".into(),
                         creator: "Đen Vâu".into(),
                         artwork_url: None,

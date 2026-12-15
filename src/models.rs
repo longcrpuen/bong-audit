@@ -67,12 +67,25 @@ pub struct ArtistSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaylistSummary {
     pub id: u64,
+    #[serde(default)]
+    pub system_urn: Option<String>,
     pub title: String,
     pub creator: String,
     pub artwork_url: Option<String>,
     pub permalink_url: String,
     pub track_count: u64,
     pub is_album: bool,
+}
+
+/// Maps a SoundCloud system-playlist URN string to a deterministic non-zero `u64`
+/// with bit 63 set so URN playlists never collide with numeric SoundCloud IDs.
+pub fn stable_urn_id(urn: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in urn.trim().as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash | (1_u64 << 63)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

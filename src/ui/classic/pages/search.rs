@@ -20,12 +20,15 @@ use crate::ui::classic::pages::{
 use crate::ui::classic::preset::CardPlayStyle;
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT};
 use crate::ui::classic::widgets::{
-    SmoothShelf, TRACK_ROW_GAP, apply_track_row_outcome, clickable_artist_label, concentric_outer,
-    current_bar_color, empty_box, format_compact_count, paint_artwork_thumb_at, paint_avatar,
-    paint_current_row_left_bar, paint_row_thumb_overlay, render_error_banner, render_shelf_header,
-    render_skeleton_track_rows, render_skeleton_unified_search, render_track_context_menu_button,
+    SQUARE_CARD_ARTIST_FONT_PX, SQUARE_CARD_GAP, SQUARE_CARD_TITLE_FONT_PX, SmoothShelf,
+    TRACK_ROW_GAP, apply_track_row_outcome, clickable_artist_label, concentric_outer,
+    current_bar_color, empty_box, format_compact_count, is_pointer_dragging,
+    paint_artwork_thumb_at, paint_avatar, paint_current_row_left_bar, paint_row_thumb_overlay,
+    render_error_banner, render_shelf_header, render_skeleton_track_rows,
+    render_skeleton_unified_search, render_track_context_menu_button,
     render_track_rows_slice_draggable, row_hover_t, row_pill_fill_for_theme_with_look,
-    scaled_row_rect, show_vertical_scroll, visible_rows_range,
+    scaled_row_rect, show_vertical_scroll, square_card_metrics, square_card_size,
+    visible_rows_range,
 };
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink};
 use crate::ui::row_drag::{self, RowDrag};
@@ -61,6 +64,7 @@ pub fn render_search_view(
         has_dismissable_error,
         reset_scroll,
         None,
+        false,
     )
 }
 
@@ -78,6 +82,7 @@ pub fn render_search_view_with_drag(
     has_dismissable_error: bool,
     reset_scroll: bool,
     mut row_drag: Option<&mut Option<RowDrag>>,
+    queue_drawer_open: bool,
 ) -> (ViewsActions, f32, Id) {
     let mut actions = ViewsActions::default();
     let results = &search_state.results;
@@ -271,6 +276,7 @@ pub fn render_search_view_with_drag(
                                 &results.artists,
                                 artwork,
                                 reset_scroll,
+                                queue_drawer_open,
                                 &mut actions,
                             );
                             ui.add_space(18.0);
@@ -285,22 +291,35 @@ pub fn render_search_view_with_drag(
                                 true,
                             );
                             ui.add_space(8.0);
+                            let card_sz = square_card_size(ui.ctx(), theme);
                             SmoothShelf::new("search_playlists_shelf", theme)
-                                .card_stride(142.0 + 12.0)
+                                .card_stride(card_sz.x + SQUARE_CARD_GAP)
                                 .reset(reset_scroll)
+                                .drag_scroll(!queue_drawer_open)
                                 .show(ui, |ui| {
                                     let since = arrive::group(ui, "search_playlists_shelf_items");
                                     ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 12.0;
+                                        ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                                         for (idx, pl) in results.playlists.iter().enumerate() {
+                                            let card_rect = Rect::from_min_size(ui.cursor().min, card_sz);
+                                            if !ui.is_rect_visible(card_rect) {
+                                                ui.allocate_space(card_sz);
+                                                continue;
+                                            }
                                             arrive::item(ui, since, idx, arrive::RISE, |ui| {
-                                                if render_playlist_card(
+                                                let pl_out = render_playlist_card(
                                                     ui,
                                                     theme,
                                                     artwork,
                                                     ("search_pl_card", pl.id),
                                                     pl,
-                                                ) {
+                                                );
+                                                if pl_out.artist_clicked {
+                                                    actions.open_artist_by_name = Some((
+                                                        pl.creator.clone(),
+                                                        pl.permalink_url.clone(),
+                                                    ));
+                                                } else if pl_out.clicked {
                                                     actions.open_playlist_detail = Some(pl.clone());
                                                 }
                                             });
@@ -371,13 +390,17 @@ pub fn render_search_view_with_drag(
                                 ui.allocate_space(vec2(ui.available_width().max(1.0), top_h));
                             }
                             for pl in results.playlists.iter().take(last).skip(first) {
-                                if render_playlist_row(
+                                let pl_out = render_playlist_row(
                                     ui,
                                     theme,
                                     artwork,
                                     ("search_pl_row", pl.id),
                                     pl,
-                                ) {
+                                );
+                                if pl_out.artist_clicked {
+                                    actions.open_artist_by_name =
+                                        Some((pl.creator.clone(), pl.permalink_url.clone()));
+                                } else if pl_out.clicked {
                                     actions.open_playlist_detail = Some(pl.clone());
                                 }
                             }
@@ -611,25 +634,36 @@ fn render_top_result_section(
                 .selectable(false),
             );
             ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let artist_resp = clickable_artist_label(ui, theme, &top.artist, 12.5);
-                if artist_resp.clicked() {
-                    actions.open_artist_by_name =
-                        Some((top.artist.clone(), top.permalink_url.clone()));
-                    secondary_interacted = true;
-                } else if artist_resp.hovered() || artist_resp.is_pointer_button_down_on() {
-                    secondary_interacted = true;
-                }
+            if !top.artist.trim().is_empty() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let artist_resp = clickable_artist_label(ui, theme, &top.artist, 12.5);
+                    if artist_resp.clicked() {
+                        actions.open_artist_by_name =
+                            Some((top.artist.clone(), top.permalink_url.clone()));
+                        secondary_interacted = true;
+                    } else if artist_resp.hovered() || artist_resp.is_pointer_button_down_on() {
+                        secondary_interacted = true;
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("• {}", format_duration_ms(top.duration_ms)))
+                                .font(theme.regular(12.0))
+                                .color(theme.on_surface_variant),
+                        )
+                        .selectable(false),
+                    );
+                });
+            } else {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("• {}", format_duration_ms(top.duration_ms)))
+                        RichText::new(format_duration_ms(top.duration_ms))
                             .font(theme.regular(12.0))
                             .color(theme.on_surface_variant),
                     )
                     .selectable(false),
                 );
-            });
+            }
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -761,7 +795,7 @@ fn render_search_tracks_with_plays(
             let row_w = ui.available_width().max(180.0);
             let (row_rect, row_resp) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::click());
             let menu_open = crate::ui::classic::widgets::is_row_menu_open(ui.ctx(), menu_id);
-            let dragging = ui.ctx().dragged_id().is_some();
+            let dragging = is_pointer_dragging(ui);
             let pointer_in = !dragging && ui.rect_contains_pointer(row_rect);
             if pointer_in {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -862,19 +896,23 @@ fn render_search_tracks_with_plays(
             ui.painter()
                 .galley(pos2(text_x, cy - 18.0), title_galley, title_color);
 
-            let artist_rect = Rect::from_min_size(pos2(text_x, cy + 2.0), vec2(text_w, 17.0));
-            let mut artist_ui = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(artist_rect)
-                    .layout(Layout::left_to_right(Align::Min)),
-            );
-            let artist_resp = clickable_artist_label(&mut artist_ui, theme, &track.artist, 13.0);
-            let mut secondary_interacted = artist_resp.clicked()
-                || artist_resp.hovered()
-                || artist_resp.is_pointer_button_down_on();
-            if artist_resp.clicked() {
-                actions.open_artist_by_name =
-                    Some((track.artist.clone(), track.permalink_url.clone()));
+            let mut secondary_interacted = false;
+            if !track.artist.trim().is_empty() {
+                let artist_rect = Rect::from_min_size(pos2(text_x, cy + 2.0), vec2(text_w, 17.0));
+                let mut artist_ui = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt(base_id.with("artist_slot"))
+                        .max_rect(artist_rect)
+                        .layout(Layout::left_to_right(Align::Min)),
+                );
+                let artist_resp = clickable_artist_label(&mut artist_ui, theme, &track.artist, 13.0);
+                secondary_interacted = artist_resp.clicked()
+                    || artist_resp.hovered()
+                    || artist_resp.is_pointer_button_down_on();
+                if artist_resp.clicked() {
+                    actions.open_artist_by_name =
+                        Some((track.artist.clone(), track.permalink_url.clone()));
+                }
             }
 
             let mut outcome = crate::ui::classic::widgets::TrackRowOutcome::default();
@@ -963,18 +1001,20 @@ fn render_artists_shelf(
     artists: &[ArtistSummary],
     artwork: &mut ArtworkCache,
     reset_scroll: bool,
+    queue_drawer_open: bool,
     actions: &mut ViewsActions,
 ) {
-    let card_w = 124.0_f32;
-    let card_h = 184.0_f32;
-    let gap = 12.0_f32;
+    let m = square_card_metrics(ui.ctx(), theme);
+    let card_w = m.card_w;
+    let card_h = m.card_h;
     SmoothShelf::new("search_artists_shelf", theme)
-        .card_stride(card_w + gap)
+        .card_stride(card_w + SQUARE_CARD_GAP)
         .reset(reset_scroll)
+        .drag_scroll(!queue_drawer_open)
         .show(ui, |ui| {
         let since = arrive::group(ui, "search_artists_shelf_items");
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
+            ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
             for (idx, artist) in artists.iter().enumerate() {
                 let expected = egui::Rect::from_min_size(ui.cursor().min, vec2(card_w, card_h));
                 if !ui.is_rect_visible(expected) {
@@ -990,8 +1030,9 @@ fn render_artists_shelf(
                             ui.set_max_size(vec2(card_w, card_h));
                             let (card_rect, card_resp) =
                                 ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
-                            let pointer_in =
-                                card_resp.hovered() || ui.rect_contains_pointer(card_rect);
+                            let dragging_any = is_pointer_dragging(ui);
+                            let pointer_in = !dragging_any
+                                && (card_resp.hovered() || ui.rect_contains_pointer(card_rect));
                             if pointer_in {
                                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                             }
@@ -1002,46 +1043,72 @@ fn render_artists_shelf(
                                 theme.scaled_anim_secs(0.15),
                             );
                             let card_look = theme.classic.card_look;
-                            if h > 0.004 && card_look.hover_bg_alpha > 0.001 {
+                            let art_corner = CornerRadius::same(theme.classic.cover_radius.min(24));
+                            let card_corner =
+                                CornerRadius::same(concentric_outer(art_corner.nw, m.pad_x));
+                            if theme.classic.card_fill > 0.0 {
+                                let a = (theme.classic.card_fill + card_look.hover_bg_alpha * 0.5 * h)
+                                    .clamp(0.0, 0.25);
                                 ui.painter().rect_filled(
                                     card_rect,
-                                    CornerRadius::same(16),
+                                    card_corner,
+                                    unorm_ink(theme.is_light, a),
+                                );
+                            } else if h > 0.004 && card_look.hover_bg_alpha > 0.001 {
+                                ui.painter().rect_filled(
+                                    card_rect,
+                                    card_corner,
                                     unorm_ink(theme.is_light, card_look.hover_bg_alpha * h),
                                 );
                             }
+                            if theme.classic.card_stroke > 0.0 {
+                                ui.painter().rect_stroke(
+                                    card_rect,
+                                    card_corner,
+                                    Stroke::new(
+                                        1.0_f32,
+                                        unorm_ink(theme.is_light, theme.classic.card_stroke),
+                                    ),
+                                    StrokeKind::Inside,
+                                );
+                            }
 
-                            let inner = card_rect.shrink2(vec2(10.0, 12.0));
+                            let inner = Rect::from_min_max(
+                                pos2(card_rect.left() + m.pad_x, card_rect.top() + m.pad_top),
+                                pos2(card_rect.right() - m.pad_x, card_rect.bottom() - m.pad_bottom),
+                            );
                             ui.scope_builder(
                                 UiBuilder::new()
                                     .max_rect(inner)
                                     .layout(Layout::top_down(Align::Center)),
                                 |ui| {
-                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    ui.spacing_mut().item_spacing.y = 0.0;
                                     paint_avatar(
                                         ui,
                                         artwork,
                                         artist.avatar_url.as_deref(),
-                                        96.0,
+                                        m.img_size,
                                         theme,
                                     );
-                                    ui.add_space(6.0);
+                                    ui.add_space(m.title_gap);
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(&artist.username)
-                                                .font(theme.semibold(13.0))
+                                                .font(theme.semibold(SQUARE_CARD_TITLE_FONT_PX))
                                                 .color(theme.on_surface),
                                         )
                                         .truncate()
                                         .selectable(false),
                                     );
+                                    ui.add_space(m.artist_gap);
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(format!(
                                                 "{} theo dõi",
                                                 format_compact_count(artist.followers_count)
                                             ))
-                                            .font(theme.body_font(11.0))
-                                            .color(theme.on_surface_variant),
+                                            .font(theme.body_font(SQUARE_CARD_ARTIST_FONT_PX))
+                                            .color(theme.card_subtitle_color()),
                                         )
                                         .truncate()
                                         .selectable(false),
@@ -1102,6 +1169,7 @@ mod tests {
                 }],
                 playlists: vec![PlaylistSummary {
                     id: 2,
+                    system_urn: None,
                     title: "Playlist One".into(),
                     creator: "Artist One".into(),
                     artwork_url: None,
@@ -1253,6 +1321,7 @@ mod tests {
                     }],
                     playlists: vec![PlaylistSummary {
                         id: 20,
+                        system_urn: None,
                         title: "Sky Tour".into(),
                         creator: "M-TP".into(),
                         artwork_url: None,
@@ -1286,6 +1355,7 @@ mod tests {
                         false,
                         false,
                         None,
+                        false,
                     );
                 });
             });

@@ -10,13 +10,13 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::db::{Db, DbError};
 use crate::models::{
     ArtistProfile, ArtistSummary, ChartKind, ExploreGenre, HlsSegment, MixedSelection, PagedResult,
     PlaylistRawLoad, PlaylistSummary, ResolvedResource, StreamInfo, StreamProtocol, Track,
-    Transcoding, UnifiedSearchResults,
+    Transcoding, UnifiedSearchResults, stable_urn_id,
 };
 
 pub const CLIENT_ID_TTL_SECS: i64 = 86_400;
@@ -703,6 +703,7 @@ pub struct ScClient {
     api_base: String,
     client_id: Arc<RwLock<Option<String>>>,
     refresh_lock: Arc<Mutex<()>>,
+    discovered_system_urns: Arc<RwLock<Option<Vec<String>>>>,
     #[cfg(test)]
     test_refresh_client_id: Option<String>,
 }
@@ -743,6 +744,7 @@ impl ScClient {
             api_base,
             client_id: Arc::new(RwLock::new(None)),
             refresh_lock: Arc::new(Mutex::new(())),
+            discovered_system_urns: Arc::new(RwLock::new(None)),
             #[cfg(test)]
             test_refresh_client_id: None,
         })
@@ -1176,8 +1178,39 @@ impl ScClient {
         Ok(results)
     }
 
-    /// Fetches SoundCloud `/charts` (`top` / `trending`) for `genre`, falling back cleanly
-    /// to a genre-targeted track search if charts fail or return empty.
+    async fn discover_system_urns(&self, cancel: &CancellationToken) -> Vec<String> {
+        if let Some(cached) = self.discovered_system_urns.read().await.clone() {
+            return cached;
+        }
+        let endpoint = format!("{}/mixed-selections", self.api_base);
+        let urns = match self
+            .request_json_with_refresh::<ApiMixedSelectionCollection>(
+                &endpoint,
+                &[("limit", "20"), ("linked_partitioning", "1")],
+                cancel,
+            )
+            .await
+        {
+            Ok(resp) => {
+                let selections: Vec<MixedSelection> = resp
+                    .collection
+                    .into_iter()
+                    .filter_map(ApiMixedSelection::into_mixed_selection)
+                    .collect();
+                collect_discovered_system_urns(&selections)
+            }
+            Err(ScError::Cancelled) => return Vec::new(),
+            Err(err) => {
+                debug!("system-playlist discovery via /mixed-selections unavailable: {err}");
+                Vec::new()
+            }
+        };
+        *self.discovered_system_urns.write().await = Some(urns.clone());
+        urns
+    }
+
+    /// Resolves Explore charts via SoundCloud's live system-playlists (`/system-playlists/{urn}`),
+    /// falling back silently to a genre-targeted track search when no system playlist exists.
     pub async fn fetch_charts(
         &self,
         kind: ChartKind,
@@ -1185,28 +1218,27 @@ impl ScClient {
         limit: usize,
         cancel: &CancellationToken,
     ) -> Result<PagedResult<Track>, ScError> {
-        let limit_str = limit.clamp(1, 50).to_string();
-        let endpoint = format!("{}/charts", self.api_base);
-        match self
-            .fetch_api_bytes(
-                &endpoint,
-                &[
-                    ("kind", kind.as_api_str()),
-                    ("genre", genre.api_genre),
-                    ("limit", &limit_str),
-                    ("linked_partitioning", "1"),
-                ],
-                cancel,
-            )
-            .await
-        {
-            Ok(bytes) => match Track::parse_page_bytes(&bytes) {
-                Ok(page) if !page.items.is_empty() => return Ok(page),
-                Ok(_) => {}
-                Err(err) => warn!("charts parse fallback for {}: {err}", genre.id),
-            },
-            Err(ScError::Cancelled) => return Err(ScError::Cancelled),
-            Err(err) => warn!("charts fetch fallback for {}: {err}", genre.id),
+        if cancel.is_cancelled() {
+            return Err(ScError::Cancelled);
+        }
+        let limit = limit.clamp(1, 50);
+        let discovered = self.discover_system_urns(cancel).await;
+        if cancel.is_cancelled() {
+            return Err(ScError::Cancelled);
+        }
+
+        for urn in build_chart_system_playlist_candidates(kind, genre.id, &discovered) {
+            match self.fetch_system_playlist(&urn, cancel).await {
+                Ok((_, tracks)) if !tracks.is_empty() => {
+                    return Ok(PagedResult {
+                        items: tracks.into_iter().take(limit).collect(),
+                        next_href: None,
+                    });
+                }
+                Ok(_) => debug!("system-playlist chart {urn} returned empty tracks"),
+                Err(ScError::Cancelled) => return Err(ScError::Cancelled),
+                Err(err) => debug!("system-playlist chart candidate {urn} unavailable: {err}"),
+            }
         }
 
         self.search_tracks_paged(genre.fallback_query, limit, cancel)
@@ -1236,10 +1268,15 @@ impl ScClient {
                     .filter_map(ApiMixedSelection::into_mixed_selection)
                     .collect();
                 if !selections.is_empty() {
+                    let urns = collect_discovered_system_urns(&selections);
+                    *self.discovered_system_urns.write().await = Some(urns);
                     return Ok(selections);
                 }
             }
             Err(ScError::Cancelled) => return Err(ScError::Cancelled),
+            Err(ScError::ApiStatus(404, _)) => {
+                debug!("mixed-selections returned 404, falling back to playlist search");
+            }
             Err(err) => warn!("mixed-selections fallback to playlists search: {err}"),
         }
 
@@ -1251,7 +1288,7 @@ impl ScClient {
         } else {
             Ok(vec![MixedSelection {
                 id: "fallback-selections".to_string(),
-                title: "Tuyển chọn nổi bật".to_string(),
+                title: "Tuyển chọn & Mix".to_string(),
                 description: None,
                 playlists: fallback.items,
             }])
@@ -1688,45 +1725,59 @@ impl ScClient {
         cancel: &CancellationToken,
     ) -> Result<PlaylistRawLoad, ScError> {
         let endpoint = format!("{}/playlists/{playlist_id}", self.api_base);
-        let mut playlist: ApiPlaylist = self.request_json_with_refresh(&endpoint, &[], cancel).await?;
-        let raw_tracks = std::mem::take(&mut playlist.tracks);
-        let first_track_art = raw_tracks.iter().find_map(|t| t.artwork_url.clone());
-        let raw_count = playlist.track_count.unwrap_or(raw_tracks.len() as u64);
-        let mut summary = playlist
-            .into_playlist_summary()
-            .unwrap_or_else(|| PlaylistSummary {
-                id: playlist_id,
-                title: format!("Playlist #{playlist_id}"),
-                creator: String::new(),
-                artwork_url: first_track_art.clone(),
-                permalink_url: String::new(),
-                track_count: raw_count,
-                is_album: false,
-            });
-        if summary.artwork_url.is_none() {
-            summary.artwork_url = first_track_art;
-        }
-        summary.track_count = raw_count;
+        let playlist: ApiPlaylist = self.request_json_with_refresh(&endpoint, &[], cancel).await?;
+        Ok(build_playlist_raw_load(
+            playlist,
+            playlist_id,
+            None,
+            format!("Playlist #{playlist_id}"),
+        ))
+    }
 
-        let mut slots = Vec::with_capacity(raw_tracks.len());
-        let mut missing_ids = Vec::new();
-        let mut seen_missing = HashSet::new();
-        for item in raw_tracks {
-            if !item.is_hydrated() {
-                if seen_missing.insert(item.id) {
-                    missing_ids.push(item.id);
-                }
-                slots.push(Err(item.id));
-            } else if let Some(track) = item.into_playable_track() {
-                slots.push(Ok(track));
+    pub async fn fetch_system_playlist_raw(
+        &self,
+        urn: &str,
+        cancel: &CancellationToken,
+    ) -> Result<PlaylistRawLoad, ScError> {
+        let trimmed = urn.trim();
+        if trimmed.is_empty() {
+            return Err(ScError::InvalidUrl);
+        }
+        let encoded_urn = encode_uri_component(trimmed);
+        let endpoint = format!("{}/system-playlists/{encoded_urn}", self.api_base);
+        let playlist: ApiPlaylist = self.request_json_with_refresh(&endpoint, &[], cancel).await?;
+        let stable_id = stable_urn_id(trimmed);
+        let mut raw = build_playlist_raw_load(
+            playlist,
+            stable_id,
+            Some(trimmed.to_string()),
+            "System Playlist".to_string(),
+        );
+        // Keep the deterministic URN-derived ID so UI cache/page state always matches the card ID.
+        raw.summary.id = stable_id;
+        raw.summary.system_urn = Some(trimmed.to_string());
+        Ok(raw)
+    }
+
+    /// Fetches a SoundCloud system playlist by URN and hydrates any stub tracks in chunks of 50.
+    pub async fn fetch_system_playlist(
+        &self,
+        urn: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(PlaylistSummary, Vec<Track>), ScError> {
+        let raw = self.fetch_system_playlist_raw(urn, cancel).await?;
+        let mut hydrated_map = HashMap::new();
+        if !raw.missing_ids.is_empty() {
+            for track in self.hydrate_tracks_by_ids(&raw.missing_ids, cancel).await? {
+                hydrated_map.insert(track.id, track);
             }
         }
-
-        Ok(PlaylistRawLoad {
-            summary,
-            slots,
-            missing_ids,
-        })
+        let tracks = merge_hydrated_playlist_tracks(&raw.slots, &hydrated_map);
+        let mut summary = raw.summary;
+        if summary.track_count == 0 {
+            summary.track_count = tracks.len() as u64;
+        }
+        Ok((summary, tracks))
     }
 
     pub async fn fetch_playlist_tracks(
@@ -1791,16 +1842,21 @@ impl ScClient {
                     .ok_or_else(|| ScError::ApiStatus(422, "Resolved track missing metadata".into()))?;
                 Ok(ResolvedResource::Track(track))
             }
-            "playlist" => {
+            "playlist" | "system-playlist" => {
                 let playlist: ApiPlaylist = serde_json::from_value(value)?;
-                let tracks = self.hydrate_playlist_tracks(playlist.tracks, cancel).await?;
+                let (id, _) = playlist.resolve_id_and_urn().ok_or_else(|| {
+                    ScError::ApiStatus(422, "Resolved playlist missing ID/URN".into())
+                })?;
+                let title = playlist.resolved_title().unwrap_or_default();
                 let creator = playlist
                     .user
-                    .and_then(|u| u.username)
+                    .as_ref()
+                    .and_then(|u| u.username.clone())
                     .unwrap_or_default();
+                let tracks = self.hydrate_playlist_tracks(playlist.tracks, cancel).await?;
                 Ok(ResolvedResource::Playlist {
-                    id: playlist.id,
-                    title: playlist.title,
+                    id,
+                    title,
                     creator,
                     tracks,
                 })
@@ -2269,6 +2325,28 @@ struct ApiPlaylistCollection {
 }
 
 #[derive(Debug, Deserialize)]
+struct ApiMixedSelectionItems {
+    #[serde(default)]
+    collection: Vec<ApiPlaylistEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ApiPlaylistEntry {
+    Playlist(Box<ApiPlaylist>),
+    Ignored(serde::de::IgnoredAny),
+}
+
+impl ApiPlaylistEntry {
+    fn into_api_playlist(self) -> Option<ApiPlaylist> {
+        match self {
+            Self::Playlist(pl) => Some(*pl),
+            Self::Ignored(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct ApiMixedSelectionCollection {
     #[serde(default)]
     collection: Vec<ApiMixedSelection>,
@@ -2279,13 +2357,15 @@ struct ApiMixedSelection {
     #[serde(default)]
     id: Option<serde_json::Value>,
     #[serde(default)]
+    urn: Option<String>,
+    #[serde(default)]
     title: Option<String>,
     #[serde(default)]
     short_title: Option<String>,
     #[serde(default)]
     description: Option<String>,
     #[serde(default)]
-    items: Option<ApiPlaylistCollection>,
+    items: Option<ApiMixedSelectionItems>,
 }
 
 impl ApiMixedSelection {
@@ -2297,15 +2377,26 @@ impl ApiMixedSelection {
             .filter(|s| !s.is_empty())?;
         let playlists = self
             .items
-            .map(|col| collect_unique_playlists(col.collection))
+            .map(|col| {
+                collect_unique_playlists(
+                    col.collection
+                        .into_iter()
+                        .filter_map(ApiPlaylistEntry::into_api_playlist)
+                        .collect(),
+                )
+            })
             .unwrap_or_default();
         if playlists.is_empty() {
             return None;
         }
         let id = match self.id {
-            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s,
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
             Some(serde_json::Value::Number(n)) => n.to_string(),
-            _ => title.clone(),
+            _ => self
+                .urn
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| title.clone()),
         };
         let description = self
             .description
@@ -2317,6 +2408,142 @@ impl ApiMixedSelection {
             description,
             playlists,
         })
+    }
+}
+
+fn encode_uri_component(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len() + 16);
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[(b >> 4) as usize]));
+            out.push(char::from(HEX[(b & 0x0F) as usize]));
+        }
+    }
+    out
+}
+
+fn collect_discovered_system_urns(selections: &[MixedSelection]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for sel in selections {
+        for pl in &sel.playlists {
+            if let Some(ref urn) = pl.system_urn {
+                if seen.insert(urn.clone()) {
+                    out.push(urn.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn genre_slug_aliases(genre_id: &str) -> &'static [&'static str] {
+    match genre_id {
+        "all-music" => &["all-music", "all"],
+        "hiphoprap" => &["hiphoprap", "hip-hop-rap"],
+        "folksingersongwriter" => &["folksingersongwriter", "folk-singer-songwriter"],
+        "rbsoul" => &["rbsoul", "r-b-soul"],
+        "electronic" => &["electronic"],
+        "house" => &["house"],
+        "pop" => &["pop"],
+        "indie" => &["indie"],
+        "ambient" => &["ambient"],
+        _ => &[],
+    }
+}
+
+fn urn_matches_genre_slug(urn: &str, aliases: &[&str]) -> bool {
+    let lower = urn.to_ascii_lowercase();
+    lower.split(':').any(|seg| aliases.contains(&seg))
+}
+
+fn build_chart_system_playlist_candidates(
+    kind: ChartKind,
+    genre_id: &str,
+    discovered_urns: &[String],
+) -> Vec<String> {
+    let aliases = genre_slug_aliases(genre_id);
+    let preferred_prefixes: &[&str] = match kind {
+        ChartKind::Top => &["charts-top", "charts-trending", "trending-by-genre"],
+        ChartKind::Trending => &["trending-by-genre", "charts-trending", "charts-top"],
+    };
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |urn: String| {
+        if seen.insert(urn.clone()) {
+            out.push(urn);
+        }
+    };
+
+    for prefix in preferred_prefixes {
+        let needle = format!("soundcloud:system-playlists:{prefix}:");
+        for urn in discovered_urns {
+            let lower = urn.to_ascii_lowercase();
+            if lower.starts_with(&needle) && urn_matches_genre_slug(urn, aliases) {
+                push_unique(urn.clone());
+            }
+        }
+    }
+
+    let primary_slug = aliases.first().copied().unwrap_or(genre_id);
+    for prefix in match kind {
+        ChartKind::Top => ["charts-top", "trending-by-genre"],
+        ChartKind::Trending => ["trending-by-genre", "charts-top"],
+    } {
+        push_unique(format!("soundcloud:system-playlists:{prefix}:{primary_slug}"));
+    }
+    out
+}
+
+fn build_playlist_raw_load(
+    mut playlist: ApiPlaylist,
+    fallback_id: u64,
+    fallback_urn: Option<String>,
+    fallback_title: String,
+) -> PlaylistRawLoad {
+    let raw_tracks = std::mem::take(&mut playlist.tracks);
+    let first_track_art = raw_tracks.iter().find_map(|t| t.artwork_url.clone());
+    let raw_count = playlist.track_count.unwrap_or(raw_tracks.len() as u64);
+    let mut summary = playlist
+        .into_playlist_summary()
+        .unwrap_or_else(|| PlaylistSummary {
+            id: fallback_id,
+            system_urn: fallback_urn,
+            title: fallback_title,
+            creator: String::new(),
+            artwork_url: first_track_art.clone(),
+            permalink_url: String::new(),
+            track_count: raw_count,
+            is_album: false,
+        });
+    if summary.artwork_url.is_none() {
+        summary.artwork_url = first_track_art;
+    }
+    summary.track_count = raw_count;
+
+    let mut slots = Vec::with_capacity(raw_tracks.len());
+    let mut missing_ids = Vec::new();
+    let mut seen_missing = HashSet::new();
+    for item in raw_tracks {
+        if !item.is_hydrated() {
+            if seen_missing.insert(item.id) {
+                missing_ids.push(item.id);
+            }
+            slots.push(Err(item.id));
+        } else if let Some(track) = item.into_playable_track() {
+            slots.push(Ok(track));
+        }
+    }
+
+    PlaylistRawLoad {
+        summary,
+        slots,
+        missing_ids,
     }
 }
 
@@ -2396,15 +2623,31 @@ impl ApiUser {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum ApiPlaylistId {
+    Numeric(u64),
+    Text(String),
+}
+
 #[derive(Debug, Deserialize)]
 struct ApiPlaylist {
-    id: u64,
     #[serde(default)]
-    title: String,
+    id: Option<ApiPlaylistId>,
+    #[serde(default)]
+    urn: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    short_title: Option<String>,
     #[serde(default)]
     user: Option<ApiUser>,
     #[serde(default)]
     artwork_url: Option<String>,
+    #[serde(default)]
+    calculated_artwork_url: Option<String>,
     #[serde(default)]
     permalink_url: Option<String>,
     #[serde(default)]
@@ -2418,11 +2661,45 @@ struct ApiPlaylist {
 }
 
 impl ApiPlaylist {
-    fn into_playlist_summary(self) -> Option<PlaylistSummary> {
-        let title = self.title.trim().to_string();
-        if title.is_empty() {
-            return None;
+    fn resolved_title(&self) -> Option<String> {
+        self.title
+            .as_deref()
+            .or(self.short_title.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    fn resolve_id_and_urn(&self) -> Option<(u64, Option<String>)> {
+        let non_empty_urn = self
+            .urn
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if self.kind.as_deref() == Some("system-playlist") {
+            if let Some(u) = non_empty_urn {
+                return Some((stable_urn_id(u), Some(u.to_string())));
+            }
         }
+        match &self.id {
+            Some(ApiPlaylistId::Numeric(n)) => Some((*n, None)),
+            Some(ApiPlaylistId::Text(raw)) => {
+                let s = raw.trim();
+                if let Ok(n) = s.parse::<u64>() {
+                    Some((n, None))
+                } else if !s.is_empty() {
+                    Some((stable_urn_id(s), Some(s.to_string())))
+                } else {
+                    non_empty_urn.map(|u| (stable_urn_id(u), Some(u.to_string())))
+                }
+            }
+            None => non_empty_urn.map(|u| (stable_urn_id(u), Some(u.to_string()))),
+        }
+    }
+
+    fn into_playlist_summary(self) -> Option<PlaylistSummary> {
+        let (id, system_urn) = self.resolve_id_and_urn()?;
+        let title = self.resolved_title()?;
         let first_track_art = self.tracks.iter().find_map(|t| t.artwork_url.clone());
         let user_avatar = self.user.as_ref().and_then(|u| u.avatar_url.clone());
         let creator = self
@@ -2437,10 +2714,15 @@ impl ApiPlaylist {
         let track_count = self.track_count.unwrap_or(self.tracks.len() as u64);
 
         Some(PlaylistSummary {
-            id: self.id,
+            id,
+            system_urn,
             title,
             creator,
-            artwork_url: self.artwork_url.or(first_track_art).or(user_avatar),
+            artwork_url: self
+                .artwork_url
+                .or(self.calculated_artwork_url)
+                .or(first_track_art)
+                .or(user_avatar),
             permalink_url: self.permalink_url.unwrap_or_default(),
             track_count,
             is_album,
@@ -3455,23 +3737,23 @@ mod tests {
                             .and_then(|l| l.split_whitespace().nth(1))
                             .unwrap_or("/");
 
-                        let (status, body) = if path.starts_with("/charts?") && path.contains("offset=25") {
+                        let (status, body) = if path.starts_with("/search/tracks?") && path.contains("offset=25") {
                             if path.contains("client_id=FreshTokenNextPage001") {
                                 (
                                     "200 OK",
                                     format!(
-                                        r#"{{"collection":[{{"track":{}}},{{"track":{{"id":901,"title":"Blocked","streamable":false,"media":{{"transcodings":[]}}}}}},{{"track":{{"id":902,"title":"PolicyBlock","policy":"BLOCK","media":{{"transcodings":[{{"url":"x","snipped":false,"format":{{"protocol":"progressive","mime_type":"audio/mpeg"}}}}]}}}}}},{{"id":903}}],"next_href":null}}"#,
+                                        r#"{{"collection":[{},{{"id":901,"title":"Blocked","streamable":false,"media":{{"transcodings":[]}}}},{{"id":902,"title":"PolicyBlock","policy":"BLOCK","media":{{"transcodings":[{{"url":"x","snipped":false,"format":{{"protocol":"progressive","mime_type":"audio/mpeg"}}}}]}}}},{{"id":903}}],"next_href":null}}"#,
                                         playable(26, "Page Two Track", 54321)
                                     ),
                                 )
                             } else {
                                 ("401 Unauthorized", "{}".to_string())
                             }
-                        } else if path.starts_with("/charts?") {
+                        } else if path.starts_with("/search/tracks?") {
                             (
                                 "200 OK",
                                 format!(
-                                    r#"{{"collection":[{{"track":{}}}],"next_href":"{base_c}/charts?kind=top&offset=25&limit=25&client_id=StaleNextHref"}}"#,
+                                    r#"{{"collection":[{}],"next_href":"{base_c}/search/tracks?q=top+hits&offset=25&limit=25&client_id=StaleNextHref"}}"#,
                                     playable(1, "Page One Track", 12345)
                                 ),
                             )
@@ -3838,6 +4120,260 @@ mod tests {
                 .await
                 .expect("403 reposts degrades cleanly");
             assert!(blocked_reposts.items.is_empty());
+
+            srv_cancel.cancel();
+        });
+    }
+
+    #[test]
+    fn mixed_selections_parses_string_urn_and_numeric_playlists_across_all_shelves() {
+        let json = r#"{
+            "collection": [
+                {
+                    "id": "soundcloud:selections:trending-by-genre",
+                    "title": "Trending by genre",
+                    "description": "Top tracks across SoundCloud",
+                    "items": {
+                        "collection": [
+                            {
+                                "id": "soundcloud:system-playlists:trending-by-genre:trap",
+                                "urn": "soundcloud:system-playlists:trending-by-genre:trap",
+                                "kind": "system-playlist",
+                                "short_title": "Trap",
+                                "calculated_artwork_url": "https://i1.sndcdn.com/artworks-trap.jpg",
+                                "permalink_url": "https://soundcloud.com/discover/sets/trending-by-genre:trap",
+                                "track_count": 50,
+                                "user": null
+                            },
+                            { "unexpected": "ignored_entry" }
+                        ]
+                    }
+                },
+                {
+                    "id": 888,
+                    "title": "Made for you",
+                    "items": {
+                        "collection": [
+                            {
+                                "id": 123456,
+                                "title": "Chill Vietmix",
+                                "user": { "id": 42, "username": "DJ Bong" },
+                                "track_count": 20,
+                                "is_album": false,
+                                "permalink_url": "https://soundcloud.com/djbong/sets/chill"
+                            }
+                        ]
+                    }
+                }
+            ]
+        }"#;
+
+        let parsed: ApiMixedSelectionCollection =
+            serde_json::from_str(json).expect("mixed-selections URN + u64 must deserialize");
+        let selections: Vec<MixedSelection> = parsed
+            .collection
+            .into_iter()
+            .filter_map(ApiMixedSelection::into_mixed_selection)
+            .collect();
+
+        assert_eq!(selections.len(), 2);
+        assert_eq!(selections[0].title, "Trending by genre");
+        assert_eq!(
+            selections[0].description.as_deref(),
+            Some("Top tracks across SoundCloud")
+        );
+        assert_eq!(selections[0].playlists.len(), 1);
+        let sys_pl = &selections[0].playlists[0];
+        assert_eq!(
+            sys_pl.id,
+            stable_urn_id("soundcloud:system-playlists:trending-by-genre:trap")
+        );
+        assert_eq!(
+            sys_pl.system_urn.as_deref(),
+            Some("soundcloud:system-playlists:trending-by-genre:trap")
+        );
+        assert_eq!(sys_pl.title, "Trap");
+        assert_eq!(
+            sys_pl.artwork_url.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-trap.jpg")
+        );
+
+        assert_eq!(selections[1].title, "Made for you");
+        let num_pl = &selections[1].playlists[0];
+        assert_eq!(num_pl.id, 123456);
+        assert_eq!(num_pl.system_urn, None);
+        assert_eq!(num_pl.creator, "DJ Bong");
+    }
+
+    #[test]
+    fn system_playlist_encodes_urn_hydrates_chunks_of_50_and_explore_never_hits_charts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let srv_cancel = CancellationToken::new();
+            let srv_bg = srv_cancel.clone();
+            let charts_hits = Arc::new(AtomicUsize::new(0));
+            let sys_hits = Arc::new(AtomicUsize::new(0));
+            let batch_hits = Arc::new(AtomicUsize::new(0));
+            let charts_hits_srv = Arc::clone(&charts_hits);
+            let sys_hits_srv = Arc::clone(&sys_hits);
+            let batch_hits_srv = Arc::clone(&batch_hits);
+
+            tokio::spawn(async move {
+                let make_track = |id: u64, title: &str| -> String {
+                    format!(
+                        r#"{{"id":{id},"title":"{title}","user":{{"id":7,"username":"Trap Artist"}},"duration":185000,"permalink_url":"https://soundcloud.com/trap/{id}","media":{{"transcodings":[{{"url":"https://api-v2.soundcloud.com/media/{id}","snipped":false,"quality":"sq","format":{{"protocol":"progressive","mime_type":"audio/mpeg"}}}}]}}}}"#
+                    )
+                };
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    let charts_hits_srv = Arc::clone(&charts_hits_srv);
+                    let sys_hits_srv = Arc::clone(&sys_hits_srv);
+                    let batch_hits_srv = Arc::clone(&batch_hits_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = sock.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+
+                        let (status, body) = if path.starts_with("/charts?") {
+                            charts_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            ("404 Not Found", "{}".to_string())
+                        } else if path.starts_with("/mixed-selections?") {
+                            (
+                                "200 OK",
+                                r#"{"collection":[{"id":"sel-1","title":"Trending by genre","items":{"collection":[{"id":"soundcloud:system-playlists:trending-by-genre:trap","urn":"soundcloud:system-playlists:trending-by-genre:trap","kind":"system-playlist","short_title":"Trap","track_count":65},{"id":"soundcloud:system-playlists:charts-top:electronic:vn","urn":"soundcloud:system-playlists:charts-top:electronic:vn","kind":"system-playlist","short_title":"Top Electronic","track_count":2}]}}]}"#.to_string(),
+                            )
+                        } else if path.starts_with(
+                            "/system-playlists/soundcloud%3Asystem-playlists%3Atrending-by-genre%3Atrap?",
+                        ) {
+                            sys_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            let mut items = vec![make_track(2001, "Hydrated Trap 1")];
+                            for id in 2002..=2065_u64 {
+                                items.push(format!(r#"{{"id":{id}}}"#));
+                            }
+                            (
+                                "200 OK",
+                                format!(
+                                    r#"{{"id":"soundcloud:system-playlists:trending-by-genre:trap","urn":"soundcloud:system-playlists:trending-by-genre:trap","kind":"system-playlist","short_title":"Trap","track_count":65,"tracks":[{}]}}"#,
+                                    items.join(",")
+                                ),
+                            )
+                        } else if path.starts_with(
+                            "/system-playlists/soundcloud%3Asystem-playlists%3Acharts-top%3Aelectronic%3Avn?",
+                        ) {
+                            sys_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            (
+                                "200 OK",
+                                format!(
+                                    r#"{{"urn":"soundcloud:system-playlists:charts-top:electronic:vn","kind":"system-playlist","title":"Top Electronic","tracks":[{},{}]}}"#,
+                                    make_track(3001, "Chart Elec 1"),
+                                    r#"{"id":3002}"#
+                                ),
+                            )
+                        } else if path.starts_with("/tracks?") {
+                            batch_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            let url = reqwest::Url::parse(&format!("http://localhost{path}"))
+                                .expect("url");
+                            let ids_raw = url
+                                .query_pairs()
+                                .find(|(k, _)| k == "ids")
+                                .map(|(_, v)| v.into_owned())
+                                .unwrap_or_default();
+                            let ids: Vec<u64> = ids_raw
+                                .split(',')
+                                .filter_map(|s| s.parse::<u64>().ok())
+                                .collect();
+                            assert!(ids.len() <= HYDRATE_BATCH_SIZE);
+                            let items: Vec<String> = ids
+                                .into_iter()
+                                .rev()
+                                .map(|id| make_track(id, &format!("Track {id}")))
+                                .collect();
+                            ("200 OK", format!("[{}]", items.join(",")))
+                        } else if path.starts_with("/search/tracks?") {
+                            (
+                                "200 OK",
+                                format!(
+                                    r#"{{"collection":[{}],"next_href":null}}"#,
+                                    make_track(4001, "Silent Search Fallback")
+                                ),
+                            )
+                        } else {
+                            ("404 Not Found", "{}".to_string())
+                        };
+
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed");
+            let sc = ScClient::new_with_api_base(db, format!("http://{addr}")).expect("sc");
+            let cancel = CancellationToken::new();
+
+            let (summary, tracks) = sc
+                .fetch_system_playlist("soundcloud:system-playlists:trending-by-genre:trap", &cancel)
+                .await
+                .expect("fetch_system_playlist");
+            assert_eq!(
+                summary.id,
+                stable_urn_id("soundcloud:system-playlists:trending-by-genre:trap")
+            );
+            assert_eq!(tracks.len(), 65);
+            assert_eq!(tracks[0].id, 2001);
+            assert_eq!(tracks[64].id, 2065);
+            assert_eq!(batch_hits.load(Ordering::SeqCst), 2); // 50 + 14
+
+            // Explore Electronic Top discovers the regional system-playlist URN via /mixed-selections
+            // and never calls deprecated /charts.
+            let elec_chart = sc
+                .fetch_charts(ChartKind::Top, &crate::models::EXPLORE_GENRES[1], 50, &cancel)
+                .await
+                .expect("electronic chart");
+            assert_eq!(elec_chart.items.len(), 2);
+            assert_eq!(elec_chart.items[0].id, 3001);
+            assert_eq!(elec_chart.items[1].id, 3002);
+
+            // Genre without system playlist falls back silently to track search without hitting /charts.
+            let house_chart = sc
+                .fetch_charts(ChartKind::Top, &crate::models::EXPLORE_GENRES[2], 20, &cancel)
+                .await
+                .expect("house silent fallback");
+            assert_eq!(house_chart.items[0].id, 4001);
+            assert_eq!(charts_hits.load(Ordering::SeqCst), 0);
+            assert!(sys_hits.load(Ordering::SeqCst) >= 2);
 
             srv_cancel.cancel();
         });
