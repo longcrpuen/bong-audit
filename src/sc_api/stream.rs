@@ -8,18 +8,37 @@ pub struct HlsPlaylist {
     pub segments: Vec<HlsSegment>,
 }
 
-/// Rank transcodings from best to worst for anonymous SoundCloud playback.
+/// Returns `true` if the transcoding is HE-AAC (implicit SBR that Symphonia 0.6.1 strips).
+pub fn is_he_aac_candidate(mime_type: &str, preset: Option<&str>) -> bool {
+    let mime = mime_type.to_ascii_lowercase();
+    let preset_he = preset.is_some_and(|p| {
+        let low = p.to_ascii_lowercase();
+        low.contains("he_aac") || low.contains("heaac")
+    });
+    preset_he || mime.contains("mp4a.40.5") || mime.contains("mp4a.40.29")
+}
+
+/// Returns `true` if the transcoding uses an encrypted/DRM protocol or preset.
+pub fn is_encrypted_transcoding(t: &Transcoding) -> bool {
+    t.preset
+        .as_deref()
+        .is_some_and(|p| p.to_ascii_lowercase().contains("encrypted"))
+        || t.url.to_ascii_lowercase().contains("/encrypted")
+}
+
+/// Rank transcodings by real audio fidelity for anonymous SoundCloud playback.
 ///
-/// Full streams (`!snipped`) always precede snipped previews.
-/// Format preference:
-/// 0. Ogg/Opus (`audio/ogg; codecs="opus"`)
-/// 1. Progressive MP3 (`audio/mpeg` + `Progressive`)
-/// 2. HLS MP3 (`audio/mpeg` + `Hls`)
-/// 3. AAC-LC (`audio/mp4; codecs="mp4a.40.2"` / `audio/aac`)
-/// 4. fMP4 Opus / HE-AAC (`audio/mp4; codecs="opus"` / `mp4a.40.5`)
-/// 5. Other formats
-///
-/// Preferring `hq` over `sq` within the same format tier.
+/// Full streams (`!snipped`) always precede snipped previews, and encrypted streams are last.
+/// Fidelity order:
+/// 0. `aac_160k` (160 kbps AAC-LC HLS) or HQ AAC-LC
+/// 1. `mp3` (128 kbps progressive before HLS)
+/// 2. `opus_0_0` (64 kbps Ogg/Opus HLS)
+/// 3. Other `audio/mp4` AAC-LC (excluding `aac_96k`, ABR, & HE-AAC)
+/// 4. fMP4 Opus
+/// 5. `aac_96k`
+/// 6. `abr_sq` / `audio/mpegurl` adaptive playlists
+/// 7. HE-AAC (`mp4a.40.5` / `mp4a.40.29`) — last-resort only
+/// 8. Other / encrypted formats
 pub fn rank_transcodings(transcodings: &[Transcoding]) -> Vec<&Transcoding> {
     let mut ranked: Vec<&Transcoding> = transcodings.iter().collect();
     ranked.sort_by_key(|t| transcoding_rank(t));
@@ -29,24 +48,57 @@ pub fn rank_transcodings(transcodings: &[Transcoding]) -> Vec<&Transcoding> {
 fn transcoding_rank(t: &Transcoding) -> (u8, u8, u8, u8) {
     let snipped_rank = u8::from(t.snipped);
     let mime = t.mime_type.to_ascii_lowercase();
-    let is_mpeg = mime.contains("mpeg") || mime.contains("mp3");
-    let is_he_aac = mime.contains("mp4a.40.5") || mime.contains("mp4a.40.29");
-
-    let format_rank = if mime.contains("opus") && !mime.contains("mp4") {
-        0
-    } else if is_mpeg && t.protocol == StreamProtocol::Progressive {
-        1
-    } else if is_mpeg && t.protocol == StreamProtocol::Hls {
-        2
-    } else if (mime.contains("mp4a") || mime.contains("aac") || mime.contains("mp4"))
+    let is_mpegurl = mime.contains("mpegurl") || mime.contains("m3u8");
+    let is_mpeg = !is_mpegurl && (mime.contains("mpeg") || mime.contains("mp3"));
+    let is_abr = t
+        .preset
+        .as_deref()
+        .is_some_and(|p| p.to_ascii_lowercase().starts_with("abr"));
+    let is_aac_lc = !is_mpegurl
+        && !is_abr
+        && (mime.contains("mp4a") || mime.contains("aac") || mime.contains("mp4"))
         && !mime.contains("opus")
-        && !is_he_aac
-    {
+        && !is_he_aac_candidate(&t.mime_type, t.preset.as_deref());
+
+    let format_rank = if is_encrypted_transcoding(t) {
+        8
+    } else if is_he_aac_candidate(&t.mime_type, t.preset.as_deref()) {
+        7
+    } else if is_abr || is_mpegurl {
+        6
+    } else if let Some(preset) = t.preset.as_deref() {
+        let p = preset.to_ascii_lowercase();
+        if p.starts_with("aac_160")
+            || p.starts_with("aac_256")
+            || p.starts_with("aac_320")
+            || (p.starts_with("aac") && t.quality.eq_ignore_ascii_case("hq") && !p.contains("96"))
+        {
+            0
+        } else if p.starts_with("mp3") || is_mpeg {
+            1
+        } else if (p.starts_with("opus") || mime.contains("opus")) && !mime.contains("mp4") {
+            2
+        } else if p.starts_with("aac_96") {
+            5
+        } else if is_aac_lc {
+            3
+        } else if mime.contains("opus") {
+            4
+        } else {
+            8
+        }
+    } else if is_aac_lc && t.quality.eq_ignore_ascii_case("hq") {
+        0
+    } else if is_mpeg {
+        1
+    } else if mime.contains("opus") && !mime.contains("mp4") {
+        2
+    } else if is_aac_lc {
         3
-    } else if mime.contains("opus") || mime.contains("mp4a") || mime.contains("aac") || mime.contains("mp4") {
+    } else if mime.contains("opus") {
         4
     } else {
-        5
+        8
     };
 
     let quality_rank = match t.quality.to_ascii_lowercase().as_str() {
@@ -160,49 +212,101 @@ fn resolve_segment_url(uri: &str, base_url: &str, parsed_base: Option<&reqwest::
 mod tests {
     use super::*;
 
-    fn mk(protocol: StreamProtocol, mime_type: &str, quality: &str, snipped: bool) -> Transcoding {
+    fn mk(
+        protocol: StreamProtocol,
+        mime_type: &str,
+        quality: &str,
+        preset: Option<&str>,
+        snipped: bool,
+    ) -> Transcoding {
         Transcoding {
             url: format!("https://api-v2.soundcloud.com/media/{mime_type}/{quality}/{snipped}"),
             protocol,
             mime_type: mime_type.to_string(),
             quality: quality.to_string(),
+            preset: preset.map(str::to_string),
             snipped,
         }
     }
 
     #[test]
-    fn ranks_opus_then_prog_mp3_then_hls_mp3_then_aac_and_snipped_last() {
-        let snipped_opus = mk(StreamProtocol::Hls, r#"audio/ogg; codecs="opus""#, "sq", true);
-        let aac_sq = mk(StreamProtocol::Hls, r#"audio/mp4; codecs="mp4a.40.2""#, "sq", false);
-        let hls_mp3 = mk(StreamProtocol::Hls, "audio/mpeg", "sq", false);
-        let prog_mp3 = mk(StreamProtocol::Progressive, "audio/mpeg", "sq", false);
-        let opus_sq = mk(StreamProtocol::Hls, r#"audio/ogg; codecs="opus""#, "sq", false);
-        let opus_hq = mk(StreamProtocol::Hls, r#"audio/ogg; codecs="opus""#, "hq", false);
+    fn ranks_fidelity_preset_order_aac160_then_mp3_then_opus_then_aac96_heaac_and_snipped_last() {
+        let snipped_aac = mk(
+            StreamProtocol::Hls,
+            r#"audio/mp4; codecs="mp4a.40.2""#,
+            "hq",
+            Some("aac_160k"),
+            true,
+        );
+        let he_aac = mk(
+            StreamProtocol::Hls,
+            r#"audio/mp4; codecs="mp4a.40.5""#,
+            "hq",
+            Some("aac_96k"),
+            false,
+        );
+        let aac_96 = mk(
+            StreamProtocol::Hls,
+            r#"audio/mp4; codecs="mp4a.40.2""#,
+            "sq",
+            Some("aac_96k"),
+            false,
+        );
+        let opus_0_0 = mk(
+            StreamProtocol::Hls,
+            r#"audio/ogg; codecs="opus""#,
+            "sq",
+            Some("opus_0_0"),
+            false,
+        );
+        let hls_mp3 = mk(StreamProtocol::Hls, "audio/mpeg", "sq", Some("mp3_0_0"), false);
+        let prog_mp3 = mk(
+            StreamProtocol::Progressive,
+            "audio/mpeg",
+            "sq",
+            Some("mp3_0_0"),
+            false,
+        );
+        let aac_160 = mk(
+            StreamProtocol::Hls,
+            r#"audio/mp4; codecs="mp4a.40.2""#,
+            "sq",
+            Some("aac_160k"),
+            false,
+        );
 
         let input = vec![
-            snipped_opus.clone(),
-            aac_sq.clone(),
+            snipped_aac.clone(),
+            he_aac.clone(),
+            aac_96.clone(),
+            opus_0_0.clone(),
             hls_mp3.clone(),
             prog_mp3.clone(),
-            opus_sq.clone(),
-            opus_hq.clone(),
+            aac_160.clone(),
         ];
 
-        let ranked = rank_transcodings(&input);
-        let ranked_owned: Vec<Transcoding> = ranked.into_iter().cloned().collect();
+        let ranked: Vec<Transcoding> = rank_transcodings(&input).into_iter().cloned().collect();
         assert_eq!(
-            ranked_owned,
-            vec![opus_hq, opus_sq, prog_mp3, hls_mp3, aac_sq, snipped_opus]
+            ranked,
+            vec![
+                aac_160,
+                prog_mp3,
+                hls_mp3,
+                opus_0_0,
+                aac_96,
+                he_aac,
+                snipped_aac,
+            ]
         );
     }
 
     #[test]
     fn deprioritizes_fmp4_opus_and_he_aac_below_ogg_opus_mp3_and_aac_lc() {
-        let fmp4_opus = mk(StreamProtocol::Hls, r#"audio/mp4; codecs="opus""#, "sq", false);
-        let he_aac = mk(StreamProtocol::Hls, r#"audio/mp4; codecs="mp4a.40.5""#, "hq", false);
-        let aac_lc = mk(StreamProtocol::Hls, r#"audio/mp4; codecs="mp4a.40.2""#, "sq", false);
-        let prog_mp3 = mk(StreamProtocol::Progressive, "audio/mpeg", "sq", false);
-        let ogg_opus = mk(StreamProtocol::Hls, r#"audio/ogg; codecs="opus""#, "sq", false);
+        let fmp4_opus = mk(StreamProtocol::Hls, r#"audio/mp4; codecs="opus""#, "sq", None, false);
+        let he_aac = mk(StreamProtocol::Hls, r#"audio/mp4; codecs="mp4a.40.5""#, "hq", None, false);
+        let aac_lc = mk(StreamProtocol::Hls, r#"audio/mp4; codecs="mp4a.40.2""#, "sq", None, false);
+        let prog_mp3 = mk(StreamProtocol::Progressive, "audio/mpeg", "sq", None, false);
+        let ogg_opus = mk(StreamProtocol::Hls, r#"audio/ogg; codecs="opus""#, "sq", None, false);
 
         let input = vec![
             fmp4_opus.clone(),
@@ -213,11 +317,59 @@ mod tests {
         ];
 
         let ranked: Vec<Transcoding> = rank_transcodings(&input).into_iter().cloned().collect();
-        assert_eq!(ranked[0], ogg_opus);
-        assert_eq!(ranked[1], prog_mp3);
+        assert_eq!(ranked[0], prog_mp3);
+        assert_eq!(ranked[1], ogg_opus);
         assert_eq!(ranked[2], aac_lc);
-        assert!(ranked[3..].contains(&fmp4_opus));
-        assert!(ranked[3..].contains(&he_aac));
+        assert_eq!(ranked[3], fmp4_opus);
+        assert_eq!(ranked[4], he_aac);
+    }
+
+    #[test]
+    fn ranks_aac_160k_and_audio_mp4_strictly_ahead_of_abr_sq_and_none_mpegurl() {
+        let abr_sq = mk(
+            StreamProtocol::Hls,
+            "audio/mpegurl",
+            "sq",
+            Some("abr_sq"),
+            false,
+        );
+        let none_preset_mpegurl = mk(StreamProtocol::Hls, "audio/mpegurl", "sq", None, false);
+        let literal_none_mpegurl = mk(
+            StreamProtocol::Hls,
+            "audio/mpegurl",
+            "hq",
+            Some("none"),
+            false,
+        );
+        let plain_mp4 = mk(
+            StreamProtocol::Hls,
+            r#"audio/mp4; codecs="mp4a.40.2""#,
+            "sq",
+            None,
+            false,
+        );
+        let aac_160 = mk(
+            StreamProtocol::Hls,
+            r#"audio/mp4; codecs="mp4a.40.2""#,
+            "sq",
+            Some("aac_160k"),
+            false,
+        );
+
+        let input = vec![
+            abr_sq.clone(),
+            none_preset_mpegurl.clone(),
+            literal_none_mpegurl.clone(),
+            plain_mp4.clone(),
+            aac_160.clone(),
+        ];
+
+        let ranked: Vec<Transcoding> = rank_transcodings(&input).into_iter().cloned().collect();
+        assert_eq!(ranked[0], aac_160);
+        assert_eq!(ranked[1], plain_mp4);
+        assert!(ranked[2..].contains(&abr_sq));
+        assert!(ranked[2..].contains(&none_preset_mpegurl));
+        assert!(ranked[2..].contains(&literal_none_mpegurl));
     }
 
     #[test]

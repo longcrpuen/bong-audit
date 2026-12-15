@@ -6,18 +6,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::models::{
-    CrossfadeStyle, LocalPlaylistSummary, PlayHistoryEntry, RepeatMode, Track, Transcoding,
+    CrossfadeStyle, LocalPlaylistSummary, MAX_CROSSFADE_MS, PlayHistoryEntry, RepeatMode, Track,
+    Transcoding,
 };
 
 const DEFAULT_CROSSFADE_MS: u32 = 3500;
 const DEFAULT_VOLUME: f32 = 1.0;
 const DEFAULT_AUTO_RADIO_ENABLED: bool = true;
+const DEFAULT_INSTANT_PAUSE: bool = false;
 const KEY_CROSSFADE_MS: &str = "crossfade_ms";
 const KEY_CROSSFADE_STYLE: &str = "crossfade_style";
 const KEY_REPEAT_MODE: &str = "repeat_mode";
 const KEY_SHUFFLE_ENABLED: &str = "shuffle_enabled";
 const KEY_VOLUME: &str = "volume";
 const KEY_AUTO_RADIO_ENABLED: &str = "auto_radio_enabled";
+const KEY_INSTANT_PAUSE: &str = "instant_pause";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS client_id_cache (
@@ -567,6 +570,7 @@ impl Db {
         match self.get_setting(KEY_CROSSFADE_MS)? {
             Some(value) => value
                 .parse::<u32>()
+                .map(|ms| ms.min(MAX_CROSSFADE_MS))
                 .map_err(|_| DbError::InvalidSetting {
                     key: KEY_CROSSFADE_MS.to_string(),
                     value,
@@ -576,7 +580,8 @@ impl Db {
     }
 
     pub fn set_crossfade_ms(&self, ms: u32) -> Result<(), DbError> {
-        self.set_setting(KEY_CROSSFADE_MS, &ms.to_string())
+        let clamped = ms.min(MAX_CROSSFADE_MS);
+        self.set_setting(KEY_CROSSFADE_MS, &clamped.to_string())
     }
 
     pub fn get_volume(&self) -> Result<f32, DbError> {
@@ -628,13 +633,34 @@ impl Db {
         )
     }
 
+    pub fn get_instant_pause(&self) -> Result<bool, DbError> {
+        match self.get_setting(KEY_INSTANT_PAUSE)? {
+            Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Ok(true),
+                "false" | "0" => Ok(false),
+                _ => Err(DbError::InvalidSetting {
+                    key: KEY_INSTANT_PAUSE.to_string(),
+                    value,
+                }),
+            },
+            None => Ok(DEFAULT_INSTANT_PAUSE),
+        }
+    }
+
+    pub fn set_instant_pause(&self, enabled: bool) -> Result<(), DbError> {
+        self.set_setting(
+            KEY_INSTANT_PAUSE,
+            if enabled { "true" } else { "false" },
+        )
+    }
+
     pub fn get_crossfade_style(&self) -> Result<CrossfadeStyle, DbError> {
         match self.get_setting(KEY_CROSSFADE_STYLE)? {
             Some(value) => CrossfadeStyle::parse(&value).ok_or(DbError::InvalidSetting {
                 key: KEY_CROSSFADE_STYLE.to_string(),
                 value,
             }),
-            None => Ok(CrossfadeStyle::Smooth),
+            None => Ok(CrossfadeStyle::default()),
         }
     }
 
@@ -743,6 +769,7 @@ mod tests {
                     protocol: StreamProtocol::Hls,
                     mime_type: "audio/ogg; codecs=\"opus\"".to_string(),
                     quality: "hq".to_string(),
+                    preset: Some("opus_0_0".to_string()),
                     snipped: false,
                 },
                 Transcoding {
@@ -750,6 +777,7 @@ mod tests {
                     protocol: StreamProtocol::Progressive,
                     mime_type: "audio/mpeg".to_string(),
                     quality: "sq".to_string(),
+                    preset: Some("mp3_0_0".to_string()),
                     snipped: false,
                 },
             ],
@@ -1039,6 +1067,12 @@ mod tests {
 
         db.set_crossfade_ms(4000).unwrap();
         assert_eq!(db.get_crossfade_ms().unwrap(), 4000);
+        db.set_crossfade_ms(20_000).unwrap();
+        assert_eq!(db.get_crossfade_ms().unwrap(), 20_000);
+        db.set_crossfade_ms(25_000).unwrap();
+        assert_eq!(db.get_crossfade_ms().unwrap(), MAX_CROSSFADE_MS);
+        db.set_setting("crossfade_ms", "30000").unwrap();
+        assert_eq!(db.get_crossfade_ms().unwrap(), MAX_CROSSFADE_MS);
 
         db.set_volume(0.65).unwrap();
         assert!((db.get_volume().unwrap() - 0.65).abs() < f32::EPSILON);
@@ -1055,6 +1089,12 @@ mod tests {
         assert!(!db.get_auto_radio_enabled().unwrap());
         db.set_auto_radio_enabled(true).unwrap();
         assert!(db.get_auto_radio_enabled().unwrap());
+
+        assert!(!db.get_instant_pause().unwrap());
+        db.set_instant_pause(true).unwrap();
+        assert!(db.get_instant_pause().unwrap());
+        db.set_instant_pause(false).unwrap();
+        assert!(!db.get_instant_pause().unwrap());
     }
 
     #[test]
@@ -1077,18 +1117,22 @@ mod tests {
     #[test]
     fn settings_crossfade_style_repeat_and_shuffle_roundtrip() {
         let db = Db::open_in_memory().unwrap();
-        assert_eq!(db.get_crossfade_style().unwrap(), CrossfadeStyle::Smooth);
+        assert_eq!(db.get_crossfade_style().unwrap(), CrossfadeStyle::AutoDj);
         assert_eq!(db.get_repeat_mode().unwrap(), RepeatMode::Off);
         assert!(!db.get_shuffle_enabled().unwrap());
 
         for style in [
             CrossfadeStyle::Linear,
-            CrossfadeStyle::BassSwap,
+            CrossfadeStyle::AutoDj,
             CrossfadeStyle::Smooth,
         ] {
             db.set_crossfade_style(style).unwrap();
             assert_eq!(db.get_crossfade_style().unwrap(), style);
         }
+
+        // Backwards-compatible legacy value deserialization.
+        db.set_setting("crossfade_style", "bass_swap").unwrap();
+        assert_eq!(db.get_crossfade_style().unwrap(), CrossfadeStyle::AutoDj);
 
         for mode in [RepeatMode::All, RepeatMode::One, RepeatMode::Off] {
             db.set_repeat_mode(mode).unwrap();

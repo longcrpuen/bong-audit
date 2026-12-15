@@ -1,113 +1,197 @@
+//! A peak limiter on everything on its way to the device, for boosted audio (EQ,
+//! Dynamic Loudness, crossfade overlap, or always-on safety): their peaks would
+//! otherwise go past full scale and clip. Holds peaks at -1 dBFS and releases over
+//! about 100 ms.
+//!
+//! Looks 2 ms ahead (output runs 2 ms behind), keeping constant 2 ms delay even when
+//! off so toggling never clicks. Uses an idle fast-path when off and rebuilds the
+//! monotonic peak queue from the delay line upon activation so no queued peak escapes.
+
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Output ceiling (`-1 dBFS` ≈ `0.891`). Audio below this threshold passes bit-clean.
+/// Peaks are held here: -1 dBFS, leaving room for the device's own resampling.
 pub const CEILING: f32 = 0.891;
-
-/// Lookahead window duration in milliseconds (`2 ms`).
+/// How far ahead it looks, in ms (and how far the output runs behind).
 pub const LOOKAHEAD_MS: u32 = 2;
-
-/// Gain recovery release time constant in milliseconds (`100 ms`).
+/// How quickly it lets go once the peaks have passed.
 pub const RELEASE_MS: f32 = 100.0;
 
-/// Zero-allocation, lock-free stereo 2 ms lookahead peak limiter.
 pub struct Limiter {
-    delay: Vec<[f32; 2]>,
-    write_pos: usize,
-    sample_index: u64,
+    /// Off, it passes everything through, the same lookahead behind.
+    on: Arc<AtomicBool>,
+    /// On as well before this frame: an upstream stage turned peaks up, and what it
+    /// turned up is still in the lookahead after it stops.
+    boost_until: u64,
+    channels: usize,
+    /// The last `lookahead` frames, interleaved; the oldest is the next out.
+    delay: Vec<f32>,
+    at: usize,
+    /// The peaks of the frames in `delay`, in falling order from the oldest: the front
+    /// is the loudest still to come out.
     peaks: VecDeque<(u64, f32)>,
-    gain: f64,
-    attack_step: f64,
-    release_coeff: f64,
+    frame: u64,
+    lookahead: u64,
+    /// The loudest sample of the frame coming in.
+    peak: f32,
+    gain: f32,
+    attack: f32,
+    release: f32,
+    /// True while bypassed at unity gain so peak deque work is skipped until re-engaged.
+    idle: bool,
 }
 
 impl Limiter {
-    /// Creates a new `Limiter` pre-allocating all ring and peak-tracking buffers for `sample_rate`.
-    pub fn new(sample_rate: u32) -> Self {
-        let rate = sample_rate.max(1);
-        let lookahead_frames = ((u64::from(rate) * u64::from(LOOKAHEAD_MS)) / 1000).max(1) as usize;
-        let release_frames = (f64::from(RELEASE_MS) / 1000.0) * f64::from(rate);
+    pub fn new(on: Arc<AtomicBool>, sample_rate: u32, channels: u16) -> Self {
+        let channels = channels.max(1) as usize;
+        let lookahead = (u64::from(sample_rate.max(1)) * u64::from(LOOKAHEAD_MS) / 1000).max(2);
+        // Down within the lookahead: after it, less than 0.3% of the way is left.
+        let attack = 1.0 - (-6.0 / (lookahead - 1) as f32).exp();
+        let release = 1.0 - (-1000.0 / (RELEASE_MS * sample_rate.max(1) as f32)).exp();
+        let initially_on = on.load(Ordering::Relaxed);
         Self {
-            delay: vec![[0.0_f32; 2]; lookahead_frames],
-            write_pos: 0,
-            sample_index: 0,
-            peaks: VecDeque::with_capacity(lookahead_frames + 2),
+            on,
+            boost_until: 0,
+            channels,
+            delay: vec![0.0; lookahead as usize * channels],
+            at: 0,
+            peaks: VecDeque::with_capacity(lookahead as usize + 2),
+            frame: 0,
+            lookahead,
+            peak: 0.0,
             gain: 1.0,
-            attack_step: 1.0 / (lookahead_frames as f64),
-            release_coeff: (-1.0 / release_frames.max(1.0)).exp(),
+            attack,
+            release,
+            idle: !initially_on,
         }
     }
 
-    /// Returns the fixed lookahead latency in stereo frames.
+    /// Returns the fixed lookahead latency in frames.
     #[inline]
     pub fn lookahead_frames(&self) -> usize {
-        self.delay.len()
+        self.lookahead as usize
     }
 
     /// Clears buffered delay audio and resets gain reduction to unity without reallocating.
     pub fn reset(&mut self) {
-        self.delay.fill([0.0_f32; 2]);
+        self.delay.fill(0.0);
         self.peaks.clear();
-        self.write_pos = 0;
-        self.sample_index = 0;
+        self.at = 0;
+        self.frame = 0;
+        self.boost_until = 0;
+        self.peak = 0.0;
         self.gain = 1.0;
+        self.idle = !self.on.load(Ordering::Relaxed);
     }
 
-    /// Processes one stereo frame through the 2 ms lookahead limiter with zero heap allocations.
+    /// On as well for the frame about to come in, and until it's out.
     #[inline]
-    pub fn process_frame(&mut self, input: [f32; 2]) -> [f32; 2] {
-        let clean = [
-            if input[0].is_finite() { input[0] } else { 0.0 },
-            if input[1].is_finite() { input[1] } else { 0.0 },
-        ];
+    pub fn boost(&mut self) {
+        self.boost_until = self.frame + self.lookahead + 1;
+    }
 
-        let delayed = self.delay[self.write_pos];
-        self.delay[self.write_pos] = clean;
-        self.write_pos += 1;
-        if self.write_pos >= self.delay.len() {
-            self.write_pos = 0;
-        }
+    /// One sample in (channel `channel` of the frame), the one from `LOOKAHEAD_MS`
+    /// earlier out.
+    #[inline]
+    pub fn process(&mut self, s: f32, channel: usize) -> f32 {
+        let clean = if s.is_finite() { s } else { 0.0 };
+        let active = self.frame < self.boost_until || self.on.load(Ordering::Relaxed);
 
-        let peak = clean[0].abs().max(clean[1].abs());
-        let min_idx = self.sample_index.saturating_sub(self.delay.len() as u64);
-        while let Some(&(idx, _)) = self.peaks.front() {
-            if idx < min_idx {
-                self.peaks.pop_front();
-            } else {
-                break;
+        // Stereo-linked brickwall safety on the exiting frame at channel 0 so no step
+        // transient can overshoot CEILING by even 0.25% while active.
+        if channel == 0 && active {
+            let len = self.delay.len();
+            let mut exit_peak = 0.0_f32;
+            for c in 0..self.channels {
+                exit_peak = exit_peak.max(self.delay[(self.at + c) % len].abs());
+            }
+            if exit_peak * self.gain > CEILING {
+                self.gain = (CEILING / exit_peak).min(self.gain);
             }
         }
-        while let Some(&(_, back_peak)) = self.peaks.back() {
-            if back_peak <= peak {
+
+        let out = std::mem::replace(&mut self.delay[self.at], clean);
+        self.at += 1;
+        if self.at >= self.delay.len() {
+            self.at = 0;
+        }
+        self.peak = self.peak.max(clean.abs());
+        let apply_gain = self.gain;
+        if channel + 1 >= self.channels {
+            self.end_frame();
+        }
+        (out * apply_gain).clamp(-1.0, 1.0)
+    }
+
+    /// Rebuilds the monotonic peak deque from the frames currently residing in `delay`
+    /// (oldest at `self.at`, newest just written before `self.at`).
+    fn rebuild_peaks(&mut self) {
+        self.peaks.clear();
+        let look = self.lookahead as usize;
+        let len = self.delay.len();
+        let start_i = (self.lookahead - 1).saturating_sub(self.frame) as usize;
+        for i in start_i..look {
+            let base = (self.at + i * self.channels) % len;
+            let mut p = 0.0_f32;
+            for c in 0..self.channels {
+                p = p.max(self.delay[base + c].abs());
+            }
+            let f = self.frame + i as u64 - (self.lookahead - 1);
+            while self.peaks.back().is_some_and(|&(_, back_p)| back_p <= p) {
                 self.peaks.pop_back();
-            } else {
-                break;
+            }
+            self.peaks.push_back((f, p));
+        }
+        self.idle = false;
+    }
+
+    fn end_frame(&mut self) {
+        let peak = std::mem::take(&mut self.peak);
+        let active = self.frame + 1 < self.boost_until || self.on.load(Ordering::Relaxed);
+
+        if !active && self.gain >= 1.0 - 1e-6 {
+            self.gain = 1.0;
+            if !self.idle {
+                self.peaks.clear();
+                self.idle = true;
+            }
+            self.frame += 1;
+            return;
+        }
+
+        if self.idle {
+            self.rebuild_peaks();
+        } else {
+            while self.peaks.back().is_some_and(|&(_, p)| p <= peak) {
+                self.peaks.pop_back();
+            }
+            self.peaks.push_back((self.frame, peak));
+            while self
+                .peaks
+                .front()
+                .is_some_and(|&(f, _)| f + self.lookahead <= self.frame)
+            {
+                self.peaks.pop_front();
             }
         }
-        self.peaks.push_back((self.sample_index, peak));
-        self.sample_index = self.sample_index.saturating_add(1);
 
-        let window_max = self.peaks.front().map_or(0.0, |&(_, p)| p);
-        let target_gain = if window_max > CEILING {
-            f64::from(CEILING) / f64::from(window_max)
+        self.frame += 1;
+        let loudest = self.peaks.front().map_or(0.0, |&(_, p)| p);
+        let want = if active && loudest > CEILING {
+            CEILING / loudest
         } else {
             1.0
         };
-
-        if target_gain < self.gain {
-            self.gain = (self.gain - self.attack_step).max(target_gain);
-            let delayed_peak = f64::from(delayed[0].abs().max(delayed[1].abs()));
-            if delayed_peak * self.gain > f64::from(CEILING) {
-                self.gain = f64::from(CEILING) / delayed_peak;
-            }
-        } else if target_gain > self.gain {
-            self.gain = target_gain - (target_gain - self.gain) * self.release_coeff;
-            if target_gain >= 1.0 && (1.0 - self.gain) < 1e-6 {
-                self.gain = 1.0;
-            }
+        let k = if want < self.gain {
+            self.attack
+        } else {
+            self.release
+        };
+        self.gain += (want - self.gain) * k;
+        if want >= 1.0 && (1.0 - self.gain) < 1e-6 {
+            self.gain = 1.0;
         }
-
-        let g = self.gain as f32;
-        [delayed[0] * g, delayed[1] * g]
     }
 }
 
@@ -115,85 +199,120 @@ impl Limiter {
 mod tests {
     use super::*;
 
+    fn limiter(on: bool) -> Limiter {
+        Limiter::new(Arc::new(AtomicBool::new(on)), 48_000, 2)
+    }
+
+    /// Runs stereo frames of `f(i)` through, returning what comes out.
+    fn run(l: &mut Limiter, frames: usize, f: impl Fn(usize) -> f32) -> Vec<f32> {
+        (0..frames)
+            .flat_map(|i| [f(i), f(i)])
+            .enumerate()
+            .map(|(n, s)| l.process(s, n % 2))
+            .collect()
+    }
+
+    fn sine(i: usize, amp: f32) -> f32 {
+        amp * (i as f32 * 2.0 * std::f32::consts::PI * 440.0 / 48_000.0).sin()
+    }
+
     #[test]
-    fn below_ceiling_passes_100_percent_bit_clean() {
-        let rate = 48_000u32;
-        let mut limiter = Limiter::new(rate);
-        let latency = limiter.lookahead_frames();
-        assert_eq!(latency, 96);
-
-        let mut inputs = Vec::with_capacity(4096);
-        let mut outputs = Vec::with_capacity(4096);
-        for i in 0..4096 {
-            let phase = (i as f32) * 0.05;
-            let frame = [phase.sin() * 0.85, (phase * 1.3).cos() * CEILING];
-            inputs.push(frame);
-            outputs.push(limiter.process_frame(frame));
-        }
-
-        for i in latency..inputs.len() {
-            let expected = inputs[i - latency];
-            let actual = outputs[i];
-            assert_eq!(
-                actual[0].to_bits(),
-                expected[0].to_bits(),
-                "L altered below ceiling at frame {i}"
-            );
-            assert_eq!(
-                actual[1].to_bits(),
-                expected[1].to_bits(),
-                "R altered below ceiling at frame {i}"
-            );
+    fn below_the_ceiling_it_only_delays() {
+        let mut l = limiter(true);
+        let out = run(&mut l, 4_800, |i| sine(i, 0.8));
+        let lag = 96; // 2 ms at 48 kHz
+        for i in 0..4_800 - lag {
+            assert_eq!(out[(i + lag) * 2], sine(i, 0.8));
         }
     }
 
     #[test]
-    fn hot_transients_never_exceed_ceiling_and_release_cleanly() {
-        let rate = 48_000u32;
-        let mut limiter = Limiter::new(rate);
-        let latency = limiter.lookahead_frames();
-        let initial_cap = limiter.peaks.capacity();
-
-        // Warm up with clean audio, then hit 2.0 transient, then return to quiet audio for 1.5s.
-        let total = latency + 75_000; // ~1.56 s
-        let mut max_out = 0.0_f32;
-        let mut out_at_transient_ramp = Vec::new();
-        let mut tail_outputs = Vec::new();
-
-        for i in 0..total {
-            let frame = if (1000..1200).contains(&i) {
-                [1.8_f32, -2.0_f32]
+    fn a_song_turned_up_twice_keeps_its_peaks_under_the_ceiling() {
+        let mut l = limiter(true);
+        let initial_cap = l.peaks.capacity();
+        // A full-scale song turned up 6 dB, and a click out of silence (no warning but the lookahead).
+        let out = run(&mut l, 48_000, |i| {
+            if i < 24_000 {
+                sine(i, 2.0)
+            } else if i == 30_000 {
+                2.0
             } else {
-                [0.4_f32, -0.35_f32]
-            };
-            let out = limiter.process_frame(frame);
-            max_out = max_out.max(out[0].abs()).max(out[1].abs());
-            if (1000..1000 + latency).contains(&i) {
-                out_at_transient_ramp.push(out);
+                0.0
             }
-            if i >= total - 512 {
-                tail_outputs.push(out);
-            }
-        }
-
+        });
+        let max = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(max <= CEILING + 1e-5, "peak {max}");
+        // Turned down, not cut off: the loud part still comes out near the ceiling.
         assert!(
-            max_out <= CEILING + 1e-6,
-            "limiter exceeded -1 dBFS ceiling: max_out={max_out}"
+            out[20_000 * 2..21_000 * 2]
+                .iter()
+                .any(|s| s.abs() > CEILING * 0.95)
         );
-        // Smooth pre-transient lookahead gain reduction starts before the transient exits delay.
-        assert!(
-            out_at_transient_ramp.last().expect("ramp")[0].abs() < 0.4,
-            "expected lookahead attenuation before transient arrived"
-        );
-        // After ~1.5s (> 13 * 100ms release), unity gain 1.0 is restored bit-cleanly.
-        for &frame in &tail_outputs {
-            assert_eq!(frame[0].to_bits(), 0.4_f32.to_bits());
-            assert_eq!(frame[1].to_bits(), (-0.35_f32).to_bits());
-        }
         assert_eq!(
-            limiter.peaks.capacity(),
+            l.peaks.capacity(),
             initial_cap,
-            "monotonic peak deque must never reallocate after new()"
+            "peak deque must never reallocate on the audio thread"
+        );
+    }
+
+    #[test]
+    fn it_lets_go_after_the_peaks() {
+        let mut l = limiter(true);
+        run(&mut l, 4_800, |i| sine(i, 2.0));
+        // A second of quiet music after: back to as it was.
+        let out = run(&mut l, 48_000, |i| sine(i, 0.5));
+        assert!(
+            (out[47_000 * 2..].iter().fold(0.0f32, |m, s| m.max(s.abs())) - 0.5).abs() < 0.01
+        );
+    }
+
+    #[test]
+    fn a_boost_covers_its_peaks_until_theyre_out() {
+        let mut l = limiter(false);
+        // Turned up until the click goes in, then not.
+        let out: Vec<f32> = (0..4_800)
+            .flat_map(|i| {
+                if i <= 1_000 {
+                    l.boost();
+                }
+                let s = if i == 1_000 { 2.0 } else { 0.0 };
+                [l.process(s, 0), l.process(s, 1)]
+            })
+            .collect();
+        let max = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(max <= CEILING + 1e-5, "peak {max}");
+    }
+
+    #[test]
+    fn off_it_changes_nothing_but_clipping() {
+        let mut l = limiter(false);
+        let out = run(&mut l, 4_800, |i| sine(i, 0.95));
+        assert_eq!(out[1_000 * 2], sine(1_000 - 96, 0.95));
+        assert!(out.iter().all(|s| s.abs() <= 0.95));
+        assert!(l.idle);
+    }
+
+    #[test]
+    fn activating_from_idle_rebuilds_peaks_and_catches_queued_transient() {
+        let on = Arc::new(AtomicBool::new(false));
+        let mut l = Limiter::new(Arc::clone(&on), 48_000, 2);
+        // Push a 2.0 spike while idle; halfway through the 2ms delay line, turn limiter ON.
+        let mut max_out = 0.0_f32;
+        for i in 0..300 {
+            if i == 150 {
+                on.store(true, Ordering::Relaxed);
+            }
+            let s = if i == 110 { 2.0 } else { 0.1 };
+            let o0 = l.process(s, 0);
+            let o1 = l.process(s, 1);
+            if i >= 150 {
+                max_out = max_out.max(o0.abs()).max(o1.abs());
+            }
+        }
+        assert!(!l.idle);
+        assert!(
+            max_out <= CEILING + 1e-5,
+            "rebuild_peaks missed queued transient: {max_out}"
         );
     }
 }

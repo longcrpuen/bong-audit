@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -48,7 +48,10 @@ pub const HLS_SEGMENT_CACHE_MAX_BYTES: usize = 3 * 1024 * 1024;
 /// Compact stack size for blocking Symphonia decoder threads (256 KB vs 2 MB Windows default).
 const DECODER_THREAD_STACK_BYTES: usize = 256 * 1024;
 
-type InitSignal = Arc<Mutex<Option<oneshot::Sender<Result<(), String>>>>>;
+/// Per-request and per-chunk stall timeout for progressive and HLS media reads.
+pub const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+type InitSignal = Arc<Mutex<Option<oneshot::Sender<Result<u32, String>>>>>;
 
 static CODEC_REGISTRY: LazyLock<CodecRegistry> = LazyLock::new(build_codec_registry);
 static FORMAT_PROBE: LazyLock<Probe> = LazyLock::new(build_format_probe);
@@ -76,7 +79,7 @@ pub fn build_format_probe() -> Probe {
     probe
 }
 
-fn resolve_init_signal(signal: &InitSignal, result: Result<(), String>) {
+fn resolve_init_signal(signal: &InitSignal, result: Result<u32, String>) {
     if let Ok(mut guard) = signal.lock() {
         if let Some(tx) = guard.take() {
             let _ = tx.send(result);
@@ -549,6 +552,10 @@ impl TrackStreamSession {
                 .store(total_bytes, Ordering::Release);
         }
     }
+
+    pub fn cancel(&self) {
+        self.session_cancel.cancel();
+    }
 }
 
 impl Drop for TrackStreamSession {
@@ -570,6 +577,8 @@ pub struct StreamDecodeRequest {
     pub dst_sample_rate: u32,
     pub compressed_buffer_bytes: usize,
     pub is_seek: bool,
+    pub reject_low_rate_aac: bool,
+    pub yield_while: Option<Arc<AtomicUsize>>,
     pub cancel: CancellationToken,
 }
 
@@ -580,6 +589,7 @@ pub struct DecodedVoiceStream {
     pub has_audio: Arc<AtomicBool>,
     pub error: Arc<Mutex<Option<String>>>,
     pub start_offset_frames: u64,
+    pub probed_sample_rate: u32,
 }
 
 /// Spawns async HTTP streaming + blocking Symphonia decoding into a bounded stereo `f32` ringbuf.
@@ -596,7 +606,7 @@ fn spawn_stream_decoder_with_signal(
     sc: ScClient,
     rt: &tokio::runtime::Handle,
     req: StreamDecodeRequest,
-) -> (DecodedVoiceStream, oneshot::Receiver<Result<(), String>>) {
+) -> (DecodedVoiceStream, oneshot::Receiver<Result<u32, String>>) {
     let rb = HeapRb::<f32>::new(PCM_RINGBUF_SAMPLES);
     let (pcm_tx, pcm_rx) = rb.split();
     let eof = Arc::new(AtomicBool::new(false));
@@ -644,6 +654,7 @@ fn spawn_stream_decoder_with_signal(
             has_audio,
             error,
             start_offset_frames,
+            probed_sample_rate: 0,
         },
         init_rx,
     )
@@ -663,7 +674,7 @@ pub async fn spawn_stream_decoder_verified(
         ..req
     };
 
-    let (decoded, init_rx) = spawn_stream_decoder_with_signal(sc, rt, cand_req);
+    let (mut decoded, init_rx) = spawn_stream_decoder_with_signal(sc, rt, cand_req);
 
     let outcome = tokio::select! {
         _ = parent_cancel.cancelled() => {
@@ -674,7 +685,10 @@ pub async fn spawn_stream_decoder_verified(
     };
 
     match outcome {
-        Ok(Ok(())) => Ok(decoded),
+        Ok(Ok(probed_rate)) => {
+            decoded.probed_sample_rate = probed_rate;
+            Ok(decoded)
+        }
         Ok(Err(err_msg)) => {
             cand_cancel.cancel();
             drop(decoded);
@@ -739,12 +753,13 @@ pub async fn start_track_decoder_with_fallback_bounded(
         preferred_session,
         compressed_buffer_bytes,
         is_seek,
+        None,
         cancel,
     )
     .await
 }
 
-/// Resolves and starts decoding a `Track` with explicit buffer cap and `is_seek` readiness gate.
+/// Resolves and starts decoding a `Track` with explicit buffer cap, `is_seek`, and optional prefetch yield flag.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_track_decoder_with_options(
     sc: ScClient,
@@ -756,6 +771,7 @@ pub async fn start_track_decoder_with_options(
     preferred_session: Option<Arc<TrackStreamSession>>,
     compressed_buffer_bytes: usize,
     is_seek: bool,
+    yield_while: Option<Arc<AtomicUsize>>,
     cancel: CancellationToken,
 ) -> Result<(Arc<TrackStreamSession>, DecodedVoiceStream), String> {
     if cancel.is_cancelled() {
@@ -781,12 +797,23 @@ pub async fn start_track_decoder_with_options(
                 dst_sample_rate,
                 compressed_buffer_bytes: cap_bytes,
                 is_seek,
+                reject_low_rate_aac: false,
+                yield_while: yield_while.clone(),
                 cancel: cancel.clone(),
             },
         )
         .await
         {
-            Ok(decoded) => return Ok((pref_session, decoded)),
+            Ok(decoded) => {
+                info!(
+                    "selected cached stream session: preset={:?}, mime='{}', protocol={:?}, sample_rate={} Hz",
+                    pref_session.stream_info.preset.as_deref().unwrap_or("none"),
+                    pref_session.stream_info.mime_type,
+                    pref_session.stream_info.protocol,
+                    decoded.probed_sample_rate
+                );
+                return Ok((pref_session, decoded));
+            }
             Err(err) => {
                 if cancel.is_cancelled() {
                     return Err("cancelled".to_string());
@@ -814,8 +841,20 @@ pub async fn start_track_decoder_with_options(
         let stream_info = match sc.resolve_transcoding_stream_url(transcoding, &cancel).await {
             Ok(Some(info)) => info,
             Ok(None) => {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".to_string());
+                }
+                let preset = transcoding.preset.as_deref().unwrap_or("none");
+                warn!(
+                    candidate_index = idx + 1,
+                    preset,
+                    protocol = ?transcoding.protocol,
+                    mime = %transcoding.mime_type,
+                    reason = "None (unavailable: 401/403/404 or empty URL)",
+                    "transcoding stream URL unavailable; trying next candidate"
+                );
                 attempt_errors.push(format!(
-                    "#{}: unavailable (mime='{}', protocol={:?})",
+                    "#{}: unavailable (preset={preset}, mime='{}', protocol={:?})",
                     idx + 1,
                     transcoding.mime_type,
                     transcoding.protocol
@@ -824,8 +863,20 @@ pub async fn start_track_decoder_with_options(
             }
             Err(ScError::Cancelled) => return Err("cancelled".to_string()),
             Err(err) => {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".to_string());
+                }
+                let preset = transcoding.preset.as_deref().unwrap_or("none");
+                warn!(
+                    candidate_index = idx + 1,
+                    preset,
+                    protocol = ?transcoding.protocol,
+                    mime = %transcoding.mime_type,
+                    reason = %err,
+                    "transcoding stream URL resolution failed; trying next candidate"
+                );
                 attempt_errors.push(format!(
-                    "#{}: URL error (mime='{}', protocol={:?}): {err}",
+                    "#{}: URL error (preset={preset}, mime='{}', protocol={:?}): {err}",
                     idx + 1,
                     transcoding.mime_type,
                     transcoding.protocol
@@ -834,6 +885,10 @@ pub async fn start_track_decoder_with_options(
             }
         };
 
+        let has_later_unencrypted_candidate = ranked[idx + 1..]
+            .iter()
+            .any(|next| !stream::is_encrypted_transcoding(next) && next.snipped == transcoding.snipped);
+        let reject_low_rate_aac = has_later_unencrypted_candidate;
         let candidate_session = Arc::new(TrackStreamSession::new(track.id, stream_info.clone()));
 
         match spawn_stream_decoder_verified(
@@ -848,31 +903,36 @@ pub async fn start_track_decoder_with_options(
                 dst_sample_rate,
                 compressed_buffer_bytes: cap_bytes,
                 is_seek,
+                reject_low_rate_aac,
+                yield_while: yield_while.clone(),
                 cancel: cancel.clone(),
             },
         )
         .await
         {
             Ok(decoded) => {
-                if idx > 0 {
-                    info!(
-                        "transcoding fallback succeeded on candidate #{} (mime='{}', protocol={:?})",
-                        idx + 1,
-                        stream_info.mime_type,
-                        stream_info.protocol
-                    );
-                }
+                info!(
+                    "selected stream candidate #{}: preset={:?}, mime='{}', protocol={:?}, sample_rate={} Hz",
+                    idx + 1,
+                    stream_info.preset.as_deref().unwrap_or("none"),
+                    stream_info.mime_type,
+                    stream_info.protocol,
+                    decoded.probed_sample_rate
+                );
                 return Ok((candidate_session, decoded));
             }
             Err(err) => {
+                candidate_session.cancel();
                 if cancel.is_cancelled() {
                     return Err("cancelled".to_string());
                 }
                 warn!(
-                    "transcoding candidate #{} failed (mime='{}', protocol={:?}): {err}; trying next",
-                    idx + 1,
-                    stream_info.mime_type,
-                    stream_info.protocol
+                    candidate_index = idx + 1,
+                    preset = stream_info.preset.as_deref().unwrap_or("none"),
+                    protocol = ?stream_info.protocol,
+                    mime = %stream_info.mime_type,
+                    reason = %err,
+                    "transcoding candidate failed decode init; trying next candidate"
                 );
                 attempt_errors.push(format!("#{}: {err}", idx + 1));
             }
@@ -914,6 +974,8 @@ pub fn prefetch_hls_seek_target(
         rt,
         &cache,
         &session_cancel,
+        &session_cancel,
+        None,
         idx,
         &playlist.segments[idx].url,
     );
@@ -929,9 +991,64 @@ pub fn prefetch_hls_seek_target(
                 rt,
                 &cache,
                 &session_cancel,
+                &session_cancel,
+                None,
                 idx + 1,
                 &playlist.segments[idx + 1].url,
             );
+        }
+    }
+}
+
+async fn yield_if_active_filling(
+    yield_while: Option<&Arc<AtomicUsize>>,
+    cancel: &CancellationToken,
+) -> bool {
+    while yield_while.is_some_and(|c| c.load(Ordering::Acquire) > 0) {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return false,
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    }
+    !cancel.is_cancelled()
+}
+
+async fn send_with_timeout(
+    req: reqwest::RequestBuilder,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    context: &str,
+) -> Result<reqwest::Response, String> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("cancelled".to_string()),
+        res = tokio::time::timeout(timeout, req.send()) => {
+            match res {
+                Ok(Ok(resp)) => Ok(resp),
+                Ok(Err(e)) => Err(format!("{context} request failed: {e}")),
+                Err(_) => Err(format!("{context} request timed out after {}ms", timeout.as_millis())),
+            }
+        }
+    }
+}
+
+async fn next_chunk_with_timeout(
+    resp: &mut reqwest::Response,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    context: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("cancelled".to_string()),
+        res = tokio::time::timeout(timeout, resp.chunk()) => {
+            match res {
+                Ok(Ok(Some(bytes))) => Ok(Some(bytes.to_vec())),
+                Ok(Ok(None)) => Ok(None),
+                Ok(Err(e)) => Err(format!("{context} read failed: {e}")),
+                Err(_) => Err(format!("{context} stalled after {}ms", timeout.as_millis())),
+            }
         }
     }
 }
@@ -1033,14 +1150,18 @@ async fn feed_progressive(
 
     if supports_byte_range_seek {
         if content_length.is_none() {
-            let head_resp = tokio::select! {
-                _ = req.cancel.cancelled() => {
-                    eof.store(true, Ordering::Release);
-                    return Ok(());
-                }
-                res = client.head(&req.stream_info.url).send() => res,
-            };
-            if let Ok(head) = head_resp {
+            if !yield_if_active_filling(req.yield_while.as_ref(), &req.cancel).await {
+                eof.store(true, Ordering::Release);
+                return Ok(());
+            }
+            if let Ok(head) = send_with_timeout(
+                client.head(&req.stream_info.url),
+                STREAM_STALL_TIMEOUT,
+                &req.cancel,
+                "HTTP HEAD",
+            )
+            .await
+            {
                 if matches!(head.status(), StatusCode::FORBIDDEN | StatusCode::GONE) {
                     return Err(format!("HTTP stream expired: {}", head.status()));
                 }
@@ -1064,51 +1185,65 @@ async fn feed_progressive(
             .as_ref()
             .and_then(|s| s.cached_ogg_header_bytes());
         if is_ogg && ogg_hdr.is_none() {
-            let hdr_resp = tokio::select! {
-                _ = req.cancel.cancelled() => {
-                    eof.store(true, Ordering::Release);
-                    return Ok(());
-                }
-                res = client
+            if !yield_if_active_filling(req.yield_while.as_ref(), &req.cancel).await {
+                eof.store(true, Ordering::Release);
+                return Ok(());
+            }
+            if let Ok(mut r) = send_with_timeout(
+                client
                     .get(&req.stream_info.url)
-                    .header(RANGE, "bytes=0-16383")
-                    .send() => res,
-            };
-            if let Ok(r) = hdr_resp {
+                    .header(RANGE, "bytes=0-16383"),
+                STREAM_STALL_TIMEOUT,
+                &req.cancel,
+                "Ogg header range",
+            )
+            .await
+            {
                 if r.status().is_success() {
                     if let Some(total) = parse_content_range_total(r.headers()) {
                         if let Some(ref sess) = req.session {
                             sess.set_progressive_total_bytes(total);
                         }
                     }
-                    if let Ok(bytes) = r.bytes().await {
-                        if let Some(slice) = extract_ogg_header_pages(&bytes) {
-                            let arc: Arc<[u8]> = Arc::from(slice);
-                            if let Some(ref sess) = req.session {
-                                sess.set_ogg_header_bytes(Arc::clone(&arc));
-                            }
-                            ogg_hdr = Some(arc);
+                    let mut bytes = Vec::new();
+                    while let Ok(Some(chunk)) = next_chunk_with_timeout(
+                        &mut r,
+                        STREAM_STALL_TIMEOUT,
+                        &req.cancel,
+                        "Ogg header chunk",
+                    )
+                    .await
+                    {
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    if let Some(slice) = extract_ogg_header_pages(&bytes) {
+                        let arc: Arc<[u8]> = Arc::from(slice);
+                        if let Some(ref sess) = req.session {
+                            sess.set_ogg_header_bytes(Arc::clone(&arc));
                         }
+                        ogg_hdr = Some(arc);
                     }
                 }
             }
         }
 
         if effective_total > 4096 && (!is_ogg || ogg_hdr.is_some()) {
+            if !yield_if_active_filling(req.yield_while.as_ref(), &req.cancel).await {
+                eof.store(true, Ordering::Release);
+                return Ok(());
+            }
             let est_offset = ((u128::from(effective_total) * u128::from(req.seek_ms))
                 / u128::from(req.duration_ms)) as u64;
             let offset = est_offset.min(effective_total.saturating_sub(4096));
-            let range_resp = tokio::select! {
-                _ = req.cancel.cancelled() => {
-                    eof.store(true, Ordering::Release);
-                    return Ok(());
-                }
-                res = client
+            let range_resp = send_with_timeout(
+                client
                     .get(&req.stream_info.url)
-                    .header(RANGE, format!("bytes={offset}-"))
-                    .send() => res,
-            }
-            .map_err(|e| format!("HTTP range request failed: {e}"))?;
+                    .header(RANGE, format!("bytes={offset}-")),
+                STREAM_STALL_TIMEOUT,
+                &req.cancel,
+                "HTTP range",
+            )
+            .await?;
 
             if range_resp.status() == StatusCode::PARTIAL_CONTENT {
                 if let Some(total) = parse_content_range_total(range_resp.headers()) {
@@ -1138,14 +1273,17 @@ async fn feed_progressive(
     let mut resp = match response {
         Some(r) => r,
         None => {
-            let r = tokio::select! {
-                _ = req.cancel.cancelled() => {
-                    eof.store(true, Ordering::Release);
-                    return Ok(());
-                }
-                res = client.get(&req.stream_info.url).send() => res,
+            if !yield_if_active_filling(req.yield_while.as_ref(), &req.cancel).await {
+                eof.store(true, Ordering::Release);
+                return Ok(());
             }
-            .map_err(|e| format!("HTTP stream request failed: {e}"))?;
+            let r = send_with_timeout(
+                client.get(&req.stream_info.url),
+                STREAM_STALL_TIMEOUT,
+                &req.cancel,
+                "HTTP stream",
+            )
+            .await?;
             if !r.status().is_success() {
                 return Err(format!("HTTP stream error: {}", r.status()));
             }
@@ -1178,6 +1316,8 @@ async fn feed_progressive(
         req.dst_sample_rate,
         skip_ms,
         req.is_seek,
+        req.yield_while.is_some(),
+        req.reject_low_rate_aac,
         pcm_tx,
         Arc::clone(&eof),
         has_audio,
@@ -1202,17 +1342,15 @@ async fn feed_progressive(
     let mut ogg_probe = Vec::<u8>::new();
 
     loop {
-        if req.cancel.is_cancelled() {
+        if req.cancel.is_cancelled()
+            || !yield_if_active_filling(req.yield_while.as_ref(), &req.cancel).await
+        {
             shared.mark_cancelled();
             break;
         }
-        let chunk_res = tokio::select! {
-            _ = req.cancel.cancelled() => {
-                shared.mark_cancelled();
-                break;
-            }
-            chunk = resp.chunk() => chunk,
-        };
+        let chunk_res =
+            next_chunk_with_timeout(&mut resp, STREAM_STALL_TIMEOUT, &req.cancel, "HTTP chunk")
+                .await;
         match chunk_res {
             Ok(Some(bytes)) => {
                 if capture_ogg_hdr {
@@ -1264,23 +1402,30 @@ async fn feed_progressive(
                 break;
             }
             Err(e) => {
+                if e == "cancelled" {
+                    shared.mark_cancelled();
+                    return Ok(());
+                }
                 shared.mark_eof();
-                return Err(format!("HTTP chunk read failed: {e}"));
+                return Err(e);
             }
         }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ensure_hls_segment_entry(
     client: &reqwest::Client,
     rt: &tokio::runtime::Handle,
     cache: &Arc<Mutex<HlsSegmentCache>>,
     session_cancel: &CancellationToken,
+    req_cancel: &CancellationToken,
+    yield_while: Option<Arc<AtomicUsize>>,
     seg_idx: usize,
     seg_url: &str,
 ) -> Option<SegmentCacheEntry> {
-    if session_cancel.is_cancelled() {
+    if session_cancel.is_cancelled() || req_cancel.is_cancelled() {
         return None;
     }
     let (entry, is_new) = {
@@ -1291,14 +1436,17 @@ fn ensure_hls_segment_entry(
         if let SegmentCacheEntry::InFlight(ref shared_seg) = entry {
             let client_c = client.clone();
             let cache_c = Arc::clone(cache);
-            let cancel_c = session_cancel.clone();
+            let session_cancel_c = session_cancel.clone();
+            let req_cancel_c = req_cancel.clone();
             let seg_c = Arc::clone(shared_seg);
             let url_c = seg_url.to_string();
             rt.spawn(async move {
                 download_hls_segment_into_cache(
                     client_c,
                     cache_c,
-                    cancel_c,
+                    session_cancel_c,
+                    req_cancel_c,
+                    yield_while,
                     seg_idx,
                     url_c,
                     seg_c,
@@ -1322,17 +1470,39 @@ fn fail_and_remove_inflight(
     shared_seg.fail(err_msg);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_hls_segment_into_cache(
     client: reqwest::Client,
     cache: Arc<Mutex<HlsSegmentCache>>,
     session_cancel: CancellationToken,
+    req_cancel: CancellationToken,
+    yield_while: Option<Arc<AtomicUsize>>,
     seg_idx: usize,
     url: String,
     shared_seg: Arc<SharedStreamingSegment>,
 ) {
-    if session_cancel.is_cancelled() {
+    let is_cancelled = || session_cancel.is_cancelled() || req_cancel.is_cancelled();
+    if is_cancelled() {
         fail_and_remove_inflight(&cache, seg_idx, &shared_seg, "cancelled".to_string());
         return;
+    }
+
+    while yield_while
+        .as_ref()
+        .is_some_and(|c| c.load(Ordering::Acquire) > 0)
+    {
+        tokio::select! {
+            biased;
+            _ = session_cancel.cancelled() => {
+                fail_and_remove_inflight(&cache, seg_idx, &shared_seg, "cancelled".to_string());
+                return;
+            }
+            _ = req_cancel.cancelled() => {
+                fail_and_remove_inflight(&cache, seg_idx, &shared_seg, "cancelled".to_string());
+                return;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
     }
 
     let resp_res = tokio::select! {
@@ -1341,17 +1511,30 @@ async fn download_hls_segment_into_cache(
             fail_and_remove_inflight(&cache, seg_idx, &shared_seg, "cancelled".to_string());
             return;
         }
-        res = client.get(&url).send() => res,
+        _ = req_cancel.cancelled() => {
+            fail_and_remove_inflight(&cache, seg_idx, &shared_seg, "cancelled".to_string());
+            return;
+        }
+        res = tokio::time::timeout(STREAM_STALL_TIMEOUT, client.get(&url).send()) => res,
     };
 
     let mut resp = match resp_res {
-        Ok(r) => r,
-        Err(e) => {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
             fail_and_remove_inflight(
                 &cache,
                 seg_idx,
                 &shared_seg,
                 format!("HLS segment request failed: {e}"),
+            );
+            return;
+        }
+        Err(_) => {
+            fail_and_remove_inflight(
+                &cache,
+                seg_idx,
+                &shared_seg,
+                "HLS segment request timed out".to_string(),
             );
             return;
         }
@@ -1368,32 +1551,63 @@ async fn download_hls_segment_into_cache(
     }
 
     loop {
+        while yield_while
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Acquire) > 0)
+        {
+            tokio::select! {
+                biased;
+                _ = session_cancel.cancelled() => {
+                    fail_and_remove_inflight(&cache, seg_idx, &shared_seg, "cancelled".to_string());
+                    return;
+                }
+                _ = req_cancel.cancelled() => {
+                    fail_and_remove_inflight(&cache, seg_idx, &shared_seg, "cancelled".to_string());
+                    return;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+        }
+
         let chunk_res = tokio::select! {
             biased;
             _ = session_cancel.cancelled() => {
                 fail_and_remove_inflight(&cache, seg_idx, &shared_seg, "cancelled".to_string());
                 return;
             }
-            chunk = resp.chunk() => chunk,
+            _ = req_cancel.cancelled() => {
+                fail_and_remove_inflight(&cache, seg_idx, &shared_seg, "cancelled".to_string());
+                return;
+            }
+            chunk = tokio::time::timeout(STREAM_STALL_TIMEOUT, resp.chunk()) => chunk,
         };
 
         match chunk_res {
-            Ok(Some(bytes)) => {
+            Ok(Ok(Some(bytes))) => {
                 shared_seg.append_bytes(&bytes);
             }
-            Ok(None) => {
+            Ok(Ok(None)) => {
                 let arc = shared_seg.mark_done();
                 if let Ok(mut guard) = cache.lock() {
                     guard.finish_inflight(seg_idx, &shared_seg, arc);
                 }
                 return;
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 fail_and_remove_inflight(
                     &cache,
                     seg_idx,
                     &shared_seg,
                     format!("HLS segment read failed: {e}"),
+                );
+                return;
+            }
+            Err(_) => {
+                fail_and_remove_inflight(
+                    &cache,
+                    seg_idx,
+                    &shared_seg,
+                    "HLS segment chunk stalled".to_string(),
                 );
                 return;
             }
@@ -1553,6 +1767,372 @@ async fn stream_segment_from_entry(
     }
 }
 
+/// Strips leading ID3v2 tags (e.g. Apple HLS packed audio timestamps) from `data`.
+pub fn skip_id3(mut data: &[u8]) -> &[u8] {
+    while data.len() >= 10
+        && &data[..3] == b"ID3"
+        && data[6..10].iter().all(|&b| b & 0x80 == 0)
+    {
+        let size = data[6..10]
+            .iter()
+            .fold(0usize, |acc, &b| (acc << 7) | usize::from(b & 0x7F));
+        let footer = if data[5] & 0x10 != 0 { 10 } else { 0 };
+        let end = (10 + size + footer).min(data.len());
+        if end == 0 {
+            break;
+        }
+        data = &data[end..];
+    }
+    data
+}
+
+/// Returns `true` when `data` is a non-empty multiple of 188-byte MPEG-TS packets starting with `0x47`.
+pub fn is_mpeg_ts_segment(data: &[u8]) -> bool {
+    data.len() >= 188
+        && data.len().is_multiple_of(188)
+        && data.as_chunks::<188>().0.iter().all(|pkt| pkt[0] == 0x47)
+}
+
+fn validate_adts_frames(data: &[u8]) -> Result<(), String> {
+    let mut off = 0usize;
+    while off < data.len() {
+        let hdr = data
+            .get(off..off + 7)
+            .ok_or_else(|| "truncated ADTS header in MPEG-TS segment".to_string())?;
+        if hdr[0] != 0xFF || (hdr[1] & 0xF6) != 0xF0 {
+            return Err("invalid ADTS sync in MPEG-TS segment".to_string());
+        }
+        let header_len = if hdr[1] & 1 == 1 { 7 } else { 9 };
+        let frame_len = (usize::from(hdr[3] & 3) << 11)
+            | (usize::from(hdr[4]) << 3)
+            | (usize::from(hdr[5]) >> 5);
+        if frame_len < header_len || off + frame_len > data.len() {
+            return Err("incomplete ADTS frame in MPEG-TS segment".to_string());
+        }
+        off += frame_len;
+    }
+    Ok(())
+}
+
+/// Demuxes the primary audio elementary stream (AAC ADTS `0x0F` or MPEG audio `0x03`/`0x04`)
+/// from a complete 188-byte-aligned MPEG-TS HLS segment, stripping PES/ID3 headers.
+pub fn unpack_mpeg_ts_audio(segment: &[u8]) -> Result<Vec<u8>, String> {
+    if !is_mpeg_ts_segment(segment) {
+        return Err("invalid MPEG-TS segment".to_string());
+    }
+
+    let mut pmt_pid: Option<u16> = None;
+    let mut audio_pid: Option<u16> = None;
+    let mut audio_stream_type: Option<u8> = None;
+    let mut prev_cc: Option<u8> = None;
+    let mut pes_skip = 0usize;
+    let mut audio = Vec::with_capacity(segment.len() / 2);
+
+    for pkt in segment.as_chunks::<188>().0 {
+        if pkt[1] & 0x80 != 0 {
+            return Err("MPEG-TS transport error indicator set".to_string());
+        }
+        let pid = (u16::from(pkt[1] & 0x1F) << 8) | u16::from(pkt[2]);
+        let pusi = (pkt[1] & 0x40) != 0;
+        let afc = (pkt[3] >> 4) & 0x03;
+        let cc = pkt[3] & 0x0F;
+
+        let mut off = 4usize;
+        let mut discontinuity = false;
+        if afc & 0x02 != 0 {
+            let af_len = usize::from(pkt[4]);
+            if af_len > 0 && 5 < 188 {
+                discontinuity = (pkt[5] & 0x80) != 0;
+            }
+            off = 5 + af_len;
+        }
+        if afc & 0x01 == 0 || off >= 188 {
+            continue;
+        }
+        let payload = &pkt[off..];
+
+        if pid == 0x0000 {
+            if !pusi || payload.is_empty() {
+                continue;
+            }
+            let ptr = usize::from(payload[0]);
+            let Some(sec) = payload.get(1 + ptr..) else {
+                continue;
+            };
+            if sec.len() < 8 || sec[0] != 0x00 {
+                continue;
+            }
+            let sec_len = (usize::from(sec[1] & 0x0F) << 8) | usize::from(sec[2]);
+            let table_end = (3 + sec_len).saturating_sub(4).min(sec.len());
+            let mut idx = 8usize;
+            while idx + 4 <= table_end {
+                let prog_num = (u16::from(sec[idx]) << 8) | u16::from(sec[idx + 1]);
+                let cand_pid = (u16::from(sec[idx + 2] & 0x1F) << 8) | u16::from(sec[idx + 3]);
+                if prog_num != 0 {
+                    pmt_pid = Some(cand_pid);
+                    break;
+                }
+                idx += 4;
+            }
+        } else if Some(pid) == pmt_pid {
+            if !pusi || payload.is_empty() {
+                continue;
+            }
+            let ptr = usize::from(payload[0]);
+            let Some(sec) = payload.get(1 + ptr..) else {
+                continue;
+            };
+            if sec.len() < 12 || sec[0] != 0x02 {
+                continue;
+            }
+            let sec_len = (usize::from(sec[1] & 0x0F) << 8) | usize::from(sec[2]);
+            let prog_info_len = (usize::from(sec[10] & 0x0F) << 8) | usize::from(sec[11]);
+            let table_end = (3 + sec_len).saturating_sub(4).min(sec.len());
+            let mut idx = 12 + prog_info_len;
+            while idx + 5 <= table_end {
+                let stype = sec[idx];
+                let es_pid = (u16::from(sec[idx + 1] & 0x1F) << 8) | u16::from(sec[idx + 2]);
+                let es_info_len =
+                    (usize::from(sec[idx + 3] & 0x0F) << 8) | usize::from(sec[idx + 4]);
+                if matches!(stype, 0x0F | 0x03 | 0x04) && audio_pid.is_none() {
+                    audio_pid = Some(es_pid);
+                    audio_stream_type = Some(stype);
+                    break;
+                }
+                idx += 5 + es_info_len;
+            }
+        } else if Some(pid) == audio_pid {
+            if let Some(prev) = prev_cc {
+                if !discontinuity {
+                    if cc == prev {
+                        continue;
+                    }
+                    if cc != ((prev + 1) & 0x0F) {
+                        return Err("damaged MPEG-TS audio continuity".to_string());
+                    }
+                }
+            }
+            prev_cc = Some(cc);
+
+            if pusi {
+                pes_skip = 0;
+                if payload.len() < 9 || payload[0..3] != [0x00, 0x00, 0x01] {
+                    return Err("invalid PES header in MPEG-TS audio".to_string());
+                }
+                let hdr_len = 9 + usize::from(payload[8]);
+                if hdr_len <= payload.len() {
+                    audio.extend_from_slice(&payload[hdr_len..]);
+                } else {
+                    pes_skip = hdr_len - payload.len();
+                }
+            } else if pes_skip >= payload.len() {
+                pes_skip -= payload.len();
+            } else {
+                audio.extend_from_slice(&payload[pes_skip..]);
+                pes_skip = 0;
+            }
+        }
+    }
+
+    let clean = skip_id3(&audio);
+    if clean.is_empty() {
+        return Err("no audio frames in MPEG-TS segment".to_string());
+    }
+    if audio_stream_type == Some(0x0F) {
+        validate_adts_frames(clean)?;
+    }
+    Ok(clean.to_vec())
+}
+
+fn read_mp4_box_header(data: &[u8], pos: usize) -> Option<(usize, [u8; 4], usize)> {
+    let hdr = data.get(pos..pos + 8)?;
+    let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let box_type: [u8; 4] = [hdr[4], hdr[5], hdr[6], hdr[7]];
+    if size32 == 0 {
+        Some((data.len() - pos, box_type, 8))
+    } else if size32 == 1 {
+        let ext = data.get(pos + 8..pos + 16)?;
+        let size64 = u64::from_be_bytes(ext.try_into().ok()?) as usize;
+        (size64 >= 16 && pos + size64 <= data.len()).then_some((size64, box_type, 16))
+    } else {
+        let size = size32 as usize;
+        (size >= 8 && pos + size <= data.len()).then_some((size, box_type, 8))
+    }
+}
+
+fn looks_like_fmp4_segment(data: &[u8]) -> bool {
+    matches!(
+        read_mp4_box_header(data, 0),
+        Some((_, btype, _)) if matches!(&btype, b"ftyp" | b"styp" | b"sidx" | b"moof")
+    )
+}
+
+/// Rewrites explicit `tfhd.base_data_offset` values inside each `moof`/`traf` of an fMP4 HLS
+/// segment to match `stream_offset` in the concatenated `StreamingByteSource`, preventing backward
+/// seeks or `AtomError::SeekOutOfRange` in Symphonia's `IsoMp4Reader`.
+pub fn patch_fmp4_segment_base_offsets(seg: &mut [u8], stream_offset: u64) {
+    let mut pos = 0usize;
+    let mut pending_moof: Option<(usize, usize, usize)> = None;
+
+    while let Some((size, box_type, hdr_len)) = read_mp4_box_header(seg, pos) {
+        let end = pos + size;
+        if &box_type == b"moof" {
+            pending_moof = Some((pos, hdr_len, end));
+        } else if &box_type == b"mdat" {
+            if let Some((moof_pos, moof_hdr_len, moof_end)) = pending_moof.take() {
+                let mdat_payload_pos = pos + hdr_len;
+                let mdat_end = end;
+                patch_moof_trafs(
+                    seg,
+                    moof_pos,
+                    moof_pos + moof_hdr_len,
+                    moof_end,
+                    mdat_payload_pos,
+                    mdat_end,
+                    stream_offset,
+                );
+            }
+        }
+        pos = end;
+    }
+}
+
+fn patch_moof_trafs(
+    seg: &mut [u8],
+    moof_pos: usize,
+    mut pos: usize,
+    moof_end: usize,
+    mdat_payload_pos: usize,
+    mdat_end: usize,
+    stream_offset: u64,
+) {
+    while pos < moof_end {
+        let Some((size, box_type, hdr_len)) = read_mp4_box_header(&seg[..moof_end], pos) else {
+            break;
+        };
+        let end = pos + size;
+        if &box_type == b"traf" {
+            let mut tfhd_info: Option<(usize, usize, usize)> = None;
+            let mut trun_data_offset: Option<i32> = None;
+            let mut inner = pos + hdr_len;
+            while inner < end {
+                let Some((csize, ctype, chdr)) = read_mp4_box_header(&seg[..end], inner) else {
+                    break;
+                };
+                let cend = inner + csize;
+                if &ctype == b"tfhd" {
+                    tfhd_info = Some((inner + chdr, cend, chdr));
+                } else if &ctype == b"trun" && trun_data_offset.is_none() {
+                    let payload = inner + chdr;
+                    if payload + 12 <= cend {
+                        let flags = u32::from_be_bytes([
+                            0,
+                            seg[payload + 1],
+                            seg[payload + 2],
+                            seg[payload + 3],
+                        ]);
+                        if (flags & 0x000001) != 0 {
+                            trun_data_offset = Some(i32::from_be_bytes(
+                                seg[payload + 8..payload + 12].try_into().unwrap_or([0; 4]),
+                            ));
+                        }
+                    }
+                }
+                inner = cend;
+            }
+
+            if let Some((tfhd_payload, tfhd_end, _)) = tfhd_info {
+                if tfhd_payload + 16 <= tfhd_end {
+                    let flags = u32::from_be_bytes([
+                        0,
+                        seg[tfhd_payload + 1],
+                        seg[tfhd_payload + 2],
+                        seg[tfhd_payload + 3],
+                    ]);
+                    if (flags & 0x000001) != 0 {
+                        let bdo_pos = tfhd_payload + 8;
+                        let orig_bdo = u64::from_be_bytes(
+                            seg[bdo_pos..bdo_pos + 8].try_into().unwrap_or([0; 8]),
+                        );
+                        let new_bdo = if let Some(d) = trun_data_offset {
+                            let d64 = i64::from(d);
+                            let in_mdat = |p: u64| {
+                                p >= mdat_payload_pos as u64 && p < mdat_end as u64
+                            };
+                            if orig_bdo.checked_add_signed(d64).is_some_and(in_mdat) {
+                                stream_offset.saturating_add(orig_bdo)
+                            } else if (moof_pos as u64)
+                                .checked_add_signed(d64)
+                                .is_some_and(in_mdat)
+                            {
+                                stream_offset.saturating_add(moof_pos as u64)
+                            } else {
+                                stream_offset
+                                    .saturating_add(mdat_payload_pos as u64)
+                                    .checked_add_signed(-d64)
+                                    .unwrap_or(stream_offset.saturating_add(moof_pos as u64))
+                            }
+                        } else {
+                            stream_offset.saturating_add(mdat_payload_pos as u64)
+                        };
+                        seg[bdo_pos..bdo_pos + 8].copy_from_slice(&new_bdo.to_be_bytes());
+                    }
+                }
+            }
+        }
+        pos = end;
+    }
+}
+
+async fn wait_segment_from_entry(
+    entry: SegmentCacheEntry,
+    cancel: &CancellationToken,
+) -> Result<Option<Arc<[u8]>>, String> {
+    match entry {
+        SegmentCacheEntry::Ready(bytes) => Ok(Some(bytes)),
+        SegmentCacheEntry::InFlight(seg) => {
+            let mut rx = seg.subscribe();
+            loop {
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                let _ = *rx.borrow_and_update();
+                {
+                    let guard = seg
+                        .buf
+                        .lock()
+                        .map_err(|_| "segment buffer lock poisoned".to_string())?;
+                    if let Some(ref arc) = guard.completed {
+                        return Ok(Some(Arc::clone(arc)));
+                    }
+                    if let Some(ref err) = guard.error {
+                        return Err(err.clone());
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(None),
+                    res = rx.changed() => {
+                        if res.is_err() {
+                            let guard = seg
+                                .buf
+                                .lock()
+                                .map_err(|_| "segment buffer lock poisoned".to_string())?;
+                            if let Some(ref arc) = guard.completed {
+                                return Ok(Some(Arc::clone(arc)));
+                            }
+                            if let Some(ref err) = guard.error {
+                                return Err(err.clone());
+                            }
+                            return Err("HLS segment download aborted".to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn feed_hls(
     sc: ScClient,
@@ -1564,6 +2144,12 @@ async fn feed_hls(
     error: Arc<Mutex<Option<String>>>,
     init_signal: InitSignal,
 ) -> Result<(), String> {
+    if !yield_if_active_filling(req.yield_while.as_ref(), &req.cancel).await {
+        resolve_init_signal(&init_signal, Err("cancelled".to_string()));
+        eof.store(true, Ordering::Release);
+        return Ok(());
+    }
+
     let playlist = if let Some(cached) = req.session.as_ref().and_then(|s| s.cached_hls_playlist())
     {
         cached
@@ -1602,7 +2188,8 @@ async fn feed_hls(
     let is_ogg = lower_mime.contains("ogg")
         || (lower_mime.contains("opus") && !lower_mime.contains("mp4"))
         || lower_mime.contains("vorbis");
-    let needs_ogg_header = playlist.init_map_url.is_none() && start_idx > 0 && is_ogg;
+    let is_fmp4_playlist = playlist.init_map_url.is_some();
+    let needs_ogg_header = !is_fmp4_playlist && start_idx > 0 && is_ogg;
 
     let cap_bytes = if req.compressed_buffer_bytes == 0 {
         MAX_COMPRESSED_BUFFER_BYTES
@@ -1617,6 +2204,8 @@ async fn feed_hls(
         req.dst_sample_rate,
         skip_ms,
         req.is_seek,
+        req.yield_while.is_some(),
+        req.reject_low_rate_aac,
         pcm_tx,
         Arc::clone(&eof),
         has_audio,
@@ -1626,14 +2215,26 @@ async fn feed_hls(
     )?;
 
     let client = sc.http_client().clone();
+    let mut stream_offset = 0u64;
 
     if let Some(ref init_url) = playlist.init_map_url {
         let init_bytes =
             if let Some(cached) = req.session.as_ref().and_then(|s| s.cached_hls_init_bytes()) {
                 cached
             } else {
-                let fetched: Arc<[u8]> =
-                    Arc::from(fetch_segment_bytes(&client, init_url, &req.cancel).await?);
+                if !yield_if_active_filling(req.yield_while.as_ref(), &req.cancel).await {
+                    shared.mark_cancelled();
+                    return Ok(());
+                }
+                let fetched: Arc<[u8]> = Arc::from(
+                    fetch_segment_bytes_with_timeout(
+                        &client,
+                        init_url,
+                        STREAM_STALL_TIMEOUT,
+                        &req.cancel,
+                    )
+                    .await?,
+                );
                 if let Some(ref sess) = req.session {
                     sess.set_hls_init_bytes(Arc::clone(&fetched));
                 }
@@ -1642,13 +2243,23 @@ async fn feed_hls(
         if !shared.push_bytes(&init_bytes).await {
             return Ok(());
         }
+        stream_offset = stream_offset.saturating_add(init_bytes.len() as u64);
     } else if needs_ogg_header {
         let ogg_hdr =
             if let Some(cached) = req.session.as_ref().and_then(|s| s.cached_ogg_header_bytes()) {
                 cached
             } else {
-                let seg0_bytes =
-                    fetch_segment_bytes(&client, &segments[0].url, &req.cancel).await?;
+                if !yield_if_active_filling(req.yield_while.as_ref(), &req.cancel).await {
+                    shared.mark_cancelled();
+                    return Ok(());
+                }
+                let seg0_bytes = fetch_segment_bytes_with_timeout(
+                    &client,
+                    &segments[0].url,
+                    STREAM_STALL_TIMEOUT,
+                    &req.cancel,
+                )
+                .await?;
                 let header_slice = extract_ogg_header_pages(&seg0_bytes).unwrap_or(&seg0_bytes);
                 let arc: Arc<[u8]> = Arc::from(header_slice);
                 if let Some(ref sess) = req.session {
@@ -1671,17 +2282,25 @@ async fn feed_hls(
     let mut seg0_probe = Vec::<u8>::new();
 
     if let Some(ref sess) = req.session {
-        if start_idx + 1 < segments.len() && (req.is_seek || req.seek_ms > 0) {
-            let seg_end_ms =
-                ((segments[start_idx].start_secs + segments[start_idx].duration_secs) * 1000.0)
-                    .round()
-                    .max(0.0) as u64;
-            if seg_end_ms.saturating_sub(req.seek_ms) < 350 {
+        if start_idx + 1 < segments.len() {
+            let near_seek_boundary = (req.is_seek || req.seek_ms > 0) && {
+                let seg_end_ms =
+                    ((segments[start_idx].start_secs + segments[start_idx].duration_secs) * 1000.0)
+                        .round()
+                        .max(0.0) as u64;
+                seg_end_ms.saturating_sub(req.seek_ms) < 350
+            };
+            let warm_short_seg0 = start_idx == 0
+                && segments[0].duration_secs < 4.0
+                && req.yield_while.is_none();
+            if near_seek_boundary || warm_short_seg0 {
                 let _ = ensure_hls_segment_entry(
                     &client,
                     &rt,
                     &sess.segment_cache,
                     &sess.session_cancel,
+                    &req.cancel,
+                    req.yield_while.clone(),
                     start_idx + 1,
                     &segments[start_idx + 1].url,
                 );
@@ -1691,7 +2310,9 @@ async fn feed_hls(
 
     for (rel_idx, seg) in segments[start_idx..].iter().enumerate() {
         let seg_idx = start_idx + rel_idx;
-        if req.cancel.is_cancelled() {
+        if req.cancel.is_cancelled()
+            || !yield_if_active_filling(req.yield_while.as_ref(), &req.cancel).await
+        {
             shared.mark_cancelled();
             return Ok(());
         }
@@ -1702,76 +2323,143 @@ async fn feed_hls(
                 &rt,
                 &sess.segment_cache,
                 &sess.session_cancel,
+                &req.cancel,
+                req.yield_while.clone(),
                 seg_idx,
                 &seg.url,
             )
         });
 
-        if let Some(entry) = cached_or_target {
-            let keep_going = stream_segment_from_entry(
-                entry,
-                &shared,
-                &mut capture_seg0_ogg,
-                &mut seg0_probe,
-                req.session.as_ref(),
+        if is_ogg {
+            if let Some(entry) = cached_or_target {
+                let keep_going = stream_segment_from_entry(
+                    entry,
+                    &shared,
+                    &mut capture_seg0_ogg,
+                    &mut seg0_probe,
+                    req.session.as_ref(),
+                    &req.cancel,
+                )
+                .await?;
+                if !keep_going {
+                    return Ok(());
+                }
+                continue;
+            }
+
+            let mut resp = send_with_timeout(
+                client.get(&seg.url),
+                STREAM_STALL_TIMEOUT,
                 &req.cancel,
+                "HLS segment",
             )
-            .await?;
-            if !keep_going {
-                return Ok(());
+            .await
+            .inspect_err(|e| {
+                if e == "cancelled" {
+                    shared.mark_cancelled();
+                } else {
+                    shared.mark_eof();
+                }
+            })?;
+
+            if !resp.status().is_success() {
+                shared.mark_eof();
+                return Err(format!("HLS segment HTTP error: {}", resp.status()));
             }
-            continue;
-        }
 
-        let mut resp = tokio::select! {
-            _ = req.cancel.cancelled() => {
-                shared.mark_cancelled();
-                return Ok(());
-            }
-            res = client.get(&seg.url).send() => res,
-        }
-        .map_err(|e| format!("HLS segment request failed: {e}"))?;
-
-        if !resp.status().is_success() {
-            shared.mark_eof();
-            return Err(format!("HLS segment HTTP error: {}", resp.status()));
-        }
-
-        loop {
-            let chunk_res = tokio::select! {
-                _ = req.cancel.cancelled() => {
+            loop {
+                if !yield_if_active_filling(req.yield_while.as_ref(), &req.cancel).await {
                     shared.mark_cancelled();
                     return Ok(());
                 }
-                chunk = resp.chunk() => chunk,
-            };
-            match chunk_res {
-                Ok(Some(bytes)) => {
-                    if capture_seg0_ogg && rel_idx == 0 {
-                        record_ogg_header_chunk(
-                            &mut seg0_probe,
-                            &bytes,
-                            &mut capture_seg0_ogg,
-                            req.session.as_ref(),
-                        );
+                match next_chunk_with_timeout(
+                    &mut resp,
+                    STREAM_STALL_TIMEOUT,
+                    &req.cancel,
+                    "HLS segment",
+                )
+                .await
+                {
+                    Ok(Some(bytes)) => {
+                        if capture_seg0_ogg && rel_idx == 0 {
+                            record_ogg_header_chunk(
+                                &mut seg0_probe,
+                                &bytes,
+                                &mut capture_seg0_ogg,
+                                req.session.as_ref(),
+                            );
+                        }
+                        if !shared.push_bytes(&bytes).await {
+                            return Ok(());
+                        }
                     }
-                    if !shared.push_bytes(&bytes).await {
-                        return Ok(());
+                    Ok(None) => {
+                        if capture_seg0_ogg && rel_idx == 0 {
+                            finish_ogg_header_capture(
+                                &mut seg0_probe,
+                                &mut capture_seg0_ogg,
+                                req.session.as_ref(),
+                            );
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        if e == "cancelled" {
+                            shared.mark_cancelled();
+                            return Ok(());
+                        }
+                        shared.mark_eof();
+                        return Err(e);
                     }
                 }
-                Ok(None) => {
-                    if capture_seg0_ogg && rel_idx == 0 {
-                        finish_ogg_header_capture(
-                            &mut seg0_probe,
-                            &mut capture_seg0_ogg,
-                            req.session.as_ref(),
-                        );
-                    }
-                    break;
-                }
-                Err(e) => {
+            }
+        } else {
+            let raw_bytes: Vec<u8> = if let Some(entry) = cached_or_target {
+                let Some(arc) = wait_segment_from_entry(entry, &req.cancel).await.inspect_err(|_| {
                     shared.mark_eof();
-                    return Err(format!("HLS segment read failed: {e}"));
+                })?
+                else {
+                    shared.mark_cancelled();
+                    return Ok(());
+                };
+                arc.to_vec()
+            } else {
+                fetch_segment_bytes_with_timeout(
+                    &client,
+                    &seg.url,
+                    STREAM_STALL_TIMEOUT,
+                    &req.cancel,
+                )
+                .await
+                .inspect_err(|e| {
+                    if e == "cancelled" {
+                        shared.mark_cancelled();
+                    } else {
+                        shared.mark_eof();
+                    }
+                })?
+            };
+
+            if is_fmp4_playlist || looks_like_fmp4_segment(&raw_bytes) {
+                let mut patched = raw_bytes;
+                patch_fmp4_segment_base_offsets(&mut patched, stream_offset);
+                stream_offset = stream_offset.saturating_add(patched.len() as u64);
+                if !shared.push_bytes(&patched).await {
+                    return Ok(());
+                }
+            } else if is_mpeg_ts_segment(&raw_bytes) {
+                let unpacked = unpack_mpeg_ts_audio(&raw_bytes).inspect_err(|_| {
+                    shared.mark_eof();
+                })?;
+                stream_offset = stream_offset.saturating_add(unpacked.len() as u64);
+                if !shared.push_bytes(&unpacked).await {
+                    return Ok(());
+                }
+            } else {
+                let clean = skip_id3(&raw_bytes);
+                stream_offset = stream_offset.saturating_add(clean.len() as u64);
+                if !clean.is_empty() && !shared.push_bytes(clean).await {
+                    return Ok(());
                 }
             }
         }
@@ -1781,28 +2469,21 @@ async fn feed_hls(
     Ok(())
 }
 
-async fn fetch_segment_bytes(
+async fn fetch_segment_bytes_with_timeout(
     client: &reqwest::Client,
     url: &str,
+    timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, String> {
-    let resp = tokio::select! {
-        _ = cancel.cancelled() => return Err("cancelled".to_string()),
-        res = client.get(url).send() => res,
-    }
-    .map_err(|e| format!("HLS init segment request failed: {e}"))?;
-
+    let mut resp = send_with_timeout(client.get(url), timeout, cancel, "HLS segment").await?;
     if !resp.status().is_success() {
-        return Err(format!("HLS init segment HTTP error: {}", resp.status()));
+        return Err(format!("HLS segment HTTP error: {}", resp.status()));
     }
-
-    let bytes = tokio::select! {
-        _ = cancel.cancelled() => return Err("cancelled".to_string()),
-        res = resp.bytes() => res,
+    let mut out = Vec::with_capacity(resp.content_length().unwrap_or(0) as usize);
+    while let Some(chunk) = next_chunk_with_timeout(&mut resp, timeout, cancel, "HLS segment").await? {
+        out.extend_from_slice(&chunk);
     }
-    .map_err(|e| format!("HLS init segment body failed: {e}"))?;
-
-    Ok(bytes.to_vec())
+    Ok(out)
 }
 
 /// Selects the HLS segment index for `seek_ms` and any remaining intra-segment milliseconds to skip.
@@ -2044,6 +2725,8 @@ fn spawn_decode_thread(
     dst_sample_rate: u32,
     skip_ms: u64,
     is_seek: bool,
+    is_prefetch: bool,
+    reject_low_rate_aac: bool,
     pcm_tx: HeapProd<f32>,
     eof: Arc<AtomicBool>,
     has_audio: Arc<AtomicBool>,
@@ -2062,6 +2745,8 @@ fn spawn_decode_thread(
                 dst_sample_rate,
                 skip_ms,
                 is_seek,
+                is_prefetch,
+                reject_low_rate_aac,
                 pcm_tx,
                 &has_audio,
                 &init_signal,
@@ -2112,6 +2797,20 @@ fn hint_from_mime(mime: &str) -> Hint {
     hint
 }
 
+#[inline]
+fn decode_ready_samples(dst_sample_rate: u32, is_seek: bool, is_prefetch: bool) -> usize {
+    let ready_ms = if is_seek {
+        35usize
+    } else if is_prefetch {
+        60usize
+    } else {
+        180usize
+    };
+    (((dst_sample_rate as usize) * ready_ms) / 1000)
+        .saturating_mul(2)
+        .clamp(2, PCM_RINGBUF_SAMPLES / 4)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_stream_loop(
     source: StreamingByteSource,
@@ -2120,6 +2819,8 @@ fn decode_stream_loop(
     dst_sample_rate: u32,
     skip_ms: u64,
     is_seek: bool,
+    is_prefetch: bool,
+    reject_low_rate_aac: bool,
     mut pcm_tx: HeapProd<f32>,
     has_audio: &AtomicBool,
     init_signal: &InitSignal,
@@ -2142,7 +2843,7 @@ fn decode_stream_loop(
     })?;
     let mut track_id = track.id;
     let track_time_base = track.time_base;
-    let codec_params = track
+    let mut codec_params = track
         .codec_params
         .as_ref()
         .and_then(|p| p.audio())
@@ -2160,9 +2861,20 @@ fn decode_stream_loop(
             0
         }
     });
+    if reject_low_rate_aac
+        && detected_codec == CODEC_ID_AAC
+        && initial_src_rate > 0
+        && initial_src_rate <= 24_000
+    {
+        return Err(format!(
+            "rejected likely HE-AAC SBR-stripped candidate (probed sample_rate={initial_src_rate} Hz <= 24000 Hz)"
+        ));
+    }
 
+    // Symphonia 0.6.1 enables gapless playback on `AudioDecoderOptions::gapless` instead of `FormatOptions`.
+    let decoder_opts = AudioDecoderOptions::default().gapless(true);
     let mut decoder = CODEC_REGISTRY
-        .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())
+        .make_audio_decoder(&codec_params, &decoder_opts)
         .map_err(|e| {
             format!(
                 "unsupported audio codec (mime='{mime_type}', protocol={protocol:?}, codec_id={detected_codec:?}): {e}"
@@ -2178,11 +2890,10 @@ fn decode_stream_loop(
         initial_src_rate,
         skip_ms,
     );
-    let ready_ms = if is_seek { 20usize } else { 40usize };
-    let min_ready_samples = (((dst_sample_rate as usize) * ready_ms) / 1000)
-        .saturating_mul(2)
-        .clamp(2, PCM_RINGBUF_SAMPLES / 4);
+    let min_ready_samples = decode_ready_samples(dst_sample_rate, is_seek, is_prefetch);
     let mut signaled_ready = false;
+    let mut probed_sample_rate = initial_src_rate;
+    let mut checked_decoded_rate = false;
 
     loop {
         if cancel.is_cancelled() || !pcm_tx.read_is_held() {
@@ -2202,6 +2913,10 @@ fn decode_stream_loop(
                 else {
                     break;
                 };
+                let same_opus = detected_codec == CODEC_ID_OPUS
+                    && next_params.codec == CODEC_ID_OPUS
+                    && next_params.channels == codec_params.channels
+                    && next_params.sample_rate == codec_params.sample_rate;
                 detected_codec = next_params.codec;
                 let next_rate = next_params.sample_rate.unwrap_or_else(|| {
                     if detected_codec == CODEC_ID_OPUS {
@@ -2211,13 +2926,16 @@ fn decode_stream_loop(
                     }
                 });
                 skipper.reset_for_chained_track(detected_codec, next_tb, next_rate, skip_ms);
-                decoder = CODEC_REGISTRY
-                    .make_audio_decoder(next_params, &AudioDecoderOptions::default())
-                    .map_err(|e| {
-                        format!(
-                            "chained stream decoder init failed (mime='{mime_type}', protocol={protocol:?}, codec_id={detected_codec:?}): {e}"
-                        )
-                    })?;
+                if !same_opus {
+                    codec_params = next_params.clone();
+                    decoder = CODEC_REGISTRY
+                        .make_audio_decoder(&codec_params, &decoder_opts)
+                        .map_err(|e| {
+                            format!(
+                                "chained stream decoder init failed (mime='{mime_type}', protocol={protocol:?}, codec_id={detected_codec:?}): {e}"
+                            )
+                        })?;
+                }
                 continue;
             }
             Err(SymphoniaError::IoError(err))
@@ -2252,6 +2970,15 @@ fn decode_stream_loop(
                 if src_channels == 0 {
                     continue;
                 }
+                if !checked_decoded_rate {
+                    checked_decoded_rate = true;
+                    probed_sample_rate = src_rate;
+                    if reject_low_rate_aac && detected_codec == CODEC_ID_AAC && src_rate <= 24_000 {
+                        return Err(format!(
+                            "rejected likely HE-AAC SBR-stripped candidate (decoded sample_rate={src_rate} Hz <= 24000 Hz)"
+                        ));
+                    }
+                }
 
                 skipper.on_decoded_sample_rate(src_rate, skip_ms);
                 let Some(trim_frames) = skipper.trim_decoded_frames(decoded_frames) else {
@@ -2285,7 +3012,7 @@ fn decode_stream_loop(
                     && PCM_RINGBUF_SAMPLES.saturating_sub(pcm_tx.vacant_len()) >= min_ready_samples
                 {
                     signaled_ready = true;
-                    resolve_init_signal(init_signal, Ok(()));
+                    resolve_init_signal(init_signal, Ok(probed_sample_rate));
                 }
             }
             Err(SymphoniaError::DecodeError(_)) | Err(SymphoniaError::IoError(_)) => continue,
@@ -2308,7 +3035,7 @@ fn decode_stream_loop(
     }
 
     if !signaled_ready && has_audio.load(Ordering::Relaxed) {
-        resolve_init_signal(init_signal, Ok(()));
+        resolve_init_signal(init_signal, Ok(probed_sample_rate));
     }
 
     Ok(())
@@ -2365,6 +3092,8 @@ pub fn decode_in_memory_candidates_with_fallback(
             dst_sample_rate,
             0,
             false,
+            false,
+            false,
             pcm_tx,
             &has_audio,
             &init_signal,
@@ -2383,7 +3112,7 @@ pub fn decode_in_memory_candidates_with_fallback(
         }
 
         match init_rx.try_recv() {
-            Ok(Ok(())) => {
+            Ok(Ok(_rate)) => {
                 let mut samples = vec![0.0_f32; pcm_rx.occupied_len()];
                 let popped = pcm_rx.pop_slice(&mut samples);
                 samples.truncate(popped);
@@ -2761,6 +3490,7 @@ mod tests {
                     protocol: StreamProtocol::Hls,
                     mime_type: "audio/wav".into(),
                     quality: "sq".into(),
+                    preset: None,
                     snipped: false,
                 }],
             };
@@ -2960,6 +3690,7 @@ mod tests {
                 url: "https://example.com/p.m3u8".into(),
                 protocol: StreamProtocol::Hls,
                 mime_type: "audio/ogg; codecs=\"opus\"".into(),
+                preset: Some("opus_0_0".into()),
                 is_preview: false,
             },
         );
@@ -3192,6 +3923,7 @@ mod tests {
                     protocol: StreamProtocol::Hls,
                     mime_type: "audio/wav".into(),
                     quality: "sq".into(),
+                    preset: None,
                     snipped: false,
                 }],
             };
@@ -3249,5 +3981,745 @@ mod tests {
             c2.cancel();
             cancel.cancel();
         });
+    }
+
+    fn make_ts_packet(pid: u16, pusi: bool, cc: u8, payload: &[u8]) -> [u8; 188] {
+        let mut pkt = [0xFFu8; 188];
+        pkt[0] = 0x47;
+        pkt[1] = (if pusi { 0x40 } else { 0x00 }) | ((pid >> 8) as u8 & 0x1F);
+        pkt[2] = (pid & 0xFF) as u8;
+        let max_payload = 184;
+        if payload.len() >= max_payload {
+            pkt[3] = 0x10 | (cc & 0x0F);
+            pkt[4..188].copy_from_slice(&payload[..max_payload]);
+        } else {
+            let af_total = max_payload - payload.len();
+            if af_total == 1 {
+                pkt[3] = 0x30 | (cc & 0x0F);
+                pkt[4] = 0; // 1 byte adaptation field length = 0
+                pkt[5..5 + payload.len()].copy_from_slice(payload);
+            } else {
+                pkt[3] = 0x30 | (cc & 0x0F);
+                pkt[4] = (af_total - 1) as u8;
+                pkt[5] = 0x00;
+                let pstart = 4 + af_total;
+                pkt[pstart..pstart + payload.len()].copy_from_slice(payload);
+            }
+        }
+        pkt
+    }
+
+    fn make_adts_aac_frame(payload_bytes: usize, sample_rate_idx: u8) -> Vec<u8> {
+        let total_len = 7 + payload_bytes;
+        let mut out = vec![0xA5u8; total_len];
+        out[0] = 0xFF;
+        out[1] = 0xF1; // MPEG-4 ADTS, no CRC
+        out[2] = (1 << 6) | ((sample_rate_idx & 0x0F) << 2);
+        out[3] = (2 << 6) | (((total_len >> 11) & 0x03) as u8);
+        out[4] = ((total_len >> 3) & 0xFF) as u8;
+        out[5] = (((total_len & 0x07) << 5) | 0x1F) as u8;
+        out[6] = 0xFC;
+        out
+    }
+
+    fn mp4_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let len = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(box_type);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn mp4_fullbox(box_type: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+        let mut inner = Vec::with_capacity(4 + payload.len());
+        inner.push(version);
+        inner.push(((flags >> 16) & 0xFF) as u8);
+        inner.push(((flags >> 8) & 0xFF) as u8);
+        inner.push((flags & 0xFF) as u8);
+        inner.extend_from_slice(payload);
+        mp4_box(box_type, &inner)
+    }
+
+    #[test]
+    fn skip_id3_and_mpeg_ts_demux_extract_clean_audio_and_reject_truncated_adts() {
+        // 1. skip_id3 strips stacked ID3v2 tags (including footer flag) without touching payload.
+        let mut tag1 = vec![b'I', b'D', b'3', 4, 0, 0x10, 0, 0, 0, 3];
+        tag1.extend_from_slice(b"abc");
+        tag1.extend_from_slice(b"3DI4000000"); // 10-byte footer
+        let mut tagged = tag1.clone();
+        tagged.extend_from_slice(b"PAYLOAD");
+        assert_eq!(skip_id3(&tagged), b"PAYLOAD");
+        assert_eq!(skip_id3(b"RAW"), b"RAW");
+
+        // 2. Build PAT (PID 0 -> PMT PID 0x100) + PMT (0x100 -> ADTS AAC PID 0x101) + PES audio.
+        let pat_sec = [
+            0x00, 0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, // PAT hdr
+            0x00, 0x01, 0xE1, 0x00, // prog 1 -> PMT 0x0100
+            0x00, 0x00, 0x00, 0x00, // CRC placeholder
+        ];
+        let pmt_sec = [
+            0x00, 0x02, 0xB0, 0x12, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xE1, 0x01, 0xF0, 0x00,
+            0x0F, 0xE1, 0x01, 0xF0, 0x00, // stream_type 0x0F ADTS AAC on PID 0x0101
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        let adts1 = make_adts_aac_frame(200, 4); // 207 bytes -> spans 2 TS packets!
+        let adts2 = make_adts_aac_frame(40, 4);
+        let mut expected_audio = Vec::new();
+        expected_audio.extend_from_slice(&adts1);
+        expected_audio.extend_from_slice(&adts2);
+
+        let mut pes = vec![0x00, 0x00, 0x01, 0xC0, 0x00, 0x00, 0x80, 0x00, 0x00];
+        pes.extend_from_slice(&expected_audio);
+
+        let mut ts = Vec::new();
+        ts.extend_from_slice(&make_ts_packet(0x0000, true, 0, &pat_sec));
+        ts.extend_from_slice(&make_ts_packet(0x0100, true, 0, &pmt_sec));
+        let mut cc = 0u8;
+        let first_chunk = 184.min(pes.len());
+        ts.extend_from_slice(&make_ts_packet(0x0101, true, cc, &pes[..first_chunk]));
+        cc += 1;
+        for rem in pes[first_chunk..].chunks(184) {
+            ts.extend_from_slice(&make_ts_packet(0x0101, false, cc, rem));
+            cc += 1;
+        }
+
+        let unpacked = unpack_mpeg_ts_audio(&ts).expect("valid TS demux");
+        assert_eq!(unpacked, expected_audio);
+
+        // Truncating the final TS packet leaves a broken ADTS frame which must fail cleanly.
+        assert!(unpack_mpeg_ts_audio(&ts[..ts.len() - 188]).is_err());
+    }
+
+    #[test]
+    fn fmp4_hls_base_data_offset_patch_streams_through_symphonia_without_backward_seeks() {
+        use symphonia::core::codecs::audio::well_known::CODEC_ID_AAC;
+        let ftyp = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isomiso6");
+
+        let mut mvhd_payload = vec![0u8; 96];
+        mvhd_payload[8..12].copy_from_slice(&44_100u32.to_be_bytes());
+        let mvhd = mp4_fullbox(b"mvhd", 0, 0, &mvhd_payload);
+
+        let mut tkhd_payload = vec![0u8; 80];
+        tkhd_payload[8..12].copy_from_slice(&1u32.to_be_bytes());
+        let tkhd = mp4_fullbox(b"tkhd", 0, 3, &tkhd_payload);
+
+        let mut mdhd_payload = vec![0u8; 20];
+        mdhd_payload[8..12].copy_from_slice(&44_100u32.to_be_bytes());
+        let mdhd = mp4_fullbox(b"mdhd", 0, 0, &mdhd_payload);
+        let hdlr = mp4_fullbox(b"hdlr", 0, 0, b"\x00\x00\x00\x00soun\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00SoundHandler\x00");
+
+        let esds_payload = [
+            0x03, 0x19, 0x00, 0x01, 0x00,
+            0x04, 0x11, 0x40, 0x15, 0x00, 0x00, 0x00, 0x00, 0x02, 0x71, 0x00, 0x00, 0x02, 0x71, 0x00,
+            0x05, 0x02, 0x12, 0x10,
+            0x06, 0x01, 0x02,
+        ];
+        let esds = mp4_fullbox(b"esds", 0, 0, &esds_payload);
+        let mut mp4a_payload = vec![0u8; 28];
+        mp4a_payload[6..8].copy_from_slice(&1u16.to_be_bytes());
+        mp4a_payload[16..18].copy_from_slice(&2u16.to_be_bytes());
+        mp4a_payload[18..20].copy_from_slice(&16u16.to_be_bytes());
+        mp4a_payload[24..28].copy_from_slice(&(44_100u32 << 16).to_be_bytes());
+        mp4a_payload.extend_from_slice(&esds);
+        let mp4a = mp4_box(b"mp4a", &mp4a_payload);
+        let mut stsd_payload = vec![0u8; 4];
+        stsd_payload[0..4].copy_from_slice(&1u32.to_be_bytes());
+        stsd_payload.extend_from_slice(&mp4a);
+        let stsd = mp4_fullbox(b"stsd", 0, 0, &stsd_payload);
+        let stts = mp4_fullbox(b"stts", 0, 0, &0u32.to_be_bytes());
+        let stsc = mp4_fullbox(b"stsc", 0, 0, &0u32.to_be_bytes());
+        let stsz = mp4_fullbox(b"stsz", 0, 0, &[0u8; 8]);
+        let stco = mp4_fullbox(b"stco", 0, 0, &0u32.to_be_bytes());
+        let mut stbl_inner = Vec::new();
+        for b in [&stsd, &stts, &stsc, &stsz, &stco] {
+            stbl_inner.extend_from_slice(b);
+        }
+        let stbl = mp4_box(b"stbl", &stbl_inner);
+        let smhd = mp4_fullbox(b"smhd", 0, 0, &[0u8; 4]);
+        let dref = mp4_fullbox(b"dref", 0, 0, &[0, 0, 0, 1, 0, 0, 0, 12, b'u', b'r', b'l', b' ', 0, 0, 0, 1]);
+        let dinf = mp4_box(b"dinf", &dref);
+        let mut minf_inner = smhd;
+        minf_inner.extend_from_slice(&dinf);
+        minf_inner.extend_from_slice(&stbl);
+        let minf = mp4_box(b"minf", &minf_inner);
+        let mut mdia_inner = mdhd;
+        mdia_inner.extend_from_slice(&hdlr);
+        mdia_inner.extend_from_slice(&minf);
+        let mdia = mp4_box(b"mdia", &mdia_inner);
+        let mut trak_inner = tkhd;
+        trak_inner.extend_from_slice(&mdia);
+        let trak = mp4_box(b"trak", &trak_inner);
+
+        let mut trex_payload = Vec::new();
+        trex_payload.extend_from_slice(&1u32.to_be_bytes());
+        trex_payload.extend_from_slice(&1u32.to_be_bytes());
+        trex_payload.extend_from_slice(&1024u32.to_be_bytes());
+        trex_payload.extend_from_slice(&0u32.to_be_bytes());
+        trex_payload.extend_from_slice(&0u32.to_be_bytes());
+        let trex = mp4_fullbox(b"trex", 0, 0, &trex_payload);
+        let mvex = mp4_box(b"mvex", &trex);
+
+        let mut moov_inner = mvhd;
+        moov_inner.extend_from_slice(&trak);
+        moov_inner.extend_from_slice(&mvex);
+        let moov = mp4_box(b"moov", &moov_inner);
+
+        let mut init = ftyp;
+        init.extend_from_slice(&moov);
+
+        let make_seg = |seq: u32, stale_bdo: u64, sample_byte: u8| -> Vec<u8> {
+            let mfhd = mp4_fullbox(b"mfhd", 0, 0, &seq.to_be_bytes());
+            let mut tfhd_p = Vec::new();
+            tfhd_p.extend_from_slice(&1u32.to_be_bytes());
+            tfhd_p.extend_from_slice(&stale_bdo.to_be_bytes());
+            let tfhd = mp4_fullbox(b"tfhd", 0, 0x000001, &tfhd_p);
+
+            let sample_payload = vec![sample_byte; 16];
+            let build_moof = |data_off: i32| {
+                let mut trun_p = Vec::new();
+                trun_p.extend_from_slice(&1u32.to_be_bytes());
+                trun_p.extend_from_slice(&data_off.to_be_bytes());
+                trun_p.extend_from_slice(&(sample_payload.len() as u32).to_be_bytes());
+                let trun = mp4_fullbox(b"trun", 0, 0x000201, &trun_p);
+                let mut traf_p = tfhd.clone();
+                traf_p.extend_from_slice(&trun);
+                let traf = mp4_box(b"traf", &traf_p);
+                let mut moof_p = mfhd.clone();
+                moof_p.extend_from_slice(&traf);
+                mp4_box(b"moof", &moof_p)
+            };
+            let moof_sz = build_moof(0).len();
+            let moof = build_moof((moof_sz + 8) as i32);
+            let mdat = mp4_box(b"mdat", &sample_payload);
+            let mut seg = moof;
+            seg.extend_from_slice(&mdat);
+            seg
+        };
+
+        let mut seg1 = make_seg(1, 0, 0x11);
+        let mut seg2 = make_seg(2, 999_999, 0x22);
+        let mut stream_off = init.len() as u64;
+        patch_fmp4_segment_base_offsets(&mut seg1, stream_off);
+        stream_off += seg1.len() as u64;
+        patch_fmp4_segment_base_offsets(&mut seg2, stream_off);
+
+        let mut combined = init;
+        combined.extend_from_slice(&seg1);
+        combined.extend_from_slice(&seg2);
+
+        let cancel = CancellationToken::new();
+        let shared = Arc::new(SharedByteBuffer::new(
+            combined.len() + 1024,
+            None,
+            cancel,
+        ));
+        {
+            let mut g = shared.state.lock().unwrap();
+            g.buf.extend(combined);
+            g.eof = true;
+        }
+
+        let mss = MediaSourceStream::new(Box::new(StreamingByteSource::new(shared)), Default::default());
+        let mut hint = Hint::new();
+        hint.with_extension("m4a");
+        let mut fmt = FORMAT_PROBE
+            .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+            .expect("probe fMP4 stream");
+        let track = fmt.default_track(TrackType::Audio).expect("audio track");
+        assert_eq!(track.codec_params.as_ref().unwrap().audio().unwrap().codec, CODEC_ID_AAC);
+        let pkt1 = fmt.next_packet().expect("pkt1 ok").expect("pkt1");
+        let pkt2 = fmt.next_packet().expect("pkt2 ok").expect("pkt2");
+        assert_eq!(&*pkt1.data, &[0x11u8; 16]);
+        assert_eq!(&*pkt2.data, &[0x22u8; 16]);
+        assert!(fmt.next_packet().expect("eof ok").is_none());
+    }
+
+    #[test]
+    fn per_chunk_timeout_aborts_stalled_segment_and_rejects_low_rate_aac_when_fallback_exists() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let srv_cancel = CancellationToken::new();
+            let srv_cancel_c = srv_cancel.clone();
+
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_c.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        if let Ok(n) = sock.read(&mut buf).await {
+                            if n > 0 {
+                                let req = String::from_utf8_lossy(&buf[..n]);
+                                let path = req
+                                    .lines()
+                                    .next()
+                                    .and_then(|l| l.split_whitespace().nth(1))
+                                    .unwrap_or("/");
+                                if path == "/stalled" {
+                                    let _ = sock
+                                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nabcd")
+                                        .await;
+                                    tokio::time::sleep(Duration::from_secs(10)).await;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            let client = reqwest::Client::new();
+            let cancel = CancellationToken::new();
+            let t0 = std::time::Instant::now();
+            let res = fetch_segment_bytes_with_timeout(
+                &client,
+                &format!("http://{addr}/stalled"),
+                Duration::from_millis(120),
+                &cancel,
+            )
+            .await;
+            assert!(res.is_err(), "stalled chunk read must time out");
+            assert!(t0.elapsed() < Duration::from_secs(2));
+            srv_cancel.cancel();
+        });
+
+        let mut adts_24k = Vec::new();
+        for _ in 0..8 {
+            adts_24k.extend_from_slice(&make_adts_aac_frame(64, 6));
+        }
+        let shared = Arc::new(SharedByteBuffer::new(
+            MAX_COMPRESSED_BUFFER_BYTES,
+            Some(adts_24k.len() as u64),
+            CancellationToken::new(),
+        ));
+        {
+            let mut g = shared.state.lock().unwrap();
+            g.buf.extend(&adts_24k);
+            g.eof = true;
+        }
+        let rb = HeapRb::<f32>::new(PCM_RINGBUF_SAMPLES);
+        let (pcm_tx, _pcm_rx) = rb.split();
+        let has_audio = AtomicBool::new(false);
+        let (init_tx, _init_rx) = oneshot::channel();
+        let init_signal: InitSignal = Arc::new(Mutex::new(Some(init_tx)));
+        let res = decode_stream_loop(
+            StreamingByteSource::new(shared),
+            "audio/aac",
+            StreamProtocol::Hls,
+            48_000,
+            0,
+            false,
+            false,
+            true,
+            pcm_tx,
+            &has_audio,
+            &init_signal,
+            &CancellationToken::new(),
+        );
+        assert!(
+            res.is_err_and(|e| e.contains("HE-AAC SBR-stripped")),
+            "24 kHz AAC must fail over when reject_low_rate_aac is true"
+        );
+    }
+
+    #[test]
+    fn transcoding_url_resolution_fallback_and_cancellation() {
+        use crate::db::Db;
+        use crate::models::Transcoding;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let wav = Arc::new(make_minimal_stereo_wav_48k(2_400));
+            let hits_cand2 = Arc::new(AtomicUsize::new(0));
+            let srv_cancel = CancellationToken::new();
+
+            let srv_cancel_c = srv_cancel.clone();
+            let wav_c = Arc::clone(&wav);
+            let hits_cand2_c = Arc::clone(&hits_cand2);
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_c.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else { break };
+                    let wav_c = Arc::clone(&wav_c);
+                    let hits_cand2_c = Arc::clone(&hits_cand2_c);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if path.starts_with("/api/none_160") {
+                                let _ = sock
+                                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                    .await;
+                            } else if path.starts_with("/api/err_160") {
+                                let body = b"upstream error";
+                                let hdr = format!(
+                                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(body).await;
+                            } else if path.starts_with("/api/slow_160") {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                break;
+                            } else if path.starts_with("/api/ok_96") {
+                                hits_cand2_c.fetch_add(1, Ordering::AcqRel);
+                                let body = format!(r#"{{"url":"http://{addr}/media/ok.wav"}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if path.starts_with("/media/ok.wav") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                                    wav_c.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&wav_c).await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed client_id");
+            let sc = ScClient::new(db).expect("sc");
+
+            let make_track = |cand1_path: &str, include_cand2: bool| {
+                let mut transcodings = vec![Transcoding {
+                    url: format!("http://{addr}{cand1_path}"),
+                    protocol: StreamProtocol::Hls,
+                    mime_type: r#"audio/mp4; codecs="mp4a.40.2""#.into(),
+                    quality: "hq".into(),
+                    snipped: false,
+                    preset: Some("aac_160k".into()),
+                }];
+                if include_cand2 {
+                    transcodings.push(Transcoding {
+                        url: format!("http://{addr}/api/ok_96"),
+                        protocol: StreamProtocol::Progressive,
+                        mime_type: "audio/wav".into(),
+                        quality: "sq".into(),
+                        snipped: false,
+                        preset: Some("aac_96k".into()),
+                    });
+                }
+                Track {
+                    id: 901,
+                    title: "Fallback Check".into(),
+                    artist: "Bông".into(),
+                    duration_ms: 5_000,
+                    artwork_url: None,
+                    waveform_url: None,
+                    permalink_url: "https://soundcloud.com/bong/fallback".into(),
+                    transcodings,
+                }
+            };
+
+            // 1. Candidate #1 returns Ok(None) (HTTP 404) -> falls back to candidate #2 (aac_96k).
+            let cancel1 = CancellationToken::new();
+            let (sess1, _dec1) = start_track_decoder_with_options(
+                sc.clone(),
+                &tokio::runtime::Handle::current(),
+                &make_track("/api/none_160", true),
+                1,
+                0,
+                48_000,
+                None,
+                PREFETCH_COMPRESSED_BUFFER_BYTES,
+                false,
+                None,
+                cancel1.clone(),
+            )
+            .await
+            .expect("404 on candidate #1 should fall back to candidate #2");
+            assert_eq!(sess1.stream_info.preset.as_deref(), Some("aac_96k"));
+            cancel1.cancel();
+
+            // 2. Candidate #1 returns Err(ApiStatus(500)) -> falls back to candidate #2 (aac_96k).
+            let cancel2 = CancellationToken::new();
+            let (sess2, _dec2) = start_track_decoder_with_options(
+                sc.clone(),
+                &tokio::runtime::Handle::current(),
+                &make_track("/api/err_160", true),
+                2,
+                0,
+                48_000,
+                None,
+                PREFETCH_COMPRESSED_BUFFER_BYTES,
+                false,
+                None,
+                cancel2.clone(),
+            )
+            .await
+            .expect("500 on candidate #1 should fall back to candidate #2");
+            assert_eq!(sess2.stream_info.preset.as_deref(), Some("aac_96k"));
+            cancel2.cancel();
+
+            // 3. No fallback candidate -> error includes candidate #1 preset diagnostic.
+            let err_only = start_track_decoder_with_options(
+                sc.clone(),
+                &tokio::runtime::Handle::current(),
+                &make_track("/api/none_160", false),
+                3,
+                0,
+                48_000,
+                None,
+                PREFETCH_COMPRESSED_BUFFER_BYTES,
+                false,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("must fail when only candidate is unavailable");
+            assert!(
+                err_only.contains("aac_160k") && err_only.contains("#1"),
+                "expected candidate #1 preset in error, got: {err_only}"
+            );
+
+            // 4. Cancellation aborts immediately without touching candidate #2.
+            let hits_before = hits_cand2.load(Ordering::Acquire);
+            let cancel_pre = CancellationToken::new();
+            cancel_pre.cancel();
+            let pre_err = start_track_decoder_with_options(
+                sc.clone(),
+                &tokio::runtime::Handle::current(),
+                &make_track("/api/none_160", true),
+                4,
+                0,
+                48_000,
+                None,
+                PREFETCH_COMPRESSED_BUFFER_BYTES,
+                false,
+                None,
+                cancel_pre,
+            )
+            .await
+            .err()
+            .expect("pre-cancelled must fail");
+            assert_eq!(pre_err, "cancelled");
+
+            let cancel_mid = CancellationToken::new();
+            let cancel_mid_bg = cancel_mid.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                cancel_mid_bg.cancel();
+            });
+            let mid_err = start_track_decoder_with_options(
+                sc,
+                &tokio::runtime::Handle::current(),
+                &make_track("/api/slow_160", true),
+                5,
+                0,
+                48_000,
+                None,
+                PREFETCH_COMPRESSED_BUFFER_BYTES,
+                false,
+                None,
+                cancel_mid,
+            )
+            .await
+            .err()
+            .expect("mid-flight cancel must abort");
+            assert_eq!(mid_err, "cancelled");
+            assert_eq!(
+                hits_cand2.load(Ordering::Acquire),
+                hits_before,
+                "cancelled resolution must not fall through to candidate #2"
+            );
+
+            srv_cancel.cancel();
+        });
+    }
+
+    #[test]
+    fn decode_stream_loop_ready_thresholds_cold_vs_seek_vs_prefetch() {
+        use std::time::Instant;
+
+        assert_eq!(decode_ready_samples(48_000, false, false), 8_640 * 2);
+        assert_eq!(decode_ready_samples(48_000, true, false), 1_680 * 2);
+        assert_eq!(decode_ready_samples(48_000, false, true), 2_880 * 2);
+        assert_eq!(decode_ready_samples(48_000, true, true), 1_680 * 2);
+
+        // 300 ms 48 kHz stereo 16-bit WAV: 44-byte header + 4 bytes/frame.
+        let wav = make_minimal_stereo_wav_48k(14_400);
+        let partial_120ms_bytes = 44 + (48_000 * 120 / 1000) * 4;
+        let full_240ms_bytes = 44 + (48_000 * 240 / 1000) * 4;
+
+        let spawn_case = |is_seek: bool, is_prefetch: bool, initial_len: usize, initial_eof: bool| {
+            let cancel = CancellationToken::new();
+            let shared = Arc::new(SharedByteBuffer::new(
+                MAX_COMPRESSED_BUFFER_BYTES,
+                Some(wav.len() as u64),
+                cancel.clone(),
+            ));
+            {
+                let mut g = shared.state.lock().unwrap();
+                g.buf.extend(&wav[..initial_len]);
+                g.eof = initial_eof;
+            }
+            let rb = HeapRb::<f32>::new(PCM_RINGBUF_SAMPLES);
+            let (pcm_tx, pcm_rx) = rb.split();
+            let has_audio = Arc::new(AtomicBool::new(false));
+            let (init_tx, init_rx) = oneshot::channel();
+            let init_signal: InitSignal = Arc::new(Mutex::new(Some(init_tx)));
+            let shared_c = Arc::clone(&shared);
+            let has_audio_c = Arc::clone(&has_audio);
+            let cancel_c = cancel.clone();
+            let handle = std::thread::spawn(move || {
+                decode_stream_loop(
+                    StreamingByteSource::new(shared_c),
+                    "audio/wav",
+                    StreamProtocol::Progressive,
+                    48_000,
+                    0,
+                    is_seek,
+                    is_prefetch,
+                    false,
+                    pcm_tx,
+                    &has_audio_c,
+                    &init_signal,
+                    &cancel_c,
+                )
+            });
+            (shared, pcm_rx, has_audio, init_rx, cancel, handle)
+        };
+
+        // 1. Seek (35 ms) and prefetch (60 ms) resolve ready with only 120 ms buffered (no EOF).
+        for (is_seek, is_prefetch, label) in [(true, false, "seek"), (false, true, "prefetch")] {
+            let (_shared, _pcm_rx, _has_audio, mut init_rx, cancel, handle) =
+                spawn_case(is_seek, is_prefetch, partial_120ms_bytes, false);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let ready = loop {
+                if let Ok(res) = init_rx.try_recv() {
+                    break res;
+                }
+                assert!(Instant::now() < deadline, "{label} timed out waiting for ready");
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(ready, Ok(48_000), "{label} must resolve 48 kHz ready");
+            cancel.cancel();
+            let _ = handle.join();
+        }
+
+        // 2. Foreground cold load (180 ms) must wait at 120 ms, then resolve once >= 180 ms arrives.
+        {
+            let (shared, pcm_rx, has_audio, mut init_rx, cancel, handle) =
+                spawn_case(false, false, partial_120ms_bytes, false);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !has_audio.load(Ordering::Acquire) || pcm_rx.occupied_len() < 4_096 * 2 {
+                assert!(Instant::now() < deadline, "decoder failed to produce partial PCM");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // Give decoder a brief beat to drain the entire 120 ms slice.
+            std::thread::sleep(Duration::from_millis(15));
+            assert!(
+                init_rx.try_recv().is_err(),
+                "foreground cold load must NOT signal ready before 180 ms is buffered (occupied={})",
+                pcm_rx.occupied_len()
+            );
+
+            {
+                let mut g = shared.state.lock().unwrap();
+                g.buf.extend(&wav[partial_120ms_bytes..full_240ms_bytes]);
+                shared.read_cv.notify_all();
+            }
+            let ready_deadline = Instant::now() + Duration::from_secs(2);
+            let ready = loop {
+                if let Ok(res) = init_rx.try_recv() {
+                    break res;
+                }
+                assert!(
+                    Instant::now() < ready_deadline,
+                    "cold load timed out after pushing 240 ms"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(ready, Ok(48_000));
+            assert!(
+                pcm_rx.occupied_len() >= 8_640 * 2,
+                "cold load must buffer >= 180 ms (17,280 samples), got {}",
+                pcm_rx.occupied_len()
+            );
+            cancel.cancel();
+            let _ = handle.join();
+        }
+
+        // 3. Ultra-short clip (< 180 ms) signals ready immediately on EOF without stalling.
+        {
+            let short_wav = make_minimal_stereo_wav_48k(960); // 20 ms
+            let cancel = CancellationToken::new();
+            let shared = Arc::new(SharedByteBuffer::new(
+                MAX_COMPRESSED_BUFFER_BYTES,
+                Some(short_wav.len() as u64),
+                cancel.clone(),
+            ));
+            {
+                let mut g = shared.state.lock().unwrap();
+                g.buf.extend(&short_wav);
+                g.eof = true;
+            }
+            let rb = HeapRb::<f32>::new(PCM_RINGBUF_SAMPLES);
+            let (pcm_tx, _pcm_rx) = rb.split();
+            let has_audio = AtomicBool::new(false);
+            let (init_tx, mut init_rx) = oneshot::channel();
+            let init_signal: InitSignal = Arc::new(Mutex::new(Some(init_tx)));
+            let res = decode_stream_loop(
+                StreamingByteSource::new(shared),
+                "audio/wav",
+                StreamProtocol::Progressive,
+                48_000,
+                0,
+                false,
+                false,
+                false,
+                pcm_tx,
+                &has_audio,
+                &init_signal,
+                &cancel,
+            );
+            assert!(res.is_ok());
+            assert_eq!(init_rx.try_recv(), Ok(Ok(48_000)));
+        }
     }
 }
