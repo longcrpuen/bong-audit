@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use bong::models::ExploreVibe;
 use bong::models::{
-    ArtistSummary, CrossfadeStyle, EXPLORE_VIBES, ExploreVibe, PlayHistoryEntry, PlaylistSummary,
-    Track, UnifiedSearchResults,
+    ArtistSummary, ChartKind, CrossfadeStyle, EXPLORE_GENRES, EXPLORE_VIBES, ExploreGenre,
+    MixedSelection, PlayHistoryEntry, PlaylistSummary, Track, UnifiedSearchResults,
 };
 use winit::window::ResizeDirection;
 
@@ -63,6 +65,95 @@ impl SettingsTab {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SearchTab {
+    #[default]
+    All,
+    Tracks,
+    Playlists,
+    Artists,
+}
+
+impl SearchTab {
+    pub const ALL: [Self; 4] = [Self::All, Self::Tracks, Self::Playlists, Self::Artists];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "Tất cả",
+            Self::Tracks => "Bài hát",
+            Self::Playlists => "Playlist & Album",
+            Self::Artists => "Nghệ sĩ",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ArtistSubTab {
+    #[default]
+    TopTracks,
+    LatestTracks,
+    Playlists,
+    Reposts,
+}
+
+impl ArtistSubTab {
+    pub const ALL: [Self; 4] = [
+        Self::TopTracks,
+        Self::LatestTracks,
+        Self::Playlists,
+        Self::Reposts,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopTracks => "Nổi bật",
+            Self::LatestTracks => "Mới nhất",
+            Self::Playlists => "Playlist & Album",
+            Self::Reposts => "Reposts",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PagedListState<T> {
+    pub items: Vec<T>,
+    pub next_href: Option<String>,
+    pub loaded: bool,
+    pub loading: bool,
+    pub loading_more: bool,
+}
+
+impl<T> Default for PagedListState<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            next_href: None,
+            loaded: false,
+            loading: false,
+            loading_more: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HomeFeedState {
+    pub quick_picks: Vec<Track>,
+    pub mixed_selections: Vec<MixedSelection>,
+    pub artist_picks: Vec<Track>,
+    pub artist_pick_names: Vec<String>,
+    pub is_loading: bool,
+    pub last_fetched_at: Option<Instant>,
+    pub error_msg: Option<String>,
+    pub request_gen: u64,
+}
+
+impl HomeFeedState {
+    pub fn is_fresh(&self, now: Instant, ttl: Duration) -> bool {
+        self.last_fetched_at
+            .is_some_and(|at| now.saturating_duration_since(at) < ttl)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetailKindKey {
     None,
@@ -75,7 +166,11 @@ pub struct ViewKey {
     pub nav: NavDestination,
     pub library_subtab: LibrarySubTab,
     pub settings_tab: SettingsTab,
+    pub explore_kind: ChartKind,
+    pub explore_genre: &'static str,
     pub explore_vibe: &'static str,
+    pub search_tab: SearchTab,
+    pub artist_tab: ArtistSubTab,
     pub detail: DetailKindKey,
     pub search_gen: u64,
 }
@@ -123,20 +218,19 @@ pub fn looks_like_soundcloud_url(input: &str) -> bool {
         || lower.starts_with("https://m.soundcloud.com/")
 }
 
-#[derive(Debug, Clone)]
-pub enum SearchDetailView {
-    Playlist {
-        playlist: PlaylistSummary,
-        tracks: Vec<Track>,
-        is_loading: bool,
-    },
-}
-
 #[derive(Debug, Default)]
 pub struct SearchState {
     pub last_query: String,
+    pub active_tab: SearchTab,
     pub results: UnifiedSearchResults,
-    pub detail: Option<SearchDetailView>,
+    pub tracks_next_href: Option<String>,
+    pub playlists_next_href: Option<String>,
+    pub artists_next_href: Option<String>,
+    pub tracks_loaded: bool,
+    pub playlists_loaded: bool,
+    pub artists_loaded: bool,
+    pub tab_loading: Option<SearchTab>,
+    pub loading_more_tab: Option<SearchTab>,
     pub request_gen: u64,
 }
 
@@ -145,39 +239,107 @@ impl SearchState {
         self.request_gen = self.request_gen.wrapping_add(1);
         self.last_query = query.to_string();
         self.results = UnifiedSearchResults::default();
-        self.detail = None;
+        self.tracks_next_href = None;
+        self.playlists_next_href = None;
+        self.artists_next_href = None;
+        self.tracks_loaded = false;
+        self.playlists_loaded = false;
+        self.artists_loaded = false;
+        self.tab_loading = None;
+        self.loading_more_tab = None;
         self.request_gen
     }
 
-    pub fn open_playlist(&mut self, playlist: PlaylistSummary) -> u64 {
-        self.request_gen = self.request_gen.wrapping_add(1);
-        self.detail = Some(SearchDetailView::Playlist {
-            playlist,
-            tracks: Vec::new(),
-            is_loading: true,
-        });
-        self.request_gen
+    pub fn active_next_href(&self) -> Option<&str> {
+        match self.active_tab {
+            SearchTab::All | SearchTab::Tracks => self.tracks_next_href.as_deref(),
+            SearchTab::Playlists => self.playlists_next_href.as_deref(),
+            SearchTab::Artists => self.artists_next_href.as_deref(),
+        }
     }
 
-    pub fn close_detail(&mut self) -> u64 {
-        self.request_gen = self.request_gen.wrapping_add(1);
-        self.detail = None;
-        self.request_gen
+    pub fn is_loading_any(&self) -> bool {
+        self.tab_loading.is_some() || self.loading_more_tab.is_some()
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct ArtistPageState {
     pub artist: ArtistSummary,
-    pub tracks: Vec<Track>,
-    pub is_loading: bool,
+    pub bio: Option<String>,
+    pub active_tab: ArtistSubTab,
+    pub top_tracks: PagedListState<Track>,
+    pub latest_tracks: PagedListState<Track>,
+    pub playlists: PagedListState<PlaylistSummary>,
+    pub reposts: PagedListState<Track>,
+    pub is_profile_loading: bool,
     pub error_msg: Option<String>,
     pub previous_nav: NavDestination,
     pub request_gen: u64,
 }
 
+impl ArtistPageState {
+    pub fn active_tracks(&self) -> &[Track] {
+        match self.active_tab {
+            ArtistSubTab::TopTracks | ArtistSubTab::Playlists => &self.top_tracks.items,
+            ArtistSubTab::LatestTracks => &self.latest_tracks.items,
+            ArtistSubTab::Reposts => &self.reposts.items,
+        }
+    }
+
+    pub fn is_loading_any(&self) -> bool {
+        self.is_profile_loading
+            || self.top_tracks.loading
+            || self.top_tracks.loading_more
+            || self.latest_tracks.loading
+            || self.latest_tracks.loading_more
+            || self.playlists.loading
+            || self.playlists.loading_more
+            || self.reposts.loading
+            || self.reposts.loading_more
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaylistPageState {
+    pub playlist: PlaylistSummary,
+    pub slots: Vec<Result<Track, u64>>,
+    pub tracks: Vec<Track>,
+    pub hydrated_map: HashMap<u64, Track>,
+    pub total_expected: usize,
+    pub hydrated_count: usize,
+    pub is_initial_loading: bool,
+    pub is_hydrating_more: bool,
+    pub error_msg: Option<String>,
+    pub previous_nav: NavDestination,
+    pub request_gen: u64,
+}
+
+impl PlaylistPageState {
+    pub fn total_duration_ms(&self) -> u64 {
+        self.tracks.iter().map(|t| t.duration_ms).sum()
+    }
+
+    pub fn is_loading_any(&self) -> bool {
+        self.is_initial_loading || self.is_hydrating_more
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExploreChartPage {
+    pub tracks: Vec<Track>,
+    pub next_href: Option<String>,
+    pub fetched_at: Option<Instant>,
+    pub is_loading_more: bool,
+}
+
 #[derive(Debug)]
 pub struct ExploreState {
+    pub kind: ChartKind,
+    pub selected_genre_id: &'static str,
+    pub pages: HashMap<(ChartKind, &'static str), ExploreChartPage>,
+    pub loading_key: Option<(ChartKind, &'static str)>,
+    pub request_gen: u64,
     pub selected_vibe_id: &'static str,
     pub tracks_by_vibe: HashMap<&'static str, Vec<Track>>,
     pub loading_vibe: Option<&'static str>,
@@ -187,6 +349,11 @@ pub struct ExploreState {
 impl Default for ExploreState {
     fn default() -> Self {
         Self {
+            kind: ChartKind::Top,
+            selected_genre_id: EXPLORE_GENRES[0].id,
+            pages: HashMap::new(),
+            loading_key: None,
+            request_gen: 0,
             selected_vibe_id: EXPLORE_VIBES[0].id,
             tracks_by_vibe: HashMap::new(),
             loading_vibe: None,
@@ -196,6 +363,14 @@ impl Default for ExploreState {
 }
 
 impl ExploreState {
+    pub fn selected_genre(&self) -> &'static ExploreGenre {
+        EXPLORE_GENRES
+            .iter()
+            .find(|g| g.id == self.selected_genre_id)
+            .unwrap_or(&EXPLORE_GENRES[0])
+    }
+
+    #[cfg(test)]
     pub fn selected_vibe(&self) -> &'static ExploreVibe {
         EXPLORE_VIBES
             .iter()
@@ -203,10 +378,29 @@ impl ExploreState {
             .unwrap_or(&EXPLORE_VIBES[0])
     }
 
+    pub fn current_page(&self) -> Option<&ExploreChartPage> {
+        self.pages.get(&(self.kind, self.selected_genre_id))
+    }
+
     pub fn current_tracks(&self) -> &[Track] {
-        self.tracks_by_vibe
-            .get(self.selected_vibe_id)
-            .map_or(&[], Vec::as_slice)
+        if let Some(page) = self.pages.get(&(self.kind, self.selected_genre_id)) {
+            &page.tracks
+        } else {
+            self.tracks_by_vibe
+                .get(self.selected_vibe_id)
+                .map_or(&[], Vec::as_slice)
+        }
+    }
+
+    pub fn is_loading_current(&self) -> bool {
+        self.loading_key == Some((self.kind, self.selected_genre_id))
+            || self.loading_vibe == Some(self.selected_vibe_id)
+    }
+
+    pub fn is_loading_any(&self) -> bool {
+        self.loading_key.is_some()
+            || self.loading_vibe.is_some()
+            || self.pages.values().any(|p| p.is_loading_more)
     }
 }
 
@@ -306,8 +500,16 @@ pub struct ViewsActions {
     pub clear_cache: bool,
     pub play_history_entry: Option<PlayHistoryEntry>,
     pub refresh_history: bool,
+    pub refresh_home_feed: bool,
     pub switch_library_subtab: Option<LibrarySubTab>,
     pub select_explore_vibe: Option<&'static str>,
+    pub select_explore_kind: Option<ChartKind>,
+    pub select_explore_genre: Option<&'static str>,
+    pub load_more_explore: bool,
+    pub select_search_tab: Option<SearchTab>,
+    pub load_more_search: Option<SearchTab>,
+    pub select_artist_tab: Option<ArtistSubTab>,
+    pub load_more_artist_tab: Option<ArtistSubTab>,
     pub clear_error: bool,
     pub set_crossfade_ms: Option<u32>,
     pub set_crossfade_style: Option<CrossfadeStyle>,
@@ -319,8 +521,10 @@ pub struct ViewsActions {
     pub open_artist_detail: Option<ArtistSummary>,
     pub open_artist_by_name: Option<(String, String)>,
     pub open_playlist_detail: Option<PlaylistSummary>,
+    pub close_playlist_page: bool,
     pub close_search_detail: bool,
     pub close_artist_page: bool,
+    pub enqueue_all: Option<Vec<Track>>,
     pub reload_page: bool,
     pub toggle_pause: bool,
     pub prev: bool,
@@ -367,6 +571,7 @@ mod tests {
         assert!(search.results.tracks.is_empty());
 
         let explore = ExploreState::default();
+        assert_eq!(explore.selected_genre().id, bong::models::EXPLORE_GENRES[0].id);
         assert_eq!(explore.selected_vibe().id, bong::models::EXPLORE_VIBES[0].id);
         assert!(explore.current_tracks().is_empty());
     }

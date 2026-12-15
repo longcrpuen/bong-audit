@@ -244,3 +244,135 @@ pub struct HlsSegment {
     pub duration_secs: f64,
     pub start_secs: f64,
 }
+
+/// Paginated SoundCloud v2 collection page with an optional `next_href` cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PagedResult<T> {
+    pub items: Vec<T>,
+    pub next_href: Option<String>,
+}
+
+impl<T> Default for PagedResult<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            next_href: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ChartKind {
+    #[default]
+    Top,
+    Trending,
+}
+
+impl ChartKind {
+    pub fn as_api_str(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Trending => "trending",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Top => "Bảng xếp hạng",
+            Self::Trending => "Mới & Hot",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExploreGenre {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub api_genre: &'static str,
+    pub fallback_query: &'static str,
+}
+
+pub const EXPLORE_GENRES: &[ExploreGenre] = &[
+    ExploreGenre {
+        id: "all-music",
+        label: "Tất cả",
+        api_genre: "soundcloud:genres:all-music",
+        fallback_query: "top hits trending",
+    },
+    ExploreGenre {
+        id: "electronic",
+        label: "Electronic",
+        api_genre: "soundcloud:genres:electronic",
+        fallback_query: "electronic edm",
+    },
+    ExploreGenre {
+        id: "house",
+        label: "House",
+        api_genre: "soundcloud:genres:house",
+        fallback_query: "deep house melodic house",
+    },
+    ExploreGenre {
+        id: "hiphoprap",
+        label: "Hip-Hop & Rap",
+        api_genre: "soundcloud:genres:hiphoprap",
+        fallback_query: "hip hop rap",
+    },
+    ExploreGenre {
+        id: "pop",
+        label: "Pop",
+        api_genre: "soundcloud:genres:pop",
+        fallback_query: "pop hits",
+    },
+    ExploreGenre {
+        id: "indie",
+        label: "Indie",
+        api_genre: "soundcloud:genres:indie",
+        fallback_query: "indie alternative",
+    },
+    ExploreGenre {
+        id: "ambient",
+        label: "Lo-Fi / Ambient",
+        api_genre: "soundcloud:genres:ambient",
+        fallback_query: "lofi ambient chill",
+    },
+    ExploreGenre {
+        id: "folksingersongwriter",
+        label: "Acoustic / Folk",
+        api_genre: "soundcloud:genres:folksingersongwriter",
+        fallback_query: "acoustic folk ballad",
+    },
+    ExploreGenre {
+        id: "rbsoul",
+        label: "R&B & Soul",
+        api_genre: "soundcloud:genres:rbsoul",
+        fallback_query: "rnb soul",
+    },
+];
+
+impl ExploreGenre {
+    pub fn presets() -> &'static [ExploreGenre] {
+        EXPLORE_GENRES
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MixedSelection {
+    pub id: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub playlists: Vec<PlaylistSummary>,
+}
+
+/// Initial playlist payload before stub tracks (`Err(track_id)`) are batch-hydrated.
+#[derive(Debug, Clone)]
+pub struct PlaylistRawLoad {
+    pub summary: PlaylistSummary,
+    pub slots: Vec<Result<Track, u64>>,
+    pub missing_ids: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtistProfile {
+    pub summary: ArtistSummary,
+    pub bio: Option<String>,
+}
