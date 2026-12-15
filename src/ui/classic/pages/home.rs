@@ -123,14 +123,15 @@ pub fn render_home_view_with_drag(
                                         .color(theme.on_surface_variant),
                                 );
                                 ui.add_space(10.0);
+                                let (cta_fill, cta_hover, cta_fg) = theme.primary_cta();
                                 if icons::pill_icon_button(
                                     ui,
                                     theme,
                                     "Khám phá tìm kiếm",
                                     13.0,
-                                    theme.primary,
-                                    theme.primary.linear_multiply(1.08),
-                                    theme.on_primary,
+                                    cta_fill,
+                                    cta_hover,
+                                    cta_fg,
                                     14.0,
                                     |p, c, fg| icons::paint_play_icon(p, c, 14.0, fg),
                                 )

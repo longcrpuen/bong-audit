@@ -144,6 +144,7 @@ pub struct HomeFeedState {
     pub artist_pick_names: Vec<String>,
     pub is_loading: bool,
     pub last_fetched_at: Option<Instant>,
+    pub last_attempted_at: Option<Instant>,
     pub error_msg: Option<String>,
     pub request_gen: u64,
 }

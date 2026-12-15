@@ -27,7 +27,8 @@ use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::backdrop::CoverBackdrop;
 use crate::ui::classic::chrome::{
     RAIL_COLLAPSED_W, RAIL_EXPANDED_W, central_fill, paint_ambient_backdrop_ex,
-    paint_page_top_fade, render_floating_search_header, render_nav_rail, render_window_controls,
+    paint_page_top_fade, render_floating_search_header, render_nav_rail_with_overlay,
+    render_window_controls,
 };
 use crate::ui::classic::now_playing::{
     NOW_PLAYING_ANIM_SECS, NowPlayingTransition, NpTab, np_covers_page,
@@ -570,7 +571,7 @@ impl ClassicShell {
         let mut central_panel_rect = ctx.screen_rect();
         let (view_actions, page_scrolled) = if !np_opaque_fullscreen {
             let prev_rail_expanded = self.rail_expanded;
-            let (nav_switched, go_home) = render_nav_rail(
+            let (nav_switched, go_home) = render_nav_rail_with_overlay(
                 ctx,
                 &self.theme,
                 self.rail_width,
@@ -578,6 +579,7 @@ impl ClassicShell {
                 &mut self.nav,
                 &mut self.mascot_slots,
                 &mut out.win_actions,
+                input.playlist_page.is_some(),
             );
             if self.rail_expanded != prev_rail_expanded {
                 let target_w = if self.rail_expanded {

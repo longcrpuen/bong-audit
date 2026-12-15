@@ -94,7 +94,9 @@ pub fn render_search_view_with_drag(
         && results.playlists.is_empty();
     let tab_loading = search_state.tab_loading == Some(active_tab) || is_searching;
     let loading_more = search_state.loading_more_tab == Some(active_tab);
-    let has_more = search_state.active_next_href().is_some();
+    let any_loading_more = search_state.loading_more_tab.is_some();
+    let active_next_href = search_state.active_next_href();
+    let has_more = active_next_href.is_some();
 
     let salt = NavDestination::Search.scroll_id_salt();
     let scroll_out = show_vertical_scroll(ui, salt, reset_scroll, |ui| {
@@ -460,14 +462,25 @@ pub fn render_search_view_with_drag(
             });
     });
 
-    if has_more
-        && !loading_more
-        && !tab_loading
-        && scroll_out.state.offset.y > 20.0
-        && scroll_out.state.offset.y + scroll_out.inner_rect.height()
-            >= scroll_out.content_size.y - 160.0
-    {
-        actions.load_more_search = Some(active_tab);
+    if let Some(next_href) = active_next_href {
+        if !any_loading_more
+            && !tab_loading
+            && error_msg.is_none()
+            && scroll_out.state.offset.y > 20.0
+            && scroll_out.state.offset.y + scroll_out.inner_rect.height()
+                >= scroll_out.content_size.y - 160.0
+        {
+            let key = (search_state.request_gen, active_tab, next_href.to_string());
+            let auto_id = Id::new("bong_search_auto_page_key");
+            let already_sent = ui.ctx().data(|d| {
+                d.get_temp::<(u64, SearchTab, String)>(auto_id)
+                    .is_some_and(|prev| prev == key)
+            });
+            if !already_sent {
+                ui.ctx().data_mut(|d| d.insert_temp(auto_id, key));
+                actions.load_more_search = Some(active_tab);
+            }
+        }
     }
 
     (actions, scroll_out.state.offset.y, scroll_out.id)

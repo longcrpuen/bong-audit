@@ -36,6 +36,7 @@ pub enum ResolvedResource {
     Track(Track),
     Playlist {
         id: u64,
+        system_urn: Option<String>,
         title: String,
         creator: String,
         tracks: Vec<Track>,

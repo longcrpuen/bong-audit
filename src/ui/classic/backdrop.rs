@@ -714,7 +714,7 @@ mod tests {
         let small_a = downscale_backdrop(&cover([220, 60, 80]));
         let small_b = downscale_backdrop(&cover([40, 140, 240]));
         let mut bd = CoverBackdrop::new("test");
-        let scrim = Color32::from_black_alpha(180);
+        let scrim = crate::ui::color::unorm_black(180.0 / 255.0);
 
         // Idle start (no cover yet): not animating.
         let f0 = bd.step(

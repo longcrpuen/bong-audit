@@ -144,7 +144,7 @@ fn transcoding_rank(t: &Transcoding) -> (u8, u8, u8, u8) {
         match preset_lower.as_deref().and_then(aac_preset_bitrate_kbps) {
             Some(kbps) if kbps >= 256 => 0,
             Some(kbps) if kbps >= 160 => 1,
-            Some(96) => 4,
+            Some(kbps) if kbps >= 96 => 4,
             Some(_) => 5,
             None if t.quality.eq_ignore_ascii_case("hq") => 0,
             None => 5,

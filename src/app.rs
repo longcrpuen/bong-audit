@@ -45,6 +45,8 @@ use crate::ui::UiShell;
 const SHORTCUT_SEEK_STEP_MS: u64 = 5_000;
 const AUTOCOMPLETE_LIMIT: usize = 7;
 const FEED_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const HOME_ERROR_BACKOFF: Duration = Duration::from_secs(60);
+const MAX_PAGED_ITEMS: usize = 300;
 const ARTIST_CACHE_CAP: usize = 4;
 const PLAYLIST_CACHE_CAP: usize = 4;
 
@@ -180,6 +182,7 @@ enum SearchOutcome {
         mixed_selections: Vec<MixedSelection>,
         artist_picks: Vec<Track>,
         artist_pick_names: Vec<String>,
+        had_network_error: bool,
     },
     HomeFeedError {
         gen_id: u64,
@@ -754,12 +757,18 @@ impl BongApp {
             }
         } else if !force
             && (self.home_feed.is_fresh(now, FEED_CACHE_TTL)
-                || (self.home_feed_auto_started && self.home_feed.last_fetched_at.is_none()))
+                || (self.home_feed_auto_started && self.home_feed.last_fetched_at.is_none())
+                || (self.home_feed.error_msg.is_some()
+                    && self
+                        .home_feed
+                        .last_attempted_at
+                        .is_some_and(|at| now.saturating_duration_since(at) < HOME_ERROR_BACKOFF)))
         {
             return;
         }
         self.home_feed_auto_started = true;
         self.home_feed.is_loading = true;
+        self.home_feed.last_attempted_at = Some(now);
         self.home_feed.error_msg = None;
         self.home_feed.request_gen = self.home_feed.request_gen.wrapping_add(1);
         let gen_id = self.home_feed.request_gen;
@@ -923,6 +932,7 @@ impl BongApp {
                 }
             }
 
+            let had_network_error = related_err.is_some() || mixed_err.is_some();
             let msg = if quick_picks.is_empty() && mixed_selections.is_empty() && artist_picks.is_empty() {
                 related_err.or(mixed_err)
             } else {
@@ -937,6 +947,7 @@ impl BongApp {
                     mixed_selections,
                     artist_picks,
                     artist_pick_names,
+                    had_network_error,
                 }
             };
             let _ = tx.send(outcome);
@@ -966,6 +977,16 @@ impl BongApp {
                         .is_some_and(|at| now.saturating_duration_since(at) < FEED_CACHE_TTL)
                 });
             if is_fresh {
+                if let Some(prev) = self.explore_cancel.take() {
+                    prev.cancel();
+                }
+                if let Some(prev) = self.explore_more_cancel.take() {
+                    prev.cancel();
+                }
+                for p in self.explore_state.pages.values_mut() {
+                    p.is_loading_more = false;
+                }
+                self.explore_state.request_gen = self.explore_state.request_gen.wrapping_add(1);
                 self.explore_state.touch_page((kind, genre_id));
                 self.explore_state.loading_key = None;
                 return;
@@ -983,6 +1004,9 @@ impl BongApp {
         }
         if let Some(prev) = self.explore_more_cancel.take() {
             prev.cancel();
+        }
+        for p in self.explore_state.pages.values_mut() {
+            p.is_loading_more = false;
         }
         self.explore_state.request_gen = self.explore_state.request_gen.wrapping_add(1);
         let gen_id = self.explore_state.request_gen;
@@ -1161,6 +1185,12 @@ impl BongApp {
         if !force_refresh {
             if let Some(cached) = self.artist_cache.get(&artist.id) {
                 if now.saturating_duration_since(cached.fetched_at) < FEED_CACHE_TTL {
+                    if let Some(prev) = self.artist_cancel.take() {
+                        prev.cancel();
+                    }
+                    if let Some(prev) = self.artist_tab_cancel.take() {
+                        prev.cancel();
+                    }
                     let mut restored = cached.state.clone();
                     restored.previous_nav = previous_nav;
                     self.artist_page = Some(restored);
@@ -1383,6 +1413,16 @@ impl BongApp {
         if !needs_fetch {
             return;
         }
+        // Clear all tab loading flags before cancelling the shared tab token so a superseded
+        // tab never remains wedged in `loading = true` / `loading_more = true`.
+        page.top_tracks.loading = false;
+        page.top_tracks.loading_more = false;
+        page.latest_tracks.loading = false;
+        page.latest_tracks.loading_more = false;
+        page.playlists.loading = false;
+        page.playlists.loading_more = false;
+        page.reposts.loading = false;
+        page.reposts.loading_more = false;
         match tab {
             ArtistSubTab::TopTracks => page.top_tracks.loading = true,
             ArtistSubTab::LatestTracks => page.latest_tracks.loading = true,
@@ -1509,6 +1549,23 @@ impl BongApp {
         let Some(next_href) = next_href else {
             return;
         };
+        // Reset loading flags on sibling tabs before cancelling the shared tab token.
+        page.top_tracks.loading = false;
+        page.latest_tracks.loading = false;
+        page.playlists.loading = false;
+        page.reposts.loading = false;
+        if tab != ArtistSubTab::TopTracks {
+            page.top_tracks.loading_more = false;
+        }
+        if tab != ArtistSubTab::LatestTracks {
+            page.latest_tracks.loading_more = false;
+        }
+        if tab != ArtistSubTab::Playlists {
+            page.playlists.loading_more = false;
+        }
+        if tab != ArtistSubTab::Reposts {
+            page.reposts.loading_more = false;
+        }
 
         if let Some(prev) = self.artist_tab_cancel.take() {
             prev.cancel();
@@ -1631,6 +1688,7 @@ impl BongApp {
                     },
                     Ok(ResolvedResource::Playlist {
                         id,
+                        system_urn,
                         title,
                         creator,
                         tracks,
@@ -1638,7 +1696,7 @@ impl BongApp {
                         let top_track = tracks.first().cloned();
                         let playlists = vec![PlaylistSummary {
                             id,
-                            system_urn: None,
+                            system_urn,
                             title: title.clone(),
                             creator: creator.clone(),
                             artwork_url: top_track.as_ref().and_then(|t| t.artwork_url.clone()),
@@ -1925,6 +1983,9 @@ impl BongApp {
         if !force_refresh {
             if let Some(cached) = self.playlist_cache.get(&playlist.id) {
                 if now.saturating_duration_since(cached.fetched_at) < FEED_CACHE_TTL {
+                    if let Some(prev) = self.playlist_cancel.take() {
+                        prev.cancel();
+                    }
                     let mut restored = cached.state.clone();
                     restored.previous_nav = previous_nav;
                     self.playlist_page = Some(restored);
@@ -2461,11 +2522,19 @@ impl BongApp {
                         let mut seen: HashSet<u64> =
                             self.search_state.results.tracks.iter().map(|t| t.id).collect();
                         for t in p.items {
+                            if self.search_state.results.tracks.len() >= MAX_PAGED_ITEMS {
+                                break;
+                            }
                             if seen.insert(t.id) {
                                 self.search_state.results.tracks.push(t);
                             }
                         }
-                        self.search_state.tracks_next_href = p.next_href;
+                        self.search_state.tracks_next_href =
+                            if self.search_state.results.tracks.len() >= MAX_PAGED_ITEMS {
+                                None
+                            } else {
+                                p.next_href
+                            };
                     }
                     if let Some(p) = playlists {
                         let mut seen: HashSet<u64> = self
@@ -2476,21 +2545,37 @@ impl BongApp {
                             .map(|pl| pl.id)
                             .collect();
                         for pl in p.items {
+                            if self.search_state.results.playlists.len() >= MAX_PAGED_ITEMS {
+                                break;
+                            }
                             if seen.insert(pl.id) {
                                 self.search_state.results.playlists.push(pl);
                             }
                         }
-                        self.search_state.playlists_next_href = p.next_href;
+                        self.search_state.playlists_next_href =
+                            if self.search_state.results.playlists.len() >= MAX_PAGED_ITEMS {
+                                None
+                            } else {
+                                p.next_href
+                            };
                     }
                     if let Some(p) = artists {
                         let mut seen: HashSet<u64> =
                             self.search_state.results.artists.iter().map(|a| a.id).collect();
                         for a in p.items {
+                            if self.search_state.results.artists.len() >= MAX_PAGED_ITEMS {
+                                break;
+                            }
                             if seen.insert(a.id) {
                                 self.search_state.results.artists.push(a);
                             }
                         }
-                        self.search_state.artists_next_href = p.next_href;
+                        self.search_state.artists_next_href =
+                            if self.search_state.results.artists.len() >= MAX_PAGED_ITEMS {
+                                None
+                            } else {
+                                p.next_href
+                            };
                     }
                 }
                 SearchOutcome::SearchMoreError {
@@ -2605,11 +2690,19 @@ impl BongApp {
                                         let mut seen: HashSet<u64> =
                                             page.top_tracks.items.iter().map(|t| t.id).collect();
                                         for t in p.items {
+                                            if page.top_tracks.items.len() >= MAX_PAGED_ITEMS {
+                                                break;
+                                            }
                                             if seen.insert(t.id) {
                                                 page.top_tracks.items.push(t);
                                             }
                                         }
-                                        page.top_tracks.next_href = p.next_href;
+                                        page.top_tracks.next_href =
+                                            if page.top_tracks.items.len() >= MAX_PAGED_ITEMS {
+                                                None
+                                            } else {
+                                                p.next_href
+                                            };
                                     }
                                 }
                                 ArtistSubTab::LatestTracks => {
@@ -2618,11 +2711,19 @@ impl BongApp {
                                         let mut seen: HashSet<u64> =
                                             page.latest_tracks.items.iter().map(|t| t.id).collect();
                                         for t in p.items {
+                                            if page.latest_tracks.items.len() >= MAX_PAGED_ITEMS {
+                                                break;
+                                            }
                                             if seen.insert(t.id) {
                                                 page.latest_tracks.items.push(t);
                                             }
                                         }
-                                        page.latest_tracks.next_href = p.next_href;
+                                        page.latest_tracks.next_href =
+                                            if page.latest_tracks.items.len() >= MAX_PAGED_ITEMS {
+                                                None
+                                            } else {
+                                                p.next_href
+                                            };
                                     }
                                 }
                                 ArtistSubTab::Reposts => {
@@ -2631,11 +2732,19 @@ impl BongApp {
                                         let mut seen: HashSet<u64> =
                                             page.reposts.items.iter().map(|t| t.id).collect();
                                         for t in p.items {
+                                            if page.reposts.items.len() >= MAX_PAGED_ITEMS {
+                                                break;
+                                            }
                                             if seen.insert(t.id) {
                                                 page.reposts.items.push(t);
                                             }
                                         }
-                                        page.reposts.next_href = p.next_href;
+                                        page.reposts.next_href =
+                                            if page.reposts.items.len() >= MAX_PAGED_ITEMS {
+                                                None
+                                            } else {
+                                                p.next_href
+                                            };
                                     }
                                 }
                                 ArtistSubTab::Playlists => {
@@ -2644,11 +2753,19 @@ impl BongApp {
                                         let mut seen: HashSet<u64> =
                                             page.playlists.items.iter().map(|pl| pl.id).collect();
                                         for pl in p.items {
+                                            if page.playlists.items.len() >= MAX_PAGED_ITEMS {
+                                                break;
+                                            }
                                             if seen.insert(pl.id) {
                                                 page.playlists.items.push(pl);
                                             }
                                         }
-                                        page.playlists.next_href = p.next_href;
+                                        page.playlists.next_href =
+                                            if page.playlists.items.len() >= MAX_PAGED_ITEMS {
+                                                None
+                                            } else {
+                                                p.next_href
+                                            };
                                     }
                                 }
                             }
@@ -2794,14 +2911,21 @@ impl BongApp {
                     mixed_selections,
                     artist_picks,
                     artist_pick_names,
+                    had_network_error,
                 } => {
                     if gen_id != self.home_feed.request_gen {
                         continue;
                     }
-                    self.home_feed.quick_picks = quick_picks;
-                    self.home_feed.mixed_selections = mixed_selections;
-                    self.home_feed.artist_picks = artist_picks;
-                    self.home_feed.artist_pick_names = artist_pick_names;
+                    if !quick_picks.is_empty() || !had_network_error {
+                        self.home_feed.quick_picks = quick_picks;
+                    }
+                    if !mixed_selections.is_empty() || !had_network_error {
+                        self.home_feed.mixed_selections = mixed_selections;
+                    }
+                    if !artist_picks.is_empty() || !had_network_error {
+                        self.home_feed.artist_picks = artist_picks;
+                        self.home_feed.artist_pick_names = artist_pick_names;
+                    }
                     self.home_feed.is_loading = false;
                     self.home_feed.last_fetched_at = Some(Instant::now());
                     self.home_feed.error_msg = None;
@@ -2809,6 +2933,7 @@ impl BongApp {
                 SearchOutcome::HomeFeedError { gen_id, message } => {
                     if gen_id == self.home_feed.request_gen {
                         self.home_feed.is_loading = false;
+                        self.home_feed.last_attempted_at = Some(Instant::now());
                         self.home_feed.error_msg = Some(message);
                     }
                 }
@@ -2818,14 +2943,11 @@ impl BongApp {
                     genre_id,
                     page,
                 } => {
+                    if gen_id != self.explore_state.request_gen {
+                        continue;
+                    }
                     if self.explore_state.loading_key == Some((kind, genre_id)) {
                         self.explore_state.loading_key = None;
-                    }
-                    if gen_id != self.explore_state.request_gen
-                        && (self.explore_state.kind != kind
-                            || self.explore_state.selected_genre_id != genre_id)
-                    {
-                        continue;
                     }
                     self.explore_state.insert_page(
                         (kind, genre_id),
@@ -2844,12 +2966,13 @@ impl BongApp {
                     genre_id,
                     message,
                 } => {
+                    if gen_id != self.explore_state.request_gen {
+                        continue;
+                    }
                     if self.explore_state.loading_key == Some((kind, genre_id)) {
                         self.explore_state.loading_key = None;
                     }
-                    if gen_id == self.explore_state.request_gen {
-                        self.explore_state.error_msg = Some(message);
-                    }
+                    self.explore_state.error_msg = Some(message);
                 }
                 SearchOutcome::ExploreMoreLoaded {
                     gen_id,
@@ -2863,11 +2986,18 @@ impl BongApp {
                             let mut seen: HashSet<u64> =
                                 entry.tracks.iter().map(|t| t.id).collect();
                             for t in page.items {
+                                if entry.tracks.len() >= MAX_PAGED_ITEMS {
+                                    break;
+                                }
                                 if seen.insert(t.id) {
                                     entry.tracks.push(t);
                                 }
                             }
-                            entry.next_href = page.next_href;
+                            entry.next_href = if entry.tracks.len() >= MAX_PAGED_ITEMS {
+                                None
+                            } else {
+                                page.next_href
+                            };
                             self.explore_state.error_msg = None;
                         }
                     }
@@ -3691,7 +3821,9 @@ impl BongApp {
         let input_activity = detect_input_activity(ctx, &mut self.last_screen_rect);
 
         self.maybe_start_history_backfill(ctx);
-        self.maybe_start_home_feed(ctx, false);
+        if self.shell.classic().nav == NavDestination::Home && self.playlist_page.is_none() {
+            self.maybe_start_home_feed(ctx, false);
+        }
         self.poll_async_results();
         self.maybe_spawn_autocomplete(ctx);
 
@@ -6363,5 +6495,123 @@ mod tests {
         let snap = app.engine.snapshot();
         assert_eq!(snap.active_track.as_ref().map(|t| t.id), Some(101));
         assert_eq!(snap.queue.len(), 1);
+    }
+
+    #[test]
+    fn audit_fixes_home_backoff_explore_gen_and_artist_tab_cancel_reset() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let ctx = egui::Context::default();
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+
+        let track = Track {
+            id: 501,
+            title: "Song".into(),
+            artist: "Artist".into(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: "https://soundcloud.com/a/s".into(),
+            transcodings: Vec::new(),
+        };
+        app.liked_tracks.push(track.clone());
+        app.home_feed.last_fetched_at = Some(Instant::now() - FEED_CACHE_TTL - Duration::from_secs(5));
+        app.home_feed.request_gen = 1;
+        app.home_feed.mixed_selections = vec![bong::models::MixedSelection {
+            id: "m1".into(),
+            title: "Mix".into(),
+            description: None,
+            playlists: Vec::new(),
+        }];
+
+        // 1. HomeFeedError sets backoff so immediate auto-refresh does not spam retries.
+        app.search_tx
+            .send(SearchOutcome::HomeFeedError {
+                gen_id: 1,
+                message: "offline".into(),
+            })
+            .expect("send err");
+        app.poll_async_results();
+        assert!(!app.home_feed.is_loading);
+        assert!(app.home_feed.last_attempted_at.is_some());
+        app.maybe_start_home_feed(&ctx, false);
+        assert!(!app.home_feed.is_loading, "backoff must suppress immediate auto-retry");
+
+        // Partial refresh with network error preserves existing mixed_selections.
+        app.home_feed.request_gen = 2;
+        app.search_tx
+            .send(SearchOutcome::HomeFeedLoaded {
+                gen_id: 2,
+                quick_picks: vec![track.clone()],
+                mixed_selections: Vec::new(),
+                artist_picks: Vec::new(),
+                artist_pick_names: Vec::new(),
+                had_network_error: true,
+            })
+            .expect("send partial");
+        app.poll_async_results();
+        assert_eq!(app.home_feed.mixed_selections.len(), 1);
+
+        // 2. Rapid artist tab switch clears superseded tab loading flag instead of wedging it.
+        app.artist_page = Some(ArtistPageState {
+            artist: ArtistSummary {
+                id: 77,
+                username: "DJ".into(),
+                avatar_url: None,
+                permalink_url: "https://soundcloud.com/dj".into(),
+                followers_count: 10,
+                track_count: 2,
+            },
+            bio: None,
+            active_tab: ArtistSubTab::TopTracks,
+            top_tracks: PagedListState::default(),
+            latest_tracks: PagedListState::default(),
+            playlists: PagedListState::default(),
+            reposts: PagedListState::default(),
+            is_profile_loading: false,
+            error_msg: None,
+            previous_nav: NavDestination::Home,
+            request_gen: 1,
+        });
+        app.select_artist_tab(&ctx, ArtistSubTab::LatestTracks, false);
+        assert!(app.artist_page.as_ref().unwrap().latest_tracks.loading);
+        app.select_artist_tab(&ctx, ArtistSubTab::Playlists, false);
+        let ap = app.artist_page.as_ref().unwrap();
+        assert!(!ap.latest_tracks.loading, "superseded tab loading must reset");
+        assert!(ap.playlists.loading);
+
+        // 3. Explore switch clears is_loading_more and rejects stale ExploreChartLoaded/Error.
+        app.explore_state.insert_page(
+            (ChartKind::Top, "electronic"),
+            ExploreChartPage {
+                tracks: vec![track.clone()],
+                next_href: Some("https://api-v2.soundcloud.com/next".into()),
+                fetched_at: Some(Instant::now()),
+                is_loading_more: true,
+            },
+        );
+        app.explore_state.request_gen = 5;
+        app.select_explore_chart(&ctx, ChartKind::Top, "electronic", false);
+        assert!(!app.explore_state.is_loading_any());
+        let cur_gen = app.explore_state.request_gen;
+        assert!(cur_gen > 5);
+        app.explore_state.loading_key = Some((ChartKind::Top, "electronic"));
+        app.search_tx
+            .send(SearchOutcome::ExploreChartError {
+                gen_id: 5,
+                kind: ChartKind::Top,
+                genre_id: "electronic",
+                message: "stale failure".into(),
+            })
+            .expect("send stale err");
+        app.poll_async_results();
+        assert!(app.explore_state.error_msg.is_none());
+        assert_eq!(app.explore_state.loading_key, Some((ChartKind::Top, "electronic")));
     }
 }

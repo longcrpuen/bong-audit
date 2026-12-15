@@ -28,6 +28,8 @@ pub const LONG_SET_THRESHOLD_MS: u64 = 15 * 60 * 1_000;
 pub const HYDRATE_BATCH_SIZE: usize = 50;
 const MAX_HYDRATE_CONCURRENCY: usize = 3;
 const TRACK_VIBE_CACHE_CAP: usize = 256;
+const MAX_API_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INITIAL_READ_CAP: usize = 256 * 1024;
 
 const STYLE_VIETMIX: u32 = 1 << 0;
 const STYLE_VINAHOUSE: u32 = 1 << 1;
@@ -728,8 +730,32 @@ impl ScClient {
     }
 
     fn new_with_base(db: Db, api_base: String) -> Result<Self, ScError> {
+        let base_parsed = reqwest::Url::parse(&api_base).ok();
+        let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            let carries_client_id = attempt
+                .previous()
+                .iter()
+                .any(|u| u.query_pairs().any(|(k, _)| k == "client_id"))
+                || attempt
+                    .url()
+                    .query_pairs()
+                    .any(|(k, _)| k == "client_id");
+            if carries_client_id
+                && !is_allowed_sc_api_url(attempt.url(), base_parsed.as_ref())
+                && !(cfg!(test)
+                    && matches!(attempt.url().scheme(), "http" | "https")
+                    && attempt.url().host_str() == Some("127.0.0.1"))
+            {
+                return attempt.stop();
+            }
+            attempt.follow()
+        });
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
+            .redirect(redirect_policy)
             .connect_timeout(CONNECT_TIMEOUT)
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(6)
@@ -924,25 +950,18 @@ impl ScClient {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    fn validate_next_href(&self, next_href: &str) -> Result<(), ScError> {
-        let parsed = reqwest::Url::parse(next_href.trim()).map_err(|_| ScError::InvalidUrl)?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(ScError::InvalidUrl);
-        }
-        let host = parsed.host_str().ok_or(ScError::InvalidUrl)?;
-        let api_host = reqwest::Url::parse(&self.api_base)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_owned));
-        let is_sc_host = host.eq_ignore_ascii_case("soundcloud.com")
-            || host.to_ascii_lowercase().ends_with(".soundcloud.com");
-        let is_api_host = api_host
-            .as_deref()
-            .is_some_and(|h| h.eq_ignore_ascii_case(host));
-        if is_sc_host || is_api_host {
+    fn validate_sc_api_url(&self, raw: &str) -> Result<(), ScError> {
+        let parsed = reqwest::Url::parse(raw.trim()).map_err(|_| ScError::InvalidUrl)?;
+        let api_base = reqwest::Url::parse(&self.api_base).ok();
+        if is_allowed_sc_api_url(&parsed, api_base.as_ref()) {
             Ok(())
         } else {
             Err(ScError::InvalidUrl)
         }
+    }
+
+    fn validate_next_href(&self, next_href: &str) -> Result<(), ScError> {
+        self.validate_sc_api_url(next_href)
     }
 
     /// Fetches the next page for any SoundCloud v2 `next_href`, preserving/refreshing `client_id`
@@ -1850,7 +1869,7 @@ impl ScClient {
             }
             "playlist" | "system-playlist" => {
                 let playlist: ApiPlaylist = serde_json::from_value(value)?;
-                let (id, _) = playlist.resolve_id_and_urn().ok_or_else(|| {
+                let (id, system_urn) = playlist.resolve_id_and_urn().ok_or_else(|| {
                     ScError::ApiStatus(422, "Resolved playlist missing ID/URN".into())
                 })?;
                 let title = playlist.resolved_title().unwrap_or_default();
@@ -1862,6 +1881,7 @@ impl ScClient {
                 let tracks = self.hydrate_playlist_tracks(playlist.tracks, cancel).await?;
                 Ok(ResolvedResource::Playlist {
                     id,
+                    system_urn,
                     title,
                     creator,
                     tracks,
@@ -1922,6 +1942,16 @@ impl ScClient {
     ) -> Result<Option<StreamInfo>, ScError> {
         if cancel.is_cancelled() {
             return Err(ScError::Cancelled);
+        }
+        let valid_url = self.validate_sc_api_url(&transcoding.url).is_ok()
+            || (cfg!(test)
+                && reqwest::Url::parse(transcoding.url.trim())
+                    .ok()
+                    .is_some_and(|u| {
+                        matches!(u.scheme(), "http" | "https") && u.host_str() == Some("127.0.0.1")
+                    }));
+        if !valid_url {
+            return Err(ScError::InvalidUrl);
         }
 
         let client_id = self.get_client_id(cancel).await?;
@@ -2206,6 +2236,27 @@ fn build_url_with_client_id(
     build_url_preserving_client_id(base_url, params, client_id)
 }
 
+fn is_allowed_sc_api_url(parsed: &reqwest::Url, api_base: Option<&reqwest::Url>) -> bool {
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if let Some(base) = api_base {
+        if let Some(base_host) = base.host_str() {
+            if parsed.scheme() == base.scheme()
+                && host.eq_ignore_ascii_case(base_host)
+                && parsed.port_or_known_default() == base.port_or_known_default()
+            {
+                return true;
+            }
+        }
+    }
+    if parsed.scheme() != "https" || !matches!(parsed.port(), None | Some(443)) {
+        return false;
+    }
+    host.eq_ignore_ascii_case("soundcloud.com")
+        || host.to_ascii_lowercase().ends_with(".soundcloud.com")
+}
+
 async fn read_bytes(
     mut resp: reqwest::Response,
     cancel: &CancellationToken,
@@ -2213,7 +2264,16 @@ async fn read_bytes(
     if cancel.is_cancelled() {
         return Err(ScError::Cancelled);
     }
-    let mut buf = Vec::with_capacity(resp.content_length().unwrap_or(0) as usize);
+    if let Some(len) = resp.content_length() {
+        if len > MAX_API_RESPONSE_BYTES as u64 {
+            return Err(ScError::ApiStatus(
+                413,
+                "API response exceeded maximum size".into(),
+            ));
+        }
+    }
+    let init_cap = (resp.content_length().unwrap_or(0) as usize).min(MAX_INITIAL_READ_CAP);
+    let mut buf = Vec::with_capacity(init_cap);
     loop {
         let next = tokio::select! {
             biased;
@@ -2221,7 +2281,15 @@ async fn read_bytes(
             res = tokio::time::timeout(CHUNK_STALL_TIMEOUT, resp.chunk()) => res,
         };
         match next {
-            Ok(Ok(Some(chunk))) => buf.extend_from_slice(&chunk),
+            Ok(Ok(Some(chunk))) => {
+                if buf.len().saturating_add(chunk.len()) > MAX_API_RESPONSE_BYTES {
+                    return Err(ScError::ApiStatus(
+                        413,
+                        "API response exceeded maximum size".into(),
+                    ));
+                }
+                buf.extend_from_slice(&chunk);
+            }
             Ok(Ok(None)) => return Ok(buf),
             Ok(Err(err)) => return Err(ScError::Http(err)),
             Err(_) => return Err(ScError::Timeout),
@@ -2378,9 +2446,16 @@ impl ApiMixedSelection {
     fn into_mixed_selection(self) -> Option<MixedSelection> {
         let title = self
             .title
-            .or(self.short_title)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())?;
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.short_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_string)?;
         let playlists = self
             .items
             .map(|col| {
@@ -2672,9 +2747,14 @@ impl ApiPlaylist {
     fn resolved_title(&self) -> Option<String> {
         self.title
             .as_deref()
-            .or(self.short_title.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.short_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .map(str::to_string)
     }
 
@@ -4532,5 +4612,59 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn audit_fixes_validate_api_url_short_title_and_transcoding_guard() {
+        let db = Db::open_in_memory().expect("in-memory db");
+        let client = ScClient::new_with_api_base(db, "http://127.0.0.1:45123")
+            .expect("client");
+
+        assert!(client
+            .validate_next_href("https://api-v2.soundcloud.com/tracks?offset=10")
+            .is_ok());
+        assert!(client
+            .validate_next_href("http://127.0.0.1:45123/tracks?offset=10")
+            .is_ok());
+        assert!(client
+            .validate_next_href("http://api-v2.soundcloud.com/tracks?offset=10")
+            .is_err());
+        assert!(client
+            .validate_next_href("https://api-v2.soundcloud.com:8443/tracks")
+            .is_err());
+        assert!(client
+            .validate_next_href("http://127.0.0.1:9999/tracks")
+            .is_err());
+        assert!(client
+            .validate_next_href("https://evil.example.com/tracks")
+            .is_err());
+
+        let hostile = Transcoding {
+            url: "https://evil.example.com/media".into(),
+            protocol: StreamProtocol::Progressive,
+            mime_type: "audio/mpeg".into(),
+            quality: "sq".into(),
+            preset: Some("mp3_0_0".into()),
+            snipped: false,
+        };
+        let cancel = CancellationToken::new();
+        assert!(matches!(
+            client.resolve_transcoding_stream_url(&hostile, &cancel).await,
+            Err(ScError::InvalidUrl)
+        ));
+
+        let pl: ApiPlaylist = serde_json::from_str(
+            r#"{"id":42,"title":"   ","short_title":"Trap Essentials"}"#,
+        )
+        .expect("parse playlist");
+        assert_eq!(pl.resolved_title().as_deref(), Some("Trap Essentials"));
+
+        let sel: ApiMixedSelection = serde_json::from_str(
+            r#"{"id":"sel-1","title":"","short_title":"Chill Mix","items":{"collection":[{"id":42,"title":"   ","short_title":"Lo-Fi"}]}}"#,
+        )
+        .expect("parse selection");
+        let parsed = sel.into_mixed_selection().expect("short_title fallback");
+        assert_eq!(parsed.title, "Chill Mix");
+        assert_eq!(parsed.playlists[0].title, "Lo-Fi");
     }
 }

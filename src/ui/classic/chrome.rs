@@ -1030,6 +1030,7 @@ impl Default for NavRailGeometry {
     }
 }
 
+#[cfg(test)]
 pub fn render_nav_rail(
     ctx: &egui::Context,
     theme: &BongTheme,
@@ -1039,6 +1040,29 @@ pub fn render_nav_rail(
     mascot_slots: &mut MascotSlots,
     win_actions: &mut WindowActions,
 ) -> (Option<NavDestination>, bool) {
+    render_nav_rail_with_overlay(
+        ctx,
+        theme,
+        rail_width,
+        rail_expanded,
+        active,
+        mascot_slots,
+        win_actions,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_nav_rail_with_overlay(
+    ctx: &egui::Context,
+    theme: &BongTheme,
+    rail_width: f32,
+    rail_expanded: &mut bool,
+    active: &mut NavDestination,
+    mascot_slots: &mut MascotSlots,
+    win_actions: &mut WindowActions,
+    allow_same_tab_click: bool,
+) -> (Option<NavDestination>, bool) {
     let (switched, go_home, _geom) = render_nav_rail_measured(
         ctx,
         theme,
@@ -1047,10 +1071,12 @@ pub fn render_nav_rail(
         active,
         mascot_slots,
         win_actions,
+        allow_same_tab_click,
     );
     (switched, go_home)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_nav_rail_measured(
     ctx: &egui::Context,
     theme: &BongTheme,
@@ -1059,6 +1085,7 @@ pub(crate) fn render_nav_rail_measured(
     active: &mut NavDestination,
     mascot_slots: &mut MascotSlots,
     win_actions: &mut WindowActions,
+    allow_same_tab_click: bool,
 ) -> (Option<NavDestination>, bool, NavRailGeometry) {
     let mut switched = None;
     let mut go_home = false;
@@ -1201,8 +1228,16 @@ pub(crate) fn render_nav_rail_measured(
             ui.add_space(6.0);
 
             for (dest, label) in NAV_MAIN_ITEMS {
-                let (d, icon_center) =
-                    render_nav_item_row(ui, theme, dest, label, active, label_alpha, show_tooltip);
+                let (d, icon_center) = render_nav_item_row(
+                    ui,
+                    theme,
+                    dest,
+                    label,
+                    active,
+                    label_alpha,
+                    show_tooltip,
+                    allow_same_tab_click,
+                );
                 geom.item_icon_centers.push((dest, icon_center));
                 if d.is_some() {
                     switched = d;
@@ -1223,6 +1258,7 @@ pub(crate) fn render_nav_rail_measured(
                     active,
                     label_alpha,
                     show_tooltip,
+                    allow_same_tab_click,
                 );
                 geom.item_icon_centers
                     .push((NavDestination::Settings, icon_center));
@@ -1236,6 +1272,7 @@ pub(crate) fn render_nav_rail_measured(
     (switched, go_home, geom)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_nav_item_row(
     ui: &mut egui::Ui,
     theme: &BongTheme,
@@ -1244,6 +1281,7 @@ fn render_nav_item_row(
     active: &mut NavDestination,
     label_alpha: f32,
     show_tooltip: bool,
+    allow_same_tab_click: bool,
 ) -> (Option<NavDestination>, Pos2) {
     let is_active = *active == dest;
     let row_w = ui.available_width();
@@ -1343,7 +1381,7 @@ fn render_nav_item_row(
         resp.clone().on_hover_text(label);
     }
 
-    let switched = if resp.clicked() && *active != dest {
+    let switched = if resp.clicked() && (*active != dest || allow_same_tab_click) {
         *active = dest;
         Some(dest)
     } else {
@@ -1776,6 +1814,7 @@ mod tests {
                     &mut active,
                     &mut mascot_slots,
                     &mut actions,
+                    false,
                 );
                 geom = g;
             },

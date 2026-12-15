@@ -1058,6 +1058,7 @@ impl AudioEngine {
         }
 
         if let Some(claimed) = self.try_claim_arming_prefetch(index) {
+            self.inner.wake_monitor();
             let inner = Arc::clone(&self.inner);
             self.inner.rt.spawn(async move {
                 loop {
