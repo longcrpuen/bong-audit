@@ -29,7 +29,38 @@ pub const MAX_HLS_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_HLS_SEGMENTS: usize = 5_000;
 pub const MAX_HLS_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_COVER_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
-pub const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(100);
+pub const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Argument for `explorer.exe` that reveals `path` selected in its folder.
+pub fn explorer_select_arg(path: &Path) -> String {
+    format!("/select,\"{}\"", path.display())
+}
+
+/// Reveals `audio_path` in Explorer; falls back to opening `fallback_dir` if the file is gone.
+pub fn reveal_in_explorer(audio_path: &Path, fallback_dir: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if audio_path.is_file() {
+            cmd.raw_arg(explorer_select_arg(audio_path));
+        } else {
+            let _ = std::fs::create_dir_all(fallback_dir);
+            cmd.arg(fallback_dir);
+        }
+        let _ = cmd.creation_flags(CREATE_NO_WINDOW).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let dir = if audio_path.is_file() {
+            audio_path.parent().unwrap_or(fallback_dir)
+        } else {
+            fallback_dir
+        };
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
 pub const PROGRESS_MIN_DELTA: f32 = 0.02;
 pub const DOWNLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -567,6 +598,12 @@ impl DownloadManager {
         if cancel.is_cancelled() {
             return Err(JobError::Cancelled);
         }
+        self.emit(DownloadEvent::Progress {
+            track_id: track.id,
+            bytes_downloaded: 0,
+            total_bytes: None,
+            progress: 0.0,
+        });
 
         let audio_dir = self.audio_dir();
         let covers_dir = self.covers_dir();
@@ -1305,6 +1342,21 @@ fn ext_from_mime_and_preset(mime_type: &str, preset: Option<&str>) -> &'static s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_select_arg_quotes_path() {
+        let p = Path::new(r"C:\Users\a b\Downloads\x.m4a");
+        assert_eq!(
+            explorer_select_arg(p),
+            "/select,\"C:\\Users\\a b\\Downloads\\x.m4a\""
+        );
+    }
+
+    #[test]
+    fn progress_interval_is_fast_enough_for_short_tracks() {
+        assert!(PROGRESS_MIN_INTERVAL <= Duration::from_millis(50));
+    }
+
     use crate::audio::decoder::spawn_local_file_decoder_verified;
     use crate::models::{StreamProtocol, Transcoding};
     use crate::sc_api::validate_media_url;

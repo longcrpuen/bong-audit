@@ -23,6 +23,7 @@ pub use crate::ui::classic::shelf::shelf_scroll_offset_and_id;
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT};
 use crate::ui::color::{anim_bool_timed, ease_out_cubic, unorm_black, unorm_ink, unorm_white};
 use crate::ui::row_drag::{self, RowDrag};
+use crate::ui::color::unorm_tint;
 use crate::ui::state::{DownloadMenuAction, TrackDownloadStatus, ViewsActions, format_duration_ms};
 
 const ROW_MENU_MEMORY_KEY: &str = "bong_track_row_menu";
@@ -141,6 +142,8 @@ pub fn frame_download_status(ctx: &egui::Context, track_id: u64) -> TrackDownloa
     .unwrap_or(TrackDownloadStatus::NotDownloaded)
 }
 
+pub(crate) const REVEAL_MENU_LABEL: &str = "Hiển thị trong Explorer";
+
 pub(crate) fn download_menu_item(status: TrackDownloadStatus) -> (&'static str, DownloadMenuAction) {
     match status {
         TrackDownloadStatus::NotDownloaded => ("Tải xuống", DownloadMenuAction::Download),
@@ -149,6 +152,29 @@ pub(crate) fn download_menu_item(status: TrackDownloadStatus) -> (&'static str, 
         }
         TrackDownloadStatus::Downloaded => ("Xóa bản tải", DownloadMenuAction::Remove),
     }
+}
+
+/// Compact `42%` pill with a thin fill bar along its bottom edge.
+pub(crate) fn paint_progress_pill(painter: &egui::Painter, rect: Rect, pct: u32, theme: &BongTheme) {
+    let r = CornerRadius::same(6);
+    painter.rect_filled(rect, r, unorm_tint(theme.primary, 0.16));
+    let bar_h = 2.0;
+    let fill_w = rect.width() * (pct.min(100) as f32 / 100.0);
+    painter.rect_filled(
+        Rect::from_min_size(
+            pos2(rect.left(), rect.bottom() - bar_h),
+            vec2(fill_w, bar_h),
+        ),
+        CornerRadius::same(1),
+        theme.primary,
+    );
+    painter.text(
+        pos2(rect.center().x, rect.center().y - 1.0),
+        egui::Align2::CENTER_CENTER,
+        format!("{pct}%"),
+        theme.medium(10.0),
+        theme.on_surface,
+    );
 }
 
 pub(crate) fn paint_download_status_badge(
@@ -166,11 +192,11 @@ pub(crate) fn paint_download_status_badge(
         TrackDownloadStatus::Queued | TrackDownloadStatus::Downloading { .. } => {
             let progress = match status {
                 TrackDownloadStatus::Downloading { progress } => progress,
-                _ => 0.08,
+                _ => 0.0,
             };
-            let (rect, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-            icons::paint_download_progress_ring(ui.painter(), rect.center(), 5.5, progress, theme);
             let pct = (progress * 100.0).round() as u32;
+            let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 16.0), Sense::hover());
+            paint_progress_pill(ui.painter(), rect, pct, theme);
             let tip = if matches!(status, TrackDownloadStatus::Queued) {
                 "Đang chờ tải xuống...".to_string()
             } else {
@@ -1037,7 +1063,8 @@ pub fn render_track_context_menu_button_tinted_with_download(
     if is_open_now {
         btn_interacted = true;
         let menu_w = 196.0_f32;
-        let approx_h = 148.0_f32;
+        let downloaded = matches!(download_status, TrackDownloadStatus::Downloaded);
+        let approx_h = if downloaded { 182.0_f32 } else { 148.0_f32 };
         let screen = ui.ctx().screen_rect();
         let x = (more_rect.right() - menu_w)
             .clamp(screen.left() + 8.0, (screen.right() - menu_w - 8.0).max(screen.left() + 8.0));
@@ -1071,15 +1098,16 @@ pub fn render_track_context_menu_button_tinted_with_download(
                         ui.set_width(menu_w - 12.0);
                         ui.spacing_mut().item_spacing.y = 2.0;
                         let (dl_label, dl_action) = download_menu_item(download_status);
-                        for (idx, label) in [
+                        let mut items = vec![
                             "Phát tiếp theo",
                             "Thêm vào hàng đợi",
                             "Sao chép liên kết",
                             dl_label,
-                        ]
-                        .iter()
-                        .enumerate()
-                        {
+                        ];
+                        if downloaded {
+                            items.push(REVEAL_MENU_LABEL);
+                        }
+                        for (idx, label) in items.iter().enumerate() {
                             let item_w = ui.available_width();
                             let (item_rect, item_resp) =
                                 ui.allocate_exact_size(vec2(item_w, 32.0), Sense::click());
@@ -1118,6 +1146,7 @@ pub fn render_track_context_menu_button_tinted_with_download(
                                     0 => play_next_clicked = true,
                                     1 => enqueue_clicked = true,
                                     2 => copy_url_clicked = true,
+                                    4 => download_action = Some(DownloadMenuAction::Reveal),
                                     _ => download_action = Some(dl_action),
                                 }
                                 close_menu = true;
@@ -1671,6 +1700,7 @@ pub fn apply_download_menu_action(
         Some(DownloadMenuAction::Download) => actions.download_track = Some(track.clone()),
         Some(DownloadMenuAction::Cancel) => actions.cancel_download = Some(track.id),
         Some(DownloadMenuAction::Remove) => actions.remove_download = Some(track.id),
+        Some(DownloadMenuAction::Reveal) => actions.reveal_download = Some(track.id),
         None => {}
     }
 }

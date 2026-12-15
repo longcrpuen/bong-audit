@@ -16,11 +16,14 @@ use crate::ui::classic::preset::{
     BarLayout, ClassicPreset, PlayButtonStyle, ProgressPlacement, TimeAt, paint_frosted_glass,
 };
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT, ThemePreset, lerp_premul, np_chrome_t};
-use crate::ui::classic::widgets::{download_menu_item, frame_download_status, paint_artwork_thumb};
+use crate::ui::classic::widgets::{
+    REVEAL_MENU_LABEL, download_menu_item, frame_download_status, paint_artwork_thumb,
+};
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_tint, unorm_white};
 use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{
-    DownloadMenuAction, MascotSlots, PlayerBarActions, SeekLatchState, format_duration_ms,
+    DownloadMenuAction, MascotSlots, PlayerBarActions, SeekLatchState, TrackDownloadStatus,
+    format_duration_ms,
 };
 use crate::ui::volume_wheel::VolumeWheel;
 
@@ -1450,7 +1453,8 @@ fn render_track_info_zone(
             let dl_status = frame_download_status(ui.ctx(), track.id);
             let (dl_label, dl_action) = download_menu_item(dl_status);
             let menu_w = 198.0_f32;
-            let approx_h = 148.0_f32;
+            let downloaded = matches!(dl_status, TrackDownloadStatus::Downloaded);
+            let approx_h = if downloaded { 182.0_f32 } else { 148.0_f32 };
             let screen = ui.ctx().screen_rect();
             let x = more_rect
                 .left()
@@ -1482,15 +1486,16 @@ fn render_track_info_zone(
                         .show(ui, |ui| {
                             ui.set_width(menu_w - 12.0);
                             ui.spacing_mut().item_spacing.y = 2.0;
-                            for (idx, label) in [
+                            let mut items = vec![
                                 "Sao chép liên kết",
                                 "Mở nghệ sĩ",
                                 "Mở trên SoundCloud",
                                 dl_label,
-                            ]
-                            .iter()
-                            .enumerate()
-                            {
+                            ];
+                            if downloaded {
+                                items.push(REVEAL_MENU_LABEL);
+                            }
+                            for (idx, label) in items.iter().enumerate() {
                                 let item_w = ui.available_width();
                                 let (item_rect, item_resp) =
                                     ui.allocate_exact_size(vec2(item_w, 32.0), Sense::click());
@@ -1537,6 +1542,7 @@ fn render_track_info_zone(
                                             actions.open_external_url =
                                                 Some(track.permalink_url.clone());
                                         }
+                                        4 => actions.reveal_download = Some(track.id),
                                         _ => match dl_action {
                                             DownloadMenuAction::Download => {
                                                 actions.download_track = Some(track.clone());
@@ -1546,6 +1552,9 @@ fn render_track_info_zone(
                                             }
                                             DownloadMenuAction::Remove => {
                                                 actions.remove_download = Some(track.id);
+                                            }
+                                            DownloadMenuAction::Reveal => {
+                                                actions.reveal_download = Some(track.id);
                                             }
                                         },
                                     }

@@ -124,6 +124,23 @@ pub fn render_library_view_with_drag(
                             actions.set_queue_and_play = Some((play_all_tracks, 0));
                         }
                         let (sec_fill, _, sec_fg) = theme.secondary_button();
+                        if sub_tab == LibrarySubTab::Downloads
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Mở thư mục")
+                                            .font(theme.medium(12.0))
+                                            .color(sec_fg),
+                                    )
+                                    .fill(sec_fill)
+                                    .stroke(Stroke::NONE)
+                                    .min_size(vec2(0.0, theme.classic.chip_height))
+                                    .corner_radius(CornerRadius::same(theme.classic.chip_radius)),
+                                )
+                                .clicked()
+                        {
+                            actions.open_downloads_dir = true;
+                        }
                         if sub_tab == LibrarySubTab::History
                             && ui
                                 .add(
@@ -746,6 +763,9 @@ fn render_downloads_subtab(
             if outcome.like_clicked {
                 actions.toggle_like = Some(track.clone());
             }
+            if outcome.reveal_clicked {
+                actions.reveal_download = Some(item.track_id);
+            }
             if outcome.remove_clicked {
                 actions.remove_download = Some(item.track_id);
             } else if outcome.row_clicked {
@@ -772,6 +792,7 @@ struct DownloadedRowOutcome {
     copy_url_clicked: bool,
     like_clicked: bool,
     remove_clicked: bool,
+    reveal_clicked: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -802,6 +823,7 @@ fn render_downloaded_track_row(
             copy_url_clicked: false,
             like_clicked: false,
             remove_clicked: false,
+            reveal_clicked: false,
         };
     }
 
@@ -925,6 +947,7 @@ fn render_downloaded_track_row(
 
     let mut like_clicked = false;
     let mut remove_clicked = false;
+    let mut reveal_clicked = false;
 
     let (play_next_clicked, enqueue_clicked, copy_url_clicked) = {
         let mut child = ui.new_child(
@@ -945,11 +968,10 @@ fn render_downloaded_track_row(
                 18.0,
                 TrackDownloadStatus::Downloaded,
             );
-        if matches!(
-            dl_act,
-            Some(crate::ui::state::DownloadMenuAction::Remove)
-        ) {
-            remove_clicked = true;
+        match dl_act {
+            Some(crate::ui::state::DownloadMenuAction::Remove) => remove_clicked = true,
+            Some(crate::ui::state::DownloadMenuAction::Reveal) => reveal_clicked = true,
+            _ => {}
         }
         if menu_interacted {
             secondary_interacted = true;
@@ -1013,21 +1035,8 @@ fn render_downloaded_track_row(
             .selectable(false),
         );
 
-                if show_badge {
-            Frame::new()
-                .fill(unorm_ink(theme.is_light, 0.08))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(7, 2))
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(item.format_badge())
-                                .font(theme.regular(11.0))
-                                .color(theme.on_surface_variant),
-                        )
-                        .selectable(false),
-                    );
-                });
+        if show_badge {
+            paint_format_badge(ui, theme, &item.format_badge());
         }
         (pn, enq, copy)
     };
@@ -1040,7 +1049,23 @@ fn render_downloaded_track_row(
         copy_url_clicked,
         like_clicked,
         remove_clicked,
+        reveal_clicked,
     }
+}
+
+/// Fixed-height (21px) vertically centered pill; never stretches to the row height.
+fn paint_format_badge(ui: &mut egui::Ui, theme: &BongTheme, text: &str) {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        theme.regular(11.0),
+        theme.on_surface_variant,
+    );
+    let size = vec2(galley.size().x + 16.0, 21.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(6), unorm_ink(theme.is_light, 0.08));
+    let pos = rect.center() - galley.size() * 0.5;
+    ui.painter().galley(pos, galley, theme.on_surface_variant);
 }
 
 #[cfg(test)]

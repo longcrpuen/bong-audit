@@ -64,6 +64,7 @@ pub enum DownloadMenuAction {
     Download,
     Cancel,
     Remove,
+    Reveal,
 }
 
 #[derive(Debug, Clone)]
@@ -620,6 +621,7 @@ pub struct PlayerBarActions {
     pub download_track: Option<Track>,
     pub cancel_download: Option<u64>,
     pub remove_download: Option<u64>,
+    pub reveal_download: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -710,6 +712,7 @@ pub struct ViewsActions {
     pub cancel_download: Option<u64>,
     pub cancel_all_downloads: bool,
     pub remove_download: Option<u64>,
+    pub reveal_download: Option<u64>,
     pub download_playlist_tracks: Option<(String, Vec<Track>)>,
     pub open_downloads_dir: bool,
     pub clear_all_downloads: bool,

@@ -644,12 +644,28 @@ impl BongApp {
                         Instant::now(),
                     );
                 }
-                DownloadEvent::Queued { .. }
-                | DownloadEvent::Progress { .. }
-                | DownloadEvent::Cancelled { .. } => {}
+                DownloadEvent::Queued { track } => {
+                    self.shell.classic_mut().toast.show(
+                        format!("Đang tải: {}", track.title),
+                        None,
+                        Instant::now(),
+                    );
+                }
+                DownloadEvent::Progress { .. } | DownloadEvent::Cancelled { .. } => {}
             }
             self.downloads_ui.apply_event(&ev);
         }
+    }
+
+    fn reveal_download(&self, track_id: u64) {
+        let audio = self
+            .downloads_ui
+            .items
+            .iter()
+            .find(|d| d.track_id == track_id)
+            .map(|d| PathBuf::from(&d.audio_path))
+            .unwrap_or_default();
+        bong::downloads::reveal_in_explorer(&audio, &self.downloads_ui.downloads_dir);
     }
 
     pub fn audio_engine(&self) -> AudioEngine {
@@ -3373,14 +3389,10 @@ impl BongApp {
             ctx.request_repaint();
         }
         if let Some(track) = actions.download_track {
-            let title = track.title.clone();
-            if self.download_mgr.enqueue(track, None) {
-                self.shell.classic_mut().toast.show(
-                    format!("Đang thêm vào hàng tải: {title}"),
-                    None,
-                    Instant::now(),
-                );
-            }
+            self.download_mgr.enqueue(track, None);
+        }
+        if let Some(track_id) = actions.reveal_download {
+            self.reveal_download(track_id);
         }
         if let Some(track_id) = actions.cancel_download {
             self.download_mgr.cancel_download(track_id);
@@ -3760,14 +3772,10 @@ impl BongApp {
         }
 
         if let Some(track) = actions.download_track {
-            let title = track.title.clone();
-            if self.download_mgr.enqueue(track, None) {
-                self.shell.classic_mut().toast.show(
-                    format!("Đang thêm vào hàng tải: {title}"),
-                    None,
-                    Instant::now(),
-                );
-            }
+            self.download_mgr.enqueue(track, None);
+        }
+        if let Some(track_id) = actions.reveal_download {
+            self.reveal_download(track_id);
         }
         if let Some(track_id) = actions.cancel_download {
             self.download_mgr.cancel_download(track_id);

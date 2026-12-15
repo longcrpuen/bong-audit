@@ -987,6 +987,7 @@ fn merge_views_actions(a: ViewsActions, b: ViewsActions, c: ViewsActions) -> Vie
             || b.cancel_all_downloads
             || c.cancel_all_downloads,
         remove_download: c.remove_download.or(b.remove_download).or(a.remove_download),
+        reveal_download: c.reveal_download.or(b.reveal_download).or(a.reveal_download),
         download_playlist_tracks: c
             .download_playlist_tracks
             .or(b.download_playlist_tracks)

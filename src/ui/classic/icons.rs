@@ -10,7 +10,7 @@ use egui::{
 use crate::ui::classic::preset::PresetId;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::vector::{self, IconKey};
-use crate::ui::color::{anim_bool_timed, lerp_color, unorm_ink};
+use crate::ui::color::{anim_bool_timed, lerp_color};
 
 const DEFAULT_UNLIKE_MS: f64 = 600.0;
 const UNLIKE_RETURN_SECS: f64 = 0.22;
@@ -281,32 +281,6 @@ pub fn paint_downloaded_badge_icon(painter: &Painter, center: Pos2, size: f32, c
 
 pub fn paint_folder_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     vector::paint_icon(painter, IconKey::Folder, center, size, color);
-}
-
-/// Compact circular progress indicator for queued/downloading track rows (strictly UNORM).
-pub fn paint_download_progress_ring(
-    painter: &Painter,
-    center: Pos2,
-    radius: f32,
-    progress: f32,
-    theme: &BongTheme,
-) {
-    let track_col = unorm_ink(theme.is_light, 0.22);
-    painter.circle_stroke(center, radius, egui::Stroke::new(1.8_f32, track_col));
-    let frac = progress.clamp(0.08, 1.0);
-    let steps = ((frac * 20.0).ceil() as usize).max(3);
-    let start = -std::f32::consts::FRAC_PI_2;
-    let span = std::f32::consts::TAU * frac;
-    let pts: Vec<Pos2> = (0..=steps)
-        .map(|i| {
-            let a = start + span * (i as f32 / steps as f32);
-            pos2(center.x + radius * a.cos(), center.y + radius * a.sin())
-        })
-        .collect();
-    painter.add(egui::Shape::line(
-        pts,
-        egui::Stroke::new(2.0_f32, theme.primary),
-    ));
 }
 
 /// Allocates and renders an icon-only clickable button with pointer cursor and optional tooltip.
