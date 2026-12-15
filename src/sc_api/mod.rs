@@ -16,7 +16,7 @@ use crate::db::{Db, DbError};
 use crate::models::{
     ArtistProfile, ArtistSummary, ChartKind, ExploreGenre, HlsSegment, MixedSelection, PagedResult,
     PlaylistRawLoad, PlaylistSummary, ResolvedResource, StreamInfo, StreamProtocol, Track,
-    Transcoding, UnifiedSearchResults, stable_urn_id,
+    Transcoding, UnifiedSearchResults, normalize_soundcloud_artwork_opt, stable_urn_id,
 };
 
 pub const CLIENT_ID_TTL_SECS: i64 = 86_400;
@@ -2507,7 +2507,9 @@ fn build_playlist_raw_load(
     fallback_title: String,
 ) -> PlaylistRawLoad {
     let raw_tracks = std::mem::take(&mut playlist.tracks);
-    let first_track_art = raw_tracks.iter().find_map(|t| t.artwork_url.clone());
+    let first_track_art = raw_tracks
+        .iter()
+        .find_map(|t| normalize_soundcloud_artwork_opt(t.artwork_url.clone()));
     let raw_count = playlist.track_count.unwrap_or(raw_tracks.len() as u64);
     let mut summary = playlist
         .into_playlist_summary()
@@ -2615,7 +2617,7 @@ impl ApiUser {
         Some(ArtistSummary {
             id: self.id,
             username,
-            avatar_url: self.avatar_url,
+            avatar_url: normalize_soundcloud_artwork_opt(self.avatar_url),
             permalink_url: self.permalink_url.unwrap_or_default(),
             followers_count: self.followers_count,
             track_count: self.track_count,
@@ -2700,8 +2702,14 @@ impl ApiPlaylist {
     fn into_playlist_summary(self) -> Option<PlaylistSummary> {
         let (id, system_urn) = self.resolve_id_and_urn()?;
         let title = self.resolved_title()?;
-        let first_track_art = self.tracks.iter().find_map(|t| t.artwork_url.clone());
-        let user_avatar = self.user.as_ref().and_then(|u| u.avatar_url.clone());
+        let first_track_art = self
+            .tracks
+            .iter()
+            .find_map(|t| normalize_soundcloud_artwork_opt(t.artwork_url.clone()));
+        let user_avatar = self
+            .user
+            .as_ref()
+            .and_then(|u| normalize_soundcloud_artwork_opt(u.avatar_url.clone()));
         let creator = self
             .user
             .and_then(|u| u.username)
@@ -2718,9 +2726,8 @@ impl ApiPlaylist {
             system_urn,
             title,
             creator,
-            artwork_url: self
-                .artwork_url
-                .or(self.calculated_artwork_url)
+            artwork_url: normalize_soundcloud_artwork_opt(self.artwork_url)
+                .or_else(|| normalize_soundcloud_artwork_opt(self.calculated_artwork_url))
                 .or(first_track_art)
                 .or(user_avatar),
             permalink_url: self.permalink_url.unwrap_or_default(),
@@ -2781,7 +2788,10 @@ impl ApiTrack {
     fn into_track(self) -> Option<Track> {
         let title = self.title?;
         let media = self.media?;
-        let avatar_fallback = self.user.as_ref().and_then(|u| u.avatar_url.clone());
+        let avatar_fallback = self
+            .user
+            .as_ref()
+            .and_then(|u| normalize_soundcloud_artwork_opt(u.avatar_url.clone()));
         let artist = self
             .user
             .and_then(|u| u.username)
@@ -2804,7 +2814,7 @@ impl ApiTrack {
             title,
             artist,
             duration_ms: self.duration.or(self.full_duration).unwrap_or(0),
-            artwork_url: self.artwork_url.or(avatar_fallback),
+            artwork_url: normalize_soundcloud_artwork_opt(self.artwork_url).or(avatar_fallback),
             waveform_url: self.waveform_url,
             permalink_url: self.permalink_url.unwrap_or_default(),
             transcodings,
@@ -4377,5 +4387,81 @@ mod tests {
 
             srv_cancel.cancel();
         });
+    }
+
+    #[test]
+    fn artwork_and_calculated_artwork_urls_normalize_to_t300x300_preserving_t500_and_external() {
+        let playlist_json = r#"{
+            "id": "soundcloud:system-playlists:curated:voice-notes",
+            "urn": "soundcloud:system-playlists:curated:voice-notes",
+            "kind": "system-playlist",
+            "short_title": "Exclusive Voice Notes",
+            "artwork_url": null,
+            "calculated_artwork_url": "https://i1.sndcdn.com/artworks-voicenotes-large.jpg",
+            "tracks": []
+        }"#;
+        let parsed_pl: ApiPlaylist = serde_json::from_str(playlist_json).expect("playlist json");
+        let summary = parsed_pl.into_playlist_summary().expect("playlist summary");
+        assert_eq!(
+            summary.artwork_url.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-voicenotes-t300x300.jpg")
+        );
+
+        let hero_pl_json = r#"{
+            "id": 9901,
+            "title": "Curated by SoundCloud",
+            "artwork_url": "https://i1.sndcdn.com/artworks-curated-t500x500.jpg",
+            "calculated_artwork_url": "https://i1.sndcdn.com/artworks-fallback-large.jpg",
+            "tracks": []
+        }"#;
+        let parsed_hero: ApiPlaylist = serde_json::from_str(hero_pl_json).expect("hero playlist");
+        let hero_summary = parsed_hero.into_playlist_summary().expect("hero summary");
+        assert_eq!(
+            hero_summary.artwork_url.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-curated-t500x500.jpg")
+        );
+
+        let track_json = r#"{
+            "id": 551,
+            "title": "Track With Small Art",
+            "artwork_url": "https://i1.sndcdn.com/artworks-track-t50x50.jpg?v=1",
+            "user": {
+                "id": 88,
+                "username": "Artist",
+                "avatar_url": "https://i1.sndcdn.com/avatars-artist-badge.jpg"
+            },
+            "media": { "transcodings": [] }
+        }"#;
+        let parsed_track: ApiTrack = serde_json::from_str(track_json).expect("track json");
+        let track = parsed_track.into_track().expect("track");
+        assert_eq!(
+            track.artwork_url.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-track-t300x300.jpg?v=1")
+        );
+
+        let user_json = r#"{
+            "id": 88,
+            "username": "Artist",
+            "avatar_url": "https://i1.sndcdn.com/avatars-artist-t120x120.png"
+        }"#;
+        let parsed_user: ApiUser = serde_json::from_str(user_json).expect("user json");
+        let artist = parsed_user.into_artist_summary().expect("artist");
+        assert_eq!(
+            artist.avatar_url.as_deref(),
+            Some("https://i1.sndcdn.com/avatars-artist-t300x300.png")
+        );
+
+        let ext_json = r#"{
+            "id": 9902,
+            "title": "External Art",
+            "artwork_url": "https://cdn.example.com/cover-large.jpg",
+            "tracks": []
+        }"#;
+        let parsed_ext: ApiPlaylist = serde_json::from_str(ext_json).expect("ext json");
+        let ext_summary = parsed_ext.into_playlist_summary().expect("ext summary");
+        assert_eq!(
+            ext_summary.artwork_url.as_deref(),
+            Some("https://cdn.example.com/cover-large.jpg")
+        );
     }
 }

@@ -6,7 +6,8 @@ use std::time::{Duration, Instant, SystemTime};
 use egui::{Color32, ColorImage, TextureHandle, TextureOptions};
 use tokio::sync::Semaphore;
 
-pub const ARTWORK_DIM: u32 = 128;
+pub const ARTWORK_DIM: u32 = 300;
+const DISK_CACHE_KEY_PREFIX: &[u8] = b"t300v2:";
 pub const BACKDROP_DIM: usize = 64;
 pub const PALETTE_SAMPLE_SIZE: usize = 64;
 pub const BACKDROP_TINT: f32 = 0.45;
@@ -27,9 +28,28 @@ const MAX_CONCURRENT_FETCHES: usize = 4;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FAILED_CACHE: usize = 256;
 
-/// Rewrites SoundCloud `-large.jpg` (100x100) artwork URLs to `-t500x500.jpg` (500x500).
+/// Rewrites small SoundCloud CDN artwork/avatar URLs (`-large.`, `-t50x50.`, `-badge.`,
+/// `-small.`, `-t120x120.`, etc.) to `-t300x300.` while preserving `-t500x500.` and non-`sndcdn.com`
+/// URLs untouched.
 pub fn preferred_artwork_url(url: &str) -> String {
-    url.replace("-large.jpg", "-t500x500.jpg")
+    bong::models::normalize_soundcloud_artwork_url(url)
+}
+
+/// Ordered candidate URLs for fetching artwork: upgraded `-t300x300.` first, then original/baseline
+/// `-large.` fallback in case `-t300x300.` returns HTTP 404.
+pub fn artwork_fetch_candidates(url: &str) -> Vec<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let preferred = preferred_artwork_url(trimmed);
+    let mut candidates = vec![preferred.clone()];
+    if preferred != trimmed {
+        candidates.push(trimmed.to_string());
+    } else if let Some(fallback) = bong::models::fallback_soundcloud_artwork_url(&preferred) {
+        candidates.push(fallback);
+    }
+    candidates
 }
 
 /// Detects SoundCloud default placeholder avatar URLs so we can paint a clean tonal silhouette.
@@ -478,10 +498,11 @@ fn is_http_url(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://")
 }
 
-/// Deterministic FNV-1a 64-bit filename so disk cache paths stay stable across launches.
+/// Deterministic FNV-1a 64-bit filename (versioned by variant prefix so stale `100x100`
+/// cache files refresh cleanly) so disk cache paths stay stable across launches.
 pub fn disk_cache_path(dir: &Path, url: &str) -> PathBuf {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in url.as_bytes() {
+    for &b in DISK_CACHE_KEY_PREFIX.iter().chain(url.as_bytes()) {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
@@ -707,8 +728,10 @@ async fn fetch_or_load_cached(
     url: &str,
     disk_dir: Option<&Path>,
 ) -> Option<ColorImage> {
+    let candidates = artwork_fetch_candidates(url);
+    let cache_key = candidates.first().map(String::as_str).unwrap_or(url);
     if let Some(dir) = disk_dir {
-        let file = disk_cache_path(dir, url);
+        let file = disk_cache_path(dir, cache_key);
         if let Some(decoded) = tokio::task::spawn_blocking(move || read_and_decode_disk(&file))
             .await
             .ok()
@@ -718,18 +741,26 @@ async fn fetch_or_load_cached(
         }
     }
 
-    let preferred = preferred_artwork_url(url);
-    let cache_file = disk_dir.map(|dir| disk_cache_path(dir, url));
-    let mut decoded = fetch_and_decode(http, &preferred, cache_file.clone()).await;
-    if decoded.is_none() && preferred != url {
-        decoded = fetch_and_decode(http, url, cache_file).await;
+    let cache_file = disk_dir.map(|dir| disk_cache_path(dir, cache_key));
+    fetch_from_candidates(http, &candidates, cache_file).await
+}
+
+async fn fetch_from_candidates(
+    http: &reqwest::Client,
+    candidates: &[String],
+    cache_file: Option<PathBuf>,
+) -> Option<ColorImage> {
+    for candidate in candidates {
+        if let Some(decoded) = fetch_and_decode(http, candidate, cache_file.clone()).await {
+            return Some(decoded);
+        }
     }
-    decoded
+    None
 }
 
 fn read_and_decode_disk(file: &Path) -> Option<ColorImage> {
     let bytes = std::fs::read(file).ok()?;
-    let decoded = decode_square_128(&bytes);
+    let decoded = decode_square(&bytes);
     drop(bytes);
     if decoded.is_some() {
         let _ = std::fs::File::options()
@@ -767,7 +798,7 @@ async fn fetch_and_decode(
     }
 
     tokio::task::spawn_blocking(move || {
-        let decoded = decode_square_128(&bytes);
+        let decoded = decode_square(&bytes);
         if decoded.is_some() && bytes.len() <= DISK_MAX_FILE {
             if let Some(file) = cache_file {
                 let tmp = file.with_extension("tmp");
@@ -784,18 +815,21 @@ async fn fetch_and_decode(
     .flatten()
 }
 
-fn decode_square_128(bytes: &[u8]) -> Option<ColorImage> {
+fn decode_square(bytes: &[u8]) -> Option<ColorImage> {
     let img = image::load_from_memory(bytes).ok()?;
-    let resized = img
-        .resize_to_fill(
+    let rgba = if img.width() == ARTWORK_DIM && img.height() == ARTWORK_DIM {
+        img.into_rgba8()
+    } else {
+        img.resize_to_fill(
             ARTWORK_DIM,
             ARTWORK_DIM,
-            image::imageops::FilterType::Triangle,
+            image::imageops::FilterType::CatmullRom,
         )
-        .to_rgba8();
+        .to_rgba8()
+    };
     Some(ColorImage::from_rgba_unmultiplied(
         [ARTWORK_DIM as usize, ARTWORK_DIM as usize],
-        resized.as_raw(),
+        rgba.as_raw(),
     ))
 }
 
@@ -804,15 +838,168 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preferred_artwork_url_rewrites_large_jpg_and_preserves_others() {
+    fn preferred_artwork_url_rewrites_small_sndcdn_variants_and_preserves_t500_and_external() {
         assert_eq!(
             preferred_artwork_url("https://i1.sndcdn.com/artworks-000123-abc-large.jpg"),
-            "https://i1.sndcdn.com/artworks-000123-abc-t500x500.jpg"
+            "https://i1.sndcdn.com/artworks-000123-abc-t300x300.jpg"
+        );
+        assert_eq!(
+            preferred_artwork_url("https://i1.sndcdn.com/artworks-000123-abc-t50x50.jpg"),
+            "https://i1.sndcdn.com/artworks-000123-abc-t300x300.jpg"
+        );
+        assert_eq!(
+            preferred_artwork_url("https://i1.sndcdn.com/artworks-000123-abc-badge.jpg"),
+            "https://i1.sndcdn.com/artworks-000123-abc-t300x300.jpg"
+        );
+        assert_eq!(
+            preferred_artwork_url("https://i1.sndcdn.com/artworks-000123-abc-small.png"),
+            "https://i1.sndcdn.com/artworks-000123-abc-t300x300.png"
+        );
+        assert_eq!(
+            preferred_artwork_url("https://i1.sndcdn.com/artworks-000123-abc-t120x120.jpg?t=9"),
+            "https://i1.sndcdn.com/artworks-000123-abc-t300x300.jpg?t=9"
         );
         assert_eq!(
             preferred_artwork_url("https://i1.sndcdn.com/artworks-000123-abc-t500x500.jpg"),
             "https://i1.sndcdn.com/artworks-000123-abc-t500x500.jpg"
         );
+        assert_eq!(
+            preferred_artwork_url("https://a1.sndcdn.com/images/default_avatar_large.png"),
+            "https://a1.sndcdn.com/images/default_avatar_large.png"
+        );
+        assert_eq!(
+            preferred_artwork_url("https://example.com/artworks-000123-abc-large.jpg"),
+            "https://example.com/artworks-000123-abc-large.jpg"
+        );
+    }
+
+    #[test]
+    fn artwork_fetch_candidates_include_original_or_large_fallback_on_404() {
+        assert_eq!(
+            artwork_fetch_candidates("https://i1.sndcdn.com/artworks-1-large.jpg"),
+            vec![
+                "https://i1.sndcdn.com/artworks-1-t300x300.jpg".to_string(),
+                "https://i1.sndcdn.com/artworks-1-large.jpg".to_string(),
+            ]
+        );
+        assert_eq!(
+            artwork_fetch_candidates("https://i1.sndcdn.com/artworks-1-t300x300.jpg"),
+            vec![
+                "https://i1.sndcdn.com/artworks-1-t300x300.jpg".to_string(),
+                "https://i1.sndcdn.com/artworks-1-large.jpg".to_string(),
+            ]
+        );
+        assert_eq!(
+            artwork_fetch_candidates("https://i1.sndcdn.com/artworks-1-t500x500.jpg"),
+            vec!["https://i1.sndcdn.com/artworks-1-t500x500.jpg".to_string()]
+        );
+        assert_eq!(
+            artwork_fetch_candidates("https://example.com/art-large.jpg"),
+            vec!["https://example.com/art-large.jpg".to_string()]
+        );
+    }
+
+    #[test]
+    fn decode_square_keeps_crisp_card_resolution_and_disk_key_is_versioned() {
+        assert!((256..=300).contains(&ARTWORK_DIM));
+        assert_eq!(TEXTURE_BUDGET, 64 * 1024 * 1024);
+        assert_eq!(TEXTURE_EVICT_TARGET, 48 * 1024 * 1024);
+        assert_eq!(DISK_BUDGET, 64 * 1024 * 1024);
+
+        let img_500 = image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(
+            500,
+            500,
+            image::Rgba([24, 180, 220, 255]),
+        ));
+        let mut png_bytes = Vec::new();
+        img_500
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode 500x500 png");
+        let decoded = decode_square(&png_bytes).expect("decode 500x500 png");
+        assert_eq!(decoded.size, [ARTWORK_DIM as usize, ARTWORK_DIM as usize]);
+
+        let url = "https://i1.sndcdn.com/artworks-000123-abc-t300x300.jpg";
+        let mut legacy_hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in url.as_bytes() {
+            legacy_hash ^= u64::from(b);
+            legacy_hash = legacy_hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        let legacy_path = Path::new("thumbs").join(format!("{legacy_hash:016x}"));
+        assert_ne!(disk_cache_path(Path::new("thumbs"), url), legacy_path);
+    }
+
+    #[test]
+    fn fetch_from_candidates_falls_back_when_primary_returns_404() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("local addr");
+
+            let img = image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(
+                100,
+                100,
+                image::Rgba([255, 85, 0, 255]),
+            ));
+            let mut png_bytes = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+                .expect("encode fallback png");
+
+            let srv = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let png = png_bytes.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req.lines().next().unwrap_or_default();
+                        if first_line.contains("-t300x300.png") {
+                            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n",
+                                png.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&png).await;
+                        }
+                    });
+                }
+            });
+
+            let dir = std::env::temp_dir().join(format!(
+                "bong-artwork-404-fallback-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let cache_file = disk_cache_path(&dir, "test-404-fallback");
+
+            let candidates = vec![
+                format!("http://{addr}/artworks-1-t300x300.png"),
+                format!("http://{addr}/artworks-1-large.png"),
+            ];
+            let http = reqwest::Client::new();
+            let decoded = fetch_from_candidates(&http, &candidates, Some(cache_file.clone()))
+                .await
+                .expect("fallback URL must succeed when -t300x300 returns 404");
+            assert_eq!(decoded.size, [ARTWORK_DIM as usize, ARTWORK_DIM as usize]);
+            assert!(cache_file.exists(), "fallback image must be written to disk cache");
+
+            srv.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     #[test]
