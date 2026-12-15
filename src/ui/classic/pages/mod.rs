@@ -1,5 +1,6 @@
 pub mod artist;
 pub mod explore;
+pub mod feed;
 pub mod home;
 pub mod library;
 pub mod playlist;

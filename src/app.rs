@@ -6,11 +6,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use bong::audio::{AudioEngine, AudioState, ProcessMemoryMb, read_process_memory_mb};
+use bong::auth::{SecretToken, SignInResult};
 use bong::db::Db;
 use bong::downloads::{DownloadEvent, DownloadManager};
 use bong::models::{
-    ArtistSummary, ChartKind, EXPLORE_GENRES, MixedSelection, PagedResult, PlayHistoryEntry,
-    PlaylistRawLoad, PlaylistSummary, RepeatMode, ResolvedResource, Track, UnifiedSearchResults,
+    AccountProfile, ArtistSummary, ChartKind, EXPLORE_GENRES, FeedItem, MixedSelection, PagedResult,
+    PlayHistoryEntry, PlaylistRawLoad, PlaylistSummary, RepeatMode, ResolvedResource, Track,
+    UnifiedSearchResults,
 };
 use bong::sc_api::{
     HYDRATE_BATCH_SIZE, ScClient, ScError, is_playable_track, merge_hydrated_playlist_tracks,
@@ -34,8 +36,8 @@ use crate::ui::classic::{ClassicFrameInput, ClassicShell, arrive};
 use crate::ui::row_drag::RowDrag;
 use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{
-    ArtistPageState, ArtistSubTab, DownloadsUiState, ExploreChartPage, ExploreState,
-    HomeFeedState, LibrarySubTab, NavDestination, PagedListState, PlayerBarActions,
+    AccountUiState, ArtistPageState, ArtistSubTab, DownloadsUiState, ExploreChartPage, ExploreState,
+    FeedState, HomeFeedState, LibrarySubTab, NavDestination, PagedListState, PlayerBarActions,
     PlaylistPageState, SEARCH_DEBOUNCE_MS, SearchState, SearchTab, ToastUndoAction, ViewsActions,
     WindowActions, looks_like_soundcloud_url,
 };
@@ -251,6 +253,78 @@ enum BgOutcome {
     RamSampled(ProcessMemoryMb),
 }
 
+enum AuthOutcome {
+    ProfileLoaded {
+        auth_gen: u64,
+        profile: AccountProfile,
+        is_fresh_login: bool,
+    },
+    ProfileError {
+        auth_gen: u64,
+        message: String,
+    },
+    FeedLoaded {
+        auth_gen: u64,
+        req_gen: u64,
+        page: PagedResult<FeedItem>,
+    },
+    FeedMoreLoaded {
+        auth_gen: u64,
+        req_gen: u64,
+        page: PagedResult<FeedItem>,
+    },
+    FeedError {
+        auth_gen: u64,
+        req_gen: u64,
+        message: String,
+    },
+    RemoteLikesLoaded {
+        auth_gen: u64,
+        tracks: Vec<Track>,
+        next_href: Option<String>,
+    },
+    RemoteLikesMoreLoaded {
+        auth_gen: u64,
+        tracks: Vec<Track>,
+        next_href: Option<String>,
+    },
+    RemoteLikesError {
+        auth_gen: u64,
+        message: String,
+    },
+    PlaylistsLoaded {
+        auth_gen: u64,
+        page: PagedResult<PlaylistSummary>,
+    },
+    PlaylistsMoreLoaded {
+        auth_gen: u64,
+        page: PagedResult<PlaylistSummary>,
+    },
+    PlaylistsError {
+        auth_gen: u64,
+        message: String,
+    },
+    FollowingsLoaded {
+        auth_gen: u64,
+        page: PagedResult<ArtistSummary>,
+    },
+    FollowingsMoreLoaded {
+        auth_gen: u64,
+        page: PagedResult<ArtistSummary>,
+    },
+    FollowingsError {
+        auth_gen: u64,
+        message: String,
+    },
+    RemoteLikeSyncFailed {
+        auth_gen: u64,
+        message: String,
+    },
+    SessionExpired {
+        auth_gen: u64,
+    },
+}
+
 struct OwnedSmtcMetadata {
     title: Option<String>,
     artist: Option<String>,
@@ -362,6 +436,18 @@ pub struct BongApp {
     db_ui_tx: tokio_mpsc::UnboundedSender<DbUiJob>,
     bg_tx: mpsc::Sender<BgOutcome>,
     bg_rx: mpsc::Receiver<BgOutcome>,
+    account: AccountUiState,
+    feed_state: FeedState,
+    startup_auth_pending: bool,
+    signin_rx: Option<mpsc::Receiver<SignInResult>>,
+    auth_tx: mpsc::Sender<AuthOutcome>,
+    auth_rx: mpsc::Receiver<AuthOutcome>,
+    auth_gen: u64,
+    account_cancel: Option<CancellationToken>,
+    feed_cancel: Option<CancellationToken>,
+    likes_sync_cancel: Option<CancellationToken>,
+    playlists_cancel: Option<CancellationToken>,
+    followings_cancel: Option<CancellationToken>,
     ram_sampling_in_flight: bool,
     auto_vibe_cancel: Option<CancellationToken>,
     auto_vibe_req_gen: u64,
@@ -460,6 +546,7 @@ impl BongApp {
             .as_deref()
             .and_then(|p| p.parent())
             .map(|dir| dir.join("thumbs"));
+        let has_config_path = config_path.is_some();
         let shell = UiShell::Classic(ClassicShell::new(config_path));
         let last_applied_dsp = shell.classic().appearance.audio_dsp.clone();
         engine.apply_dsp_config(&last_applied_dsp);
@@ -488,6 +575,18 @@ impl BongApp {
         let (suggest_tx, suggest_rx) = mpsc::channel();
         let (history_backfill_tx, history_backfill_rx) = mpsc::channel();
         let (bg_tx, bg_rx) = mpsc::channel();
+        let (auth_tx, auth_rx) = mpsc::channel();
+        let mut account = AccountUiState::default();
+        let mut startup_auth_pending = false;
+        if has_config_path {
+            if let Ok(Some(saved_token)) =
+                bong::auth::load_saved_token_at(&bong::auth::auth_file_path(&data_dir))
+            {
+                sc.set_oauth_token(saved_token);
+                account.is_loading_profile = true;
+                startup_auth_pending = true;
+            }
+        }
         let (db_ui_tx, mut db_ui_rx) = tokio_mpsc::unbounded_channel::<DbUiJob>();
         let db_worker = db.clone();
         rt.spawn(async move {
@@ -562,6 +661,18 @@ impl BongApp {
             db_ui_tx,
             bg_tx,
             bg_rx,
+            account,
+            feed_state: FeedState::default(),
+            startup_auth_pending,
+            signin_rx: None,
+            auth_tx,
+            auth_rx,
+            auth_gen: 0,
+            account_cancel: None,
+            feed_cancel: None,
+            likes_sync_cancel: None,
+            playlists_cancel: None,
+            followings_cancel: None,
             ram_sampling_in_flight: false,
             auto_vibe_cancel: None,
             auto_vibe_req_gen: 0,
@@ -880,7 +991,11 @@ impl BongApp {
 
     fn maybe_start_home_feed(&mut self, ctx: &egui::Context, force: bool) {
         let now = Instant::now();
-        if !force && self.history.is_empty() && self.liked_tracks.is_empty() {
+        if !force
+            && !self.account.is_signed_in()
+            && self.history.is_empty()
+            && self.liked_tracks.is_empty()
+        {
             return;
         }
         if self.home_feed.is_loading {
@@ -914,6 +1029,8 @@ impl BongApp {
         let sc = self.sc.clone();
         let db = self.db.clone();
         let tx = self.search_tx.clone();
+        let auth_tx = self.auth_tx.clone();
+        let auth_gen = self.auth_gen;
         let repaint_ctx = ctx.clone();
 
         self.rt.spawn(async move {
@@ -1014,6 +1131,11 @@ impl BongApp {
 
             if cancel.is_cancelled() || matches!(related_res, Err(ScError::Cancelled)) {
                 return;
+            }
+            if matches!(mixed_res, Err(ScError::Unauthorized))
+                || matches!(related_res, Err(ScError::Unauthorized))
+            {
+                let _ = auth_tx.send(AuthOutcome::SessionExpired { auth_gen });
             }
 
             let related_err = related_res.as_ref().err().map(ToString::to_string);
@@ -1270,6 +1392,36 @@ impl BongApp {
             }
             repaint_ctx.request_repaint();
         }));
+
+        if let Some(uid) = self.account.profile.as_ref().map(|p| p.id) {
+            let sc = self.sc.clone();
+            let auth_tx = self.auth_tx.clone();
+            let auth_gen = self.auth_gen;
+            let track_id = track.id;
+            let repaint_ctx = ctx.clone();
+            let cancel = CancellationToken::new();
+            self.rt.spawn(async move {
+                let res = if now_liked {
+                    sc.like_track(uid, track_id, &cancel).await
+                } else {
+                    sc.unlike_track(uid, track_id, &cancel).await
+                };
+                match res {
+                    Ok(()) | Err(ScError::Cancelled) => {}
+                    Err(ScError::Unauthorized) => {
+                        let _ = auth_tx.send(AuthOutcome::SessionExpired { auth_gen });
+                        repaint_ctx.request_repaint();
+                    }
+                    Err(err) => {
+                        let _ = auth_tx.send(AuthOutcome::RemoteLikeSyncFailed {
+                            auth_gen,
+                            message: format!("Không đồng bộ được lượt thích lên SoundCloud: {err}"),
+                        });
+                        repaint_ctx.request_repaint();
+                    }
+                }
+            });
+        }
     }
 
     #[cfg(test)]
@@ -3297,6 +3449,680 @@ impl BongApp {
         }
     }
 
+    fn cancel_account_tasks(&mut self) {
+        for slot in [
+            &mut self.account_cancel,
+            &mut self.feed_cancel,
+            &mut self.likes_sync_cancel,
+            &mut self.playlists_cancel,
+            &mut self.followings_cancel,
+        ] {
+            if let Some(tok) = slot.take() {
+                tok.cancel();
+            }
+        }
+    }
+
+    fn start_webview_signin(&mut self, ctx: &egui::Context) {
+        if self.account.is_signing_in {
+            return;
+        }
+        self.account.is_signing_in = true;
+        self.account.status_error = None;
+        let wv_dir = bong::auth::webview_data_dir(&self.data_dir);
+        let repaint_ctx = ctx.clone();
+        let wakeup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            repaint_ctx.request_repaint();
+        });
+        self.signin_rx = Some(bong::auth::spawn_soundcloud_signin(wv_dir, Some(wakeup)));
+        self.shell.classic_mut().toast.show(
+            "Đang mở cửa sổ đăng nhập SoundCloud...",
+            None,
+            Instant::now(),
+        );
+    }
+
+    fn complete_sign_in_with_token(&mut self, ctx: &egui::Context, token: SecretToken) {
+        self.auth_gen = self.auth_gen.wrapping_add(1);
+        self.cancel_account_tasks();
+        self.sc.set_oauth_token(token.clone());
+        let auth_path = bong::auth::auth_file_path(&self.data_dir);
+        let tok_clone = token.clone();
+        let _ = self.db_ui_tx.send(Box::new(move |_db| {
+            if let Err(err) = bong::auth::save_token_at(&auth_path, tok_clone.as_str()) {
+                tracing::warn!("Failed to persist DPAPI auth token: {err}");
+            }
+        }));
+        self.account.status_error = None;
+        self.account.popover_open = false;
+        self.account.manual_token_open = false;
+        self.account.manual_token_input.clear();
+        self.start_fetch_account_profile(ctx, true);
+    }
+
+    fn start_fetch_account_profile(&mut self, ctx: &egui::Context, is_fresh_login: bool) {
+        if !self.sc.is_authenticated() {
+            return;
+        }
+        if let Some(prev) = self.account_cancel.take() {
+            prev.cancel();
+        }
+        let cancel = CancellationToken::new();
+        self.account_cancel = Some(cancel.clone());
+        self.account.is_loading_profile = true;
+        let auth_gen = self.auth_gen;
+        let sc = self.sc.clone();
+        let tx = self.auth_tx.clone();
+        let repaint_ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let outcome = match sc.fetch_me(&cancel).await {
+                Ok(profile) => AuthOutcome::ProfileLoaded {
+                    auth_gen,
+                    profile,
+                    is_fresh_login,
+                },
+                Err(ScError::Cancelled) => return,
+                Err(ScError::Unauthorized) => AuthOutcome::SessionExpired { auth_gen },
+                Err(err) => AuthOutcome::ProfileError {
+                    auth_gen,
+                    message: format!("Không tải được hồ sơ SoundCloud: {err}"),
+                },
+            };
+            let _ = tx.send(outcome);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn sync_all_account_data(&mut self, ctx: &egui::Context, force_home: bool) {
+        let Some(uid) = self.account.profile.as_ref().map(|p| p.id) else {
+            return;
+        };
+        self.account.is_syncing = true;
+        if force_home {
+            self.maybe_start_home_feed(ctx, true);
+        }
+        self.start_fetch_remote_likes(ctx, uid, false);
+        self.start_fetch_my_playlists(ctx, uid, false);
+        self.start_fetch_my_followings(ctx, uid, false);
+        if self.shell.classic().nav == NavDestination::Feed || self.feed_state.loaded {
+            self.start_fetch_feed(ctx, false);
+        }
+    }
+
+    fn start_fetch_feed(&mut self, ctx: &egui::Context, load_more: bool) {
+        if !self.account.is_signed_in() {
+            return;
+        }
+        let next_href = if load_more {
+            if self.feed_state.loading
+                || self.feed_state.loading_more
+                || self.feed_state.items.len() >= MAX_PAGED_ITEMS
+            {
+                return;
+            }
+            let Some(href) = self.feed_state.next_href.clone() else {
+                return;
+            };
+            self.feed_state.loading_more = true;
+            Some(href)
+        } else {
+            if self.feed_state.loading {
+                return;
+            }
+            if let Some(prev) = self.feed_cancel.take() {
+                prev.cancel();
+            }
+            self.feed_state.loading = true;
+            self.feed_state.loading_more = false;
+            self.feed_state.error_msg = None;
+            self.feed_state.request_gen = self.feed_state.request_gen.wrapping_add(1);
+            None
+        };
+
+        let cancel = CancellationToken::new();
+        self.feed_cancel = Some(cancel.clone());
+        let auth_gen = self.auth_gen;
+        let req_gen = self.feed_state.request_gen;
+        let sc = self.sc.clone();
+        let tx = self.auth_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        self.rt.spawn(async move {
+            let outcome = match sc.fetch_stream(next_href.as_deref(), &cancel).await {
+                Ok(page) => {
+                    if load_more {
+                        AuthOutcome::FeedMoreLoaded {
+                            auth_gen,
+                            req_gen,
+                            page,
+                        }
+                    } else {
+                        AuthOutcome::FeedLoaded {
+                            auth_gen,
+                            req_gen,
+                            page,
+                        }
+                    }
+                }
+                Err(ScError::Cancelled) => return,
+                Err(ScError::Unauthorized) => AuthOutcome::SessionExpired { auth_gen },
+                Err(err) => AuthOutcome::FeedError {
+                    auth_gen,
+                    req_gen,
+                    message: format!("Không tải được Bảng tin: {err}"),
+                },
+            };
+            let _ = tx.send(outcome);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn start_fetch_remote_likes(&mut self, ctx: &egui::Context, user_id: u64, load_more: bool) {
+        let next_href = if load_more {
+            if self.account.likes_loading
+                || self.account.likes_loading_more
+                || self.liked_tracks.len() >= MAX_PAGED_ITEMS
+            {
+                return;
+            }
+            let Some(href) = self.account.likes_next_href.clone() else {
+                return;
+            };
+            self.account.likes_loading_more = true;
+            Some(href)
+        } else {
+            if let Some(prev) = self.likes_sync_cancel.take() {
+                prev.cancel();
+            }
+            self.account.likes_loading = true;
+            self.account.likes_loading_more = false;
+            None
+        };
+
+        let cancel = CancellationToken::new();
+        self.likes_sync_cancel = Some(cancel.clone());
+        let auth_gen = self.auth_gen;
+        let sc = self.sc.clone();
+        let db = self.db.clone();
+        let tx = self.auth_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        self.rt.spawn(async move {
+            let outcome = match sc.fetch_my_likes(user_id, next_href.as_deref(), &cancel).await {
+                Ok(page) => {
+                    let remote_items = page.items;
+                    let next_href_out = page.next_href;
+                    let merge_res = tokio::task::spawn_blocking(move || {
+                        db.merge_remote_liked_tracks(&remote_items)
+                    })
+                    .await;
+                    match merge_res {
+                        Ok(Ok(merged)) => {
+                            if load_more {
+                                AuthOutcome::RemoteLikesMoreLoaded {
+                                    auth_gen,
+                                    tracks: merged,
+                                    next_href: next_href_out,
+                                }
+                            } else {
+                                AuthOutcome::RemoteLikesLoaded {
+                                    auth_gen,
+                                    tracks: merged,
+                                    next_href: next_href_out,
+                                }
+                            }
+                        }
+                        Ok(Err(err)) => AuthOutcome::RemoteLikesError {
+                            auth_gen,
+                            message: err.to_string(),
+                        },
+                        Err(err) => AuthOutcome::RemoteLikesError {
+                            auth_gen,
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                Err(ScError::Cancelled) => return,
+                Err(ScError::Unauthorized) => AuthOutcome::SessionExpired { auth_gen },
+                Err(err) => AuthOutcome::RemoteLikesError {
+                    auth_gen,
+                    message: err.to_string(),
+                },
+            };
+            let _ = tx.send(outcome);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn start_fetch_my_playlists(&mut self, ctx: &egui::Context, user_id: u64, load_more: bool) {
+        let next_href = if load_more {
+            if self.account.playlists.loading
+                || self.account.playlists.loading_more
+                || self.account.playlists.items.len() >= MAX_PAGED_ITEMS
+            {
+                return;
+            }
+            let Some(href) = self.account.playlists.next_href.clone() else {
+                return;
+            };
+            self.account.playlists.loading_more = true;
+            Some(href)
+        } else {
+            if let Some(prev) = self.playlists_cancel.take() {
+                prev.cancel();
+            }
+            self.account.playlists.loading = true;
+            self.account.playlists.loading_more = false;
+            None
+        };
+
+        let cancel = CancellationToken::new();
+        self.playlists_cancel = Some(cancel.clone());
+        let auth_gen = self.auth_gen;
+        let sc = self.sc.clone();
+        let tx = self.auth_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        self.rt.spawn(async move {
+            let outcome = match sc
+                .fetch_my_playlists(user_id, next_href.as_deref(), &cancel)
+                .await
+            {
+                Ok(page) => {
+                    if load_more {
+                        AuthOutcome::PlaylistsMoreLoaded { auth_gen, page }
+                    } else {
+                        AuthOutcome::PlaylistsLoaded { auth_gen, page }
+                    }
+                }
+                Err(ScError::Cancelled) => return,
+                Err(ScError::Unauthorized) => AuthOutcome::SessionExpired { auth_gen },
+                Err(err) => AuthOutcome::PlaylistsError {
+                    auth_gen,
+                    message: err.to_string(),
+                },
+            };
+            let _ = tx.send(outcome);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn start_fetch_my_followings(&mut self, ctx: &egui::Context, user_id: u64, load_more: bool) {
+        let next_href = if load_more {
+            if self.account.followings.loading
+                || self.account.followings.loading_more
+                || self.account.followings.items.len() >= MAX_PAGED_ITEMS
+            {
+                return;
+            }
+            let Some(href) = self.account.followings.next_href.clone() else {
+                return;
+            };
+            self.account.followings.loading_more = true;
+            Some(href)
+        } else {
+            if let Some(prev) = self.followings_cancel.take() {
+                prev.cancel();
+            }
+            self.account.followings.loading = true;
+            self.account.followings.loading_more = false;
+            None
+        };
+
+        let cancel = CancellationToken::new();
+        self.followings_cancel = Some(cancel.clone());
+        let auth_gen = self.auth_gen;
+        let sc = self.sc.clone();
+        let tx = self.auth_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        self.rt.spawn(async move {
+            let outcome = match sc
+                .fetch_my_followings(user_id, next_href.as_deref(), &cancel)
+                .await
+            {
+                Ok(page) => {
+                    if load_more {
+                        AuthOutcome::FollowingsMoreLoaded { auth_gen, page }
+                    } else {
+                        AuthOutcome::FollowingsLoaded { auth_gen, page }
+                    }
+                }
+                Err(ScError::Cancelled) => return,
+                Err(ScError::Unauthorized) => AuthOutcome::SessionExpired { auth_gen },
+                Err(err) => AuthOutcome::FollowingsError {
+                    auth_gen,
+                    message: err.to_string(),
+                },
+            };
+            let _ = tx.send(outcome);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn handle_session_expired(&mut self, ctx: &egui::Context) {
+        if !self.sc.is_authenticated() && !self.account.is_signed_in() {
+            return;
+        }
+        self.auth_gen = self.auth_gen.wrapping_add(1);
+        self.cancel_account_tasks();
+        self.sc.clear_oauth_token();
+        self.account.clear_session();
+        self.feed_state.reset();
+        let auth_path = bong::auth::auth_file_path(&self.data_dir);
+        let _ = self.db_ui_tx.send(Box::new(move |_db| {
+            let _ = bong::auth::delete_saved_token_at(&auth_path);
+        }));
+        self.shell.classic_mut().toast.show(
+            "Phiên đăng nhập SoundCloud đã hết hạn. Vui lòng đăng nhập lại.",
+            None,
+            Instant::now(),
+        );
+        ctx.request_repaint();
+    }
+
+    fn sign_out(&mut self, ctx: &egui::Context) {
+        self.auth_gen = self.auth_gen.wrapping_add(1);
+        self.cancel_account_tasks();
+        self.signin_rx = None;
+        self.sc.clear_oauth_token();
+        self.account.clear_session();
+        self.account.popover_open = false;
+        self.feed_state.reset();
+        let data_dir = self.data_dir.clone();
+        let _ = self.db_ui_tx.send(Box::new(move |_db| {
+            bong::auth::clear_auth_data_at(&data_dir);
+        }));
+        self.maybe_start_home_feed(ctx, true);
+        self.shell.classic_mut().toast.show(
+            "Đã đăng xuất khỏi SoundCloud",
+            None,
+            Instant::now(),
+        );
+        ctx.request_repaint();
+    }
+
+    fn poll_auth_events(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = self.signin_rx.take() {
+            match rx.try_recv() {
+                Ok(SignInResult::Success(token)) => {
+                    self.account.is_signing_in = false;
+                    self.complete_sign_in_with_token(ctx, token);
+                }
+                Ok(SignInResult::Cancelled) => {
+                    self.account.is_signing_in = false;
+                    self.shell.classic_mut().toast.show(
+                        "Đã hủy đăng nhập SoundCloud",
+                        None,
+                        Instant::now(),
+                    );
+                }
+                Ok(SignInResult::Unavailable(reason)) => {
+                    self.account.is_signing_in = false;
+                    self.account.status_error = Some(reason.clone());
+                    self.account.popover_open = true;
+                    self.account.manual_token_open = true;
+                    self.shell.classic_mut().toast.show(reason, None, Instant::now());
+                }
+                Ok(SignInResult::Failed(reason)) => {
+                    self.account.is_signing_in = false;
+                    self.account.status_error = Some(reason.clone());
+                    self.shell.classic_mut().toast.show(reason, None, Instant::now());
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.account.is_signing_in = false;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.signin_rx = Some(rx);
+                }
+            }
+        }
+
+        let mut expired = false;
+        while let Ok(msg) = self.auth_rx.try_recv() {
+            match msg {
+                AuthOutcome::ProfileLoaded {
+                    auth_gen,
+                    profile,
+                    is_fresh_login,
+                } => {
+                    if auth_gen != self.auth_gen {
+                        continue;
+                    }
+                    let name = profile.display_name().to_string();
+                    self.account.is_loading_profile = false;
+                    self.account.status_error = None;
+                    self.account.profile = Some(profile);
+                    if is_fresh_login {
+                        self.shell.classic_mut().toast.show(
+                            format!("Đã đăng nhập: {name}"),
+                            None,
+                            Instant::now(),
+                        );
+                    }
+                    self.sync_all_account_data(ctx, true);
+                }
+                AuthOutcome::ProfileError { auth_gen, message } => {
+                    if auth_gen != self.auth_gen {
+                        continue;
+                    }
+                    self.account.is_loading_profile = false;
+                    self.account.status_error = Some(message.clone());
+                    self.shell.classic_mut().toast.show(message, None, Instant::now());
+                }
+                AuthOutcome::FeedLoaded {
+                    auth_gen,
+                    req_gen,
+                    page,
+                } => {
+                    if auth_gen != self.auth_gen || req_gen != self.feed_state.request_gen {
+                        continue;
+                    }
+                    self.feed_state.loading = false;
+                    self.feed_state.loaded = true;
+                    self.feed_state.error_msg = None;
+                    let mut items = page.items;
+                    items.truncate(MAX_PAGED_ITEMS);
+                    self.feed_state.next_href = if items.len() >= MAX_PAGED_ITEMS {
+                        None
+                    } else {
+                        page.next_href
+                    };
+                    self.feed_state.items = items;
+                }
+                AuthOutcome::FeedMoreLoaded {
+                    auth_gen,
+                    req_gen,
+                    page,
+                } => {
+                    if auth_gen != self.auth_gen || req_gen != self.feed_state.request_gen {
+                        continue;
+                    }
+                    self.feed_state.loading_more = false;
+                    let mut seen: HashSet<(u8, u64, bool)> =
+                        self.feed_state.items.iter().map(FeedItem::stable_key).collect();
+                    for item in page.items {
+                        if self.feed_state.items.len() >= MAX_PAGED_ITEMS {
+                            break;
+                        }
+                        if seen.insert(item.stable_key()) {
+                            self.feed_state.items.push(item);
+                        }
+                    }
+                    self.feed_state.next_href = if self.feed_state.items.len() >= MAX_PAGED_ITEMS {
+                        None
+                    } else {
+                        page.next_href
+                    };
+                }
+                AuthOutcome::FeedError {
+                    auth_gen,
+                    req_gen,
+                    message,
+                } => {
+                    if auth_gen != self.auth_gen || req_gen != self.feed_state.request_gen {
+                        continue;
+                    }
+                    self.feed_state.loading = false;
+                    self.feed_state.loading_more = false;
+                    self.feed_state.error_msg = Some(message);
+                }
+                AuthOutcome::RemoteLikesLoaded {
+                    auth_gen,
+                    tracks,
+                    next_href,
+                } => {
+                    if auth_gen != self.auth_gen {
+                        continue;
+                    }
+                    self.account.likes_loading = false;
+                    self.account.likes_next_href = if tracks.len() >= MAX_PAGED_ITEMS {
+                        None
+                    } else {
+                        next_href
+                    };
+                    self.liked_ids = tracks.iter().map(|t| t.id).collect();
+                    self.liked_tracks = tracks;
+                }
+                AuthOutcome::RemoteLikesMoreLoaded {
+                    auth_gen,
+                    tracks,
+                    next_href,
+                } => {
+                    if auth_gen != self.auth_gen {
+                        continue;
+                    }
+                    self.account.likes_loading_more = false;
+                    self.account.likes_next_href = if tracks.len() >= MAX_PAGED_ITEMS {
+                        None
+                    } else {
+                        next_href
+                    };
+                    self.liked_ids = tracks.iter().map(|t| t.id).collect();
+                    self.liked_tracks = tracks;
+                }
+                AuthOutcome::RemoteLikesError { auth_gen, message } => {
+                    if auth_gen != self.auth_gen {
+                        continue;
+                    }
+                    self.account.likes_loading = false;
+                    self.account.likes_loading_more = false;
+                    tracing::warn!("Remote likes sync error: {message}");
+                }
+                AuthOutcome::PlaylistsLoaded { auth_gen, page } => {
+                    if auth_gen != self.auth_gen {
+                        continue;
+                    }
+                    self.account.playlists.loading = false;
+                    self.account.playlists.loaded = true;
+                    let mut items = page.items;
+                    items.truncate(MAX_PAGED_ITEMS);
+                    self.account.playlists.next_href = if items.len() >= MAX_PAGED_ITEMS {
+                        None
+                    } else {
+                        page.next_href
+                    };
+                    self.account.playlists.items = items;
+                }
+                AuthOutcome::PlaylistsMoreLoaded { auth_gen, page } => {
+                    if auth_gen != self.auth_gen {
+                        continue;
+                    }
+                    self.account.playlists.loading_more = false;
+                    let mut seen: HashSet<u64> =
+                        self.account.playlists.items.iter().map(|p| p.id).collect();
+                    for pl in page.items {
+                        if self.account.playlists.items.len() >= MAX_PAGED_ITEMS {
+                            break;
+                        }
+                        if seen.insert(pl.id) {
+                            self.account.playlists.items.push(pl);
+                        }
+                    }
+                    self.account.playlists.next_href =
+                        if self.account.playlists.items.len() >= MAX_PAGED_ITEMS {
+                            None
+                        } else {
+                            page.next_href
+                        };
+                }
+                AuthOutcome::PlaylistsError { auth_gen, message } => {
+                    if auth_gen != self.auth_gen {
+                        continue;
+                    }
+                    self.account.playlists.loading = false;
+                    self.account.playlists.loading_more = false;
+                    tracing::warn!("Remote playlists load error: {message}");
+                }
+                AuthOutcome::FollowingsLoaded { auth_gen, page } => {
+                    if auth_gen != self.auth_gen {
+                        continue;
+                    }
+                    self.account.followings.loading = false;
+                    self.account.followings.loaded = true;
+                    let mut items = page.items;
+                    items.truncate(MAX_PAGED_ITEMS);
+                    self.account.followings.next_href = if items.len() >= MAX_PAGED_ITEMS {
+                        None
+                    } else {
+                        page.next_href
+                    };
+                    self.account.followings.items = items;
+                }
+                AuthOutcome::FollowingsMoreLoaded { auth_gen, page } => {
+                    if auth_gen != self.auth_gen {
+                        continue;
+                    }
+                    self.account.followings.loading_more = false;
+                    let mut seen: HashSet<u64> =
+                        self.account.followings.items.iter().map(|a| a.id).collect();
+                    for artist in page.items {
+                        if self.account.followings.items.len() >= MAX_PAGED_ITEMS {
+                            break;
+                        }
+                        if seen.insert(artist.id) {
+                            self.account.followings.items.push(artist);
+                        }
+                    }
+                    self.account.followings.next_href =
+                        if self.account.followings.items.len() >= MAX_PAGED_ITEMS {
+                            None
+                        } else {
+                            page.next_href
+                        };
+                }
+                AuthOutcome::FollowingsError { auth_gen, message } => {
+                    if auth_gen != self.auth_gen {
+                        continue;
+                    }
+                    self.account.followings.loading = false;
+                    self.account.followings.loading_more = false;
+                    tracing::warn!("Remote followings load error: {message}");
+                }
+                AuthOutcome::RemoteLikeSyncFailed { auth_gen, message } => {
+                    if auth_gen != self.auth_gen {
+                        continue;
+                    }
+                    self.shell.classic_mut().toast.show(message, None, Instant::now());
+                }
+                AuthOutcome::SessionExpired { auth_gen } => {
+                    if auth_gen == self.auth_gen {
+                        expired = true;
+                    }
+                }
+            }
+        }
+        if !self.account.likes_loading
+            && !self.account.playlists.loading
+            && !self.account.followings.loading
+        {
+            self.account.is_syncing = false;
+        }
+        if expired {
+            self.handle_session_expired(ctx);
+        }
+    }
+
     fn apply_player_actions(
         &mut self,
         ctx: &egui::Context,
@@ -3594,6 +4420,20 @@ impl BongApp {
             match sub {
                 LibrarySubTab::Liked => self.refresh_liked(ctx),
                 LibrarySubTab::History => self.refresh_history(ctx),
+                LibrarySubTab::Playlists => {
+                    if let Some(uid) = self.account.profile.as_ref().map(|p| p.id) {
+                        if !self.account.playlists.loaded && !self.account.playlists.loading {
+                            self.start_fetch_my_playlists(ctx, uid, false);
+                        }
+                    }
+                }
+                LibrarySubTab::Followings => {
+                    if let Some(uid) = self.account.profile.as_ref().map(|p| p.id) {
+                        if !self.account.followings.loaded && !self.account.followings.loading {
+                            self.start_fetch_my_followings(ctx, uid, false);
+                        }
+                    }
+                }
                 LibrarySubTab::Downloads => {}
             }
         }
@@ -3769,9 +4609,17 @@ impl BongApp {
                         let genre_id = self.explore_state.selected_genre_id;
                         self.select_explore_chart(ctx, kind, genre_id, true);
                     }
+                    NavDestination::Feed => {
+                        if self.account.is_signed_in() {
+                            self.start_fetch_feed(ctx, false);
+                        }
+                    }
                     NavDestination::Library => {
                         self.refresh_history(ctx);
                         self.refresh_liked(ctx);
+                        if self.account.is_signed_in() {
+                            self.sync_all_account_data(ctx, false);
+                        }
                     }
                     NavDestination::Search => {
                         let q = self.search_state.last_query.clone();
@@ -3791,6 +4639,52 @@ impl BongApp {
                 }
             }
             ctx.request_repaint();
+        }
+
+        if actions.start_signin_webview {
+            self.start_webview_signin(ctx);
+        }
+        if let Some(raw_token) = actions.submit_manual_token {
+            if let Some(secret) = SecretToken::new(raw_token) {
+                self.complete_sign_in_with_token(ctx, secret);
+            } else {
+                let msg = "oauth_token không hợp lệ.".to_string();
+                self.account.status_error = Some(msg.clone());
+                self.shell.classic_mut().toast.show(msg, None, Instant::now());
+            }
+        }
+        if actions.sign_out {
+            self.sign_out(ctx);
+        }
+        if actions.sync_account {
+            self.sync_all_account_data(ctx, true);
+        }
+        if actions.open_my_profile {
+            if let Some(prof) = self.account.profile.clone() {
+                self.open_artist_page_by_summary(ctx, prof.to_artist_summary(), false);
+            }
+        }
+        if actions.toggle_feed_reposts {
+            self.feed_state.show_reposts = !self.feed_state.show_reposts;
+            ctx.request_repaint();
+        }
+        if actions.load_more_feed {
+            self.start_fetch_feed(ctx, true);
+        }
+        if actions.load_more_my_likes {
+            if let Some(uid) = self.account.profile.as_ref().map(|p| p.id) {
+                self.start_fetch_remote_likes(ctx, uid, true);
+            }
+        }
+        if actions.load_more_my_playlists {
+            if let Some(uid) = self.account.profile.as_ref().map(|p| p.id) {
+                self.start_fetch_my_playlists(ctx, uid, true);
+            }
+        }
+        if actions.load_more_my_followings {
+            if let Some(uid) = self.account.profile.as_ref().map(|p| p.id) {
+                self.start_fetch_my_followings(ctx, uid, true);
+            }
         }
 
         if let Some(track) = actions.download_track {
@@ -3983,6 +4877,7 @@ impl BongApp {
     /// and keeps Windows SMTC metadata & status synchronized.
     pub fn sync_background(&mut self, ctx: &egui::Context) {
         self.poll_async_results();
+        self.poll_auth_events(ctx);
         self.poll_download_events();
         let state = self.engine.snapshot();
         self.maybe_trigger_auto_vibe(ctx, &state);
@@ -4022,10 +4917,22 @@ impl BongApp {
         let input_activity = detect_input_activity(ctx, &mut self.last_screen_rect);
 
         self.maybe_start_history_backfill(ctx);
+        if std::mem::take(&mut self.startup_auth_pending) {
+            self.start_fetch_account_profile(ctx, false);
+        }
         if self.shell.classic().nav == NavDestination::Home && self.playlist_page.is_none() {
             self.maybe_start_home_feed(ctx, false);
+        } else if self.shell.classic().nav == NavDestination::Feed
+            && self.playlist_page.is_none()
+            && self.account.is_signed_in()
+            && !self.feed_state.loaded
+            && !self.feed_state.loading
+            && self.feed_state.error_msg.is_none()
+        {
+            self.start_fetch_feed(ctx, false);
         }
         self.poll_async_results();
+        self.poll_auth_events(ctx);
         self.poll_download_events();
         self.maybe_spawn_autocomplete(ctx);
 
@@ -4123,6 +5030,8 @@ impl BongApp {
                 ClassicFrameInput {
                     state: &state,
                     audio_level: self.engine.audio_level(),
+                    account: &mut self.account,
+                    feed_state: &self.feed_state,
                     liked_ids: &self.liked_ids,
                     liked_tracks: &self.liked_tracks,
                     history: &self.history,
@@ -4195,6 +5104,14 @@ impl BongApp {
                     let genre_id = self.explore_state.selected_genre_id;
                     self.select_explore_chart(ctx, kind, genre_id, false);
                 }
+                NavDestination::Feed => {
+                    if self.account.is_signed_in()
+                        && !self.feed_state.loaded
+                        && !self.feed_state.loading
+                    {
+                        self.start_fetch_feed(ctx, false);
+                    }
+                }
                 NavDestination::Settings => {
                     self.last_ram_sample = now;
                     self.spawn_ram_sample(ctx);
@@ -4262,7 +5179,9 @@ impl BongApp {
             || self
                 .playlist_page
                 .as_ref()
-                .is_some_and(|p| p.is_loading_any());
+                .is_some_and(|p| p.is_loading_any())
+            || self.feed_state.is_loading_any()
+            || self.account.is_busy();
         let eq_shown = equalizer_shown(ctx);
         self.equalizer_active_last_frame = !window_hidden && eq_shown && state.is_playing;
         let classic = self.shell.classic();
@@ -5612,10 +6531,11 @@ mod tests {
             })
             .collect();
 
-        // Distinct scroll salts across all 6 destinations.
+        // Distinct scroll salts across all 7 destinations.
         let all_salts: HashSet<&str> = [
             NavDestination::Home,
             NavDestination::Explore,
+            NavDestination::Feed,
             NavDestination::Search,
             NavDestination::Library,
             NavDestination::Settings,
@@ -5624,7 +6544,7 @@ mod tests {
         .iter()
         .map(|d| d.scroll_id_salt())
         .collect();
-        assert_eq!(all_salts.len(), 6);
+        assert_eq!(all_salts.len(), 7);
 
         let ctx = egui::Context::default();
         configure_vietnamese_fonts(&ctx);
@@ -6435,6 +7355,8 @@ mod tests {
                         ClassicFrameInput {
                             state: &state,
                             audio_level: 0.0,
+                            account: &mut app.account,
+                            feed_state: &app.feed_state,
                             liked_ids: &app.liked_ids,
                             liked_tracks: &app.liked_tracks,
                             history: &app.history,

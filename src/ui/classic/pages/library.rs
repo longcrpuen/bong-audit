@@ -11,23 +11,28 @@ use egui::{
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::arrive;
 use crate::ui::classic::icons::{self, HeartAction};
+use crate::ui::classic::pages::{
+    render_artist_row, render_load_more_button, render_playlist_row,
+};
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
     SQUARE_CARD_GAP, TRACK_ROW_GAP, TRACK_THUMB_PX, SmoothShelf, apply_download_menu_action,
     clickable_artist_label, current_bar_color, empty_box, frame_download_status,
     is_pointer_dragging, is_row_menu_open, paint_artwork_thumb_at, paint_current_row_left_bar,
     paint_row_thumb_overlay, render_clickable_track_row_with_status, render_shelf_header,
-    render_square_track_card_with_download, render_track_context_menu_button_with_download,
-    render_track_rows_slice_draggable, row_hover_t, row_pill_fill_for_theme_with_look,
-    scaled_row_rect, set_frame_download_status, show_vertical_scroll, square_card_size,
-    visible_rows_range,
+    render_skeleton_track_rows, render_square_track_card_with_download,
+    render_track_context_menu_button_with_download, render_track_rows_slice_draggable, row_hover_t,
+    row_pill_fill_for_theme_with_look, scaled_row_rect, set_frame_download_status,
+    show_vertical_scroll, square_card_size, visible_rows_range,
 };
 use crate::ui::color::unorm_ink;
 use crate::ui::row_drag::{self, RowDrag};
 use crate::ui::state::{
-    DownloadsUiState, LibrarySubTab, NavDestination, TrackDownloadStatus, ViewsActions,
-    format_duration_ms,
+    AccountUiState, DownloadsUiState, LibrarySubTab, NavDestination, TrackDownloadStatus,
+    ViewsActions, format_duration_ms,
 };
+
+const MAX_PAGED_LIBRARY_ITEMS: usize = 300;
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_library_view_with_drag(
@@ -35,6 +40,7 @@ pub fn render_library_view_with_drag(
     theme: &BongTheme,
     state: &AudioState,
     sub_tab: LibrarySubTab,
+    account: &AccountUiState,
     liked_tracks: &[Track],
     liked_ids: &HashSet<u64>,
     history: &[PlayHistoryEntry],
@@ -54,14 +60,25 @@ pub fn render_library_view_with_drag(
             .inner_margin(theme.content_margin())
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                     ui.label(
                         RichText::new("Thư viện")
                             .font(theme.display(22.0))
                             .color(theme.on_surface),
                     );
-                    ui.add_space(10.0);
+                    ui.add_space(4.0);
 
+                    let playlists_label = if account.is_signed_in() {
+                        format!("Playlist ({})", account.playlists.items.len())
+                    } else {
+                        "Playlist".to_string()
+                    };
+                    let followings_label = if account.is_signed_in() {
+                        format!("Đang theo dõi ({})", account.followings.items.len())
+                    } else {
+                        "Đang theo dõi".to_string()
+                    };
                     for (tab, label) in [
                         (
                             LibrarySubTab::History,
@@ -71,6 +88,8 @@ pub fn render_library_view_with_drag(
                             LibrarySubTab::Liked,
                             format!("Đã thích ({})", liked_tracks.len()),
                         ),
+                        (LibrarySubTab::Playlists, playlists_label),
+                        (LibrarySubTab::Followings, followings_label),
                         (
                             LibrarySubTab::Downloads,
                             format!("Đã tải xuống ({})", downloads.items.len()),
@@ -98,6 +117,7 @@ pub fn render_library_view_with_drag(
                             LibrarySubTab::History => {
                                 history.iter().map(PlayHistoryEntry::to_track).collect()
                             }
+                            LibrarySubTab::Playlists | LibrarySubTab::Followings => Vec::new(),
                             LibrarySubTab::Downloads => filter_downloaded_items(
                                 &downloads.items,
                                 &downloads.filter_query,
@@ -269,6 +289,126 @@ pub fn render_library_view_with_drag(
                                 row_drag.as_deref_mut(),
                                 &mut actions,
                             );
+                            let can_load_more_likes = account.is_signed_in()
+                                && account.likes_next_href.is_some()
+                                && liked_tracks.len() < MAX_PAGED_LIBRARY_ITEMS;
+                            if render_load_more_button(
+                                ui,
+                                theme,
+                                can_load_more_likes,
+                                account.likes_loading_more,
+                            ) {
+                                actions.load_more_my_likes = true;
+                            }
+                        }
+                    }
+                    LibrarySubTab::Playlists => {
+                        if !account.is_signed_in() {
+                            render_library_signin_prompt(
+                                ui,
+                                theme,
+                                "Đăng nhập SoundCloud để xem và phát Playlist của bạn",
+                                &mut actions,
+                            );
+                        } else if account.playlists.loading && account.playlists.items.is_empty() {
+                            render_skeleton_track_rows(ui, theme, 6);
+                        } else if account.playlists.items.is_empty() {
+                            empty_box(ui, theme, "Tài khoản chưa có playlist nào.");
+                        } else {
+                            let pl_items = &account.playlists.items;
+                            let row_step = theme.classic.row_look.height + TRACK_ROW_GAP;
+                            let (vis_start, vis_end) = visible_rows_range(
+                                pl_items.len(),
+                                ui.cursor().min.y,
+                                row_step,
+                                ui.clip_rect(),
+                            );
+                            if vis_start > 0 {
+                                ui.add_space(vis_start as f32 * row_step);
+                            }
+                            for (local_idx, pl) in pl_items[vis_start..vis_end].iter().enumerate() {
+                                let idx = vis_start + local_idx;
+                                let out = render_playlist_row(
+                                    ui,
+                                    theme,
+                                    artwork,
+                                    ("lib_my_pl", idx, pl.id),
+                                    pl,
+                                );
+                                if out.artist_clicked {
+                                    actions.open_artist_by_name =
+                                        Some((pl.creator.clone(), pl.permalink_url.clone()));
+                                } else if out.clicked {
+                                    actions.open_playlist_detail = Some(pl.clone());
+                                }
+                                ui.add_space(TRACK_ROW_GAP);
+                            }
+                            if vis_end < pl_items.len() {
+                                ui.add_space((pl_items.len() - vis_end) as f32 * row_step);
+                            }
+                            let can_more = account.playlists.next_href.is_some()
+                                && pl_items.len() < MAX_PAGED_LIBRARY_ITEMS;
+                            if render_load_more_button(
+                                ui,
+                                theme,
+                                can_more,
+                                account.playlists.loading_more,
+                            ) {
+                                actions.load_more_my_playlists = true;
+                            }
+                        }
+                    }
+                    LibrarySubTab::Followings => {
+                        if !account.is_signed_in() {
+                            render_library_signin_prompt(
+                                ui,
+                                theme,
+                                "Đăng nhập SoundCloud để xem danh sách nghệ sĩ bạn đang theo dõi",
+                                &mut actions,
+                            );
+                        } else if account.followings.loading && account.followings.items.is_empty() {
+                            render_skeleton_track_rows(ui, theme, 6);
+                        } else if account.followings.items.is_empty() {
+                            empty_box(ui, theme, "Bạn chưa theo dõi nghệ sĩ nào.");
+                        } else {
+                            let artists = &account.followings.items;
+                            let row_step = theme.classic.row_look.height + TRACK_ROW_GAP;
+                            let (vis_start, vis_end) = visible_rows_range(
+                                artists.len(),
+                                ui.cursor().min.y,
+                                row_step,
+                                ui.clip_rect(),
+                            );
+                            if vis_start > 0 {
+                                ui.add_space(vis_start as f32 * row_step);
+                            }
+                            for (local_idx, artist) in artists[vis_start..vis_end].iter().enumerate()
+                            {
+                                let idx = vis_start + local_idx;
+                                if render_artist_row(
+                                    ui,
+                                    theme,
+                                    artwork,
+                                    ("lib_my_following", idx, artist.id),
+                                    artist,
+                                ) {
+                                    actions.open_artist_detail = Some(artist.clone());
+                                }
+                                ui.add_space(TRACK_ROW_GAP);
+                            }
+                            if vis_end < artists.len() {
+                                ui.add_space((artists.len() - vis_end) as f32 * row_step);
+                            }
+                            let can_more = account.followings.next_href.is_some()
+                                && artists.len() < MAX_PAGED_LIBRARY_ITEMS;
+                            if render_load_more_button(
+                                ui,
+                                theme,
+                                can_more,
+                                account.followings.loading_more,
+                            ) {
+                                actions.load_more_my_followings = true;
+                            }
                         }
                     }
                     LibrarySubTab::History => {
@@ -1068,6 +1208,44 @@ fn paint_format_badge(ui: &mut egui::Ui, theme: &BongTheme, text: &str) {
     ui.painter().galley(pos, galley, theme.on_surface_variant);
 }
 
+fn render_library_signin_prompt(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    message: &str,
+    actions: &mut ViewsActions,
+) {
+    ui.add_space(12.0);
+    Frame::new()
+        .fill(theme.panel_fill(theme.surface_container))
+        .corner_radius(CornerRadius::same(16))
+        .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)))
+        .inner_margin(Margin::symmetric(24, 28))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(message)
+                        .font(theme.body_font(14.0))
+                        .color(theme.on_surface_variant),
+                );
+                ui.add_space(12.0);
+                let (cta_fill, _, cta_fg) = theme.primary_cta();
+                let btn = egui::Button::new(
+                    RichText::new("Đăng nhập SoundCloud")
+                        .font(theme.semibold(13.0))
+                        .color(cta_fg),
+                )
+                .fill(cta_fill)
+                .stroke(Stroke::NONE)
+                .min_size(vec2(176.0, 36.0))
+                .corner_radius(CornerRadius::same(theme.classic.chip_radius));
+                if ui.add(btn).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    actions.start_signin_webview = true;
+                }
+            });
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use bong::downloads::DownloadEvent;
@@ -1126,12 +1304,14 @@ mod tests {
         downloads.rebuild_status_map();
 
         run_all_presets_modes_widths(|ctx, theme| {
+            let account = AccountUiState::default();
             egui::CentralPanel::default().show(ctx, |ui| {
                 let _ = render_library_view_with_drag(
                     ui,
                     theme,
                     &state,
                     LibrarySubTab::Downloads,
+                    &account,
                     &[],
                     &liked,
                     &[],

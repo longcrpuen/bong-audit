@@ -112,7 +112,7 @@ pub(crate) fn compute_queue_header_layout(
     } else {
         panel_rect.right() - side_pad
     }
-    .max(header_left + 84.0);
+    .max(header_left + 94.0);
 
     let btn_sz = 32.0_f32;
     let btn_gap = 6.0_f32;

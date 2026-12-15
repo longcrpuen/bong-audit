@@ -25,6 +25,7 @@ pub enum IconKey {
     FullscreenExit,
     Home,
     Explore,
+    Feed,
     Library,
     Search,
     Artist,
@@ -56,9 +57,10 @@ pub enum IconKey {
 
 #[cfg(test)]
 impl IconKey {
-    pub const ALL_CORE: [IconKey; 30] = [
+    pub const ALL_CORE: [IconKey; 31] = [
         Self::Home,
         Self::Explore,
+        Self::Feed,
         Self::Library,
         Self::Gear,
         Self::Search,
@@ -168,6 +170,12 @@ const ICON_HOME: [VectorIcon; 1] = [stroke24(
 const ICON_EXPLORE: [VectorIcon; 2] = [
     stroke24("M 12 3 A 9 9 0 1 1 12 21 A 9 9 0 1 1 12 3 Z", 2.0),
     fill24("M 16.0 8.0 L 13.5 13.5 L 8.0 16.0 L 10.5 10.5 Z"),
+];
+
+const ICON_FEED: [VectorIcon; 3] = [
+    stroke24("M 5 19 A 1 1 0 1 1 5 17 A 1 1 0 1 1 5 19 Z", 1.8),
+    stroke24("M 4.5 11 A 8.5 8.5 0 0 1 13 19.5", 2.0),
+    stroke24("M 4.5 5.5 A 14 14 0 0 1 18.5 19.5", 2.0),
 ];
 
 // Lucide `library` (matches ytm-rs icon::LIBRARY: three upright books + leaning book).
@@ -305,6 +313,7 @@ fn fallback_layers(key: IconKey) -> &'static [VectorIcon] {
         IconKey::FullscreenExit => &ICON_FULLSCREEN_EXIT,
         IconKey::Home => &ICON_HOME,
         IconKey::Explore => &ICON_EXPLORE,
+        IconKey::Feed => &ICON_FEED,
         IconKey::Library => &ICON_LIBRARY,
         IconKey::Search => &ICON_SEARCH,
         IconKey::Artist => &ICON_ARTIST,

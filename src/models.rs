@@ -66,6 +66,83 @@ pub struct ArtistSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountProfile {
+    pub id: u64,
+    pub username: String,
+    pub full_name: Option<String>,
+    pub permalink: String,
+    pub permalink_url: String,
+    pub avatar_url: Option<String>,
+    pub followers_count: u64,
+    pub followings_count: u64,
+    pub track_count: u64,
+    pub playlist_count: u64,
+}
+
+impl AccountProfile {
+    pub fn display_name(&self) -> &str {
+        let user = self.username.trim();
+        if !user.is_empty() {
+            return user;
+        }
+        if let Some(full) = self.full_name.as_deref().map(str::trim) {
+            if !full.is_empty() {
+                return full;
+            }
+        }
+        self.permalink.trim()
+    }
+
+    pub fn to_artist_summary(&self) -> ArtistSummary {
+        ArtistSummary {
+            id: self.id,
+            username: self.display_name().to_string(),
+            avatar_url: self.avatar_url.clone(),
+            permalink_url: self.permalink_url.clone(),
+            followers_count: self.followers_count,
+            track_count: self.track_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedEntryKind {
+    Track(Track),
+    Playlist(PlaylistSummary),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedItem {
+    pub kind: FeedEntryKind,
+    pub is_repost: bool,
+    pub reposted_by: Option<String>,
+    pub created_at: String,
+}
+
+impl FeedItem {
+    pub fn stable_key(&self) -> (u8, u64, bool) {
+        match &self.kind {
+            FeedEntryKind::Track(t) => (0, t.id, self.is_repost),
+            FeedEntryKind::Playlist(p) => (1, p.id, self.is_repost),
+        }
+    }
+
+    pub fn as_track(&self) -> Option<&Track> {
+        match &self.kind {
+            FeedEntryKind::Track(t) => Some(t),
+            FeedEntryKind::Playlist(_) => None,
+        }
+    }
+
+    pub fn as_playlist(&self) -> Option<&PlaylistSummary> {
+        match &self.kind {
+            FeedEntryKind::Playlist(p) => Some(p),
+            FeedEntryKind::Track(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaylistSummary {
     pub id: u64,
     #[serde(default)]
