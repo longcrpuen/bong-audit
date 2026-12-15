@@ -93,11 +93,15 @@ struct InitDeps {
 }
 
 struct ShellRuntime {
-    // Declared before `window` so `ThumbBarHandle::drop` detaches the subclass while `HWND` is alive.
+    // Declared before `window` so `ThumbBarHandle` subclass detach, `D3d11Renderer` SwapChain
+    // release, and `BongApp` SMTC worker join all complete while `HWND` is still alive.
     #[cfg(windows)]
     thumbbar: Option<media::thumbbar::ThumbBarHandle>,
     #[cfg(windows)]
     thumbbar_install_failed: bool,
+    #[cfg(windows)]
+    renderer: renderer::d3d11::D3d11Renderer,
+    app: app::BongApp,
     window: Window,
     #[cfg(windows)]
     hwnd_raw: isize,
@@ -107,9 +111,6 @@ struct ShellRuntime {
     egui_state: egui_winit::State,
     wheel_glide: ui::wheel::Glide,
     app_start: Instant,
-    #[cfg(windows)]
-    renderer: renderer::d3d11::D3d11Renderer,
-    app: app::BongApp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -778,7 +779,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         let engine_awake = deps.engine.clone();
         let awake_audio = Arc::clone(&self.awake);
         let awake_sync_queued = Arc::new(AtomicBool::new(false));
-        let last_hidden_playing = Arc::new(AtomicBool::new(false));
+        let last_hidden_sig = Arc::new(std::sync::Mutex::new((false, 0u64, None::<u64>)));
         let rt_handle_audio = deps.rt.handle().clone();
         deps.engine.set_ui_wakeup(Arc::new(move || {
             let sent = dispatch_audio_ui_wakeup(&hidden_audio, || {
@@ -786,21 +787,35 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             });
             if !sent && !awake_sync_queued.swap(true, Ordering::AcqRel) {
                 // `notify_ui` can run while `AudioEngine`'s state mutex is held; defer `snapshot()`
-                // onto Tokio so hidden playback keeps `awake` & ThumbBar synced without waking UI.
+                // onto Tokio so hidden playback keeps `awake`, ThumbBar, SMTC & Auto-Vibe synced without waking UI.
                 let engine_bg = engine_awake.clone();
                 let awake_bg = Arc::clone(&awake_audio);
                 let queued_bg = Arc::clone(&awake_sync_queued);
-                let last_playing_bg = Arc::clone(&last_hidden_playing);
+                let last_sig_bg = Arc::clone(&last_hidden_sig);
                 let proxy_bg = proxy_hidden_media.clone();
                 rt_handle_audio.spawn(async move {
                     queued_bg.store(false, Ordering::Release);
-                    let playing = engine_bg.snapshot().is_playing;
+                    let snap = engine_bg.snapshot();
+                    let playing = snap.is_playing;
                     if let Ok(mut guard) = awake_bg.lock() {
                         if let Some(ref mut awake) = *guard {
                             awake.set(awake::Keep::of(playing));
                         }
                     }
-                    if last_playing_bg.swap(playing, Ordering::AcqRel) != playing {
+                    let sig = (
+                        playing,
+                        snap.generation_id,
+                        snap.active_track.as_ref().map(|t| t.id),
+                    );
+                    let changed = last_sig_bg.lock().is_ok_and(|mut prev| {
+                        if *prev != sig {
+                            *prev = sig;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if changed {
                         let _ = proxy_bg.send_event(UserEvent::SyncMediaState);
                     }
                 });
@@ -888,11 +903,16 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
-        self.sync_awake();
-        self.sync_thumbbar();
         if matches!(event, UserEvent::SyncMediaState) {
+            if let Some(ref mut rt) = self.runtime {
+                rt.app.sync_background(&rt.egui_ctx);
+            }
+            self.sync_awake();
+            self.sync_thumbbar();
             return;
         }
+        self.sync_awake();
+        self.sync_thumbbar();
         let Some(transition) = self.sync_visibility_and_trim(Instant::now(), None) else {
             return;
         };
@@ -902,6 +922,9 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                 return;
             }
             VisibilityTransition::StillHidden => {
+                if let Some(ref mut rt) = self.runtime {
+                    rt.app.sync_background(&rt.egui_ctx);
+                }
                 self.enter_hidden(false);
                 return;
             }

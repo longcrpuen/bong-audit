@@ -147,12 +147,14 @@ struct SmtcCmd {
     playback: Option<MediaPlayback>,
 }
 
-fn spawn_smtc_worker(media_controls: Option<MediaControls>) -> Option<mpsc::Sender<SmtcCmd>> {
+fn spawn_smtc_worker(
+    media_controls: Option<MediaControls>,
+) -> Option<(mpsc::Sender<SmtcCmd>, std::thread::JoinHandle<()>)> {
     let mut controls = media_controls?;
     let (tx, rx) = mpsc::channel::<SmtcCmd>();
+    // Use default OS stack size so WinRT COM/RPC + shell/AV hooks cannot overflow a cramped stack.
     let spawned = std::thread::Builder::new()
         .name("bong-smtc".to_string())
-        .stack_size(128 * 1024)
         .spawn(move || {
             while let Ok(mut cmd) = rx.recv() {
                 while let Ok(next) = rx.try_recv() {
@@ -178,7 +180,7 @@ fn spawn_smtc_worker(media_controls: Option<MediaControls>) -> Option<mpsc::Send
             }
         });
     match spawned {
-        Ok(_) => Some(tx),
+        Ok(handle) => Some((tx, handle)),
         Err(err) => {
             tracing::warn!("Failed to spawn SMTC worker thread: {err}");
             None
@@ -250,6 +252,7 @@ pub struct BongApp {
     last_history_gen: u64,
     gpu_adapter_name: String,
     smtc_tx: Option<mpsc::Sender<SmtcCmd>>,
+    smtc_worker: Option<std::thread::JoinHandle<()>>,
     smtc_track_id: Option<u64>,
     smtc_status: SmtcPlaybackStatus,
     smtc_last_pos_ms: u64,
@@ -259,6 +262,18 @@ pub struct BongApp {
     last_applied_dsp: bong::config::AudioDspConfig,
     // Keep runtime last so workers/channels drop before runtime shutdown waits.
     rt: tokio::runtime::Runtime,
+}
+
+impl Drop for BongApp {
+    fn drop(&mut self) {
+        // Break any closure-held `AudioEngine` reference before runtime shutdown.
+        self.engine.clear_ui_wakeup();
+        // Close the SMTC channel and join `bong-smtc` while `HWND` is still alive.
+        self.smtc_tx.take();
+        if let Some(handle) = self.smtc_worker.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl BongApp {
@@ -321,7 +336,10 @@ impl BongApp {
                 let _ = tokio::task::spawn_blocking(move || job(&db_bg)).await;
             }
         });
-        let smtc_tx = spawn_smtc_worker(media_controls);
+        let (smtc_tx, smtc_worker) = match spawn_smtc_worker(media_controls) {
+            Some((tx, handle)) => (Some(tx), Some(handle)),
+            None => (None, None),
+        };
         let now = Instant::now();
         let explore_state = ExploreState::default();
 
@@ -390,6 +408,7 @@ impl BongApp {
             last_history_gen: 0,
             gpu_adapter_name,
             smtc_tx,
+            smtc_worker,
             smtc_track_id: None,
             smtc_status: SmtcPlaybackStatus::Stopped,
             smtc_last_pos_ms: 0,
@@ -2130,6 +2149,37 @@ impl BongApp {
 
     /// Runs one egui UI frame and returns `(window_actions, optional_next_repaint_delay)`.
     /// Returns `None` for the repaint delay when paused and idle (0 Hz).
+    /// Headless background maintenance while minimized or occluded (0 FPS, no egui layout,
+    /// no D3D11): drains async Auto-Vibe results, triggers Auto-Vibe refill on track change/end,
+    /// and keeps Windows SMTC metadata & status synchronized.
+    pub fn sync_background(&mut self, ctx: &egui::Context) {
+        self.poll_async_results();
+        let state = self.engine.snapshot();
+        self.maybe_trigger_auto_vibe(ctx, &state);
+        if self.was_playing_last_frame
+            && !state.is_playing
+            && !state.is_buffering
+            && state.loading_track.is_none()
+            && state.auto_radio_enabled
+            && !Self::has_queued_next_track(&state)
+        {
+            if let Some(ref seed) = state.active_track {
+                if Some(seed.id) == self.last_playing_track_id
+                    && state.duration_ms > 0
+                    && state.position_ms + 1_500 >= state.duration_ms
+                {
+                    let seed_cloned = seed.clone();
+                    self.spawn_auto_vibe_refill(ctx, &seed_cloned, true);
+                }
+            }
+        }
+        self.was_playing_last_frame = state.is_playing;
+        if state.is_playing {
+            self.last_playing_track_id = state.active_track.as_ref().map(|t| t.id);
+        }
+        self.sync_smtc(&state);
+    }
+
     pub fn update(
         &mut self,
         ctx: &egui::Context,

@@ -2,9 +2,10 @@
 //! Clicks arrive as `WM_COMMAND` (`THBN_CLICKED`) on the app window, which a Win32 window
 //! subclass translates into the same `MediaControlEvent`s handled by SMTC / media keys.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use souvlaki::MediaControlEvent;
@@ -22,7 +23,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateIconIndirect, DestroyIcon, HICON, ICONINFO, IsWindowVisible,
     KillTimer, MSGFLT_ALLOW, RegisterWindowMessageW, SM_CXSMICON, SetTimer, WM_COMMAND,
-    WM_SHOWWINDOW, WM_TIMER,
+    WM_NCDESTROY, WM_SHOWWINDOW, WM_TIMER,
 };
 use windows::core::w;
 
@@ -62,15 +63,17 @@ struct Hook {
     on_event: Arc<dyn Fn(MediaControlEvent) + Send + Sync>,
     wake: Arc<dyn Fn() + Send + Sync>,
     created: u32,
-    bar: *const RefCell<Option<ThumbBar>>,
+    bar: Rc<RefCell<Option<ThumbBar>>>,
+    detached: Rc<Cell<bool>>,
 }
 
 /// RAII handle for an installed Windows taskbar thumbnail toolbar.
 /// Detaches the window subclass, frees the boxed hook, and destroys all `HICON` handles on drop.
-/// Must be dropped while the target `HWND` is still alive.
+/// Also self-detaches on `WM_NCDESTROY` if the `HWND` is destroyed before this handle drops.
 pub struct ThumbBarHandle {
     hwnd: HWND,
-    cell: Box<RefCell<Option<ThumbBar>>>,
+    cell: Rc<RefCell<Option<ThumbBar>>>,
+    detached: Rc<Cell<bool>>,
     hook_ptr: *mut Hook,
 }
 
@@ -121,7 +124,8 @@ impl ThumbBarHandle {
             if IsWindowVisible(hwnd).as_bool() {
                 bar.add();
             }
-            let cell = Box::new(RefCell::new(Some(bar)));
+            let cell = Rc::new(RefCell::new(Some(bar)));
+            let detached = Rc::new(Cell::new(false));
             let created = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
             // Allow Explorer messages even when running elevated.
             for m in [created, WM_COMMAND] {
@@ -131,7 +135,8 @@ impl ThumbBarHandle {
                 on_event,
                 wake,
                 created,
-                bar: &*cell,
+                bar: Rc::clone(&cell),
+                detached: Rc::clone(&detached),
             }));
             if !SetWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID, hook_ptr as usize).as_bool() {
                 tracing::warn!("taskbar buttons: couldn't subclass the window");
@@ -141,6 +146,7 @@ impl ThumbBarHandle {
             Some(Self {
                 hwnd,
                 cell,
+                detached,
                 hook_ptr,
             })
         }
@@ -165,15 +171,22 @@ impl ThumbBarHandle {
 
 impl Drop for ThumbBarHandle {
     fn drop(&mut self) {
-        // SAFETY: Detaching the subclass first guarantees `subclass` can never dereference
-        // `hook_ptr` or `cell` again, so reclaiming `Box::from_raw(hook_ptr)` and dropping `cell`
-        // (which destroys all `HICON`s) is leak-free and race-free on the UI thread.
+        // SAFETY: If `WM_NCDESTROY` did not already detach the subclass, detach it here while
+        // `self.hwnd` is still alive; reclaiming `Box::from_raw(hook_ptr)` and dropping `cell`
+        // (destroying all `HICON`s) is then leak-free and race-free on the UI thread.
+        if !self.detached.get() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, SHOWN_TIMER);
+                let _ = RemoveWindowSubclass(self.hwnd, Some(subclass), SUBCLASS_ID);
+            }
+            self.detached.set(true);
+        }
         unsafe {
-            let _ = KillTimer(self.hwnd, SHOWN_TIMER);
-            let _ = RemoveWindowSubclass(self.hwnd, Some(subclass), SUBCLASS_ID);
             let _ = Box::from_raw(self.hook_ptr);
         }
-        let _ = self.cell.borrow_mut().take();
+        if let Ok(mut guard) = self.cell.try_borrow_mut() {
+            let _ = guard.take();
+        }
     }
 }
 
@@ -260,6 +273,15 @@ unsafe extern "system" fn subclass(
     data: usize,
 ) -> LRESULT {
     let hook = unsafe { &*(data as *const Hook) };
+    if msg == WM_NCDESTROY {
+        let _ = unsafe { KillTimer(hwnd, SHOWN_TIMER) };
+        let _ = unsafe { RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID) };
+        if let Ok(mut bar) = hook.bar.try_borrow_mut() {
+            let _ = bar.take();
+        }
+        hook.detached.set(true);
+        return unsafe { DefSubclassProc(hwnd, msg, wp, lp) };
+    }
     if msg == WM_COMMAND && (wp.0 >> 16) as u32 == THBN_CLICKED {
         let ev = match (wp.0 & 0xffff) as u32 {
             PREV => Some(MediaControlEvent::Previous),
@@ -283,7 +305,7 @@ unsafe extern "system" fn subclass(
     }
     if shown || (hook.created != 0 && msg == hook.created) {
         // The window showed, or Explorer (re)created the taskbar button.
-        if let Ok(bar) = unsafe { &*hook.bar }.try_borrow() {
+        if let Ok(bar) = hook.bar.try_borrow() {
             if let Some(bar) = bar.as_ref() {
                 bar.add();
             }
@@ -383,7 +405,9 @@ fn icon(px: i32, g: Glyph) -> Option<HICON> {
         for (d, a) in dst.iter_mut().zip(&alpha) {
             *d = (*a as u32) << 24 | 0x00ff_ffff;
         }
-        let mask = CreateBitmap(px, px, 1, 1, None);
+        let row_bytes = (px as usize).div_ceil(16) * 2;
+        let mask_bits = vec![0u8; row_bytes * px as usize];
+        let mask = CreateBitmap(px, px, 1, 1, Some(mask_bits.as_ptr().cast()));
         let icon = CreateIconIndirect(&ICONINFO {
             fIcon: true.into(),
             xHotspot: 0,
