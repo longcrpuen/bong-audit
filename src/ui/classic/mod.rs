@@ -255,6 +255,14 @@ impl ClassicShell {
         self.theme.apply(ctx);
     }
 
+    /// Drops GPU-backed backdrop & SVG atlas handles after a D3D11 device-lost rebuild.
+    pub fn clear_gpu_textures(&mut self, ctx: &egui::Context) {
+        self.page_backdrop.clear_gpu_textures();
+        self.np_backdrop.clear_gpu_textures();
+        crate::ui::classic::vector::reset_icon_atlas(ctx);
+        crate::ui::fonts::reset_font_cache(ctx);
+    }
+
     pub fn sync_appearance(
         &mut self,
         ctx: &egui::Context,

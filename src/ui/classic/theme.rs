@@ -832,7 +832,7 @@ impl BongTheme {
         if a == 255 {
             base
         } else {
-            Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a)
+            unorm_tint(base, f32::from(a) / 255.0)
         }
     }
 
@@ -841,12 +841,7 @@ impl BongTheme {
         if a == 255 {
             self.surface
         } else {
-            Color32::from_rgba_unmultiplied(
-                self.surface.r(),
-                self.surface.g(),
-                self.surface.b(),
-                a,
-            )
+            unorm_tint(self.surface, f32::from(a) / 255.0)
         }
     }
 

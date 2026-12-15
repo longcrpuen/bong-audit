@@ -100,7 +100,7 @@ struct ShellRuntime {
     #[cfg(windows)]
     thumbbar_install_failed: bool,
     #[cfg(windows)]
-    renderer: renderer::d3d11::D3d11Renderer,
+    renderer: Option<renderer::d3d11::D3d11Renderer>,
     app: app::BongApp,
     window: Window,
     #[cfg(windows)]
@@ -575,19 +575,21 @@ impl BongShellApp {
                 let delta = rt.egui_ctx.tex_manager().write().take_delta();
                 #[cfg(windows)]
                 if !delta.is_empty() {
-                    if let Err(err) = rt.renderer.apply_textures_delta(&delta) {
-                        tracing::warn!("D3D11 texture delta flush on hide failed: {err}");
+                    if let Some(ref mut renderer) = rt.renderer {
+                        if let Err(err) = renderer.apply_textures_delta(&delta) {
+                            tracing::warn!("D3D11 texture delta flush on hide failed: {err}");
+                        }
                     }
                 }
                 #[cfg(not(windows))]
                 let _ = delta;
             }
             #[cfg(windows)]
-            {
-                let was_hidden = rt.renderer.is_hidden();
-                rt.renderer.set_hidden(true);
+            if let Some(ref mut renderer) = rt.renderer {
+                let was_hidden = renderer.is_hidden();
+                renderer.set_hidden(true);
                 if should_trim && was_hidden {
-                    rt.renderer.flush_and_trim();
+                    renderer.flush_and_trim();
                 }
             }
             if should_trim {
@@ -599,9 +601,41 @@ impl BongShellApp {
         }
     }
 
+    #[cfg(windows)]
+    fn recover_d3d11_device(&mut self) {
+        let Some(ref mut rt) = self.runtime else {
+            return;
+        };
+        // Drop the dead swapchain/device FIRST so DXGI Flip Model allows a fresh swapchain on `hwnd_raw`.
+        rt.renderer = None;
+        let size = rt.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        match renderer::d3d11::D3d11Renderer::new(rt.hwnd_raw, size.width, size.height) {
+            Ok(fresh) => {
+                tracing::info!(
+                    "D3D11 device recovered cleanly on '{}' ({}x{})",
+                    fresh.adapter_name(),
+                    size.width,
+                    size.height
+                );
+                rt.renderer = Some(fresh);
+                rt.app.on_gpu_device_reset(&rt.egui_ctx);
+                self.force_immediate_redraw = true;
+                rt.window.request_redraw();
+            }
+            Err(err) => {
+                tracing::warn!("D3D11 device recovery failed (will retry on next redraw): {err}");
+            }
+        }
+    }
+
     fn exit_hidden(&mut self) {
         self.hidden_flag.store(false, Ordering::Release);
         self.ws_trimmer.reset();
+        #[cfg(windows)]
+        let mut device_lost = false;
         if let Some(ref mut rt) = self.runtime {
             let target_size = self.pending_resize.take().or_else(|| {
                 let s = rt.window.inner_size();
@@ -609,18 +643,31 @@ impl BongShellApp {
             });
             #[cfg(windows)]
             {
-                if let Some((w, h)) = target_size {
-                    if let Err(err) = rt.renderer.resize(w, h) {
-                        tracing::warn!("D3D11 resize on restore failed: {err}");
+                if let Some(ref mut renderer) = rt.renderer {
+                    if let Some((w, h)) = target_size {
+                        if let Err(err) = renderer.resize(w, h) {
+                            tracing::warn!("D3D11 resize on restore failed: {err}");
+                            if err.is_device_lost() {
+                                device_lost = true;
+                            }
+                        }
                     }
+                    if !device_lost {
+                        renderer.set_hidden(false);
+                    }
+                } else {
+                    device_lost = true;
                 }
-                rt.renderer.set_hidden(false);
             }
             #[cfg(not(windows))]
             let _ = target_size;
             self.next_repaint_at = None;
             self.force_immediate_redraw = true;
             rt.window.request_redraw();
+        }
+        #[cfg(windows)]
+        if device_lost {
+            self.recover_d3d11_device();
         }
         self.sync_awake();
         self.sync_thumbbar();
@@ -744,12 +791,12 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             let (vid, did) = d3d.adapter_ids();
             let name = d3d.adapter_name().to_string();
             tracing::info!(
-                "[GPU Adapter] name={:?}, vendor=0x{:04X}, device=0x{:04X}, mode=DXGI_GPU_PREFERENCE_UNSPECIFIED (D3D11_SINGLETHREADED)",
+                "[GPU Adapter] name={:?}, vendor=0x{:04X}, device=0x{:04X}, mode=DXGI_GPU_PREFERENCE_MINIMUM_POWER (D3D11_SINGLETHREADED)",
                 name,
                 vid,
                 did
             );
-            (hwnd_raw, d3d, name, read_process_memory_mb())
+            (hwnd_raw, Some(d3d), name, read_process_memory_mb())
         };
 
         #[cfg(not(windows))]
@@ -1064,8 +1111,21 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             WindowEvent::Resized(_) => {
                 if let Some((w, h)) = self.pending_resize.take() {
                     #[cfg(windows)]
-                    if let Err(err) = rt.renderer.resize(w, h) {
-                        tracing::warn!("D3D11 resize failed: {err}");
+                    let mut device_lost = false;
+                    #[cfg(windows)]
+                    if let Some(ref mut renderer) = rt.renderer {
+                        if let Err(err) = renderer.resize(w, h) {
+                            tracing::warn!("D3D11 resize failed: {err}");
+                            if err.is_device_lost() {
+                                device_lost = true;
+                            }
+                        }
+                    } else if w > 0 && h > 0 {
+                        device_lost = true;
+                    }
+                    #[cfg(windows)]
+                    if device_lost {
+                        self.recover_d3d11_device();
                     }
                 }
             }
@@ -1148,9 +1208,11 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                 }
                 if win_actions.minimize {
                     #[cfg(windows)]
-                    if let Err(err) = rt.renderer.apply_textures_delta(&full_output.textures_delta)
-                    {
-                        tracing::warn!("D3D11 texture upload before minimize failed: {err}");
+                    if let Some(ref mut renderer) = rt.renderer {
+                        if let Err(err) = renderer.apply_textures_delta(&full_output.textures_delta)
+                        {
+                            tracing::warn!("D3D11 texture upload before minimize failed: {err}");
+                        }
                     }
                     rt.window.set_minimized(true);
                     self.occlusion_watcher.clear_on_wake();
@@ -1195,7 +1257,10 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                 let equalizer_active = rt.app.is_equalizer_active();
                 let playing_or_ambient = rt.app.is_shader_only_animating();
                 #[cfg(windows)]
-                let prev_had_kawarp = rt.renderer.last_frame_had_kawarp();
+                let prev_had_kawarp = rt
+                    .renderer
+                    .as_ref()
+                    .is_some_and(renderer::d3d11::D3d11Renderer::last_frame_had_kawarp);
                 #[cfg(not(windows))]
                 let prev_had_kawarp = false;
                 self.pacer.mode = select_pace_mode(
@@ -1210,28 +1275,40 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                 let ppp = full_output.pixels_per_point;
                 let clipped = rt.egui_ctx.tessellate(full_output.shapes, ppp);
                 #[cfg(windows)]
+                let mut device_lost = false;
+                #[cfg(windows)]
                 {
-                    if renderer::d3d11::gpu_profile_enabled() {
-                        rt.renderer.set_profile_pace_mode(self.pacer.mode.as_str());
+                    if let Some(ref mut renderer) = rt.renderer {
+                        if renderer::d3d11::gpu_profile_enabled() {
+                            renderer.set_profile_pace_mode(self.pacer.mode.as_str());
+                        }
+                        renderer.set_scroll_active(self.pacer.mode == PaceMode::Scroll);
+                        if let Err(err) = renderer.render(
+                            rt.app.clear_rgba(),
+                            ppp,
+                            &clipped,
+                            &full_output.textures_delta,
+                        ) {
+                            tracing::warn!("D3D11 render failed: {err}");
+                            if err.is_device_lost() {
+                                device_lost = true;
+                            }
+                        }
+                        self.pacer.mode = select_pace_mode(
+                            scroll_active,
+                            active_ui,
+                            equalizer_active,
+                            playing_or_ambient,
+                            renderer.last_frame_had_kawarp(),
+                            self.window_focused,
+                        );
+                    } else {
+                        device_lost = true;
                     }
-                    rt.renderer
-                        .set_scroll_active(self.pacer.mode == PaceMode::Scroll);
-                    if let Err(err) = rt.renderer.render(
-                        rt.app.clear_rgba(),
-                        ppp,
-                        &clipped,
-                        &full_output.textures_delta,
-                    ) {
-                        tracing::warn!("D3D11 render failed: {err}");
-                    }
-                    self.pacer.mode = select_pace_mode(
-                        scroll_active,
-                        active_ui,
-                        equalizer_active,
-                        playing_or_ambient,
-                        rt.renderer.last_frame_had_kawarp(),
-                        self.window_focused,
-                    );
+                }
+                #[cfg(windows)]
+                if device_lost {
+                    self.recover_d3d11_device();
                 }
 
                 let floor = self.pacer.gap_for(self.pacer.mode);
@@ -1289,7 +1366,9 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                 }
             } else if !self.trimmed_for_idle {
                 #[cfg(windows)]
-                rt.renderer.trim();
+                if let Some(ref renderer) = rt.renderer {
+                    renderer.trim();
+                }
                 self.trimmed_for_idle = true;
             }
         }

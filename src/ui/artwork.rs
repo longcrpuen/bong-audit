@@ -358,6 +358,13 @@ impl ArtworkCache {
         self.evict_if_needed();
     }
 
+    /// Drops all GPU `TextureHandle`s (including pinned covers) after D3D11 device loss so
+    /// every visible cover reloads onto the freshly created device.
+    pub fn clear_gpu_textures(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
     /// Evicts every non-pinned cached cover texture while keeping active and backdrop pins.
     /// Dropped `TextureHandle`s enqueue `textures_delta.free` in `egui::Context` so D3D11
     /// can release iGPU UMA allocations before `ClearState(); Flush(); Trim();`.

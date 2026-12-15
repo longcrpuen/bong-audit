@@ -37,7 +37,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_GPU_PREFERENCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+    CreateDXGIFactory1, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_GPU_PREFERENCE,
+    DXGI_GPU_PREFERENCE_MINIMUM_POWER,
     DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
     IDXGIAdapter, IDXGIAdapter1, IDXGIDevice1, IDXGIDevice3, IDXGIFactory2, IDXGIFactory6,
@@ -1189,8 +1190,40 @@ enum RenderOp {
 pub enum D3d11Error {
     #[error("Win32/D3D11 error: {0}")]
     Win32(#[from] windows::core::Error),
+    #[error("D3D11 device lost ({0:?})")]
+    DeviceLost(windows::core::HRESULT),
     #[error("Window size must be positive")]
     EmptySwapChain,
+}
+
+impl D3d11Error {
+    #[inline]
+    pub fn is_device_lost(&self) -> bool {
+        matches!(self, Self::DeviceLost(_))
+    }
+}
+
+fn is_device_lost_hr(hr: windows::core::HRESULT) -> bool {
+    hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET
+}
+
+fn classify_d3d11_error(device: &ID3D11Device, err: windows::core::Error) -> D3d11Error {
+    let code = err.code();
+    if is_device_lost_hr(code) {
+        return D3d11Error::DeviceLost(code);
+    }
+    // SAFETY: `device` is a live COM object; `GetDeviceRemovedReason` is read-only.
+    if let Err(removed) = unsafe { device.GetDeviceRemovedReason() } {
+        return D3d11Error::DeviceLost(removed.code());
+    }
+    D3d11Error::Win32(err)
+}
+
+fn classify_err(device: &ID3D11Device, err: D3d11Error) -> D3d11Error {
+    match err {
+        D3d11Error::Win32(w) => classify_d3d11_error(device, w),
+        other => other,
+    }
 }
 
 pub struct D3d11Renderer {
@@ -1203,6 +1236,7 @@ pub struct D3d11Renderer {
     height: u32,
     hidden: bool,
     swapchain_shrunk: bool,
+    swapchain_needs_resize: bool,
     scroll_active: bool,
     last_frame_had_kawarp: bool,
     last_screen_size_pts: Option<[f32; 2]>,
@@ -1450,6 +1484,7 @@ impl D3d11Renderer {
                 height: init_h,
                 hidden: false,
                 swapchain_shrunk: false,
+                swapchain_needs_resize: false,
                 scroll_active: false,
                 last_frame_had_kawarp: false,
                 last_screen_size_pts: None,
@@ -1565,7 +1600,10 @@ impl D3d11Renderer {
                 self.context.Flush();
             }
             self.trim();
-        } else if (self.swapchain_shrunk || self.rtv.is_none() || self.back_buffer.is_none())
+        } else if (self.swapchain_shrunk
+            || self.swapchain_needs_resize
+            || self.rtv.is_none()
+            || self.back_buffer.is_none())
             && self.width > 0
             && self.height > 0
         {
@@ -1613,6 +1651,9 @@ impl D3d11Renderer {
         }
 
         // SAFETY: SRV, RTV, and back_buffer are all unbound and dropped before SwapChain ResizeBuffers.
+        // Mark `swapchain_needs_resize` before attempting `ResizeBuffers` so any transient failure
+        // forces `render()` to retry `resize()` rather than binding a stale-sized backbuffer.
+        self.swapchain_needs_resize = true;
         unsafe {
             self.context.PSSetShaderResources(0, Some(&[None, None]));
             self.context.OMSetRenderTargets(None, None);
@@ -1621,40 +1662,64 @@ impl D3d11Renderer {
             self.glass_pyramid = None;
             self.kawarp_rt = None;
             self.context.Flush();
-            self.swap_chain.ResizeBuffers(
-                SWAPCHAIN_BUFFER_COUNT,
-                width,
-                height,
-                DXGI_FORMAT_UNKNOWN,
-                DXGI_SWAP_CHAIN_FLAG(0),
-            )?;
-            let (bb, rtv) = create_rtv(&self.device, &self.swap_chain)?;
+            self.swap_chain
+                .ResizeBuffers(
+                    SWAPCHAIN_BUFFER_COUNT,
+                    width,
+                    height,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )
+                .map_err(|e| classify_d3d11_error(&self.device, e))?;
+            let (bb, rtv) = create_rtv(&self.device, &self.swap_chain)
+                .map_err(|e| classify_err(&self.device, e))?;
             self.back_buffer = Some(bb);
             self.rtv = Some(rtv);
             self.swapchain_shrunk = false;
+            self.swapchain_needs_resize = false;
         }
         Ok(())
+    }
+
+    fn free_textures(&mut self, ids: &[egui::TextureId]) {
+        for id in ids {
+            self.textures.remove(id);
+            self.mutable_texture_ids.remove(id);
+        }
     }
 
     pub fn apply_textures_delta(
         &mut self,
         textures_delta: &egui::TexturesDelta,
     ) -> Result<(), D3d11Error> {
-        if !textures_delta.set.is_empty() {
-            for (id, delta) in &textures_delta.set {
-                self.upload_texture(*id, delta)?;
+        let upload_res: Result<(), D3d11Error> = (|| {
+            if !textures_delta.set.is_empty() {
+                for (id, delta) in &textures_delta.set {
+                    self.upload_texture(*id, delta)
+                        .map_err(|e| classify_err(&self.device, e))?;
+                }
+                self.scratch_rgba.clear();
+                self.scratch_rgba.shrink_to(64 * 1024);
             }
-            self.scratch_rgba.clear();
-            self.scratch_rgba.shrink_to(64 * 1024);
-        }
-        for id in &textures_delta.free {
-            self.textures.remove(id);
-            self.mutable_texture_ids.remove(id);
-        }
-        Ok(())
+            Ok(())
+        })();
+        self.free_textures(&textures_delta.free);
+        upload_res
     }
 
     pub fn render(
+        &mut self,
+        clear_rgba: [f32; 4],
+        pixels_per_point: f32,
+        primitives: &[egui::ClippedPrimitive],
+        textures_delta: &egui::TexturesDelta,
+    ) -> Result<(), D3d11Error> {
+        let res = self.render_inner(clear_rgba, pixels_per_point, primitives, textures_delta);
+        self.free_textures(&textures_delta.free);
+        res
+    }
+
+    fn render_inner(
         &mut self,
         clear_rgba: [f32; 4],
         pixels_per_point: f32,
@@ -1672,7 +1737,8 @@ impl D3d11Renderer {
         let tex_uploads = textures_delta.set.len() as u64;
         if !textures_delta.set.is_empty() {
             for (id, delta) in &textures_delta.set {
-                self.upload_texture(*id, delta)?;
+                self.upload_texture(*id, delta)
+                    .map_err(|e| classify_err(&self.device, e))?;
             }
             self.scratch_rgba.clear();
             self.scratch_rgba.shrink_to(64 * 1024);
@@ -1680,20 +1746,17 @@ impl D3d11Renderer {
 
         if self.width == 0 || self.height == 0 {
             self.last_frame_had_kawarp = false;
-            for id in &textures_delta.free {
-                self.textures.remove(id);
-                self.mutable_texture_ids.remove(id);
-            }
             return Ok(());
         }
 
-        if self.swapchain_shrunk {
+        if self.swapchain_shrunk || self.swapchain_needs_resize {
             self.resize(self.width, self.height)?;
         }
         if self.rtv.is_none() || self.back_buffer.is_none() {
             // SAFETY: Device and swap chain are live; recreates RTV if previously cleared.
             unsafe {
-                let (bb, rtv) = create_rtv(&self.device, &self.swap_chain)?;
+                let (bb, rtv) = create_rtv(&self.device, &self.swap_chain)
+                    .map_err(|e| classify_err(&self.device, e))?;
                 self.back_buffer = Some(bb);
                 self.rtv = Some(rtv);
             }
@@ -2098,13 +2161,16 @@ impl D3d11Renderer {
             {
                 profiler.end_frame(&self.context, s_idx, render_res.is_ok());
             }
-            render_res?;
+            render_res.map_err(|e| classify_err(&self.device, e))?;
 
             let present_start = prof_cpu_start.map(|_| Instant::now());
             let present_hr = self.swap_chain.Present(1, DXGI_PRESENT(0));
             let present_end = prof_cpu_start.map(|_| Instant::now());
+            if is_device_lost_hr(present_hr) {
+                return Err(D3d11Error::DeviceLost(present_hr));
+            }
             if present_hr.is_err() && present_hr != DXGI_STATUS_OCCLUDED {
-                present_hr.ok()?;
+                return Err(classify_d3d11_error(&self.device, present_hr.into()));
             }
 
             if let (Some(cpu_start), Some(p_start), Some(p_end), Some(ref mut profiler)) = (
@@ -2130,10 +2196,6 @@ impl D3d11Renderer {
             }
         }
 
-        for id in &textures_delta.free {
-            self.textures.remove(id);
-            self.mutable_texture_ids.remove(id);
-        }
         if !glass_sigs.is_empty() {
             if let Some(ref mut pyr) = self.glass_pyramid {
                 if glass_overlap {
@@ -4831,5 +4893,15 @@ mod tests {
             &resized,
             t0 + Duration::from_millis(1),
         ));
+    }
+
+    #[test]
+    fn device_lost_hr_classification_matches_removed_and_reset() {
+        assert!(is_device_lost_hr(DXGI_ERROR_DEVICE_REMOVED));
+        assert!(is_device_lost_hr(DXGI_ERROR_DEVICE_RESET));
+        assert!(!is_device_lost_hr(DXGI_STATUS_OCCLUDED));
+        assert!(!is_device_lost_hr(S_OK));
+        assert!(D3d11Error::DeviceLost(DXGI_ERROR_DEVICE_REMOVED).is_device_lost());
+        assert!(!D3d11Error::EmptySwapChain.is_device_lost());
     }
 }

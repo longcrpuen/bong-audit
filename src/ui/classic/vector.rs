@@ -985,6 +985,18 @@ pub fn active_preset(ctx: &egui::Context) -> PresetId {
         .unwrap_or_default()
 }
 
+/// Drops the SVG icon atlas GPU handle after D3D11 device loss so icons re-upload on the next frame.
+pub fn reset_icon_atlas(ctx: &egui::Context) {
+    let atlas_id = Id::new("bong_svg_icon_atlas");
+    if let Some(holder) =
+        ctx.data(|d| d.get_temp::<Arc<std::sync::Mutex<IconAtlas>>>(atlas_id))
+    {
+        let mut atlas = holder.lock().unwrap_or_else(|e| e.into_inner());
+        atlas.handle = None;
+        atlas.needs_full_upload = true;
+    }
+}
+
 fn physical_icon_px(size: f32, ppp: f32) -> u32 {
     (size * ppp).round().clamp(1.0, 128.0) as u32
 }

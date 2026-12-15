@@ -2447,9 +2447,9 @@ pub fn np_backdrop_rect(panel_rect: Rect, player_bar_h: f32) -> Rect {
 }
 
 pub fn now_playing_wash_mesh(rect: Rect, accent: Color32) -> Mesh {
-    let top_l = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 102);
-    let top_r = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 46);
-    let bot_l = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 20);
+    let top_l = unorm_tint(accent, 102.0 / 255.0);
+    let top_r = unorm_tint(accent, 46.0 / 255.0);
+    let bot_l = unorm_tint(accent, 20.0 / 255.0);
     let mut mesh = Mesh::default();
     mesh.colored_vertex(rect.left_top(), top_l);
     mesh.colored_vertex(rect.right_top(), top_r);

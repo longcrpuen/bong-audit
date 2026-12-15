@@ -306,6 +306,15 @@ impl CoverBackdrop {
         }
     }
 
+    /// Drops cached GPU textures after D3D11 device loss so the next frame re-uploads them.
+    pub fn clear_gpu_textures(&mut self) {
+        self.tex_slots = [None, None];
+        self.tex_key = None;
+        self.cur_visual = None;
+        self.prev_layer = None;
+        self.started_at = None;
+    }
+
     /// Synchronizes Light/Dark mode; flipping mode snaps immediately without crossfade.
     pub fn set_light(&mut self, is_light: bool) {
         self.pending_light = Some(is_light);

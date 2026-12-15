@@ -68,7 +68,9 @@ pub fn mix_rgb(a: Color32, b: Color32, t: f32) -> Color32 {
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let inv = 1.0 - t;
-    Color32::from_rgba_unmultiplied(
+    // Inputs are already UNORM-premultiplied `Color32`s; interpolate directly in premultiplied
+    // space without calling `from_rgba_unmultiplied` (which would double-premultiply and gamma-lift).
+    Color32::from_rgba_premultiplied(
         (f32::from(a.r()) * inv + f32::from(b.r()) * t).round() as u8,
         (f32::from(a.g()) * inv + f32::from(b.g()) * t).round() as u8,
         (f32::from(a.b()) * inv + f32::from(b.b()) * t).round() as u8,
@@ -207,6 +209,15 @@ mod tests {
         );
         assert_eq!(unorm_ink(false, 0.06), unorm_white(0.06));
         assert_eq!(unorm_ink(true, 0.06), unorm_black(0.06));
+    }
+
+    #[test]
+    fn lerp_color_preserves_unorm_premultiplied_translucent_endpoints() {
+        let a = unorm_white(0.5);
+        assert_eq!(lerp_color(a, Color32::WHITE, 0.0), a);
+        assert_eq!(lerp_color(a, Color32::WHITE, 1.0), Color32::WHITE);
+        let mid = lerp_color(unorm_white(0.0), Color32::WHITE, 0.1);
+        assert_eq!(mid.to_array(), [26, 26, 26, 26]);
     }
 
     #[test]

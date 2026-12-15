@@ -408,6 +408,13 @@ pub fn install_fonts(ctx: &egui::Context, family: UiFontFamily, all_bold: bool) 
     true
 }
 
+/// Clears the installed-font generation key so the next `install_fonts` forces `egui` to
+/// re-emit its full font atlas texture (used after D3D11 device-lost recovery).
+pub fn reset_font_cache(ctx: &egui::Context) {
+    let cache_id = egui::Id::new("bong_installed_font_family");
+    ctx.data_mut(|d| d.remove_temp::<(UiFontFamily, bool)>(cache_id));
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn configure_vietnamese_fonts(ctx: &egui::Context) {
     install_fonts(ctx, UiFontFamily::Inter, false);

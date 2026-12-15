@@ -444,6 +444,14 @@ impl BongApp {
         self.shell.apply_initial(ctx);
     }
 
+    /// Drops all GPU-backed texture handles and forces font atlas re-upload after D3D11 device loss.
+    pub fn on_gpu_device_reset(&mut self, ctx: &egui::Context) {
+        self.artwork.clear_gpu_textures();
+        self.wallpaper_backdrop.clear();
+        self.shell.classic_mut().clear_gpu_textures(ctx);
+        self.apply_initial_ui(ctx);
+    }
+
     pub fn clear_rgba(&self) -> [f32; 4] {
         self.shell.clear_rgba()
     }
