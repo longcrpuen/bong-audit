@@ -13,9 +13,10 @@ use crate::ui::classic::pages::render_playlist_card;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
     HOME_GRID_COL_GAP, SHELF_HEADING_GAP, SQUARE_CARD_ART, SQUARE_CARD_GAP, TRACK_ROW_GAP,
-    SmoothShelf, apply_track_row_outcome, empty_box, render_compact_track_tile,
-    render_shelf_header, render_skeleton_square_card_shelf, render_skeleton_track_grid,
-    render_square_track_card_ex, show_vertical_scroll, square_card_size,
+    SmoothShelf, apply_download_menu_action, apply_track_row_outcome, empty_box,
+    frame_download_status, render_compact_track_tile, render_shelf_header,
+    render_skeleton_square_card_shelf, render_skeleton_track_grid,
+    render_square_track_card_with_download, show_vertical_scroll, square_card_size,
 };
 use crate::ui::color::unorm_ink;
 use crate::ui::row_drag::{self, RowDrag};
@@ -172,7 +173,8 @@ pub fn render_home_view_with_drag(
                                                 );
                                             }
                                         }
-                                        let card_out = render_square_track_card_ex(
+                                        let dl_status = frame_download_status(ui.ctx(), entry.track_id);
+                                        let card_out = render_square_track_card_with_download(
                                             ui,
                                             theme,
                                             artwork,
@@ -183,6 +185,7 @@ pub fn render_home_view_with_drag(
                                             active_id == Some(entry.track_id),
                                             state.is_playing,
                                             true,
+                                            dl_status,
                                         );
                                         ui.set_opacity(prev_op);
                                         if card_out.play_next_clicked {
@@ -193,6 +196,14 @@ pub fn render_home_view_with_drag(
                                         }
                                         if card_out.copy_url_clicked {
                                             actions.copy_url = Some(entry.permalink_url.clone());
+                                        }
+                                        if let Some(dl_act) = card_out.download_action {
+                                            let entry_track = (*entry).to_track();
+                                            apply_download_menu_action(
+                                                Some(dl_act),
+                                                &entry_track,
+                                                &mut actions,
+                                            );
                                         }
                                         if card_out.artist_clicked {
                                             actions.open_artist_by_name = Some((
@@ -468,7 +479,8 @@ pub fn render_home_view_with_drag(
                                                 );
                                             }
                                         }
-                                        let card_out = render_square_track_card_ex(
+                                        let dl_status = frame_download_status(ui.ctx(), track.id);
+                                        let card_out = render_square_track_card_with_download(
                                             ui,
                                             theme,
                                             artwork,
@@ -479,6 +491,7 @@ pub fn render_home_view_with_drag(
                                             active_id == Some(track.id),
                                             state.is_playing,
                                             true,
+                                            dl_status,
                                         );
                                         ui.set_opacity(prev_op);
                                         if card_out.play_next_clicked {
@@ -490,6 +503,11 @@ pub fn render_home_view_with_drag(
                                         if card_out.copy_url_clicked {
                                             actions.copy_url = Some(track.permalink_url.clone());
                                         }
+                                        apply_download_menu_action(
+                                            card_out.download_action,
+                                            track,
+                                            &mut actions,
+                                        );
                                         if card_out.artist_clicked {
                                             actions.open_artist_by_name = Some((
                                                 track.artist.clone(),

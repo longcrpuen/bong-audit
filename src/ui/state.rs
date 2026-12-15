@@ -1,11 +1,14 @@
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bong::downloads::DownloadEvent;
 #[cfg(test)]
 use bong::models::ExploreVibe;
 use bong::models::{
-    ArtistSummary, ChartKind, CrossfadeStyle, EXPLORE_GENRES, EXPLORE_VIBES, ExploreGenre,
-    MixedSelection, PlayHistoryEntry, PlaylistSummary, Track, UnifiedSearchResults,
+    ArtistSummary, ChartKind, CrossfadeStyle, DownloadedTrack, EXPLORE_GENRES, EXPLORE_VIBES,
+    ExploreGenre, MixedSelection, PlayHistoryEntry, PlaylistSummary, Track, UnifiedSearchResults,
 };
 use winit::window::ResizeDirection;
 
@@ -42,6 +45,132 @@ impl NavDestination {
 pub enum LibrarySubTab {
     History,
     Liked,
+    Downloads,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum TrackDownloadStatus {
+    #[default]
+    NotDownloaded,
+    Queued,
+    Downloading {
+        progress: f32,
+    },
+    Downloaded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadMenuAction {
+    Download,
+    Cancel,
+    Remove,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveDownloadInfo {
+    pub track: Track,
+    pub bytes_downloaded: u64,
+    pub total_bytes: Option<u64>,
+    pub progress: f32,
+    pub started: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DownloadsUiState {
+    pub items: Vec<DownloadedTrack>,
+    pub active: Vec<ActiveDownloadInfo>,
+    pub status_map: Arc<HashMap<u64, TrackDownloadStatus>>,
+    pub total_bytes: u64,
+    pub downloads_dir: PathBuf,
+    pub filter_query: String,
+    pub confirm_clear_all: bool,
+}
+
+impl DownloadsUiState {
+    pub fn set_items(&mut self, items: Vec<DownloadedTrack>) {
+        self.items = items;
+        self.rebuild_status_map();
+    }
+
+    pub fn rebuild_status_map(&mut self) {
+        let mut map = HashMap::with_capacity(self.items.len() + self.active.len());
+        let mut total = 0u64;
+        for item in &self.items {
+            total = total.saturating_add(item.file_bytes);
+            map.insert(item.track_id, TrackDownloadStatus::Downloaded);
+        }
+        for job in &self.active {
+            let st = if job.started {
+                TrackDownloadStatus::Downloading {
+                    progress: job.progress,
+                }
+            } else {
+                TrackDownloadStatus::Queued
+            };
+            map.insert(job.track.id, st);
+        }
+        self.total_bytes = total;
+        self.status_map = Arc::new(map);
+    }
+
+    pub fn status_of(&self, track_id: u64) -> TrackDownloadStatus {
+        self.status_map
+            .get(&track_id)
+            .copied()
+            .unwrap_or(TrackDownloadStatus::NotDownloaded)
+    }
+
+    pub fn apply_event(&mut self, ev: &DownloadEvent) {
+        match ev {
+            DownloadEvent::Queued { track } => {
+                if !self.active.iter().any(|j| j.track.id == track.id) {
+                    self.active.push(ActiveDownloadInfo {
+                        track: track.clone(),
+                        bytes_downloaded: 0,
+                        total_bytes: None,
+                        progress: 0.0,
+                        started: false,
+                    });
+                    self.rebuild_status_map();
+                }
+            }
+            DownloadEvent::Progress {
+                track_id,
+                bytes_downloaded,
+                total_bytes,
+                progress,
+            } => {
+                if let Some(job) = self.active.iter_mut().find(|j| j.track.id == *track_id) {
+                    job.bytes_downloaded = *bytes_downloaded;
+                    job.total_bytes = *total_bytes;
+                    job.progress = progress.clamp(0.0, 1.0);
+                    job.started = true;
+                    self.rebuild_status_map();
+                }
+            }
+            DownloadEvent::Completed { item } => {
+                self.active.retain(|j| j.track.id != item.track_id);
+                self.items.retain(|i| i.track_id != item.track_id);
+                self.items.insert(0, item.clone());
+                self.rebuild_status_map();
+            }
+            DownloadEvent::Failed { track_id, .. } | DownloadEvent::Cancelled { track_id } => {
+                self.active.retain(|j| j.track.id != *track_id);
+                self.rebuild_status_map();
+            }
+            DownloadEvent::Removed { track_id } => {
+                self.active.retain(|j| j.track.id != *track_id);
+                self.items.retain(|i| i.track_id != *track_id);
+                self.rebuild_status_map();
+            }
+            DownloadEvent::ClearedAll { .. } => {
+                self.active.clear();
+                self.items.clear();
+                self.confirm_clear_all = false;
+                self.rebuild_status_map();
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -488,6 +617,9 @@ pub struct PlayerBarActions {
     pub open_external_url: Option<String>,
     pub toggle_queue_drawer: bool,
     pub toggle_now_playing: bool,
+    pub download_track: Option<Track>,
+    pub cancel_download: Option<u64>,
+    pub remove_download: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -574,6 +706,13 @@ pub struct ViewsActions {
     pub toggle_pause: bool,
     pub prev: bool,
     pub next: bool,
+    pub download_track: Option<Track>,
+    pub cancel_download: Option<u64>,
+    pub cancel_all_downloads: bool,
+    pub remove_download: Option<u64>,
+    pub download_playlist_tracks: Option<(String, Vec<Track>)>,
+    pub open_downloads_dir: bool,
+    pub clear_all_downloads: bool,
 }
 
 /// Formats a millisecond duration as `MM:SS` (`< 1h`) or `H:MM:SS` (`>= 1h`).

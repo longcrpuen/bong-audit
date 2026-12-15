@@ -21,14 +21,14 @@ use crate::ui::classic::preset::CardPlayStyle;
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT};
 use crate::ui::classic::widgets::{
     SQUARE_CARD_ARTIST_FONT_PX, SQUARE_CARD_GAP, SQUARE_CARD_TITLE_FONT_PX, SmoothShelf,
-    TRACK_ROW_GAP, apply_track_row_outcome, clickable_artist_label, concentric_outer,
-    current_bar_color, empty_box, format_compact_count, is_pointer_dragging,
-    paint_artwork_thumb_at, paint_avatar, paint_current_row_left_bar, paint_row_thumb_overlay,
-    render_error_banner, render_shelf_header, render_skeleton_track_rows,
-    render_skeleton_unified_search, render_track_context_menu_button,
-    render_track_rows_slice_draggable, row_hover_t, row_pill_fill_for_theme_with_look,
-    scaled_row_rect, show_vertical_scroll, square_card_metrics, square_card_size,
-    visible_rows_range,
+    TRACK_ROW_GAP, apply_download_menu_action, apply_track_row_outcome, clickable_artist_label,
+    concentric_outer, current_bar_color, empty_box, format_compact_count, frame_download_status,
+    is_pointer_dragging, paint_artwork_thumb_at, paint_avatar, paint_current_row_left_bar,
+    paint_download_status_badge, paint_row_thumb_overlay, render_error_banner, render_shelf_header,
+    render_skeleton_track_rows, render_skeleton_unified_search,
+    render_track_context_menu_button_with_download, render_track_rows_slice_draggable, row_hover_t,
+    row_pill_fill_for_theme_with_look, scaled_row_rect, show_vertical_scroll, square_card_metrics,
+    square_card_size, visible_rows_range,
 };
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink};
 use crate::ui::row_drag::{self, RowDrag};
@@ -699,14 +699,17 @@ fn render_top_result_section(
                     secondary_interacted = true;
                 }
 
-                let (pn, enq, copy, _, menu_interacted) = render_track_context_menu_button(
-                    ui,
-                    theme,
-                    Id::new(("search_top_menu", top.id)),
-                    true,
-                    vec2(30.0, 30.0),
-                    18.0,
-                );
+                let dl_status = frame_download_status(ui.ctx(), top.id);
+                let (pn, enq, copy, _, menu_interacted, dl_act) =
+                    render_track_context_menu_button_with_download(
+                        ui,
+                        theme,
+                        Id::new(("search_top_menu", top.id)),
+                        true,
+                        vec2(30.0, 30.0),
+                        18.0,
+                        dl_status,
+                    );
                 if pn {
                     actions.play_next = Some(top.clone());
                 }
@@ -716,6 +719,7 @@ fn render_top_result_section(
                 if copy {
                     actions.copy_url = Some(top.permalink_url.clone());
                 }
+                apply_download_menu_action(dl_act, top, actions);
                 if menu_interacted {
                     secondary_interacted = true;
                 }
@@ -928,6 +932,7 @@ fn render_search_tracks_with_plays(
                 }
             }
 
+            let dl_status = frame_download_status(ui.ctx(), track.id);
             let mut outcome = crate::ui::classic::widgets::TrackRowOutcome::default();
             {
                 let mut child = ui.new_child(
@@ -937,17 +942,20 @@ fn render_search_tracks_with_plays(
                 );
                 let ui = &mut child;
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let (pn, enq, copy, _, menu_int) = render_track_context_menu_button(
-                    ui,
-                    theme,
-                    menu_id,
-                    pointer_in,
-                    vec2(28.0, 28.0),
-                    18.0,
-                );
+                let (pn, enq, copy, _, menu_int, dl_act) =
+                    render_track_context_menu_button_with_download(
+                        ui,
+                        theme,
+                        menu_id,
+                        pointer_in,
+                        vec2(28.0, 28.0),
+                        18.0,
+                        dl_status,
+                    );
                 outcome.play_next_clicked = pn;
                 outcome.enqueue_clicked = enq;
                 outcome.copy_url_clicked = copy;
+                outcome.download_action = dl_act;
                 if menu_int {
                     secondary_interacted = true;
                 }
@@ -980,6 +988,7 @@ fn render_search_tracks_with_plays(
                     )
                     .selectable(false),
                 );
+                paint_download_status_badge(ui, dl_status, theme);
                 if let Some(pc) = plays.filter(|_| row_w >= 460.0) {
                     ui.add(
                         egui::Label::new(

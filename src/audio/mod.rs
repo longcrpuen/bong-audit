@@ -19,9 +19,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::audio::decoder::{
-    PREFETCH_COMPRESSED_BUFFER_BYTES, TrackStreamSession, prefetch_hls_seek_target,
-    start_track_decoder_with_options,
+    DecodedVoiceStream, PREFETCH_COMPRESSED_BUFFER_BYTES, TrackStreamSession,
+    prefetch_hls_seek_target, spawn_local_file_decoder_verified, start_track_decoder_with_options,
 };
+use crate::downloads::DownloadIndex;
 use crate::audio::mixer::{
     AUTO_DJ_MAX_ALIGN_DELAY_MS, DspParams, INSTANT_FADE_MS, MAX_LEADING_SILENCE_TRIM_MS,
     MICRO_RAMP_MS, MixerCmd, MixerTelemetry, MixerTelemetrySnapshot, MultiVoiceMixer,
@@ -644,6 +645,7 @@ impl EngineMutableState {
 }
 
 type UiWakeupCallback = Arc<dyn Fn() + Send + Sync>;
+type StaleDownloadCallback = Arc<dyn Fn(u64) + Send + Sync>;
 
 struct EngineInner {
     sc: ScClient,
@@ -668,6 +670,8 @@ struct EngineInner {
     monitor_parked: Arc<AtomicBool>,
     host_tx: Mutex<Option<mpsc::Sender<AudioHostCmd>>>,
     ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>>,
+    download_index: Mutex<Option<Arc<DownloadIndex>>>,
+    on_stale_download: Mutex<Option<StaleDownloadCallback>>,
 }
 
 impl EngineInner {
@@ -933,6 +937,8 @@ impl AudioEngine {
             monitor_parked: Arc::new(AtomicBool::new(false)),
             host_tx: Mutex::new(host_tx),
             ui_wakeup,
+            download_index: Mutex::new(None),
+            on_stale_download: Mutex::new(None),
         });
 
         let db_worker_inner = Arc::downgrade(&inner);
@@ -1001,6 +1007,23 @@ impl AudioEngine {
     pub fn clear_ui_wakeup(&self) {
         if let Ok(mut guard) = self.inner.ui_wakeup.lock() {
             *guard = None;
+        }
+        if let Ok(mut guard) = self.inner.on_stale_download.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Attaches the O(1) offline `DownloadIndex` and optional stale-file reconciliation callback.
+    pub fn set_download_index(
+        &self,
+        index: Arc<DownloadIndex>,
+        on_stale: Option<StaleDownloadCallback>,
+    ) {
+        if let Ok(mut guard) = self.inner.download_index.lock() {
+            *guard = Some(index);
+        }
+        if let Ok(mut guard) = self.inner.on_stale_download.lock() {
+            *guard = on_stale;
         }
     }
 
@@ -2134,9 +2157,8 @@ impl AudioEngine {
             None
         };
         let filling_guard = FillingGuard::acquire(&self.inner.active_filling_count);
-        let (session, decoded) = match start_track_decoder_with_options(
-            self.inner.sc.clone(),
-            &self.inner.rt,
+        let (session, decoded) = match try_start_local_or_network_decoder(
+            &self.inner,
             &track,
             new_gen,
             seek_ms,
@@ -2144,6 +2166,7 @@ impl AudioEngine {
             cached_session,
             crate::audio::decoder::MAX_COMPRESSED_BUFFER_BYTES,
             is_seek,
+            false,
             None,
             cancel.clone(),
         )
@@ -2983,9 +3006,8 @@ fn maybe_schedule_prefetch(inner: &Arc<EngineInner>) {
             None
         };
         let target_rate = inner_bg.current_sample_rate();
-        let verified = start_track_decoder_with_options(
-            inner_bg.sc.clone(),
-            &inner_bg.rt,
+        let verified = try_start_local_or_network_decoder(
+            &inner_bg,
             &track,
             0,
             0,
@@ -2993,6 +3015,7 @@ fn maybe_schedule_prefetch(inner: &Arc<EngineInner>) {
             None,
             PREFETCH_COMPRESSED_BUFFER_BYTES,
             false,
+            true,
             prefetch_yield,
             cancel.clone(),
         )
@@ -3065,6 +3088,109 @@ fn maybe_schedule_prefetch(inner: &Arc<EngineInner>) {
             }
         }
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_start_local_or_network_decoder(
+    inner: &EngineInner,
+    track: &Track,
+    generation_id: u64,
+    seek_ms: u64,
+    dst_sample_rate: u32,
+    preferred_session: Option<Arc<TrackStreamSession>>,
+    compressed_buffer_bytes: usize,
+    is_seek: bool,
+    is_prefetch: bool,
+    yield_while: Option<Arc<AtomicUsize>>,
+    cancel: CancellationToken,
+) -> Result<(Arc<TrackStreamSession>, DecodedVoiceStream), String> {
+    let index_opt = inner.download_index.lock().ok().and_then(|g| g.clone());
+    let mut fallback_track_owned: Option<Track> = None;
+    let mut fell_back_from_local = false;
+
+    if let Some(ref index) = index_opt {
+        if let Some(entry) = index.get(track.id) {
+            match spawn_local_file_decoder_verified(
+                &inner.rt,
+                entry.audio_path.clone(),
+                entry.mime.clone(),
+                seek_ms,
+                dst_sample_rate,
+                is_seek,
+                is_prefetch,
+                cancel.clone(),
+            )
+            .await
+            {
+                Ok(decoded) => {
+                    info!(
+                        track_id = track.id,
+                        path = %entry.audio_path.display(),
+                        seek_ms,
+                        sample_rate = decoded.probed_sample_rate,
+                        "starting playback (source=local_file)"
+                    );
+                    let session = Arc::new(TrackStreamSession::new_local(
+                        track.id,
+                        entry.mime,
+                        entry.preset,
+                    ));
+                    return Ok((session, decoded));
+                }
+                Err(err) => {
+                    if cancel.is_cancelled() {
+                        return Err("cancelled".to_string());
+                    }
+                    warn!(
+                        track_id = track.id,
+                        path = %entry.audio_path.display(),
+                        error = %err,
+                        "local offline audio missing or unreadable; reconciling stale download and falling back to network"
+                    );
+                    fell_back_from_local = true;
+                    index.remove(track.id);
+                    let stale_cb = inner
+                        .on_stale_download
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone());
+                    if let Some(cb) = stale_cb {
+                        cb(track.id);
+                    }
+                    if track.transcodings.is_empty() {
+                        if let Ok(mut fetched) = inner.sc.fetch_tracks_by_ids(&[track.id], &cancel).await {
+                            if let Some(hydrated) = fetched.pop() {
+                                if !hydrated.transcodings.is_empty() {
+                                    fallback_track_owned = Some(hydrated);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let net_track = fallback_track_owned.as_ref().unwrap_or(track);
+    let effective_pref = if fell_back_from_local {
+        None
+    } else {
+        preferred_session.filter(|s| !s.stream_info.url.is_empty())
+    };
+    start_track_decoder_with_options(
+        inner.sc.clone(),
+        &inner.rt,
+        net_track,
+        generation_id,
+        seek_ms,
+        dst_sample_rate,
+        effective_pref,
+        compressed_buffer_bytes,
+        is_seek,
+        yield_while,
+        cancel,
+    )
+    .await
 }
 
 /// Immediately promotes armed Deck B (`prefetched_next`) into active simultaneous dual-deck
@@ -7868,5 +7994,216 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn local_first_playback_uses_local_file_without_network_and_falls_back_when_deleted() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+
+        let dir = std::env::temp_dir().join(format!(
+            "bong_local_first_audio_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let local_wav_path = dir.join("777.wav");
+
+        // Build a valid 48 kHz stereo WAV (~250 ms = 12,000 frames).
+        let frames = 12_000usize;
+        let data_bytes = (frames * 4) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36u32 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&192_000u32.to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let s = if i % 64 < 32 { 6_000i16 } else { -6_000i16 };
+            wav.extend_from_slice(&s.to_le_bytes());
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(&local_wav_path, &wav).unwrap();
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://127.0.0.1:{}", addr.port());
+            let net_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let net_hits_srv = Arc::clone(&net_hits);
+            let wav_srv = wav.clone();
+            let srv_cancel = CancellationToken::new();
+            let srv_cancel_c = srv_cancel.clone();
+            let base_srv = base.clone();
+
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_c.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else { break };
+                    let hits = Arc::clone(&net_hits_srv);
+                    let wav_body = wav_srv.clone();
+                    let b = base_srv.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let Ok(n) = sock.read(&mut buf).await else { return };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        hits.fetch_add(1, Ordering::AcqRel);
+                        if path.starts_with("/resolve-stream") {
+                            let body = format!(r#"{{"url":"{b}/audio.wav"}}"#);
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else if path.starts_with("/audio.wav") {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                wav_body.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&wav_body).await;
+                        } else {
+                            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+                        }
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().unwrap();
+            db.set_cached_client_id("local-first-cid").unwrap();
+            let sc = ScClient::new_with_api_base(db.clone(), &base).unwrap();
+            let engine = AudioEngine::new_headless_for_test(
+                sc,
+                db,
+                tokio::runtime::Handle::current(),
+                48_000,
+            );
+
+            let dl_index = Arc::new(crate::downloads::DownloadIndex::new());
+            dl_index.insert(
+                777,
+                crate::downloads::LocalDownloadEntry {
+                    audio_path: local_wav_path.clone(),
+                    cover_path: None,
+                    mime: Some("audio/wav".to_string()),
+                    preset: None,
+                },
+            );
+            let stale_notified = Arc::new(AtomicBool::new(false));
+            let stale_flag = Arc::clone(&stale_notified);
+            engine.set_download_index(
+                Arc::clone(&dl_index),
+                Some(Arc::new(move |id| {
+                    if id == 777 {
+                        stale_flag.store(true, Ordering::Release);
+                    }
+                })),
+            );
+
+            let track = Track {
+                id: 777,
+                title: "Local First".to_string(),
+                artist: "Artist".to_string(),
+                duration_ms: 250,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: "https://soundcloud.com/a/777".to_string(),
+                transcodings: vec![crate::models::Transcoding {
+                    url: format!("{base}/resolve-stream"),
+                    protocol: crate::models::StreamProtocol::Progressive,
+                    mime_type: "audio/wav".to_string(),
+                    quality: "hq".to_string(),
+                    preset: None,
+                    snipped: false,
+                }],
+            };
+
+            // 1. Local file present -> plays purely from disk with ZERO network hits.
+            let cancel1 = CancellationToken::new();
+            let (sess1, decoded1) = try_start_local_or_network_decoder(
+                &engine.inner,
+                &track,
+                1,
+                50,
+                48_000,
+                None,
+                512 * 1024,
+                true,
+                false,
+                None,
+                cancel1,
+            )
+            .await
+            .expect("local file playback + seek should succeed");
+            assert_eq!(sess1.track_id, 777);
+            assert_eq!(decoded1.probed_sample_rate, 48_000);
+            assert_eq!(
+                net_hits.load(Ordering::Acquire),
+                0,
+                "local-first playback must make zero network requests"
+            );
+            drop(decoded1);
+
+            // 2. Delete local file -> invokes stale callback, clears index, falls back to network!
+            std::fs::remove_file(&local_wav_path).unwrap();
+            let cancel2 = CancellationToken::new();
+            let (_sess2, decoded2) = try_start_local_or_network_decoder(
+                &engine.inner,
+                &track,
+                2,
+                0,
+                48_000,
+                None,
+                512 * 1024,
+                false,
+                false,
+                None,
+                cancel2,
+            )
+            .await
+            .expect("deleted local file must fall back seamlessly to network stream");
+            assert!(
+                stale_notified.load(Ordering::Acquire),
+                "missing local file must invoke stale download callback"
+            );
+            assert!(
+                !dl_index.contains(777),
+                "missing local file must be evicted from DownloadIndex"
+            );
+            assert!(
+                net_hits.load(Ordering::Acquire) >= 1,
+                "fallback must fetch stream from network"
+            );
+            assert_eq!(decoded2.probed_sample_rate, 48_000);
+
+            srv_cancel.cancel();
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

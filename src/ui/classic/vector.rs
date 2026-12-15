@@ -49,6 +49,9 @@ pub enum IconKey {
     Reload,
     MusicNote,
     UserSilhouette,
+    Download,
+    CheckCircle,
+    Folder,
 }
 
 #[cfg(test)]
@@ -273,6 +276,21 @@ const ICON_USER_SILHOUETTE: [VectorIcon; 2] = [
     fill24("M 5.2 19.6 C 5.6 15.2 8.4 13.4 12 13.4 C 15.6 13.4 18.4 15.2 18.8 19.6 Z"),
 ];
 
+const ICON_DOWNLOAD: [VectorIcon; 2] = [
+    stroke24("M 12 4 L 12 15 M 7.5 10.5 L 12 15 L 16.5 10.5", 2.0),
+    stroke24("M 4.5 16.5 L 4.5 19.2 Q 4.5 20 5.3 20 L 18.7 20 Q 19.5 20 19.5 19.2 L 19.5 16.5", 2.0),
+];
+
+const ICON_CHECK_CIRCLE: [VectorIcon; 2] = [
+    stroke24("M 12 3 A 9 9 0 1 1 12 21 A 9 9 0 1 1 12 3 Z", 1.9),
+    stroke24("M 8.2 12.2 L 10.9 14.9 L 15.9 9.5", 2.0),
+];
+
+const ICON_FOLDER: [VectorIcon; 1] = [stroke24(
+    "M 3.5 6.5 Q 3.5 5 5 5 L 9.5 5 L 11.5 7.5 L 19 7.5 Q 20.5 7.5 20.5 9 L 20.5 18 Q 20.5 19.5 19 19.5 L 5 19.5 Q 3.5 19.5 3.5 18 Z",
+    1.9,
+)];
+
 fn fallback_layers(key: IconKey) -> &'static [VectorIcon] {
     match key {
         IconKey::Gear => &ICON_GEAR,
@@ -311,6 +329,9 @@ fn fallback_layers(key: IconKey) -> &'static [VectorIcon] {
         IconKey::Reload => &ICON_RELOAD,
         IconKey::MusicNote => &ICON_MUSIC_NOTE,
         IconKey::UserSilhouette => &ICON_USER_SILHOUETTE,
+        IconKey::Download => &ICON_DOWNLOAD,
+        IconKey::CheckCircle => &ICON_CHECK_CIRCLE,
+        IconKey::Folder => &ICON_FOLDER,
     }
 }
 

@@ -126,6 +126,7 @@ pub struct ArtworkCache {
     fetch_gen: Arc<AtomicU64>,
     in_flight: HashSet<String>,
     failed: HashSet<String>,
+    local_covers: HashMap<String, PathBuf>,
     disk_dir: Option<PathBuf>,
     semaphore: Arc<Semaphore>,
     http: reqwest::Client,
@@ -180,6 +181,7 @@ impl ArtworkCache {
             fetch_gen: Arc::new(AtomicU64::new(0)),
             in_flight: HashSet::new(),
             failed: HashSet::new(),
+            local_covers: HashMap::new(),
             disk_dir,
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES)),
             http,
@@ -219,6 +221,50 @@ impl ArtworkCache {
         self.fetch_gen.load(Ordering::Acquire)
     }
 
+    /// Registers a locally downloaded cover path for `artwork_url` (and its normalized
+    /// `-t300x300` variant / `file://` key) so offline covers load directly from disk before HTTP.
+    pub fn register_local_cover(&mut self, artwork_url: Option<&str>, cover_path: &Path) {
+        let path_buf = cover_path.to_path_buf();
+        let file_key = format!("file://{}", cover_path.display());
+        self.failed.remove(&file_key);
+        self.local_covers.insert(file_key, path_buf.clone());
+        if let Some(raw) = artwork_url.map(str::trim).filter(|s| !s.is_empty()) {
+            self.failed.remove(raw);
+            self.local_covers.insert(raw.to_string(), path_buf.clone());
+            let pref = preferred_artwork_url(raw);
+            self.failed.remove(&pref);
+            self.local_covers.insert(pref, path_buf);
+        }
+    }
+
+    /// Unregisters local cover overrides for a deleted download.
+    pub fn unregister_local_cover(&mut self, artwork_url: Option<&str>, cover_path: Option<&Path>) {
+        if let Some(path) = cover_path {
+            let file_key = format!("file://{}", path.display());
+            self.local_covers.remove(&file_key);
+            self.local_covers.retain(|_, v| v != path);
+        }
+        if let Some(raw) = artwork_url.map(str::trim).filter(|s| !s.is_empty()) {
+            self.local_covers.remove(raw);
+            self.local_covers.remove(&preferred_artwork_url(raw));
+        }
+    }
+
+    pub fn clear_local_covers(&mut self) {
+        self.local_covers.clear();
+    }
+
+    fn resolve_local_cover_path(&self, url: &str) -> Option<PathBuf> {
+        if let Some(path) = self.local_covers.get(url) {
+            return Some(path.clone());
+        }
+        url.strip_prefix("file://").map(PathBuf::from)
+    }
+
+    fn is_fetchable_url(&self, url: &str) -> bool {
+        is_http_url(url) || self.local_covers.contains_key(url) || url.starts_with("file://")
+    }
+
     /// Pins the currently playing/loading cover and active backdrop cover against eviction.
     /// If the active cover is already in the GPU cache without a `64x64` backdrop image, reloads
     /// the small image asynchronously from the disk thumbnail cache (or HTTP fallback).
@@ -254,7 +300,7 @@ impl ArtworkCache {
                 && !self.in_flight.contains(u)
                 && self.small_in_flight.as_deref() != Some(u)
                 && self.small_attempted.as_deref() != Some(u)
-                && is_http_url(u)
+                && self.is_fetchable_url(u)
             {
                 let url_owned = u.to_owned();
                 self.small_in_flight = Some(url_owned.clone());
@@ -268,6 +314,7 @@ impl ArtworkCache {
         let sem = self.semaphore.clone();
         let http = self.http.clone();
         let disk_dir = self.disk_dir.clone();
+        let local_cover = self.resolve_local_cover_path(&url);
         let tx = self.tx.clone();
         let repaint_ctx = ctx.clone();
         let fetch_gen = Arc::clone(&self.fetch_gen);
@@ -284,7 +331,8 @@ impl ArtworkCache {
             if fetch_gen.load(Ordering::Acquire) != gen_id {
                 return;
             }
-            let decoded = fetch_or_load_cached(&http, &url, disk_dir.as_deref()).await;
+            let decoded =
+                fetch_or_load_cached(&http, &url, disk_dir.as_deref(), local_cover).await;
             if fetch_gen.load(Ordering::Acquire) != gen_id {
                 return;
             }
@@ -542,7 +590,7 @@ impl ArtworkCache {
             return Some(id);
         }
 
-        if !is_http_url(trimmed)
+        if !self.is_fetchable_url(trimmed)
             || self.in_flight.contains(trimmed)
             || self.failed.contains(trimmed)
         {
@@ -790,7 +838,22 @@ async fn fetch_or_load_cached(
     http: &reqwest::Client,
     url: &str,
     disk_dir: Option<&Path>,
+    local_cover: Option<PathBuf>,
 ) -> Option<ColorImage> {
+    if let Some(path) = local_cover {
+        if let Some(decoded) =
+            tokio::task::spawn_blocking(move || read_and_decode_local_cover(&path))
+                .await
+                .ok()
+                .flatten()
+        {
+            return Some(decoded);
+        }
+    }
+    if !is_http_url(url) {
+        return None;
+    }
+
     let candidates = artwork_fetch_candidates(url);
     let cache_key = candidates.first().map(String::as_str).unwrap_or(url);
     if let Some(dir) = disk_dir {
@@ -819,6 +882,15 @@ async fn fetch_from_candidates(
         }
     }
     None
+}
+
+fn read_and_decode_local_cover(file: &Path) -> Option<ColorImage> {
+    let meta = std::fs::metadata(file).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(file).ok()?;
+    decode_square(&bytes)
 }
 
 fn read_and_decode_disk(file: &Path) -> Option<ColorImage> {
@@ -1413,5 +1485,73 @@ mod tests {
             2,
             "evicted unpinned covers must enqueue egui texture frees for D3D11 release"
         );
+    }
+
+    #[test]
+    fn offline_local_cover_resolves_from_disk_before_http() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let _guard = rt.enter();
+        let ctx = egui::Context::default();
+        let mut cache = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+
+        let dir = std::env::temp_dir().join(format!(
+            "bong_offline_cover_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cover_path = dir.join("12345.jpg");
+
+        // Write a valid 4x4 PNG/JPEG image to disk.
+        let mut img_buf = image::RgbImage::new(4, 4);
+        for p in img_buf.pixels_mut() {
+            *p = image::Rgb([240, 80, 40]);
+        }
+        img_buf
+            .save_with_format(&cover_path, image::ImageFormat::Jpeg)
+            .unwrap();
+
+        // Point to an unreachable/non-existent host URL, registered to the local cover file.
+        let remote_url = "https://127.0.0.1:1/unreachable-artworks-12345-large.jpg";
+        cache.register_local_cover(Some(remote_url), &cover_path);
+        assert!(cache.get_or_request(&ctx, remote_url).is_none());
+
+        rt.block_on(async {
+            for _ in 0..40 {
+                cache.poll(&ctx);
+                if cache.contains(remote_url) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        assert!(
+            cache.contains(remote_url),
+            "registered local cover must load purely from disk without HTTP"
+        );
+
+        let file_url = format!("file://{}", cover_path.display());
+        assert!(cache.get_or_request(&ctx, &file_url).is_none());
+        rt.block_on(async {
+            for _ in 0..40 {
+                cache.poll(&ctx);
+                if cache.contains(&file_url) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        assert!(
+            cache.contains(&file_url),
+            "file:// cover URL must decode from local disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

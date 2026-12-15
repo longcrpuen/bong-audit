@@ -16,10 +16,12 @@ use crate::ui::classic::preset::{
     BarLayout, ClassicPreset, PlayButtonStyle, ProgressPlacement, TimeAt, paint_frosted_glass,
 };
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT, ThemePreset, lerp_premul, np_chrome_t};
-use crate::ui::classic::widgets::paint_artwork_thumb;
+use crate::ui::classic::widgets::{download_menu_item, frame_download_status, paint_artwork_thumb};
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_tint, unorm_white};
 use crate::ui::seek_wheel::SeekWheel;
-use crate::ui::state::{MascotSlots, PlayerBarActions, SeekLatchState, format_duration_ms};
+use crate::ui::state::{
+    DownloadMenuAction, MascotSlots, PlayerBarActions, SeekLatchState, format_duration_ms,
+};
 use crate::ui::volume_wheel::VolumeWheel;
 
 pub const PLAYER_BAR_HEIGHT: f32 = 72.0;
@@ -1445,8 +1447,10 @@ fn render_track_info_zone(
         let menu_id = Id::new(BAR_MENU_MEMORY_KEY);
         let is_open_now = ui.ctx().data(|d| d.get_temp::<bool>(menu_id)).unwrap_or(false);
         if is_open_now {
+            let dl_status = frame_download_status(ui.ctx(), track.id);
+            let (dl_label, dl_action) = download_menu_item(dl_status);
             let menu_w = 198.0_f32;
-            let approx_h = 114.0_f32;
+            let approx_h = 148.0_f32;
             let screen = ui.ctx().screen_rect();
             let x = more_rect
                 .left()
@@ -1482,6 +1486,7 @@ fn render_track_info_zone(
                                 "Sao chép liên kết",
                                 "Mở nghệ sĩ",
                                 "Mở trên SoundCloud",
+                                dl_label,
                             ]
                             .iter()
                             .enumerate()
@@ -1507,12 +1512,17 @@ fn render_track_info_zone(
                                     );
                                 }
                                 let slide = theme.classic.menu_look.item_slide * mh;
+                                let fg = if idx == 3 && matches!(dl_action, DownloadMenuAction::Remove) {
+                                    theme.error
+                                } else {
+                                    theme.on_surface
+                                };
                                 ui.painter().text(
                                     pos2(item_rect.left() + 10.0 + slide, item_rect.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     *label,
                                     theme.medium(13.0),
-                                    theme.on_surface,
+                                    fg,
                                 );
                                 if item_resp.clicked() {
                                     match idx {
@@ -1523,10 +1533,21 @@ fn render_track_info_zone(
                                                 track.permalink_url.clone(),
                                             ));
                                         }
-                                        _ => {
+                                        2 => {
                                             actions.open_external_url =
                                                 Some(track.permalink_url.clone());
                                         }
+                                        _ => match dl_action {
+                                            DownloadMenuAction::Download => {
+                                                actions.download_track = Some(track.clone());
+                                            }
+                                            DownloadMenuAction::Cancel => {
+                                                actions.cancel_download = Some(track.id);
+                                            }
+                                            DownloadMenuAction::Remove => {
+                                                actions.remove_download = Some(track.id);
+                                            }
+                                        },
                                     }
                                     close_menu = true;
                                 }

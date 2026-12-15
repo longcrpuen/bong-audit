@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::models::{
-    CrossfadeStyle, LocalPlaylistSummary, MAX_CROSSFADE_MS, PlayHistoryEntry, RepeatMode, Track,
-    Transcoding,
+    CrossfadeStyle, DownloadedTrack, LocalPlaylistSummary, MAX_CROSSFADE_MS, PlayHistoryEntry,
+    RepeatMode, Track, Transcoding,
 };
 
 const DEFAULT_CROSSFADE_MS: u32 = 3500;
@@ -76,6 +76,24 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS downloads (
+    track_id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    artist_url TEXT,
+    artwork_url TEXT,
+    duration_ms INTEGER NOT NULL,
+    audio_path TEXT NOT NULL,
+    cover_path TEXT,
+    preset TEXT,
+    mime TEXT,
+    file_bytes INTEGER NOT NULL,
+    downloaded_at INTEGER NOT NULL,
+    playlist_id TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_downloads_downloaded_at ON downloads(downloaded_at DESC);
 "#;
 
 #[derive(Debug, thiserror::Error)]
@@ -702,6 +720,130 @@ impl Db {
             if enabled { "true" } else { "false" },
         )
     }
+
+    pub fn upsert_download(&self, item: &DownloadedTrack) -> Result<(), DbError> {
+        let downloaded_at = if item.downloaded_at > 0 {
+            item.downloaded_at
+        } else {
+            now_unix_secs()
+        };
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO downloads (
+                track_id, title, artist, artist_url, artwork_url, duration_ms,
+                audio_path, cover_path, preset, mime, file_bytes, downloaded_at, playlist_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            ON CONFLICT(track_id) DO UPDATE SET
+                title = excluded.title,
+                artist = excluded.artist,
+                artist_url = excluded.artist_url,
+                artwork_url = excluded.artwork_url,
+                duration_ms = excluded.duration_ms,
+                audio_path = excluded.audio_path,
+                cover_path = excluded.cover_path,
+                preset = excluded.preset,
+                mime = excluded.mime,
+                file_bytes = excluded.file_bytes,
+                downloaded_at = excluded.downloaded_at,
+                playlist_id = COALESCE(excluded.playlist_id, downloads.playlist_id)",
+            params![
+                item.track_id as i64,
+                item.title,
+                item.artist,
+                item.artist_url,
+                item.artwork_url,
+                item.duration_ms as i64,
+                item.audio_path,
+                item.cover_path,
+                item.preset,
+                item.mime,
+                item.file_bytes as i64,
+                downloaded_at,
+                item.playlist_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_download(&self, track_id: u64) -> Result<bool, DbError> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "DELETE FROM downloads WHERE track_id = ?1",
+            params![track_id as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn clear_all_downloads(&self) -> Result<usize, DbError> {
+        let conn = self.lock()?;
+        let changed = conn.execute("DELETE FROM downloads", [])?;
+        Ok(changed)
+    }
+
+    pub fn list_downloads(&self) -> Result<Vec<DownloadedTrack>, DbError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT track_id, title, artist, artist_url, artwork_url, duration_ms,
+                    audio_path, cover_path, preset, mime, file_bytes, downloaded_at, playlist_id
+             FROM downloads
+             ORDER BY downloaded_at DESC, track_id DESC",
+        )?;
+        let rows = stmt.query_map([], map_downloaded_track_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_download_by_track_id(
+        &self,
+        track_id: u64,
+    ) -> Result<Option<DownloadedTrack>, DbError> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                "SELECT track_id, title, artist, artist_url, artwork_url, duration_ms,
+                        audio_path, cover_path, preset, mime, file_bytes, downloaded_at, playlist_id
+                 FROM downloads
+                 WHERE track_id = ?1",
+                params![track_id as i64],
+                map_downloaded_track_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn total_downloads_bytes(&self) -> Result<u64, DbError> {
+        let conn = self.lock()?;
+        let total: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(file_bytes), 0) FROM downloads",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(total.max(0) as u64)
+    }
+}
+
+fn map_downloaded_track_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadedTrack> {
+    let track_id: i64 = row.get(0)?;
+    let duration_ms: i64 = row.get(5)?;
+    let file_bytes: i64 = row.get(10)?;
+    Ok(DownloadedTrack {
+        track_id: track_id.max(0) as u64,
+        title: row.get(1)?,
+        artist: row.get(2)?,
+        artist_url: row.get(3)?,
+        artwork_url: row.get(4)?,
+        duration_ms: duration_ms.max(0) as u64,
+        audio_path: row.get(6)?,
+        cover_path: row.get(7)?,
+        preset: row.get(8)?,
+        mime: row.get(9)?,
+        file_bytes: file_bytes.max(0) as u64,
+        downloaded_at: row.get(11)?,
+        playlist_id: row.get(12)?,
+    })
 }
 
 fn migrate_play_history(conn: &Connection) -> Result<(), DbError> {
@@ -1192,5 +1334,83 @@ mod tests {
         assert_eq!(entry.artwork_url, hydrated.artwork_url);
         assert_eq!(entry.waveform_url, hydrated.waveform_url);
         assert_eq!(entry.transcodings, hydrated.transcodings);
+    }
+
+    #[test]
+    fn downloads_crud_idempotent_migration_and_total_bytes() {
+        let db = Db::open_in_memory().unwrap();
+        // Idempotent schema re-run must preserve rows and succeed.
+        db.init_schema().unwrap();
+        assert_eq!(db.total_downloads_bytes().unwrap(), 0);
+        assert!(db.list_downloads().unwrap().is_empty());
+
+        let d1 = DownloadedTrack {
+            track_id: 1001,
+            title: "Track One".to_string(),
+            artist: "Artist One".to_string(),
+            artist_url: Some("https://soundcloud.com/a1".to_string()),
+            artwork_url: Some("https://i1.sndcdn.com/art-1001-t300x300.jpg".to_string()),
+            duration_ms: 195_000,
+            audio_path: "downloads/audio/1001.m4a".to_string(),
+            cover_path: Some("downloads/covers/1001.jpg".to_string()),
+            preset: Some("aac_160k".to_string()),
+            mime: Some("audio/mp4; codecs=\"mp4a.40.2\"".to_string()),
+            file_bytes: 3_500_000,
+            downloaded_at: 100,
+            playlist_id: Some("pl-1".to_string()),
+        };
+        let d2 = DownloadedTrack {
+            track_id: 1002,
+            title: "Track Two".to_string(),
+            artist: "Artist Two".to_string(),
+            artist_url: None,
+            artwork_url: None,
+            duration_ms: 210_000,
+            audio_path: "downloads/audio/1002.mp3".to_string(),
+            cover_path: None,
+            preset: Some("mp3_0_0".to_string()),
+            mime: Some("audio/mpeg".to_string()),
+            file_bytes: 4_500_000,
+            downloaded_at: 200,
+            playlist_id: None,
+        };
+
+        db.upsert_download(&d1).unwrap();
+        db.upsert_download(&d2).unwrap();
+        db.init_schema().unwrap();
+
+        assert_eq!(db.total_downloads_bytes().unwrap(), 8_000_000);
+        let listed = db.list_downloads().unwrap();
+        assert_eq!(listed, vec![d2.clone(), d1.clone()]);
+        assert_eq!(db.get_download_by_track_id(1001).unwrap(), Some(d1.clone()));
+        assert_eq!(db.get_download_by_track_id(9999).unwrap(), None);
+
+        // Upsert updates existing track while keeping newest-first order.
+        let mut d1_updated = d1.clone();
+        d1_updated.title = "Track One Remix".to_string();
+        d1_updated.file_bytes = 5_000_000;
+        d1_updated.downloaded_at = 300;
+        d1_updated.playlist_id = None;
+        db.upsert_download(&d1_updated).unwrap();
+        let fetched = db.get_download_by_track_id(1001).unwrap().unwrap();
+        assert_eq!(fetched.title, "Track One Remix");
+        assert_eq!(fetched.playlist_id.as_deref(), Some("pl-1"));
+        assert_eq!(db.total_downloads_bytes().unwrap(), 9_500_000);
+        assert_eq!(
+            db.list_downloads()
+                .unwrap()
+                .into_iter()
+                .map(|d| d.track_id)
+                .collect::<Vec<_>>(),
+            vec![1001, 1002]
+        );
+
+        assert!(db.delete_download(1002).unwrap());
+        assert!(!db.delete_download(1002).unwrap());
+        assert_eq!(db.total_downloads_bytes().unwrap(), 5_000_000);
+
+        assert_eq!(db.clear_all_downloads().unwrap(), 1);
+        assert_eq!(db.total_downloads_bytes().unwrap(), 0);
+        assert!(db.list_downloads().unwrap().is_empty());
     }
 }

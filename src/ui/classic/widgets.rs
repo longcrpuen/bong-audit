@@ -1,5 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bong::models::{CrossfadeStyle, Track};
@@ -22,9 +23,10 @@ pub use crate::ui::classic::shelf::shelf_scroll_offset_and_id;
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT};
 use crate::ui::color::{anim_bool_timed, ease_out_cubic, unorm_black, unorm_ink, unorm_white};
 use crate::ui::row_drag::{self, RowDrag};
-use crate::ui::state::{ViewsActions, format_duration_ms};
+use crate::ui::state::{DownloadMenuAction, TrackDownloadStatus, ViewsActions, format_duration_ms};
 
 const ROW_MENU_MEMORY_KEY: &str = "bong_track_row_menu";
+const FRAME_DOWNLOAD_STATUS_KEY: &str = "bong_frame_download_status";
 const SKELETON_REPAINT_INTERVAL: Duration = Duration::from_millis(66);
 
 pub(crate) const TRACK_ROW_GAP: f32 = 6.0;
@@ -119,6 +121,64 @@ pub struct TrackRowOutcome {
     pub enqueue_clicked: bool,
     pub copy_url_clicked: bool,
     pub like_clicked: bool,
+    pub download_action: Option<DownloadMenuAction>,
+}
+
+/// Publishes the current frame's O(1) track download status map into `ctx` temp memory
+/// so all track rows, cards, queue rows, and context menus stay clean and consistent.
+pub fn set_frame_download_status(
+    ctx: &egui::Context,
+    map: Arc<HashMap<u64, TrackDownloadStatus>>,
+) {
+    ctx.data_mut(|d| d.insert_temp(Id::new(FRAME_DOWNLOAD_STATUS_KEY), map));
+}
+
+pub fn frame_download_status(ctx: &egui::Context, track_id: u64) -> TrackDownloadStatus {
+    ctx.data(|d| {
+        d.get_temp::<Arc<HashMap<u64, TrackDownloadStatus>>>(Id::new(FRAME_DOWNLOAD_STATUS_KEY))
+            .and_then(|map| map.get(&track_id).copied())
+    })
+    .unwrap_or(TrackDownloadStatus::NotDownloaded)
+}
+
+pub(crate) fn download_menu_item(status: TrackDownloadStatus) -> (&'static str, DownloadMenuAction) {
+    match status {
+        TrackDownloadStatus::NotDownloaded => ("Tải xuống", DownloadMenuAction::Download),
+        TrackDownloadStatus::Queued | TrackDownloadStatus::Downloading { .. } => {
+            ("Đang tải... (Hủy)", DownloadMenuAction::Cancel)
+        }
+        TrackDownloadStatus::Downloaded => ("Xóa bản tải", DownloadMenuAction::Remove),
+    }
+}
+
+pub(crate) fn paint_download_status_badge(
+    ui: &mut Ui,
+    status: TrackDownloadStatus,
+    theme: &BongTheme,
+) {
+    match status {
+        TrackDownloadStatus::NotDownloaded => {}
+        TrackDownloadStatus::Downloaded => {
+            let (rect, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            icons::paint_downloaded_badge_icon(ui.painter(), rect.center(), 13.5, theme.primary);
+            resp.on_hover_text("Đã tải xuống (phát ngoại tuyến)");
+        }
+        TrackDownloadStatus::Queued | TrackDownloadStatus::Downloading { .. } => {
+            let progress = match status {
+                TrackDownloadStatus::Downloading { progress } => progress,
+                _ => 0.08,
+            };
+            let (rect, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            icons::paint_download_progress_ring(ui.painter(), rect.center(), 5.5, progress, theme);
+            let pct = (progress * 100.0).round() as u32;
+            let tip = if matches!(status, TrackDownloadStatus::Queued) {
+                "Đang chờ tải xuống...".to_string()
+            } else {
+                format!("Đang tải xuống ({pct}%)")
+            };
+            resp.on_hover_text(tip);
+        }
+    }
 }
 
 #[inline]
@@ -846,7 +906,8 @@ fn set_active_row_menu_id(ctx: &egui::Context, id: Option<Id>) {
     ctx.memory_mut(|m| m.data.insert_temp(Id::new(ROW_MENU_MEMORY_KEY), id));
 }
 
-#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn render_track_context_menu_button(
     ui: &mut Ui,
     theme: &BongTheme,
@@ -855,7 +916,7 @@ pub fn render_track_context_menu_button(
     button_size: Vec2,
     icon_size: f32,
 ) -> (bool, bool, bool, bool, bool) {
-    render_track_context_menu_button_tinted(
+    let (pn, enq, copy, open, interacted, _) = render_track_context_menu_button_tinted_with_download(
         ui,
         theme,
         menu_id,
@@ -863,10 +924,35 @@ pub fn render_track_context_menu_button(
         button_size,
         icon_size,
         None,
-    )
+        TrackDownloadStatus::NotDownloaded,
+    );
+    (pn, enq, copy, open, interacted)
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn render_track_context_menu_button_with_download(
+    ui: &mut Ui,
+    theme: &BongTheme,
+    menu_id: Id,
+    visible: bool,
+    button_size: Vec2,
+    icon_size: f32,
+    download_status: TrackDownloadStatus,
+) -> (bool, bool, bool, bool, bool, Option<DownloadMenuAction>) {
+    render_track_context_menu_button_tinted_with_download(
+        ui,
+        theme,
+        menu_id,
+        visible,
+        button_size,
+        icon_size,
+        None,
+        download_status,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn render_track_context_menu_button_tinted(
     ui: &mut Ui,
     theme: &BongTheme,
@@ -876,9 +962,34 @@ pub fn render_track_context_menu_button_tinted(
     icon_size: f32,
     fg_override: Option<Color32>,
 ) -> (bool, bool, bool, bool, bool) {
+    let (pn, enq, copy, open, interacted, _) = render_track_context_menu_button_tinted_with_download(
+        ui,
+        theme,
+        menu_id,
+        visible,
+        button_size,
+        icon_size,
+        fg_override,
+        TrackDownloadStatus::NotDownloaded,
+    );
+    (pn, enq, copy, open, interacted)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_track_context_menu_button_tinted_with_download(
+    ui: &mut Ui,
+    theme: &BongTheme,
+    menu_id: Id,
+    visible: bool,
+    button_size: Vec2,
+    icon_size: f32,
+    fg_override: Option<Color32>,
+    download_status: TrackDownloadStatus,
+) -> (bool, bool, bool, bool, bool, Option<DownloadMenuAction>) {
     let mut play_next_clicked = false;
     let mut enqueue_clicked = false;
     let mut copy_url_clicked = false;
+    let mut download_action = None;
 
     let menu_open = active_row_menu_id(ui.ctx()) == Some(menu_id);
     let show_btn = visible || menu_open;
@@ -925,8 +1036,8 @@ pub fn render_track_context_menu_button_tinted(
     let is_open_now = active_row_menu_id(ui.ctx()) == Some(menu_id);
     if is_open_now {
         btn_interacted = true;
-        let menu_w = 192.0_f32;
-        let approx_h = 114.0_f32;
+        let menu_w = 196.0_f32;
+        let approx_h = 148.0_f32;
         let screen = ui.ctx().screen_rect();
         let x = (more_rect.right() - menu_w)
             .clamp(screen.left() + 8.0, (screen.right() - menu_w - 8.0).max(screen.left() + 8.0));
@@ -959,10 +1070,12 @@ pub fn render_track_context_menu_button_tinted(
                     .show(ui, |ui| {
                         ui.set_width(menu_w - 12.0);
                         ui.spacing_mut().item_spacing.y = 2.0;
+                        let (dl_label, dl_action) = download_menu_item(download_status);
                         for (idx, label) in [
                             "Phát tiếp theo",
                             "Thêm vào hàng đợi",
                             "Sao chép liên kết",
+                            dl_label,
                         ]
                         .iter()
                         .enumerate()
@@ -988,18 +1101,24 @@ pub fn render_track_context_menu_button_tinted(
                                 );
                             }
                             let slide = theme.classic.menu_look.item_slide * mh;
+                            let fg = if idx == 3 && matches!(dl_action, DownloadMenuAction::Remove) {
+                                theme.error
+                            } else {
+                                theme.on_surface
+                            };
                             ui.painter().text(
                                 pos2(item_rect.left() + 10.0 + slide, item_rect.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 *label,
                                 theme.medium(13.0),
-                                theme.on_surface,
+                                fg,
                             );
                             if item_resp.clicked() {
                                 match idx {
                                     0 => play_next_clicked = true,
                                     1 => enqueue_clicked = true,
-                                    _ => copy_url_clicked = true,
+                                    2 => copy_url_clicked = true,
+                                    _ => download_action = Some(dl_action),
                                 }
                                 close_menu = true;
                             }
@@ -1031,6 +1150,7 @@ pub fn render_track_context_menu_button_tinted(
         copy_url_clicked,
         is_open_now,
         btn_interacted,
+        download_action,
     )
 }
 
@@ -1205,6 +1325,7 @@ fn render_track_row_core(
     row_height: f32,
     art_dim: f32,
     show_duration: bool,
+    download_status: TrackDownloadStatus,
 ) -> TrackRowOutcome {
     let base_id = ui.make_persistent_id(id_salt);
     let heart_salt = base_id.with("heart");
@@ -1282,7 +1403,13 @@ fn render_track_row_core(
         look.image_dim,
     );
 
-    let right_controls_w = if show_duration { 118.0 } else { 66.0 };
+    let has_dl_badge = !matches!(download_status, TrackDownloadStatus::NotDownloaded);
+    let right_controls_w = match (show_duration, has_dl_badge) {
+        (true, true) => 136.0,
+        (true, false) => 118.0,
+        (false, true) => 84.0,
+        (false, false) => 66.0,
+    };
     let right_rect = Rect::from_min_max(
         pos2(
             (pill_rect.right() - pad_x - right_controls_w).max(art_rect.right() + 14.0),
@@ -1365,7 +1492,7 @@ fn render_track_row_core(
         }
     }
 
-    let (play_next_clicked, enqueue_clicked, copy_url_clicked) = {
+    let (play_next_clicked, enqueue_clicked, copy_url_clicked, download_action) = {
         let mut child = ui.new_child(
             UiBuilder::new()
                 .max_rect(right_rect)
@@ -1373,14 +1500,16 @@ fn render_track_row_core(
         );
         let ui = &mut child;
         ui.spacing_mut().item_spacing.x = 4.0;
-        let (pn, enq, copy, _, menu_interacted) = render_track_context_menu_button(
-            ui,
-            theme,
-            menu_id,
-            pointer_in,
-            vec2(28.0, 28.0),
-            18.0,
-        );
+        let (pn, enq, copy, _, menu_interacted, dl_act) =
+            render_track_context_menu_button_with_download(
+                ui,
+                theme,
+                menu_id,
+                pointer_in,
+                vec2(28.0, 28.0),
+                18.0,
+                download_status,
+            );
         if menu_interacted {
             secondary_interacted = true;
         }
@@ -1418,7 +1547,8 @@ fn render_track_row_core(
                 .selectable(false),
             );
         }
-        (pn, enq, copy)
+        paint_download_status_badge(ui, download_status, theme);
+        (pn, enq, copy, dl_act)
     };
 
     TrackRowOutcome {
@@ -1428,9 +1558,11 @@ fn render_track_row_core(
         enqueue_clicked,
         copy_url_clicked,
         like_clicked,
+        download_action,
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_clickable_track_row(
     ui: &mut Ui,
@@ -1444,6 +1576,37 @@ pub fn render_clickable_track_row(
     is_active: bool,
     is_playing: bool,
     is_liked: bool,
+) -> TrackRowOutcome {
+    render_clickable_track_row_with_status(
+        ui,
+        theme,
+        artwork,
+        id_salt,
+        title,
+        artist,
+        duration_ms,
+        artwork_url,
+        is_active,
+        is_playing,
+        is_liked,
+        TrackDownloadStatus::NotDownloaded,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_clickable_track_row_with_status(
+    ui: &mut Ui,
+    theme: &BongTheme,
+    artwork: &mut ArtworkCache,
+    id_salt: impl Hash,
+    title: &str,
+    artist: &str,
+    duration_ms: u64,
+    artwork_url: Option<&str>,
+    is_active: bool,
+    is_playing: bool,
+    is_liked: bool,
+    download_status: TrackDownloadStatus,
 ) -> TrackRowOutcome {
     let row_w = ui.available_width();
     render_track_row_core(
@@ -1462,6 +1625,7 @@ pub fn render_clickable_track_row(
         theme.classic.row_look.height,
         TRACK_THUMB_PX,
         true,
+        download_status,
     )
 }
 
@@ -1477,6 +1641,7 @@ pub fn render_compact_track_tile(
     is_playing: bool,
     is_liked: bool,
 ) -> TrackRowOutcome {
+    let download_status = frame_download_status(ui.ctx(), track.id);
     render_track_row_core(
         ui,
         theme,
@@ -1493,7 +1658,21 @@ pub fn render_compact_track_tile(
         theme.classic.row_look.height,
         TRACK_THUMB_PX,
         false,
+        download_status,
     )
+}
+
+pub fn apply_download_menu_action(
+    action: Option<DownloadMenuAction>,
+    track: &Track,
+    actions: &mut ViewsActions,
+) {
+    match action {
+        Some(DownloadMenuAction::Download) => actions.download_track = Some(track.clone()),
+        Some(DownloadMenuAction::Cancel) => actions.cancel_download = Some(track.id),
+        Some(DownloadMenuAction::Remove) => actions.remove_download = Some(track.id),
+        None => {}
+    }
 }
 
 pub fn apply_track_row_outcome(
@@ -1518,6 +1697,7 @@ pub fn apply_track_row_outcome(
     if outcome.like_clicked {
         actions.toggle_like = Some(track.clone());
     }
+    apply_download_menu_action(outcome.download_action, track, actions);
     if outcome.row_clicked {
         actions.set_queue_and_play = Some((queue_tracks.to_vec(), idx));
     }
@@ -1612,7 +1792,8 @@ pub fn render_track_rows_slice_draggable(
             }
             let is_active = active_id == Some(track.id);
             let is_liked = liked_ids.contains(&track.id);
-            let outcome = render_clickable_track_row(
+            let dl_status = frame_download_status(ui.ctx(), track.id);
+            let outcome = render_clickable_track_row_with_status(
                 ui,
                 theme,
                 artwork,
@@ -1624,6 +1805,7 @@ pub fn render_track_rows_slice_draggable(
                 is_active,
                 is_playing,
                 is_liked,
+                dl_status,
             );
             ui.set_opacity(prev_op);
             apply_track_row_outcome(outcome, track, queue_tracks, queue_idx, actions);
@@ -1772,6 +1954,7 @@ pub struct SquareCardOutcome {
     pub play_next_clicked: bool,
     pub enqueue_clicked: bool,
     pub copy_url_clicked: bool,
+    pub download_action: Option<DownloadMenuAction>,
 }
 
 /// Returns `(card_fill, title_color, artist_color)` for active playing/hovered square cards.
@@ -1800,6 +1983,35 @@ pub fn render_square_track_card_ex(
     is_active: bool,
     is_playing: bool,
     enable_context_menu: bool,
+) -> SquareCardOutcome {
+    render_square_track_card_with_download(
+        ui,
+        theme,
+        artwork,
+        id_salt,
+        title,
+        artist,
+        artwork_url,
+        is_active,
+        is_playing,
+        enable_context_menu,
+        TrackDownloadStatus::NotDownloaded,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_square_track_card_with_download(
+    ui: &mut Ui,
+    theme: &BongTheme,
+    artwork: &mut ArtworkCache,
+    id_salt: impl Hash,
+    title: &str,
+    artist: &str,
+    artwork_url: Option<&str>,
+    is_active: bool,
+    is_playing: bool,
+    enable_context_menu: bool,
+    download_status: TrackDownloadStatus,
 ) -> SquareCardOutcome {
     let base_id = ui.make_persistent_id(id_salt);
     let menu_id = base_id.with("card_menu");
@@ -2001,8 +2213,8 @@ pub fn render_square_track_card_ex(
                         .max_rect(btn_rect)
                         .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
                 );
-                let (menu_pn, menu_enq, menu_copy, _, menu_int) =
-                    render_track_context_menu_button_tinted(
+                let (menu_pn, menu_enq, menu_copy, _, menu_int, dl_act) =
+                    render_track_context_menu_button_tinted_with_download(
                         &mut menu_ui,
                         theme,
                         menu_id,
@@ -2010,10 +2222,12 @@ pub fn render_square_track_card_ex(
                         vec2(26.0, 26.0),
                         15.0,
                         Some(Color32::WHITE),
+                        download_status,
                     );
                 out.play_next_clicked = menu_pn;
                 out.enqueue_clicked = menu_enq;
                 out.copy_url_clicked = menu_copy;
+                out.download_action = dl_act;
                 if menu_int {
                     secondary_interacted = true;
                 }
@@ -2798,6 +3012,7 @@ mod tests {
                 enqueue_clicked: true,
                 copy_url_clicked: true,
                 like_clicked: true,
+                download_action: None,
             },
             &t2,
             &list,
