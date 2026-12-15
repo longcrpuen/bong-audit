@@ -1201,6 +1201,8 @@ pub struct AppearanceConfig {
     pub queue_drawer_width: f32,
     #[serde(default = "default_volume_step")]
     pub volume_step: u32,
+    #[serde(default)]
+    pub shelf_title_lang: bong::config::ShelfTitleLanguage,
     #[serde(flatten)]
     pub audio_dsp: bong::config::AudioDspConfig,
 }
@@ -1231,6 +1233,7 @@ impl Default for AppearanceConfig {
             anim_speed: 1.0,
             queue_drawer_width: QUEUE_DRAWER_DEFAULT_W,
             volume_step: crate::ui::volume_wheel::DEFAULT_STEP,
+            shelf_title_lang: bong::config::ShelfTitleLanguage::default(),
             audio_dsp: bong::config::AudioDspConfig::default(),
         }
     }
@@ -1811,6 +1814,10 @@ mod tests {
         assert!(!empty.audio_dsp.late_night);
         assert!(empty.audio_dsp.peak_limiter);
         assert!(empty.audio_dsp.taskbar_thumbbar);
+        assert_eq!(
+            empty.shelf_title_lang,
+            bong::config::ShelfTitleLanguage::Vi
+        );
 
         let partial: AppearanceConfig =
             serde_json::from_str(r#"{"ui_zoom": 9.0, "bg_speed": -3.0}"#).expect("partial");
@@ -1821,6 +1828,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join("bong_dsp_config_roundtrip_test");
         let path = dir.join("config.json");
+        s.shelf_title_lang = bong::config::ShelfTitleLanguage::En;
         s.audio_dsp.eq_enabled = true;
         s.audio_dsp.eq_gains = [6.0, 4.0, 0.0, -2.0, 0.0, 1.5, 2.0, 3.0, 4.0, 5.0];
         s.audio_dsp.eq_no_clip = false;
@@ -1832,6 +1840,7 @@ mod tests {
 
         let reloaded = AppearanceConfig::load(&path);
         assert_eq!(reloaded.audio_dsp, s.audio_dsp);
+        assert_eq!(reloaded.shelf_title_lang, bong::config::ShelfTitleLanguage::En);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

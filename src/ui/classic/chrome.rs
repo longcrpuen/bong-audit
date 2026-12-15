@@ -1092,25 +1092,34 @@ fn render_account_popover(
         return;
     }
     let screen = ctx.screen_rect();
-    let pop_w = 292.0_f32.min((screen.width() - 24.0).max(220.0));
-    let pos_x = (anchor.right() - pop_w).clamp(screen.left() + 12.0, screen.right() - pop_w - 12.0);
-    let pos_y = (anchor.bottom() + 8.0).min((screen.bottom() - 160.0).max(screen.top() + 36.0));
+    let pad = 16_i8;
+    let pad_f = f32::from(pad);
+    let pop_w = 316.0_f32.min((screen.width() - 24.0).max(240.0));
+    let inner_w = (pop_w - pad_f * 2.0 - 2.0).max(180.0);
+    let min_x = screen.left() + 12.0;
+    let max_x = (screen.right() - pop_w - 12.0).max(min_x);
+    let pos_x = (anchor.right() - pop_w).clamp(min_x, max_x);
+    let min_y = screen.top() + 36.0;
+    let max_y = (screen.bottom() - 180.0).max(min_y);
+    let pos_y = (anchor.bottom() + 8.0).clamp(min_y, max_y);
     let bg = if theme.is_light {
         unorm_tint(theme.surface_container_high, 0.98)
     } else {
         unorm_tint(theme.surface_container, 0.98)
     };
     let area_resp = egui::Area::new(egui::Id::new("bong_account_popover"))
-        .order(Order::Foreground)
+        .order(Order::Tooltip)
         .movable(false)
+        .fade_in(false)
         .constrain(true)
+        .default_width(pop_w)
         .fixed_pos(pos2(pos_x, pos_y))
         .show(ctx, |ui| {
             Frame::new()
                 .fill(bg)
                 .corner_radius(CornerRadius::same(16))
                 .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.12)))
-                .inner_margin(Margin::same(14))
+                .inner_margin(Margin::same(pad))
                 .shadow(egui::epaint::Shadow {
                     offset: [0, 8],
                     blur: 24,
@@ -1118,7 +1127,10 @@ fn render_account_popover(
                     color: unorm_black(0.32),
                 })
                 .show(ui, |ui| {
-                    ui.set_width(pop_w - 28.0);
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     if let Some(prof) = account.profile.clone() {
                         ui.horizontal(|ui| {
                             if let Some(cache) = artwork {
@@ -1295,8 +1307,7 @@ fn render_account_popover(
                                         .font(theme.ui_font(12.0))
                                         .color(theme.on_surface_variant),
                                 )
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE),
+                                .frame(false),
                             )
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .clicked()
@@ -1348,6 +1359,7 @@ fn render_account_popover(
                                 .color(Color32::from_rgb(0xEF, 0x6C, 0x6C)),
                         );
                     }
+                    });
                 });
         });
 
@@ -3196,6 +3208,124 @@ mod tests {
                 0,
                 "{preset:?} Sidebar must emit 0 blur passes"
             );
+        }
+    }
+
+    #[test]
+    fn signed_out_account_popover_has_inner_padding_no_left_clipping_and_viewport_clamping() {
+        use crate::ui::classic::preset::{AppearanceConfig, PresetId};
+        use crate::ui::fonts::configure_vietnamese_fonts;
+
+        let theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::BetterYtm,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+
+        for screen_size in [vec2(1280.0, 720.0), vec2(640.0, 480.0)] {
+            let ctx = egui::Context::default();
+            configure_vietnamese_fonts(&ctx);
+            theme.apply(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, screen_size);
+            let mut account = AccountUiState {
+                popover_open: true,
+                ..Default::default()
+            };
+            let mut win_actions = WindowActions::default();
+            let mut view_actions = ViewsActions::default();
+
+            let mut out = egui::FullOutput::default();
+            for t in [0.0_f64, 0.1] {
+                out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(t),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        render_window_controls_core(
+                            ctx,
+                            &theme,
+                            false,
+                            1.0,
+                            &mut account,
+                            None,
+                            &mut win_actions,
+                            &mut view_actions,
+                        );
+                    },
+                );
+            }
+
+            fn collect_rects(shape: &egui::Shape, out: &mut Vec<Rect>) {
+                match shape {
+                    egui::Shape::Rect(r) => out.push(r.rect),
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            collect_rects(s, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut rects = Vec::new();
+            for cs in &out.shapes {
+                collect_rects(&cs.shape, &mut rects);
+            }
+            let pop_rect = rects
+                .into_iter()
+                .find(|r| {
+                    r.width() >= 240.0
+                        && r.width() <= 340.0
+                        && r.height() >= 100.0
+                        && r.top() >= 30.0
+                })
+                .expect("account popover outer frame rect");
+
+            assert!(
+                pop_rect.left() >= screen.left() + 8.0 && pop_rect.right() <= screen.right() - 8.0,
+                "popover {pop_rect:?} must stay clamped inside {screen:?}"
+            );
+
+            for expected_prefix in [
+                "Tài khoản SoundCloud",
+                "Đăng nhập để đồng bộ",
+                "▸ Nhập oauth_token thủ công",
+            ] {
+                let text = out
+                    .shapes
+                    .iter()
+                    .find_map(|cs| match &cs.shape {
+                        egui::Shape::Text(t) if t.galley.job.text.starts_with(expected_prefix) => {
+                            Some((t.pos, t.galley.size(), cs.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing popover text starting with {expected_prefix:?}"));
+
+                assert!(
+                    text.0.x >= pop_rect.left() + 14.0,
+                    "{expected_prefix:?} left x={} must sit inside left padding of pop_rect={:?}",
+                    text.0.x,
+                    pop_rect
+                );
+                assert!(
+                    text.0.x + text.1.x <= pop_rect.right() - 14.0,
+                    "{expected_prefix:?} right edge {} must sit inside right padding of pop_rect={:?}",
+                    text.0.x + text.1.x,
+                    pop_rect
+                );
+                assert!(
+                    text.0.x >= text.2.left(),
+                    "{expected_prefix:?} x={} must never be clipped by clip_rect={:?}",
+                    text.0.x,
+                    text.2
+                );
+            }
         }
     }
 }

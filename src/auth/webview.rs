@@ -75,9 +75,35 @@ pub fn spawn_soundcloud_signin(
     rx
 }
 
+/// Computes DPI-scaled, work-area-clamped, centered `(x, y, width, height)` for the WebView2
+/// sign-in popup from logical `1024x760` dimensions.
+pub(crate) fn compute_signin_popup_bounds(
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    dpi_x: u32,
+    dpi_y: u32,
+) -> (i32, i32, i32, i32) {
+    const LOGICAL_W: i64 = 1024;
+    const LOGICAL_H: i64 = 760;
+    let eff_dpi_x = i64::from(dpi_x.clamp(72, 480));
+    let eff_dpi_y = i64::from(dpi_y.clamp(72, 480));
+    let scaled_w = ((LOGICAL_W * eff_dpi_x + 48) / 96) as i32;
+    let scaled_h = ((LOGICAL_H * eff_dpi_y + 48) / 96) as i32;
+    let work_w = (work_right - work_left).max(400);
+    let work_h = (work_bottom - work_top).max(360);
+    let w = scaled_w.min(work_w);
+    let h = scaled_h.min(work_h);
+    let x = work_left + ((work_w - w) / 2).max(0);
+    let y = work_top + ((work_h - h) / 2).max(0);
+    (x, y, w, h)
+}
+
 #[cfg(windows)]
 mod win {
     use core::ffi::c_void;
+    use std::mem::size_of;
     use std::path::Path;
 
     use tracing::warn;
@@ -90,27 +116,32 @@ mod win {
         CreateCoreWebView2EnvironmentCompletedHandler, GetCookiesCompletedHandler,
         NavigationCompletedEventHandler, SourceChangedEventHandler, take_pwstr,
     };
-    use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Foundation::{
+        ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    };
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, IDC_ARROW, KillTimer,
-        LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SPI_GETWORKAREA,
-        SW_SHOW, SetTimer, SetWindowLongPtrW, ShowWindow, SystemParametersInfoW,
-        TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_SIZE, WM_TIMER, WNDCLASSW,
-        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, IDC_ARROW,
+        KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+        SPI_GETWORKAREA, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_APP, WM_CLOSE,
+        WM_DESTROY, WM_DPICHANGED, WM_SIZE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
     use windows::core::{Interface, PCWSTR, w};
 
+    use super::compute_signin_popup_bounds;
     use crate::auth::{SecretToken, SignInResult};
 
     const SIGNIN_URL: PCWSTR = w!("https://soundcloud.com/signin");
     const COOKIE_TARGET_URL: PCWSTR = w!("https://soundcloud.com");
     const WINDOW_CLASS: PCWSTR = w!("BongSoundCloudAuthWindow");
     const WINDOW_TITLE: PCWSTR = w!("Đăng nhập SoundCloud — Bông");
-    const POPUP_W: i32 = 520;
-    const POPUP_H: i32 = 720;
     const WM_AUTH_FINISH: u32 = WM_APP + 1;
     const COOKIE_POLL_TIMER_ID: usize = 1;
     const COOKIE_POLL_INTERVAL_MS: u32 = 900;
@@ -283,6 +314,30 @@ mod win {
                 }
                 LRESULT(0)
             }
+            WM_DPICHANGED => {
+                let suggested = lparam.0 as *const RECT;
+                if !suggested.is_null() {
+                    // SAFETY: Windows passes a valid suggested `RECT` pointer in `lparam` for `WM_DPICHANGED`.
+                    let rect = unsafe { *suggested };
+                    let _ = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            None,
+                            rect.left,
+                            rect.top,
+                            rect.right - rect.left,
+                            rect.bottom - rect.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                    };
+                }
+                if let Some(state) = unsafe { state_mut(hwnd) } {
+                    if let Some(ref ctrl) = state.controller {
+                        resize_webview_to_client(hwnd, ctrl);
+                    }
+                }
+                LRESULT(0)
+            }
             WM_TIMER => {
                 if wparam.0 == COOKIE_POLL_TIMER_ID {
                     trigger_cookie_check(hwnd);
@@ -370,16 +425,43 @@ mod win {
             right: 1280,
             bottom: 800,
         };
-        let _ = unsafe {
-            SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some((&raw mut work_area).cast::<c_void>()),
-                Default::default(),
-            )
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+
+        let mut cursor = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut cursor) };
+        let hmon = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY) };
+        let mut mon_info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
         };
-        let x = work_area.left + ((work_area.right - work_area.left - POPUP_W) / 2).max(0);
-        let y = work_area.top + ((work_area.bottom - work_area.top - POPUP_H) / 2).max(0);
+        if !hmon.is_invalid() && unsafe { GetMonitorInfoW(hmon, &mut mon_info) }.as_bool() {
+            work_area = mon_info.rcWork;
+            let mut mx = 96u32;
+            let mut my = 96u32;
+            if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut mx, &mut my) }.is_ok() {
+                dpi_x = mx;
+                dpi_y = my;
+            }
+        } else {
+            let _ = unsafe {
+                SystemParametersInfoW(
+                    SPI_GETWORKAREA,
+                    0,
+                    Some((&raw mut work_area).cast::<c_void>()),
+                    Default::default(),
+                )
+            };
+        }
+
+        let (x, y, popup_w, popup_h) = compute_signin_popup_bounds(
+            work_area.left,
+            work_area.top,
+            work_area.right,
+            work_area.bottom,
+            dpi_x,
+            dpi_y,
+        );
 
         let hwnd = match unsafe {
             CreateWindowExW(
@@ -389,8 +471,8 @@ mod win {
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                 x,
                 y,
-                POPUP_W,
-                POPUP_H,
+                popup_w,
+                popup_h,
                 None,
                 None,
                 hinstance,
@@ -544,5 +626,31 @@ mod win {
         let mut owned = unsafe { Box::from_raw(state_ptr) };
         owned.close_and_release_webview();
         owned.result.take().unwrap_or(SignInResult::Cancelled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_signin_popup_bounds;
+
+    #[test]
+    fn signin_popup_bounds_are_1024x760_dpi_scaled_centered_and_clamped() {
+        // 100% DPI (96) on 1920x1040 work area -> exact 1024x760 centered.
+        let (x, y, w, h) = compute_signin_popup_bounds(0, 0, 1920, 1040, 96, 96);
+        assert_eq!((w, h), (1024, 760));
+        assert_eq!(x, (1920 - 1024) / 2);
+        assert_eq!(y, (1040 - 760) / 2);
+
+        // 125% DPI (120) on 2560x1400 work area -> 1280x950 centered.
+        let (x2, y2, w2, h2) = compute_signin_popup_bounds(0, 0, 2560, 1400, 120, 120);
+        assert_eq!((w2, h2), (1280, 950));
+        assert_eq!(x2, (2560 - 1280) / 2);
+        assert_eq!(y2, (1400 - 950) / 2);
+
+        // Small screen clamping (1366x728 @ 125% DPI) never overflows work area.
+        let (x3, y3, w3, h3) = compute_signin_popup_bounds(0, 0, 1366, 728, 120, 120);
+        assert_eq!((w3, h3), (1280, 728));
+        assert_eq!(x3, (1366 - 1280) / 2);
+        assert_eq!(y3, 0);
     }
 }

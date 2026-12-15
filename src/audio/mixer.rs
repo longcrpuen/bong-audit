@@ -354,6 +354,12 @@ impl AutoDjAdaptiveState {
         Self::low_band_window(self.clash_smooth, self.center_smooth)
     }
 
+    /// Returns the most recently adapted `(lo_start, lo_end)` bass-swap window.
+    #[inline]
+    pub fn current_window(&self) -> (f32, f32) {
+        Self::low_band_window(self.clash_smooth, self.center_smooth)
+    }
+
     /// Complementary incoming `(full, bass)` gains for normalized progress `x` and `lo_window`.
     #[inline]
     pub fn adaptive_gains(x: f32, lo_window: (f32, f32)) -> FadeGains {
@@ -2146,6 +2152,28 @@ impl MultiVoiceMixer {
         self.paused_target && self.pause_gain <= 0.0
     }
 
+    /// Returns `true` when every active voice currently outputs exact `0.0` (either empty or
+    /// unstarted `ColdStartFadeIn` / zeroed `FadeOut`) so snapping `pause_gain = 1.0` on unpause
+    /// avoids double-stacking `RESUME_FADE_MS` on top of `COLD_START_FADE_MS` with zero step.
+    #[inline]
+    fn can_snap_pause_gain_for_cold_start(&self) -> bool {
+        self.pending_crossfade.is_none()
+            && self.voices.iter().all(|v| match v.fade {
+                VoiceFadeState::ColdStartFadeIn {
+                    elapsed_frames: 0, ..
+                } => true,
+                VoiceFadeState::FadeOut {
+                    total_frames: 0, ..
+                } => true,
+                VoiceFadeState::FadeOut {
+                    start_full_gain,
+                    start_bass_gain,
+                    ..
+                } => start_full_gain.max(start_bass_gain) <= 1e-6,
+                _ => false,
+            })
+    }
+
     #[inline]
     fn push_voice(&mut self, voice: Voice) {
         self.last_committed_generation_id = self
@@ -2358,6 +2386,12 @@ impl MultiVoiceMixer {
             let cold_start = self.ms_to_frames(COLD_START_FADE_MS).max(1);
             pending.voice.begin_cold_start_fade_in(cold_start);
             self.push_voice(pending.voice);
+            if self.cold_reopen_armed
+                || (!self.paused_target && self.can_snap_pause_gain_for_cold_start())
+            {
+                self.pause_gain = 1.0;
+                self.cold_reopen_armed = false;
+            }
             return;
         }
 
@@ -2515,7 +2549,9 @@ impl MultiVoiceMixer {
                         let cold_start_frames = self.ms_to_frames(COLD_START_FADE_MS).max(1);
                         voice.begin_cold_start_fade_in(cold_start_frames);
                         self.push_voice(*voice);
-                        if self.cold_reopen_armed {
+                        if self.cold_reopen_armed
+                            || (!self.paused_target && self.can_snap_pause_gain_for_cold_start())
+                        {
                             self.pause_gain = 1.0;
                             self.cold_reopen_armed = false;
                         }
@@ -2591,7 +2627,9 @@ impl MultiVoiceMixer {
                         let cold_start_frames = self.ms_to_frames(COLD_START_FADE_MS).max(1);
                         voice.begin_cold_start_fade_in(cold_start_frames);
                         self.push_voice(*voice);
-                        if self.cold_reopen_armed {
+                        if self.cold_reopen_armed
+                            || (!self.paused_target && self.can_snap_pause_gain_for_cold_start())
+                        {
                             self.pause_gain = 1.0;
                             self.cold_reopen_armed = false;
                         }
@@ -2601,7 +2639,8 @@ impl MultiVoiceMixer {
                     self.paused_target = paused;
                     if paused {
                         self.cold_reopen_armed = false;
-                    } else if self.cold_reopen_armed {
+                        self.preroll_silence_frames = 0;
+                    } else if self.cold_reopen_armed || self.can_snap_pause_gain_for_cold_start() {
                         self.pause_gain = 1.0;
                         self.cold_reopen_armed = false;
                     }
@@ -2710,19 +2749,36 @@ impl MultiVoiceMixer {
                         _ => {}
                     }
                 }
-                out_idx.zip(in_idx).map(|(oi, ii)| {
-                    if self.voices[oi].last_frame_kick_onset
-                        || self.voices[ii].last_frame_kick_onset
-                    {
-                        self.auto_dj.notify_midpoint_kick(in_progress);
+                out_idx
+                    .zip(in_idx)
+                    .map(|(oi, ii)| {
+                        if self.voices[oi].last_frame_kick_onset
+                            || self.voices[ii].last_frame_kick_onset
+                        {
+                            self.auto_dj.notify_midpoint_kick(in_progress);
+                        }
+                        self.auto_dj.step(
+                            self.voices[oi].auto_dj_energy.low_rms(),
+                            self.voices[oi].auto_dj_energy.full_rms(),
+                            self.voices[ii].auto_dj_energy.low_rms(),
+                            self.voices[ii].auto_dj_energy.full_rms(),
+                        )
+                    })
+                    .or_else(|| (out_idx.is_some() || in_idx.is_some()).then(|| self.auto_dj.current_window()))
+            } else if self.voices.iter().any(|v| {
+                matches!(
+                    v.fade,
+                    VoiceFadeState::FadeIn {
+                        style: CrossfadeStyle::AutoDj,
+                        ..
+                    } | VoiceFadeState::FadeOut {
+                        style: CrossfadeStyle::AutoDj,
+                        ..
                     }
-                    self.auto_dj.step(
-                        self.voices[oi].auto_dj_energy.low_rms(),
-                        self.voices[oi].auto_dj_energy.full_rms(),
-                        self.voices[ii].auto_dj_energy.low_rms(),
-                        self.voices[ii].auto_dj_energy.full_rms(),
-                    )
-                })
+                )
+            }) {
+                // Keep the adapted bass-swap window if the partner voice hits EOF early.
+                Some(self.auto_dj.current_window())
             } else {
                 None
             };
@@ -5347,5 +5403,188 @@ mod tests {
         assert_eq!(snap.active_voice_tail_ms_plus1, 0);
         assert!((mixer.target_volume - volume_to_gain(0.5)).abs() < 1e-6);
         assert!(mixer.instant_pause);
+    }
+
+    #[test]
+    fn warm_paused_new_track_and_seek_resume_avoid_double_stacked_envelopes_and_mid_fade_jumps() {
+        let rate = 48_000u32;
+        let cold_frames = (COLD_START_FADE_MS as usize * rate as usize) / 1000;
+        let pause_frames = (PAUSE_FADE_MS as usize * rate as usize) / 1000;
+
+        let (mut cmd_tx, cmd_rx) = HeapRb::<MixerCmd>::new(32).split();
+        let tel = Arc::new(MixerTelemetry::new());
+        let dsp = Arc::new(DspParams::default());
+        dsp.apply_config(&AudioDspConfig {
+            peak_limiter: false,
+            ..Default::default()
+        });
+        let mut mixer = MultiVoiceMixer::new_with_dsp(
+            rate,
+            cmd_rx,
+            Arc::clone(&tel),
+            1.0,
+            Arc::clone(&dsp),
+        );
+        let lat = mixer.limiter.lookahead_frames();
+
+        // 1. Play Track 1 steady, then smooth-pause (instant_pause=false, warm stream still open).
+        let v1 = make_dc_voice(1, rate as usize * 3, 0.8);
+        assert!(cmd_tx.try_push(MixerCmd::AddVoice { voice: v1, fade_in_ms: 0 }).is_ok());
+        let mut warm = vec![0.0_f32; (lat + 480) * 2];
+        mixer.process(&mut warm);
+        assert!((warm[warm.len() - 2] - 0.8).abs() < 1e-5);
+
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(true)).is_ok());
+        let mut pause_buf = vec![0.0_f32; (pause_frames + lat + 240) * 2];
+        mixer.process(&mut pause_buf);
+        assert!(mixer.is_fully_paused());
+        assert!(!mixer.cold_reopen_armed);
+
+        // 2. Switch to Track 2 while warm-paused (`AutoMixTo` + `SetPaused(false)`):
+        //    Must snap pause_gain=1.0 and execute a SINGLE 700 ms perceptual_fade_in (no 400ms*700ms crush).
+        let v2 = make_dc_voice(2, rate as usize * 3, 0.8);
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::AutoMixTo {
+                    voice: v2,
+                    crossfade_ms: 2_000,
+                    style: CrossfadeStyle::Smooth,
+                    loudness_match: false,
+                })
+                .is_ok()
+        );
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(false)).is_ok());
+
+        let mut switch_out = vec![0.0_f32; (lat + cold_frames + 240) * 2];
+        mixer.process(&mut switch_out);
+        assert_eq!(mixer.pause_gain, 1.0);
+        assert!(switch_out[lat * 2].abs() < 1e-4, "must start cleanly at 0.0");
+        let q_gain = switch_out[(lat + cold_frames / 4) * 2] / 0.8;
+        let expected_q = perceptual_fade_in(0.25);
+        assert!(
+            (q_gain - expected_q).abs() < 0.004,
+            "warm-paused track switch must match single 700ms perceptual_fade_in(0.25)={expected_q:.5}, got {q_gain:.5}"
+        );
+        let mid_gain = switch_out[(lat + cold_frames / 2) * 2] / 0.8;
+        assert!(
+            (mid_gain - 0.1).abs() < 0.005,
+            "warm-paused track switch midpoint must be ~0.10, got {mid_gain:.5}"
+        );
+        assert!((switch_out[(lat + cold_frames + 100) * 2] - 0.8).abs() < 1e-5);
+
+        // 3. Seek while paused (`AutoMixTo` stays paused, then later `SetPaused(false)`):
+        //    Must also execute a single 700 ms perceptual_fade_in without double-stacking.
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(true)).is_ok());
+        mixer.process(&mut pause_buf);
+        assert!(mixer.is_fully_paused());
+
+        let v3 = make_dc_voice(3, rate as usize * 3, 0.8);
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::AutoMixTo {
+                    voice: v3,
+                    crossfade_ms: SEEK_CROSSFADE_MS,
+                    style: CrossfadeStyle::Smooth,
+                    loudness_match: false,
+                })
+                .is_ok()
+        );
+        let mut paused_idle = vec![0.0_f32; 480 * 2];
+        mixer.process(&mut paused_idle);
+        assert!(paused_idle.iter().all(|&s| s == 0.0));
+
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(false)).is_ok());
+        let mut seek_resume = vec![0.0_f32; (lat + cold_frames + 240) * 2];
+        mixer.process(&mut seek_resume);
+        let seek_q = seek_resume[(lat + cold_frames / 4) * 2] / 0.8;
+        assert!(
+            (seek_q - expected_q).abs() < 0.004,
+            "resume after paused seek must match single 700ms fade ({expected_q:.5}), got {seek_q:.5}"
+        );
+
+        // 4. Pausing mid-ColdStartFadeIn (elapsed > 0) and resuming must NOT snap pause_gain to 1.0 (zero click).
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(true)).is_ok());
+        mixer.process(&mut pause_buf);
+        let v4 = make_dc_voice(4, rate as usize * 3, 0.8);
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::AutoMixTo {
+                    voice: v4,
+                    crossfade_ms: 1_500,
+                    style: CrossfadeStyle::Smooth,
+                    loudness_match: false,
+                })
+                .is_ok()
+        );
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(false)).is_ok());
+        let mut part_cold = vec![0.0_f32; (cold_frames / 2) * 2];
+        mixer.process(&mut part_cold);
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(true)).is_ok());
+        mixer.process(&mut pause_buf);
+        assert!(mixer.is_fully_paused());
+
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(false)).is_ok());
+        let mut mid_resume = vec![0.0_f32; (lat + 64) * 2];
+        mixer.process(&mut mid_resume);
+        assert!(
+            mid_resume[lat * 2].abs() < 1e-3,
+            "resuming after pausing mid-ColdStartFadeIn must ramp from 0.0 with zero jump, got {}",
+            mid_resume[lat * 2]
+        );
+
+        // 5. Pausing during an armed 80ms pre-roll clears preroll_silence_frames cleanly.
+        mixer.arm_cold_start_fade();
+        assert!(mixer.preroll_silence_frames > 0);
+        assert!(cmd_tx.try_push(MixerCmd::SetPaused(true)).is_ok());
+        mixer.drain_commands();
+        assert_eq!(mixer.preroll_silence_frames, 0);
+    }
+
+    #[test]
+    fn auto_dj_partner_early_eof_preserves_adapted_bass_window_without_step_jump() {
+        let rate = 48_000u32;
+        let (mut cmd_tx, cmd_rx) = HeapRb::<MixerCmd>::new(16).split();
+        let tel = Arc::new(MixerTelemetry::new());
+        let dsp = Arc::new(DspParams::default());
+        dsp.apply_config(&AudioDspConfig {
+            peak_limiter: false,
+            ..Default::default()
+        });
+        let mut mixer = MultiVoiceMixer::new_with_dsp(rate, cmd_rx, tel, 1.0, dsp);
+
+        // Outgoing Track A is bass-heavy (80 Hz) and ends 600 ms into a 2000 ms AutoDj crossfade.
+        let v_a = make_sine_voice(1, rate, (rate as usize * 650) / 1000, 80.0, 0.5);
+        assert!(cmd_tx.try_push(MixerCmd::AddVoice { voice: v_a, fade_in_ms: 0 }).is_ok());
+        let mut warm = vec![0.0_f32; (rate as usize * 50 / 1000) * 2];
+        mixer.process(&mut warm);
+
+        // Incoming Track B is bass-heavy (95 Hz) and lasts 3 s, so Track A drops early mid-fade.
+        let v_b = make_sine_voice(2, rate, rate as usize * 3, 95.0, 0.5);
+        assert!(
+            cmd_tx
+                .try_push(MixerCmd::AutoMixTo {
+                    voice: v_b,
+                    crossfade_ms: 2_000,
+                    style: CrossfadeStyle::AutoDj,
+                    loudness_match: false,
+                })
+                .is_ok()
+        );
+        // Seed an asymmetric beat-grid center so falling back to (0.38, 0.62) would step.
+        mixer.drain_commands();
+        mixer.auto_dj.seed_beat_swap_center(Some(0.60));
+
+        let mut out = vec![0.0_f32; (rate as usize * 2_100 / 1000) * 2];
+        mixer.process(&mut out);
+
+        let mut max_step = 0.0_f32;
+        for pair in out.as_chunks::<2>().0.windows(2) {
+            max_step = max_step.max((pair[1][0] - pair[0][0]).abs());
+        }
+        assert!(
+            max_step < 0.03,
+            "AutoDj surviving voice must stay continuous across partner early EOF (max_step={max_step})"
+        );
+        assert_eq!(mixer.active_voice_count(), 1);
     }
 }

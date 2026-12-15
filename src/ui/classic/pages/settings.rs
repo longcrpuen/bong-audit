@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use bong::audio::{AudioState, ProcessMemoryMb, eq};
-use bong::config::AudioDspConfig;
+use bong::config::{AudioDspConfig, ShelfTitleLanguage};
 use bong::models::{CrossfadeStyle, MAX_CROSSFADE_MS, format_bytes_human};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Pos2, Rect, RichText,
@@ -1072,6 +1072,27 @@ fn render_display_sliders_col(
         for (choice, label) in font_opts {
             if chip_option(ui, theme, label, cfg.font_choice == choice) {
                 cfg.font_choice = choice;
+                *changed = true;
+            }
+        }
+    });
+    ui.add_space(12.0);
+
+    ui.label(
+        RichText::new("Ngôn ngữ tiêu đề SoundCloud")
+            .font(theme.medium(13.5))
+            .color(theme.on_surface),
+    );
+    ui.add_space(6.0);
+    let lang_opts = [
+        (ShelfTitleLanguage::Vi, "Tiếng Việt"),
+        (ShelfTitleLanguage::En, "Tiếng Anh"),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        for (lang, label) in lang_opts {
+            if chip_option(ui, theme, label, cfg.shelf_title_lang == lang) {
+                cfg.shelf_title_lang = lang;
                 *changed = true;
             }
         }
