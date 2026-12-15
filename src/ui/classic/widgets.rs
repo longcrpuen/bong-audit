@@ -557,6 +557,21 @@ fn show_vertical_scroll_dyn(
     scroll_out
 }
 
+/// Preload margin for lazy artwork fetching (~1 card width horizontally, modest vertical margin).
+pub const ARTWORK_PRELOAD_MARGIN_X: f32 = 180.0;
+pub const ARTWORK_PRELOAD_MARGIN_Y: f32 = 120.0;
+
+/// Returns `true` when `rect` is within the visible clip rect plus the small preload margin.
+/// Guards against inverted/empty clip rects (e.g. horizontal shelves below the vertical fold).
+pub fn is_artwork_rect_visible(ui: &Ui, rect: Rect) -> bool {
+    let clip = ui.clip_rect();
+    if !clip.is_positive() {
+        return false;
+    }
+    clip.expand2(vec2(ARTWORK_PRELOAD_MARGIN_X, ARTWORK_PRELOAD_MARGIN_Y))
+        .intersects(rect)
+}
+
 /// Renders rounded artwork with custom UV crop (or a tonal monogram / vector music note placeholder).
 #[allow(clippy::too_many_arguments)]
 pub fn paint_artwork_thumb_uv(
@@ -586,7 +601,14 @@ pub fn paint_artwork_thumb_at(
     theme: &BongTheme,
     uv: Rect,
 ) {
-    let tex_id = url.and_then(|u| cache.get_or_request(ui.ctx(), u));
+    let can_fetch = is_artwork_rect_visible(ui, rect);
+    let tex_id = url.and_then(|u| {
+        if can_fetch {
+            cache.get_or_request(ui.ctx(), u)
+        } else {
+            cache.get_cached(u)
+        }
+    });
     if let Some(id) = tex_id {
         egui::Image::from_texture(egui::load::SizedTexture::new(id, rect.size()))
             .uv(uv)
@@ -646,19 +668,24 @@ pub fn paint_avatar(
     size: f32,
     theme: &BongTheme,
 ) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::empty());
     let real_url = url
         .map(str::trim)
         .filter(|u| !u.is_empty() && !is_default_avatar_url(u));
+    let can_fetch = is_artwork_rect_visible(ui, rect);
     if let Some(u) = real_url {
-        if let Some(id) = cache.get_or_request(ui.ctx(), u) {
-            let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::empty());
+        let tex_id = if can_fetch {
+            cache.get_or_request(ui.ctx(), u)
+        } else {
+            cache.get_cached(u)
+        };
+        if let Some(id) = tex_id {
             egui::Image::from_texture(egui::load::SizedTexture::new(id, vec2(size, size)))
                 .corner_radius(CornerRadius::same((size * 0.5).round() as u8))
                 .paint_at(ui, rect);
             return rect;
         }
     }
-    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::empty());
     ui.painter()
         .circle_filled(rect.center(), size * 0.5, theme.surface_container_high);
     icons::paint_user_silhouette_icon(ui.painter(), rect.center(), size, theme.on_surface_variant);
@@ -4173,5 +4200,117 @@ mod tests {
                 "non-scrollable container must settle cleanly to zero-Hz idle without coast repaints"
             );
         }
+    }
+
+    #[test]
+    fn offscreen_artwork_cards_and_avatars_do_not_enqueue_fetches_until_near_viewport() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(crate::ui::classic::theme::ThemePreset::BongWarm);
+        let mut cache = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    // Far below the fold (> ARTWORK_PRELOAD_MARGIN_Y) -> must NOT enqueue.
+                    let below_fold = Rect::from_min_size(
+                        pos2(24.0, screen.max.y + ARTWORK_PRELOAD_MARGIN_Y + 200.0),
+                        vec2(160.0, 160.0),
+                    );
+                    paint_artwork_thumb_at(
+                        ui,
+                        &mut cache,
+                        Some("https://i1.sndcdn.com/artworks-offscreen-below-t300x300.jpg"),
+                        Some('B'),
+                        below_fold,
+                        CornerRadius::same(8),
+                        &theme,
+                        uv,
+                    );
+
+                    // Far past right edge (> ARTWORK_PRELOAD_MARGIN_X) -> must NOT enqueue.
+                    let right_offscreen = Rect::from_min_size(
+                        pos2(screen.max.x + ARTWORK_PRELOAD_MARGIN_X + 200.0, 40.0),
+                        vec2(160.0, 160.0),
+                    );
+                    paint_artwork_thumb_at(
+                        ui,
+                        &mut cache,
+                        Some("https://i1.sndcdn.com/artworks-offscreen-right-t300x300.jpg"),
+                        Some('R'),
+                        right_offscreen,
+                        CornerRadius::same(8),
+                        &theme,
+                        uv,
+                    );
+
+                    // Off-screen avatar -> must NOT enqueue.
+                    ui.scope_builder(
+                        egui::UiBuilder::new().max_rect(below_fold),
+                        |ui| {
+                            paint_avatar(
+                                ui,
+                                &mut cache,
+                                Some("https://i1.sndcdn.com/avatars-offscreen-t300x300.jpg"),
+                                48.0,
+                                &theme,
+                            );
+                        },
+                    );
+                    assert_eq!(
+                        cache.in_flight_len(),
+                        0,
+                        "off-screen covers and avatars must not enqueue artwork fetches"
+                    );
+
+                    // Inverted/empty clip rect (e.g. horizontal shelf below vertical fold) -> must NOT enqueue.
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(below_fold));
+                    child.set_clip_rect(Rect::from_min_max(pos2(0.0, 800.0), pos2(800.0, 600.0)));
+                    assert!(!is_artwork_rect_visible(&child, below_fold));
+
+                    // Visible on-screen card + within horizontal preload margin -> DO enqueue.
+                    let visible = Rect::from_min_size(pos2(24.0, 40.0), vec2(160.0, 160.0));
+                    paint_artwork_thumb_at(
+                        ui,
+                        &mut cache,
+                        Some("https://i1.sndcdn.com/artworks-visible-1-t300x300.jpg"),
+                        Some('V'),
+                        visible,
+                        CornerRadius::same(8),
+                        &theme,
+                        uv,
+                    );
+                    let preload_right = Rect::from_min_size(
+                        pos2(screen.max.x + 60.0, 40.0),
+                        vec2(160.0, 160.0),
+                    );
+                    paint_artwork_thumb_at(
+                        ui,
+                        &mut cache,
+                        Some("https://i1.sndcdn.com/artworks-preload-2-t300x300.jpg"),
+                        Some('P'),
+                        preload_right,
+                        CornerRadius::same(8),
+                        &theme,
+                        uv,
+                    );
+                    assert_eq!(
+                        cache.in_flight_len(),
+                        2,
+                        "visible and preload-margin covers must enqueue artwork fetches"
+                    );
+                });
+            },
+        );
     }
 }

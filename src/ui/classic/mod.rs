@@ -324,8 +324,13 @@ impl ClassicShell {
         self.shelf_scroll_active
     }
 
+    /// Returns `true` while a backdrop color/cover crossfade or Now Playing accent transition is active.
+    pub fn is_backdrop_animating(&self) -> bool {
+        self.backdrop_animating
+    }
+
     /// Animations that only update the `Kawarp` backdrop / vinyl spin / buffering indicator
-    /// and are capped strictly at 30 FPS (`33ms`).
+    /// (paced at `PaceMode::Shader` ~28 ms / 36 FPS on 144 Hz when focused, 4 FPS unfocused, 0 FPS paused).
     pub fn is_shader_only_animating(&self) -> bool {
         self.backdrop_animating || self.bg_drift_active || self.disc_spin_active
     }

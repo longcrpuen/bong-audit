@@ -6,14 +6,14 @@ use std::time::{Duration, Instant, SystemTime};
 use egui::{Color32, ColorImage, TextureHandle, TextureOptions};
 use tokio::sync::Semaphore;
 
-pub const ARTWORK_DIM: u32 = 300;
-const DISK_CACHE_KEY_PREFIX: &[u8] = b"t300v2:";
+pub const ARTWORK_DIM: u32 = 240;
+const DISK_CACHE_KEY_PREFIX: &[u8] = b"t240v3:";
 pub const BACKDROP_DIM: usize = 64;
 pub const PALETTE_SAMPLE_SIZE: usize = 64;
 pub const BACKDROP_TINT: f32 = 0.45;
 pub const BACKDROP_TINT_LUMA: f32 = 110.0;
 /// GPU texture memory budget before least-recently-drawn covers are evicted down to 3/4.
-pub const TEXTURE_BUDGET: usize = 64 * 1024 * 1024;
+pub const TEXTURE_BUDGET: usize = 32 * 1024 * 1024;
 pub const TEXTURE_EVICT_TARGET: usize = TEXTURE_BUDGET * 3 / 4;
 /// Covers >= 1 MiB not drawn for 30s are evicted even under budget.
 pub const BIG_TEXTURE_BYTES: usize = 1024 * 1024;
@@ -197,6 +197,11 @@ impl ArtworkCache {
     #[cfg(test)]
     pub fn total_bytes(&self) -> usize {
         self.total_bytes
+    }
+
+    #[cfg(test)]
+    pub fn in_flight_len(&self) -> usize {
+        self.in_flight.len()
     }
 
     /// Pins the currently playing/loading cover and active backdrop cover against eviction.
@@ -470,13 +475,20 @@ impl ArtworkCache {
         }
     }
 
+    /// Returns an already-uploaded texture ID without enqueueing a network or disk fetch.
+    pub fn get_cached(&mut self, url: &str) -> Option<egui::TextureId> {
+        let trimmed = url.trim();
+        let entry = self.entries.get_mut(trimmed)?;
+        self.access_clock = self.access_clock.wrapping_add(1);
+        entry.last_used = self.access_clock;
+        entry.drawn = Instant::now();
+        Some(entry.texture.id())
+    }
+
     pub fn get_or_request(&mut self, ctx: &egui::Context, url: &str) -> Option<egui::TextureId> {
         let trimmed = url.trim();
-        if let Some(entry) = self.entries.get_mut(trimmed) {
-            self.access_clock = self.access_clock.wrapping_add(1);
-            entry.last_used = self.access_clock;
-            entry.drawn = Instant::now();
-            return Some(entry.texture.id());
+        if let Some(id) = self.get_cached(trimmed) {
+            return Some(id);
         }
 
         if !is_http_url(trimmed)
@@ -901,9 +913,9 @@ mod tests {
 
     #[test]
     fn decode_square_keeps_crisp_card_resolution_and_disk_key_is_versioned() {
-        assert!((256..=300).contains(&ARTWORK_DIM));
-        assert_eq!(TEXTURE_BUDGET, 64 * 1024 * 1024);
-        assert_eq!(TEXTURE_EVICT_TARGET, 48 * 1024 * 1024);
+        assert_eq!(ARTWORK_DIM, 240);
+        assert_eq!(TEXTURE_BUDGET, 32 * 1024 * 1024);
+        assert_eq!(TEXTURE_EVICT_TARGET, 24 * 1024 * 1024);
         assert_eq!(DISK_BUDGET, 64 * 1024 * 1024);
 
         let img_500 = image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(
@@ -916,16 +928,20 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
             .expect("encode 500x500 png");
         let decoded = decode_square(&png_bytes).expect("decode 500x500 png");
-        assert_eq!(decoded.size, [ARTWORK_DIM as usize, ARTWORK_DIM as usize]);
+        assert_eq!(decoded.size, [240, 240]);
 
         let url = "https://i1.sndcdn.com/artworks-000123-abc-t300x300.jpg";
-        let mut legacy_hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in url.as_bytes() {
-            legacy_hash ^= u64::from(b);
-            legacy_hash = legacy_hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        let legacy_path = Path::new("thumbs").join(format!("{legacy_hash:016x}"));
-        assert_ne!(disk_cache_path(Path::new("thumbs"), url), legacy_path);
+        let fnv = |prefix: &[u8]| {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in prefix.iter().chain(url.as_bytes()) {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            Path::new("thumbs").join(format!("{h:016x}"))
+        };
+        let current = disk_cache_path(Path::new("thumbs"), url);
+        assert_ne!(current, fnv(b""));
+        assert_ne!(current, fnv(b"t300v2:"));
     }
 
     #[test]
@@ -1132,14 +1148,14 @@ mod tests {
         let pinned_bg = "https://example.com/backdrop.jpg";
         cache.set_pinned(&ctx, Some(pinned_active), Some(pinned_bg));
 
-        let chunk = 16 * 1024 * 1024;
+        let chunk = 8 * 1024 * 1024;
         cache.insert_with_bytes_at(&ctx, pinned_active.into(), chunk, now);
         cache.insert_with_bytes_at(&ctx, pinned_bg.into(), chunk, now);
         cache.insert_with_bytes_at(&ctx, "https://example.com/old-1.jpg".into(), chunk, now);
         cache.insert_with_bytes_at(&ctx, "https://example.com/old-2.jpg".into(), chunk, now);
         assert_eq!(cache.total_bytes(), TEXTURE_BUDGET);
 
-        // Exceeds 64 MiB -> evicts oldest unpinned entries down to <= 48 MiB (3/4), keeping pins.
+        // Exceeds 32 MiB -> evicts oldest unpinned entries down to <= 24 MiB (3/4), keeping pins.
         cache.insert_with_bytes_at(&ctx, "https://example.com/new.jpg".into(), chunk, now);
         assert!(cache.total_bytes() <= TEXTURE_EVICT_TARGET);
         assert!(cache.contains(pinned_active));

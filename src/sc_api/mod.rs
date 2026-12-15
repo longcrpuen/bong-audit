@@ -1180,7 +1180,9 @@ impl ScClient {
 
     async fn discover_system_urns(&self, cancel: &CancellationToken) -> Vec<String> {
         if let Some(cached) = self.discovered_system_urns.read().await.clone() {
-            return cached;
+            if !cached.is_empty() {
+                return cached;
+            }
         }
         let endpoint = format!("{}/mixed-selections", self.api_base);
         let urns = match self
@@ -1205,7 +1207,9 @@ impl ScClient {
                 Vec::new()
             }
         };
-        *self.discovered_system_urns.write().await = Some(urns.clone());
+        if !urns.is_empty() {
+            *self.discovered_system_urns.write().await = Some(urns.clone());
+        }
         urns
     }
 
@@ -1269,7 +1273,9 @@ impl ScClient {
                     .collect();
                 if !selections.is_empty() {
                     let urns = collect_discovered_system_urns(&selections);
-                    *self.discovered_system_urns.write().await = Some(urns);
+                    if !urns.is_empty() {
+                        *self.discovered_system_urns.write().await = Some(urns);
+                    }
                     return Ok(selections);
                 }
             }
@@ -4463,5 +4469,68 @@ mod tests {
             ext_summary.artwork_url.as_deref(),
             Some("https://cdn.example.com/cover-large.jpg")
         );
+    }
+
+    #[tokio::test]
+    async fn discover_system_urns_does_not_cache_empty_on_transient_error_and_retries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = if n == 0 {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_string()
+                    } else {
+                        let body = r#"{"collection":[{"urn":"soundcloud:selections:1","title":"Charts","items":{"collection":[{"urn":"soundcloud:system-playlists:charts-top:all-music:vn","title":"Top 50"}]}}]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let db = Db::open_in_memory().expect("in-memory db");
+        db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+            .expect("seed client_id");
+        let client = ScClient::new_with_api_base(db, format!("http://{addr}")).expect("client");
+        let cancel = CancellationToken::new();
+
+        // First call sees 500 -> returns empty and must NOT cache an empty Vec.
+        let first = client.discover_system_urns(&cancel).await;
+        assert!(first.is_empty());
+        assert!(client.discovered_system_urns.read().await.is_none());
+
+        // Second call retries and caches the discovered URN.
+        let second = client.discover_system_urns(&cancel).await;
+        assert_eq!(
+            second,
+            vec!["soundcloud:system-playlists:charts-top:all-music:vn".to_string()]
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // Third call hits the cache without another HTTP request.
+        let third = client.discover_system_urns(&cancel).await;
+        assert_eq!(third, second);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        srv.abort();
     }
 }

@@ -600,6 +600,10 @@ impl BongApp {
         self.shell.has_active_scroll()
     }
 
+    pub fn is_backdrop_animating(&self) -> bool {
+        self.shell.classic().is_backdrop_animating()
+    }
+
     pub fn is_shader_only_animating(&self) -> bool {
         self.shell.classic().is_shader_only_animating() || self.was_playing_last_frame
     }
