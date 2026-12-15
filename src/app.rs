@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
-use std::sync::mpsc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc as tokio_mpsc;
 
 use bong::audio::{AudioEngine, AudioState, ProcessMemoryMb, read_process_memory_mb};
 use bong::db::Db;
+use bong::downloads::{DownloadEvent, DownloadManager};
 use bong::models::{
     ArtistSummary, ChartKind, EXPLORE_GENRES, MixedSelection, PagedResult, PlayHistoryEntry,
     PlaylistRawLoad, PlaylistSummary, RepeatMode, ResolvedResource, Track, UnifiedSearchResults,
@@ -33,10 +34,10 @@ use crate::ui::classic::{ClassicFrameInput, ClassicShell, arrive};
 use crate::ui::row_drag::RowDrag;
 use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{
-    ArtistPageState, ArtistSubTab, ExploreChartPage, ExploreState, HomeFeedState, LibrarySubTab,
-    NavDestination, PagedListState, PlayerBarActions, PlaylistPageState, SEARCH_DEBOUNCE_MS,
-    SearchState, SearchTab, ToastUndoAction, ViewsActions, WindowActions,
-    looks_like_soundcloud_url,
+    ArtistPageState, ArtistSubTab, DownloadsUiState, ExploreChartPage, ExploreState,
+    HomeFeedState, LibrarySubTab, NavDestination, PagedListState, PlayerBarActions,
+    PlaylistPageState, SEARCH_DEBOUNCE_MS, SearchState, SearchTab, ToastUndoAction, ViewsActions,
+    WindowActions, looks_like_soundcloud_url,
 };
 use crate::ui::volume_wheel::{self, VolumeWheel};
 use crate::ui::wallpaper::WallpaperBackdrop;
@@ -320,6 +321,9 @@ pub struct BongApp {
     seek_wheel: SeekWheel,
     cache_storage: cache::Storage,
     data_dir: PathBuf,
+    download_mgr: DownloadManager,
+    download_rx: mpsc::Receiver<DownloadEvent>,
+    downloads_ui: DownloadsUiState,
     search_state: SearchState,
     search_tab_cancel: Option<CancellationToken>,
     search_more_cancel: Option<CancellationToken>,
@@ -391,8 +395,10 @@ pub struct BongApp {
 
 impl Drop for BongApp {
     fn drop(&mut self) {
-        // Break any closure-held `AudioEngine` reference before runtime shutdown.
+        // Break any closure-held `AudioEngine` / `DownloadManager` references before runtime shutdown.
         self.engine.clear_ui_wakeup();
+        self.download_mgr.clear_ui_wakeup();
+        self.download_mgr.cancel_all();
         // Close the SMTC channel and join `bong-smtc` while `HWND` is still alive.
         self.smtc_tx.take();
         if let Some(handle) = self.smtc_worker.take() {
@@ -426,11 +432,30 @@ impl BongApp {
         let liked_tracks = db.list_liked_tracks().unwrap_or_default();
         let liked_ids = liked_tracks.iter().map(|t| t.id).collect();
         let history = db.list_play_history(50).unwrap_or_default();
+        let data_dir = cache::resolve_data_dir(config_path.as_deref());
+        let downloads_dir = data_dir.join("downloads");
+        let (download_mgr, download_rx) = DownloadManager::new(
+            downloads_dir.clone(),
+            db.clone(),
+            sc.clone(),
+            rt.handle().clone(),
+        );
+        let initial_downloads = db.list_downloads().unwrap_or_default();
+        let stale_mgr = download_mgr.clone();
+        engine.set_download_index(
+            download_mgr.index(),
+            Some(Arc::new(move |track_id| {
+                stale_mgr.reconcile_missing_track(track_id);
+            })),
+        );
+        if config_path.is_some() {
+            download_mgr.spawn_startup_reconcile();
+        }
+
         // Lazy restore: metadata only; audio starts when the user presses Play.
         if let Some(last) = history.first() {
             engine.restore_idle_track(last.to_track());
         }
-        let data_dir = cache::resolve_data_dir(config_path.as_deref());
         let thumbs_dir = config_path
             .as_deref()
             .and_then(|p| p.parent())
@@ -441,7 +466,7 @@ impl BongApp {
         let theme_preset = ThemePreset::BongWarm;
         let wallpaper_path = None;
 
-        let artwork = match thumbs_dir {
+        let mut artwork = match thumbs_dir {
             Some(dir) => ArtworkCache::new_with_disk_dir(
                 sc.artwork_http_client().clone(),
                 rt.handle().clone(),
@@ -449,6 +474,16 @@ impl BongApp {
             ),
             None => ArtworkCache::new(sc.artwork_http_client().clone(), rt.handle().clone()),
         };
+        for dl in &initial_downloads {
+            if let Some(ref cover) = dl.cover_path {
+                artwork.register_local_cover(dl.artwork_url.as_deref(), Path::new(cover));
+            }
+        }
+        let mut downloads_ui = DownloadsUiState {
+            downloads_dir,
+            ..Default::default()
+        };
+        downloads_ui.set_items(initial_downloads);
         let (search_tx, search_rx) = mpsc::channel();
         let (suggest_tx, suggest_rx) = mpsc::channel();
         let (history_backfill_tx, history_backfill_rx) = mpsc::channel();
@@ -486,6 +521,9 @@ impl BongApp {
             seek_wheel: SeekWheel::default(),
             cache_storage: cache::Storage::default(),
             data_dir,
+            download_mgr,
+            download_rx,
+            downloads_ui,
             search_state: SearchState::default(),
             search_tab_cancel: None,
             search_more_cancel: None,
@@ -556,6 +594,100 @@ impl BongApp {
 
     pub fn taskbar_thumbbar_enabled(&self) -> bool {
         self.shell.classic().appearance.audio_dsp.taskbar_thumbbar
+    }
+
+    pub fn set_download_repaint_wakeup(&self, wakeup: Arc<dyn Fn() + Send + Sync>) {
+        self.download_mgr.set_ui_wakeup(wakeup);
+    }
+
+    fn poll_download_events(&mut self) {
+        while let Ok(ev) = self.download_rx.try_recv() {
+            match &ev {
+                DownloadEvent::Completed { item } => {
+                    if let Some(ref cover) = item.cover_path {
+                        self.artwork.register_local_cover(
+                            item.artwork_url.as_deref(),
+                            Path::new(cover),
+                        );
+                    }
+                    self.shell.classic_mut().toast.show(
+                        format!("Đã tải xong: {}", item.title),
+                        None,
+                        Instant::now(),
+                    );
+                }
+                DownloadEvent::Failed { title, error, .. } => {
+                    self.shell.classic_mut().toast.show(
+                        format!("Tải thất bại ({title}): {error}"),
+                        None,
+                        Instant::now(),
+                    );
+                }
+                DownloadEvent::Removed { track_id } => {
+                    if let Some(prev) = self
+                        .downloads_ui
+                        .items
+                        .iter()
+                        .find(|d| d.track_id == *track_id)
+                    {
+                        self.artwork.unregister_local_cover(
+                            prev.artwork_url.as_deref(),
+                            prev.cover_path.as_deref().map(Path::new),
+                        );
+                    }
+                }
+                DownloadEvent::ClearedAll { removed_count } => {
+                    self.artwork.clear_local_covers();
+                    self.shell.classic_mut().toast.show(
+                        format!("Đã xóa {removed_count} bài hát đã tải"),
+                        None,
+                        Instant::now(),
+                    );
+                }
+                DownloadEvent::Queued { track } => {
+                    self.shell.classic_mut().toast.show_download(
+                        track.id,
+                        &track.title,
+                        0.0,
+                        Instant::now(),
+                    );
+                }
+                DownloadEvent::Progress {
+                    track_id, progress, ..
+                } => {
+                    let toast = &mut self.shell.classic_mut().toast;
+                    if toast.download.is_some_and(|(id, _)| id == *track_id) {
+                        let job = self.downloads_ui.active.iter().find(|j| j.track.id == *track_id);
+                        if let Some(job) = job {
+                            toast.show_download(
+                                *track_id,
+                                &job.track.title,
+                                *progress,
+                                Instant::now(),
+                            );
+                        }
+                    }
+                }
+                DownloadEvent::Cancelled { track_id } => {
+                    let toast = &mut self.shell.classic_mut().toast;
+                    if toast.download.is_some_and(|(id, _)| id == *track_id) {
+                        toast.clear();
+                    }
+                }
+            }
+            self.downloads_ui.apply_event(&ev);
+        }
+    }
+
+    fn reveal_download(&self, track_id: u64) {
+        let audio = self
+            .downloads_ui
+            .items
+            .iter()
+            .find(|d| d.track_id == track_id)
+            .map(|d| PathBuf::from(&d.audio_path))
+            .unwrap_or_default();
+        bong::downloads::reveal_in_explorer(&audio, &self.downloads_ui.downloads_dir);
     }
 
     pub fn audio_engine(&self) -> AudioEngine {
@@ -3278,6 +3410,22 @@ impl BongApp {
             }
             ctx.request_repaint();
         }
+        if let Some(track) = actions.download_track {
+            self.download_mgr.enqueue(track, None);
+        }
+        if let Some(track_id) = actions.reveal_download {
+            self.reveal_download(track_id);
+        }
+        if let Some(track_id) = actions.cancel_download {
+            self.download_mgr.cancel_download(track_id);
+        }
+        if let Some(track_id) = actions.remove_download {
+            self.download_mgr.remove_download(track_id);
+            self.shell
+                .classic_mut()
+                .toast
+                .show("Đã xóa bản tải xuống", None, Instant::now());
+        }
     }
 
     fn apply_views_actions(
@@ -3408,7 +3556,9 @@ impl BongApp {
                 let post = self.engine.snapshot();
                 self.maybe_trigger_auto_vibe(ctx, &post);
                 queue_mutated = true;
-            } else if !entry.transcodings.is_empty() {
+            } else if !entry.transcodings.is_empty()
+                || self.download_mgr.index().contains(entry.track_id)
+            {
                 self.engine.play_track_now(entry.to_track());
                 let post = self.engine.snapshot();
                 self.maybe_trigger_auto_vibe(ctx, &post);
@@ -3444,6 +3594,7 @@ impl BongApp {
             match sub {
                 LibrarySubTab::Liked => self.refresh_liked(ctx),
                 LibrarySubTab::History => self.refresh_history(ctx),
+                LibrarySubTab::Downloads => {}
             }
         }
         if let Some(kind) = actions.select_explore_kind {
@@ -3642,6 +3793,55 @@ impl BongApp {
             ctx.request_repaint();
         }
 
+        if let Some(track) = actions.download_track {
+            self.download_mgr.enqueue(track, None);
+        }
+        if let Some(track_id) = actions.reveal_download {
+            self.reveal_download(track_id);
+        }
+        if let Some(track_id) = actions.cancel_download {
+            self.download_mgr.cancel_download(track_id);
+        }
+        if actions.cancel_all_downloads {
+            self.download_mgr.cancel_all();
+        }
+        if let Some(track_id) = actions.remove_download {
+            self.download_mgr.remove_download(track_id);
+            self.shell
+                .classic_mut()
+                .toast
+                .show("Đã xóa bản tải xuống", None, Instant::now());
+        }
+        if let Some((playlist_id, tracks)) = actions.download_playlist_tracks {
+            let queued = self.download_mgr.enqueue_batch(tracks, Some(playlist_id));
+            let msg = if queued > 0 {
+                format!("Đã thêm {queued} bài hát vào hàng tải")
+            } else {
+                "Tất cả bài hát trong playlist đã tải hoặc đang tải".to_string()
+            };
+            self.shell.classic_mut().toast.show(msg, None, Instant::now());
+        }
+        if actions.open_downloads_dir {
+            let dir = self.downloads_ui.downloads_dir.clone();
+            let _ = std::fs::create_dir_all(&dir);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(&dir)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn();
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+            }
+        }
+        if actions.clear_all_downloads {
+            self.download_mgr.clear_all_downloads();
+        }
+
         if queue_mutated {
             ctx.request_repaint();
         }
@@ -3783,6 +3983,7 @@ impl BongApp {
     /// and keeps Windows SMTC metadata & status synchronized.
     pub fn sync_background(&mut self, ctx: &egui::Context) {
         self.poll_async_results();
+        self.poll_download_events();
         let state = self.engine.snapshot();
         self.maybe_trigger_auto_vibe(ctx, &state);
         if self.was_playing_last_frame
@@ -3825,6 +4026,7 @@ impl BongApp {
             self.maybe_start_home_feed(ctx, false);
         }
         self.poll_async_results();
+        self.poll_download_events();
         self.maybe_spawn_autocomplete(ctx);
 
         if self.shell.classic().nav == NavDestination::Settings
@@ -3951,6 +4153,7 @@ impl BongApp {
                     seek_wheel: &mut self.seek_wheel,
                     cache_storage: &mut self.cache_storage,
                     data_dir: &self.data_dir,
+                    downloads: &mut self.downloads_ui,
                 },
             )
         };
@@ -6262,6 +6465,7 @@ mod tests {
                             seek_wheel: &mut app.seek_wheel,
                             cache_storage: &mut app.cache_storage,
                             data_dir: &app.data_dir,
+                            downloads: &mut app.downloads_ui,
                         },
                     );
                 },

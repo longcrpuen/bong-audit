@@ -1,20 +1,33 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use bong::audio::AudioState;
-use bong::models::{PlayHistoryEntry, Track};
-use egui::{Align, CornerRadius, Frame, Id, Layout, Rect, RichText, Stroke, vec2};
+use bong::models::{DownloadedTrack, PlayHistoryEntry, Track, format_bytes_human};
+use egui::{
+    Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect, RichText, Sense,
+    Stroke, UiBuilder, pos2, vec2,
+};
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::arrive;
-use crate::ui::classic::icons;
+use crate::ui::classic::icons::{self, HeartAction};
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
-    SQUARE_CARD_GAP, TRACK_ROW_GAP, SmoothShelf, empty_box, render_clickable_track_row,
-    render_shelf_header, render_square_track_card, render_track_rows_slice_draggable,
-    show_vertical_scroll, square_card_size, visible_rows_range,
+    SQUARE_CARD_GAP, TRACK_ROW_GAP, TRACK_THUMB_PX, SmoothShelf, apply_download_menu_action,
+    clickable_artist_label, current_bar_color, empty_box, frame_download_status,
+    is_pointer_dragging, is_row_menu_open, paint_artwork_thumb_at, paint_current_row_left_bar,
+    paint_row_thumb_overlay, render_clickable_track_row_with_status, render_shelf_header,
+    render_square_track_card_with_download, render_track_context_menu_button_with_download,
+    render_track_rows_slice_draggable, row_hover_t, row_pill_fill_for_theme_with_look,
+    scaled_row_rect, set_frame_download_status, show_vertical_scroll, square_card_size,
+    visible_rows_range,
 };
+use crate::ui::color::unorm_ink;
 use crate::ui::row_drag::{self, RowDrag};
-use crate::ui::state::{LibrarySubTab, NavDestination, ViewsActions};
+use crate::ui::state::{
+    DownloadsUiState, LibrarySubTab, NavDestination, TrackDownloadStatus, ViewsActions,
+    format_duration_ms,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_library_view_with_drag(
@@ -25,6 +38,7 @@ pub fn render_library_view_with_drag(
     liked_tracks: &[Track],
     liked_ids: &HashSet<u64>,
     history: &[PlayHistoryEntry],
+    downloads: &mut DownloadsUiState,
     reset_scroll: bool,
     artwork: &mut ArtworkCache,
     mut row_drag: Option<&mut Option<RowDrag>>,
@@ -32,6 +46,7 @@ pub fn render_library_view_with_drag(
 ) -> (ViewsActions, f32, Id) {
     let mut actions = ViewsActions::default();
     let active_id = state.active_track.as_ref().map(|t| t.id);
+    set_frame_download_status(ui.ctx(), Arc::clone(&downloads.status_map));
 
     let salt = NavDestination::Library.scroll_id_salt();
     let scroll_out = show_vertical_scroll(ui, salt, reset_scroll, |ui| {
@@ -56,6 +71,10 @@ pub fn render_library_view_with_drag(
                             LibrarySubTab::Liked,
                             format!("Đã thích ({})", liked_tracks.len()),
                         ),
+                        (
+                            LibrarySubTab::Downloads,
+                            format!("Đã tải xuống ({})", downloads.items.len()),
+                        ),
                     ] {
                         let selected = sub_tab == tab;
                         let (chip_fill, _, chip_fg) = theme.chip(selected);
@@ -79,6 +98,13 @@ pub fn render_library_view_with_drag(
                             LibrarySubTab::History => {
                                 history.iter().map(PlayHistoryEntry::to_track).collect()
                             }
+                            LibrarySubTab::Downloads => filter_downloaded_items(
+                                &downloads.items,
+                                &downloads.filter_query,
+                            )
+                            .into_iter()
+                            .map(DownloadedTrack::to_track)
+                            .collect(),
                         };
                         let (cta_fill, cta_hover, cta_fg) = theme.primary_cta();
                         if !play_all_tracks.is_empty()
@@ -98,6 +124,23 @@ pub fn render_library_view_with_drag(
                             actions.set_queue_and_play = Some((play_all_tracks, 0));
                         }
                         let (sec_fill, _, sec_fg) = theme.secondary_button();
+                        if sub_tab == LibrarySubTab::Downloads
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Mở thư mục")
+                                            .font(theme.medium(12.0))
+                                            .color(sec_fg),
+                                    )
+                                    .fill(sec_fill)
+                                    .stroke(Stroke::NONE)
+                                    .min_size(vec2(0.0, theme.classic.chip_height))
+                                    .corner_radius(CornerRadius::same(theme.classic.chip_radius)),
+                                )
+                                .clicked()
+                        {
+                            actions.open_downloads_dir = true;
+                        }
                         if sub_tab == LibrarySubTab::History
                             && ui
                                 .add(
@@ -158,25 +201,42 @@ pub fn render_library_view_with_drag(
                                                         );
                                                     }
                                                 }
-                                                let (clicked, artist_clicked) =
-                                                    render_square_track_card(
-                                                        ui,
-                                                        theme,
-                                                        artwork,
-                                                        ("lib_liked_card", track.id),
-                                                        &track.title,
-                                                        &track.artist,
-                                                        track.artwork_url.as_deref(),
-                                                        active_id == Some(track.id),
-                                                        state.is_playing,
-                                                    );
+                                                let dl_status = frame_download_status(ui.ctx(), track.id);
+                                                let card_out = render_square_track_card_with_download(
+                                                    ui,
+                                                    theme,
+                                                    artwork,
+                                                    ("lib_liked_card", track.id),
+                                                    &track.title,
+                                                    &track.artist,
+                                                    track.artwork_url.as_deref(),
+                                                    active_id == Some(track.id),
+                                                    state.is_playing,
+                                                    true,
+                                                    dl_status,
+                                                );
                                                 ui.set_opacity(prev_op);
-                                                if artist_clicked {
+                                                if card_out.play_next_clicked {
+                                                    actions.play_next = Some(track.clone());
+                                                }
+                                                if card_out.enqueue_clicked {
+                                                    actions.enqueue = Some(track.clone());
+                                                }
+                                                if card_out.copy_url_clicked {
+                                                    actions.copy_url =
+                                                        Some(track.permalink_url.clone());
+                                                }
+                                                apply_download_menu_action(
+                                                    card_out.download_action,
+                                                    track,
+                                                    &mut actions,
+                                                );
+                                                if card_out.artist_clicked {
                                                     actions.open_artist_by_name = Some((
                                                         track.artist.clone(),
                                                         track.permalink_url.clone(),
                                                     ));
-                                                } else if clicked {
+                                                } else if card_out.clicked {
                                                     actions.set_queue_and_play =
                                                         Some((liked_tracks.to_vec(), idx));
                                                 }
@@ -256,25 +316,46 @@ pub fn render_library_view_with_drag(
                                                         );
                                                     }
                                                 }
-                                                let (clicked, artist_clicked) =
-                                                    render_square_track_card(
-                                                        ui,
-                                                        theme,
-                                                        artwork,
-                                                        ("lib_hist_card", entry.track_id),
-                                                        &entry.title,
-                                                        &entry.artist,
-                                                        entry.artwork_url.as_deref(),
-                                                        active_id == Some(entry.track_id),
-                                                        state.is_playing,
-                                                    );
+                                                let dl_status =
+                                                    frame_download_status(ui.ctx(), entry.track_id);
+                                                let card_out = render_square_track_card_with_download(
+                                                    ui,
+                                                    theme,
+                                                    artwork,
+                                                    ("lib_hist_card", entry.track_id),
+                                                    &entry.title,
+                                                    &entry.artist,
+                                                    entry.artwork_url.as_deref(),
+                                                    active_id == Some(entry.track_id),
+                                                    state.is_playing,
+                                                    true,
+                                                    dl_status,
+                                                );
                                                 ui.set_opacity(prev_op);
-                                                if artist_clicked {
+                                                if card_out.play_next_clicked {
+                                                    actions.play_next = Some((*entry).to_track());
+                                                }
+                                                if card_out.enqueue_clicked {
+                                                    actions.enqueue = Some((*entry).to_track());
+                                                }
+                                                if card_out.copy_url_clicked {
+                                                    actions.copy_url =
+                                                        Some(entry.permalink_url.clone());
+                                                }
+                                                if let Some(dl_act) = card_out.download_action {
+                                                    let t = (*entry).to_track();
+                                                    apply_download_menu_action(
+                                                        Some(dl_act),
+                                                        &t,
+                                                        &mut actions,
+                                                    );
+                                                }
+                                                if card_out.artist_clicked {
                                                     actions.open_artist_by_name = Some((
                                                         entry.artist.clone(),
                                                         entry.permalink_url.clone(),
                                                     ));
-                                                } else if clicked {
+                                                } else if card_out.clicked {
                                                     actions.play_history_entry =
                                                         Some((*entry).clone());
                                                 }
@@ -320,7 +401,8 @@ pub fn render_library_view_with_drag(
                                     }
                                     let is_active = active_id == Some(entry.track_id);
                                     let is_liked = liked_ids.contains(&entry.track_id);
-                                    let outcome = render_clickable_track_row(
+                                    let dl_status = frame_download_status(ui.ctx(), entry.track_id);
+                                    let outcome = render_clickable_track_row_with_status(
                                         ui,
                                         theme,
                                         artwork,
@@ -332,6 +414,7 @@ pub fn render_library_view_with_drag(
                                         is_active,
                                         state.is_playing,
                                         is_liked,
+                                        dl_status,
                                     );
                                     ui.set_opacity(prev_op);
                                     if outcome.artist_clicked {
@@ -350,6 +433,10 @@ pub fn render_library_view_with_drag(
                                     if outcome.like_clicked {
                                         actions.toggle_like = Some(entry.to_track());
                                     }
+                                    if let Some(dl_act) = outcome.download_action {
+                                        let t = entry.to_track();
+                                        apply_download_menu_action(Some(dl_act), &t, &mut actions);
+                                    }
                                     if outcome.row_clicked {
                                         actions.play_history_entry = Some(entry.clone());
                                     }
@@ -366,6 +453,18 @@ pub fn render_library_view_with_drag(
                             }
                         }
                     }
+                    LibrarySubTab::Downloads => {
+                        render_downloads_subtab(
+                            ui,
+                            theme,
+                            state,
+                            liked_ids,
+                            downloads,
+                            artwork,
+                            row_drag,
+                            &mut actions,
+                        );
+                    }
                 }
                 let bottom_sp = theme.page_bottom_spacer();
                 if bottom_sp > 0.0 {
@@ -375,4 +474,683 @@ pub fn render_library_view_with_drag(
     });
 
     (actions, scroll_out.state.offset.y, scroll_out.id)
+}
+
+fn filter_downloaded_items<'a>(
+    items: &'a [DownloadedTrack],
+    filter_query: &str,
+) -> Vec<&'a DownloadedTrack> {
+    let q = filter_query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return items.iter().collect();
+    }
+    items
+        .iter()
+        .filter(|item| {
+            item.title.to_ascii_lowercase().contains(&q)
+                || item.artist.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_downloads_subtab(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    state: &AudioState,
+    liked_ids: &HashSet<u64>,
+    downloads: &mut DownloadsUiState,
+    artwork: &mut ArtworkCache,
+    mut row_drag: Option<&mut Option<RowDrag>>,
+    actions: &mut ViewsActions,
+) {
+    let active_id = state.active_track.as_ref().map(|t| t.id);
+
+    // Summary + lightweight local filter bar
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.spacing_mut().item_spacing.y = 8.0;
+
+        let summary_text = format!(
+            "{} bài hát • {}",
+            downloads.items.len(),
+            format_bytes_human(downloads.total_bytes)
+        );
+        ui.label(
+            RichText::new(summary_text)
+                .font(theme.medium(13.0))
+                .color(theme.on_surface_variant),
+        );
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !downloads.filter_query.is_empty() {
+                let clear_resp = icons::icon_only_button(
+                    ui,
+                    vec2(26.0, 26.0),
+                    CornerRadius::same(13),
+                    unorm_ink(theme.is_light, 0.06),
+                    unorm_ink(theme.is_light, 0.14),
+                    Some("Xóa bộ lọc"),
+                    |p, c, _| icons::paint_close_icon(p, c, 12.0, theme.on_surface_variant),
+                );
+                if clear_resp.clicked() {
+                    downloads.filter_query.clear();
+                }
+            }
+
+            let filter_w = ui.available_width().clamp(160.0, 280.0);
+            Frame::new()
+                .fill(unorm_ink(theme.is_light, 0.06))
+                .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.10)))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.set_width(filter_w);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut downloads.filter_query)
+                            .frame(false)
+                            .font(theme.body_font(12.5))
+                            .text_color(theme.on_surface)
+                            .hint_text(
+                                RichText::new("Lọc theo tên bài hoặc nghệ sĩ...")
+                                    .font(theme.body_font(12.5))
+                                    .color(theme.on_surface_variant),
+                            ),
+                    );
+                });
+        });
+    });
+
+    // Active download jobs (shown only while queued or downloading)
+    if !downloads.active.is_empty() {
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Đang tải xuống ({})", downloads.active.len()))
+                    .font(theme.display(16.0))
+                    .color(theme.on_surface),
+            );
+            if downloads.active.len() >= 2 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (sec_fill, _, sec_fg) = theme.secondary_button();
+                    let btn = egui::Button::new(
+                        RichText::new("Hủy tất cả")
+                            .font(theme.medium(12.0))
+                            .color(sec_fg),
+                    )
+                    .fill(sec_fill)
+                    .stroke(Stroke::NONE)
+                    .min_size(vec2(0.0, 28.0))
+                    .corner_radius(CornerRadius::same(12));
+                    if ui.add(btn).clicked() {
+                        actions.cancel_all_downloads = true;
+                    }
+                });
+            }
+        });
+        ui.add_space(6.0);
+
+        for job in &downloads.active {
+            Frame::new()
+                .fill(theme.panel_fill(theme.surface_container))
+                .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let art_sz = vec2(38.0, 38.0);
+                        let (art_rect, _) = ui.allocate_exact_size(art_sz, Sense::empty());
+                        paint_artwork_thumb_at(
+                            ui,
+                            artwork,
+                            job.track.artwork_url.as_deref(),
+                            job.track.title.chars().next(),
+                            art_rect,
+                            CornerRadius::same(theme.classic.thumb_radius),
+                            theme,
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        );
+                        ui.add_space(10.0);
+
+                        let cancel_w = 64.0_f32;
+                        let center_w = (ui.available_width() - cancel_w - 12.0).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(center_w, 38.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&job.track.title)
+                                                .font(theme.semibold(13.5))
+                                                .color(theme.on_surface),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let pct_text = if !job.started {
+                                            "Đang chờ...".to_string()
+                                        } else if job.progress > 0.0 {
+                                            format!("{}%", (job.progress * 100.0).round() as u32)
+                                        } else {
+                                            format_bytes_human(job.bytes_downloaded)
+                                        };
+                                        ui.label(
+                                            RichText::new(pct_text)
+                                                .font(theme.regular(11.5))
+                                                .color(theme.primary),
+                                        );
+                                    });
+                                });
+
+                                let bar_w = ui.available_width().max(60.0);
+                                let (bar_rect, _) =
+                                    ui.allocate_exact_size(vec2(bar_w, 4.0), Sense::empty());
+                                ui.painter().rect_filled(
+                                    bar_rect,
+                                    CornerRadius::same(2),
+                                    unorm_ink(theme.is_light, 0.12),
+                                );
+                                let frac = if job.started {
+                                    job.progress.clamp(0.06, 1.0)
+                                } else {
+                                    0.06
+                                };
+                                let fill_rect = Rect::from_min_size(
+                                    bar_rect.min,
+                                    vec2((bar_rect.width() * frac).max(6.0), bar_rect.height()),
+                                );
+                                ui.painter().rect_filled(
+                                    fill_rect,
+                                    CornerRadius::same(2),
+                                    theme.primary,
+                                );
+                            },
+                        );
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (sec_fill, _, sec_fg) = theme.secondary_button();
+                            let cancel_btn = egui::Button::new(
+                                RichText::new("Hủy")
+                                    .font(theme.medium(12.0))
+                                    .color(sec_fg),
+                            )
+                            .fill(sec_fill)
+                            .stroke(Stroke::NONE)
+                            .min_size(vec2(52.0, 28.0))
+                            .corner_radius(CornerRadius::same(10));
+                            let resp = ui.add(cancel_btn);
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                actions.cancel_download = Some(job.track.id);
+                            }
+                        });
+                    });
+                });
+            ui.add_space(6.0);
+        }
+    }
+
+    ui.add_space(10.0);
+    let filtered = filter_downloaded_items(&downloads.items, &downloads.filter_query);
+    if downloads.items.is_empty() {
+        empty_box(
+            ui,
+            theme,
+            "Chưa có bài hát nào được tải xuống. Nhấn ⋮ ở bài hát hoặc 'Tải playlist' để nghe ngoại tuyến.",
+        );
+        return;
+    }
+    if filtered.is_empty() {
+        empty_box(ui, theme, "Không tìm thấy bài hát đã tải phù hợp.");
+        return;
+    }
+
+    let queue_tracks: Vec<Track> = filtered.iter().map(|d| d.to_track()).collect();
+    ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
+    let row_h = theme.classic.row_look.height;
+    let stride = row_h + TRACK_ROW_GAP;
+    let list_id = Id::new("bong_lib_downloads_drag");
+    let dl_since = arrive::group(ui, "lib_downloads");
+    let (first, last) =
+        visible_rows_range(filtered.len(), ui.cursor().min.y, stride, ui.clip_rect());
+
+    if first > 0 {
+        let top_h = (first as f32 * stride - TRACK_ROW_GAP).max(0.0);
+        ui.allocate_space(vec2(ui.available_width().max(1.0), top_h));
+    }
+
+    for (idx, item) in filtered.iter().enumerate().take(last).skip(first) {
+        let track = &queue_tracks[idx];
+        arrive::item(ui, dl_since, idx, arrive::RISE, |ui| {
+            let prev_op = ui.opacity();
+            if let Some(drag) = row_drag.as_deref_mut() {
+                row_drag::grip(ui, drag, list_id, idx, track, row_h);
+            }
+            let outcome = render_downloaded_track_row(
+                ui,
+                theme,
+                artwork,
+                ("lib_download_row", item.track_id),
+                item,
+                track,
+                active_id == Some(item.track_id),
+                state.is_playing,
+                liked_ids.contains(&item.track_id),
+            );
+            ui.set_opacity(prev_op);
+            if outcome.artist_clicked {
+                actions.open_artist_by_name = Some((
+                    item.artist.clone(),
+                    item.artist_url.clone().unwrap_or_default(),
+                ));
+            }
+            if outcome.play_next_clicked {
+                actions.play_next = Some(track.clone());
+            }
+            if outcome.enqueue_clicked {
+                actions.enqueue = Some(track.clone());
+            }
+            if outcome.copy_url_clicked {
+                if let Some(ref url) = item.artist_url {
+                    actions.copy_url = Some(url.clone());
+                }
+            }
+            if outcome.like_clicked {
+                actions.toggle_like = Some(track.clone());
+            }
+            if outcome.reveal_clicked {
+                actions.reveal_download = Some(item.track_id);
+            }
+            if outcome.remove_clicked {
+                actions.remove_download = Some(item.track_id);
+            } else if outcome.row_clicked {
+                actions.set_queue_and_play = Some((queue_tracks.clone(), idx));
+            }
+        });
+    }
+
+    if last < filtered.len() {
+        let rem = filtered.len() - last;
+        let bot_h = (rem as f32 * stride - TRACK_ROW_GAP).max(0.0);
+        ui.allocate_space(vec2(ui.available_width().max(1.0), bot_h));
+    }
+    if let Some(drag) = row_drag {
+        row_drag::carry(ui, drag, list_id, theme, artwork);
+    }
+}
+
+struct DownloadedRowOutcome {
+    row_clicked: bool,
+    artist_clicked: bool,
+    play_next_clicked: bool,
+    enqueue_clicked: bool,
+    copy_url_clicked: bool,
+    like_clicked: bool,
+    remove_clicked: bool,
+    reveal_clicked: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_downloaded_track_row(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    artwork: &mut ArtworkCache,
+    id_salt: impl std::hash::Hash,
+    item: &DownloadedTrack,
+    track: &Track,
+    is_active: bool,
+    is_playing: bool,
+    is_liked: bool,
+) -> DownloadedRowOutcome {
+    let row_w = ui.available_width();
+    let look = theme.classic.row_look;
+    let base_id = ui.make_persistent_id(id_salt);
+    let menu_id = base_id.with("menu");
+    let heart_id = base_id.with("heart");
+
+    let (row_rect, row_resp) = ui.allocate_exact_size(vec2(row_w, look.height), Sense::click());
+    if !ui.is_rect_visible(row_rect) {
+        return DownloadedRowOutcome {
+            row_clicked: false,
+            artist_clicked: false,
+            play_next_clicked: false,
+            enqueue_clicked: false,
+            copy_url_clicked: false,
+            like_clicked: false,
+            remove_clicked: false,
+            reveal_clicked: false,
+        };
+    }
+
+    let menu_open = is_row_menu_open(ui.ctx(), menu_id);
+    let dragging = is_pointer_dragging(ui);
+    let pointer_in = !dragging && ui.rect_contains_pointer(row_rect);
+    if pointer_in {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let hover_t = row_hover_t(
+        ui,
+        base_id.with("hov"),
+        pointer_in || menu_open,
+        theme.scaled_anim_secs(0.10),
+    );
+    let pill_rect = scaled_row_rect(row_rect, look.hover_scale, hover_t);
+    if let Some(fill) = row_pill_fill_for_theme_with_look(theme, look, is_active, hover_t) {
+        ui.painter().rect_filled(
+            pill_rect,
+            CornerRadius::same(look.radius),
+            fill.gamma_multiply(ui.opacity()),
+        );
+    }
+    if is_active && look.current_bar_px > 0.0 {
+        paint_current_row_left_bar(
+            ui.painter(),
+            pill_rect,
+            look.current_bar_px,
+            current_bar_color(theme),
+            ui.opacity(),
+        );
+    }
+
+    let cy = pill_rect.center().y;
+    let pad_x = 12.0_f32;
+    let art_dim = TRACK_THUMB_PX;
+    let thumb_rounding = CornerRadius::same(theme.classic.thumb_radius);
+    let art_rect = Rect::from_min_size(
+        pos2(pill_rect.left() + pad_x, cy - art_dim * 0.5),
+        vec2(art_dim, art_dim),
+    );
+    let cover_key = track.artwork_url.as_deref();
+    paint_artwork_thumb_at(
+        ui,
+        artwork,
+        cover_key,
+        item.title.chars().next(),
+        art_rect,
+        thumb_rounding,
+        theme,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+    );
+    paint_row_thumb_overlay(
+        ui,
+        base_id.with("eq"),
+        art_rect,
+        thumb_rounding,
+        is_active,
+        is_playing,
+        pointer_in,
+        look.image_dim,
+    );
+
+    let show_badge = row_w >= 460.0;
+    let right_w = if show_badge { 236.0 } else { 142.0 };
+    let right_rect = Rect::from_min_max(
+        pos2(
+            (pill_rect.right() - pad_x - right_w).max(art_rect.right() + 14.0),
+            pill_rect.top(),
+        ),
+        pos2(pill_rect.right() - pad_x, pill_rect.bottom()),
+    );
+
+    let text_x = art_rect.right() + 14.0;
+    let text_w = (right_rect.left() - text_x - 8.0).max(48.0);
+    let title_color = if is_active {
+        let cover_acc = cover_key.and_then(|u| artwork.accent_color(u));
+        theme.active_row_title_color(cover_acc)
+    } else {
+        theme.on_surface
+    };
+
+    let title_font = if is_active {
+        theme.bold(14.5)
+    } else {
+        theme.semibold(14.5)
+    };
+    let mut title_job = egui::text::LayoutJob::simple_singleline(
+        item.title.clone(),
+        title_font,
+        title_color,
+    );
+    title_job.wrap = egui::text::TextWrapping {
+        max_width: text_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let title_galley = ui.painter().layout_job(title_job);
+    ui.painter()
+        .galley(pos2(text_x, cy - 18.0), title_galley, title_color);
+
+    let mut secondary_interacted = false;
+    let mut artist_clicked = false;
+    if !item.artist.trim().is_empty() {
+        let artist_rect = Rect::from_min_size(pos2(text_x, cy + 2.0), vec2(text_w, 18.0));
+        let mut artist_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(artist_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        let artist_resp = clickable_artist_label(&mut artist_ui, theme, &item.artist, 13.0);
+        if artist_resp.clicked() {
+            artist_clicked = true;
+            secondary_interacted = true;
+        } else if artist_resp.hovered() || artist_resp.is_pointer_button_down_on() {
+            secondary_interacted = true;
+        }
+    }
+
+    let mut like_clicked = false;
+    let mut remove_clicked = false;
+    let mut reveal_clicked = false;
+
+    let (play_next_clicked, enqueue_clicked, copy_url_clicked) = {
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(right_rect)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        let ui = &mut child;
+        ui.spacing_mut().item_spacing.x = 5.0;
+
+        let (pn, enq, copy, _, menu_interacted, dl_act) =
+            render_track_context_menu_button_with_download(
+                ui,
+                theme,
+                menu_id,
+                pointer_in,
+                vec2(28.0, 28.0),
+                18.0,
+                TrackDownloadStatus::Downloaded,
+            );
+        match dl_act {
+            Some(crate::ui::state::DownloadMenuAction::Remove) => remove_clicked = true,
+            Some(crate::ui::state::DownloadMenuAction::Reveal) => reveal_clicked = true,
+            _ => {}
+        }
+        if menu_interacted {
+            secondary_interacted = true;
+        }
+
+        if pointer_in || menu_open {
+            let rm_resp = icons::icon_only_button(
+                ui,
+                vec2(28.0, 28.0),
+                CornerRadius::same(14),
+                Color32::TRANSPARENT,
+                theme.error_container,
+                Some("Xóa bản tải"),
+                |p, c, hovered| {
+                    let fg = if hovered {
+                        theme.error
+                    } else {
+                        theme.on_surface_variant
+                    };
+                    icons::paint_trash_icon(p, c, 16.5, fg);
+                },
+            );
+            if rm_resp.clicked() {
+                remove_clicked = true;
+                secondary_interacted = true;
+            } else if rm_resp.hovered() || rm_resp.is_pointer_button_down_on() {
+                secondary_interacted = true;
+            }
+        } else {
+            ui.allocate_exact_size(vec2(28.0, 28.0), Sense::empty());
+        }
+
+        if pointer_in || is_liked || menu_open {
+            let (heart_act, heart_resp) = icons::borderless_heart_button(
+                ui,
+                heart_id,
+                is_liked,
+                vec2(28.0, 28.0),
+                18.0,
+                theme,
+            );
+            if matches!(heart_act, HeartAction::Like | HeartAction::Unlike) {
+                like_clicked = true;
+            }
+            if heart_resp.clicked()
+                || heart_resp.is_pointer_button_down_on()
+                || heart_resp.hovered()
+            {
+                secondary_interacted = true;
+            }
+        } else {
+            ui.allocate_exact_size(vec2(28.0, 28.0), Sense::empty());
+        }
+
+        ui.add(
+            egui::Label::new(
+                RichText::new(format_duration_ms(item.duration_ms))
+                    .font(theme.regular(12.0))
+                    .color(theme.text_faint),
+            )
+            .selectable(false),
+        );
+
+        if show_badge {
+            paint_format_badge(ui, theme, &item.format_badge());
+        }
+        (pn, enq, copy)
+    };
+
+    DownloadedRowOutcome {
+        row_clicked: !secondary_interacted && row_resp.clicked(),
+        artist_clicked,
+        play_next_clicked,
+        enqueue_clicked,
+        copy_url_clicked,
+        like_clicked,
+        remove_clicked,
+        reveal_clicked,
+    }
+}
+
+/// Fixed-height (21px) vertically centered pill; never stretches to the row height.
+fn paint_format_badge(ui: &mut egui::Ui, theme: &BongTheme, text: &str) {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        theme.regular(11.0),
+        theme.on_surface_variant,
+    );
+    let size = vec2(galley.size().x + 16.0, 21.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(6), unorm_ink(theme.is_light, 0.08));
+    let pos = rect.center() - galley.size() * 0.5;
+    ui.painter().galley(pos, galley, theme.on_surface_variant);
+}
+
+#[cfg(test)]
+mod tests {
+    use bong::downloads::DownloadEvent;
+    use bong::models::DownloadedTrack;
+
+    use super::*;
+    use crate::ui::classic::pages::test_support::{
+        run_all_presets_modes_widths, sample_audio_state, sample_track,
+    };
+    use crate::ui::state::ActiveDownloadInfo;
+
+    #[test]
+    fn library_downloads_tab_renders_active_and_completed_across_presets_dark_and_light() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let active_track = sample_track(101, "Đang tải Track", "Nghệ sĩ A");
+        let done_item = DownloadedTrack {
+            track_id: 202,
+            title: "Offline Classic Track".to_string(),
+            artist: "Nghệ sĩ Offline".to_string(),
+            artist_url: Some("https://soundcloud.com/offline".to_string()),
+            artwork_url: None,
+            duration_ms: 205_000,
+            audio_path: "downloads/audio/202.m4a".to_string(),
+            cover_path: None,
+            preset: Some("aac_160k".to_string()),
+            mime: Some("audio/mp4".to_string()),
+            file_bytes: 4_404_019,
+            downloaded_at: 1_700_000_000,
+            playlist_id: None,
+        };
+        let state = sample_audio_state(Some(done_item.to_track()));
+        let liked = HashSet::new();
+
+        let mut downloads = DownloadsUiState::default();
+        downloads.set_items(vec![done_item]);
+        downloads.apply_event(&DownloadEvent::Queued {
+            track: active_track.clone(),
+        });
+        downloads.apply_event(&DownloadEvent::Progress {
+            track_id: active_track.id,
+            bytes_downloaded: 512_000,
+            total_bytes: Some(1_024_000),
+            progress: 0.5,
+        });
+        downloads.active.push(ActiveDownloadInfo {
+            track: sample_track(102, "Chờ tải Track", "Nghệ sĩ B"),
+            bytes_downloaded: 0,
+            total_bytes: None,
+            progress: 0.0,
+            started: false,
+        });
+        downloads.rebuild_status_map();
+
+        run_all_presets_modes_widths(|ctx, theme| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_library_view_with_drag(
+                    ui,
+                    theme,
+                    &state,
+                    LibrarySubTab::Downloads,
+                    &[],
+                    &liked,
+                    &[],
+                    &mut downloads,
+                    false,
+                    &mut artwork,
+                    None,
+                    false,
+                );
+            });
+        });
+
+        // Verify filter narrows displayed items cleanly without mutating underlying storage.
+        downloads.filter_query = "Offline".to_string();
+        assert_eq!(
+            filter_downloaded_items(&downloads.items, &downloads.filter_query).len(),
+            1
+        );
+        downloads.filter_query = "Nonexistent".to_string();
+        assert!(filter_downloaded_items(&downloads.items, &downloads.filter_query).is_empty());
+    }
 }

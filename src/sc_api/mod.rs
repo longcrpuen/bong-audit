@@ -784,6 +784,17 @@ impl ScClient {
         &self.http
     }
 
+    pub fn api_base(&self) -> &str {
+        &self.api_base
+    }
+
+    /// Validates an outbound media/HLS/cover URL against allowed SoundCloud/CDN HTTPS hosts
+    /// or the configured `api_base` (used by unit tests with local mock HTTP servers).
+    pub fn is_allowed_media_url(&self, raw: &str) -> Result<reqwest::Url, ScError> {
+        let api_base = reqwest::Url::parse(&self.api_base).ok();
+        validate_media_url(raw, api_base.as_ref())
+    }
+
     pub async fn get_client_id(&self, cancel: &CancellationToken) -> Result<String, ScError> {
         if cancel.is_cancelled() {
             return Err(ScError::Cancelled);
@@ -2255,6 +2266,63 @@ fn is_allowed_sc_api_url(parsed: &reqwest::Url, api_base: Option<&reqwest::Url>)
     }
     host.eq_ignore_ascii_case("soundcloud.com")
         || host.to_ascii_lowercase().ends_with(".soundcloud.com")
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host.eq_ignore_ascii_case(domain)
+        || (host.len() > domain.len() + 1
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+            && host[host.len() - domain.len()..].eq_ignore_ascii_case(domain))
+}
+
+/// Validates a resolved stream, HLS segment, or cover art URL (HTTPS on allowed SoundCloud/CDN
+/// domains, or matching `api_base` for local test servers, with zero embedded userinfo).
+pub fn validate_media_url(
+    raw: &str,
+    api_base: Option<&reqwest::Url>,
+) -> Result<reqwest::Url, ScError> {
+    let parsed = reqwest::Url::parse(raw.trim()).map_err(|_| ScError::InvalidUrl)?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ScError::InvalidUrl);
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(ScError::InvalidUrl);
+    };
+    if let Some(base) = api_base {
+        if let Some(base_host) = base.host_str() {
+            if parsed.scheme() == base.scheme()
+                && host.eq_ignore_ascii_case(base_host)
+                && parsed.port_or_known_default() == base.port_or_known_default()
+            {
+                return Ok(parsed);
+            }
+        }
+    }
+    if cfg!(test)
+        && matches!(parsed.scheme(), "http" | "https")
+        && host == "127.0.0.1"
+        && api_base.and_then(|b| b.host_str()) == Some("127.0.0.1")
+    {
+        return Ok(parsed);
+    }
+    if parsed.scheme() != "https" || !matches!(parsed.port(), None | Some(443)) {
+        return Err(ScError::InvalidUrl);
+    }
+    const ALLOWED_MEDIA_DOMAINS: &[&str] = &[
+        "soundcloud.com",
+        "sndcdn.com",
+        "soundcloud.cloud",
+        "akamaized.net",
+        "cloudfront.net",
+    ];
+    if ALLOWED_MEDIA_DOMAINS
+        .iter()
+        .any(|d| host_matches_domain(host, d))
+    {
+        Ok(parsed)
+    } else {
+        Err(ScError::InvalidUrl)
+    }
 }
 
 async fn read_bytes(

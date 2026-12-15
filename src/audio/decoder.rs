@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::Duration;
@@ -15,11 +16,11 @@ use symphonia::core::codecs::audio::{AudioCodecId, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::{Hint, Probe};
-use symphonia::core::formats::{FormatOptions, TrackType};
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet;
-use symphonia::core::units::TimeBase;
+use symphonia::core::units::{Time, TimeBase};
 use symphonia_opus::OpusDecoder;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -552,6 +553,19 @@ impl TrackStreamSession {
             ))),
             session_cancel: CancellationToken::new(),
         }
+    }
+
+    pub fn new_local(track_id: u64, mime: Option<String>, preset: Option<String>) -> Self {
+        Self::new(
+            track_id,
+            StreamInfo {
+                url: String::new(),
+                protocol: StreamProtocol::Progressive,
+                mime_type: mime.unwrap_or_else(|| "audio/mpeg".to_string()),
+                preset,
+                is_preview: false,
+            },
+        )
     }
 
     pub fn cached_hls_playlist(&self) -> Option<Arc<stream::HlsPlaylist>> {
@@ -2042,7 +2056,7 @@ fn read_mp4_box_header(data: &[u8], pos: usize) -> Option<(usize, [u8; 4], usize
     }
 }
 
-fn looks_like_fmp4_segment(data: &[u8]) -> bool {
+pub fn looks_like_fmp4_segment(data: &[u8]) -> bool {
     matches!(
         read_mp4_box_header(data, 0),
         Some((_, btype, _)) if matches!(&btype, b"ftyp" | b"styp" | b"sidx" | b"moof")
@@ -2901,6 +2915,178 @@ fn decode_ready_samples(dst_sample_rate: u32, is_seek: bool, is_prefetch: bool) 
         .clamp(2, PCM_RINGBUF_SAMPLES / 4)
 }
 
+fn hint_from_local_hints(
+    path: &Path,
+    ext_hint: Option<&str>,
+    mime_hint: Option<&str>,
+) -> Hint {
+    let mut hint = Hint::new();
+    if let Some(ext) = ext_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("part"))
+    {
+        hint.with_extension(ext.trim_start_matches('.'));
+        return hint;
+    }
+    if let Some(ext) = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("part"))
+    {
+        hint.with_extension(ext);
+        return hint;
+    }
+    if let Some(mime) = mime_hint {
+        return hint_from_mime(mime);
+    }
+    hint
+}
+
+/// Verifies that a local downloaded audio file is non-empty and cleanly probeable + decodable
+/// by Symphonia (`FORMAT_PROBE` + supported audio codec). Returns the probed sample rate.
+pub fn verify_local_audio_file(
+    path: &Path,
+    ext_hint: Option<&str>,
+    mime_hint: Option<&str>,
+) -> Result<u32, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
+    if meta.len() == 0 {
+        return Err(format!("downloaded audio file '{}' is empty", path.display()));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let hint = hint_from_local_hints(path, ext_hint, mime_hint);
+    let format = FORMAT_PROBE
+        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+        .map_err(|e| format!("format probe failed for '{}': {e}", path.display()))?;
+    let track = format
+        .default_track(TrackType::Audio)
+        .ok_or_else(|| format!("no audio track found in '{}'", path.display()))?;
+    let codec_params = track
+        .codec_params
+        .as_ref()
+        .and_then(|p| p.audio())
+        .ok_or_else(|| format!("missing audio codec params in '{}'", path.display()))?;
+    let decoder_opts = AudioDecoderOptions::default().gapless(true);
+    let _decoder = CODEC_REGISTRY
+        .make_audio_decoder(codec_params, &decoder_opts)
+        .map_err(|e| format!("unsupported codec in '{}': {e}", path.display()))?;
+    let sample_rate = codec_params.sample_rate.unwrap_or(44_100);
+    Ok(sample_rate)
+}
+
+/// Spawns a blocking Symphonia decoder over a local downloaded audio file with full seek,
+/// resampling, and ringbuf backpressure parity.
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_local_file_decoder_verified(
+    rt: &tokio::runtime::Handle,
+    path: PathBuf,
+    mime_hint: Option<String>,
+    seek_ms: u64,
+    dst_sample_rate: u32,
+    is_seek: bool,
+    is_prefetch: bool,
+    cancel: CancellationToken,
+) -> Result<DecodedVoiceStream, String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_string());
+    }
+    let file = std::fs::File::open(&path)
+        .map_err(|e| format!("failed to open local audio '{}': {e}", path.display()))?;
+    let hint = hint_from_local_hints(&path, None, mime_hint.as_deref());
+    let source_label = format!("local_file({})", path.display());
+
+    let rb = HeapRb::<f32>::new(PCM_RINGBUF_SAMPLES);
+    let (pcm_tx, pcm_rx) = rb.split();
+    let eof = Arc::new(AtomicBool::new(false));
+    let has_audio = Arc::new(AtomicBool::new(false));
+    let error = Arc::new(Mutex::new(None));
+    let start_offset_frames = (seek_ms.saturating_mul(u64::from(dst_sample_rate))) / 1000;
+    let (init_tx, init_rx) = oneshot::channel();
+    let init_signal: InitSignal = Arc::new(Mutex::new(Some(init_tx)));
+
+    let eof_clone = Arc::clone(&eof);
+    let has_audio_clone = Arc::clone(&has_audio);
+    let error_clone = Arc::clone(&error);
+    let signal_clone = Arc::clone(&init_signal);
+    let cancel_thread = cancel.child_token();
+    let cancel_run = cancel_thread.clone();
+
+    // Ensure tokio runtime handle stays acknowledged even if local file decoding uses a compact
+    // dedicated Symphonia thread like network streaming.
+    let _rt_guard = rt;
+    std::thread::Builder::new()
+        .name("bong-decoder-local".to_string())
+        .stack_size(DECODER_THREAD_STACK_BYTES)
+        .spawn(move || {
+            let result = decode_media_source_loop(
+                Box::new(file),
+                hint,
+                &source_label,
+                dst_sample_rate,
+                seek_ms,
+                true,
+                is_seek,
+                is_prefetch,
+                false,
+                pcm_tx,
+                &has_audio_clone,
+                &signal_clone,
+                &cancel_run,
+            );
+            match result {
+                Ok(()) => {
+                    let fallback_res = if cancel_run.is_cancelled() {
+                        Err("cancelled".to_string())
+                    } else {
+                        Err(format!("local file ended before producing decodable audio ({source_label})"))
+                    };
+                    resolve_init_signal(&signal_clone, fallback_res);
+                }
+                Err(err_msg) => {
+                    resolve_init_signal(&signal_clone, Err(err_msg.clone()));
+                    if !cancel_run.is_cancelled() {
+                        if let Ok(mut guard) = error_clone.lock() {
+                            *guard = Some(err_msg);
+                        }
+                    }
+                }
+            }
+            eof_clone.store(true, Ordering::Release);
+        })
+        .map_err(|e| format!("failed to spawn local decoder thread: {e}"))?;
+
+    let outcome = tokio::select! {
+        _ = cancel.cancelled() => {
+            cancel_thread.cancel();
+            return Err("cancelled".to_string());
+        }
+        res = init_rx => res,
+    };
+
+    match outcome {
+        Ok(Ok(probed_sample_rate)) => Ok(DecodedVoiceStream {
+            pcm_rx,
+            eof,
+            has_audio,
+            error,
+            start_offset_frames,
+            probed_sample_rate,
+        }),
+        Ok(Err(err_msg)) => {
+            cancel_thread.cancel();
+            Err(err_msg)
+        }
+        Err(_) => {
+            cancel_thread.cancel();
+            Err("local decoder initialization aborted unexpectedly".to_string())
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_stream_loop(
     source: StreamingByteSource,
@@ -2908,6 +3094,41 @@ fn decode_stream_loop(
     protocol: StreamProtocol,
     dst_sample_rate: u32,
     skip_ms: u64,
+    is_seek: bool,
+    is_prefetch: bool,
+    reject_low_rate_aac: bool,
+    pcm_tx: HeapProd<f32>,
+    has_audio: &AtomicBool,
+    init_signal: &InitSignal,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let hint = hint_from_mime(mime_type);
+    let label = format!("mime='{mime_type}', protocol={protocol:?}");
+    decode_media_source_loop(
+        Box::new(source),
+        hint,
+        &label,
+        dst_sample_rate,
+        skip_ms,
+        false,
+        is_seek,
+        is_prefetch,
+        reject_low_rate_aac,
+        pcm_tx,
+        has_audio,
+        init_signal,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_media_source_loop(
+    source: Box<dyn MediaSource>,
+    hint: Hint,
+    source_label: &str,
+    dst_sample_rate: u32,
+    skip_ms: u64,
+    allow_container_seek: bool,
     is_seek: bool,
     is_prefetch: bool,
     reject_low_rate_aac: bool,
@@ -2920,28 +3141,21 @@ fn decode_stream_loop(
         return Ok(());
     }
 
-    let mss = MediaSourceStream::new(Box::new(source), Default::default());
-    let hint = hint_from_mime(mime_type);
+    let mss = MediaSourceStream::new(source, Default::default());
     let mut format = FORMAT_PROBE
         .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
-        .map_err(|e| {
-            format!("format probe failed (mime='{mime_type}', protocol={protocol:?}): {e}")
-        })?;
+        .map_err(|e| format!("format probe failed ({source_label}): {e}"))?;
 
-    let track = format.default_track(TrackType::Audio).ok_or_else(|| {
-        format!("no audio track in stream (mime='{mime_type}', protocol={protocol:?})")
-    })?;
+    let track = format
+        .default_track(TrackType::Audio)
+        .ok_or_else(|| format!("no audio track in stream ({source_label})"))?;
     let mut track_id = track.id;
     let track_time_base = track.time_base;
     let mut codec_params = track
         .codec_params
         .as_ref()
         .and_then(|p| p.audio())
-        .ok_or_else(|| {
-            format!(
-                "audio track missing codec parameters (mime='{mime_type}', protocol={protocol:?})"
-            )
-        })?
+        .ok_or_else(|| format!("audio track missing codec parameters ({source_label})"))?
         .clone();
     let mut detected_codec = codec_params.codec;
     let initial_src_rate = codec_params.sample_rate.unwrap_or_else(|| {
@@ -2961,13 +3175,37 @@ fn decode_stream_loop(
         ));
     }
 
+    let mut effective_skip_ms = skip_ms;
+    if allow_container_seek && skip_ms > 0 {
+        if let Some(target_time) =
+            Time::try_new((skip_ms / 1000) as i64, ((skip_ms % 1000) * 1_000_000) as u32)
+        {
+            if let Ok(seeked) = format.seek(
+                SeekMode::Coarse,
+                SeekTo::Time {
+                    time: target_time,
+                    track_id: Some(track_id),
+                },
+            ) {
+                if let Some(actual_time) =
+                    track_time_base.and_then(|tb| tb.calc_time(seeked.actual_ts))
+                {
+                    let actual_ms = actual_time.as_millis().max(0) as u64;
+                    effective_skip_ms = skip_ms.saturating_sub(actual_ms);
+                } else {
+                    effective_skip_ms = 0;
+                }
+            }
+        }
+    }
+
     // Symphonia 0.6.1 enables gapless playback on `AudioDecoderOptions::gapless` instead of `FormatOptions`.
     let decoder_opts = AudioDecoderOptions::default().gapless(true);
     let mut decoder = CODEC_REGISTRY
         .make_audio_decoder(&codec_params, &decoder_opts)
         .map_err(|e| {
             format!(
-                "unsupported audio codec (mime='{mime_type}', protocol={protocol:?}, codec_id={detected_codec:?}): {e}"
+                "unsupported audio codec ({source_label}, codec_id={detected_codec:?}): {e}"
             )
         })?;
 
@@ -2978,7 +3216,7 @@ fn decode_stream_loop(
         detected_codec,
         track_time_base,
         initial_src_rate,
-        skip_ms,
+        effective_skip_ms,
     );
     let min_ready_samples = decode_ready_samples(dst_sample_rate, is_seek, is_prefetch);
     let mut signaled_ready = false;
@@ -3015,14 +3253,19 @@ fn decode_stream_loop(
                         0
                     }
                 });
-                skipper.reset_for_chained_track(detected_codec, next_tb, next_rate, skip_ms);
+                skipper.reset_for_chained_track(
+                    detected_codec,
+                    next_tb,
+                    next_rate,
+                    effective_skip_ms,
+                );
                 if !same_opus {
                     codec_params = next_params.clone();
                     decoder = CODEC_REGISTRY
                         .make_audio_decoder(&codec_params, &decoder_opts)
                         .map_err(|e| {
                             format!(
-                                "chained stream decoder init failed (mime='{mime_type}', protocol={protocol:?}, codec_id={detected_codec:?}): {e}"
+                                "chained stream decoder init failed ({source_label}, codec_id={detected_codec:?}): {e}"
                             )
                         })?;
                 }
@@ -3036,7 +3279,7 @@ fn decode_stream_loop(
             }
             Err(e) => {
                 return Err(format!(
-                    "demux error (mime='{mime_type}', protocol={protocol:?}, codec_id={detected_codec:?}): {e}"
+                    "demux error ({source_label}, codec_id={detected_codec:?}): {e}"
                 ));
             }
         };
@@ -3070,7 +3313,7 @@ fn decode_stream_loop(
                     }
                 }
 
-                skipper.on_decoded_sample_rate(src_rate, skip_ms);
+                skipper.on_decoded_sample_rate(src_rate, effective_skip_ms);
                 let Some(trim_frames) = skipper.trim_decoded_frames(decoded_frames) else {
                     continue;
                 };
@@ -3108,7 +3351,7 @@ fn decode_stream_loop(
             Err(SymphoniaError::DecodeError(_)) | Err(SymphoniaError::IoError(_)) => continue,
             Err(e) => {
                 return Err(format!(
-                    "decode error (mime='{mime_type}', protocol={protocol:?}, codec_id={detected_codec:?}): {e}"
+                    "decode error ({source_label}, codec_id={detected_codec:?}): {e}"
                 ));
             }
         }

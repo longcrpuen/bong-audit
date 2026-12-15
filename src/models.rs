@@ -494,3 +494,106 @@ pub fn fallback_soundcloud_artwork_url(url: &str) -> Option<String> {
         None
     }
 }
+
+/// Persisted metadata for a locally downloaded offline track.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadedTrack {
+    pub track_id: u64,
+    pub title: String,
+    pub artist: String,
+    pub artist_url: Option<String>,
+    pub artwork_url: Option<String>,
+    pub duration_ms: u64,
+    pub audio_path: String,
+    pub cover_path: Option<String>,
+    pub preset: Option<String>,
+    pub mime: Option<String>,
+    pub file_bytes: u64,
+    pub downloaded_at: i64,
+    pub playlist_id: Option<String>,
+}
+
+impl DownloadedTrack {
+    /// Returns the preferred artwork key/URL: remote URL if present, otherwise `file://<cover_path>`.
+    pub fn effective_artwork_url(&self) -> Option<String> {
+        self.artwork_url
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.cover_path.as_ref().map(|p| format!("file://{p}")))
+    }
+
+    /// Converts this downloaded record into a `Track` playable local-first.
+    pub fn to_track(&self) -> Track {
+        Track {
+            id: self.track_id,
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            duration_ms: self.duration_ms,
+            artwork_url: self.effective_artwork_url(),
+            waveform_url: None,
+            permalink_url: self.artist_url.clone().unwrap_or_default(),
+            transcodings: Vec::new(),
+        }
+    }
+
+    /// Short human-readable codec/format label derived from `preset`, `mime`, or `audio_path`.
+    pub fn format_label(&self) -> &'static str {
+        let preset = self.preset.as_deref().unwrap_or("").to_ascii_lowercase();
+        let mime = self.mime.as_deref().unwrap_or("").to_ascii_lowercase();
+        let ext = std::path::Path::new(&self.audio_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if preset.contains("opus") || mime.contains("opus") {
+            "OPUS"
+        } else if preset.contains("aac")
+            || mime.contains("mp4")
+            || mime.contains("aac")
+            || matches!(ext.as_str(), "m4a" | "aac")
+        {
+            "AAC"
+        } else if preset.contains("mp3")
+            || mime.contains("mpeg")
+            || mime.contains("mp3")
+            || ext == "mp3"
+        {
+            "MP3"
+        } else if mime.contains("ogg") || ext == "ogg" {
+            "OGG"
+        } else if mime.contains("flac") || ext == "flac" {
+            "FLAC"
+        } else if mime.contains("wav") || ext == "wav" {
+            "WAV"
+        } else {
+            "AUDIO"
+        }
+    }
+
+    /// Compact badge text combining format and size (e.g. `"AAC · 4.2 MB"`).
+    pub fn format_badge(&self) -> String {
+        format!(
+            "{} · {}",
+            self.format_label(),
+            format_bytes_human(self.file_bytes)
+        )
+    }
+}
+
+/// Formats a byte count into a compact human-readable storage label (`KB`, `MB`, `GB`).
+pub fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes == 0 {
+        "0 MB".to_string()
+    } else if (bytes as f64) < MIB {
+        let kb = ((bytes as f64) / KIB).ceil().max(1.0) as u64;
+        format!("{kb} KB")
+    } else if (bytes as f64) < GIB {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else {
+        format!("{:.2} GB", bytes as f64 / GIB)
+    }
+}

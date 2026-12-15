@@ -16,7 +16,9 @@ use crate::ui::classic::widgets::{
 };
 use crate::ui::color::unorm_ink;
 use crate::ui::row_drag::RowDrag;
-use crate::ui::state::{PlaylistPageState, ViewsActions, format_duration_ms};
+use crate::ui::state::{
+    DownloadsUiState, PlaylistPageState, TrackDownloadStatus, ViewsActions, format_duration_ms,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_playlist_view_with_drag(
@@ -25,6 +27,7 @@ pub fn render_playlist_view_with_drag(
     state: &AudioState,
     page: &PlaylistPageState,
     liked_ids: &HashSet<u64>,
+    downloads: &DownloadsUiState,
     reset_scroll: bool,
     artwork: &mut ArtworkCache,
     row_drag: Option<&mut Option<RowDrag>>,
@@ -76,10 +79,10 @@ pub fn render_playlist_view_with_drag(
                         .inner_margin(Margin::same(18))
                         .show(ui, |ui| {
                             let row_w = ui.available_width().max(200.0);
-                            let compact = row_w < 540.0;
+                            let compact = row_w < 680.0;
                             let art_dim = if compact { 72.0 } else { 96.0 };
                             let has_tracks = !page.tracks.is_empty();
-                            let right_reserve = if has_tracks && !compact { 276.0 } else { 0.0 };
+                            let right_reserve = if has_tracks && !compact { 410.0 } else { 0.0 };
 
                             let (row_rect, _) =
                                 ui.allocate_exact_size(vec2(row_w, art_dim), Sense::empty());
@@ -168,7 +171,9 @@ pub fn render_playlist_view_with_drag(
                                         render_playlist_action_buttons(
                                             ui,
                                             theme,
+                                            &pl.id.to_string(),
                                             &page.tracks,
+                                            downloads,
                                             &mut actions,
                                         );
                                     },
@@ -183,7 +188,9 @@ pub fn render_playlist_view_with_drag(
                                     render_playlist_action_buttons(
                                         ui,
                                         theme,
+                                        &pl.id.to_string(),
                                         &page.tracks,
+                                        downloads,
                                         &mut actions,
                                     );
                                 });
@@ -256,7 +263,9 @@ pub fn render_playlist_view_with_drag(
 fn render_playlist_action_buttons(
     ui: &mut egui::Ui,
     theme: &BongTheme,
+    playlist_id: &str,
     tracks: &[bong::models::Track],
+    downloads: &DownloadsUiState,
     actions: &mut ViewsActions,
 ) {
     let (cta_fill, cta_hover, cta_fg) = theme.primary_cta();
@@ -293,6 +302,49 @@ fn render_playlist_action_buttons(
     {
         actions.enqueue_all = Some(tracks.to_vec());
     }
+
+    let total = tracks.len();
+    let downloaded_count = tracks
+        .iter()
+        .filter(|t| matches!(downloads.status_of(t.id), TrackDownloadStatus::Downloaded))
+        .count();
+    let active_count = tracks
+        .iter()
+        .filter(|t| {
+            matches!(
+                downloads.status_of(t.id),
+                TrackDownloadStatus::Queued | TrackDownloadStatus::Downloading { .. }
+            )
+        })
+        .count();
+    let all_downloaded = total > 0 && downloaded_count == total;
+    let dl_label = if all_downloaded {
+        "Đã tải xong".to_string()
+    } else if active_count > 0 {
+        format!("Đang tải ({downloaded_count}/{total})")
+    } else {
+        "Tải playlist".to_string()
+    };
+    let resp = icons::pill_icon_button(
+        ui,
+        theme,
+        &dl_label,
+        12.5,
+        sec_fill,
+        sec_hover,
+        if all_downloaded { theme.primary } else { sec_fg },
+        13.0,
+        |p, c, fg| {
+            if all_downloaded {
+                icons::paint_downloaded_badge_icon(p, c, 13.0, fg);
+            } else {
+                icons::paint_download_icon(p, c, 13.0, fg);
+            }
+        },
+    );
+    if resp.clicked() && !all_downloaded {
+        actions.download_playlist_tracks = Some((playlist_id.to_string(), tracks.to_vec()));
+    }
 }
 
 #[cfg(test)]
@@ -319,6 +371,7 @@ mod tests {
             .collect();
         let state = sample_audio_state(Some(tracks[0].clone()));
         let liked = HashSet::new();
+        let downloads = DownloadsUiState::default();
 
         for hydrating in [true, false] {
             let page = PlaylistPageState {
@@ -351,6 +404,7 @@ mod tests {
                         &state,
                         &page,
                         &liked,
+                        &downloads,
                         false,
                         &mut artwork,
                         None,

@@ -38,7 +38,7 @@ use crate::ui::classic::pages::{
     artist::render_artist_view_with_drag, explore::render_explore_view_with_drag,
     home::render_home_view_with_drag, library::render_library_view_with_drag,
     playlist::render_playlist_view_with_drag, search::render_search_view_with_drag,
-    settings::render_settings_view_with_storage,
+    settings::render_settings_view_with_downloads,
 };
 use crate::ui::classic::player_bar::{
     DISC_ANGLE_KEY, DISC_SLIDE_ANIM_KEY, compute_floating_bar_rect, render_player_bar_ex,
@@ -54,10 +54,10 @@ use crate::ui::fonts::install_fonts;
 use crate::ui::row_drag::{self, RowDrag};
 use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{
-    ArtistPageState, ArtistSubTab, DetailKindKey, ExploreState, HomeFeedState, LibrarySubTab,
-    MascotSlots, NavDestination, PlayerBarActions, PlaylistPageState, SearchBarAction,
-    SearchBarState, SearchState, SearchTab, SeekLatchState, SettingsTab, ToastState,
-    ToastUndoAction, ViewKey, ViewsActions, WindowActions,
+    ArtistPageState, ArtistSubTab, DetailKindKey, DownloadsUiState, ExploreState, HomeFeedState,
+    LibrarySubTab, MascotSlots, NavDestination, PlayerBarActions, PlaylistPageState,
+    SearchBarAction, SearchBarState, SearchState, SearchTab, SeekLatchState, SettingsTab,
+    ToastState, ToastUndoAction, ViewKey, ViewsActions, WindowActions,
 };
 use crate::ui::volume_wheel::VolumeWheel;
 use crate::ui::wallpaper::WallpaperBackdrop;
@@ -98,6 +98,7 @@ pub struct ClassicFrameInput<'a> {
     pub seek_wheel: &'a mut SeekWheel,
     pub cache_storage: &'a mut cache::Storage,
     pub data_dir: &'a Path,
+    pub downloads: &'a mut DownloadsUiState,
 }
 
 #[derive(Default)]
@@ -357,6 +358,10 @@ impl ClassicShell {
         shelf::begin_frame(ctx);
         row_drag::begin_frame(ctx);
         crate::ui::classic::vector::set_active_preset(ctx, self.theme.classic.id);
+        widgets::set_frame_download_status(ctx, std::sync::Arc::clone(&input.downloads.status_map));
+        if self.nav != NavDestination::Settings || self.settings_tab != SettingsTab::System {
+            input.downloads.confirm_clear_all = false;
+        }
 
         if input.theme_preset == ThemePreset::LinuxRice {
             let had_tex = input.wallpaper_backdrop.has_texture();
@@ -660,6 +665,7 @@ impl ClassicShell {
                                 input.state,
                                 playlist_page,
                                 input.liked_ids,
+                                input.downloads,
                                 reset_scroll,
                                 input.artwork,
                                 page_row_drag,
@@ -713,6 +719,7 @@ impl ClassicShell {
                                     input.liked_tracks,
                                     input.liked_ids,
                                     input.history,
+                                    input.downloads,
                                     reset_scroll,
                                     input.artwork,
                                     page_row_drag,
@@ -720,7 +727,7 @@ impl ClassicShell {
                                 ),
                                 NavDestination::Settings => {
                                     let (actions, scrolled, sid, changed) =
-                                        render_settings_view_with_storage(
+                                        render_settings_view_with_downloads(
                                             ui,
                                             &self.theme,
                                             input.state,
@@ -734,6 +741,7 @@ impl ClassicShell {
                                                 input.data_dir,
                                                 &mut self.cache_status,
                                             )),
+                                            Some(input.downloads),
                                         );
                                     if changed {
                                         appearance_changed = true;
@@ -973,5 +981,20 @@ fn merge_views_actions(a: ViewsActions, b: ViewsActions, c: ViewsActions) -> Vie
         toggle_pause: a.toggle_pause || b.toggle_pause || c.toggle_pause,
         prev: a.prev || b.prev || c.prev,
         next: a.next || b.next || c.next,
+        download_track: c.download_track.or(b.download_track).or(a.download_track),
+        cancel_download: c.cancel_download.or(b.cancel_download).or(a.cancel_download),
+        cancel_all_downloads: a.cancel_all_downloads
+            || b.cancel_all_downloads
+            || c.cancel_all_downloads,
+        remove_download: c.remove_download.or(b.remove_download).or(a.remove_download),
+        reveal_download: c.reveal_download.or(b.reveal_download).or(a.reveal_download),
+        download_playlist_tracks: c
+            .download_playlist_tracks
+            .or(b.download_playlist_tracks)
+            .or(a.download_playlist_tracks),
+        open_downloads_dir: a.open_downloads_dir || b.open_downloads_dir || c.open_downloads_dir,
+        clear_all_downloads: a.clear_all_downloads
+            || b.clear_all_downloads
+            || c.clear_all_downloads,
     }
 }

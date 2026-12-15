@@ -2,7 +2,7 @@ use std::path::Path;
 
 use bong::audio::{AudioState, ProcessMemoryMb, eq};
 use bong::config::AudioDspConfig;
-use bong::models::{CrossfadeStyle, MAX_CROSSFADE_MS};
+use bong::models::{CrossfadeStyle, MAX_CROSSFADE_MS, format_bytes_human};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Pos2, Rect, RichText,
     Sense, Shape, Stroke, StrokeKind, pos2, vec2,
@@ -11,6 +11,7 @@ use egui::{
 use crate::cache;
 use crate::ui::ThemeFamily;
 use crate::ui::classic::arrive;
+use crate::ui::classic::icons;
 use crate::ui::classic::player_bar::paint_slim_slider;
 use crate::ui::classic::preset::{
     AccentMode, AccentSource, AppearanceConfig, BarLayout, FLUENT_FALLBACK_ACCENT, NavStyle,
@@ -20,7 +21,7 @@ use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT};
 use crate::ui::classic::widgets::{render_auto_vibe_row, show_vertical_scroll};
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink, unorm_white};
 use crate::ui::fonts::FontChoice;
-use crate::ui::state::{NavDestination, SettingsTab, ViewsActions};
+use crate::ui::state::{DownloadsUiState, NavDestination, SettingsTab, ViewsActions};
 use crate::ui::volume_wheel;
 
 const COLUMN_GAP_X: f32 = 16.0;
@@ -81,6 +82,7 @@ pub fn render_settings_view(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_settings_view_with_storage(
     ui: &mut egui::Ui,
@@ -92,6 +94,33 @@ pub fn render_settings_view_with_storage(
     gpu_adapter_name: &str,
     reset_scroll: bool,
     storage: Option<(&mut cache::Storage, &Path, &mut Option<String>)>,
+) -> (ViewsActions, f32, Id, bool) {
+    render_settings_view_with_downloads(
+        ui,
+        theme,
+        state,
+        appearance,
+        active_tab,
+        ram,
+        gpu_adapter_name,
+        reset_scroll,
+        storage,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_settings_view_with_downloads(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    state: &AudioState,
+    appearance: &mut AppearanceConfig,
+    active_tab: &mut SettingsTab,
+    ram: ProcessMemoryMb,
+    gpu_adapter_name: &str,
+    reset_scroll: bool,
+    storage: Option<(&mut cache::Storage, &Path, &mut Option<String>)>,
+    downloads: Option<&mut DownloadsUiState>,
 ) -> (ViewsActions, f32, Id, bool) {
     let mut actions = ViewsActions::default();
     let mut appearance_changed = false;
@@ -148,6 +177,7 @@ pub fn render_settings_view_with_storage(
                         gpu_adapter_name,
                         settings_since,
                         storage,
+                        downloads,
                         &mut actions,
                     ),
                 }
@@ -1840,6 +1870,7 @@ fn render_system_tab(
     gpu_adapter_name: &str,
     settings_since: Option<f64>,
     storage: Option<(&mut cache::Storage, &Path, &mut Option<String>)>,
+    downloads: Option<&mut DownloadsUiState>,
     actions: &mut ViewsActions,
 ) {
     let avail_w = ui.available_width();
@@ -1849,6 +1880,10 @@ fn render_system_tab(
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(col_w);
                 render_storage_card(ui, theme, settings_since, storage, actions);
+                if let Some(dl) = downloads {
+                    ui.add_space(SECTION_GAP_Y);
+                    render_downloads_storage_card(ui, theme, settings_since, dl, actions);
+                }
             });
             ui.add_space(COLUMN_GAP_X);
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
@@ -1866,6 +1901,10 @@ fn render_system_tab(
         });
     } else {
         render_storage_card(ui, theme, settings_since, storage, actions);
+        if let Some(dl) = downloads {
+            ui.add_space(SECTION_GAP_Y);
+            render_downloads_storage_card(ui, theme, settings_since, dl, actions);
+        }
         ui.add_space(SECTION_GAP_Y);
         render_system_info_card(
             ui,
@@ -1877,6 +1916,136 @@ fn render_system_tab(
             settings_since,
         );
     }
+}
+
+fn render_downloads_storage_card(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    settings_since: Option<f64>,
+    downloads: &mut DownloadsUiState,
+    actions: &mut ViewsActions,
+) {
+    ui.label(
+        RichText::new("Tải xuống ngoại tuyến")
+            .font(theme.semibold(16.0))
+            .color(theme.on_surface),
+    );
+    ui.add_space(8.0);
+
+    arrive::item(ui, settings_since, 1, arrive::RISE, |ui| {
+        classic_section_card(ui, theme, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Nhạc đã tải xuống")
+                        .font(theme.medium(14.0))
+                        .color(theme.on_surface),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} bài • {}",
+                            downloads.items.len(),
+                            format_bytes_human(downloads.total_bytes)
+                        ))
+                        .font(theme.mono(13.0))
+                        .color(theme.primary),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+            let dir_str = downloads.downloads_dir.display().to_string();
+            let dir_resp = ui.add(
+                egui::Label::new(
+                    RichText::new(&dir_str)
+                        .font(theme.regular(11.5))
+                        .color(theme.on_surface_variant),
+                )
+                .truncate(),
+            );
+            dir_resp.on_hover_text(&dir_str);
+            ui.add_space(10.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.y = 6.0;
+                let (sec_fill, sec_hover, sec_fg) = theme.secondary_button();
+                if icons::pill_icon_button(
+                    ui,
+                    theme,
+                    "Mở thư mục tải xuống",
+                    12.5,
+                    sec_fill,
+                    sec_hover,
+                    sec_fg,
+                    13.0,
+                    |p, c, fg| icons::paint_folder_icon(p, c, 13.0, fg),
+                )
+                .clicked()
+                {
+                    actions.open_downloads_dir = true;
+                }
+
+                let has_any = !downloads.items.is_empty() || !downloads.active.is_empty();
+                if downloads.confirm_clear_all {
+                    let confirm_btn = egui::Button::new(
+                        RichText::new("Xác nhận xóa tất cả?")
+                            .font(theme.medium(12.5))
+                            .color(Color32::WHITE),
+                    )
+                    .fill(theme.error)
+                    .stroke(Stroke::NONE)
+                    .min_size(vec2(0.0, 32.0))
+                    .corner_radius(CornerRadius::same(12));
+                    let c_resp = ui.add(confirm_btn);
+                    if c_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if c_resp.clicked() {
+                        downloads.confirm_clear_all = false;
+                        actions.clear_all_downloads = true;
+                    }
+
+                    let cancel_btn = egui::Button::new(
+                        RichText::new("Hủy")
+                            .font(theme.medium(12.5))
+                            .color(sec_fg),
+                    )
+                    .fill(sec_fill)
+                    .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)))
+                    .min_size(vec2(0.0, 32.0))
+                    .corner_radius(CornerRadius::same(12));
+                    if ui.add(cancel_btn).clicked() {
+                        downloads.confirm_clear_all = false;
+                    }
+                } else {
+                    let btn = egui::Button::new(
+                        RichText::new("Xóa toàn bộ bài đã tải")
+                            .font(theme.medium(12.5))
+                            .color(if has_any {
+                                theme.error
+                            } else {
+                                theme.on_surface_variant
+                            }),
+                    )
+                    .fill(if has_any {
+                        theme.error_container
+                    } else {
+                        unorm_ink(theme.is_light, 0.04)
+                    })
+                    .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)))
+                    .min_size(vec2(0.0, 32.0))
+                    .corner_radius(CornerRadius::same(12));
+                    let resp = ui.add_enabled(has_any, btn);
+                    if resp.hovered() && has_any {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        downloads.confirm_clear_all = true;
+                    }
+                }
+            });
+        });
+    });
 }
 
 fn render_storage_card(

@@ -905,6 +905,13 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             adapter_name,
             Some(ui::classic::preset::resolve_config_path()),
         );
+        let hidden_dl = Arc::clone(&self.hidden_flag);
+        let proxy_dl = deps.proxy.clone();
+        app.set_download_repaint_wakeup(Arc::new(move || {
+            if !hidden_dl.load(Ordering::Acquire) {
+                let _ = proxy_dl.send_event(UserEvent::RequestRepaint);
+            }
+        }));
         app.apply_initial_ui(&egui_ctx);
 
         let mem_c = read_process_memory_mb();

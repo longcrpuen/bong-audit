@@ -21,14 +21,15 @@ use crate::ui::classic::preset::CardPlayStyle;
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT};
 use crate::ui::classic::widgets::{
     SQUARE_CARD_ARTIST_FONT_PX, SQUARE_CARD_GAP, SQUARE_CARD_TITLE_FONT_PX, SmoothShelf,
-    TRACK_ROW_GAP, apply_track_row_outcome, clickable_artist_label, concentric_outer,
-    current_bar_color, empty_box, format_compact_count, is_pointer_dragging,
-    paint_artwork_thumb_at, paint_avatar, paint_current_row_left_bar, paint_row_thumb_overlay,
-    render_error_banner, render_shelf_header, render_skeleton_track_rows,
-    render_skeleton_unified_search, render_track_context_menu_button,
-    render_track_rows_slice_draggable, row_hover_t, row_pill_fill_for_theme_with_look,
-    scaled_row_rect, show_vertical_scroll, square_card_metrics, square_card_size,
-    visible_rows_range,
+    TRACK_ROW_GAP, apply_download_menu_action, apply_track_row_outcome, clickable_artist_label,
+    concentric_outer, current_bar_color, empty_box, format_compact_count, frame_download_status,
+    is_pointer_dragging, paint_artwork_thumb_at, paint_avatar, paint_current_row_left_bar,
+    paint_download_status_badge, paint_progress_pill, paint_row_thumb_overlay,
+    render_error_banner, render_shelf_header,
+    render_skeleton_track_rows, render_skeleton_unified_search,
+    render_track_context_menu_button_with_download, render_track_rows_slice_draggable, row_hover_t,
+    row_pill_fill_for_theme_with_look, scaled_row_rect, show_vertical_scroll, square_card_metrics,
+    square_card_size, visible_rows_range,
 };
 use crate::ui::color::{anim_bool_timed, unorm_black, unorm_ink};
 use crate::ui::row_drag::{self, RowDrag};
@@ -586,7 +587,8 @@ fn render_top_result_section(
                     StrokeKind::Inside,
                 );
             }
-            let overlay_t = if is_active { 1.0 } else { h };
+            // Clean cover at rest: the Play overlay appears only while hovering.
+            let overlay_t = h;
             if overlay_t > 0.004 {
                 ui.painter().rect_filled(
                     art_rect,
@@ -699,14 +701,79 @@ fn render_top_result_section(
                     secondary_interacted = true;
                 }
 
-                let (pn, enq, copy, _, menu_interacted) = render_track_context_menu_button(
-                    ui,
-                    theme,
-                    Id::new(("search_top_menu", top.id)),
-                    true,
-                    vec2(30.0, 30.0),
-                    18.0,
-                );
+                let dl_status = frame_download_status(ui.ctx(), top.id);
+                {
+                    use crate::ui::state::TrackDownloadStatus as Dl;
+                    let sz = vec2(30.0, 30.0);
+                    let hover_bg = theme.surface_container_high;
+                    match dl_status {
+                        Dl::Queued | Dl::Downloading { .. } => {
+                            let progress = match dl_status {
+                                Dl::Downloading { progress } => progress,
+                                _ => 0.0,
+                            };
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(44.0, 20.0), Sense::click());
+                            let rect = Rect::from_center_size(rect.center(), vec2(44.0, 20.0));
+                            paint_progress_pill(
+                                ui.painter(),
+                                rect,
+                                (progress * 100.0).round() as u32,
+                                theme,
+                            );
+                            if resp.clicked() {
+                                actions.cancel_download = Some(top.id);
+                            }
+                            if resp.hovered() || resp.is_pointer_button_down_on() {
+                                secondary_interacted = true;
+                            }
+                            resp.on_hover_text("Đang tải... (bấm để hủy)");
+                        }
+                        Dl::Downloaded | Dl::NotDownloaded => {
+                            let done = dl_status == Dl::Downloaded;
+                            let resp = icons::icon_only_button(
+                                ui,
+                                sz,
+                                CornerRadius::same(15),
+                                Color32::TRANSPARENT,
+                                hover_bg,
+                                Some(if done {
+                                    "Đã tải xuống (phát ngoại tuyến)"
+                                } else {
+                                    "Tải xuống"
+                                }),
+                                |p, c, hovered| {
+                                    if done {
+                                        icons::paint_downloaded_badge_icon(p, c, 17.0, theme.primary);
+                                    } else {
+                                        let fg = if hovered {
+                                            theme.on_surface
+                                        } else {
+                                            theme.on_surface_variant
+                                        };
+                                        icons::paint_download_icon(p, c, 17.0, fg);
+                                    }
+                                },
+                            );
+                            if resp.clicked() && !done {
+                                actions.download_track = Some(top.clone());
+                            }
+                            if resp.hovered() || resp.is_pointer_button_down_on() {
+                                secondary_interacted = true;
+                            }
+                        }
+                    }
+                }
+                let (pn, enq, copy, _, menu_interacted, dl_act) =
+                    render_track_context_menu_button_with_download(
+                        ui,
+                        theme,
+                        Id::new(("search_top_menu", top.id)),
+                        true,
+                        vec2(30.0, 30.0),
+                        18.0,
+                        dl_status,
+                    );
                 if pn {
                     actions.play_next = Some(top.clone());
                 }
@@ -716,9 +783,34 @@ fn render_top_result_section(
                 if copy {
                     actions.copy_url = Some(top.permalink_url.clone());
                 }
+                apply_download_menu_action(dl_act, top, actions);
                 if menu_interacted {
                     secondary_interacted = true;
                 }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (cta_fill, cta_hover, cta_fg) = theme.primary_cta();
+                    let resp = icons::pill_icon_button(
+                        ui,
+                        theme,
+                        "Phát",
+                        13.0,
+                        cta_fill,
+                        cta_hover,
+                        cta_fg,
+                        14.0,
+                        |p, c, fg| icons::paint_play_icon(p, c, 14.0, fg),
+                    );
+                    if resp.clicked() {
+                        secondary_interacted = true;
+                        actions.set_queue_and_play =
+                            match all_tracks.iter().position(|t| t.id == top.id) {
+                                Some(pos) => Some((all_tracks.to_vec(), pos)),
+                                None => Some((vec![top.clone()], 0)),
+                            };
+                    } else if resp.hovered() || resp.is_pointer_button_down_on() {
+                        secondary_interacted = true;
+                    }
+                });
             });
         },
     );
@@ -928,6 +1020,7 @@ fn render_search_tracks_with_plays(
                 }
             }
 
+            let dl_status = frame_download_status(ui.ctx(), track.id);
             let mut outcome = crate::ui::classic::widgets::TrackRowOutcome::default();
             {
                 let mut child = ui.new_child(
@@ -937,17 +1030,20 @@ fn render_search_tracks_with_plays(
                 );
                 let ui = &mut child;
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let (pn, enq, copy, _, menu_int) = render_track_context_menu_button(
-                    ui,
-                    theme,
-                    menu_id,
-                    pointer_in,
-                    vec2(28.0, 28.0),
-                    18.0,
-                );
+                let (pn, enq, copy, _, menu_int, dl_act) =
+                    render_track_context_menu_button_with_download(
+                        ui,
+                        theme,
+                        menu_id,
+                        pointer_in,
+                        vec2(28.0, 28.0),
+                        18.0,
+                        dl_status,
+                    );
                 outcome.play_next_clicked = pn;
                 outcome.enqueue_clicked = enq;
                 outcome.copy_url_clicked = copy;
+                outcome.download_action = dl_act;
                 if menu_int {
                     secondary_interacted = true;
                 }
@@ -980,6 +1076,7 @@ fn render_search_tracks_with_plays(
                     )
                     .selectable(false),
                 );
+                paint_download_status_badge(ui, dl_status, theme);
                 if let Some(pc) = plays.filter(|_| row_w >= 460.0) {
                     ui.add(
                         egui::Label::new(

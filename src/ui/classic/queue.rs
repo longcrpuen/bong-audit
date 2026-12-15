@@ -15,14 +15,15 @@ use crate::ui::classic::player_bar::compute_floating_bar_rect;
 use crate::ui::classic::preset::{QUEUE_DRAWER_MAX_W, QUEUE_DRAWER_MIN_W};
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{
-    TRACK_ROW_GAP, TRACK_THUMB_PX, current_bar_color, is_pointer_dragging, is_row_menu_open,
-    paint_artwork_thumb_at, paint_current_row_left_bar, paint_row_thumb_overlay,
-    render_auto_vibe_row, render_track_context_menu_button, row_hover_t,
+    TRACK_ROW_GAP, TRACK_THUMB_PX, apply_download_menu_action, current_bar_color,
+    frame_download_status, is_pointer_dragging, is_row_menu_open, paint_artwork_thumb_at,
+    paint_current_row_left_bar, paint_download_status_badge, paint_row_thumb_overlay,
+    render_auto_vibe_row, render_track_context_menu_button_with_download, row_hover_t,
     row_pill_fill_for_theme_with_look, scaled_row_rect, show_vertical_scroll,
 };
 use crate::ui::color::{ease_out_cubic, unorm_black, unorm_ink, unorm_tint};
 use crate::ui::row_drag::{self, RowDrag, Rows};
-use crate::ui::state::{ViewsActions, WindowActions, format_duration_ms};
+use crate::ui::state::{DownloadMenuAction, ViewsActions, WindowActions, format_duration_ms};
 use crate::ui::window_frame::handle_drag_response;
 
 const QUEUE_DRAWER_DOCK_MIN_W: f32 = 1000.0;
@@ -761,6 +762,7 @@ pub(crate) fn apply_queue_row_outcome(
     if outcome.copy_url_clicked {
         actions.copy_url = Some(track.permalink_url.clone());
     }
+    apply_download_menu_action(outcome.download_action, track, actions);
     if outcome.remove_clicked {
         actions.remove_queue_index = Some(idx);
     } else if outcome.row_clicked {
@@ -781,6 +783,7 @@ pub(crate) struct QueueRowOutcome {
     pub play_next_clicked: bool,
     pub enqueue_clicked: bool,
     pub copy_url_clicked: bool,
+    pub download_action: Option<DownloadMenuAction>,
     pub rect: Rect,
 }
 
@@ -813,6 +816,7 @@ pub(crate) fn render_queue_track_row(
             play_next_clicked: false,
             enqueue_clicked: false,
             copy_url_clicked: false,
+            download_action: None,
             rect: row_rect,
         };
     }
@@ -928,6 +932,8 @@ pub(crate) fn render_queue_track_row(
     let mut play_next_clicked = false;
     let mut enqueue_clicked = false;
     let mut copy_url_clicked = false;
+    let mut download_action = None;
+    let download_status = frame_download_status(ui.ctx(), track.id);
     let mut secondary_interacted = false;
 
     if !track.artist.trim().is_empty() {
@@ -982,17 +988,20 @@ pub(crate) fn render_queue_track_row(
         |ui| {
             if pointer_in {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                let (pn, enq, copy, _, menu_interacted) = render_track_context_menu_button(
-                    ui,
-                    theme,
-                    menu_id,
-                    true,
-                    vec2(28.0, 28.0),
-                    17.0,
-                );
+                let (pn, enq, copy, _, menu_interacted, dl_act) =
+                    render_track_context_menu_button_with_download(
+                        ui,
+                        theme,
+                        menu_id,
+                        true,
+                        vec2(28.0, 28.0),
+                        17.0,
+                        download_status,
+                    );
                 play_next_clicked = pn;
                 enqueue_clicked = enq;
                 copy_url_clicked = copy;
+                download_action = dl_act;
                 if menu_interacted {
                     secondary_interacted = true;
                 }
@@ -1040,6 +1049,7 @@ pub(crate) fn render_queue_track_row(
                     secondary_interacted = true;
                 }
             } else {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 ui.add(
                     egui::Label::new(
                         RichText::new(format_duration_ms(track.duration_ms))
@@ -1048,6 +1058,7 @@ pub(crate) fn render_queue_track_row(
                     )
                     .selectable(false),
                 );
+                paint_download_status_badge(ui, download_status, theme);
             }
         },
     );
@@ -1060,6 +1071,7 @@ pub(crate) fn render_queue_track_row(
         play_next_clicked,
         enqueue_clicked,
         copy_url_clicked,
+        download_action,
         rect: row_rect,
     }
 }
