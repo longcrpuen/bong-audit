@@ -97,7 +97,7 @@ pub fn square_card_size(ctx: &egui::Context, theme: &BongTheme) -> Vec2 {
     vec2(m.card_w, m.card_h)
 }
 
-fn collapse_line_breaks(s: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn collapse_line_breaks(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains(['\r', '\n']) {
         return std::borrow::Cow::Borrowed(s);
     }
@@ -557,6 +557,21 @@ fn show_vertical_scroll_dyn(
     scroll_out
 }
 
+/// Preload margin for lazy artwork fetching (~1 card width horizontally, modest vertical margin).
+pub const ARTWORK_PRELOAD_MARGIN_X: f32 = 180.0;
+pub const ARTWORK_PRELOAD_MARGIN_Y: f32 = 120.0;
+
+/// Returns `true` when `rect` is within the visible clip rect plus the small preload margin.
+/// Guards against inverted/empty clip rects (e.g. horizontal shelves below the vertical fold).
+pub fn is_artwork_rect_visible(ui: &Ui, rect: Rect) -> bool {
+    let clip = ui.clip_rect();
+    if !clip.is_positive() {
+        return false;
+    }
+    clip.expand2(vec2(ARTWORK_PRELOAD_MARGIN_X, ARTWORK_PRELOAD_MARGIN_Y))
+        .intersects(rect)
+}
+
 /// Renders rounded artwork with custom UV crop (or a tonal monogram / vector music note placeholder).
 #[allow(clippy::too_many_arguments)]
 pub fn paint_artwork_thumb_uv(
@@ -586,7 +601,14 @@ pub fn paint_artwork_thumb_at(
     theme: &BongTheme,
     uv: Rect,
 ) {
-    let tex_id = url.and_then(|u| cache.get_or_request(ui.ctx(), u));
+    let can_fetch = is_artwork_rect_visible(ui, rect);
+    let tex_id = url.and_then(|u| {
+        if can_fetch {
+            cache.get_or_request(ui.ctx(), u)
+        } else {
+            cache.get_cached_peek(u)
+        }
+    });
     if let Some(id) = tex_id {
         egui::Image::from_texture(egui::load::SizedTexture::new(id, rect.size()))
             .uv(uv)
@@ -646,19 +668,24 @@ pub fn paint_avatar(
     size: f32,
     theme: &BongTheme,
 ) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::empty());
     let real_url = url
         .map(str::trim)
         .filter(|u| !u.is_empty() && !is_default_avatar_url(u));
+    let can_fetch = is_artwork_rect_visible(ui, rect);
     if let Some(u) = real_url {
-        if let Some(id) = cache.get_or_request(ui.ctx(), u) {
-            let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::empty());
+        let tex_id = if can_fetch {
+            cache.get_or_request(ui.ctx(), u)
+        } else {
+            cache.get_cached_peek(u)
+        };
+        if let Some(id) = tex_id {
             egui::Image::from_texture(egui::load::SizedTexture::new(id, vec2(size, size)))
                 .corner_radius(CornerRadius::same((size * 0.5).round() as u8))
                 .paint_at(ui, rect);
             return rect;
         }
     }
-    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::empty());
     ui.painter()
         .circle_filled(rect.center(), size * 0.5, theme.surface_container_high);
     icons::paint_user_silhouette_icon(ui.painter(), rect.center(), size, theme.on_surface_variant);
@@ -675,9 +702,16 @@ pub fn clickable_artist_label_colored(
     let max_w = ui.available_width().max(24.0);
     let clean_artist = collapse_line_breaks(artist);
     let font_id = theme.body_font(font_size);
+    let line_h = ui
+        .fonts(|f| f.row_height(&font_id))
+        .max(font_size + 2.0)
+        .ceil();
+    if clean_artist.trim().is_empty() {
+        return ui.allocate_exact_size(vec2(0.0, line_h), Sense::empty()).1;
+    }
     let mut job = egui::text::LayoutJob::simple_singleline(
         clean_artist.into_owned(),
-        font_id.clone(),
+        font_id,
         rest_color,
     );
     job.wrap = egui::text::TextWrapping {
@@ -687,10 +721,6 @@ pub fn clickable_artist_label_colored(
         overflow_character: Some('…'),
     };
     let galley = ui.painter().layout_job(job);
-    let line_h = ui
-        .fonts(|f| f.row_height(&font_id))
-        .max(font_size + 2.0)
-        .ceil();
     let size = vec2(galley.size().x.min(max_w), line_h);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hovered = resp.hovered();
@@ -1290,47 +1320,49 @@ fn render_track_row_core(
     ui.painter()
         .galley(pos2(text_x, cy - 18.0), title_galley, title_color);
 
-    let mut artist_job = egui::text::LayoutJob::simple_singleline(
-        artist.to_owned(),
-        theme.body_font(13.0),
-        theme.on_surface_variant,
-    );
-    artist_job.wrap = egui::text::TextWrapping {
-        max_width: text_w,
-        max_rows: 1,
-        break_anywhere: true,
-        overflow_character: Some('…'),
-    };
-    let artist_galley = ui.painter().layout_job(artist_job);
-    let artist_sz = vec2(
-        artist_galley.size().x.min(text_w).max(1.0),
-        artist_galley.size().y.max(15.0),
-    );
-    let artist_rect = Rect::from_min_size(pos2(text_x, cy + 2.0), artist_sz);
-    let artist_resp = ui.interact(artist_rect, base_id.with("artist"), Sense::click());
-    let artist_hovered = !dragging && ui.rect_contains_pointer(artist_rect);
-    if artist_hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let artist_fg = if artist_hovered {
-        theme.on_surface
-    } else {
-        theme.on_surface_variant
-    };
-    ui.painter()
-        .galley(pos2(text_x, cy + 2.0), artist_galley, artist_fg);
-    if artist_hovered {
-        let ul_y = (artist_rect.bottom() - 1.0).min(cy + 16.0);
-        ui.painter().line_segment(
-            [pos2(artist_rect.left(), ul_y), pos2(artist_rect.right(), ul_y)],
-            Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.75)),
+    if !artist.trim().is_empty() {
+        let mut artist_job = egui::text::LayoutJob::simple_singleline(
+            artist.to_owned(),
+            theme.body_font(13.0),
+            theme.on_surface_variant,
         );
-    }
-    if artist_resp.clicked() {
-        artist_clicked = true;
-        secondary_interacted = true;
-    } else if artist_hovered || artist_resp.is_pointer_button_down_on() {
-        secondary_interacted = true;
+        artist_job.wrap = egui::text::TextWrapping {
+            max_width: text_w,
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        let artist_galley = ui.painter().layout_job(artist_job);
+        let artist_sz = vec2(
+            artist_galley.size().x.min(text_w).max(1.0),
+            artist_galley.size().y.max(15.0),
+        );
+        let artist_rect = Rect::from_min_size(pos2(text_x, cy + 2.0), artist_sz);
+        let artist_resp = ui.interact(artist_rect, base_id.with("artist"), Sense::click());
+        let artist_hovered = !dragging && ui.rect_contains_pointer(artist_rect);
+        if artist_hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let artist_fg = if artist_hovered {
+            theme.on_surface
+        } else {
+            theme.on_surface_variant
+        };
+        ui.painter()
+            .galley(pos2(text_x, cy + 2.0), artist_galley, artist_fg);
+        if artist_hovered {
+            let ul_y = (artist_rect.bottom() - 1.0).min(cy + 16.0);
+            ui.painter().line_segment(
+                [pos2(artist_rect.left(), ul_y), pos2(artist_rect.right(), ul_y)],
+                Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.75)),
+            );
+        }
+        if artist_resp.clicked() {
+            artist_clicked = true;
+            secondary_interacted = true;
+        } else if artist_hovered || artist_resp.is_pointer_button_down_on() {
+            secondary_interacted = true;
+        }
     }
 
     let (play_next_clicked, enqueue_clicked, copy_url_clicked) = {
@@ -1792,7 +1824,7 @@ pub fn render_square_track_card_ex(
             let (card_rect, card_resp) =
                 ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
             let menu_open = enable_context_menu && is_row_menu_open(ui.ctx(), menu_id);
-            let dragging_any = ui.ctx().dragged_id().is_some();
+            let dragging_any = is_pointer_dragging(ui);
             let pointer_in = (!dragging_any
                 && (card_resp.hovered() || ui.rect_contains_pointer(card_rect)))
                 || menu_open;
@@ -1965,6 +1997,7 @@ pub fn render_square_track_card_ex(
                     .circle_filled(btn_rect.center(), 13.0, unorm_black(0.55));
                 let mut menu_ui = ui.new_child(
                     UiBuilder::new()
+                        .id_salt(base_id.with("card_menu_slot"))
                         .max_rect(btn_rect)
                         .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
                 );
@@ -2023,6 +2056,7 @@ pub fn render_square_track_card_ex(
                 Rect::from_min_size(pos2(text_left, sub_y), vec2(text_w, m.artist_line_h));
             let mut artist_ui = ui.new_child(
                 UiBuilder::new()
+                    .id_salt(base_id.with("artist_slot"))
                     .max_rect(artist_rect)
                     .layout(Layout::left_to_right(Align::Min)),
             );
@@ -2421,7 +2455,8 @@ pub fn render_skeleton_unified_search(ui: &mut Ui, theme: &BongTheme) {
             .color(theme.on_surface),
     );
     ui.add_space(8.0);
-    render_skeleton_square_card_shelf(ui, theme, 142.0, 204.0, 128.0, 6);
+    let card_sz = square_card_size(ui.ctx(), theme);
+    render_skeleton_square_card_shelf(ui, theme, card_sz.x, card_sz.y, SQUARE_CARD_ART, 6);
 }
 
 #[allow(dead_code)]
@@ -4165,5 +4200,117 @@ mod tests {
                 "non-scrollable container must settle cleanly to zero-Hz idle without coast repaints"
             );
         }
+    }
+
+    #[test]
+    fn offscreen_artwork_cards_and_avatars_do_not_enqueue_fetches_until_near_viewport() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(crate::ui::classic::theme::ThemePreset::BongWarm);
+        let mut cache = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    // Far below the fold (> ARTWORK_PRELOAD_MARGIN_Y) -> must NOT enqueue.
+                    let below_fold = Rect::from_min_size(
+                        pos2(24.0, screen.max.y + ARTWORK_PRELOAD_MARGIN_Y + 200.0),
+                        vec2(160.0, 160.0),
+                    );
+                    paint_artwork_thumb_at(
+                        ui,
+                        &mut cache,
+                        Some("https://i1.sndcdn.com/artworks-offscreen-below-t300x300.jpg"),
+                        Some('B'),
+                        below_fold,
+                        CornerRadius::same(8),
+                        &theme,
+                        uv,
+                    );
+
+                    // Far past right edge (> ARTWORK_PRELOAD_MARGIN_X) -> must NOT enqueue.
+                    let right_offscreen = Rect::from_min_size(
+                        pos2(screen.max.x + ARTWORK_PRELOAD_MARGIN_X + 200.0, 40.0),
+                        vec2(160.0, 160.0),
+                    );
+                    paint_artwork_thumb_at(
+                        ui,
+                        &mut cache,
+                        Some("https://i1.sndcdn.com/artworks-offscreen-right-t300x300.jpg"),
+                        Some('R'),
+                        right_offscreen,
+                        CornerRadius::same(8),
+                        &theme,
+                        uv,
+                    );
+
+                    // Off-screen avatar -> must NOT enqueue.
+                    ui.scope_builder(
+                        egui::UiBuilder::new().max_rect(below_fold),
+                        |ui| {
+                            paint_avatar(
+                                ui,
+                                &mut cache,
+                                Some("https://i1.sndcdn.com/avatars-offscreen-t300x300.jpg"),
+                                48.0,
+                                &theme,
+                            );
+                        },
+                    );
+                    assert_eq!(
+                        cache.in_flight_len(),
+                        0,
+                        "off-screen covers and avatars must not enqueue artwork fetches"
+                    );
+
+                    // Inverted/empty clip rect (e.g. horizontal shelf below vertical fold) -> must NOT enqueue.
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(below_fold));
+                    child.set_clip_rect(Rect::from_min_max(pos2(0.0, 800.0), pos2(800.0, 600.0)));
+                    assert!(!is_artwork_rect_visible(&child, below_fold));
+
+                    // Visible on-screen card + within horizontal preload margin -> DO enqueue.
+                    let visible = Rect::from_min_size(pos2(24.0, 40.0), vec2(160.0, 160.0));
+                    paint_artwork_thumb_at(
+                        ui,
+                        &mut cache,
+                        Some("https://i1.sndcdn.com/artworks-visible-1-t300x300.jpg"),
+                        Some('V'),
+                        visible,
+                        CornerRadius::same(8),
+                        &theme,
+                        uv,
+                    );
+                    let preload_right = Rect::from_min_size(
+                        pos2(screen.max.x + 60.0, 40.0),
+                        vec2(160.0, 160.0),
+                    );
+                    paint_artwork_thumb_at(
+                        ui,
+                        &mut cache,
+                        Some("https://i1.sndcdn.com/artworks-preload-2-t300x300.jpg"),
+                        Some('P'),
+                        preload_right,
+                        CornerRadius::same(8),
+                        &theme,
+                        uv,
+                    );
+                    assert_eq!(
+                        cache.in_flight_len(),
+                        2,
+                        "visible and preload-margin covers must enqueue artwork fetches"
+                    );
+                });
+            },
+        );
     }
 }

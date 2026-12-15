@@ -8,10 +8,13 @@ use tokio::sync::mpsc as tokio_mpsc;
 use bong::audio::{AudioEngine, AudioState, ProcessMemoryMb, read_process_memory_mb};
 use bong::db::Db;
 use bong::models::{
-    ArtistSummary, EXPLORE_VIBES, PlayHistoryEntry, PlaylistSummary, RepeatMode, ResolvedResource,
-    Track, UnifiedSearchResults,
+    ArtistSummary, ChartKind, EXPLORE_GENRES, MixedSelection, PagedResult, PlayHistoryEntry,
+    PlaylistRawLoad, PlaylistSummary, RepeatMode, ResolvedResource, Track, UnifiedSearchResults,
 };
-use bong::sc_api::{ScClient, ScError};
+use bong::sc_api::{
+    HYDRATE_BATCH_SIZE, ScClient, ScError, is_playable_track, merge_hydrated_playlist_tracks,
+};
+use futures_util::stream::{self as fut_stream, StreamExt};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use souvlaki::{
     MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
@@ -30,9 +33,10 @@ use crate::ui::classic::{ClassicFrameInput, ClassicShell, arrive};
 use crate::ui::row_drag::RowDrag;
 use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{
-    ArtistPageState, ExploreState, LibrarySubTab, NavDestination, PlayerBarActions,
-    SEARCH_DEBOUNCE_MS, SearchDetailView, SearchState, ToastUndoAction, ViewsActions,
-    WindowActions, looks_like_soundcloud_url,
+    ArtistPageState, ArtistSubTab, ExploreChartPage, ExploreState, HomeFeedState, LibrarySubTab,
+    NavDestination, PagedListState, PlayerBarActions, PlaylistPageState, SEARCH_DEBOUNCE_MS,
+    SearchState, SearchTab, ToastUndoAction, ViewsActions, WindowActions,
+    looks_like_soundcloud_url,
 };
 use crate::ui::volume_wheel::{self, VolumeWheel};
 use crate::ui::wallpaper::WallpaperBackdrop;
@@ -40,6 +44,37 @@ use crate::ui::UiShell;
 
 const SHORTCUT_SEEK_STEP_MS: u64 = 5_000;
 const AUTOCOMPLETE_LIMIT: usize = 7;
+const FEED_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const ARTIST_CACHE_CAP: usize = 4;
+const PLAYLIST_CACHE_CAP: usize = 4;
+
+struct CachedArtistPage {
+    fetched_at: Instant,
+    state: ArtistPageState,
+}
+
+struct CachedPlaylistPage {
+    fetched_at: Instant,
+    state: PlaylistPageState,
+}
+
+fn insert_lru_cache<K: Eq + std::hash::Hash + Copy, V>(
+    map: &mut HashMap<K, V>,
+    order: &mut VecDeque<K>,
+    cap: usize,
+    key: K,
+    val: V,
+) {
+    if map.contains_key(&key) {
+        order.retain(|k| k != &key);
+    } else if order.len() >= cap {
+        if let Some(oldest) = order.pop_front() {
+            map.remove(&oldest);
+        }
+    }
+    order.push_back(key);
+    map.insert(key, val);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SmtcPlaybackStatus {
@@ -68,33 +103,110 @@ enum SearchOutcome {
         gen_id: u64,
         query: String,
         results: UnifiedSearchResults,
+        tracks_next_href: Option<String>,
+        playlists_next_href: Option<String>,
+        artists_next_href: Option<String>,
         status: String,
         auto_play_first: bool,
     },
-    ArtistPageLoaded {
+    SearchTabLoaded {
+        gen_id: u64,
+        tab: SearchTab,
+        tracks: Option<PagedResult<Track>>,
+        playlists: Option<PagedResult<PlaylistSummary>>,
+        artists: Option<PagedResult<ArtistSummary>>,
+    },
+    SearchMoreLoaded {
+        gen_id: u64,
+        tab: SearchTab,
+        tracks: Option<PagedResult<Track>>,
+        playlists: Option<PagedResult<PlaylistSummary>>,
+        artists: Option<PagedResult<ArtistSummary>>,
+    },
+    SearchMoreError {
+        gen_id: u64,
+        tab: SearchTab,
+        message: String,
+    },
+    ArtistProfileAndTopLoaded {
         gen_id: u64,
         artist: ArtistSummary,
-        tracks: Vec<Track>,
+        bio: Option<String>,
+        top_tracks: PagedResult<Track>,
+    },
+    ArtistTabLoaded {
+        gen_id: u64,
+        tab: ArtistSubTab,
+        tracks: Option<PagedResult<Track>>,
+        playlists: Option<PagedResult<PlaylistSummary>>,
+    },
+    ArtistMoreLoaded {
+        gen_id: u64,
+        tab: ArtistSubTab,
+        tracks: Option<PagedResult<Track>>,
+        playlists: Option<PagedResult<PlaylistSummary>>,
+    },
+    ArtistTabError {
+        gen_id: u64,
+        tab: ArtistSubTab,
+        message: String,
     },
     ArtistPageError {
         gen_id: u64,
         message: String,
     },
-    PlaylistTracks {
+    PlaylistRawLoaded {
+        gen_id: u64,
+        playlist_id: u64,
+        raw: PlaylistRawLoad,
+    },
+    PlaylistBatchHydrated {
         gen_id: u64,
         playlist_id: u64,
         tracks: Vec<Track>,
     },
-    HomeRecommendations {
-        tracks: Vec<Track>,
+    PlaylistHydrationDone {
+        gen_id: u64,
+        playlist_id: u64,
     },
-    HomeRecommendationsError(String),
-    ExploreVibeTracks {
-        vibe_id: &'static str,
-        tracks: Vec<Track>,
+    PlaylistPageError {
+        gen_id: u64,
+        playlist_id: u64,
+        message: String,
     },
-    ExploreVibeError {
-        vibe_id: &'static str,
+    HomeFeedLoaded {
+        gen_id: u64,
+        quick_picks: Vec<Track>,
+        mixed_selections: Vec<MixedSelection>,
+        artist_picks: Vec<Track>,
+        artist_pick_names: Vec<String>,
+    },
+    HomeFeedError {
+        gen_id: u64,
+        message: String,
+    },
+    ExploreChartLoaded {
+        gen_id: u64,
+        kind: ChartKind,
+        genre_id: &'static str,
+        page: PagedResult<Track>,
+    },
+    ExploreChartError {
+        gen_id: u64,
+        kind: ChartKind,
+        genre_id: &'static str,
+        message: String,
+    },
+    ExploreMoreLoaded {
+        gen_id: u64,
+        kind: ChartKind,
+        genre_id: &'static str,
+        page: PagedResult<Track>,
+    },
+    ExploreMoreError {
+        gen_id: u64,
+        kind: ChartKind,
+        genre_id: &'static str,
         message: String,
     },
     AutoVibeRefill {
@@ -206,15 +318,25 @@ pub struct BongApp {
     cache_storage: cache::Storage,
     data_dir: PathBuf,
     search_state: SearchState,
+    search_tab_cancel: Option<CancellationToken>,
+    search_more_cancel: Option<CancellationToken>,
     artist_page: Option<ArtistPageState>,
     artist_cancel: Option<CancellationToken>,
+    artist_tab_cancel: Option<CancellationToken>,
     artist_req_gen: u64,
+    artist_cache: HashMap<u64, CachedArtistPage>,
+    artist_cache_order: VecDeque<u64>,
+    playlist_page: Option<PlaylistPageState>,
+    playlist_cancel: Option<CancellationToken>,
+    playlist_req_gen: u64,
+    playlist_cache: HashMap<u64, CachedPlaylistPage>,
+    playlist_cache_order: VecDeque<u64>,
     explore_state: ExploreState,
     explore_cancel: Option<CancellationToken>,
-    home_recommendations: Vec<Track>,
-    home_recs_loading: bool,
-    home_recs_started: bool,
-    home_recs_cancel: Option<CancellationToken>,
+    explore_more_cancel: Option<CancellationToken>,
+    home_feed: HomeFeedState,
+    home_feed_auto_started: bool,
+    home_feed_cancel: Option<CancellationToken>,
     liked_tracks: Vec<Track>,
     liked_ids: HashSet<u64>,
     history: Vec<PlayHistoryEntry>,
@@ -362,15 +484,25 @@ impl BongApp {
             cache_storage: cache::Storage::default(),
             data_dir,
             search_state: SearchState::default(),
+            search_tab_cancel: None,
+            search_more_cancel: None,
             artist_page: None,
             artist_cancel: None,
+            artist_tab_cancel: None,
             artist_req_gen: 0,
+            artist_cache: HashMap::new(),
+            artist_cache_order: VecDeque::new(),
+            playlist_page: None,
+            playlist_cancel: None,
+            playlist_req_gen: 0,
+            playlist_cache: HashMap::new(),
+            playlist_cache_order: VecDeque::new(),
             explore_state,
             explore_cancel: None,
-            home_recommendations: Vec::new(),
-            home_recs_loading: false,
-            home_recs_started: false,
-            home_recs_cancel: None,
+            explore_more_cancel: None,
+            home_feed: HomeFeedState::default(),
+            home_feed_auto_started: false,
+            home_feed_cancel: None,
             liked_tracks,
             liked_ids,
             history,
@@ -430,10 +562,45 @@ impl BongApp {
     pub fn set_window_visibility(&mut self, visible: bool, minimized: bool) {
         self.window_visible = visible;
         self.window_minimized = minimized;
+        self.engine.set_window_hidden(!visible || minimized);
     }
 
     pub fn evict_non_pinned_artwork(&mut self) {
         self.artwork.evict_non_pinned();
+    }
+
+    /// Clears and shrinks cached detail pages, inactive explore/search results, and related
+    /// track caches without disturbing the active playback queue or current track.
+    pub fn trim_for_minimize(&mut self) {
+        self.artist_cache.clear();
+        self.artist_cache.shrink_to_fit();
+        self.artist_cache_order.clear();
+        self.artist_cache_order.shrink_to_fit();
+
+        self.playlist_cache.clear();
+        self.playlist_cache.shrink_to_fit();
+        self.playlist_cache_order.clear();
+        self.playlist_cache_order.shrink_to_fit();
+
+        let nav = self.shell.classic().nav;
+        let active_explore_key = (nav == NavDestination::Explore && self.playlist_page.is_none())
+            .then_some((self.explore_state.kind, self.explore_state.selected_genre_id));
+        self.explore_state.trim_inactive_pages(active_explore_key);
+
+        self.np_related_cache.clear();
+        self.np_related_cache.shrink_to_fit();
+        self.np_related_order.clear();
+        self.np_related_order.shrink_to_fit();
+
+        if nav != NavDestination::Search {
+            self.search_state.results = UnifiedSearchResults::default();
+            self.search_state.tracks_next_href = None;
+            self.search_state.playlists_next_href = None;
+            self.search_state.artists_next_href = None;
+            self.search_state.tracks_loaded = false;
+            self.search_state.playlists_loaded = false;
+            self.search_state.artists_loaded = false;
+        }
     }
 
     pub fn set_window_fullscreen(&mut self, fullscreen: bool) {
@@ -466,6 +633,10 @@ impl BongApp {
 
     pub fn has_active_scroll(&self) -> bool {
         self.shell.has_active_scroll()
+    }
+
+    pub fn is_backdrop_animating(&self) -> bool {
+        self.shell.classic().is_backdrop_animating()
     }
 
     pub fn is_shader_only_animating(&self) -> bool {
@@ -572,81 +743,321 @@ impl BongApp {
         });
     }
 
-    fn maybe_start_home_recommendations(&mut self, ctx: &egui::Context) {
-        if self.home_recs_started || self.home_recs_loading || self.history.is_empty() {
+    fn maybe_start_home_feed(&mut self, ctx: &egui::Context, force: bool) {
+        let now = Instant::now();
+        if !force && self.history.is_empty() && self.liked_tracks.is_empty() {
             return;
         }
-        self.home_recs_started = true;
-        self.home_recs_loading = true;
-
-        let mut seeds = Vec::with_capacity(2);
-        let mut seen = HashSet::new();
-        for entry in &self.history {
-            if seen.insert(entry.track_id) {
-                seeds.push(entry.track_id);
-                if seeds.len() == 2 {
-                    break;
-                }
+        if self.home_feed.is_loading {
+            if !force {
+                return;
             }
+        } else if !force
+            && (self.home_feed.is_fresh(now, FEED_CACHE_TTL)
+                || (self.home_feed_auto_started && self.home_feed.last_fetched_at.is_none()))
+        {
+            return;
         }
+        self.home_feed_auto_started = true;
+        self.home_feed.is_loading = true;
+        self.home_feed.error_msg = None;
+        self.home_feed.request_gen = self.home_feed.request_gen.wrapping_add(1);
+        let gen_id = self.home_feed.request_gen;
 
-        if let Some(prev) = self.home_recs_cancel.take() {
+        if let Some(prev) = self.home_feed_cancel.take() {
             prev.cancel();
         }
         let cancel = CancellationToken::new();
-        self.home_recs_cancel = Some(cancel.clone());
+        self.home_feed_cancel = Some(cancel.clone());
 
         let sc = self.sc.clone();
+        let db = self.db.clone();
         let tx = self.search_tx.clone();
         let repaint_ctx = ctx.clone();
 
         self.rt.spawn(async move {
-            let outcome = match sc.fetch_home_recommendations(&seeds, 18, &cancel).await {
-                Ok(tracks) => SearchOutcome::HomeRecommendations { tracks },
-                Err(ScError::Cancelled) => return,
-                Err(err) => SearchOutcome::HomeRecommendationsError(err.to_string()),
+            let db_res = tokio::task::spawn_blocking(move || {
+                let hist = db.list_play_history(50).unwrap_or_default();
+                let liked = db.list_liked_tracks().unwrap_or_default();
+                (hist, liked)
+            })
+            .await;
+            if cancel.is_cancelled() {
+                return;
+            }
+            let (hist, liked) = db_res.unwrap_or_default();
+
+            let mut seed_ids = Vec::with_capacity(3);
+            let mut seen_seeds = HashSet::new();
+            let mut local_playable = Vec::new();
+            let mut seen_local = HashSet::new();
+            let mut artist_seeds: Vec<(String, Option<String>)> = Vec::new();
+            let mut seen_artists = HashSet::new();
+
+            for entry in &hist {
+                let t = entry.to_track();
+                if seen_seeds.insert(t.id) && seed_ids.len() < 3 {
+                    seed_ids.push(t.id);
+                }
+                if is_playable_track(&t) && seen_local.insert(t.id) {
+                    local_playable.push(t.clone());
+                }
+                let artist_key = entry.artist.trim().to_ascii_lowercase();
+                if !artist_key.is_empty()
+                    && seen_artists.insert(artist_key)
+                    && artist_seeds.len() < 3
+                {
+                    artist_seeds.push((
+                        entry.artist.trim().to_string(),
+                        extract_sc_user_profile_url(&entry.permalink_url),
+                    ));
+                }
+            }
+            for t in &liked {
+                if seen_seeds.insert(t.id) && seed_ids.len() < 3 {
+                    seed_ids.push(t.id);
+                }
+                if is_playable_track(t) && seen_local.insert(t.id) {
+                    local_playable.push(t.clone());
+                }
+                let artist_key = t.artist.trim().to_ascii_lowercase();
+                if !artist_key.is_empty()
+                    && seen_artists.insert(artist_key)
+                    && artist_seeds.len() < 3
+                {
+                    artist_seeds.push((
+                        t.artist.trim().to_string(),
+                        extract_sc_user_profile_url(&t.permalink_url),
+                    ));
+                }
+            }
+
+            let related_fut = async {
+                if seed_ids.is_empty() {
+                    sc.fetch_charts(ChartKind::Top, &EXPLORE_GENRES[0], 18, &cancel)
+                        .await
+                        .map(|p| p.items)
+                } else {
+                    match sc.fetch_home_recommendations(&seed_ids, 20, &cancel).await {
+                        Ok(list) if !list.is_empty() => Ok(list),
+                        Ok(_) => sc
+                            .fetch_charts(ChartKind::Top, &EXPLORE_GENRES[0], 18, &cancel)
+                            .await
+                            .map(|p| p.items),
+                        Err(ScError::Cancelled) => Err(ScError::Cancelled),
+                        Err(_) => sc
+                            .fetch_charts(ChartKind::Top, &EXPLORE_GENRES[0], 18, &cancel)
+                            .await
+                            .map(|p| p.items),
+                    }
+                }
+            };
+            let mixed_fut = sc.fetch_mixed_selections(12, &cancel);
+            let artists_fut = async {
+                let fetched: Vec<_> = fut_stream::iter(artist_seeds)
+                    .map(|(name, url)| {
+                        let sc = &sc;
+                        let cancel = &cancel;
+                        async move {
+                            resolve_artist_and_tracks(sc, &name, url.as_deref(), cancel).await
+                        }
+                    })
+                    .buffer_unordered(3)
+                    .collect()
+                    .await;
+                fetched
+            };
+
+            let (related_res, mixed_res, artist_res_list) =
+                tokio::join!(related_fut, mixed_fut, artists_fut);
+
+            if cancel.is_cancelled() || matches!(related_res, Err(ScError::Cancelled)) {
+                return;
+            }
+
+            let related_err = related_res.as_ref().err().map(ToString::to_string);
+            let mixed_err = mixed_res.as_ref().err().map(ToString::to_string);
+
+            let mut quick_picks = Vec::with_capacity(18);
+            let mut quick_seen = HashSet::new();
+            if let Ok(rel) = related_res {
+                for t in rel {
+                    if is_playable_track(&t) && quick_seen.insert(t.id) {
+                        quick_picks.push(t);
+                        if quick_picks.len() >= 15 {
+                            break;
+                        }
+                    }
+                }
+            }
+            for t in local_playable {
+                if quick_picks.len() >= 18 {
+                    break;
+                }
+                if quick_seen.insert(t.id) {
+                    quick_picks.push(t);
+                }
+            }
+
+            let mixed_selections = mixed_res.unwrap_or_default();
+
+            let mut artist_picks = Vec::new();
+            let mut artist_pick_names = Vec::new();
+            let mut artist_track_seen = quick_seen;
+            for (profile, tracks) in artist_res_list.into_iter().flatten() {
+                let mut added = false;
+                for t in tracks.into_iter().filter(is_playable_track).take(6) {
+                    if artist_track_seen.insert(t.id) {
+                        artist_picks.push(t);
+                        added = true;
+                        if artist_picks.len() >= 15 {
+                            break;
+                        }
+                    }
+                }
+                if added && !profile.username.is_empty() {
+                    artist_pick_names.push(profile.username);
+                }
+                if artist_picks.len() >= 15 {
+                    break;
+                }
+            }
+
+            let msg = if quick_picks.is_empty() && mixed_selections.is_empty() && artist_picks.is_empty() {
+                related_err.or(mixed_err)
+            } else {
+                None
+            };
+            let outcome = if let Some(message) = msg {
+                SearchOutcome::HomeFeedError { gen_id, message }
+            } else {
+                SearchOutcome::HomeFeedLoaded {
+                    gen_id,
+                    quick_picks,
+                    mixed_selections,
+                    artist_picks,
+                    artist_pick_names,
+                }
             };
             let _ = tx.send(outcome);
             repaint_ctx.request_repaint();
         });
     }
 
-    fn select_explore_vibe(&mut self, ctx: &egui::Context, vibe_id: &'static str) {
-        self.explore_state.selected_vibe_id = vibe_id;
+    fn select_explore_chart(
+        &mut self,
+        ctx: &egui::Context,
+        kind: ChartKind,
+        genre_id: &'static str,
+        force: bool,
+    ) {
+        self.explore_state.kind = kind;
+        self.explore_state.selected_genre_id = genre_id;
         self.explore_state.error_msg = None;
 
-        if self.explore_state.tracks_by_vibe.contains_key(vibe_id) {
-            self.explore_state.loading_vibe = None;
-            return;
+        let now = Instant::now();
+        if !force {
+            let is_fresh = self
+                .explore_state
+                .pages
+                .get(&(kind, genre_id))
+                .is_some_and(|page| {
+                    page.fetched_at
+                        .is_some_and(|at| now.saturating_duration_since(at) < FEED_CACHE_TTL)
+                });
+            if is_fresh {
+                self.explore_state.touch_page((kind, genre_id));
+                self.explore_state.loading_key = None;
+                return;
+            }
         }
 
-        let vibe = EXPLORE_VIBES
+        let genre = EXPLORE_GENRES
             .iter()
-            .find(|v| v.id == vibe_id)
-            .unwrap_or(&EXPLORE_VIBES[0]);
-        let target_id = vibe.id;
-        let query = vibe.query;
+            .find(|g| g.id == genre_id)
+            .unwrap_or(&EXPLORE_GENRES[0]);
+        let target_genre = genre.id;
 
         if let Some(prev) = self.explore_cancel.take() {
             prev.cancel();
         }
+        if let Some(prev) = self.explore_more_cancel.take() {
+            prev.cancel();
+        }
+        self.explore_state.request_gen = self.explore_state.request_gen.wrapping_add(1);
+        let gen_id = self.explore_state.request_gen;
+        self.explore_state.loading_key = Some((kind, target_genre));
+
+        let sc = self.sc.clone();
+        let tx = self.search_tx.clone();
+        let repaint_ctx = ctx.clone();
         let cancel = CancellationToken::new();
         self.explore_cancel = Some(cancel.clone());
-        self.explore_state.loading_vibe = Some(target_id);
+
+        self.rt.spawn(async move {
+            let outcome = match sc.fetch_charts(kind, genre, 50, &cancel).await {
+                Ok(page) => SearchOutcome::ExploreChartLoaded {
+                    gen_id,
+                    kind,
+                    genre_id: target_genre,
+                    page,
+                },
+                Err(ScError::Cancelled) => return,
+                Err(err) => SearchOutcome::ExploreChartError {
+                    gen_id,
+                    kind,
+                    genre_id: target_genre,
+                    message: err.to_string(),
+                },
+            };
+            let _ = tx.send(outcome);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn load_more_explore(&mut self, ctx: &egui::Context) {
+        let key = (self.explore_state.kind, self.explore_state.selected_genre_id);
+        let Some(next_href) = self
+            .explore_state
+            .pages
+            .get_mut(&key)
+            .and_then(|p| {
+                if p.is_loading_more {
+                    None
+                } else {
+                    p.next_href.clone().inspect(|_| {
+                        p.is_loading_more = true;
+                    })
+                }
+            })
+        else {
+            return;
+        };
+
+        if let Some(prev) = self.explore_more_cancel.take() {
+            prev.cancel();
+        }
+        let cancel = CancellationToken::new();
+        self.explore_more_cancel = Some(cancel.clone());
+        let gen_id = self.explore_state.request_gen;
 
         let sc = self.sc.clone();
         let tx = self.search_tx.clone();
         let repaint_ctx = ctx.clone();
 
         self.rt.spawn(async move {
-            let outcome = match sc.fetch_vibe_tracks(query, 24, &cancel).await {
-                Ok(tracks) => SearchOutcome::ExploreVibeTracks {
-                    vibe_id: target_id,
-                    tracks,
+            let outcome = match sc.fetch_next_page::<Track>(&next_href, &cancel).await {
+                Ok(page) => SearchOutcome::ExploreMoreLoaded {
+                    gen_id,
+                    kind: key.0,
+                    genre_id: key.1,
+                    page,
                 },
                 Err(ScError::Cancelled) => return,
-                Err(err) => SearchOutcome::ExploreVibeError {
-                    vibe_id: target_id,
+                Err(err) => SearchOutcome::ExploreMoreError {
+                    gen_id,
+                    kind: key.0,
+                    genre_id: key.1,
                     message: err.to_string(),
                 },
             };
@@ -722,30 +1133,74 @@ impl BongApp {
         ctx.request_repaint();
     }
 
-    fn open_artist_page_by_summary(&mut self, ctx: &egui::Context, artist: ArtistSummary) {
+    fn open_artist_page_by_summary(
+        &mut self,
+        ctx: &egui::Context,
+        artist: ArtistSummary,
+        force_refresh: bool,
+    ) {
+        let now = Instant::now();
         let classic = self.shell.classic();
-        let previous_nav = if classic.nav == NavDestination::Artist {
+        let previous_nav = if classic.nav == NavDestination::Artist && self.playlist_page.is_none()
+        {
             self.artist_page
+                .as_ref()
+                .map_or(NavDestination::Home, |p| p.previous_nav)
+        } else if self.playlist_page.is_some() {
+            self.playlist_page
                 .as_ref()
                 .map_or(NavDestination::Home, |p| p.previous_nav)
         } else {
             classic.nav
         };
+        if let Some(prev) = self.playlist_cancel.take() {
+            prev.cancel();
+        }
+        self.playlist_page = None;
+
+        if !force_refresh {
+            if let Some(cached) = self.artist_cache.get(&artist.id) {
+                if now.saturating_duration_since(cached.fetched_at) < FEED_CACHE_TTL {
+                    let mut restored = cached.state.clone();
+                    restored.previous_nav = previous_nav;
+                    self.artist_page = Some(restored);
+                    let classic = self.shell.classic_mut();
+                    classic.nav = NavDestination::Artist;
+                    classic.now_playing_open = false;
+                    classic.pending_scroll_reset = true;
+                    classic.tab_changed_this_frame = true;
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+        }
+
         self.artist_req_gen = self.artist_req_gen.wrapping_add(1);
         let gen_id = self.artist_req_gen;
 
         if let Some(prev) = self.artist_cancel.take() {
             prev.cancel();
         }
+        if let Some(prev) = self.artist_tab_cancel.take() {
+            prev.cancel();
+        }
         let cancel = CancellationToken::new();
         self.artist_cancel = Some(cancel.clone());
 
         self.artist_page = Some(ArtistPageState {
-            previous_nav,
             artist: artist.clone(),
-            tracks: Vec::new(),
-            is_loading: true,
+            bio: None,
+            active_tab: ArtistSubTab::TopTracks,
+            top_tracks: PagedListState {
+                loading: true,
+                ..Default::default()
+            },
+            latest_tracks: PagedListState::default(),
+            playlists: PagedListState::default(),
+            reposts: PagedListState::default(),
+            is_profile_loading: true,
             error_msg: None,
+            previous_nav,
             request_gen: gen_id,
         });
         {
@@ -761,13 +1216,27 @@ impl BongApp {
         let repaint_ctx = ctx.clone();
 
         self.rt.spawn(async move {
-            let outcome = match sc.fetch_user_tracks(artist.id, 50, &cancel).await {
-                Ok(tracks) => SearchOutcome::ArtistPageLoaded {
+            let (profile_res, top_res) = tokio::join!(
+                sc.fetch_user_profile(artist.id, &cancel),
+                sc.fetch_user_top_tracks_paged(artist.id, 30, &cancel),
+            );
+            if cancel.is_cancelled()
+                || matches!(profile_res, Err(ScError::Cancelled))
+                || matches!(top_res, Err(ScError::Cancelled))
+            {
+                return;
+            }
+            let (updated_artist, bio) = match profile_res {
+                Ok(prof) => (prof.summary, prof.bio),
+                Err(_) => (artist, None),
+            };
+            let outcome = match top_res {
+                Ok(top_tracks) => SearchOutcome::ArtistProfileAndTopLoaded {
                     gen_id,
-                    artist,
-                    tracks,
+                    artist: updated_artist,
+                    bio,
+                    top_tracks,
                 },
-                Err(ScError::Cancelled) => return,
                 Err(err) => SearchOutcome::ArtistPageError {
                     gen_id,
                     message: err.to_string(),
@@ -797,13 +1266,15 @@ impl BongApp {
             .find(|a| a.username.eq_ignore_ascii_case(&trimmed))
             .cloned()
         {
-            self.open_artist_page_by_summary(ctx, existing);
+            self.open_artist_page_by_summary(ctx, existing, false);
             return;
         }
 
         let previous_nav = {
             let classic = self.shell.classic();
-            if classic.nav == NavDestination::Artist {
+            if let Some(ref pl) = self.playlist_page {
+                pl.previous_nav
+            } else if classic.nav == NavDestination::Artist {
                 self.artist_page
                     .as_ref()
                     .map_or(NavDestination::Home, |p| p.previous_nav)
@@ -811,10 +1282,18 @@ impl BongApp {
                 classic.nav
             }
         };
+        if let Some(prev) = self.playlist_cancel.take() {
+            prev.cancel();
+        }
+        self.playlist_page = None;
+
         self.artist_req_gen = self.artist_req_gen.wrapping_add(1);
         let gen_id = self.artist_req_gen;
 
         if let Some(prev) = self.artist_cancel.take() {
+            prev.cancel();
+        }
+        if let Some(prev) = self.artist_tab_cancel.take() {
             prev.cancel();
         }
         let cancel = CancellationToken::new();
@@ -830,11 +1309,19 @@ impl BongApp {
             track_count: 0,
         };
         self.artist_page = Some(ArtistPageState {
-            previous_nav,
             artist: placeholder,
-            tracks: Vec::new(),
-            is_loading: true,
+            bio: None,
+            active_tab: ArtistSubTab::TopTracks,
+            top_tracks: PagedListState {
+                loading: true,
+                ..Default::default()
+            },
+            latest_tracks: PagedListState::default(),
+            playlists: PagedListState::default(),
+            reposts: PagedListState::default(),
+            is_profile_loading: true,
             error_msg: None,
+            previous_nav,
             request_gen: gen_id,
         });
         {
@@ -850,16 +1337,16 @@ impl BongApp {
         let repaint_ctx = ctx.clone();
 
         self.rt.spawn(async move {
-            let outcome = resolve_artist_and_tracks(&sc, &trimmed, profile_url.as_deref(), &cancel)
+            match resolve_artist_and_tracks_paged(&sc, &trimmed, profile_url.as_deref(), &cancel)
                 .await
-                .map(|(artist, tracks)| SearchOutcome::ArtistPageLoaded {
-                    gen_id,
-                    artist,
-                    tracks,
-                });
-            match outcome {
-                Ok(msg) => {
-                    let _ = tx.send(msg);
+            {
+                Ok((artist, bio, top_tracks)) => {
+                    let _ = tx.send(SearchOutcome::ArtistProfileAndTopLoaded {
+                        gen_id,
+                        artist,
+                        bio,
+                        top_tracks,
+                    });
                     repaint_ctx.request_repaint();
                 }
                 Err(ScError::Cancelled) => {}
@@ -875,11 +1362,217 @@ impl BongApp {
         ctx.request_repaint();
     }
 
+    fn select_artist_tab(&mut self, ctx: &egui::Context, tab: ArtistSubTab, force: bool) {
+        let Some(page) = self.artist_page.as_mut() else {
+            return;
+        };
+        page.active_tab = tab;
+        let artist_id = page.artist.id;
+        let gen_id = page.request_gen;
+        if artist_id == 0 {
+            return;
+        }
+        let needs_fetch = match tab {
+            ArtistSubTab::TopTracks => force || (!page.top_tracks.loaded && !page.top_tracks.loading),
+            ArtistSubTab::LatestTracks => {
+                force || (!page.latest_tracks.loaded && !page.latest_tracks.loading)
+            }
+            ArtistSubTab::Playlists => force || (!page.playlists.loaded && !page.playlists.loading),
+            ArtistSubTab::Reposts => force || (!page.reposts.loaded && !page.reposts.loading),
+        };
+        if !needs_fetch {
+            return;
+        }
+        match tab {
+            ArtistSubTab::TopTracks => page.top_tracks.loading = true,
+            ArtistSubTab::LatestTracks => page.latest_tracks.loading = true,
+            ArtistSubTab::Playlists => page.playlists.loading = true,
+            ArtistSubTab::Reposts => page.reposts.loading = true,
+        }
+
+        if let Some(prev) = self.artist_tab_cancel.take() {
+            prev.cancel();
+        }
+        let cancel = CancellationToken::new();
+        self.artist_tab_cancel = Some(cancel.clone());
+        let sc = self.sc.clone();
+        let tx = self.search_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        self.rt.spawn(async move {
+            let outcome = match tab {
+                ArtistSubTab::TopTracks => match sc.fetch_user_top_tracks_paged(artist_id, 30, &cancel).await {
+                    Ok(p) => SearchOutcome::ArtistTabLoaded {
+                        gen_id,
+                        tab,
+                        tracks: Some(p),
+                        playlists: None,
+                    },
+                    Err(ScError::Cancelled) => return,
+                    Err(e) => SearchOutcome::ArtistTabError {
+                        gen_id,
+                        tab,
+                        message: e.to_string(),
+                    },
+                },
+                ArtistSubTab::LatestTracks => match sc.fetch_user_tracks_paged(artist_id, 30, &cancel).await {
+                    Ok(p) => SearchOutcome::ArtistTabLoaded {
+                        gen_id,
+                        tab,
+                        tracks: Some(p),
+                        playlists: None,
+                    },
+                    Err(ScError::Cancelled) => return,
+                    Err(e) => SearchOutcome::ArtistTabError {
+                        gen_id,
+                        tab,
+                        message: e.to_string(),
+                    },
+                },
+                ArtistSubTab::Playlists => match sc.fetch_user_playlists_and_albums_paged(artist_id, 30, &cancel).await {
+                    Ok(p) => SearchOutcome::ArtistTabLoaded {
+                        gen_id,
+                        tab,
+                        tracks: None,
+                        playlists: Some(p),
+                    },
+                    Err(ScError::Cancelled) => return,
+                    Err(e) => SearchOutcome::ArtistTabError {
+                        gen_id,
+                        tab,
+                        message: e.to_string(),
+                    },
+                },
+                ArtistSubTab::Reposts => match sc.fetch_user_reposts_paged(artist_id, 30, &cancel).await {
+                    Ok(p) => SearchOutcome::ArtistTabLoaded {
+                        gen_id,
+                        tab,
+                        tracks: Some(p),
+                        playlists: None,
+                    },
+                    Err(ScError::Cancelled) => return,
+                    Err(e) => SearchOutcome::ArtistTabError {
+                        gen_id,
+                        tab,
+                        message: e.to_string(),
+                    },
+                },
+            };
+            let _ = tx.send(outcome);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn load_more_artist_tab(&mut self, ctx: &egui::Context, tab: ArtistSubTab) {
+        let Some(page) = self.artist_page.as_mut() else {
+            return;
+        };
+        let gen_id = page.request_gen;
+        let next_href = match tab {
+            ArtistSubTab::TopTracks => {
+                if page.top_tracks.loading_more {
+                    None
+                } else {
+                    page.top_tracks.next_href.clone().inspect(|_| {
+                        page.top_tracks.loading_more = true;
+                    })
+                }
+            }
+            ArtistSubTab::LatestTracks => {
+                if page.latest_tracks.loading_more {
+                    None
+                } else {
+                    page.latest_tracks.next_href.clone().inspect(|_| {
+                        page.latest_tracks.loading_more = true;
+                    })
+                }
+            }
+            ArtistSubTab::Playlists => {
+                if page.playlists.loading_more {
+                    None
+                } else {
+                    page.playlists.next_href.clone().inspect(|_| {
+                        page.playlists.loading_more = true;
+                    })
+                }
+            }
+            ArtistSubTab::Reposts => {
+                if page.reposts.loading_more {
+                    None
+                } else {
+                    page.reposts.next_href.clone().inspect(|_| {
+                        page.reposts.loading_more = true;
+                    })
+                }
+            }
+        };
+        let Some(next_href) = next_href else {
+            return;
+        };
+
+        if let Some(prev) = self.artist_tab_cancel.take() {
+            prev.cancel();
+        }
+        let cancel = CancellationToken::new();
+        self.artist_tab_cancel = Some(cancel.clone());
+        let sc = self.sc.clone();
+        let tx = self.search_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        self.rt.spawn(async move {
+            let outcome = match tab {
+                ArtistSubTab::Playlists => {
+                    match sc.fetch_next_page::<PlaylistSummary>(&next_href, &cancel).await {
+                        Ok(p) => SearchOutcome::ArtistMoreLoaded {
+                            gen_id,
+                            tab,
+                            tracks: None,
+                            playlists: Some(p),
+                        },
+                        Err(ScError::Cancelled) => return,
+                        Err(e) => SearchOutcome::ArtistTabError {
+                            gen_id,
+                            tab,
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                _ => match sc.fetch_next_page::<Track>(&next_href, &cancel).await {
+                    Ok(p) => SearchOutcome::ArtistMoreLoaded {
+                        gen_id,
+                        tab,
+                        tracks: Some(p),
+                        playlists: None,
+                    },
+                    Err(ScError::Cancelled) => return,
+                    Err(e) => SearchOutcome::ArtistTabError {
+                        gen_id,
+                        tab,
+                        message: e.to_string(),
+                    },
+                },
+            };
+            let _ = tx.send(outcome);
+            repaint_ctx.request_repaint();
+        });
+    }
+
     fn submit_query(&mut self, ctx: &egui::Context, raw_query: &str, auto_play_first: bool) {
         let query = raw_query.trim().to_string();
         if query.is_empty() {
             return;
         }
+        if let Some(prev) = self.playlist_cancel.take() {
+            prev.cancel();
+        }
+        self.playlist_page = None;
+        if let Some(prev) = self.artist_cancel.take() {
+            prev.cancel();
+        }
+        if let Some(prev) = self.artist_tab_cancel.take() {
+            prev.cancel();
+        }
+        self.artist_page = None;
         {
             let classic = self.shell.classic_mut();
             classic.search_bar.query_input = query.clone();
@@ -890,8 +1583,13 @@ impl BongApp {
         if let Some(prev_sug) = self.suggest_cancel.take() {
             prev_sug.cancel();
         }
-
         if let Some(prev) = self.search_cancel.take() {
+            prev.cancel();
+        }
+        if let Some(prev) = self.search_tab_cancel.take() {
+            prev.cancel();
+        }
+        if let Some(prev) = self.search_more_cancel.take() {
             prev.cancel();
         }
         let gen_id = self.search_state.start_new_query(&query);
@@ -926,6 +1624,9 @@ impl BongApp {
                             artists: Vec::new(),
                             playlists: Vec::new(),
                         },
+                        tracks_next_href: None,
+                        playlists_next_href: None,
+                        artists_next_href: None,
                         auto_play_first,
                     },
                     Ok(ResolvedResource::Playlist {
@@ -937,6 +1638,7 @@ impl BongApp {
                         let top_track = tracks.first().cloned();
                         let playlists = vec![PlaylistSummary {
                             id,
+                            system_urn: None,
                             title: title.clone(),
                             creator: creator.clone(),
                             artwork_url: top_track.as_ref().and_then(|t| t.artwork_url.clone()),
@@ -957,6 +1659,9 @@ impl BongApp {
                                 artists: Vec::new(),
                                 playlists,
                             },
+                            tracks_next_href: None,
+                            playlists_next_href: None,
+                            artists_next_href: None,
                             auto_play_first,
                         }
                     }
@@ -984,6 +1689,9 @@ impl BongApp {
                                 artists,
                                 playlists: Vec::new(),
                             },
+                            tracks_next_href: None,
+                            playlists_next_href: None,
+                            artists_next_href: None,
                             auto_play_first,
                         }
                     }
@@ -1000,8 +1708,8 @@ impl BongApp {
         } else {
             self.status_msg = format!("Đang tìm \"{query}\"...");
             self.rt.spawn(async move {
-                let outcome = match sc.search_all(&query, &cancel).await {
-                    Ok(results) => {
+                let outcome = match sc.search_all_paged(&query, &cancel).await {
+                    Ok((results, tracks_next, artists_next, playlists_next)) => {
                         let status = format!(
                             "\"{query}\": {} bài hát • {} nghệ sĩ • {} playlist",
                             results.tracks.len(),
@@ -1012,6 +1720,9 @@ impl BongApp {
                             gen_id,
                             query,
                             results,
+                            tracks_next_href: tracks_next,
+                            playlists_next_href: playlists_next,
+                            artists_next_href: artists_next,
                             status,
                             auto_play_first,
                         }
@@ -1028,35 +1739,301 @@ impl BongApp {
         }
     }
 
-    fn spawn_playlist_tracks_fetch(&mut self, ctx: &egui::Context, playlist_id: u64, gen_id: u64) {
-        if let Some(prev) = self.search_cancel.take() {
+    fn select_search_tab(&mut self, ctx: &egui::Context, tab: SearchTab) {
+        self.search_state.active_tab = tab;
+        if self.is_searching {
+            return;
+        }
+        let query = self.search_state.last_query.trim().to_string();
+        if query.is_empty() || looks_like_soundcloud_url(&query) || tab == SearchTab::All {
+            return;
+        }
+        let needs_fetch = match tab {
+            SearchTab::Tracks => !self.search_state.tracks_loaded && self.search_state.results.tracks.is_empty(),
+            SearchTab::Playlists => !self.search_state.playlists_loaded && self.search_state.results.playlists.is_empty(),
+            SearchTab::Artists => !self.search_state.artists_loaded && self.search_state.results.artists.is_empty(),
+            SearchTab::All => false,
+        };
+        if !needs_fetch {
+            return;
+        }
+
+        if let Some(prev) = self.search_tab_cancel.take() {
             prev.cancel();
         }
         let cancel = CancellationToken::new();
-        self.search_cancel = Some(cancel.clone());
-        self.is_searching = true;
-        self.error_msg = None;
+        self.search_tab_cancel = Some(cancel.clone());
+        self.search_state.tab_loading = Some(tab);
+        let gen_id = self.search_state.request_gen;
+        let sc = self.sc.clone();
+        let tx = self.search_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        self.rt.spawn(async move {
+            let outcome = match tab {
+                SearchTab::Tracks => match sc.search_tracks_paged(&query, 30, &cancel).await {
+                    Ok(p) => SearchOutcome::SearchTabLoaded {
+                        gen_id,
+                        tab,
+                        tracks: Some(p),
+                        playlists: None,
+                        artists: None,
+                    },
+                    Err(ScError::Cancelled) => return,
+                    Err(e) => SearchOutcome::SearchMoreError {
+                        gen_id,
+                        tab,
+                        message: e.to_string(),
+                    },
+                },
+                SearchTab::Playlists => match sc.search_playlists_paged(&query, 30, &cancel).await {
+                    Ok(p) => SearchOutcome::SearchTabLoaded {
+                        gen_id,
+                        tab,
+                        tracks: None,
+                        playlists: Some(p),
+                        artists: None,
+                    },
+                    Err(ScError::Cancelled) => return,
+                    Err(e) => SearchOutcome::SearchMoreError {
+                        gen_id,
+                        tab,
+                        message: e.to_string(),
+                    },
+                },
+                SearchTab::Artists => match sc.search_users_paged(&query, 30, &cancel).await {
+                    Ok(p) => SearchOutcome::SearchTabLoaded {
+                        gen_id,
+                        tab,
+                        tracks: None,
+                        playlists: None,
+                        artists: Some(p),
+                    },
+                    Err(ScError::Cancelled) => return,
+                    Err(e) => SearchOutcome::SearchMoreError {
+                        gen_id,
+                        tab,
+                        message: e.to_string(),
+                    },
+                },
+                SearchTab::All => return,
+            };
+            let _ = tx.send(outcome);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn load_more_search(&mut self, ctx: &egui::Context, tab: SearchTab) {
+        if self.search_state.loading_more_tab.is_some() {
+            return;
+        }
+        let next_href = match tab {
+            SearchTab::All | SearchTab::Tracks => self.search_state.tracks_next_href.clone(),
+            SearchTab::Playlists => self.search_state.playlists_next_href.clone(),
+            SearchTab::Artists => self.search_state.artists_next_href.clone(),
+        };
+        let Some(next_href) = next_href else {
+            return;
+        };
+
+        if let Some(prev) = self.search_more_cancel.take() {
+            prev.cancel();
+        }
+        let cancel = CancellationToken::new();
+        self.search_more_cancel = Some(cancel.clone());
+        self.search_state.loading_more_tab = Some(tab);
+        let gen_id = self.search_state.request_gen;
+        let sc = self.sc.clone();
+        let tx = self.search_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        self.rt.spawn(async move {
+            let outcome = match tab {
+                SearchTab::All | SearchTab::Tracks => {
+                    match sc.fetch_next_page::<Track>(&next_href, &cancel).await {
+                        Ok(p) => SearchOutcome::SearchMoreLoaded {
+                            gen_id,
+                            tab,
+                            tracks: Some(p),
+                            playlists: None,
+                            artists: None,
+                        },
+                        Err(ScError::Cancelled) => return,
+                        Err(e) => SearchOutcome::SearchMoreError {
+                            gen_id,
+                            tab,
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                SearchTab::Playlists => {
+                    match sc.fetch_next_page::<PlaylistSummary>(&next_href, &cancel).await {
+                        Ok(p) => SearchOutcome::SearchMoreLoaded {
+                            gen_id,
+                            tab,
+                            tracks: None,
+                            playlists: Some(p),
+                            artists: None,
+                        },
+                        Err(ScError::Cancelled) => return,
+                        Err(e) => SearchOutcome::SearchMoreError {
+                            gen_id,
+                            tab,
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                SearchTab::Artists => {
+                    match sc.fetch_next_page::<ArtistSummary>(&next_href, &cancel).await {
+                        Ok(p) => SearchOutcome::SearchMoreLoaded {
+                            gen_id,
+                            tab,
+                            tracks: None,
+                            playlists: None,
+                            artists: Some(p),
+                        },
+                        Err(ScError::Cancelled) => return,
+                        Err(e) => SearchOutcome::SearchMoreError {
+                            gen_id,
+                            tab,
+                            message: e.to_string(),
+                        },
+                    }
+                }
+            };
+            let _ = tx.send(outcome);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn open_playlist_page(
+        &mut self,
+        ctx: &egui::Context,
+        playlist: PlaylistSummary,
+        force_refresh: bool,
+    ) {
+        let now = Instant::now();
+        let previous_nav = if let Some(ref cur) = self.playlist_page {
+            cur.previous_nav
+        } else {
+            self.shell.classic().nav
+        };
+        self.shell.classic_mut().now_playing_open = false;
+        self.shell.classic_mut().pending_scroll_reset = true;
+        self.shell.classic_mut().tab_changed_this_frame = true;
+
+        if !force_refresh {
+            if let Some(cached) = self.playlist_cache.get(&playlist.id) {
+                if now.saturating_duration_since(cached.fetched_at) < FEED_CACHE_TTL {
+                    let mut restored = cached.state.clone();
+                    restored.previous_nav = previous_nav;
+                    self.playlist_page = Some(restored);
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+        }
+
+        if let Some(prev) = self.playlist_cancel.take() {
+            prev.cancel();
+        }
+        let cancel = CancellationToken::new();
+        self.playlist_cancel = Some(cancel.clone());
+        self.playlist_req_gen = self.playlist_req_gen.wrapping_add(1);
+        let gen_id = self.playlist_req_gen;
+        let playlist_id = playlist.id;
+        let system_urn = playlist.system_urn.clone();
+        let total_expected = playlist.track_count as usize;
+
+        self.playlist_page = Some(PlaylistPageState {
+            playlist,
+            slots: Vec::new(),
+            tracks: Vec::new(),
+            hydrated_map: HashMap::new(),
+            total_expected,
+            hydrated_count: 0,
+            is_initial_loading: true,
+            is_hydrating_more: false,
+            error_msg: None,
+            previous_nav,
+            request_gen: gen_id,
+        });
 
         let sc = self.sc.clone();
         let tx = self.search_tx.clone();
         let repaint_ctx = ctx.clone();
 
         self.rt.spawn(async move {
-            let outcome = match sc.fetch_playlist_tracks(playlist_id, &cancel).await {
-                Ok(tracks) => SearchOutcome::PlaylistTracks {
+            let raw_res = if let Some(ref urn) = system_urn {
+                sc.fetch_system_playlist_raw(urn, &cancel).await
+            } else {
+                sc.fetch_playlist_raw(playlist_id, &cancel).await
+            };
+            let raw = match raw_res {
+                Ok(raw) => raw,
+                Err(ScError::Cancelled) => return,
+                Err(err) => {
+                    let _ = tx.send(SearchOutcome::PlaylistPageError {
+                        gen_id,
+                        playlist_id,
+                        message: err.to_string(),
+                    });
+                    repaint_ctx.request_repaint();
+                    return;
+                }
+            };
+            let missing_ids = raw.missing_ids.clone();
+            let _ = tx.send(SearchOutcome::PlaylistRawLoaded {
+                gen_id,
+                playlist_id,
+                raw,
+            });
+            repaint_ctx.request_repaint();
+
+            if !missing_ids.is_empty() {
+                let chunks: Vec<Vec<u64>> = missing_ids
+                    .chunks(HYDRATE_BATCH_SIZE)
+                    .map(|c| c.to_vec())
+                    .collect();
+                let mut stream = fut_stream::iter(chunks)
+                    .map(|chunk| {
+                        let sc = &sc;
+                        let cancel = &cancel;
+                        async move { sc.hydrate_tracks_by_ids(&chunk, cancel).await }
+                    })
+                    .buffer_unordered(3);
+
+                while let Some(res) = stream.next().await {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    match res {
+                        Ok(tracks) if !tracks.is_empty() => {
+                            let _ = tx.send(SearchOutcome::PlaylistBatchHydrated {
+                                gen_id,
+                                playlist_id,
+                                tracks,
+                            });
+                            repaint_ctx.request_repaint();
+                        }
+                        Ok(_) => {}
+                        Err(ScError::Cancelled) => return,
+                        Err(err) => {
+                            tracing::warn!("playlist {playlist_id} batch hydrate warning: {err}");
+                        }
+                    }
+                }
+            }
+
+            if !cancel.is_cancelled() {
+                let _ = tx.send(SearchOutcome::PlaylistHydrationDone {
                     gen_id,
                     playlist_id,
-                    tracks,
-                },
-                Err(ScError::Cancelled) => SearchOutcome::Cancelled(gen_id),
-                Err(err) => SearchOutcome::Error {
-                    gen_id,
-                    message: err.to_string(),
-                },
-            };
-            let _ = tx.send(outcome);
-            repaint_ctx.request_repaint();
+                });
+                repaint_ctx.request_repaint();
+            }
         });
+        ctx.request_repaint();
     }
 
     fn spawn_background_resolve_and_play(&self, ctx: &egui::Context, permalink_url: &str) {
@@ -1192,11 +2169,17 @@ impl BongApp {
             push_if_match(t);
         }
         if let Some(ref page) = self.artist_page {
-            for t in &page.tracks {
+            for t in &page.top_tracks.items {
+                push_if_match(t);
+            }
+            for t in &page.latest_tracks.items {
                 push_if_match(t);
             }
         }
-        for t in &self.home_recommendations {
+        for t in &self.home_feed.quick_picks {
+            push_if_match(t);
+        }
+        for t in &self.home_feed.artist_picks {
             push_if_match(t);
         }
         for t in &self.liked_tracks {
@@ -1205,8 +2188,8 @@ impl BongApp {
         for t in &self.search_state.results.tracks {
             push_if_match(t);
         }
-        for list in self.explore_state.tracks_by_vibe.values() {
-            for t in list {
+        for page in self.explore_state.pages.values() {
+            for t in &page.tracks {
                 push_if_match(t);
             }
         }
@@ -1373,6 +2356,23 @@ impl BongApp {
         });
     }
 
+    fn cache_active_artist_page(&mut self) {
+        if let Some(ref page) = self.artist_page {
+            if page.artist.id > 0 && !page.is_loading_any() {
+                insert_lru_cache(
+                    &mut self.artist_cache,
+                    &mut self.artist_cache_order,
+                    ARTIST_CACHE_CAP,
+                    page.artist.id,
+                    CachedArtistPage {
+                        fetched_at: Instant::now(),
+                        state: page.clone(),
+                    },
+                );
+            }
+        }
+    }
+
     fn poll_async_results(&mut self) {
         while let Ok(msg) = self.search_rx.try_recv() {
             match msg {
@@ -1388,6 +2388,9 @@ impl BongApp {
                     gen_id,
                     query,
                     results,
+                    tracks_next_href,
+                    playlists_next_href,
+                    artists_next_href,
                     status,
                     auto_play_first,
                 } => {
@@ -1397,73 +2400,488 @@ impl BongApp {
                     self.is_searching = false;
                     self.status_msg = status;
                     self.search_state.last_query = query;
+                    self.search_state.tracks_next_href = tracks_next_href;
+                    self.search_state.playlists_next_href = playlists_next_href;
+                    self.search_state.artists_next_href = artists_next_href;
+                    self.search_state.tracks_loaded = true;
+                    self.search_state.playlists_loaded = true;
+                    self.search_state.artists_loaded = true;
+                    self.search_state.tab_loading = None;
+                    self.search_state.loading_more_tab = None;
                     if auto_play_first && !results.tracks.is_empty() {
                         self.engine.set_queue_and_play(results.tracks.clone(), 0);
                     }
                     self.search_state.results = results;
                 }
-                SearchOutcome::ArtistPageLoaded {
+                SearchOutcome::SearchTabLoaded {
+                    gen_id,
+                    tab,
+                    tracks,
+                    playlists,
+                    artists,
+                } => {
+                    if gen_id != self.search_state.request_gen {
+                        continue;
+                    }
+                    if self.search_state.tab_loading == Some(tab) {
+                        self.search_state.tab_loading = None;
+                    }
+                    self.error_msg = None;
+                    if let Some(p) = tracks {
+                        self.search_state.results.tracks = p.items;
+                        self.search_state.tracks_next_href = p.next_href;
+                        self.search_state.tracks_loaded = true;
+                    }
+                    if let Some(p) = playlists {
+                        self.search_state.results.playlists = p.items;
+                        self.search_state.playlists_next_href = p.next_href;
+                        self.search_state.playlists_loaded = true;
+                    }
+                    if let Some(p) = artists {
+                        self.search_state.results.artists = p.items;
+                        self.search_state.artists_next_href = p.next_href;
+                        self.search_state.artists_loaded = true;
+                    }
+                }
+                SearchOutcome::SearchMoreLoaded {
+                    gen_id,
+                    tab,
+                    tracks,
+                    playlists,
+                    artists,
+                } => {
+                    if gen_id != self.search_state.request_gen {
+                        continue;
+                    }
+                    if self.search_state.loading_more_tab == Some(tab) {
+                        self.search_state.loading_more_tab = None;
+                    }
+                    self.error_msg = None;
+                    if let Some(p) = tracks {
+                        let mut seen: HashSet<u64> =
+                            self.search_state.results.tracks.iter().map(|t| t.id).collect();
+                        for t in p.items {
+                            if seen.insert(t.id) {
+                                self.search_state.results.tracks.push(t);
+                            }
+                        }
+                        self.search_state.tracks_next_href = p.next_href;
+                    }
+                    if let Some(p) = playlists {
+                        let mut seen: HashSet<u64> = self
+                            .search_state
+                            .results
+                            .playlists
+                            .iter()
+                            .map(|pl| pl.id)
+                            .collect();
+                        for pl in p.items {
+                            if seen.insert(pl.id) {
+                                self.search_state.results.playlists.push(pl);
+                            }
+                        }
+                        self.search_state.playlists_next_href = p.next_href;
+                    }
+                    if let Some(p) = artists {
+                        let mut seen: HashSet<u64> =
+                            self.search_state.results.artists.iter().map(|a| a.id).collect();
+                        for a in p.items {
+                            if seen.insert(a.id) {
+                                self.search_state.results.artists.push(a);
+                            }
+                        }
+                        self.search_state.artists_next_href = p.next_href;
+                    }
+                }
+                SearchOutcome::SearchMoreError {
+                    gen_id,
+                    tab,
+                    message,
+                } => {
+                    if gen_id == self.search_state.request_gen {
+                        if self.search_state.tab_loading == Some(tab) {
+                            self.search_state.tab_loading = None;
+                        }
+                        if self.search_state.loading_more_tab == Some(tab) {
+                            self.search_state.loading_more_tab = None;
+                        }
+                        self.error_msg = Some(message);
+                    }
+                }
+                SearchOutcome::ArtistProfileAndTopLoaded {
                     gen_id,
                     artist,
-                    tracks,
+                    bio,
+                    top_tracks,
                 } => {
                     if let Some(page) = self.artist_page.as_mut() {
                         if page.request_gen == gen_id {
                             page.artist = artist;
-                            page.tracks = tracks;
-                            page.is_loading = false;
+                            page.bio = bio;
+                            page.is_profile_loading = false;
+                            page.top_tracks = PagedListState {
+                                items: top_tracks.items,
+                                next_href: top_tracks.next_href,
+                                loaded: true,
+                                loading: false,
+                                loading_more: false,
+                            };
                             page.error_msg = None;
+                        }
+                    }
+                    self.cache_active_artist_page();
+                }
+                SearchOutcome::ArtistTabLoaded {
+                    gen_id,
+                    tab,
+                    tracks,
+                    playlists,
+                } => {
+                    if let Some(page) = self.artist_page.as_mut() {
+                        if page.request_gen == gen_id {
+                            match tab {
+                                ArtistSubTab::TopTracks => {
+                                    if let Some(p) = tracks {
+                                        page.top_tracks = PagedListState {
+                                            items: p.items,
+                                            next_href: p.next_href,
+                                            loaded: true,
+                                            loading: false,
+                                            loading_more: false,
+                                        };
+                                    }
+                                }
+                                ArtistSubTab::LatestTracks => {
+                                    if let Some(p) = tracks {
+                                        page.latest_tracks = PagedListState {
+                                            items: p.items,
+                                            next_href: p.next_href,
+                                            loaded: true,
+                                            loading: false,
+                                            loading_more: false,
+                                        };
+                                    }
+                                }
+                                ArtistSubTab::Reposts => {
+                                    if let Some(p) = tracks {
+                                        page.reposts = PagedListState {
+                                            items: p.items,
+                                            next_href: p.next_href,
+                                            loaded: true,
+                                            loading: false,
+                                            loading_more: false,
+                                        };
+                                    }
+                                }
+                                ArtistSubTab::Playlists => {
+                                    if let Some(p) = playlists {
+                                        page.playlists = PagedListState {
+                                            items: p.items,
+                                            next_href: p.next_href,
+                                            loaded: true,
+                                            loading: false,
+                                            loading_more: false,
+                                        };
+                                    }
+                                }
+                            }
+                            page.error_msg = None;
+                        }
+                    }
+                    self.cache_active_artist_page();
+                }
+                SearchOutcome::ArtistMoreLoaded {
+                    gen_id,
+                    tab,
+                    tracks,
+                    playlists,
+                } => {
+                    if let Some(page) = self.artist_page.as_mut() {
+                        if page.request_gen == gen_id {
+                            match tab {
+                                ArtistSubTab::TopTracks => {
+                                    page.top_tracks.loading_more = false;
+                                    if let Some(p) = tracks {
+                                        let mut seen: HashSet<u64> =
+                                            page.top_tracks.items.iter().map(|t| t.id).collect();
+                                        for t in p.items {
+                                            if seen.insert(t.id) {
+                                                page.top_tracks.items.push(t);
+                                            }
+                                        }
+                                        page.top_tracks.next_href = p.next_href;
+                                    }
+                                }
+                                ArtistSubTab::LatestTracks => {
+                                    page.latest_tracks.loading_more = false;
+                                    if let Some(p) = tracks {
+                                        let mut seen: HashSet<u64> =
+                                            page.latest_tracks.items.iter().map(|t| t.id).collect();
+                                        for t in p.items {
+                                            if seen.insert(t.id) {
+                                                page.latest_tracks.items.push(t);
+                                            }
+                                        }
+                                        page.latest_tracks.next_href = p.next_href;
+                                    }
+                                }
+                                ArtistSubTab::Reposts => {
+                                    page.reposts.loading_more = false;
+                                    if let Some(p) = tracks {
+                                        let mut seen: HashSet<u64> =
+                                            page.reposts.items.iter().map(|t| t.id).collect();
+                                        for t in p.items {
+                                            if seen.insert(t.id) {
+                                                page.reposts.items.push(t);
+                                            }
+                                        }
+                                        page.reposts.next_href = p.next_href;
+                                    }
+                                }
+                                ArtistSubTab::Playlists => {
+                                    page.playlists.loading_more = false;
+                                    if let Some(p) = playlists {
+                                        let mut seen: HashSet<u64> =
+                                            page.playlists.items.iter().map(|pl| pl.id).collect();
+                                        for pl in p.items {
+                                            if seen.insert(pl.id) {
+                                                page.playlists.items.push(pl);
+                                            }
+                                        }
+                                        page.playlists.next_href = p.next_href;
+                                    }
+                                }
+                            }
+                            page.error_msg = None;
+                        }
+                    }
+                    self.cache_active_artist_page();
+                }
+                SearchOutcome::ArtistTabError {
+                    gen_id,
+                    tab,
+                    message,
+                } => {
+                    if let Some(page) = self.artist_page.as_mut() {
+                        if page.request_gen == gen_id {
+                            match tab {
+                                ArtistSubTab::TopTracks => {
+                                    page.top_tracks.loading = false;
+                                    page.top_tracks.loading_more = false;
+                                }
+                                ArtistSubTab::LatestTracks => {
+                                    page.latest_tracks.loading = false;
+                                    page.latest_tracks.loading_more = false;
+                                }
+                                ArtistSubTab::Playlists => {
+                                    page.playlists.loading = false;
+                                    page.playlists.loading_more = false;
+                                }
+                                ArtistSubTab::Reposts => {
+                                    page.reposts.loading = false;
+                                    page.reposts.loading_more = false;
+                                }
+                            }
+                            page.error_msg = Some(message);
                         }
                     }
                 }
                 SearchOutcome::ArtistPageError { gen_id, message } => {
                     if let Some(page) = self.artist_page.as_mut() {
                         if page.request_gen == gen_id {
-                            page.is_loading = false;
+                            page.is_profile_loading = false;
+                            page.top_tracks.loading = false;
                             page.error_msg = Some(message);
                         }
                     }
                 }
-                SearchOutcome::PlaylistTracks {
+                SearchOutcome::PlaylistRawLoaded {
+                    gen_id,
+                    playlist_id,
+                    raw,
+                } => {
+                    let mut cache_now = None;
+                    if let Some(page) = self.playlist_page.as_mut() {
+                        if page.request_gen == gen_id && page.playlist.id == playlist_id {
+                            let has_missing = !raw.missing_ids.is_empty();
+                            page.playlist = raw.summary;
+                            page.slots = raw.slots;
+                            page.tracks =
+                                merge_hydrated_playlist_tracks(&page.slots, &page.hydrated_map);
+                            page.total_expected = page.slots.len();
+                            page.hydrated_count = page.tracks.len();
+                            page.is_initial_loading = false;
+                            page.is_hydrating_more = has_missing;
+                            page.error_msg = None;
+                            if !has_missing {
+                                page.deduplicate_hydrated();
+                                cache_now = Some(page.clone());
+                            }
+                        }
+                    }
+                    if let Some(state) = cache_now {
+                        insert_lru_cache(
+                            &mut self.playlist_cache,
+                            &mut self.playlist_cache_order,
+                            PLAYLIST_CACHE_CAP,
+                            playlist_id,
+                            CachedPlaylistPage {
+                                fetched_at: Instant::now(),
+                                state,
+                            },
+                        );
+                    }
+                }
+                SearchOutcome::PlaylistBatchHydrated {
                     gen_id,
                     playlist_id,
                     tracks,
                 } => {
-                    if gen_id != self.search_state.request_gen {
-                        continue;
-                    }
-                    self.is_searching = false;
-                    if let Some(SearchDetailView::Playlist {
-                        playlist,
-                        tracks: dst,
-                        is_loading,
-                    }) = self.search_state.detail.as_mut()
-                    {
-                        if playlist.id == playlist_id {
-                            *dst = tracks;
-                            *is_loading = false;
+                    if let Some(page) = self.playlist_page.as_mut() {
+                        if page.request_gen == gen_id && page.playlist.id == playlist_id {
+                            for t in tracks {
+                                page.hydrated_map.insert(t.id, t);
+                            }
+                            page.tracks =
+                                merge_hydrated_playlist_tracks(&page.slots, &page.hydrated_map);
+                            page.hydrated_count = page.tracks.len();
                         }
                     }
                 }
-                SearchOutcome::HomeRecommendations { tracks } => {
-                    self.home_recs_loading = false;
-                    self.home_recommendations = tracks;
-                }
-                SearchOutcome::HomeRecommendationsError(err) => {
-                    self.home_recs_loading = false;
-                    tracing::debug!("Home recommendations unavailable: {err}");
-                }
-                SearchOutcome::ExploreVibeTracks { vibe_id, tracks } => {
-                    if self.explore_state.loading_vibe == Some(vibe_id) {
-                        self.explore_state.loading_vibe = None;
+                SearchOutcome::PlaylistHydrationDone {
+                    gen_id,
+                    playlist_id,
+                } => {
+                    let mut cache_now = None;
+                    if let Some(page) = self.playlist_page.as_mut() {
+                        if page.request_gen == gen_id && page.playlist.id == playlist_id {
+                            page.is_initial_loading = false;
+                            page.is_hydrating_more = false;
+                            page.hydrated_count = page.tracks.len();
+                            page.deduplicate_hydrated();
+                            cache_now = Some(page.clone());
+                        }
                     }
-                    self.explore_state.tracks_by_vibe.insert(vibe_id, tracks);
-                }
-                SearchOutcome::ExploreVibeError { vibe_id, message } => {
-                    if self.explore_state.loading_vibe == Some(vibe_id) {
-                        self.explore_state.loading_vibe = None;
+                    if let Some(state) = cache_now {
+                        insert_lru_cache(
+                            &mut self.playlist_cache,
+                            &mut self.playlist_cache_order,
+                            PLAYLIST_CACHE_CAP,
+                            playlist_id,
+                            CachedPlaylistPage {
+                                fetched_at: Instant::now(),
+                                state,
+                            },
+                        );
                     }
-                    if self.explore_state.selected_vibe_id == vibe_id {
+                }
+                SearchOutcome::PlaylistPageError {
+                    gen_id,
+                    playlist_id,
+                    message,
+                } => {
+                    if let Some(page) = self.playlist_page.as_mut() {
+                        if page.request_gen == gen_id && page.playlist.id == playlist_id {
+                            page.is_initial_loading = false;
+                            page.is_hydrating_more = false;
+                            page.error_msg = Some(message);
+                        }
+                    }
+                }
+                SearchOutcome::HomeFeedLoaded {
+                    gen_id,
+                    quick_picks,
+                    mixed_selections,
+                    artist_picks,
+                    artist_pick_names,
+                } => {
+                    if gen_id != self.home_feed.request_gen {
+                        continue;
+                    }
+                    self.home_feed.quick_picks = quick_picks;
+                    self.home_feed.mixed_selections = mixed_selections;
+                    self.home_feed.artist_picks = artist_picks;
+                    self.home_feed.artist_pick_names = artist_pick_names;
+                    self.home_feed.is_loading = false;
+                    self.home_feed.last_fetched_at = Some(Instant::now());
+                    self.home_feed.error_msg = None;
+                }
+                SearchOutcome::HomeFeedError { gen_id, message } => {
+                    if gen_id == self.home_feed.request_gen {
+                        self.home_feed.is_loading = false;
+                        self.home_feed.error_msg = Some(message);
+                    }
+                }
+                SearchOutcome::ExploreChartLoaded {
+                    gen_id,
+                    kind,
+                    genre_id,
+                    page,
+                } => {
+                    if self.explore_state.loading_key == Some((kind, genre_id)) {
+                        self.explore_state.loading_key = None;
+                    }
+                    if gen_id != self.explore_state.request_gen
+                        && (self.explore_state.kind != kind
+                            || self.explore_state.selected_genre_id != genre_id)
+                    {
+                        continue;
+                    }
+                    self.explore_state.insert_page(
+                        (kind, genre_id),
+                        ExploreChartPage {
+                            tracks: page.items,
+                            next_href: page.next_href,
+                            fetched_at: Some(Instant::now()),
+                            is_loading_more: false,
+                        },
+                    );
+                    self.explore_state.error_msg = None;
+                }
+                SearchOutcome::ExploreChartError {
+                    gen_id,
+                    kind,
+                    genre_id,
+                    message,
+                } => {
+                    if self.explore_state.loading_key == Some((kind, genre_id)) {
+                        self.explore_state.loading_key = None;
+                    }
+                    if gen_id == self.explore_state.request_gen {
+                        self.explore_state.error_msg = Some(message);
+                    }
+                }
+                SearchOutcome::ExploreMoreLoaded {
+                    gen_id,
+                    kind,
+                    genre_id,
+                    page,
+                } => {
+                    if let Some(entry) = self.explore_state.pages.get_mut(&(kind, genre_id)) {
+                        entry.is_loading_more = false;
+                        if gen_id == self.explore_state.request_gen {
+                            let mut seen: HashSet<u64> =
+                                entry.tracks.iter().map(|t| t.id).collect();
+                            for t in page.items {
+                                if seen.insert(t.id) {
+                                    entry.tracks.push(t);
+                                }
+                            }
+                            entry.next_href = page.next_href;
+                            self.explore_state.error_msg = None;
+                        }
+                    }
+                }
+                SearchOutcome::ExploreMoreError {
+                    gen_id,
+                    kind,
+                    genre_id,
+                    message,
+                } => {
+                    if let Some(entry) = self.explore_state.pages.get_mut(&(kind, genre_id)) {
+                        entry.is_loading_more = false;
+                    }
+                    if gen_id == self.explore_state.request_gen {
                         self.explore_state.error_msg = Some(message);
                     }
                 }
@@ -1568,13 +2986,10 @@ impl BongApp {
                         continue;
                     }
                     self.is_searching = false;
+                    self.search_state.tab_loading = None;
+                    self.search_state.loading_more_tab = None;
                     self.error_msg = Some(message);
                     self.status_msg = "Yêu cầu thất bại.".to_string();
-                    if let Some(SearchDetailView::Playlist { is_loading, .. }) =
-                        self.search_state.detail.as_mut()
-                    {
-                        *is_loading = false;
-                    }
                 }
             }
         }
@@ -1872,7 +3287,8 @@ impl BongApp {
                 .liked_tracks
                 .iter()
                 .chain(self.search_state.results.tracks.iter())
-                .chain(self.home_recommendations.iter())
+                .chain(self.home_feed.quick_picks.iter())
+                .chain(self.home_feed.artist_picks.iter())
                 .find(|t| t.id == entry.track_id)
                 .cloned()
             {
@@ -1900,8 +3316,9 @@ impl BongApp {
                 LibrarySubTab::History => self.refresh_history(ctx),
             }
         }
-        if let Some(vibe_id) = actions.select_explore_vibe {
-            self.select_explore_vibe(ctx, vibe_id);
+        if let Some(kind) = actions.select_explore_kind {
+            let genre_id = self.explore_state.selected_genre_id;
+            self.select_explore_chart(ctx, kind, genre_id, false);
             {
                 let classic = self.shell.classic_mut();
                 classic.now_playing_open = false;
@@ -1910,11 +3327,67 @@ impl BongApp {
             }
             ctx.request_repaint();
         }
+        if let Some(genre_id) = actions.select_explore_genre {
+            let kind = self.explore_state.kind;
+            self.select_explore_chart(ctx, kind, genre_id, false);
+            {
+                let classic = self.shell.classic_mut();
+                classic.now_playing_open = false;
+                classic.pending_scroll_reset = true;
+                classic.tab_changed_this_frame = true;
+            }
+            ctx.request_repaint();
+        }
+        if actions.load_more_explore {
+            self.load_more_explore(ctx);
+            ctx.request_repaint();
+        }
+        if let Some(tab) = actions.select_search_tab {
+            self.select_search_tab(ctx, tab);
+            {
+                let classic = self.shell.classic_mut();
+                classic.pending_scroll_reset = true;
+                classic.tab_changed_this_frame = true;
+            }
+            ctx.request_repaint();
+        }
+        if let Some(tab) = actions.load_more_search {
+            self.load_more_search(ctx, tab);
+            ctx.request_repaint();
+        }
+        if let Some(tab) = actions.select_artist_tab {
+            self.select_artist_tab(ctx, tab, false);
+            {
+                let classic = self.shell.classic_mut();
+                classic.pending_scroll_reset = true;
+                classic.tab_changed_this_frame = true;
+            }
+            ctx.request_repaint();
+        }
+        if let Some(tab) = actions.load_more_artist_tab {
+            self.load_more_artist_tab(ctx, tab);
+            ctx.request_repaint();
+        }
+        if let Some(tracks) = actions.enqueue_all {
+            let count = tracks.len();
+            if count > 0 {
+                for t in tracks {
+                    self.engine.enqueue(t);
+                }
+                self.shell.classic_mut().toast.show(
+                    format!("Đã thêm {count} bài vào hàng đợi"),
+                    None,
+                    Instant::now(),
+                );
+                queue_mutated = true;
+            }
+        }
         if actions.clear_error {
             self.error_msg = None;
         }
         if actions.clear_cache {
             self.evict_non_pinned_artwork();
+            self.trim_for_minimize();
             self.cache_storage.clear(ctx, &self.data_dir);
             ctx.request_repaint();
         }
@@ -1948,25 +3421,36 @@ impl BongApp {
             ctx.request_repaint();
         }
         if let Some(artist) = actions.open_artist_detail {
-            self.open_artist_page_by_summary(ctx, artist);
+            self.open_artist_page_by_summary(ctx, artist, false);
         }
         if let Some((artist_name, permalink)) = actions.open_artist_by_name {
             self.open_artist_page_by_name(ctx, artist_name, permalink);
         }
         if let Some(playlist) = actions.open_playlist_detail {
-            self.shell.classic_mut().now_playing_open = false;
-            let playlist_id = playlist.id;
-            let gen_id = self.search_state.open_playlist(playlist);
-            self.spawn_playlist_tracks_fetch(ctx, playlist_id, gen_id);
-            ctx.request_repaint();
+            self.open_playlist_page(ctx, playlist, false);
         }
-        if actions.close_search_detail {
-            let _ = self.search_state.close_detail();
-            if let Some(prev) = self.search_cancel.take() {
+        if actions.close_playlist_page || actions.close_search_detail {
+            if let Some(prev) = self.playlist_cancel.take() {
                 prev.cancel();
             }
-            self.is_searching = false;
+            let target = self
+                .playlist_page
+                .as_ref()
+                .map(|p| p.previous_nav);
+            self.playlist_page = None;
+            if target.is_some_and(|nav| nav != NavDestination::Artist) {
+                if let Some(prev) = self.artist_cancel.take() {
+                    prev.cancel();
+                }
+                if let Some(prev) = self.artist_tab_cancel.take() {
+                    prev.cancel();
+                }
+                self.artist_page = None;
+            }
             let classic = self.shell.classic_mut();
+            if let Some(nav) = target {
+                classic.nav = nav;
+            }
             classic.pending_scroll_reset = true;
             classic.tab_changed_this_frame = true;
             ctx.request_repaint();
@@ -1975,10 +3459,14 @@ impl BongApp {
             if let Some(prev) = self.artist_cancel.take() {
                 prev.cancel();
             }
+            if let Some(prev) = self.artist_tab_cancel.take() {
+                prev.cancel();
+            }
             let target = self
                 .artist_page
                 .as_ref()
                 .map_or(NavDestination::Home, |p| p.previous_nav);
+            self.artist_page = None;
             let classic = self.shell.classic_mut();
             classic.nav = target;
             classic.pending_scroll_reset = true;
@@ -1986,36 +3474,39 @@ impl BongApp {
             ctx.request_repaint();
         }
         if actions.reload_page {
-            match self.shell.classic().nav {
-                NavDestination::Home => {
-                    self.refresh_history(ctx);
-                    self.home_recs_started = false;
-                    self.home_recs_loading = false;
-                    self.maybe_start_home_recommendations(ctx);
-                }
-                NavDestination::Explore => {
-                    let vibe_id = self.explore_state.selected_vibe_id;
-                    self.explore_state.tracks_by_vibe.remove(vibe_id);
-                    self.select_explore_vibe(ctx, vibe_id);
-                }
-                NavDestination::Library => {
-                    self.refresh_history(ctx);
-                    self.refresh_liked(ctx);
-                }
-                NavDestination::Search => {
-                    let q = self.search_state.last_query.clone();
-                    if !q.is_empty() {
-                        self.submit_query(ctx, &q, false);
+            if let Some(pl) = self.playlist_page.as_ref().map(|p| p.playlist.clone()) {
+                self.open_playlist_page(ctx, pl, true);
+            } else {
+                match self.shell.classic().nav {
+                    NavDestination::Home => {
+                        self.refresh_history(ctx);
+                        self.refresh_liked(ctx);
+                        self.maybe_start_home_feed(ctx, true);
                     }
-                }
-                NavDestination::Artist => {
-                    if let Some(artist) = self.artist_page.as_ref().map(|p| p.artist.clone()) {
-                        self.open_artist_page_by_summary(ctx, artist);
+                    NavDestination::Explore => {
+                        let kind = self.explore_state.kind;
+                        let genre_id = self.explore_state.selected_genre_id;
+                        self.select_explore_chart(ctx, kind, genre_id, true);
                     }
-                }
-                NavDestination::Settings => {
-                    self.refresh_history(ctx);
-                    self.refresh_liked(ctx);
+                    NavDestination::Library => {
+                        self.refresh_history(ctx);
+                        self.refresh_liked(ctx);
+                    }
+                    NavDestination::Search => {
+                        let q = self.search_state.last_query.clone();
+                        if !q.is_empty() {
+                            self.submit_query(ctx, &q, false);
+                        }
+                    }
+                    NavDestination::Artist => {
+                        if let Some(artist) = self.artist_page.as_ref().map(|p| p.artist.clone()) {
+                            self.open_artist_page_by_summary(ctx, artist, true);
+                        }
+                    }
+                    NavDestination::Settings => {
+                        self.refresh_history(ctx);
+                        self.refresh_liked(ctx);
+                    }
                 }
             }
             ctx.request_repaint();
@@ -2200,7 +3691,7 @@ impl BongApp {
         let input_activity = detect_input_activity(ctx, &mut self.last_screen_rect);
 
         self.maybe_start_history_backfill(ctx);
-        self.maybe_start_home_recommendations(ctx);
+        self.maybe_start_home_feed(ctx, false);
         self.poll_async_results();
         self.maybe_spawn_autocomplete(ctx);
 
@@ -2264,8 +3755,8 @@ impl BongApp {
         {
             self.last_history_gen = state.generation_id;
             self.refresh_history(ctx);
-            if self.home_recommendations.is_empty() {
-                self.home_recs_started = false;
+            if self.home_feed.quick_picks.is_empty() {
+                self.home_feed_auto_started = false;
             }
         }
 
@@ -2301,14 +3792,14 @@ impl BongApp {
                     liked_ids: &self.liked_ids,
                     liked_tracks: &self.liked_tracks,
                     history: &self.history,
-                    home_recommendations: &self.home_recommendations,
-                    home_recs_loading: self.home_recs_loading,
+                    home_feed: &self.home_feed,
                     np_related_tracks,
                     np_artist_tracks: &np_artist_tracks,
                     np_related_loading,
                     explore_state: &self.explore_state,
                     search_state: &self.search_state,
                     artist_page: self.artist_page.as_ref(),
+                    playlist_page: self.playlist_page.as_ref(),
                     is_searching: self.is_searching,
                     status_msg: &self.status_msg,
                     error_msg: err_ref,
@@ -2341,14 +3832,33 @@ impl BongApp {
         }
 
         if let Some(dest) = frame_out.nav_switched {
+            if let Some(prev) = self.playlist_cancel.take() {
+                prev.cancel();
+            }
+            self.playlist_page = None;
+            if dest != NavDestination::Artist {
+                if let Some(prev) = self.artist_cancel.take() {
+                    prev.cancel();
+                }
+                if let Some(prev) = self.artist_tab_cancel.take() {
+                    prev.cancel();
+                }
+                self.artist_page = None;
+            }
             match dest {
-                NavDestination::Home | NavDestination::Library => {
+                NavDestination::Home => {
+                    self.refresh_history(ctx);
+                    self.refresh_liked(ctx);
+                    self.maybe_start_home_feed(ctx, false);
+                }
+                NavDestination::Library => {
                     self.refresh_history(ctx);
                     self.refresh_liked(ctx);
                 }
                 NavDestination::Explore => {
-                    let vibe_id = self.explore_state.selected_vibe_id;
-                    self.select_explore_vibe(ctx, vibe_id);
+                    let kind = self.explore_state.kind;
+                    let genre_id = self.explore_state.selected_genre_id;
+                    self.select_explore_chart(ctx, kind, genre_id, false);
                 }
                 NavDestination::Settings => {
                     self.last_ram_sample = now;
@@ -2357,12 +3867,14 @@ impl BongApp {
                 NavDestination::Search | NavDestination::Artist => {}
             }
         } else if self.shell.classic().nav == NavDestination::Explore
+            && self.playlist_page.is_none()
             && self.explore_state.current_tracks().is_empty()
-            && self.explore_state.loading_vibe.is_none()
+            && self.explore_state.loading_key.is_none()
             && self.explore_state.error_msg.is_none()
         {
-            let vibe_id = self.explore_state.selected_vibe_id;
-            self.select_explore_vibe(ctx, vibe_id);
+            let kind = self.explore_state.kind;
+            let genre_id = self.explore_state.selected_genre_id;
+            self.select_explore_chart(ctx, kind, genre_id, false);
         }
 
         self.apply_player_actions(ctx, &state, frame_out.player_actions);
@@ -2393,6 +3905,7 @@ impl BongApp {
             &self.explore_state,
             &self.search_state,
             self.artist_page.as_ref(),
+            self.playlist_page.as_ref(),
         );
         {
             let classic = self.shell.classic_mut();
@@ -2407,7 +3920,14 @@ impl BongApp {
             }
         }
 
-        let artist_loading = self.artist_page.as_ref().is_some_and(|p| p.is_loading);
+        let artist_loading = self
+            .artist_page
+            .as_ref()
+            .is_some_and(|p| p.is_loading_any())
+            || self
+                .playlist_page
+                .as_ref()
+                .is_some_and(|p| p.is_loading_any());
         let eq_shown = equalizer_shown(ctx);
         self.equalizer_active_last_frame = !window_hidden && eq_shown && state.is_playing;
         let classic = self.shell.classic();
@@ -2426,10 +3946,10 @@ impl BongApp {
             is_playing: state.is_playing,
             is_buffering: state.is_buffering,
             is_crossfading: state.is_crossfading,
-            is_searching: self.is_searching,
+            is_searching: self.is_searching || self.search_state.is_loading_any(),
             artist_loading,
-            home_recs_loading: self.home_recs_loading,
-            explore_loading: self.explore_state.loading_vibe.is_some(),
+            home_recs_loading: self.home_feed.is_loading,
+            explore_loading: self.explore_state.is_loading_any(),
             auto_vibe_loading: self.auto_vibe_loading || self.np_related_loading_for.is_some(),
             pending_seek: classic.seek_latch.pending_seek.is_some(),
             toast_remaining: classic.toast.remaining(now),
@@ -2794,15 +4314,21 @@ fn extract_sc_user_profile_url(permalink_url: &str) -> Option<String> {
         return None;
     }
     let user_slug = parsed.path_segments()?.find(|s| !s.is_empty())?;
+    if matches!(
+        user_slug.to_ascii_lowercase().as_str(),
+        "discover" | "charts" | "stream" | "search" | "sets" | "stations" | "you" | "upload" | "pages" | "terms-of-use"
+    ) {
+        return None;
+    }
     Some(format!("https://soundcloud.com/{user_slug}"))
 }
 
-async fn resolve_artist_and_tracks(
+async fn resolve_artist_and_tracks_paged(
     sc: &ScClient,
     artist_name: &str,
     profile_url: Option<&str>,
     cancel: &CancellationToken,
-) -> Result<(ArtistSummary, Vec<Track>), ScError> {
+) -> Result<(ArtistSummary, Option<String>, PagedResult<Track>), ScError> {
     let slug_hint = profile_url
         .and_then(|u| u.rsplit('/').next())
         .map(str::to_ascii_lowercase);
@@ -2824,8 +4350,16 @@ async fn resolve_artist_and_tracks(
             .cloned();
 
         if let Some(artist) = best {
-            let tracks = sc.fetch_user_tracks(artist.id, 50, cancel).await?;
-            return Ok((artist, tracks));
+            let (profile_res, top_res) = tokio::join!(
+                sc.fetch_user_profile(artist.id, cancel),
+                sc.fetch_user_top_tracks_paged(artist.id, 30, cancel),
+            );
+            let (summary, bio) = match profile_res {
+                Ok(p) => (p.summary, p.bio),
+                Err(_) => (artist, None),
+            };
+            let top_tracks = top_res?;
+            return Ok((summary, bio, top_tracks));
         }
     }
 
@@ -2844,7 +4378,14 @@ async fn resolve_artist_and_tracks(
                 followers_count: 0,
                 track_count: tracks.len() as u64,
             };
-            return Ok((summary, tracks));
+            return Ok((
+                summary,
+                None,
+                PagedResult {
+                    items: tracks,
+                    next_href: None,
+                },
+            ));
         }
     }
 
@@ -2852,6 +4393,17 @@ async fn resolve_artist_and_tracks(
         404,
         format!("Không tìm thấy nghệ sĩ \"{artist_name}\""),
     ))
+}
+
+async fn resolve_artist_and_tracks(
+    sc: &ScClient,
+    artist_name: &str,
+    profile_url: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<(ArtistSummary, Vec<Track>), ScError> {
+    let (summary, _, page) =
+        resolve_artist_and_tracks_paged(sc, artist_name, profile_url, cancel).await?;
+    Ok((summary, page.items))
 }
 
 /// Returns `true` only when Auto-Vibe is enabled, Repeat is Off, playback is active/loading,
@@ -3707,7 +5259,7 @@ mod tests {
         let sc = ScClient::new(db.clone()).expect("sc client");
         let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
         let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
-        app.home_recommendations = (1..=30)
+        app.home_feed.quick_picks = (1..=30)
             .map(|id| sample_track(id, &format!("Rec Track {id}")))
             .collect();
         app.history = (1..=8)
@@ -4551,14 +6103,14 @@ mod tests {
                             liked_ids: &app.liked_ids,
                             liked_tracks: &app.liked_tracks,
                             history: &app.history,
-                            home_recommendations: &app.home_recommendations,
-                            home_recs_loading: false,
+                            home_feed: &app.home_feed,
                             np_related_tracks: &[],
                             np_artist_tracks: &[],
                             np_related_loading: false,
                             explore_state: &app.explore_state,
                             search_state: &app.search_state,
                             artist_page: None,
+                            playlist_page: None,
                             is_searching: false,
                             status_msg: "",
                             error_msg: None,
@@ -4614,5 +6166,202 @@ mod tests {
             }),
             Some(Duration::from_millis(33))
         );
+    }
+
+    #[test]
+    fn top_bar_reload_on_home_bypasses_ttl_cache_and_bumps_request_gen() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        let ctx = egui::Context::default();
+        app.shell.classic_mut().nav = NavDestination::Home;
+        app.home_feed.last_fetched_at = Some(Instant::now());
+        app.home_feed_auto_started = true;
+        let gen_before = app.home_feed.request_gen;
+
+        // Non-forced call respects 5-minute TTL cache.
+        app.maybe_start_home_feed(&ctx, false);
+        assert_eq!(app.home_feed.request_gen, gen_before);
+
+        // Top Bar reload (`reload_page`) on Home bypasses TTL cache and forces a new fetch.
+        let state = app.engine.snapshot();
+        app.apply_views_actions(
+            &ctx,
+            &state,
+            ViewsActions {
+                reload_page: true,
+                ..Default::default()
+            },
+        );
+        assert!(app.home_feed.is_loading);
+        assert_eq!(app.home_feed.request_gen, gen_before.wrapping_add(1));
+        if let Some(cancel) = app.home_feed_cancel.take() {
+            cancel.cancel();
+        }
+    }
+
+    #[test]
+    fn playlist_hydration_deduplicates_slots_and_hydrated_map_before_caching_and_trim_preserves_queue() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+
+        assert_eq!(ARTIST_CACHE_CAP, 4);
+        assert_eq!(PLAYLIST_CACHE_CAP, 4);
+
+        let dummy_tc = || {
+            vec![bong::models::Transcoding {
+                url: "https://api-v2.soundcloud.com/media/1/stream/hls".into(),
+                protocol: bong::models::StreamProtocol::Hls,
+                mime_type: "audio/mpeg".into(),
+                quality: "sq".into(),
+                preset: None,
+                snipped: false,
+            }]
+        };
+        let t1 = Track {
+            id: 101,
+            title: "Track 1".into(),
+            artist: "Artist A".into(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            permalink_url: "https://soundcloud.com/a/1".into(),
+            waveform_url: None,
+            transcodings: dummy_tc(),
+        };
+        let t2 = Track {
+            id: 102,
+            title: "Track 2".into(),
+            artist: "Artist B".into(),
+            duration_ms: 210_000,
+            artwork_url: None,
+            permalink_url: "https://soundcloud.com/b/2".into(),
+            waveform_url: None,
+            transcodings: dummy_tc(),
+        };
+        app.engine.restore_idle_track(t1.clone());
+
+        let playlist = PlaylistSummary {
+            id: 777,
+            system_urn: None,
+            title: "Chill Mix".into(),
+            creator: "DJ".into(),
+            artwork_url: None,
+            permalink_url: "https://soundcloud.com/dj/sets/chill".into(),
+            track_count: 2,
+            is_album: false,
+        };
+
+        // 1. PlaylistRawLoaded without missing_ids deduplicates slots/hydrated_map before caching.
+        app.playlist_page = Some(PlaylistPageState {
+            playlist: playlist.clone(),
+            slots: Vec::new(),
+            tracks: Vec::new(),
+            hydrated_map: HashMap::new(),
+            total_expected: 2,
+            hydrated_count: 0,
+            is_initial_loading: true,
+            is_hydrating_more: false,
+            error_msg: None,
+            previous_nav: NavDestination::Home,
+            request_gen: 1,
+        });
+        app.search_tx
+            .send(SearchOutcome::PlaylistRawLoaded {
+                gen_id: 1,
+                playlist_id: 777,
+                raw: bong::models::PlaylistRawLoad {
+                    summary: playlist.clone(),
+                    slots: vec![Ok(t1.clone()), Ok(t2.clone())],
+                    missing_ids: Vec::new(),
+                },
+            })
+            .expect("send raw loaded");
+        app.poll_async_results();
+        let page = app.playlist_page.as_ref().expect("playlist page present");
+        assert_eq!(page.tracks.len(), 2);
+        assert!(page.slots.is_empty(), "slots must be cleared after raw load completes");
+        assert!(page.hydrated_map.is_empty(), "hydrated_map must be cleared");
+        let cached = app.playlist_cache.get(&777).expect("playlist cached");
+        assert_eq!(cached.state.tracks.len(), 2);
+        assert!(cached.state.slots.is_empty());
+        assert!(cached.state.hydrated_map.is_empty());
+
+        // 2. PlaylistHydrationDone also deduplicates slots/hydrated_map before caching.
+        app.playlist_page = Some(PlaylistPageState {
+            playlist: playlist.clone(),
+            slots: vec![Ok(t1.clone()), Err(102)],
+            tracks: vec![t1.clone()],
+            hydrated_map: HashMap::new(),
+            total_expected: 2,
+            hydrated_count: 1,
+            is_initial_loading: false,
+            is_hydrating_more: true,
+            error_msg: None,
+            previous_nav: NavDestination::Home,
+            request_gen: 2,
+        });
+        app.search_tx
+            .send(SearchOutcome::PlaylistBatchHydrated {
+                gen_id: 2,
+                playlist_id: 777,
+                tracks: vec![t2.clone()],
+            })
+            .expect("send batch");
+        app.search_tx
+            .send(SearchOutcome::PlaylistHydrationDone {
+                gen_id: 2,
+                playlist_id: 777,
+            })
+            .expect("send done");
+        app.poll_async_results();
+        let page = app.playlist_page.as_ref().expect("playlist page present");
+        assert_eq!(page.tracks.len(), 2);
+        assert!(page.slots.is_empty(), "slots must be cleared on hydration done");
+        assert!(page.hydrated_map.is_empty(), "hydrated_map must be cleared on hydration done");
+        let cached = app.playlist_cache.get(&777).expect("hydrated playlist cached");
+        assert!(cached.state.slots.is_empty());
+        assert!(cached.state.hydrated_map.is_empty());
+
+        // 3. ExploreState enforces LRU cap of 4.
+        for genre in bong::models::EXPLORE_GENRES.iter().take(6) {
+            app.explore_state.insert_page(
+                (ChartKind::Top, genre.id),
+                ExploreChartPage {
+                    tracks: vec![t1.clone()],
+                    next_href: None,
+                    fetched_at: Some(Instant::now()),
+                    is_loading_more: false,
+                },
+            );
+        }
+        assert_eq!(app.explore_state.pages.len(), crate::ui::state::EXPLORE_PAGE_CACHE_CAP);
+        assert_eq!(crate::ui::state::EXPLORE_PAGE_CACHE_CAP, 4);
+
+        // 4. trim_for_minimize clears caches and inactive pages without disturbing playback queue.
+        app.shell.classic_mut().nav = NavDestination::Home;
+        app.insert_np_related_cache(101, vec![t2.clone()]);
+        app.search_state.results.tracks = vec![t1.clone()];
+        app.trim_for_minimize();
+        assert!(app.artist_cache.is_empty());
+        assert!(app.playlist_cache.is_empty());
+        assert!(app.explore_state.pages.is_empty());
+        assert!(app.np_related_cache.is_empty());
+        assert!(app.search_state.results.tracks.is_empty());
+        let snap = app.engine.snapshot();
+        assert_eq!(snap.active_track.as_ref().map(|t| t.id), Some(101));
+        assert_eq!(snap.queue.len(), 1);
     }
 }

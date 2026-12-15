@@ -5,16 +5,18 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use futures_util::stream::{self as fut_stream, StreamExt};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::db::{Db, DbError};
 use crate::models::{
-    ArtistSummary, HlsSegment, PlaylistSummary, ResolvedResource, StreamInfo, StreamProtocol,
-    Track, Transcoding, UnifiedSearchResults,
+    ArtistProfile, ArtistSummary, ChartKind, ExploreGenre, HlsSegment, MixedSelection, PagedResult,
+    PlaylistRawLoad, PlaylistSummary, ResolvedResource, StreamInfo, StreamProtocol, Track,
+    Transcoding, UnifiedSearchResults, normalize_soundcloud_artwork_opt, stable_urn_id,
 };
 
 pub const CLIENT_ID_TTL_SECS: i64 = 86_400;
@@ -23,7 +25,9 @@ pub const AUTO_VIBE_MIN_UPCOMING: usize = 15;
 pub const AUTO_VIBE_MAX_UPCOMING: usize = 20;
 pub const AUTO_VIBE_MAX_BACKFILL_HOPS: usize = 2;
 pub const LONG_SET_THRESHOLD_MS: u64 = 15 * 60 * 1_000;
-const TRACK_VIBE_CACHE_CAP: usize = 2048;
+pub const HYDRATE_BATCH_SIZE: usize = 50;
+const MAX_HYDRATE_CONCURRENCY: usize = 3;
+const TRACK_VIBE_CACHE_CAP: usize = 256;
 
 const STYLE_VIETMIX: u32 = 1 << 0;
 const STYLE_VINAHOUSE: u32 = 1 << 1;
@@ -40,6 +44,7 @@ const STYLE_HOUSE: u32 = 1 << 9;
 pub struct TrackVibeMeta {
     pub genre: String,
     pub tag_list: String,
+    pub playback_count: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -102,9 +107,28 @@ pub fn record_track_vibe_snapshot(
             meta: TrackVibeMeta {
                 genre: clean_genre.unwrap_or_default().to_string(),
                 tag_list: clean_tags.unwrap_or_default().to_string(),
+                playback_count: None,
             },
         },
     );
+}
+
+pub fn record_track_playback_count(track_id: u64, count: u64) {
+    let Ok(mut cache) = vibe_cache().lock() else {
+        return;
+    };
+    if let Some(entry) = cache.by_id.get_mut(&track_id) {
+        entry.meta.playback_count = Some(count);
+    }
+}
+
+pub fn track_playback_count(track_id: u64) -> Option<u64> {
+    let cache = vibe_cache().lock().ok()?;
+    cache.by_id.get(&track_id).and_then(|e| e.meta.playback_count)
+}
+
+pub fn is_playable_track(track: &Track) -> bool {
+    !track.transcodings.is_empty()
 }
 
 pub fn track_vibe_meta(track_id: u64) -> Option<TrackVibeMeta> {
@@ -679,6 +703,7 @@ pub struct ScClient {
     api_base: String,
     client_id: Arc<RwLock<Option<String>>>,
     refresh_lock: Arc<Mutex<()>>,
+    discovered_system_urns: Arc<RwLock<Option<Vec<String>>>>,
     #[cfg(test)]
     test_refresh_client_id: Option<String>,
 }
@@ -719,6 +744,7 @@ impl ScClient {
             api_base,
             client_id: Arc::new(RwLock::new(None)),
             refresh_lock: Arc::new(Mutex::new(())),
+            discovered_system_urns: Arc::new(RwLock::new(None)),
             #[cfg(test)]
             test_refresh_client_id: None,
         })
@@ -857,14 +883,14 @@ impl ScClient {
         }
     }
 
-    async fn request_json_with_refresh<T: serde::de::DeserializeOwned>(
+    async fn fetch_api_bytes(
         &self,
         base_url: &str,
         params: &[(&str, &str)],
         cancel: &CancellationToken,
-    ) -> Result<T, ScError> {
+    ) -> Result<Vec<u8>, ScError> {
         let client_id = self.get_client_id(cancel).await?;
-        let url = build_url_with_client_id(base_url, params, &client_id)?;
+        let url = build_url_preserving_client_id(base_url, params, &client_id)?;
         let resp = self.send_get(url, cancel).await?;
 
         let resp = if matches!(
@@ -872,7 +898,7 @@ impl ScClient {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
         ) {
             let fresh_id = self.refresh_client_id(&client_id, cancel).await?;
-            let retry_url = build_url_with_client_id(base_url, params, &fresh_id)?;
+            let retry_url = build_url_preserving_client_id(base_url, params, &fresh_id)?;
             self.send_get(retry_url, cancel).await?
         } else {
             resp
@@ -885,7 +911,76 @@ impl ScClient {
             return Err(ScError::ApiStatus(status.as_u16(), msg));
         }
 
+        Ok(bytes)
+    }
+
+    async fn request_json_with_refresh<T: serde::de::DeserializeOwned>(
+        &self,
+        base_url: &str,
+        params: &[(&str, &str)],
+        cancel: &CancellationToken,
+    ) -> Result<T, ScError> {
+        let bytes = self.fetch_api_bytes(base_url, params, cancel).await?;
         Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    fn validate_next_href(&self, next_href: &str) -> Result<(), ScError> {
+        let parsed = reqwest::Url::parse(next_href.trim()).map_err(|_| ScError::InvalidUrl)?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(ScError::InvalidUrl);
+        }
+        let host = parsed.host_str().ok_or(ScError::InvalidUrl)?;
+        let api_host = reqwest::Url::parse(&self.api_base)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned));
+        let is_sc_host = host.eq_ignore_ascii_case("soundcloud.com")
+            || host.to_ascii_lowercase().ends_with(".soundcloud.com");
+        let is_api_host = api_host
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(host));
+        if is_sc_host || is_api_host {
+            Ok(())
+        } else {
+            Err(ScError::InvalidUrl)
+        }
+    }
+
+    /// Fetches the next page for any SoundCloud v2 `next_href`, preserving/refreshing `client_id`
+    /// and filtering deleted/unplayable entries.
+    pub async fn fetch_next_page<T: ScPageItem>(
+        &self,
+        next_href: &str,
+        cancel: &CancellationToken,
+    ) -> Result<PagedResult<T>, ScError> {
+        self.validate_next_href(next_href)?;
+        let bytes = self.fetch_api_bytes(next_href, &[], cancel).await?;
+        T::parse_page_bytes(&bytes)
+    }
+
+    pub async fn search_tracks_paged(
+        &self,
+        query: &str,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<PagedResult<Track>, ScError> {
+        let limit_str = limit.clamp(1, 200).to_string();
+        let endpoint = format!("{}/search/tracks", self.api_base);
+        let resp: ApiTrackCollection = self
+            .request_json_with_refresh(
+                &endpoint,
+                &[
+                    ("q", query),
+                    ("limit", &limit_str),
+                    ("linked_partitioning", "1"),
+                ],
+                cancel,
+            )
+            .await?;
+
+        Ok(PagedResult {
+            items: collect_unblocked_tracks(resp.collection),
+            next_href: normalize_next_href(resp.next_href),
+        })
     }
 
     pub async fn search_tracks(
@@ -894,17 +989,33 @@ impl ScClient {
         limit: usize,
         cancel: &CancellationToken,
     ) -> Result<Vec<Track>, ScError> {
+        Ok(self.search_tracks_paged(query, limit, cancel).await?.items)
+    }
+
+    pub async fn search_users_paged(
+        &self,
+        query: &str,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<PagedResult<ArtistSummary>, ScError> {
         let limit_str = limit.clamp(1, 200).to_string();
-        let endpoint = format!("{}/search/tracks", self.api_base);
-        let resp: ApiTrackCollection = self
-            .request_json_with_refresh(&endpoint, &[("q", query), ("limit", &limit_str)], cancel)
+        let endpoint = format!("{}/search/users", self.api_base);
+        let resp: ApiUserCollection = self
+            .request_json_with_refresh(
+                &endpoint,
+                &[
+                    ("q", query),
+                    ("limit", &limit_str),
+                    ("linked_partitioning", "1"),
+                ],
+                cancel,
+            )
             .await?;
 
-        Ok(resp
-            .collection
-            .into_iter()
-            .filter_map(ApiTrack::into_track)
-            .collect())
+        Ok(PagedResult {
+            items: collect_unique_artists(resp.collection),
+            next_href: normalize_next_href(resp.next_href),
+        })
     }
 
     pub async fn search_users(
@@ -913,17 +1024,33 @@ impl ScClient {
         limit: usize,
         cancel: &CancellationToken,
     ) -> Result<Vec<ArtistSummary>, ScError> {
+        Ok(self.search_users_paged(query, limit, cancel).await?.items)
+    }
+
+    pub async fn search_playlists_paged(
+        &self,
+        query: &str,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<PagedResult<PlaylistSummary>, ScError> {
         let limit_str = limit.clamp(1, 200).to_string();
-        let endpoint = format!("{}/search/users", self.api_base);
-        let resp: ApiUserCollection = self
-            .request_json_with_refresh(&endpoint, &[("q", query), ("limit", &limit_str)], cancel)
+        let endpoint = format!("{}/search/playlists", self.api_base);
+        let resp: ApiPlaylistCollection = self
+            .request_json_with_refresh(
+                &endpoint,
+                &[
+                    ("q", query),
+                    ("limit", &limit_str),
+                    ("linked_partitioning", "1"),
+                ],
+                cancel,
+            )
             .await?;
 
-        Ok(resp
-            .collection
-            .into_iter()
-            .filter_map(ApiUser::into_artist_summary)
-            .collect())
+        Ok(PagedResult {
+            items: collect_unique_playlists(resp.collection),
+            next_href: normalize_next_href(resp.next_href),
+        })
     }
 
     pub async fn search_playlists(
@@ -932,17 +1059,7 @@ impl ScClient {
         limit: usize,
         cancel: &CancellationToken,
     ) -> Result<Vec<PlaylistSummary>, ScError> {
-        let limit_str = limit.clamp(1, 200).to_string();
-        let endpoint = format!("{}/search/playlists", self.api_base);
-        let resp: ApiPlaylistCollection = self
-            .request_json_with_refresh(&endpoint, &[("q", query), ("limit", &limit_str)], cancel)
-            .await?;
-
-        Ok(resp
-            .collection
-            .into_iter()
-            .filter_map(ApiPlaylist::into_playlist_summary)
-            .collect())
+        Ok(self.search_playlists_paged(query, limit, cancel).await?.items)
     }
 
     pub async fn fetch_related_tracks(
@@ -964,16 +1081,24 @@ impl ScClient {
             .collect())
     }
 
-    /// Runs `search_tracks`, `search_users`, and `search_playlists` concurrently via `tokio::join!`,
-    /// degrading gracefully if a subset of endpoints fail.
-    pub async fn search_all(
+    /// Runs `search_tracks_paged`, `search_users_paged`, and `search_playlists_paged` concurrently,
+    /// degrading gracefully if a subset of endpoints fail, and returns `(results, tracks_next, artists_next, playlists_next)`.
+    pub async fn search_all_paged(
         &self,
         query: &str,
         cancel: &CancellationToken,
-    ) -> Result<UnifiedSearchResults, ScError> {
+    ) -> Result<
+        (
+            UnifiedSearchResults,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+        ScError,
+    > {
         let trimmed = query.trim();
         if trimmed.is_empty() {
-            return Ok(UnifiedSearchResults::default());
+            return Ok((UnifiedSearchResults::default(), None, None, None));
         }
         if cancel.is_cancelled() {
             return Err(ScError::Cancelled);
@@ -983,9 +1108,9 @@ impl ScClient {
         let _ = self.get_client_id(cancel).await?;
 
         let (tracks_res, artists_res, playlists_res) = tokio::join!(
-            self.search_tracks(trimmed, 25, cancel),
-            self.search_users(trimmed, 10, cancel),
-            self.search_playlists(trimmed, 10, cancel),
+            self.search_tracks_paged(trimmed, 25, cancel),
+            self.search_users_paged(trimmed, 12, cancel),
+            self.search_playlists_paged(trimmed, 12, cancel),
         );
 
         if cancel.is_cancelled()
@@ -1006,35 +1131,174 @@ impl ScClient {
             });
         }
 
-        let tracks = match tracks_res {
+        let tracks_page = match tracks_res {
             Ok(v) => v,
             Err(err) => {
                 warn!("search_all tracks sub-call failed: {err}");
-                Vec::new()
+                PagedResult::default()
             }
         };
-        let artists = match artists_res {
+        let artists_page = match artists_res {
             Ok(v) => v,
             Err(err) => {
                 warn!("search_all users sub-call failed: {err}");
-                Vec::new()
+                PagedResult::default()
             }
         };
-        let playlists = match playlists_res {
+        let playlists_page = match playlists_res {
             Ok(v) => v,
             Err(err) => {
                 warn!("search_all playlists sub-call failed: {err}");
-                Vec::new()
+                PagedResult::default()
             }
         };
 
-        let top_track = tracks.first().cloned();
-        Ok(UnifiedSearchResults {
-            top_track,
-            tracks,
-            artists,
-            playlists,
-        })
+        let top_track = tracks_page.items.first().cloned();
+        Ok((
+            UnifiedSearchResults {
+                top_track,
+                tracks: tracks_page.items,
+                artists: artists_page.items,
+                playlists: playlists_page.items,
+            },
+            tracks_page.next_href,
+            artists_page.next_href,
+            playlists_page.next_href,
+        ))
+    }
+
+    /// Runs `search_tracks`, `search_users`, and `search_playlists` concurrently via `tokio::join!`,
+    /// degrading gracefully if a subset of endpoints fail.
+    pub async fn search_all(
+        &self,
+        query: &str,
+        cancel: &CancellationToken,
+    ) -> Result<UnifiedSearchResults, ScError> {
+        let (results, _, _, _) = self.search_all_paged(query, cancel).await?;
+        Ok(results)
+    }
+
+    async fn discover_system_urns(&self, cancel: &CancellationToken) -> Vec<String> {
+        if let Some(cached) = self.discovered_system_urns.read().await.clone() {
+            if !cached.is_empty() {
+                return cached;
+            }
+        }
+        let endpoint = format!("{}/mixed-selections", self.api_base);
+        let urns = match self
+            .request_json_with_refresh::<ApiMixedSelectionCollection>(
+                &endpoint,
+                &[("limit", "20"), ("linked_partitioning", "1")],
+                cancel,
+            )
+            .await
+        {
+            Ok(resp) => {
+                let selections: Vec<MixedSelection> = resp
+                    .collection
+                    .into_iter()
+                    .filter_map(ApiMixedSelection::into_mixed_selection)
+                    .collect();
+                collect_discovered_system_urns(&selections)
+            }
+            Err(ScError::Cancelled) => return Vec::new(),
+            Err(err) => {
+                debug!("system-playlist discovery via /mixed-selections unavailable: {err}");
+                Vec::new()
+            }
+        };
+        if !urns.is_empty() {
+            *self.discovered_system_urns.write().await = Some(urns.clone());
+        }
+        urns
+    }
+
+    /// Resolves Explore charts via SoundCloud's live system-playlists (`/system-playlists/{urn}`),
+    /// falling back silently to a genre-targeted track search when no system playlist exists.
+    pub async fn fetch_charts(
+        &self,
+        kind: ChartKind,
+        genre: &ExploreGenre,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<PagedResult<Track>, ScError> {
+        if cancel.is_cancelled() {
+            return Err(ScError::Cancelled);
+        }
+        let limit = limit.clamp(1, 50);
+        let discovered = self.discover_system_urns(cancel).await;
+        if cancel.is_cancelled() {
+            return Err(ScError::Cancelled);
+        }
+
+        for urn in build_chart_system_playlist_candidates(kind, genre.id, &discovered) {
+            match self.fetch_system_playlist(&urn, cancel).await {
+                Ok((_, tracks)) if !tracks.is_empty() => {
+                    return Ok(PagedResult {
+                        items: tracks.into_iter().take(limit).collect(),
+                        next_href: None,
+                    });
+                }
+                Ok(_) => debug!("system-playlist chart {urn} returned empty tracks"),
+                Err(ScError::Cancelled) => return Err(ScError::Cancelled),
+                Err(err) => debug!("system-playlist chart candidate {urn} unavailable: {err}"),
+            }
+        }
+
+        self.search_tracks_paged(genre.fallback_query, limit, cancel)
+            .await
+    }
+
+    /// Fetches curated `/mixed-selections`, falling back to a curated playlist search when empty/404.
+    pub async fn fetch_mixed_selections(
+        &self,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<MixedSelection>, ScError> {
+        let limit_str = limit.clamp(1, 20).to_string();
+        let endpoint = format!("{}/mixed-selections", self.api_base);
+        match self
+            .request_json_with_refresh::<ApiMixedSelectionCollection>(
+                &endpoint,
+                &[("limit", &limit_str), ("linked_partitioning", "1")],
+                cancel,
+            )
+            .await
+        {
+            Ok(resp) => {
+                let selections: Vec<MixedSelection> = resp
+                    .collection
+                    .into_iter()
+                    .filter_map(ApiMixedSelection::into_mixed_selection)
+                    .collect();
+                if !selections.is_empty() {
+                    let urns = collect_discovered_system_urns(&selections);
+                    if !urns.is_empty() {
+                        *self.discovered_system_urns.write().await = Some(urns);
+                    }
+                    return Ok(selections);
+                }
+            }
+            Err(ScError::Cancelled) => return Err(ScError::Cancelled),
+            Err(ScError::ApiStatus(404, _)) => {
+                debug!("mixed-selections returned 404, falling back to playlist search");
+            }
+            Err(err) => warn!("mixed-selections fallback to playlists search: {err}"),
+        }
+
+        let fallback = self
+            .search_playlists_paged("top mix chill", limit.clamp(4, 12), cancel)
+            .await?;
+        if fallback.items.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Ok(vec![MixedSelection {
+                id: "fallback-selections".to_string(),
+                title: "Tuyển chọn & Mix".to_string(),
+                description: None,
+                playlists: fallback.items,
+            }])
+        }
     }
 
     /// Fetches curated Explore vibe tracks via SoundCloud track search, deduplicated by track ID.
@@ -1064,7 +1328,7 @@ impl ScClient {
         Ok(deduped)
     }
 
-    /// Pulls deduplicated `/tracks/{id}/related` recommendations from up to 2 recent seed tracks.
+    /// Pulls deduplicated `/tracks/{id}/related` recommendations from up to 3 recent seed tracks.
     pub async fn fetch_home_recommendations(
         &self,
         seed_track_ids: &[u64],
@@ -1078,12 +1342,12 @@ impl ScClient {
             return Err(ScError::Cancelled);
         }
 
-        let mut seeds = Vec::with_capacity(2);
+        let mut seeds = Vec::with_capacity(3);
         let mut seen_seeds = HashSet::new();
         for &id in seed_track_ids {
             if seen_seeds.insert(id) {
                 seeds.push(id);
-                if seeds.len() == 2 {
+                if seeds.len() == 3 {
                     break;
                 }
             }
@@ -1092,32 +1356,44 @@ impl ScClient {
         let _ = self.get_client_id(cancel).await?;
         let per_seed = limit.clamp(1, 50);
 
-        let lists: Vec<Vec<Track>> = if seeds.len() == 1 {
-            vec![self.fetch_related_tracks(seeds[0], per_seed, cancel).await?]
-        } else {
-            let (r0, r1) = tokio::join!(
-                self.fetch_related_tracks(seeds[0], per_seed, cancel),
-                self.fetch_related_tracks(seeds[1], per_seed, cancel),
-            );
-            if cancel.is_cancelled()
-                || matches!(r0, Err(ScError::Cancelled))
-                || matches!(r1, Err(ScError::Cancelled))
-            {
-                return Err(ScError::Cancelled);
-            }
-            match (r0, r1) {
-                (Ok(a), Ok(b)) => vec![a, b],
-                (Ok(a), Err(err)) => {
-                    warn!("home recommendations seed {} failed: {err}", seeds[1]);
-                    vec![a]
+        let results: Vec<(u64, Result<Vec<Track>, ScError>)> = fut_stream::iter(seeds)
+            .map(|seed_id| async move {
+                (
+                    seed_id,
+                    self.fetch_related_tracks(seed_id, per_seed, cancel).await,
+                )
+            })
+            .buffered(3)
+            .collect()
+            .await;
+
+        if cancel.is_cancelled()
+            || results
+                .iter()
+                .any(|(_, res)| matches!(res, Err(ScError::Cancelled)))
+        {
+            return Err(ScError::Cancelled);
+        }
+
+        let mut lists = Vec::with_capacity(results.len());
+        let mut first_err: Option<ScError> = None;
+        for (seed_id, res) in results {
+            match res {
+                Ok(v) => lists.push(v),
+                Err(err) => {
+                    warn!("home recommendations seed {seed_id} failed: {err}");
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
                 }
-                (Err(err), Ok(b)) => {
-                    warn!("home recommendations seed {} failed: {err}", seeds[0]);
-                    vec![b]
-                }
-                (Err(err), Err(_)) => return Err(err),
             }
-        };
+        }
+        if lists.is_empty() {
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            return Ok(Vec::new());
+        }
 
         let mut seen: HashSet<u64> = seed_track_ids.iter().copied().collect();
         let mut out = Vec::with_capacity(limit);
@@ -1137,10 +1413,10 @@ impl ScClient {
         Ok(out)
     }
 
-    /// Fetches hydrated `Track` metadata in batches of 50 via `GET /tracks?ids=...`.
-    pub async fn fetch_tracks_by_ids(
+    async fn fetch_tracks_by_ids_inner(
         &self,
         ids: &[u64],
+        only_playable: bool,
         cancel: &CancellationToken,
     ) -> Result<Vec<Track>, ScError> {
         if ids.is_empty() {
@@ -1155,23 +1431,280 @@ impl ScClient {
 
         let _ = self.get_client_id(cancel).await?;
         let endpoint = format!("{}/tracks", self.api_base);
-        let mut tracks = Vec::with_capacity(unique_ids.len());
-        for chunk in unique_ids.chunks(50) {
-            let ids_param = chunk
+        let chunks: Vec<String> = unique_ids
+            .chunks(HYDRATE_BATCH_SIZE)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect();
+
+        let batch_results: Vec<Result<Vec<ApiTrack>, ScError>> = fut_stream::iter(chunks)
+            .map(|ids_param| {
+                let endpoint = &endpoint;
+                async move {
+                    let params = [("ids", ids_param.as_str())];
+                    self.request_json_with_refresh::<Vec<ApiTrack>>(endpoint, &params, cancel)
+                        .await
+                }
+            })
+            .buffer_unordered(MAX_HYDRATE_CONCURRENCY)
+            .collect()
+            .await;
+
+        if cancel.is_cancelled()
+            || batch_results
                 .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            let fetched: Vec<ApiTrack> = self
-                .request_json_with_refresh(&endpoint, &[("ids", &ids_param)], cancel)
-                .await?;
-            for api_track in fetched {
-                if let Some(track) = api_track.into_track() {
-                    tracks.push(track);
+                .any(|r| matches!(r, Err(ScError::Cancelled)))
+        {
+            return Err(ScError::Cancelled);
+        }
+
+        let mut hydrated_map = HashMap::with_capacity(unique_ids.len());
+        let mut any_ok = false;
+        let mut first_err: Option<ScError> = None;
+        for res in batch_results {
+            match res {
+                Ok(items) => {
+                    any_ok = true;
+                    for api_track in items {
+                        let converted = if only_playable {
+                            api_track.into_playable_track()
+                        } else {
+                            api_track.into_track()
+                        };
+                        if let Some(track) = converted {
+                            hydrated_map.insert(track.id, track);
+                        }
+                    }
+                }
+                Err(ScError::ApiStatus(404, _)) => {
+                    any_ok = true;
+                }
+                Err(err) => {
+                    warn!("batch track hydration chunk failed: {err}");
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
                 }
             }
         }
-        Ok(tracks)
+        if !any_ok {
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+        }
+
+        let mut ordered = Vec::with_capacity(hydrated_map.len());
+        for id in unique_ids {
+            if let Some(track) = hydrated_map.remove(&id) {
+                ordered.push(track);
+            }
+        }
+        Ok(ordered)
+    }
+
+    /// Batch-hydrates stub track IDs in chunks of 50 with bounded concurrency (max 3 in flight),
+    /// preserving exact input order and filtering unavailable/unplayable entries.
+    pub async fn hydrate_tracks_by_ids(
+        &self,
+        ids: &[u64],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Track>, ScError> {
+        self.fetch_tracks_by_ids_inner(ids, true, cancel).await
+    }
+
+    /// Fetches hydrated `Track` metadata in batches of 50 via `GET /tracks?ids=...`.
+    pub async fn fetch_tracks_by_ids(
+        &self,
+        ids: &[u64],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Track>, ScError> {
+        self.fetch_tracks_by_ids_inner(ids, false, cancel).await
+    }
+
+    pub async fn fetch_user_profile(
+        &self,
+        user_id: u64,
+        cancel: &CancellationToken,
+    ) -> Result<ArtistProfile, ScError> {
+        let endpoint = format!("{}/users/{user_id}", self.api_base);
+        let user: ApiUser = self.request_json_with_refresh(&endpoint, &[], cancel).await?;
+        let bio = user
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let summary = user
+            .into_artist_summary()
+            .ok_or_else(|| ScError::ApiStatus(422, "User profile missing username".into()))?;
+        Ok(ArtistProfile { summary, bio })
+    }
+
+    pub async fn fetch_user_tracks_paged(
+        &self,
+        user_id: u64,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<PagedResult<Track>, ScError> {
+        let limit_str = limit.clamp(1, 200).to_string();
+        let endpoint = format!("{}/users/{user_id}/tracks", self.api_base);
+        let collection: ApiTrackCollection = self
+            .request_json_with_refresh(
+                &endpoint,
+                &[("limit", &limit_str), ("linked_partitioning", "1")],
+                cancel,
+            )
+            .await?;
+        Ok(PagedResult {
+            items: collect_playable_tracks(collection.collection),
+            next_href: normalize_next_href(collection.next_href),
+        })
+    }
+
+    pub async fn fetch_user_top_tracks_paged(
+        &self,
+        user_id: u64,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<PagedResult<Track>, ScError> {
+        let limit_str = limit.clamp(1, 200).to_string();
+        let endpoint = format!("{}/users/{user_id}/toptracks", self.api_base);
+        match self
+            .request_json_with_refresh::<ApiTrackCollection>(
+                &endpoint,
+                &[("limit", &limit_str), ("linked_partitioning", "1")],
+                cancel,
+            )
+            .await
+        {
+            Ok(col) => {
+                let items = collect_playable_tracks(col.collection);
+                if !items.is_empty() {
+                    return Ok(PagedResult {
+                        items,
+                        next_href: normalize_next_href(col.next_href),
+                    });
+                }
+            }
+            Err(ScError::Cancelled) => return Err(ScError::Cancelled),
+            Err(err) => warn!("user {user_id} toptracks fallback to tracks: {err}"),
+        }
+        self.fetch_user_tracks_paged(user_id, limit, cancel).await
+    }
+
+    pub async fn fetch_user_playlists_and_albums_paged(
+        &self,
+        user_id: u64,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<PagedResult<PlaylistSummary>, ScError> {
+        let limit_str = limit.clamp(1, 100).to_string();
+        let pl_ep = format!("{}/users/{user_id}/playlists_without_albums", self.api_base);
+        let alb_ep = format!("{}/users/{user_id}/albums", self.api_base);
+        let _ = self.get_client_id(cancel).await?;
+
+        let params = [("limit", limit_str.as_str()), ("linked_partitioning", "1")];
+        let (pl_res, alb_res) = tokio::join!(
+            self.request_json_with_refresh::<ApiPlaylistCollection>(&pl_ep, &params, cancel),
+            self.request_json_with_refresh::<ApiPlaylistCollection>(&alb_ep, &params, cancel),
+        );
+
+        if cancel.is_cancelled()
+            || matches!(pl_res, Err(ScError::Cancelled))
+            || matches!(alb_res, Err(ScError::Cancelled))
+        {
+            return Err(ScError::Cancelled);
+        }
+
+        let mut combined = Vec::new();
+        let mut seen = HashSet::new();
+        let mut next_href = None;
+        let mut any_ok = false;
+        let mut first_err: Option<ScError> = None;
+
+        match alb_res {
+            Ok(alb) => {
+                any_ok = true;
+                next_href = normalize_next_href(alb.next_href);
+                for mut summary in collect_unique_playlists(alb.collection) {
+                    summary.is_album = true;
+                    if seen.insert(summary.id) {
+                        combined.push(summary);
+                    }
+                }
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        match pl_res {
+            Ok(pl) => {
+                any_ok = true;
+                // shortcut: when both albums and playlists paginate, follow playlists next_href; queue a secondary cursor if users regularly exceed 30 albums.
+                if let Some(nh) = normalize_next_href(pl.next_href) {
+                    next_href = Some(nh);
+                }
+                for summary in collect_unique_playlists(pl.collection) {
+                    if seen.insert(summary.id) {
+                        combined.push(summary);
+                    }
+                }
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+
+        if !any_ok {
+            return Err(first_err.unwrap_or_else(|| {
+                ScError::ApiStatus(502, "Failed to load playlists and albums".into())
+            }));
+        }
+
+        Ok(PagedResult {
+            items: combined,
+            next_href,
+        })
+    }
+
+    pub async fn fetch_user_reposts_paged(
+        &self,
+        user_id: u64,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<PagedResult<Track>, ScError> {
+        let limit_str = limit.clamp(1, 100).to_string();
+        let endpoint = format!("{}/stream/users/{user_id}/reposts", self.api_base);
+        match self
+            .fetch_api_bytes(
+                &endpoint,
+                &[("limit", &limit_str), ("linked_partitioning", "1")],
+                cancel,
+            )
+            .await
+        {
+            Ok(bytes) => match Track::parse_page_bytes(&bytes) {
+                Ok(page) => Ok(page),
+                Err(err) => {
+                    warn!("user {user_id} reposts parse fallback: {err}");
+                    Ok(PagedResult::default())
+                }
+            },
+            Err(ScError::Cancelled) => Err(ScError::Cancelled),
+            Err(err) => {
+                warn!("user {user_id} reposts unavailable: {err}");
+                Ok(PagedResult::default())
+            }
+        }
     }
 
     pub async fn fetch_user_tracks(
@@ -1190,6 +1723,67 @@ impl ScClient {
             .into_iter()
             .filter_map(ApiTrack::into_track)
             .collect())
+    }
+
+    pub async fn fetch_playlist_raw(
+        &self,
+        playlist_id: u64,
+        cancel: &CancellationToken,
+    ) -> Result<PlaylistRawLoad, ScError> {
+        let endpoint = format!("{}/playlists/{playlist_id}", self.api_base);
+        let playlist: ApiPlaylist = self.request_json_with_refresh(&endpoint, &[], cancel).await?;
+        Ok(build_playlist_raw_load(
+            playlist,
+            playlist_id,
+            None,
+            format!("Playlist #{playlist_id}"),
+        ))
+    }
+
+    pub async fn fetch_system_playlist_raw(
+        &self,
+        urn: &str,
+        cancel: &CancellationToken,
+    ) -> Result<PlaylistRawLoad, ScError> {
+        let trimmed = urn.trim();
+        if trimmed.is_empty() {
+            return Err(ScError::InvalidUrl);
+        }
+        let encoded_urn = encode_uri_component(trimmed);
+        let endpoint = format!("{}/system-playlists/{encoded_urn}", self.api_base);
+        let playlist: ApiPlaylist = self.request_json_with_refresh(&endpoint, &[], cancel).await?;
+        let stable_id = stable_urn_id(trimmed);
+        let mut raw = build_playlist_raw_load(
+            playlist,
+            stable_id,
+            Some(trimmed.to_string()),
+            "System Playlist".to_string(),
+        );
+        // Keep the deterministic URN-derived ID so UI cache/page state always matches the card ID.
+        raw.summary.id = stable_id;
+        raw.summary.system_urn = Some(trimmed.to_string());
+        Ok(raw)
+    }
+
+    /// Fetches a SoundCloud system playlist by URN and hydrates any stub tracks in chunks of 50.
+    pub async fn fetch_system_playlist(
+        &self,
+        urn: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(PlaylistSummary, Vec<Track>), ScError> {
+        let raw = self.fetch_system_playlist_raw(urn, cancel).await?;
+        let mut hydrated_map = HashMap::new();
+        if !raw.missing_ids.is_empty() {
+            for track in self.hydrate_tracks_by_ids(&raw.missing_ids, cancel).await? {
+                hydrated_map.insert(track.id, track);
+            }
+        }
+        let tracks = merge_hydrated_playlist_tracks(&raw.slots, &hydrated_map);
+        let mut summary = raw.summary;
+        if summary.track_count == 0 {
+            summary.track_count = tracks.len() as u64;
+        }
+        Ok((summary, tracks))
     }
 
     pub async fn fetch_playlist_tracks(
@@ -1254,16 +1848,21 @@ impl ScClient {
                     .ok_or_else(|| ScError::ApiStatus(422, "Resolved track missing metadata".into()))?;
                 Ok(ResolvedResource::Track(track))
             }
-            "playlist" => {
+            "playlist" | "system-playlist" => {
                 let playlist: ApiPlaylist = serde_json::from_value(value)?;
-                let tracks = self.hydrate_playlist_tracks(playlist.tracks, cancel).await?;
+                let (id, _) = playlist.resolve_id_and_urn().ok_or_else(|| {
+                    ScError::ApiStatus(422, "Resolved playlist missing ID/URN".into())
+                })?;
+                let title = playlist.resolved_title().unwrap_or_default();
                 let creator = playlist
                     .user
-                    .and_then(|u| u.username)
+                    .as_ref()
+                    .and_then(|u| u.username.clone())
                     .unwrap_or_default();
+                let tracks = self.hydrate_playlist_tracks(playlist.tracks, cancel).await?;
                 Ok(ResolvedResource::Playlist {
-                    id: playlist.id,
-                    title: playlist.title,
+                    id,
+                    title,
                     creator,
                     tracks,
                 })
@@ -1289,30 +1888,27 @@ impl ScClient {
         items: Vec<ApiTrack>,
         cancel: &CancellationToken,
     ) -> Result<Vec<Track>, ScError> {
+        let mut slots = Vec::with_capacity(items.len());
         let mut stub_ids = Vec::new();
-        for item in &items {
+        let mut seen = HashSet::new();
+        for item in items {
             if !item.is_hydrated() {
-                stub_ids.push(item.id);
+                if seen.insert(item.id) {
+                    stub_ids.push(item.id);
+                }
+                slots.push(Err(item.id));
+            } else if let Some(track) = item.into_playable_track() {
+                slots.push(Ok(track));
             }
         }
 
-        let mut hydrated_map: HashMap<u64, Track> = HashMap::new();
+        let mut hydrated_map = HashMap::new();
         if !stub_ids.is_empty() {
-            for track in self.fetch_tracks_by_ids(&stub_ids, cancel).await? {
+            for track in self.hydrate_tracks_by_ids(&stub_ids, cancel).await? {
                 hydrated_map.insert(track.id, track);
             }
         }
-
-        let mut ordered = Vec::with_capacity(items.len());
-        for item in items {
-            let id = item.id;
-            if let Some(track) = item.into_track() {
-                ordered.push(track);
-            } else if let Some(track) = hydrated_map.remove(&id) {
-                ordered.push(track);
-            }
-        }
-        Ok(ordered)
+        Ok(merge_hydrated_playlist_tracks(&slots, &hydrated_map))
     }
 
     /// Resolves a single `Transcoding` entry into its signed CDN `StreamInfo`.
@@ -1502,14 +2098,112 @@ pub fn parse_and_downsample_waveform(bytes: &[u8], bars: usize) -> Result<Vec<f3
     Ok(out)
 }
 
+/// Merges hydrated `Track` records back into playlist slot order, skipping missing/unplayable IDs.
+pub fn merge_hydrated_playlist_tracks(
+    slots: &[Result<Track, u64>],
+    hydrated: &HashMap<u64, Track>,
+) -> Vec<Track> {
+    let mut ordered = Vec::with_capacity(slots.len());
+    for slot in slots {
+        match slot {
+            Ok(track) if is_playable_track(track) => ordered.push(track.clone()),
+            Err(id) => {
+                if let Some(track) = hydrated.get(id) {
+                    if is_playable_track(track) {
+                        ordered.push(track.clone());
+                    }
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+    ordered
+}
+
+pub trait ScPageItem: Sized {
+    fn parse_page_bytes(bytes: &[u8]) -> Result<PagedResult<Self>, ScError>;
+}
+
+impl ScPageItem for Track {
+    fn parse_page_bytes(bytes: &[u8]) -> Result<PagedResult<Self>, ScError> {
+        let resp: ApiTrackPage = serde_json::from_slice(bytes)?;
+        let mut seen = HashSet::with_capacity(resp.collection.len());
+        let mut items = Vec::with_capacity(resp.collection.len());
+        for entry in resp.collection {
+            let Some(api_track) = entry.into_api_track() else {
+                continue;
+            };
+            if let Some(track) = api_track.into_playable_track() {
+                if seen.insert(track.id) {
+                    items.push(track);
+                }
+            }
+        }
+        Ok(PagedResult {
+            items,
+            next_href: normalize_next_href(resp.next_href),
+        })
+    }
+}
+
+impl ScPageItem for ArtistSummary {
+    fn parse_page_bytes(bytes: &[u8]) -> Result<PagedResult<Self>, ScError> {
+        let resp: ApiUserCollection = serde_json::from_slice(bytes)?;
+        Ok(PagedResult {
+            items: collect_unique_artists(resp.collection),
+            next_href: normalize_next_href(resp.next_href),
+        })
+    }
+}
+
+impl ScPageItem for PlaylistSummary {
+    fn parse_page_bytes(bytes: &[u8]) -> Result<PagedResult<Self>, ScError> {
+        let resp: ApiPlaylistCollection = serde_json::from_slice(bytes)?;
+        Ok(PagedResult {
+            items: collect_unique_playlists(resp.collection),
+            next_href: normalize_next_href(resp.next_href),
+        })
+    }
+}
+
+/// Parses `raw_url`, strips stale `client_id` or overridden keys, preserves all other query
+/// parameters (e.g. `offset`, `limit`, `linked_partitioning`), and appends the active `client_id`.
+pub fn build_url_preserving_client_id(
+    raw_url: &str,
+    params: &[(&str, &str)],
+    client_id: &str,
+) -> Result<reqwest::Url, ScError> {
+    let mut url = reqwest::Url::parse(raw_url.trim()).map_err(|_| ScError::InvalidUrl)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ScError::InvalidUrl);
+    }
+    let existing: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("client_id") && !params.iter().any(|(pk, _)| k == pk)
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.clear();
+        for (k, v) in existing {
+            qp.append_pair(&k, &v);
+        }
+        for &(k, v) in params {
+            qp.append_pair(k, v);
+        }
+        qp.append_pair("client_id", client_id);
+    }
+    Ok(url)
+}
+
 fn build_url_with_client_id(
     base_url: &str,
     params: &[(&str, &str)],
     client_id: &str,
 ) -> Result<reqwest::Url, ScError> {
-    let mut url = reqwest::Url::parse_with_params(base_url, params).map_err(|_| ScError::InvalidUrl)?;
-    url.query_pairs_mut().append_pair("client_id", client_id);
-    Ok(url)
+    build_url_preserving_client_id(base_url, params, client_id)
 }
 
 async fn read_bytes(
@@ -1535,22 +2229,330 @@ async fn read_bytes(
     }
 }
 
+fn normalize_next_href(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn collect_unblocked_tracks(items: Vec<ApiTrack>) -> Vec<Track> {
+    items
+        .into_iter()
+        .filter(|item| !item.is_blocked())
+        .filter_map(ApiTrack::into_track)
+        .collect()
+}
+
+fn collect_playable_tracks(items: Vec<ApiTrack>) -> Vec<Track> {
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(track) = item.into_playable_track() {
+            if seen.insert(track.id) {
+                out.push(track);
+            }
+        }
+    }
+    out
+}
+
+fn collect_unique_artists(items: Vec<ApiUser>) -> Vec<ArtistSummary> {
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(artist) = item.into_artist_summary() {
+            if seen.insert(artist.id) {
+                out.push(artist);
+            }
+        }
+    }
+    out
+}
+
+fn collect_unique_playlists(items: Vec<ApiPlaylist>) -> Vec<PlaylistSummary> {
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(pl) = item.into_playlist_summary() {
+            if seen.insert(pl.id) {
+                out.push(pl);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ApiTrackEntry {
+    Wrapped { track: ApiTrack },
+    Direct(ApiTrack),
+    Ignored(serde::de::IgnoredAny),
+}
+
+impl ApiTrackEntry {
+    fn into_api_track(self) -> Option<ApiTrack> {
+        match self {
+            Self::Wrapped { track } => Some(track),
+            Self::Direct(track) => Some(track),
+            Self::Ignored(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiTrackPage {
+    #[serde(default)]
+    collection: Vec<ApiTrackEntry>,
+    #[serde(default)]
+    next_href: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct ApiTrackCollection {
     #[serde(default)]
     collection: Vec<ApiTrack>,
+    #[serde(default)]
+    next_href: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ApiUserCollection {
     #[serde(default)]
     collection: Vec<ApiUser>,
+    #[serde(default)]
+    next_href: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ApiPlaylistCollection {
     #[serde(default)]
     collection: Vec<ApiPlaylist>,
+    #[serde(default)]
+    next_href: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiMixedSelectionItems {
+    #[serde(default)]
+    collection: Vec<ApiPlaylistEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ApiPlaylistEntry {
+    Playlist(Box<ApiPlaylist>),
+    Ignored(serde::de::IgnoredAny),
+}
+
+impl ApiPlaylistEntry {
+    fn into_api_playlist(self) -> Option<ApiPlaylist> {
+        match self {
+            Self::Playlist(pl) => Some(*pl),
+            Self::Ignored(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiMixedSelectionCollection {
+    #[serde(default)]
+    collection: Vec<ApiMixedSelection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiMixedSelection {
+    #[serde(default)]
+    id: Option<serde_json::Value>,
+    #[serde(default)]
+    urn: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    short_title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    items: Option<ApiMixedSelectionItems>,
+}
+
+impl ApiMixedSelection {
+    fn into_mixed_selection(self) -> Option<MixedSelection> {
+        let title = self
+            .title
+            .or(self.short_title)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        let playlists = self
+            .items
+            .map(|col| {
+                collect_unique_playlists(
+                    col.collection
+                        .into_iter()
+                        .filter_map(ApiPlaylistEntry::into_api_playlist)
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
+        if playlists.is_empty() {
+            return None;
+        }
+        let id = match self.id {
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+            Some(serde_json::Value::Number(n)) => n.to_string(),
+            _ => self
+                .urn
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| title.clone()),
+        };
+        let description = self
+            .description
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Some(MixedSelection {
+            id,
+            title,
+            description,
+            playlists,
+        })
+    }
+}
+
+fn encode_uri_component(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len() + 16);
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[(b >> 4) as usize]));
+            out.push(char::from(HEX[(b & 0x0F) as usize]));
+        }
+    }
+    out
+}
+
+fn collect_discovered_system_urns(selections: &[MixedSelection]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for sel in selections {
+        for pl in &sel.playlists {
+            if let Some(ref urn) = pl.system_urn {
+                if seen.insert(urn.clone()) {
+                    out.push(urn.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn genre_slug_aliases(genre_id: &str) -> &'static [&'static str] {
+    match genre_id {
+        "all-music" => &["all-music", "all"],
+        "hiphoprap" => &["hiphoprap", "hip-hop-rap"],
+        "folksingersongwriter" => &["folksingersongwriter", "folk-singer-songwriter"],
+        "rbsoul" => &["rbsoul", "r-b-soul"],
+        "electronic" => &["electronic"],
+        "house" => &["house"],
+        "pop" => &["pop"],
+        "indie" => &["indie"],
+        "ambient" => &["ambient"],
+        _ => &[],
+    }
+}
+
+fn urn_matches_genre_slug(urn: &str, aliases: &[&str]) -> bool {
+    let lower = urn.to_ascii_lowercase();
+    lower.split(':').any(|seg| aliases.contains(&seg))
+}
+
+fn build_chart_system_playlist_candidates(
+    kind: ChartKind,
+    genre_id: &str,
+    discovered_urns: &[String],
+) -> Vec<String> {
+    let aliases = genre_slug_aliases(genre_id);
+    let preferred_prefixes: &[&str] = match kind {
+        ChartKind::Top => &["charts-top", "charts-trending", "trending-by-genre"],
+        ChartKind::Trending => &["trending-by-genre", "charts-trending", "charts-top"],
+    };
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |urn: String| {
+        if seen.insert(urn.clone()) {
+            out.push(urn);
+        }
+    };
+
+    for prefix in preferred_prefixes {
+        let needle = format!("soundcloud:system-playlists:{prefix}:");
+        for urn in discovered_urns {
+            let lower = urn.to_ascii_lowercase();
+            if lower.starts_with(&needle) && urn_matches_genre_slug(urn, aliases) {
+                push_unique(urn.clone());
+            }
+        }
+    }
+
+    let primary_slug = aliases.first().copied().unwrap_or(genre_id);
+    for prefix in match kind {
+        ChartKind::Top => ["charts-top", "trending-by-genre"],
+        ChartKind::Trending => ["trending-by-genre", "charts-top"],
+    } {
+        push_unique(format!("soundcloud:system-playlists:{prefix}:{primary_slug}"));
+    }
+    out
+}
+
+fn build_playlist_raw_load(
+    mut playlist: ApiPlaylist,
+    fallback_id: u64,
+    fallback_urn: Option<String>,
+    fallback_title: String,
+) -> PlaylistRawLoad {
+    let raw_tracks = std::mem::take(&mut playlist.tracks);
+    let first_track_art = raw_tracks
+        .iter()
+        .find_map(|t| normalize_soundcloud_artwork_opt(t.artwork_url.clone()));
+    let raw_count = playlist.track_count.unwrap_or(raw_tracks.len() as u64);
+    let mut summary = playlist
+        .into_playlist_summary()
+        .unwrap_or_else(|| PlaylistSummary {
+            id: fallback_id,
+            system_urn: fallback_urn,
+            title: fallback_title,
+            creator: String::new(),
+            artwork_url: first_track_art.clone(),
+            permalink_url: String::new(),
+            track_count: raw_count,
+            is_album: false,
+        });
+    if summary.artwork_url.is_none() {
+        summary.artwork_url = first_track_art;
+    }
+    summary.track_count = raw_count;
+
+    let mut slots = Vec::with_capacity(raw_tracks.len());
+    let mut missing_ids = Vec::new();
+    let mut seen_missing = HashSet::new();
+    for item in raw_tracks {
+        if !item.is_hydrated() {
+            if seen_missing.insert(item.id) {
+                missing_ids.push(item.id);
+            }
+            slots.push(Err(item.id));
+        } else if let Some(track) = item.into_playable_track() {
+            slots.push(Ok(track));
+        }
+    }
+
+    PlaylistRawLoad {
+        summary,
+        slots,
+        missing_ids,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1608,6 +2610,8 @@ struct ApiUser {
     followers_count: u64,
     #[serde(default)]
     track_count: u64,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 impl ApiUser {
@@ -1619,7 +2623,7 @@ impl ApiUser {
         Some(ArtistSummary {
             id: self.id,
             username,
-            avatar_url: self.avatar_url,
+            avatar_url: normalize_soundcloud_artwork_opt(self.avatar_url),
             permalink_url: self.permalink_url.unwrap_or_default(),
             followers_count: self.followers_count,
             track_count: self.track_count,
@@ -1627,15 +2631,31 @@ impl ApiUser {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum ApiPlaylistId {
+    Numeric(u64),
+    Text(String),
+}
+
 #[derive(Debug, Deserialize)]
 struct ApiPlaylist {
-    id: u64,
     #[serde(default)]
-    title: String,
+    id: Option<ApiPlaylistId>,
+    #[serde(default)]
+    urn: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    short_title: Option<String>,
     #[serde(default)]
     user: Option<ApiUser>,
     #[serde(default)]
     artwork_url: Option<String>,
+    #[serde(default)]
+    calculated_artwork_url: Option<String>,
     #[serde(default)]
     permalink_url: Option<String>,
     #[serde(default)]
@@ -1649,13 +2669,53 @@ struct ApiPlaylist {
 }
 
 impl ApiPlaylist {
-    fn into_playlist_summary(self) -> Option<PlaylistSummary> {
-        let title = self.title.trim().to_string();
-        if title.is_empty() {
-            return None;
+    fn resolved_title(&self) -> Option<String> {
+        self.title
+            .as_deref()
+            .or(self.short_title.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    fn resolve_id_and_urn(&self) -> Option<(u64, Option<String>)> {
+        let non_empty_urn = self
+            .urn
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if self.kind.as_deref() == Some("system-playlist") {
+            if let Some(u) = non_empty_urn {
+                return Some((stable_urn_id(u), Some(u.to_string())));
+            }
         }
-        let first_track_art = self.tracks.iter().find_map(|t| t.artwork_url.clone());
-        let user_avatar = self.user.as_ref().and_then(|u| u.avatar_url.clone());
+        match &self.id {
+            Some(ApiPlaylistId::Numeric(n)) => Some((*n, None)),
+            Some(ApiPlaylistId::Text(raw)) => {
+                let s = raw.trim();
+                if let Ok(n) = s.parse::<u64>() {
+                    Some((n, None))
+                } else if !s.is_empty() {
+                    Some((stable_urn_id(s), Some(s.to_string())))
+                } else {
+                    non_empty_urn.map(|u| (stable_urn_id(u), Some(u.to_string())))
+                }
+            }
+            None => non_empty_urn.map(|u| (stable_urn_id(u), Some(u.to_string()))),
+        }
+    }
+
+    fn into_playlist_summary(self) -> Option<PlaylistSummary> {
+        let (id, system_urn) = self.resolve_id_and_urn()?;
+        let title = self.resolved_title()?;
+        let first_track_art = self
+            .tracks
+            .iter()
+            .find_map(|t| normalize_soundcloud_artwork_opt(t.artwork_url.clone()));
+        let user_avatar = self
+            .user
+            .as_ref()
+            .and_then(|u| normalize_soundcloud_artwork_opt(u.avatar_url.clone()));
         let creator = self
             .user
             .and_then(|u| u.username)
@@ -1668,10 +2728,14 @@ impl ApiPlaylist {
         let track_count = self.track_count.unwrap_or(self.tracks.len() as u64);
 
         Some(PlaylistSummary {
-            id: self.id,
+            id,
+            system_urn,
             title,
             creator,
-            artwork_url: self.artwork_url.or(first_track_art).or(user_avatar),
+            artwork_url: normalize_soundcloud_artwork_opt(self.artwork_url)
+                .or_else(|| normalize_soundcloud_artwork_opt(self.calculated_artwork_url))
+                .or(first_track_art)
+                .or(user_avatar),
             permalink_url: self.permalink_url.unwrap_or_default(),
             track_count,
             is_album,
@@ -1705,6 +2769,8 @@ struct ApiTrack {
     #[serde(default)]
     policy: Option<String>,
     #[serde(default)]
+    playback_count: Option<u64>,
+    #[serde(default)]
     media: Option<ApiMedia>,
 }
 
@@ -1713,10 +2779,25 @@ impl ApiTrack {
         self.title.is_some() && self.media.is_some()
     }
 
+    fn is_blocked(&self) -> bool {
+        self.streamable == Some(false) || matches!(self.policy.as_deref(), Some("BLOCK"))
+    }
+
+    fn into_playable_track(self) -> Option<Track> {
+        if self.is_blocked() {
+            return None;
+        }
+        let track = self.into_track()?;
+        is_playable_track(&track).then_some(track)
+    }
+
     fn into_track(self) -> Option<Track> {
         let title = self.title?;
         let media = self.media?;
-        let avatar_fallback = self.user.as_ref().and_then(|u| u.avatar_url.clone());
+        let avatar_fallback = self
+            .user
+            .as_ref()
+            .and_then(|u| normalize_soundcloud_artwork_opt(u.avatar_url.clone()));
         let artist = self
             .user
             .and_then(|u| u.username)
@@ -1739,12 +2820,15 @@ impl ApiTrack {
             title,
             artist,
             duration_ms: self.duration.or(self.full_duration).unwrap_or(0),
-            artwork_url: self.artwork_url.or(avatar_fallback),
+            artwork_url: normalize_soundcloud_artwork_opt(self.artwork_url).or(avatar_fallback),
             waveform_url: self.waveform_url,
             permalink_url: self.permalink_url.unwrap_or_default(),
             transcodings,
         };
         record_track_vibe_snapshot(&track, self.genre.as_deref(), self.tag_list.as_deref());
+        if let Some(pc) = self.playback_count {
+            record_track_playback_count(track.id, pc);
+        }
         Some(track)
     }
 }
@@ -2582,5 +3666,871 @@ mod tests {
         if let Some(pt) = pos_tech {
             assert!(pos_viet < pt, "Vietmix ({pos_viet}) must outrank Melodic Techno ({pt})");
         }
+    }
+
+    #[test]
+    fn build_url_preserving_client_id_and_rejects_untrusted_next_href() {
+        let url = build_url_preserving_client_id(
+            "https://api-v2.soundcloud.com/charts?kind=top&offset=25&client_id=OLD_TOKEN&limit=25",
+            &[("limit", "30")],
+            "NEW_TOKEN",
+        )
+        .expect("valid url");
+        let pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("kind".into(), "top".into()),
+                ("offset".into(), "25".into()),
+                ("limit".into(), "30".into()),
+                ("client_id".into(), "NEW_TOKEN".into()),
+            ]
+        );
+        assert!(build_url_preserving_client_id("ftp://soundcloud.com/x", &[], "T").is_err());
+
+        let db = Db::open_in_memory().expect("db");
+        let sc = ScClient::new(db).expect("sc");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let cancel = CancellationToken::new();
+        let err = rt
+            .block_on(sc.fetch_next_page::<Track>("https://evil.example.com/charts?offset=10", &cancel))
+            .expect_err("untrusted host must fail");
+        assert!(matches!(err, ScError::InvalidUrl));
+    }
+
+    #[test]
+    fn pagination_next_href_preserves_client_id_refreshes_on_401_and_filters_unplayable() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let srv_cancel = CancellationToken::new();
+            let srv_bg = srv_cancel.clone();
+            let base = format!("http://{addr}");
+            let base_srv = base.clone();
+
+            tokio::spawn(async move {
+                let playable = |id: u64, title: &str, pc: u64| -> String {
+                    format!(
+                        r#"{{"id":{id},"title":"{title}","user":{{"id":1,"username":"DJ Bông"}},"duration":180000,"playback_count":{pc},"permalink_url":"https://soundcloud.com/dj/{id}","media":{{"transcodings":[{{"url":"https://api-v2.soundcloud.com/media/{id}","snipped":false,"quality":"sq","format":{{"protocol":"progressive","mime_type":"audio/mpeg"}}}}]}}}}"#
+                    )
+                };
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    let base_c = base_srv.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = sock.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+
+                        let (status, body) = if path.starts_with("/search/tracks?") && path.contains("offset=25") {
+                            if path.contains("client_id=FreshTokenNextPage001") {
+                                (
+                                    "200 OK",
+                                    format!(
+                                        r#"{{"collection":[{},{{"id":901,"title":"Blocked","streamable":false,"media":{{"transcodings":[]}}}},{{"id":902,"title":"PolicyBlock","policy":"BLOCK","media":{{"transcodings":[{{"url":"x","snipped":false,"format":{{"protocol":"progressive","mime_type":"audio/mpeg"}}}}]}}}},{{"id":903}}],"next_href":null}}"#,
+                                        playable(26, "Page Two Track", 54321)
+                                    ),
+                                )
+                            } else {
+                                ("401 Unauthorized", "{}".to_string())
+                            }
+                        } else if path.starts_with("/search/tracks?") {
+                            (
+                                "200 OK",
+                                format!(
+                                    r#"{{"collection":[{}],"next_href":"{base_c}/search/tracks?q=top+hits&offset=25&limit=25&client_id=StaleNextHref"}}"#,
+                                    playable(1, "Page One Track", 12345)
+                                ),
+                            )
+                        } else {
+                            ("404 Not Found", "{}".to_string())
+                        };
+
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("db");
+            db.set_cached_client_id("InitialClientIdToken1234567890")
+                .expect("seed");
+            let sc = ScClient::new_with_api_base(db, &base)
+                .expect("sc")
+                .with_test_refresh_client_id("FreshTokenNextPage001");
+            let cancel = CancellationToken::new();
+
+            let p1 = sc
+                .fetch_charts(ChartKind::Top, &crate::models::EXPLORE_GENRES[0], 25, &cancel)
+                .await
+                .expect("charts page 1");
+            assert_eq!(p1.items.len(), 1);
+            assert_eq!(p1.items[0].id, 1);
+            assert_eq!(track_playback_count(1), Some(12345));
+            let next = p1.next_href.expect("next_href present");
+
+            let p2 = sc
+                .fetch_next_page::<Track>(&next, &cancel)
+                .await
+                .expect("next page succeeds after 401 refresh");
+            assert_eq!(p2.items.len(), 1);
+            assert_eq!(p2.items[0].id, 26);
+            assert_eq!(track_playback_count(26), Some(54321));
+            assert!(p2.next_href.is_none());
+
+            srv_cancel.cancel();
+        });
+    }
+
+    #[test]
+    fn hydrate_tracks_by_ids_chunks_50_preserves_order_and_tolerates_missing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let srv_cancel = CancellationToken::new();
+            let srv_bg = srv_cancel.clone();
+            let batch_hits = Arc::new(AtomicUsize::new(0));
+            let batch_hits_srv = Arc::clone(&batch_hits);
+
+            tokio::spawn(async move {
+                let make_item = |id: u64| -> String {
+                    if id == 1055 || id == 1119 {
+                        // Deleted on server (omitted by /tracks?ids=...)
+                        return String::new();
+                    }
+                    if id == 1088 {
+                        return format!(
+                            r#"{{"id":{id},"title":"Blocked {id}","streamable":false,"media":{{"transcodings":[]}}}}"#
+                        );
+                    }
+                    format!(
+                        r#"{{"id":{id},"title":"Track {id}","user":{{"id":9,"username":"Author"}},"duration":120000,"permalink_url":"https://soundcloud.com/a/{id}","media":{{"transcodings":[{{"url":"https://api-v2.soundcloud.com/media/{id}","snipped":false,"quality":"sq","format":{{"protocol":"progressive","mime_type":"audio/mpeg"}}}}]}}}}"#
+                    )
+                };
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    let hits_c = Arc::clone(&batch_hits_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = sock.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+
+                        let (status, body) = if path.starts_with("/playlists/777") {
+                            let mut arr = Vec::with_capacity(120);
+                            for id in 1001..=1120_u64 {
+                                if id <= 1005 {
+                                    arr.push(make_item(id));
+                                } else {
+                                    arr.push(format!(r#"{{"id":{id}}}"#));
+                                }
+                            }
+                            (
+                                "200 OK",
+                                format!(
+                                    r#"{{"id":777,"title":"Big Set","track_count":120,"user":{{"id":9,"username":"Curator"}},"tracks":[{}]}}"#,
+                                    arr.join(",")
+                                ),
+                            )
+                        } else if path.starts_with("/tracks?") {
+                            hits_c.fetch_add(1, Ordering::SeqCst);
+                            let full = format!("http://127.0.0.1{path}");
+                            let ids_raw = reqwest::Url::parse(&full)
+                                .ok()
+                                .and_then(|u| {
+                                    u.query_pairs()
+                                        .find(|(k, _)| k == "ids")
+                                        .map(|(_, v)| v.into_owned())
+                                })
+                                .unwrap_or_default();
+                            let ids: Vec<u64> = ids_raw
+                                .split(',')
+                                .filter_map(|s| s.parse::<u64>().ok())
+                                .collect();
+                            assert!(ids.len() <= HYDRATE_BATCH_SIZE, "batch exceeded 50 IDs");
+                            // Return in reverse order to prove order preservation comes from merge/unique_ids!
+                            let items: Vec<String> = ids
+                                .into_iter()
+                                .rev()
+                                .map(make_item)
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            ("200 OK", format!("[{}]", items.join(",")))
+                        } else {
+                            ("404 Not Found", "{}".to_string())
+                        };
+
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed");
+            let sc = ScClient::new_with_api_base(db, format!("http://{addr}")).expect("sc");
+            let cancel = CancellationToken::new();
+
+            let raw = sc.fetch_playlist_raw(777, &cancel).await.expect("raw load");
+            assert_eq!(raw.slots.len(), 120);
+            assert_eq!(raw.missing_ids.len(), 115); // 1006..=1120
+
+            let hydrated = sc
+                .hydrate_tracks_by_ids(&raw.missing_ids, &cancel)
+                .await
+                .expect("hydrate");
+            assert_eq!(batch_hits.load(Ordering::SeqCst), 3); // 50 + 50 + 15
+            let mut map = HashMap::new();
+            for t in hydrated {
+                map.insert(t.id, t);
+            }
+            let merged = merge_hydrated_playlist_tracks(&raw.slots, &map);
+            let expected_ids: Vec<u64> = (1001..=1120)
+                .filter(|id| !matches!(id, 1055 | 1088 | 1119))
+                .collect();
+            assert_eq!(
+                merged.iter().map(|t| t.id).collect::<Vec<_>>(),
+                expected_ids
+            );
+
+            srv_cancel.cancel();
+        });
+    }
+
+    #[test]
+    fn charts_mixed_selections_search_paged_and_artist_endpoints_with_fallbacks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let srv_cancel = CancellationToken::new();
+            let srv_bg = srv_cancel.clone();
+
+            tokio::spawn(async move {
+                let playable = |id: u64, title: &str| -> String {
+                    format!(
+                        r#"{{"id":{id},"title":"{title}","user":{{"id":42,"username":"Sơn Tùng"}},"duration":200000,"playback_count":9900,"permalink_url":"https://soundcloud.com/st/{id}","media":{{"transcodings":[{{"url":"https://api-v2.soundcloud.com/media/{id}","snipped":false,"quality":"sq","format":{{"protocol":"progressive","mime_type":"audio/mpeg"}}}}]}}}}"#
+                    )
+                };
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = sock.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+
+                        let (status, body) = if path.starts_with("/charts?") {
+                            // Force chart failure -> fallback to genre search!
+                            ("500 Internal Server Error", "{}".to_string())
+                        } else if path.starts_with("/mixed-selections?") {
+                            // Force 404 -> fallback to playlists search!
+                            ("404 Not Found", "{}".to_string())
+                        } else if path.starts_with("/search/tracks?") {
+                            (
+                                "200 OK",
+                                format!(
+                                    r#"{{"collection":[{}],"next_href":"https://api-v2.soundcloud.com/search/tracks?offset=25"}}"#,
+                                    playable(301, "Fallback Chart Track")
+                                ),
+                            )
+                        } else if path.starts_with("/search/playlists?") {
+                            (
+                                "200 OK",
+                                r#"{"collection":[{"id":401,"title":"Fallback Mix","user":{"id":1,"username":"Curator"},"track_count":10}],"next_href":"https://api-v2.soundcloud.com/search/playlists?offset=12"}"#.to_string(),
+                            )
+                        } else if path.starts_with("/search/users?") {
+                            (
+                                "200 OK",
+                                r#"{"collection":[{"id":42,"username":"Sơn Tùng","followers_count":50000,"track_count":15}],"next_href":null}"#.to_string(),
+                            )
+                        } else if path.starts_with("/users/42/toptracks?") {
+                            // Force 404 -> fallback to /users/42/tracks
+                            ("404 Not Found", "{}".to_string())
+                        } else if path.starts_with("/users/42/tracks?") {
+                            (
+                                "200 OK",
+                                format!(
+                                    r#"{{"collection":[{}],"next_href":null}}"#,
+                                    playable(501, "Artist Latest Fallback")
+                                ),
+                            )
+                        } else if path.starts_with("/users/42/playlists_without_albums?") {
+                            (
+                                "200 OK",
+                                r#"{"collection":[{"id":601,"title":"Artist Set","user":{"id":42,"username":"Sơn Tùng"},"track_count":5}],"next_href":null}"#.to_string(),
+                            )
+                        } else if path.starts_with("/users/42/albums?") {
+                            (
+                                "200 OK",
+                                r#"{"collection":[{"id":602,"title":"Artist LP","user":{"id":42,"username":"Sơn Tùng"},"track_count":8}],"next_href":null}"#.to_string(),
+                            )
+                        } else if path.starts_with("/users/42?") {
+                            (
+                                "200 OK",
+                                r#"{"id":42,"username":"Sơn Tùng","followers_count":50000,"track_count":15,"description":"Artist bio line"}"#.to_string(),
+                            )
+                        } else if path.starts_with("/stream/users/42/reposts?") {
+                            (
+                                "200 OK",
+                                format!(
+                                    r#"{{"collection":[{{"type":"track-repost","track":{}}},{{"type":"playlist-repost","playlist":{{"id":99}}}}],"next_href":null}}"#,
+                                    playable(701, "Reposted Gem")
+                                ),
+                            )
+                        } else if path.starts_with("/stream/users/99/reposts?") {
+                            ("403 Forbidden", "{}".to_string())
+                        } else {
+                            ("404 Not Found", "{}".to_string())
+                        };
+
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed");
+            let sc = ScClient::new_with_api_base(db, format!("http://{addr}")).expect("sc");
+            let cancel = CancellationToken::new();
+
+            let chart = sc
+                .fetch_charts(ChartKind::Trending, &crate::models::EXPLORE_GENRES[1], 20, &cancel)
+                .await
+                .expect("chart fallback");
+            assert_eq!(chart.items[0].id, 301);
+
+            let mixed = sc
+                .fetch_mixed_selections(8, &cancel)
+                .await
+                .expect("mixed fallback");
+            assert_eq!(mixed.len(), 1);
+            assert_eq!(mixed[0].playlists[0].id, 401);
+
+            let (unified, t_next, a_next, p_next) =
+                sc.search_all_paged("sơn tùng", &cancel).await.expect("search_all_paged");
+            assert_eq!(unified.tracks[0].id, 301);
+            assert_eq!(unified.artists[0].id, 42);
+            assert_eq!(unified.playlists[0].id, 401);
+            assert!(t_next.is_some());
+            assert!(p_next.is_some());
+            assert!(a_next.is_none());
+
+            let prof = sc.fetch_user_profile(42, &cancel).await.expect("profile");
+            assert_eq!(prof.bio.as_deref(), Some("Artist bio line"));
+
+            let top = sc
+                .fetch_user_top_tracks_paged(42, 20, &cancel)
+                .await
+                .expect("top fallback");
+            assert_eq!(top.items[0].id, 501);
+
+            let sets = sc
+                .fetch_user_playlists_and_albums_paged(42, 20, &cancel)
+                .await
+                .expect("playlists+albums");
+            assert_eq!(sets.items.len(), 2);
+            assert!(sets.items[0].is_album);
+            assert!(!sets.items[1].is_album);
+
+            let reposts = sc
+                .fetch_user_reposts_paged(42, 20, &cancel)
+                .await
+                .expect("reposts");
+            assert_eq!(reposts.items.len(), 1);
+            assert_eq!(reposts.items[0].id, 701);
+
+            let blocked_reposts = sc
+                .fetch_user_reposts_paged(99, 20, &cancel)
+                .await
+                .expect("403 reposts degrades cleanly");
+            assert!(blocked_reposts.items.is_empty());
+
+            srv_cancel.cancel();
+        });
+    }
+
+    #[test]
+    fn mixed_selections_parses_string_urn_and_numeric_playlists_across_all_shelves() {
+        let json = r#"{
+            "collection": [
+                {
+                    "id": "soundcloud:selections:trending-by-genre",
+                    "title": "Trending by genre",
+                    "description": "Top tracks across SoundCloud",
+                    "items": {
+                        "collection": [
+                            {
+                                "id": "soundcloud:system-playlists:trending-by-genre:trap",
+                                "urn": "soundcloud:system-playlists:trending-by-genre:trap",
+                                "kind": "system-playlist",
+                                "short_title": "Trap",
+                                "calculated_artwork_url": "https://i1.sndcdn.com/artworks-trap.jpg",
+                                "permalink_url": "https://soundcloud.com/discover/sets/trending-by-genre:trap",
+                                "track_count": 50,
+                                "user": null
+                            },
+                            { "unexpected": "ignored_entry" }
+                        ]
+                    }
+                },
+                {
+                    "id": 888,
+                    "title": "Made for you",
+                    "items": {
+                        "collection": [
+                            {
+                                "id": 123456,
+                                "title": "Chill Vietmix",
+                                "user": { "id": 42, "username": "DJ Bong" },
+                                "track_count": 20,
+                                "is_album": false,
+                                "permalink_url": "https://soundcloud.com/djbong/sets/chill"
+                            }
+                        ]
+                    }
+                }
+            ]
+        }"#;
+
+        let parsed: ApiMixedSelectionCollection =
+            serde_json::from_str(json).expect("mixed-selections URN + u64 must deserialize");
+        let selections: Vec<MixedSelection> = parsed
+            .collection
+            .into_iter()
+            .filter_map(ApiMixedSelection::into_mixed_selection)
+            .collect();
+
+        assert_eq!(selections.len(), 2);
+        assert_eq!(selections[0].title, "Trending by genre");
+        assert_eq!(
+            selections[0].description.as_deref(),
+            Some("Top tracks across SoundCloud")
+        );
+        assert_eq!(selections[0].playlists.len(), 1);
+        let sys_pl = &selections[0].playlists[0];
+        assert_eq!(
+            sys_pl.id,
+            stable_urn_id("soundcloud:system-playlists:trending-by-genre:trap")
+        );
+        assert_eq!(
+            sys_pl.system_urn.as_deref(),
+            Some("soundcloud:system-playlists:trending-by-genre:trap")
+        );
+        assert_eq!(sys_pl.title, "Trap");
+        assert_eq!(
+            sys_pl.artwork_url.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-trap.jpg")
+        );
+
+        assert_eq!(selections[1].title, "Made for you");
+        let num_pl = &selections[1].playlists[0];
+        assert_eq!(num_pl.id, 123456);
+        assert_eq!(num_pl.system_urn, None);
+        assert_eq!(num_pl.creator, "DJ Bong");
+    }
+
+    #[test]
+    fn system_playlist_encodes_urn_hydrates_chunks_of_50_and_explore_never_hits_charts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let srv_cancel = CancellationToken::new();
+            let srv_bg = srv_cancel.clone();
+            let charts_hits = Arc::new(AtomicUsize::new(0));
+            let sys_hits = Arc::new(AtomicUsize::new(0));
+            let batch_hits = Arc::new(AtomicUsize::new(0));
+            let charts_hits_srv = Arc::clone(&charts_hits);
+            let sys_hits_srv = Arc::clone(&sys_hits);
+            let batch_hits_srv = Arc::clone(&batch_hits);
+
+            tokio::spawn(async move {
+                let make_track = |id: u64, title: &str| -> String {
+                    format!(
+                        r#"{{"id":{id},"title":"{title}","user":{{"id":7,"username":"Trap Artist"}},"duration":185000,"permalink_url":"https://soundcloud.com/trap/{id}","media":{{"transcodings":[{{"url":"https://api-v2.soundcloud.com/media/{id}","snipped":false,"quality":"sq","format":{{"protocol":"progressive","mime_type":"audio/mpeg"}}}}]}}}}"#
+                    )
+                };
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    let charts_hits_srv = Arc::clone(&charts_hits_srv);
+                    let sys_hits_srv = Arc::clone(&sys_hits_srv);
+                    let batch_hits_srv = Arc::clone(&batch_hits_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = sock.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+
+                        let (status, body) = if path.starts_with("/charts?") {
+                            charts_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            ("404 Not Found", "{}".to_string())
+                        } else if path.starts_with("/mixed-selections?") {
+                            (
+                                "200 OK",
+                                r#"{"collection":[{"id":"sel-1","title":"Trending by genre","items":{"collection":[{"id":"soundcloud:system-playlists:trending-by-genre:trap","urn":"soundcloud:system-playlists:trending-by-genre:trap","kind":"system-playlist","short_title":"Trap","track_count":65},{"id":"soundcloud:system-playlists:charts-top:electronic:vn","urn":"soundcloud:system-playlists:charts-top:electronic:vn","kind":"system-playlist","short_title":"Top Electronic","track_count":2}]}}]}"#.to_string(),
+                            )
+                        } else if path.starts_with(
+                            "/system-playlists/soundcloud%3Asystem-playlists%3Atrending-by-genre%3Atrap?",
+                        ) {
+                            sys_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            let mut items = vec![make_track(2001, "Hydrated Trap 1")];
+                            for id in 2002..=2065_u64 {
+                                items.push(format!(r#"{{"id":{id}}}"#));
+                            }
+                            (
+                                "200 OK",
+                                format!(
+                                    r#"{{"id":"soundcloud:system-playlists:trending-by-genre:trap","urn":"soundcloud:system-playlists:trending-by-genre:trap","kind":"system-playlist","short_title":"Trap","track_count":65,"tracks":[{}]}}"#,
+                                    items.join(",")
+                                ),
+                            )
+                        } else if path.starts_with(
+                            "/system-playlists/soundcloud%3Asystem-playlists%3Acharts-top%3Aelectronic%3Avn?",
+                        ) {
+                            sys_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            (
+                                "200 OK",
+                                format!(
+                                    r#"{{"urn":"soundcloud:system-playlists:charts-top:electronic:vn","kind":"system-playlist","title":"Top Electronic","tracks":[{},{}]}}"#,
+                                    make_track(3001, "Chart Elec 1"),
+                                    r#"{"id":3002}"#
+                                ),
+                            )
+                        } else if path.starts_with("/tracks?") {
+                            batch_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            let url = reqwest::Url::parse(&format!("http://localhost{path}"))
+                                .expect("url");
+                            let ids_raw = url
+                                .query_pairs()
+                                .find(|(k, _)| k == "ids")
+                                .map(|(_, v)| v.into_owned())
+                                .unwrap_or_default();
+                            let ids: Vec<u64> = ids_raw
+                                .split(',')
+                                .filter_map(|s| s.parse::<u64>().ok())
+                                .collect();
+                            assert!(ids.len() <= HYDRATE_BATCH_SIZE);
+                            let items: Vec<String> = ids
+                                .into_iter()
+                                .rev()
+                                .map(|id| make_track(id, &format!("Track {id}")))
+                                .collect();
+                            ("200 OK", format!("[{}]", items.join(",")))
+                        } else if path.starts_with("/search/tracks?") {
+                            (
+                                "200 OK",
+                                format!(
+                                    r#"{{"collection":[{}],"next_href":null}}"#,
+                                    make_track(4001, "Silent Search Fallback")
+                                ),
+                            )
+                        } else {
+                            ("404 Not Found", "{}".to_string())
+                        };
+
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed");
+            let sc = ScClient::new_with_api_base(db, format!("http://{addr}")).expect("sc");
+            let cancel = CancellationToken::new();
+
+            let (summary, tracks) = sc
+                .fetch_system_playlist("soundcloud:system-playlists:trending-by-genre:trap", &cancel)
+                .await
+                .expect("fetch_system_playlist");
+            assert_eq!(
+                summary.id,
+                stable_urn_id("soundcloud:system-playlists:trending-by-genre:trap")
+            );
+            assert_eq!(tracks.len(), 65);
+            assert_eq!(tracks[0].id, 2001);
+            assert_eq!(tracks[64].id, 2065);
+            assert_eq!(batch_hits.load(Ordering::SeqCst), 2); // 50 + 14
+
+            // Explore Electronic Top discovers the regional system-playlist URN via /mixed-selections
+            // and never calls deprecated /charts.
+            let elec_chart = sc
+                .fetch_charts(ChartKind::Top, &crate::models::EXPLORE_GENRES[1], 50, &cancel)
+                .await
+                .expect("electronic chart");
+            assert_eq!(elec_chart.items.len(), 2);
+            assert_eq!(elec_chart.items[0].id, 3001);
+            assert_eq!(elec_chart.items[1].id, 3002);
+
+            // Genre without system playlist falls back silently to track search without hitting /charts.
+            let house_chart = sc
+                .fetch_charts(ChartKind::Top, &crate::models::EXPLORE_GENRES[2], 20, &cancel)
+                .await
+                .expect("house silent fallback");
+            assert_eq!(house_chart.items[0].id, 4001);
+            assert_eq!(charts_hits.load(Ordering::SeqCst), 0);
+            assert!(sys_hits.load(Ordering::SeqCst) >= 2);
+
+            srv_cancel.cancel();
+        });
+    }
+
+    #[test]
+    fn artwork_and_calculated_artwork_urls_normalize_to_t300x300_preserving_t500_and_external() {
+        let playlist_json = r#"{
+            "id": "soundcloud:system-playlists:curated:voice-notes",
+            "urn": "soundcloud:system-playlists:curated:voice-notes",
+            "kind": "system-playlist",
+            "short_title": "Exclusive Voice Notes",
+            "artwork_url": null,
+            "calculated_artwork_url": "https://i1.sndcdn.com/artworks-voicenotes-large.jpg",
+            "tracks": []
+        }"#;
+        let parsed_pl: ApiPlaylist = serde_json::from_str(playlist_json).expect("playlist json");
+        let summary = parsed_pl.into_playlist_summary().expect("playlist summary");
+        assert_eq!(
+            summary.artwork_url.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-voicenotes-t300x300.jpg")
+        );
+
+        let hero_pl_json = r#"{
+            "id": 9901,
+            "title": "Curated by SoundCloud",
+            "artwork_url": "https://i1.sndcdn.com/artworks-curated-t500x500.jpg",
+            "calculated_artwork_url": "https://i1.sndcdn.com/artworks-fallback-large.jpg",
+            "tracks": []
+        }"#;
+        let parsed_hero: ApiPlaylist = serde_json::from_str(hero_pl_json).expect("hero playlist");
+        let hero_summary = parsed_hero.into_playlist_summary().expect("hero summary");
+        assert_eq!(
+            hero_summary.artwork_url.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-curated-t500x500.jpg")
+        );
+
+        let track_json = r#"{
+            "id": 551,
+            "title": "Track With Small Art",
+            "artwork_url": "https://i1.sndcdn.com/artworks-track-t50x50.jpg?v=1",
+            "user": {
+                "id": 88,
+                "username": "Artist",
+                "avatar_url": "https://i1.sndcdn.com/avatars-artist-badge.jpg"
+            },
+            "media": { "transcodings": [] }
+        }"#;
+        let parsed_track: ApiTrack = serde_json::from_str(track_json).expect("track json");
+        let track = parsed_track.into_track().expect("track");
+        assert_eq!(
+            track.artwork_url.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-track-t300x300.jpg?v=1")
+        );
+
+        let user_json = r#"{
+            "id": 88,
+            "username": "Artist",
+            "avatar_url": "https://i1.sndcdn.com/avatars-artist-t120x120.png"
+        }"#;
+        let parsed_user: ApiUser = serde_json::from_str(user_json).expect("user json");
+        let artist = parsed_user.into_artist_summary().expect("artist");
+        assert_eq!(
+            artist.avatar_url.as_deref(),
+            Some("https://i1.sndcdn.com/avatars-artist-t300x300.png")
+        );
+
+        let ext_json = r#"{
+            "id": 9902,
+            "title": "External Art",
+            "artwork_url": "https://cdn.example.com/cover-large.jpg",
+            "tracks": []
+        }"#;
+        let parsed_ext: ApiPlaylist = serde_json::from_str(ext_json).expect("ext json");
+        let ext_summary = parsed_ext.into_playlist_summary().expect("ext summary");
+        assert_eq!(
+            ext_summary.artwork_url.as_deref(),
+            Some("https://cdn.example.com/cover-large.jpg")
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_system_urns_does_not_cache_empty_on_transient_error_and_retries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = if n == 0 {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_string()
+                    } else {
+                        let body = r#"{"collection":[{"urn":"soundcloud:selections:1","title":"Charts","items":{"collection":[{"urn":"soundcloud:system-playlists:charts-top:all-music:vn","title":"Top 50"}]}}]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let db = Db::open_in_memory().expect("in-memory db");
+        db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+            .expect("seed client_id");
+        let client = ScClient::new_with_api_base(db, format!("http://{addr}")).expect("client");
+        let cancel = CancellationToken::new();
+
+        // First call sees 500 -> returns empty and must NOT cache an empty Vec.
+        let first = client.discover_system_urns(&cancel).await;
+        assert!(first.is_empty());
+        assert!(client.discovered_system_urns.read().await.is_none());
+
+        // Second call retries and caches the discovered URN.
+        let second = client.discover_system_urns(&cancel).await;
+        assert_eq!(
+            second,
+            vec!["soundcloud:system-playlists:charts-top:all-music:vn".to_string()]
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // Third call hits the cache without another HTTP request.
+        let third = client.discover_system_urns(&cancel).await;
+        assert_eq!(third, second);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        srv.abort();
     }
 }

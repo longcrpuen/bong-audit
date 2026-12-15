@@ -67,12 +67,25 @@ pub struct ArtistSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaylistSummary {
     pub id: u64,
+    #[serde(default)]
+    pub system_urn: Option<String>,
     pub title: String,
     pub creator: String,
     pub artwork_url: Option<String>,
     pub permalink_url: String,
     pub track_count: u64,
     pub is_album: bool,
+}
+
+/// Maps a SoundCloud system-playlist URN string to a deterministic non-zero `u64`
+/// with bit 63 set so URN playlists never collide with numeric SoundCloud IDs.
+pub fn stable_urn_id(urn: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in urn.trim().as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash | (1_u64 << 63)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,4 +256,240 @@ pub struct HlsSegment {
     pub url: String,
     pub duration_secs: f64,
     pub start_secs: f64,
+}
+
+/// Paginated SoundCloud v2 collection page with an optional `next_href` cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PagedResult<T> {
+    pub items: Vec<T>,
+    pub next_href: Option<String>,
+}
+
+impl<T> Default for PagedResult<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            next_href: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ChartKind {
+    #[default]
+    Top,
+    Trending,
+}
+
+impl ChartKind {
+    pub fn as_api_str(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Trending => "trending",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Top => "Bảng xếp hạng",
+            Self::Trending => "Mới & Hot",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExploreGenre {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub api_genre: &'static str,
+    pub fallback_query: &'static str,
+}
+
+pub const EXPLORE_GENRES: &[ExploreGenre] = &[
+    ExploreGenre {
+        id: "all-music",
+        label: "Tất cả",
+        api_genre: "soundcloud:genres:all-music",
+        fallback_query: "top hits trending",
+    },
+    ExploreGenre {
+        id: "electronic",
+        label: "Electronic",
+        api_genre: "soundcloud:genres:electronic",
+        fallback_query: "electronic edm",
+    },
+    ExploreGenre {
+        id: "house",
+        label: "House",
+        api_genre: "soundcloud:genres:house",
+        fallback_query: "deep house melodic house",
+    },
+    ExploreGenre {
+        id: "hiphoprap",
+        label: "Hip-Hop & Rap",
+        api_genre: "soundcloud:genres:hiphoprap",
+        fallback_query: "hip hop rap",
+    },
+    ExploreGenre {
+        id: "pop",
+        label: "Pop",
+        api_genre: "soundcloud:genres:pop",
+        fallback_query: "pop hits",
+    },
+    ExploreGenre {
+        id: "indie",
+        label: "Indie",
+        api_genre: "soundcloud:genres:indie",
+        fallback_query: "indie alternative",
+    },
+    ExploreGenre {
+        id: "ambient",
+        label: "Lo-Fi / Ambient",
+        api_genre: "soundcloud:genres:ambient",
+        fallback_query: "lofi ambient chill",
+    },
+    ExploreGenre {
+        id: "folksingersongwriter",
+        label: "Acoustic / Folk",
+        api_genre: "soundcloud:genres:folksingersongwriter",
+        fallback_query: "acoustic folk ballad",
+    },
+    ExploreGenre {
+        id: "rbsoul",
+        label: "R&B & Soul",
+        api_genre: "soundcloud:genres:rbsoul",
+        fallback_query: "rnb soul",
+    },
+];
+
+impl ExploreGenre {
+    pub fn presets() -> &'static [ExploreGenre] {
+        EXPLORE_GENRES
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MixedSelection {
+    pub id: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub playlists: Vec<PlaylistSummary>,
+}
+
+/// Initial playlist payload before stub tracks (`Err(track_id)`) are batch-hydrated.
+#[derive(Debug, Clone)]
+pub struct PlaylistRawLoad {
+    pub summary: PlaylistSummary,
+    pub slots: Vec<Result<Track, u64>>,
+    pub missing_ids: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtistProfile {
+    pub summary: ArtistSummary,
+    pub bio: Option<String>,
+}
+
+const SMALL_SNDCDN_VARIANTS: &[&str] = &[
+    "-large",
+    "-t120x120",
+    "-small",
+    "-badge",
+    "-t50x50",
+    "-t67x67",
+    "-t200x200",
+    "-tiny",
+    "-mini",
+];
+
+fn split_sndcdn_artwork_parts(url: &str) -> Option<(&str, &str, &str, &str)> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.contains("default_avatar") {
+        return None;
+    }
+    let (scheme, after_scheme) = trimmed.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, right)| right);
+    let host = if host_port.starts_with('[') {
+        host_port
+    } else {
+        host_port.split_once(':').map_or(host_port, |(h, _)| h)
+    };
+    let is_sndcdn = host.eq_ignore_ascii_case("sndcdn.com")
+        || (host.len() > ".sndcdn.com".len()
+            && host.as_bytes()[host.len() - ".sndcdn.com".len()..]
+                .eq_ignore_ascii_case(b".sndcdn.com"));
+    if !is_sndcdn {
+        return None;
+    }
+
+    let rest = &after_scheme[auth_end..];
+    let q_idx = rest.find(['?', '#']).unwrap_or(rest.len());
+    let path = &rest[..q_idx];
+    let query_and_frag = &rest[q_idx..];
+    let slash_idx = path.rfind('/')?;
+    let filename = &path[slash_idx + 1..];
+    let dot_idx = filename.rfind('.')?;
+    let stem = &filename[..dot_idx];
+    let ext = &filename[dot_idx..];
+    if ext.len() <= 1 || !ext[1..].bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+
+    let prefix_len = scheme.len() + "://".len() + auth_end + slash_idx + 1;
+    let before_stem = &trimmed[..prefix_len];
+    Some((before_stem, stem, ext, query_and_frag))
+}
+
+/// Upgrades small SoundCloud CDN artwork/avatar variants (`-large.`, `-t50x50.`, `-badge.`,
+/// `-small.`, `-t120x120.`, etc.) to `-t300x300.` while preserving `-t500x500.`, default avatars,
+/// and non-`sndcdn.com` URLs untouched.
+pub fn normalize_soundcloud_artwork_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let Some((before_stem, stem, ext, suffix)) = split_sndcdn_artwork_parts(trimmed) else {
+        return trimmed.to_string();
+    };
+    for variant in SMALL_SNDCDN_VARIANTS {
+        if stem.len() >= variant.len()
+            && stem.as_bytes()[stem.len() - variant.len()..].eq_ignore_ascii_case(variant.as_bytes())
+        {
+            let base = &stem[..stem.len() - variant.len()];
+            return format!("{before_stem}{base}-t300x300{ext}{suffix}");
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Normalizes an optional SoundCloud artwork/avatar URL, dropping empty/whitespace-only entries.
+pub fn normalize_soundcloud_artwork_opt(raw: Option<String>) -> Option<String> {
+    raw.and_then(|url| {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(normalize_soundcloud_artwork_url(trimmed))
+        }
+    })
+}
+
+/// Returns the `-large` fallback URL when a `-t300x300` SoundCloud CDN URL returns HTTP 404.
+pub fn fallback_soundcloud_artwork_url(url: &str) -> Option<String> {
+    let (before_stem, stem, ext, suffix) = split_sndcdn_artwork_parts(url)?;
+    const TARGET: &str = "-t300x300";
+    if stem.len() >= TARGET.len()
+        && stem.as_bytes()[stem.len() - TARGET.len()..].eq_ignore_ascii_case(TARGET.as_bytes())
+    {
+        let base = &stem[..stem.len() - TARGET.len()];
+        Some(format!("{before_stem}{base}-large{ext}{suffix}"))
+    } else {
+        None
+    }
 }

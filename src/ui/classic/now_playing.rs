@@ -1542,7 +1542,7 @@ fn render_now_playing_compact_header(
         theme.on_surface,
     );
 
-    if let Some(tr) = track_opt {
+    if let Some(tr) = track_opt.filter(|t| !t.artist.trim().is_empty()) {
         let mut artist_job = egui::text::LayoutJob::simple_singleline(
             tr.artist.clone(),
             theme.body_font(12.5),
@@ -1577,6 +1577,13 @@ fn render_now_playing_compact_header(
                 unorm_white(0.68)
             },
         );
+        if hovered {
+            let ul_y = (artist_rect.bottom() - 1.0).min(artist_rect.center().y + 7.5);
+            ui.painter().line_segment(
+                [pos2(artist_rect.left(), ul_y), pos2(artist_rect.right(), ul_y)],
+                Stroke::new(1.0_f32, unorm_white(0.75)),
+            );
+        }
         if artist_resp.clicked() {
             actions.open_artist_by_name = Some((tr.artist.clone(), tr.permalink_url.clone()));
             *close_requested = true;
@@ -1757,7 +1764,7 @@ fn render_now_playing_stage(
             offset: [0, 10],
             blur: 28,
             spread: 0,
-            color: Color32::from_black_alpha(if theme.is_light { 54 } else { 110 }),
+            color: unorm_black(if theme.is_light { 54.0 / 255.0 } else { 110.0 / 255.0 }),
         }
         .as_shape(art_rect, art_rounding),
     );
@@ -2004,48 +2011,50 @@ fn render_now_playing_title_and_artist(
     ui.painter()
         .galley(pos2(title_x, block_rect.top()), title_galley, theme.on_surface);
 
-    let artist_w = artist_galley.size().x.min(max_text_w).max(1.0);
-    let artist_left = if center {
-        block_rect.center().x - artist_w * 0.5
-    } else {
-        block_rect.left()
-    };
-    let artist_rect = Rect::from_min_size(
-        pos2(artist_left, block_rect.top() + artist_offset_y),
-        vec2(artist_w, artist_h),
-    );
-    let artist_resp = ui.interact(
-        artist_rect,
-        ui.make_persistent_id(("np_stage_artist", artist)),
-        Sense::click(),
-    );
-    let artist_hovered = artist_resp.hovered();
-    if artist_hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let artist_fg = if artist_hovered {
-        theme.on_surface
-    } else {
-        artist_base
-    };
-    ui.painter().galley(
-        pos2(
-            artist_rect.left(),
-            artist_rect.center().y - artist_galley.size().y * 0.5,
-        ),
-        artist_galley,
-        artist_fg,
-    );
-    if artist_hovered {
-        let ul_y = (artist_rect.bottom() - 1.0).min(artist_rect.center().y + 8.5);
-        ui.painter().line_segment(
-            [pos2(artist_rect.left(), ul_y), pos2(artist_rect.right(), ul_y)],
-            Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.75)),
+    if !artist.trim().is_empty() {
+        let artist_w = artist_galley.size().x.min(max_text_w).max(1.0);
+        let artist_left = if center {
+            block_rect.center().x - artist_w * 0.5
+        } else {
+            block_rect.left()
+        };
+        let artist_rect = Rect::from_min_size(
+            pos2(artist_left, block_rect.top() + artist_offset_y),
+            vec2(artist_w, artist_h),
         );
-    }
-    if artist_resp.clicked() {
-        actions.open_artist_by_name = Some((artist.to_owned(), permalink_url.to_owned()));
-        *close_requested = true;
+        let artist_resp = ui.interact(
+            artist_rect,
+            ui.make_persistent_id(("np_stage_artist", artist)),
+            Sense::click(),
+        );
+        let artist_hovered = artist_resp.hovered();
+        if artist_hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let artist_fg = if artist_hovered {
+            theme.on_surface
+        } else {
+            artist_base
+        };
+        ui.painter().galley(
+            pos2(
+                artist_rect.left(),
+                artist_rect.center().y - artist_galley.size().y * 0.5,
+            ),
+            artist_galley,
+            artist_fg,
+        );
+        if artist_hovered {
+            let ul_y = (artist_rect.bottom() - 1.0).min(artist_rect.center().y + 8.5);
+            ui.painter().line_segment(
+                [pos2(artist_rect.left(), ul_y), pos2(artist_rect.right(), ul_y)],
+                Stroke::new(1.0_f32, theme.on_surface.gamma_multiply(0.75)),
+            );
+        }
+        if artist_resp.clicked() {
+            actions.open_artist_by_name = Some((artist.to_owned(), permalink_url.to_owned()));
+            *close_requested = true;
+        }
     }
 }
 
@@ -2294,6 +2303,10 @@ fn render_np_track_list_rows(
                 liked_ids.contains(&track.id),
                 false,
             );
+            if outcome.artist_clicked {
+                actions.open_artist_by_name =
+                    Some((track.artist.clone(), track.permalink_url.clone()));
+            }
             if outcome.like_clicked {
                 actions.toggle_like = Some(track.clone());
             }

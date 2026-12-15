@@ -725,7 +725,15 @@ impl<'a> SmoothShelf<'a> {
             state.velocity_x = 0.0;
             state.coasting = false;
         }
-        state.last_rect = Some(out.inner_rect);
+        // `egui 0.31` returns pre-content `prepared.inner_rect` from `ScrollArea::show`, whose
+        // height is clamped to `ui.available_height()` (0.0 for shelves below an outer vertical
+        // `ScrollArea`'s initial viewport fold, and over-tall for top shelves). Use `content_size.y`
+        // to match `Prepared::end` for horizontal `auto_shrink([false, true])`.
+        let shelf_rect = Rect::from_min_size(
+            out.inner_rect.min,
+            vec2(out.inner_rect.width(), out.content_size.y.max(0.0)),
+        );
+        state.last_rect = Some(shelf_rect);
         state.scroll_id = Some(out.id);
         let now_overflowing = state.is_overflowing();
 

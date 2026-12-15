@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use bong::audio::{AudioState, ProcessMemoryMb};
-use bong::models::{PlayHistoryEntry, Track};
+use bong::models::{ChartKind, PlayHistoryEntry, Track};
 use egui::{Color32, Id};
 
 use crate::cache;
@@ -36,7 +36,8 @@ use crate::ui::classic::now_playing::{
 use crate::ui::classic::pages::{
     artist::render_artist_view_with_drag, explore::render_explore_view_with_drag,
     home::render_home_view_with_drag, library::render_library_view_with_drag,
-    search::render_search_view_with_drag, settings::render_settings_view_with_storage,
+    playlist::render_playlist_view_with_drag, search::render_search_view_with_drag,
+    settings::render_settings_view_with_storage,
 };
 use crate::ui::classic::player_bar::{
     DISC_ANGLE_KEY, DISC_SLIDE_ANIM_KEY, compute_floating_bar_rect, render_player_bar_ex,
@@ -52,9 +53,10 @@ use crate::ui::fonts::install_fonts;
 use crate::ui::row_drag::{self, RowDrag};
 use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{
-    ArtistPageState, DetailKindKey, ExploreState, LibrarySubTab, MascotSlots, NavDestination,
-    PlayerBarActions, SearchBarAction, SearchBarState, SearchDetailView, SearchState,
-    SeekLatchState, SettingsTab, ToastState, ToastUndoAction, ViewKey, ViewsActions, WindowActions,
+    ArtistPageState, ArtistSubTab, DetailKindKey, ExploreState, HomeFeedState, LibrarySubTab,
+    MascotSlots, NavDestination, PlayerBarActions, PlaylistPageState, SearchBarAction,
+    SearchBarState, SearchState, SearchTab, SeekLatchState, SettingsTab, ToastState,
+    ToastUndoAction, ViewKey, ViewsActions, WindowActions,
 };
 use crate::ui::volume_wheel::VolumeWheel;
 use crate::ui::wallpaper::WallpaperBackdrop;
@@ -68,14 +70,14 @@ pub struct ClassicFrameInput<'a> {
     pub liked_ids: &'a HashSet<u64>,
     pub liked_tracks: &'a [Track],
     pub history: &'a [PlayHistoryEntry],
-    pub home_recommendations: &'a [Track],
-    pub home_recs_loading: bool,
+    pub home_feed: &'a HomeFeedState,
     pub np_related_tracks: &'a [Track],
     pub np_artist_tracks: &'a [Track],
     pub np_related_loading: bool,
     pub explore_state: &'a ExploreState,
     pub search_state: &'a SearchState,
     pub artist_page: Option<&'a ArtistPageState>,
+    pub playlist_page: Option<&'a PlaylistPageState>,
     pub is_searching: bool,
     pub status_msg: &'a str,
     pub error_msg: Option<&'a str>,
@@ -165,6 +167,7 @@ impl ClassicShell {
         let applied_zoom = appearance.ui_zoom;
         let now = Instant::now();
         let explore_vibe = bong::models::EXPLORE_VIBES[0].id;
+        let explore_genre = bong::models::EXPLORE_GENRES[0].id;
 
         Self {
             theme,
@@ -188,7 +191,11 @@ impl ClassicShell {
                 nav: NavDestination::Home,
                 library_subtab: LibrarySubTab::History,
                 settings_tab: SettingsTab::default(),
+                explore_kind: ChartKind::Top,
+                explore_genre,
                 explore_vibe,
+                search_tab: SearchTab::All,
+                artist_tab: ArtistSubTab::TopTracks,
                 detail: DetailKindKey::None,
                 search_gen: 0,
             },
@@ -223,18 +230,16 @@ impl ClassicShell {
         explore_state: &ExploreState,
         search_state: &SearchState,
         artist_page: Option<&ArtistPageState>,
+        playlist_page: Option<&PlaylistPageState>,
     ) -> ViewKey {
-        let detail = if self.nav == NavDestination::Artist {
+        let detail = if let Some(pl) = playlist_page {
+            DetailKindKey::Playlist(pl.playlist.id)
+        } else if self.nav == NavDestination::Artist {
             artist_page.map_or(DetailKindKey::None, |p| DetailKindKey::Artist(p.artist.id))
         } else {
-            match &search_state.detail {
-                None => DetailKindKey::None,
-                Some(SearchDetailView::Playlist { playlist, .. }) => {
-                    DetailKindKey::Playlist(playlist.id)
-                }
-            }
+            DetailKindKey::None
         };
-        let search_gen = if self.nav == NavDestination::Search {
+        let search_gen = if self.nav == NavDestination::Search && playlist_page.is_none() {
             search_state.request_gen
         } else {
             0
@@ -243,7 +248,11 @@ impl ClassicShell {
             nav: self.nav,
             library_subtab: self.library_subtab,
             settings_tab: self.settings_tab,
+            explore_kind: explore_state.kind,
+            explore_genre: explore_state.selected_genre_id,
             explore_vibe: explore_state.selected_vibe_id,
+            search_tab: search_state.active_tab,
+            artist_tab: artist_page.map_or(ArtistSubTab::TopTracks, |p| p.active_tab),
             detail,
             search_gen,
         }
@@ -315,8 +324,13 @@ impl ClassicShell {
         self.shelf_scroll_active
     }
 
+    /// Returns `true` while a backdrop color/cover crossfade or Now Playing accent transition is active.
+    pub fn is_backdrop_animating(&self) -> bool {
+        self.backdrop_animating
+    }
+
     /// Animations that only update the `Kawarp` backdrop / vinyl spin / buffering indicator
-    /// and are capped strictly at 30 FPS (`33ms`).
+    /// (paced at `PaceMode::Shader` ~28 ms / 36 FPS on 144 Hz when focused, 4 FPS unfocused, 0 FPS paused).
     pub fn is_shader_only_animating(&self) -> bool {
         self.backdrop_animating || self.bg_drift_active || self.disc_spin_active
     }
@@ -602,8 +616,12 @@ impl ClassicShell {
                 out.nav_switched = Some(dest);
             }
 
-            let cur_view_key =
-                self.current_view_key(input.explore_state, input.search_state, input.artist_page);
+            let cur_view_key = self.current_view_key(
+                input.explore_state,
+                input.search_state,
+                input.artist_page,
+                input.playlist_page,
+            );
             if cur_view_key != self.last_view_key {
                 self.last_view_key = cur_view_key;
                 self.pending_scroll_reset = true;
@@ -632,111 +650,124 @@ impl ClassicShell {
                     // Gate source-page `row_drag` grips behind Queue Drawer visibility so normal
                     // 144 FPS browsing/scrolling registers zero extra `Sense::DRAG` hit targets.
                     let page_row_drag = side_queue_open.then_some(&mut *input.row_drag);
-                    let (actions, page_scrolled, scroll_id) = match self.nav {
-                        NavDestination::Home => render_home_view_with_drag(
-                            ui,
-                            &self.theme,
-                            input.state,
-                            input.liked_ids,
-                            input.history,
-                            false,
-                            input.home_recommendations,
-                            input.home_recs_loading,
-                            reset_scroll,
-                            input.artwork,
-                            page_row_drag,
-                            side_queue_open,
-                        ),
-                        NavDestination::Explore => render_explore_view_with_drag(
-                            ui,
-                            &self.theme,
-                            input.state,
-                            input.explore_state,
-                            input.liked_ids,
-                            reset_scroll,
-                            input.artwork,
-                            page_row_drag,
-                            side_queue_open,
-                        ),
-                        NavDestination::Search => render_search_view_with_drag(
-                            ui,
-                            &self.theme,
-                            input.state,
-                            input.search_state,
-                            input.is_searching,
-                            input.liked_ids,
-                            input.artwork,
-                            input.status_msg,
-                            input.error_msg,
-                            input.has_dismissable_error,
-                            reset_scroll,
-                            page_row_drag,
-                        ),
-                        NavDestination::Library => render_library_view_with_drag(
-                            ui,
-                            &self.theme,
-                            input.state,
-                            self.library_subtab,
-                            input.liked_tracks,
-                            input.liked_ids,
-                            input.history,
-                            reset_scroll,
-                            input.artwork,
-                            page_row_drag,
-                            side_queue_open,
-                        ),
-                        NavDestination::Settings => {
-                            let (actions, scrolled, sid, changed) =
-                                render_settings_view_with_storage(
-                                    ui,
-                                    &self.theme,
-                                    input.state,
-                                    &mut self.appearance,
-                                    &mut self.settings_tab,
-                                    input.ram,
-                                    input.gpu_adapter_name,
-                                    reset_scroll,
-                                    Some((
-                                        input.cache_storage,
-                                        input.data_dir,
-                                        &mut self.cache_status,
-                                    )),
-                                );
-                            if changed {
-                                appearance_changed = true;
-                            }
-                            (actions, scrolled, sid)
-                        }
-                        NavDestination::Artist => {
-                            if let Some(artist_page) = input.artist_page {
-                                render_artist_view_with_drag(
-                                    ui,
-                                    &self.theme,
-                                    input.state,
-                                    artist_page,
-                                    input.liked_ids,
-                                    reset_scroll,
-                                    input.artwork,
-                                    page_row_drag,
-                                )
-                            } else {
-                                render_home_view_with_drag(
+                    let (actions, page_scrolled, scroll_id) =
+                        if let Some(playlist_page) = input.playlist_page {
+                            render_playlist_view_with_drag(
+                                ui,
+                                &self.theme,
+                                input.state,
+                                playlist_page,
+                                input.liked_ids,
+                                reset_scroll,
+                                input.artwork,
+                                page_row_drag,
+                            )
+                        } else {
+                            match self.nav {
+                                NavDestination::Home => render_home_view_with_drag(
                                     ui,
                                     &self.theme,
                                     input.state,
                                     input.liked_ids,
                                     input.history,
                                     false,
-                                    input.home_recommendations,
-                                    input.home_recs_loading,
+                                    input.home_feed,
                                     reset_scroll,
                                     input.artwork,
                                     page_row_drag,
                                     side_queue_open,
-                                )
+                                ),
+                                NavDestination::Explore => render_explore_view_with_drag(
+                                    ui,
+                                    &self.theme,
+                                    input.state,
+                                    input.explore_state,
+                                    input.liked_ids,
+                                    reset_scroll,
+                                    input.artwork,
+                                    page_row_drag,
+                                    side_queue_open,
+                                ),
+                                NavDestination::Search => render_search_view_with_drag(
+                                    ui,
+                                    &self.theme,
+                                    input.state,
+                                    input.search_state,
+                                    input.is_searching,
+                                    input.liked_ids,
+                                    input.artwork,
+                                    input.status_msg,
+                                    input.error_msg,
+                                    input.has_dismissable_error,
+                                    reset_scroll,
+                                    page_row_drag,
+                                    side_queue_open,
+                                ),
+                                NavDestination::Library => render_library_view_with_drag(
+                                    ui,
+                                    &self.theme,
+                                    input.state,
+                                    self.library_subtab,
+                                    input.liked_tracks,
+                                    input.liked_ids,
+                                    input.history,
+                                    reset_scroll,
+                                    input.artwork,
+                                    page_row_drag,
+                                    side_queue_open,
+                                ),
+                                NavDestination::Settings => {
+                                    let (actions, scrolled, sid, changed) =
+                                        render_settings_view_with_storage(
+                                            ui,
+                                            &self.theme,
+                                            input.state,
+                                            &mut self.appearance,
+                                            &mut self.settings_tab,
+                                            input.ram,
+                                            input.gpu_adapter_name,
+                                            reset_scroll,
+                                            Some((
+                                                input.cache_storage,
+                                                input.data_dir,
+                                                &mut self.cache_status,
+                                            )),
+                                        );
+                                    if changed {
+                                        appearance_changed = true;
+                                    }
+                                    (actions, scrolled, sid)
+                                }
+                                NavDestination::Artist => {
+                                    if let Some(artist_page) = input.artist_page {
+                                        render_artist_view_with_drag(
+                                            ui,
+                                            &self.theme,
+                                            input.state,
+                                            artist_page,
+                                            input.liked_ids,
+                                            reset_scroll,
+                                            input.artwork,
+                                            page_row_drag,
+                                        )
+                                    } else {
+                                        render_home_view_with_drag(
+                                            ui,
+                                            &self.theme,
+                                            input.state,
+                                            input.liked_ids,
+                                            input.history,
+                                            false,
+                                            input.home_feed,
+                                            reset_scroll,
+                                            input.artwork,
+                                            page_row_drag,
+                                            side_queue_open,
+                                        )
+                                    }
+                                }
                             }
-                        }
-                    };
+                        };
 
                     paint_page_top_fade(ui.painter(), panel_rect, &self.theme, page_scrolled);
                     (actions, page_scrolled, scroll_id)
@@ -875,6 +906,31 @@ fn merge_views_actions(a: ViewsActions, b: ViewsActions, c: ViewsActions) -> Vie
             .select_explore_vibe
             .or(b.select_explore_vibe)
             .or(a.select_explore_vibe),
+        select_explore_kind: c
+            .select_explore_kind
+            .or(b.select_explore_kind)
+            .or(a.select_explore_kind),
+        select_explore_genre: c
+            .select_explore_genre
+            .or(b.select_explore_genre)
+            .or(a.select_explore_genre),
+        load_more_explore: a.load_more_explore || b.load_more_explore || c.load_more_explore,
+        select_search_tab: c
+            .select_search_tab
+            .or(b.select_search_tab)
+            .or(a.select_search_tab),
+        load_more_search: c
+            .load_more_search
+            .or(b.load_more_search)
+            .or(a.load_more_search),
+        select_artist_tab: c
+            .select_artist_tab
+            .or(b.select_artist_tab)
+            .or(a.select_artist_tab),
+        load_more_artist_tab: c
+            .load_more_artist_tab
+            .or(b.load_more_artist_tab)
+            .or(a.load_more_artist_tab),
         clear_error: a.clear_error || b.clear_error || c.clear_error,
         set_crossfade_ms: c
             .set_crossfade_ms
@@ -907,8 +963,10 @@ fn merge_views_actions(a: ViewsActions, b: ViewsActions, c: ViewsActions) -> Vie
             .open_playlist_detail
             .or(b.open_playlist_detail)
             .or(a.open_playlist_detail),
+        close_playlist_page: a.close_playlist_page || b.close_playlist_page || c.close_playlist_page,
         close_search_detail: a.close_search_detail || b.close_search_detail || c.close_search_detail,
         close_artist_page: a.close_artist_page || b.close_artist_page || c.close_artist_page,
+        enqueue_all: c.enqueue_all.or(b.enqueue_all).or(a.enqueue_all),
         reload_page: a.reload_page || b.reload_page || c.reload_page,
         toggle_pause: a.toggle_pause || b.toggle_pause || c.toggle_pause,
         prev: a.prev || b.prev || c.prev,
