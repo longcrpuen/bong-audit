@@ -660,6 +660,12 @@ struct EngineInner {
     instant_pause: Arc<AtomicBool>,
     dsp: Arc<DspParams>,
     monitor_cancel: CancellationToken,
+    monitor_wake: Arc<Notify>,
+    window_hidden: AtomicBool,
+    #[cfg(test)]
+    monitor_ticks: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    monitor_parked: Arc<AtomicBool>,
     host_tx: Mutex<Option<mpsc::Sender<AudioHostCmd>>>,
     ui_wakeup: Arc<Mutex<Option<UiWakeupCallback>>>,
 }
@@ -667,6 +673,10 @@ struct EngineInner {
 impl EngineInner {
     fn current_sample_rate(&self) -> u32 {
         self.sample_rate.load(Ordering::Acquire).max(1)
+    }
+
+    fn wake_monitor(&self) {
+        self.monitor_wake.notify_one();
     }
 }
 
@@ -915,6 +925,12 @@ impl AudioEngine {
             instant_pause: instant_pause_atomic,
             dsp,
             monitor_cancel: CancellationToken::new(),
+            monitor_wake: Arc::new(Notify::new()),
+            window_hidden: AtomicBool::new(false),
+            #[cfg(test)]
+            monitor_ticks: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(test)]
+            monitor_parked: Arc::new(AtomicBool::new(false)),
             host_tx: Mutex::new(host_tx),
             ui_wakeup,
         });
@@ -959,7 +975,12 @@ impl AudioEngine {
             }
         });
 
-        spawn_monitor_loop(Arc::downgrade(&inner), inner.monitor_cancel.clone(), &rt);
+        spawn_monitor_loop(
+            Arc::downgrade(&inner),
+            inner.monitor_cancel.clone(),
+            Arc::clone(&inner.monitor_wake),
+            &rt,
+        );
         let mem = read_process_memory_mb();
         info!(
             "AudioEngine initialized (sample_rate={} Hz): PrivateWS={:.1} MB, WS={:.1} MB, Commit={:.1} MB",
@@ -980,6 +1001,25 @@ impl AudioEngine {
     pub fn clear_ui_wakeup(&self) {
         if let Ok(mut guard) = self.inner.ui_wakeup.lock() {
             *guard = None;
+        }
+    }
+
+    /// Tracks whether the main window is hidden/minimized and drops Deck B (`prefetched_next`)
+    /// when paused + hidden while strictly preserving Deck A's `active_session`.
+    pub fn set_window_hidden(&self, hidden: bool) {
+        self.inner.window_hidden.store(hidden, Ordering::Release);
+        if hidden {
+            self.drop_prefetch_if_paused();
+        }
+    }
+
+    /// Drops any armed/arming Deck B prefetch while playback is paused, preserving Deck A's
+    /// `active_session` and `active_load` for instant resume.
+    pub fn drop_prefetch_if_paused(&self) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            if st.desired_paused && st.prefetched_next.is_some() {
+                st.cancel_prefetch();
+            }
         }
     }
 
@@ -1344,6 +1384,7 @@ impl AudioEngine {
             next_q.push(track);
             st.snapshot.queue = Arc::from(next_q);
         }
+        self.inner.wake_monitor();
         maybe_schedule_prefetch(&self.inner);
     }
 
@@ -1384,6 +1425,7 @@ impl AudioEngine {
             true
         };
         if updated {
+            self.inner.wake_monitor();
             if next_changed {
                 maybe_schedule_prefetch(&self.inner);
             }
@@ -1424,6 +1466,7 @@ impl AudioEngine {
             changed
         };
         if next_changed {
+            self.inner.wake_monitor();
             maybe_schedule_prefetch(&self.inner);
         }
         notify_ui(&self.inner);
@@ -1467,6 +1510,7 @@ impl AudioEngine {
             }
             st.cancel_prefetch();
         }
+        self.inner.wake_monitor();
         maybe_schedule_prefetch(&self.inner);
     }
 
@@ -1614,12 +1658,17 @@ impl AudioEngine {
                         .store(false, Ordering::Release);
                     send_host_cmd(&self.inner.host_tx, AudioHostCmd::EnsureStream);
                 } else {
+                    if self.inner.window_hidden.load(Ordering::Acquire) {
+                        st.cancel_prefetch();
+                    }
                     send_host_cmd(&self.inner.host_tx, AudioHostCmd::SetPlaybackActive(false));
                 }
                 send_mixer_cmd(&self.inner.cmd_tx, MixerCmd::SetPaused(new_paused));
                 ToggleAction::None
             }
         };
+
+        self.inner.wake_monitor();
 
         match action {
             ToggleAction::None => {}
@@ -1706,11 +1755,16 @@ impl AudioEngine {
                 st.desired_paused = true;
                 st.snapshot.is_playing = false;
                 st.host_active_reported = false;
+                if self.inner.window_hidden.load(Ordering::Acquire) {
+                    st.cancel_prefetch();
+                }
                 send_host_cmd(&self.inner.host_tx, AudioHostCmd::SetPlaybackActive(false));
                 send_mixer_cmd(&self.inner.cmd_tx, MixerCmd::SetPaused(true));
                 PauseAction::None
             }
         };
+
+        self.inner.wake_monitor();
 
         match action {
             PauseAction::None => {}
@@ -1781,6 +1835,7 @@ impl AudioEngine {
             }
         }
         let _ = self.inner.db_tx.send(DbWriteCmd::SetRepeatMode(mode));
+        self.inner.wake_monitor();
         maybe_schedule_prefetch(&self.inner);
         notify_ui(&self.inner);
     }
@@ -1832,6 +1887,7 @@ impl AudioEngine {
             }
         }
         let _ = self.inner.db_tx.send(DbWriteCmd::SetShuffleEnabled(enabled));
+        self.inner.wake_monitor();
         maybe_schedule_prefetch(&self.inner);
         notify_ui(&self.inner);
     }
@@ -1868,6 +1924,7 @@ impl AudioEngine {
             .send(DbWriteCmd::SetAutoRadioEnabled(enabled));
         notify_ui(&self.inner);
         if enabled {
+            self.inner.wake_monitor();
             maybe_schedule_prefetch(&self.inner);
         }
     }
@@ -2030,6 +2087,8 @@ impl AudioEngine {
 
             (new_gen, cancel, is_rapid_skip)
         };
+
+        self.inner.wake_monitor();
 
         if new_gen == 5 {
             self.inner.rt.spawn_blocking(|| {
@@ -2287,6 +2346,7 @@ impl AudioEngine {
         }
 
         notify_ui(&self.inner);
+        self.inner.wake_monitor();
 
         if record_history {
             record_play_async(&self.inner, track);
@@ -2505,9 +2565,38 @@ fn sync_state_from_telemetry(
     (mem_checkpoint, tel)
 }
 
+fn should_park_monitor(inner: &EngineInner) -> bool {
+    if inner.host_paused_request.load(Ordering::Acquire) {
+        return false;
+    }
+    if inner
+        .audio_thread_error
+        .lock()
+        .is_ok_and(|g| g.is_some())
+    {
+        return false;
+    }
+    let Ok(st) = inner.state.lock() else {
+        return true;
+    };
+    if st.pending_load.is_some() || st.snapshot.is_buffering {
+        return false;
+    }
+    if st.desired_paused {
+        return true;
+    }
+    let tel = inner.telemetry.snapshot();
+    let has_playback = st.snapshot.is_playing
+        || st.active_load.is_some()
+        || tel.active_voice_count > 0
+        || tel.has_pending_crossfade;
+    !has_playback
+}
+
 fn spawn_monitor_loop(
     inner: Weak<EngineInner>,
     cancel: CancellationToken,
+    wake: Arc<Notify>,
     rt: &tokio::runtime::Handle,
 ) {
     rt.spawn(async move {
@@ -2515,13 +2604,37 @@ fn spawn_monitor_loop(
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = interval.tick() => {}
+            let Some(strong) = inner.upgrade() else {
+                break;
+            };
+            if should_park_monitor(&strong) {
+                #[cfg(test)]
+                strong.monitor_parked.store(true, Ordering::Release);
+                drop(strong);
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = wake.notified() => {}
+                }
+                #[cfg(test)]
+                if let Some(s) = inner.upgrade() {
+                    s.monitor_parked.store(false, Ordering::Release);
+                }
+                interval.reset();
+            } else {
+                drop(strong);
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = wake.notified() => {
+                        interval.reset();
+                    }
+                    _ = interval.tick() => {}
+                }
             }
             let Some(strong) = inner.upgrade() else {
                 break;
             };
+            #[cfg(test)]
+            strong.monitor_ticks.fetch_add(1, Ordering::AcqRel);
             monitor_tick(&strong);
         }
     });
@@ -2749,7 +2862,7 @@ fn maybe_schedule_prefetch(inner: &Arc<EngineInner>) {
         let Ok(mut st) = inner.state.lock() else {
             return;
         };
-        if st.active_load.is_none() || st.pending_load.is_some() {
+        if st.active_load.is_none() || st.pending_load.is_some() || st.desired_paused {
             return;
         }
         let next_entry = resolve_next_queue_index(
@@ -3137,6 +3250,7 @@ fn try_trigger_prefetched_transition(
     }
 
     notify_ui(inner);
+    inner.wake_monitor();
     record_play_async(inner, handoff.track);
     maybe_schedule_prefetch(inner);
     true
@@ -3189,11 +3303,7 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
             TickAction::None { notify: false }
         } else if st.desired_paused {
             st.outro_silence_started_at = None;
-            if st.active_load.is_some() && st.prefetched_next.is_none() {
-                TickAction::EnsurePrefetch
-            } else {
-                TickAction::None { notify: false }
-            }
+            TickAction::None { notify: false }
         } else {
             let active_voices = tel.active_voice_count;
             let tel_gen = tel.active_generation;
@@ -7642,6 +7752,120 @@ mod tests {
                 weak.upgrade().is_none(),
                 "EngineInner must not be kept alive by spawn_monitor_loop cycle"
             );
+        });
+    }
+
+    #[test]
+    fn spawn_monitor_loop_parks_when_idle_or_paused_wakes_on_command_and_drops_prefetch_when_paused_hidden() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+        rt.block_on(async {
+            let db = Db::open_in_memory().expect("in-memory db");
+            let sc = ScClient::new(db.clone()).expect("sc client");
+            let engine = AudioEngine::new_headless_for_test(
+                sc,
+                db,
+                tokio::runtime::Handle::current(),
+                48_000,
+            );
+
+            // 1. Idle engine parks immediately with zero 20 Hz polling ticks.
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            assert!(
+                engine.inner.monitor_parked.load(Ordering::Acquire),
+                "idle monitor loop must park on Notify instead of polling at 20 Hz"
+            );
+            assert_eq!(
+                engine.inner.monitor_ticks.load(Ordering::Acquire),
+                0,
+                "idle monitor loop must not burn ticks while parked"
+            );
+
+            // 2. Active playback wakes the monitor immediately and ticks at 50 ms.
+            let t1 = Track {
+                id: 901,
+                title: "Deck A".into(),
+                artist: "Artist".into(),
+                duration_ms: 180_000,
+                artwork_url: None,
+                permalink_url: "https://soundcloud.com/a/1".into(),
+                waveform_url: None,
+                transcodings: Vec::new(),
+            };
+            let t2 = Track {
+                id: 902,
+                title: "Deck B".into(),
+                artist: "Artist".into(),
+                duration_ms: 180_000,
+                artwork_url: None,
+                permalink_url: "https://soundcloud.com/a/2".into(),
+                waveform_url: None,
+                transcodings: Vec::new(),
+            };
+            {
+                let mut st = engine.inner.state.lock().expect("state lock");
+                st.snapshot.active_track = Some(t1.clone());
+                st.snapshot.duration_ms = t1.duration_ms;
+                st.snapshot.generation_id = 1;
+                st.snapshot.queue = Arc::from([t1.clone(), t2.clone()]);
+                st.snapshot.queue_index = Some(0);
+                st.snapshot.is_playing = true;
+                st.desired_paused = false;
+                st.active_load = Some(ActiveMixerLoad {
+                    generation_id: 1,
+                    cancel: CancellationToken::new(),
+                    has_audio: Arc::new(AtomicBool::new(true)),
+                    error: Arc::new(Mutex::new(None)),
+                    committed_at: Instant::now(),
+                });
+                st.prefetched_next = Some(Arc::new(Mutex::new(PrefetchedDeck {
+                    track: t2.clone(),
+                    queue_index: 1,
+                    cancel: CancellationToken::new(),
+                    stage: PrefetchStage::Arming {
+                        ready_notify: Arc::new(Notify::new()),
+                    },
+                })));
+            }
+            engine.inner.wake_monitor();
+            tokio::time::sleep(Duration::from_millis(140)).await;
+            let active_ticks = engine.inner.monitor_ticks.load(Ordering::Acquire);
+            assert!(
+                active_ticks >= 2,
+                "active playback must wake monitor and tick periodically (got {active_ticks})"
+            );
+
+            // 3. Pausing parks the monitor again and does not schedule Deck B prefetch;
+            // hiding while paused drops `prefetched_next` immediately.
+            engine.set_paused(true);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let ticks_after_pause = engine.inner.monitor_ticks.load(Ordering::Acquire);
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            assert!(
+                engine.inner.monitor_parked.load(Ordering::Acquire),
+                "paused monitor loop must park on Notify"
+            );
+            assert_eq!(
+                engine.inner.monitor_ticks.load(Ordering::Acquire),
+                ticks_after_pause,
+                "paused monitor loop must not keep polling at 20 Hz"
+            );
+
+            engine.set_window_hidden(true);
+            {
+                let st = engine.inner.state.lock().expect("state lock");
+                assert!(
+                    st.prefetched_next.is_none(),
+                    "paused + hidden must drop prefetched_next (Deck B)"
+                );
+                assert!(
+                    st.active_load.is_some(),
+                    "paused + hidden must preserve Deck A active_load"
+                );
+            }
         });
     }
 }

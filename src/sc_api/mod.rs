@@ -27,7 +27,7 @@ pub const AUTO_VIBE_MAX_BACKFILL_HOPS: usize = 2;
 pub const LONG_SET_THRESHOLD_MS: u64 = 15 * 60 * 1_000;
 pub const HYDRATE_BATCH_SIZE: usize = 50;
 const MAX_HYDRATE_CONCURRENCY: usize = 3;
-const TRACK_VIBE_CACHE_CAP: usize = 2048;
+const TRACK_VIBE_CACHE_CAP: usize = 256;
 
 const STYLE_VIETMIX: u32 = 1 << 0;
 const STYLE_VINAHOUSE: u32 = 1 << 1;

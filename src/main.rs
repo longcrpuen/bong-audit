@@ -558,7 +558,14 @@ impl BongShellApp {
             .store(self.vis_gate.is_hidden, Ordering::Release);
         rt.app
             .set_window_visibility(!combined_occluded && visible, minimized || zero_sized);
-        self.ws_trimmer.update(self.vis_gate.is_hidden, now);
+        let is_hidden = self.vis_gate.is_hidden;
+        self.ws_trimmer.update_with(is_hidden, now, || {
+            #[cfg(windows)]
+            if let Some(ref mut renderer) = rt.renderer {
+                renderer.flush_and_trim();
+            }
+            trim::working_set();
+        });
         Some(transition)
     }
 
@@ -570,9 +577,12 @@ impl BongShellApp {
         self.pacer.pending_input_frame = false;
         self.pacer.input_driven_frame = false;
         if let Some(ref mut rt) = self.runtime {
+            rt.app.audio_engine().set_window_hidden(true);
             let should_trim = force_trim || !self.trimmed_for_idle;
             if should_trim {
                 rt.app.evict_non_pinned_artwork();
+                ui::classic::vector::release_icon_atlas(&rt.egui_ctx);
+                rt.app.trim_for_minimize();
                 let delta = rt.egui_ctx.tex_manager().write().take_delta();
                 #[cfg(windows)]
                 if !delta.is_empty() {
@@ -638,6 +648,7 @@ impl BongShellApp {
         #[cfg(windows)]
         let mut device_lost = false;
         if let Some(ref mut rt) = self.runtime {
+            rt.app.audio_engine().set_window_hidden(false);
             let target_size = self.pending_resize.take().or_else(|| {
                 let s = rt.window.inner_size();
                 (s.width > 0 && s.height > 0).then_some((s.width, s.height))
@@ -807,11 +818,13 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         let egui_ctx = egui::Context::default();
         let in_egui_run = Arc::new(AtomicBool::new(false));
         let in_egui_run_cb = Arc::clone(&in_egui_run);
+        let hidden_cb = Arc::clone(&self.hidden_flag);
         let proxy_repaint = deps.proxy.clone();
         egui_ctx.set_request_repaint_callback(move |info| {
             // In-frame widget repaints are handled once cleanly from `full_output.viewport_output`
             // without posting redundant `UserEvent` wakeups + `sync_awake()` locks every frame.
-            if in_egui_run_cb.load(Ordering::Acquire) {
+            // Suppress background repaint wakeups while hidden/minimized so idle pages stay trimmed.
+            if in_egui_run_cb.load(Ordering::Acquire) || hidden_cb.load(Ordering::Acquire) {
                 return;
             }
             if info.delay.is_zero() {
@@ -877,9 +890,9 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             &window,
             Some(window.scale_factor() as f32),
             None,
-            Some(2048),
+            Some(1024),
         );
-        egui_state.set_max_texture_side(2048);
+        egui_state.set_max_texture_side(1024);
 
         let media_controls =
             app::init_media_controls(&window, deps.engine.clone(), egui_ctx.clone());
@@ -1369,8 +1382,8 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                 }
             } else if !self.trimmed_for_idle {
                 #[cfg(windows)]
-                if let Some(ref renderer) = rt.renderer {
-                    renderer.trim();
+                if let Some(ref mut renderer) = rt.renderer {
+                    renderer.flush_and_trim();
                 }
                 self.trimmed_for_idle = true;
             }
@@ -1759,7 +1772,10 @@ mod tests {
         );
         shell.enter_hidden(true);
         assert!(shell.ws_trimmer.is_trimmed());
-        assert_eq!(shell.ws_trimmer.next_deadline(), None);
+        assert!(
+            shell.ws_trimmer.next_deadline().is_some(),
+            "minimize should schedule one 3s settled follow-up trim"
+        );
         assert_eq!(shell.pacer.mode, Paused);
         assert_eq!(FramePacer::fps(144.0, shell.pacer.mode), 0.0);
         assert_eq!(shell.next_repaint_at, None);
@@ -2007,15 +2023,20 @@ mod tests {
         assert!(!shell.ws_trimmer.is_trimmed());
         assert_eq!(shell.ws_trimmer.next_deadline(), None);
 
-        // Minimize trims immediately inside enter_hidden and schedules no 2s WaitUntil.
+        // Minimize trims immediately inside enter_hidden and schedules ONE 3s settled follow-up.
         assert_eq!(
             shell.vis_gate.update(false, true, true, false),
             VisibilityTransition::BecameHidden
         );
         shell.enter_hidden(true);
         assert!(shell.ws_trimmer.is_trimmed());
+        let followup = shell
+            .ws_trimmer
+            .next_deadline()
+            .expect("minimize schedules one 3s settled follow-up trim");
+        assert!(shell.ws_trimmer.update(true, followup));
         assert_eq!(shell.ws_trimmer.next_deadline(), None);
-        assert!(!shell.ws_trimmer.update(true, t0 + Duration::from_secs(5)));
+        assert!(!shell.ws_trimmer.update(true, followup + Duration::from_secs(5)));
     }
 
     #[test]

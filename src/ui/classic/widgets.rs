@@ -606,7 +606,7 @@ pub fn paint_artwork_thumb_at(
         if can_fetch {
             cache.get_or_request(ui.ctx(), u)
         } else {
-            cache.get_cached(u)
+            cache.get_cached_peek(u)
         }
     });
     if let Some(id) = tex_id {
@@ -677,7 +677,7 @@ pub fn paint_avatar(
         let tex_id = if can_fetch {
             cache.get_or_request(ui.ctx(), u)
         } else {
-            cache.get_cached(u)
+            cache.get_cached_peek(u)
         };
         if let Some(id) = tex_id {
             egui::Image::from_texture(egui::load::SizedTexture::new(id, vec2(size, size)))

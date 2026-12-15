@@ -1155,11 +1155,38 @@ pub(crate) fn compute_kawase_plan(
     })
 }
 
+const EVICTION_TRIM_BYTES: usize = 4 * 1024 * 1024;
+const EVICTION_TRIM_COOLDOWN: Duration = Duration::from_secs(5);
+
+fn texture_byte_size(width: u32, height: u32, mip_levels: u32) -> usize {
+    let mip0 = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    if mip_levels >= 2 {
+        let mip1 = ((width / 2).max(1) as usize)
+            .saturating_mul((height / 2).max(1) as usize)
+            .saturating_mul(4);
+        mip0.saturating_add(mip1)
+    } else {
+        mip0
+    }
+}
+
+fn should_eviction_trim(
+    freed_bytes: usize,
+    last_trim_at: Option<Instant>,
+    now: Instant,
+    scroll_active: bool,
+) -> bool {
+    !scroll_active
+        && freed_bytes >= EVICTION_TRIM_BYTES
+        && last_trim_at.is_none_or(|t| now.saturating_duration_since(t) >= EVICTION_TRIM_COOLDOWN)
+}
+
 struct D3d11Texture {
     texture: ID3D11Texture2D,
     srv: ID3D11ShaderResourceView,
     width: u32,
     height: u32,
+    byte_size: usize,
     nearest: bool,
     mutable: bool,
     upload_gen: u64,
@@ -1275,6 +1302,8 @@ pub struct D3d11Renderer {
     textures: HashMap<egui::TextureId, D3d11Texture>,
     mutable_texture_ids: HashSet<egui::TextureId>,
     texture_upload_gen: u64,
+    freed_bytes_since_trim: usize,
+    last_trim_at: Option<Instant>,
     scratch_vertices: Vec<GpuVertex>,
     scratch_indices: Vec<u32>,
     scratch_ops: Vec<RenderOp>,
@@ -1520,6 +1549,8 @@ impl D3d11Renderer {
                 textures: HashMap::new(),
                 mutable_texture_ids: HashSet::new(),
                 texture_upload_gen: 1,
+                freed_bytes_since_trim: 0,
+                last_trim_at: None,
                 scratch_vertices: Vec::with_capacity(4096),
                 scratch_indices: Vec::with_capacity(8192),
                 scratch_ops: Vec::with_capacity(128),
@@ -1574,6 +1605,18 @@ impl D3d11Renderer {
             self.kawarp_rt = None;
             self.rtv = None;
             self.back_buffer = None;
+            self.vertex_buffer = None;
+            self.vertex_capacity = 0;
+            self.index_buffer = None;
+            self.index_capacity = 0;
+            self.scratch_vertices.clear();
+            self.scratch_vertices.shrink_to_fit();
+            self.scratch_indices.clear();
+            self.scratch_indices.shrink_to_fit();
+            self.scratch_ops.clear();
+            self.scratch_ops.shrink_to_fit();
+            self.scratch_rgba.clear();
+            self.scratch_rgba.shrink_to_fit();
             if let Some(ref mut profiler) = self.gpu_profiler {
                 profiler.reset();
             }
@@ -1600,6 +1643,8 @@ impl D3d11Renderer {
                 self.context.Flush();
             }
             self.trim();
+            self.freed_bytes_since_trim = 0;
+            self.last_trim_at = Some(Instant::now());
         } else if (self.swapchain_shrunk
             || self.swapchain_needs_resize
             || self.rtv.is_none()
@@ -1614,13 +1659,15 @@ impl D3d11Renderer {
     }
 
     /// Flushes deferred D3D11 destruction before releasing DXGI/driver scratch memory.
-    pub fn flush_and_trim(&self) {
+    pub fn flush_and_trim(&mut self) {
         // SAFETY: Single-threaded immediate context flush before DXGI trim.
         unsafe {
             self.context.ClearState();
             self.context.Flush();
         }
         self.trim();
+        self.freed_bytes_since_trim = 0;
+        self.last_trim_at = Some(Instant::now());
     }
 
     /// Releases transient DXGI/driver scratch memory when entering 0 Hz idle.
@@ -1682,9 +1729,35 @@ impl D3d11Renderer {
     }
 
     fn free_textures(&mut self, ids: &[egui::TextureId]) {
+        if ids.is_empty() {
+            return;
+        }
+        // SAFETY: Unbind pixel shader SRV slots before dropping textures so UMA drivers
+        // release bound SRV references promptly instead of pinning evicted heaps.
+        unsafe {
+            self.context.PSSetShaderResources(0, Some(&[None, None]));
+        }
         for id in ids {
-            self.textures.remove(id);
+            if let Some(tex) = self.textures.remove(id) {
+                self.freed_bytes_since_trim =
+                    self.freed_bytes_since_trim.saturating_add(tex.byte_size);
+            }
             self.mutable_texture_ids.remove(id);
+        }
+        let now = Instant::now();
+        if should_eviction_trim(
+            self.freed_bytes_since_trim,
+            self.last_trim_at,
+            now,
+            self.scroll_active,
+        ) {
+            // SAFETY: Single-threaded immediate context flush + DXGI trim off the scroll path.
+            unsafe {
+                self.context.Flush();
+            }
+            self.trim();
+            self.freed_bytes_since_trim = 0;
+            self.last_trim_at = Some(now);
         }
     }
 
@@ -2948,6 +3021,7 @@ impl D3d11Renderer {
                         let promo_srv_obj = promo_srv.ok_or(D3d11Error::EmptySwapChain)?;
                         existing.texture = promo_tex_obj;
                         existing.srv = promo_srv_obj;
+                        existing.byte_size = texture_byte_size(existing.width, existing.height, 1);
                         existing.mutable = true;
                         existing.nearest = nearest;
                         self.texture_upload_gen = self.texture_upload_gen.wrapping_add(1).max(1);
@@ -3043,6 +3117,7 @@ impl D3d11Renderer {
                     srv: srv_obj,
                     width: width_u32,
                     height: height_u32,
+                    byte_size: texture_byte_size(width_u32, height_u32, mip_levels),
                     nearest,
                     mutable,
                     upload_gen: self.texture_upload_gen,
@@ -4903,5 +4978,28 @@ mod tests {
         assert!(!is_device_lost_hr(S_OK));
         assert!(D3d11Error::DeviceLost(DXGI_ERROR_DEVICE_REMOVED).is_device_lost());
         assert!(!D3d11Error::EmptySwapChain.is_device_lost());
+    }
+
+    #[test]
+    fn eviction_trim_gate_requires_4mb_5s_cooldown_and_not_scrolling() {
+        let t0 = Instant::now();
+        assert_eq!(texture_byte_size(160, 160, 2), 160 * 160 * 4 + 80 * 80 * 4);
+        assert_eq!(texture_byte_size(160, 160, 1), 160 * 160 * 4);
+
+        assert!(!should_eviction_trim(EVICTION_TRIM_BYTES - 1, None, t0, false));
+        assert!(!should_eviction_trim(EVICTION_TRIM_BYTES, None, t0, true));
+        assert!(should_eviction_trim(EVICTION_TRIM_BYTES, None, t0, false));
+        assert!(!should_eviction_trim(
+            EVICTION_TRIM_BYTES,
+            Some(t0),
+            t0 + Duration::from_secs(4),
+            false
+        ));
+        assert!(should_eviction_trim(
+            EVICTION_TRIM_BYTES,
+            Some(t0),
+            t0 + EVICTION_TRIM_COOLDOWN,
+            false
+        ));
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -11,6 +11,7 @@ use winit::window::ResizeDirection;
 
 pub const SEARCH_DEBOUNCE_MS: u64 = 180;
 pub const TOAST_DURATION: Duration = Duration::from_millis(4500);
+pub const EXPLORE_PAGE_CACHE_CAP: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavDestination {
@@ -323,6 +324,13 @@ impl PlaylistPageState {
     pub fn is_loading_any(&self) -> bool {
         self.is_initial_loading || self.is_hydrating_more
     }
+
+    /// Drops `hydrated_map` and `slots` once hydration has merged into `tracks` so cached
+    /// playlists do not hold 2x-3x duplicate `Track` allocations.
+    pub fn deduplicate_hydrated(&mut self) {
+        self.hydrated_map = HashMap::new();
+        self.slots = Vec::new();
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -338,6 +346,7 @@ pub struct ExploreState {
     pub kind: ChartKind,
     pub selected_genre_id: &'static str,
     pub pages: HashMap<(ChartKind, &'static str), ExploreChartPage>,
+    pub pages_order: VecDeque<(ChartKind, &'static str)>,
     pub loading_key: Option<(ChartKind, &'static str)>,
     pub request_gen: u64,
     pub selected_vibe_id: &'static str,
@@ -352,6 +361,7 @@ impl Default for ExploreState {
             kind: ChartKind::Top,
             selected_genre_id: EXPLORE_GENRES[0].id,
             pages: HashMap::new(),
+            pages_order: VecDeque::new(),
             loading_key: None,
             request_gen: 0,
             selected_vibe_id: EXPLORE_VIBES[0].id,
@@ -363,6 +373,41 @@ impl Default for ExploreState {
 }
 
 impl ExploreState {
+    pub fn touch_page(&mut self, key: (ChartKind, &'static str)) {
+        if self.pages.contains_key(&key) {
+            self.pages_order.retain(|k| *k != key);
+            self.pages_order.push_back(key);
+        }
+    }
+
+    pub fn insert_page(&mut self, key: (ChartKind, &'static str), page: ExploreChartPage) {
+        if self.pages.contains_key(&key) {
+            self.pages_order.retain(|k| *k != key);
+        } else if self.pages_order.len() >= EXPLORE_PAGE_CACHE_CAP {
+            if let Some(oldest) = self.pages_order.pop_front() {
+                self.pages.remove(&oldest);
+            }
+        }
+        self.pages_order.push_back(key);
+        self.pages.insert(key, page);
+    }
+
+    pub fn trim_inactive_pages(&mut self, active_key: Option<(ChartKind, &'static str)>) {
+        match active_key {
+            Some(keep) => {
+                self.pages.retain(|k, _| *k == keep);
+                self.pages_order.retain(|k| *k == keep);
+            }
+            None => {
+                self.pages.clear();
+                self.pages_order.clear();
+            }
+        }
+        self.pages.shrink_to_fit();
+        self.pages_order.shrink_to_fit();
+        self.tracks_by_vibe.clear();
+        self.tracks_by_vibe.shrink_to_fit();
+    }
     pub fn selected_genre(&self) -> &'static ExploreGenre {
         EXPLORE_GENRES
             .iter()

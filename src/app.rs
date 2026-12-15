@@ -45,8 +45,8 @@ use crate::ui::UiShell;
 const SHORTCUT_SEEK_STEP_MS: u64 = 5_000;
 const AUTOCOMPLETE_LIMIT: usize = 7;
 const FEED_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
-const ARTIST_CACHE_CAP: usize = 12;
-const PLAYLIST_CACHE_CAP: usize = 16;
+const ARTIST_CACHE_CAP: usize = 4;
+const PLAYLIST_CACHE_CAP: usize = 4;
 
 struct CachedArtistPage {
     fetched_at: Instant,
@@ -562,10 +562,45 @@ impl BongApp {
     pub fn set_window_visibility(&mut self, visible: bool, minimized: bool) {
         self.window_visible = visible;
         self.window_minimized = minimized;
+        self.engine.set_window_hidden(!visible || minimized);
     }
 
     pub fn evict_non_pinned_artwork(&mut self) {
         self.artwork.evict_non_pinned();
+    }
+
+    /// Clears and shrinks cached detail pages, inactive explore/search results, and related
+    /// track caches without disturbing the active playback queue or current track.
+    pub fn trim_for_minimize(&mut self) {
+        self.artist_cache.clear();
+        self.artist_cache.shrink_to_fit();
+        self.artist_cache_order.clear();
+        self.artist_cache_order.shrink_to_fit();
+
+        self.playlist_cache.clear();
+        self.playlist_cache.shrink_to_fit();
+        self.playlist_cache_order.clear();
+        self.playlist_cache_order.shrink_to_fit();
+
+        let nav = self.shell.classic().nav;
+        let active_explore_key = (nav == NavDestination::Explore && self.playlist_page.is_none())
+            .then_some((self.explore_state.kind, self.explore_state.selected_genre_id));
+        self.explore_state.trim_inactive_pages(active_explore_key);
+
+        self.np_related_cache.clear();
+        self.np_related_cache.shrink_to_fit();
+        self.np_related_order.clear();
+        self.np_related_order.shrink_to_fit();
+
+        if nav != NavDestination::Search {
+            self.search_state.results = UnifiedSearchResults::default();
+            self.search_state.tracks_next_href = None;
+            self.search_state.playlists_next_href = None;
+            self.search_state.artists_next_href = None;
+            self.search_state.tracks_loaded = false;
+            self.search_state.playlists_loaded = false;
+            self.search_state.artists_loaded = false;
+        }
     }
 
     pub fn set_window_fullscreen(&mut self, fullscreen: bool) {
@@ -922,14 +957,18 @@ impl BongApp {
 
         let now = Instant::now();
         if !force {
-            if let Some(page) = self.explore_state.pages.get(&(kind, genre_id)) {
-                if page
-                    .fetched_at
-                    .is_some_and(|at| now.saturating_duration_since(at) < FEED_CACHE_TTL)
-                {
-                    self.explore_state.loading_key = None;
-                    return;
-                }
+            let is_fresh = self
+                .explore_state
+                .pages
+                .get(&(kind, genre_id))
+                .is_some_and(|page| {
+                    page.fetched_at
+                        .is_some_and(|at| now.saturating_duration_since(at) < FEED_CACHE_TTL)
+                });
+            if is_fresh {
+                self.explore_state.touch_page((kind, genre_id));
+                self.explore_state.loading_key = None;
+                return;
             }
         }
 
@@ -1527,6 +1566,13 @@ impl BongApp {
             prev.cancel();
         }
         self.playlist_page = None;
+        if let Some(prev) = self.artist_cancel.take() {
+            prev.cancel();
+        }
+        if let Some(prev) = self.artist_tab_cancel.take() {
+            prev.cancel();
+        }
+        self.artist_page = None;
         {
             let classic = self.shell.classic_mut();
             classic.search_bar.query_input = query.clone();
@@ -2668,6 +2714,7 @@ impl BongApp {
                             page.is_hydrating_more = has_missing;
                             page.error_msg = None;
                             if !has_missing {
+                                page.deduplicate_hydrated();
                                 cache_now = Some(page.clone());
                             }
                         }
@@ -2711,6 +2758,7 @@ impl BongApp {
                             page.is_initial_loading = false;
                             page.is_hydrating_more = false;
                             page.hydrated_count = page.tracks.len();
+                            page.deduplicate_hydrated();
                             cache_now = Some(page.clone());
                         }
                     }
@@ -2779,7 +2827,7 @@ impl BongApp {
                     {
                         continue;
                     }
-                    self.explore_state.pages.insert(
+                    self.explore_state.insert_page(
                         (kind, genre_id),
                         ExploreChartPage {
                             tracks: page.items,
@@ -3339,6 +3387,7 @@ impl BongApp {
         }
         if actions.clear_cache {
             self.evict_non_pinned_artwork();
+            self.trim_for_minimize();
             self.cache_storage.clear(ctx, &self.data_dir);
             ctx.request_repaint();
         }
@@ -3389,6 +3438,15 @@ impl BongApp {
                 .as_ref()
                 .map(|p| p.previous_nav);
             self.playlist_page = None;
+            if target.is_some_and(|nav| nav != NavDestination::Artist) {
+                if let Some(prev) = self.artist_cancel.take() {
+                    prev.cancel();
+                }
+                if let Some(prev) = self.artist_tab_cancel.take() {
+                    prev.cancel();
+                }
+                self.artist_page = None;
+            }
             let classic = self.shell.classic_mut();
             if let Some(nav) = target {
                 classic.nav = nav;
@@ -3408,6 +3466,7 @@ impl BongApp {
                 .artist_page
                 .as_ref()
                 .map_or(NavDestination::Home, |p| p.previous_nav);
+            self.artist_page = None;
             let classic = self.shell.classic_mut();
             classic.nav = target;
             classic.pending_scroll_reset = true;
@@ -3777,6 +3836,15 @@ impl BongApp {
                 prev.cancel();
             }
             self.playlist_page = None;
+            if dest != NavDestination::Artist {
+                if let Some(prev) = self.artist_cancel.take() {
+                    prev.cancel();
+                }
+                if let Some(prev) = self.artist_tab_cancel.take() {
+                    prev.cancel();
+                }
+                self.artist_page = None;
+            }
             match dest {
                 NavDestination::Home => {
                     self.refresh_history(ctx);
@@ -6136,5 +6204,164 @@ mod tests {
         if let Some(cancel) = app.home_feed_cancel.take() {
             cancel.cancel();
         }
+    }
+
+    #[test]
+    fn playlist_hydration_deduplicates_slots_and_hydrated_map_before_caching_and_trim_preserves_queue() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+
+        assert_eq!(ARTIST_CACHE_CAP, 4);
+        assert_eq!(PLAYLIST_CACHE_CAP, 4);
+
+        let dummy_tc = || {
+            vec![bong::models::Transcoding {
+                url: "https://api-v2.soundcloud.com/media/1/stream/hls".into(),
+                protocol: bong::models::StreamProtocol::Hls,
+                mime_type: "audio/mpeg".into(),
+                quality: "sq".into(),
+                preset: None,
+                snipped: false,
+            }]
+        };
+        let t1 = Track {
+            id: 101,
+            title: "Track 1".into(),
+            artist: "Artist A".into(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            permalink_url: "https://soundcloud.com/a/1".into(),
+            waveform_url: None,
+            transcodings: dummy_tc(),
+        };
+        let t2 = Track {
+            id: 102,
+            title: "Track 2".into(),
+            artist: "Artist B".into(),
+            duration_ms: 210_000,
+            artwork_url: None,
+            permalink_url: "https://soundcloud.com/b/2".into(),
+            waveform_url: None,
+            transcodings: dummy_tc(),
+        };
+        app.engine.restore_idle_track(t1.clone());
+
+        let playlist = PlaylistSummary {
+            id: 777,
+            system_urn: None,
+            title: "Chill Mix".into(),
+            creator: "DJ".into(),
+            artwork_url: None,
+            permalink_url: "https://soundcloud.com/dj/sets/chill".into(),
+            track_count: 2,
+            is_album: false,
+        };
+
+        // 1. PlaylistRawLoaded without missing_ids deduplicates slots/hydrated_map before caching.
+        app.playlist_page = Some(PlaylistPageState {
+            playlist: playlist.clone(),
+            slots: Vec::new(),
+            tracks: Vec::new(),
+            hydrated_map: HashMap::new(),
+            total_expected: 2,
+            hydrated_count: 0,
+            is_initial_loading: true,
+            is_hydrating_more: false,
+            error_msg: None,
+            previous_nav: NavDestination::Home,
+            request_gen: 1,
+        });
+        app.search_tx
+            .send(SearchOutcome::PlaylistRawLoaded {
+                gen_id: 1,
+                playlist_id: 777,
+                raw: bong::models::PlaylistRawLoad {
+                    summary: playlist.clone(),
+                    slots: vec![Ok(t1.clone()), Ok(t2.clone())],
+                    missing_ids: Vec::new(),
+                },
+            })
+            .expect("send raw loaded");
+        app.poll_async_results();
+        let page = app.playlist_page.as_ref().expect("playlist page present");
+        assert_eq!(page.tracks.len(), 2);
+        assert!(page.slots.is_empty(), "slots must be cleared after raw load completes");
+        assert!(page.hydrated_map.is_empty(), "hydrated_map must be cleared");
+        let cached = app.playlist_cache.get(&777).expect("playlist cached");
+        assert_eq!(cached.state.tracks.len(), 2);
+        assert!(cached.state.slots.is_empty());
+        assert!(cached.state.hydrated_map.is_empty());
+
+        // 2. PlaylistHydrationDone also deduplicates slots/hydrated_map before caching.
+        app.playlist_page = Some(PlaylistPageState {
+            playlist: playlist.clone(),
+            slots: vec![Ok(t1.clone()), Err(102)],
+            tracks: vec![t1.clone()],
+            hydrated_map: HashMap::new(),
+            total_expected: 2,
+            hydrated_count: 1,
+            is_initial_loading: false,
+            is_hydrating_more: true,
+            error_msg: None,
+            previous_nav: NavDestination::Home,
+            request_gen: 2,
+        });
+        app.search_tx
+            .send(SearchOutcome::PlaylistBatchHydrated {
+                gen_id: 2,
+                playlist_id: 777,
+                tracks: vec![t2.clone()],
+            })
+            .expect("send batch");
+        app.search_tx
+            .send(SearchOutcome::PlaylistHydrationDone {
+                gen_id: 2,
+                playlist_id: 777,
+            })
+            .expect("send done");
+        app.poll_async_results();
+        let page = app.playlist_page.as_ref().expect("playlist page present");
+        assert_eq!(page.tracks.len(), 2);
+        assert!(page.slots.is_empty(), "slots must be cleared on hydration done");
+        assert!(page.hydrated_map.is_empty(), "hydrated_map must be cleared on hydration done");
+        let cached = app.playlist_cache.get(&777).expect("hydrated playlist cached");
+        assert!(cached.state.slots.is_empty());
+        assert!(cached.state.hydrated_map.is_empty());
+
+        // 3. ExploreState enforces LRU cap of 4.
+        for genre in bong::models::EXPLORE_GENRES.iter().take(6) {
+            app.explore_state.insert_page(
+                (ChartKind::Top, genre.id),
+                ExploreChartPage {
+                    tracks: vec![t1.clone()],
+                    next_href: None,
+                    fetched_at: Some(Instant::now()),
+                    is_loading_more: false,
+                },
+            );
+        }
+        assert_eq!(app.explore_state.pages.len(), crate::ui::state::EXPLORE_PAGE_CACHE_CAP);
+        assert_eq!(crate::ui::state::EXPLORE_PAGE_CACHE_CAP, 4);
+
+        // 4. trim_for_minimize clears caches and inactive pages without disturbing playback queue.
+        app.shell.classic_mut().nav = NavDestination::Home;
+        app.insert_np_related_cache(101, vec![t2.clone()]);
+        app.search_state.results.tracks = vec![t1.clone()];
+        app.trim_for_minimize();
+        assert!(app.artist_cache.is_empty());
+        assert!(app.playlist_cache.is_empty());
+        assert!(app.explore_state.pages.is_empty());
+        assert!(app.np_related_cache.is_empty());
+        assert!(app.search_state.results.tracks.is_empty());
+        let snap = app.engine.snapshot();
+        assert_eq!(snap.active_track.as_ref().map(|t| t.id), Some(101));
+        assert_eq!(snap.queue.len(), 1);
     }
 }

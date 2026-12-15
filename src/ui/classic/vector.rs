@@ -997,6 +997,22 @@ pub fn reset_icon_atlas(ctx: &egui::Context) {
     }
 }
 
+/// Releases both the GPU `TextureHandle` and CPU `ColorImage` backing store of the shared
+/// SVG `IconAtlas` on minimize so its memory is reclaimed while hidden and lazily rebuilt
+/// on the next visible frame without disturbing `egui`'s font atlas.
+pub fn release_icon_atlas(ctx: &egui::Context) {
+    let atlas_id = Id::new("bong_svg_icon_atlas");
+    if let Some(holder) =
+        ctx.data_mut(|d| d.remove_temp::<Arc<std::sync::Mutex<IconAtlas>>>(atlas_id))
+    {
+        let mut atlas = holder.lock().unwrap_or_else(|e| e.into_inner());
+        atlas.handle = None;
+        atlas.entries.clear();
+        atlas.entries.shrink_to_fit();
+        atlas.image = ColorImage::new([0, 0], Color32::TRANSPARENT);
+    }
+}
+
 fn physical_icon_px(size: f32, ppp: f32) -> u32 {
     (size * ppp).round().clamp(1.0, 128.0) as u32
 }
@@ -1357,5 +1373,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn release_icon_atlas_frees_gpu_texture_and_cpu_image_and_rebuilds_cleanly() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 100.0));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                paint_icon(&p, IconKey::Home, pos2(40.0, 50.0), 20.0, Color32::WHITE);
+            },
+        );
+        // Drain initial creation delta.
+        let _ = ctx.tex_manager().write().take_delta();
+
+        let atlas_id = Id::new("bong_svg_icon_atlas");
+        assert!(
+            ctx.data(|d| d.get_temp::<Arc<std::sync::Mutex<IconAtlas>>>(atlas_id))
+                .is_some()
+        );
+
+        release_icon_atlas(&ctx);
+        assert!(
+            ctx.data(|d| d.get_temp::<Arc<std::sync::Mutex<IconAtlas>>>(atlas_id))
+                .is_none()
+        );
+        let delta = ctx.tex_manager().write().take_delta();
+        assert_eq!(
+            delta.free.len(),
+            1,
+            "releasing IconAtlas must enqueue its GPU texture free"
+        );
+
+        // Next visible frame lazily rebuilds a valid atlas and emits an icon mesh.
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                paint_icon(&p, IconKey::Home, pos2(40.0, 50.0), 20.0, Color32::WHITE);
+            },
+        );
+        assert!(
+            out.shapes
+                .iter()
+                .any(|cs| matches!(&cs.shape, egui::Shape::Mesh(_))),
+            "rebuilt IconAtlas must emit textured icon mesh on restore"
+        );
     }
 }
