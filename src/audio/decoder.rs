@@ -79,6 +79,25 @@ pub fn build_format_probe() -> Probe {
     probe
 }
 
+/// Returns `true` when this build's Symphonia codec registry and format probe support Ogg/Opus.
+pub fn supports_ogg_opus() -> bool {
+    static SUPPORTED: LazyLock<bool> = LazyLock::new(|| {
+        if CODEC_REGISTRY.get_audio_decoder(CODEC_ID_OPUS).is_none() {
+            return false;
+        }
+        let mut ogg_probe = [0u8; 32];
+        ogg_probe[..4].copy_from_slice(b"OggS");
+        let mss = MediaSourceStream::new(Box::new(io::Cursor::new(ogg_probe)), Default::default());
+        let mut hint = Hint::new();
+        hint.with_extension("ogg");
+        !matches!(
+            FORMAT_PROBE.probe(&hint, mss, FormatOptions::default(), MetadataOptions::default()),
+            Err(SymphoniaError::Unsupported(_))
+        )
+    });
+    *SUPPORTED
+}
+
 fn resolve_init_signal(signal: &InitSignal, result: Result<u32, String>) {
     if let Ok(mut guard) = signal.lock() {
         if let Some(tx) = guard.take() {
@@ -850,9 +869,38 @@ pub async fn start_track_decoder_with_options(
         }
     }
 
-    let ranked = stream::rank_transcodings(&track.transcodings);
-    if ranked.is_empty() {
+    if track.transcodings.is_empty() {
         return Err("No playable stream found for track (0 transcodings)".to_string());
+    }
+    info!(
+        track_id = track.id,
+        count = track.transcodings.len(),
+        available = %stream::summarize_transcodings(&track.transcodings),
+        "available track transcodings"
+    );
+
+    let opus_supported = supports_ogg_opus();
+    if !opus_supported {
+        for skipped in track
+            .transcodings
+            .iter()
+            .filter(|t| stream::is_ogg_opus_transcoding(t))
+        {
+            warn!(
+                track_id = track.id,
+                preset = skipped.preset.as_deref().unwrap_or("none"),
+                quality = %skipped.quality,
+                protocol = ?skipped.protocol,
+                snipped = skipped.snipped,
+                reason = "Opus/Ogg decoding unsupported in this build",
+                "skipping transcoding candidate before probe"
+            );
+        }
+    }
+
+    let ranked = stream::rank_transcodings_with_opus(&track.transcodings, opus_supported);
+    if ranked.is_empty() {
+        return Err("No playable stream found for track (all transcodings unsupported)".to_string());
     }
 
     let mut attempt_errors = Vec::new();
@@ -872,7 +920,9 @@ pub async fn start_track_decoder_with_options(
                 warn!(
                     candidate_index = idx + 1,
                     preset,
+                    quality = %transcoding.quality,
                     protocol = ?transcoding.protocol,
+                    snipped = transcoding.snipped,
                     mime = %transcoding.mime_type,
                     reason = "None (unavailable: 401/403/404 or empty URL)",
                     "transcoding stream URL unavailable; trying next candidate"
@@ -894,7 +944,9 @@ pub async fn start_track_decoder_with_options(
                 warn!(
                     candidate_index = idx + 1,
                     preset,
+                    quality = %transcoding.quality,
                     protocol = ?transcoding.protocol,
+                    snipped = transcoding.snipped,
                     mime = %transcoding.mime_type,
                     reason = %err,
                     "transcoding stream URL resolution failed; trying next candidate"
@@ -935,13 +987,21 @@ pub async fn start_track_decoder_with_options(
         .await
         {
             Ok(decoded) => {
+                let fallback_note = if attempt_errors.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (fallback after: {})", attempt_errors.join("; "))
+                };
                 info!(
-                    "selected stream candidate #{}: preset={:?}, mime='{}', protocol={:?}, sample_rate={} Hz",
+                    "selected stream candidate #{}: preset={:?}, quality='{}', mime='{}', protocol={:?}, snipped={}, sample_rate={} Hz{}",
                     idx + 1,
                     stream_info.preset.as_deref().unwrap_or("none"),
+                    transcoding.quality,
                     stream_info.mime_type,
                     stream_info.protocol,
-                    decoded.probed_sample_rate
+                    transcoding.snipped,
+                    decoded.probed_sample_rate,
+                    fallback_note
                 );
                 return Ok((candidate_session, decoded));
             }
@@ -953,10 +1013,12 @@ pub async fn start_track_decoder_with_options(
                 warn!(
                     candidate_index = idx + 1,
                     preset = stream_info.preset.as_deref().unwrap_or("none"),
+                    quality = %transcoding.quality,
                     protocol = ?stream_info.protocol,
+                    snipped = transcoding.snipped,
                     mime = %stream_info.mime_type,
                     reason = %err,
-                    "transcoding candidate failed decode init; trying next candidate"
+                    "transcoding candidate failed open/probe/decode init; trying next candidate"
                 );
                 attempt_errors.push(format!("#{}: {err}", idx + 1));
             }
@@ -3242,6 +3304,10 @@ mod tests {
         assert!(
             registry.get_audio_decoder(CODEC_ID_VORBIS).is_some(),
             "VorbisDecoder must be registered for CODEC_ID_VORBIS"
+        );
+        assert!(
+            supports_ogg_opus(),
+            "Ogg/Opus must be supported with symphonia ogg + symphonia-opus enabled"
         );
     }
 
