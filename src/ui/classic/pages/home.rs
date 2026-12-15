@@ -1136,4 +1136,347 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn home_lower_dynamic_shelves_scroll_via_drag_shift_wheel_and_steppers() {
+        use bong::models::{MixedSelection, PlaylistSummary};
+        use crate::ui::classic::pages::test_support::{sample_audio_state, sample_track};
+        use crate::ui::classic::preset::{AppearanceConfig, PresetId, ThemeMode};
+        use crate::ui::classic::shelf::{begin_frame, shelf_is_overflowing, shelf_scroll_offset_and_id};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+
+        let history: Vec<PlayHistoryEntry> = (1..=12_u64)
+            .map(|i| PlayHistoryEntry {
+                id: i as i64,
+                track_id: 100 + i,
+                title: format!("Recent Track {i}"),
+                artist: format!("Recent Artist {i}"),
+                duration_ms: 180_000,
+                permalink_url: format!("https://soundcloud.com/recent/track-{i}"),
+                artwork_url: None,
+                waveform_url: None,
+                transcodings: Vec::new(),
+                played_at: 1_700_000_000 + i as i64,
+            })
+            .collect();
+
+        let quick_picks: Vec<Track> = (1..=12_u64)
+            .map(|i| sample_track(200 + i, &format!("Quick Pick {i}"), &format!("QP Artist {i}")))
+            .collect();
+
+        let make_playlists = |base_id: u64, prefix: &str| -> Vec<PlaylistSummary> {
+            (1..=12_u64)
+                .map(|i| PlaylistSummary {
+                    id: base_id + i,
+                    system_urn: None,
+                    title: format!("{prefix} Mix {i}"),
+                    creator: format!("{prefix} Creator {i}"),
+                    artwork_url: None,
+                    permalink_url: format!("https://soundcloud.com/curator/sets/{prefix}-{i}"),
+                    track_count: 15,
+                    is_album: false,
+                })
+                .collect()
+        };
+
+        let mixed_selections = vec![
+            MixedSelection {
+                id: "sel_alpha".into(),
+                title: "Tuyển chọn & Mix Alpha".into(),
+                description: Some("Mô tả tuyển chọn Alpha".into()),
+                playlists: make_playlists(1000, "Alpha"),
+            },
+            MixedSelection {
+                id: "sel_beta".into(),
+                title: "Tuyển chọn & Mix Beta".into(),
+                description: None,
+                playlists: make_playlists(2000, "Beta"),
+            },
+        ];
+
+        let artist_picks: Vec<Track> = (1..=12_u64)
+            .map(|i| sample_track(3000 + i, &format!("Artist Pick {i}"), &format!("Fav Artist {i}")))
+            .collect();
+
+        let feed = HomeFeedState {
+            quick_picks,
+            mixed_selections,
+            artist_picks,
+            artist_pick_names: vec!["Fav Artist 1".into(), "Fav Artist 2".into()],
+            ..Default::default()
+        };
+        let state = sample_audio_state(None);
+        let liked = HashSet::new();
+        let theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::default(),
+                theme_mode: ThemeMode::Dark,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+
+        let mut render_frame = |time: f64, events: Vec<egui::Event>| -> (egui::FullOutput, f32, Id) {
+            let mut scroll_y = 0.0_f32;
+            let mut scroll_id = Id::NULL;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    begin_frame(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (_actions, sy, sid) = render_home_view_with_drag(
+                            ui,
+                            &theme,
+                            &state,
+                            &liked,
+                            &history,
+                            false,
+                            &feed,
+                            false,
+                            &mut artwork,
+                            None,
+                            false,
+                        );
+                        scroll_y = sy;
+                        scroll_id = sid;
+                    });
+                },
+            );
+            (out, scroll_y, scroll_id)
+        };
+
+        // Prime frames at scroll_y = 0
+        let (_, _, vscroll_id) = render_frame(0.0, Vec::new());
+        let _ = render_frame(0.016, Vec::new());
+
+        let dyn_shelf_0 = "home_mixed_shelf_0_sel_alpha";
+        let dyn_shelf_1 = "home_mixed_shelf_1_sel_beta";
+        let ap_shelf = "home_artist_picks_shelf";
+
+        // Scroll vertically down so dyn_shelf_0 is comfortably inside the 720px viewport.
+        let mut st = egui::scroll_area::State::load(&ctx, vscroll_id).unwrap_or_default();
+        st.offset.y = 520.0;
+        st.store(&ctx, vscroll_id);
+        let _ = render_frame(0.032, Vec::new());
+        let _ = render_frame(0.048, Vec::new());
+
+        let shelf_state = |sid: &str| {
+            let key = Id::new(("bong_smooth_shelf_state", sid));
+            ctx.data(|d| d.get_temp::<crate::ui::classic::shelf::SmoothShelfState>(key))
+                .unwrap_or_else(|| panic!("missing SmoothShelfState for {sid}"))
+        };
+
+        let card_sz = square_card_size(&ctx, &theme);
+        let s_recent = shelf_state("home_recent_shelf");
+        let s_dyn0 = shelf_state(dyn_shelf_0);
+        let s_dyn1 = shelf_state(dyn_shelf_1);
+        let s_ap = shelf_state(ap_shelf);
+
+        assert!(shelf_is_overflowing(&ctx, dyn_shelf_0), "dyn_shelf_0 must overflow 1280px");
+        assert!(shelf_is_overflowing(&ctx, dyn_shelf_1), "dyn_shelf_1 must overflow 1280px");
+        assert!(shelf_is_overflowing(&ctx, ap_shelf), "artist_picks shelf must overflow 1280px");
+
+        // Top shelf must not bloat vertically beyond its card row, and lower shelves must not collapse to 0px height.
+        let rect_recent = s_recent.last_rect.expect("recent last_rect");
+        assert!(
+            rect_recent.height() <= card_sz.y + 8.0,
+            "top shelf last_rect must match content height (~{}), got {}",
+            card_sz.y,
+            rect_recent.height()
+        );
+        let rect0 = s_dyn0.last_rect.expect("dyn_shelf_0 last_rect");
+        assert!(
+            rect0.height() >= card_sz.y - 2.0,
+            "lower dynamic shelf last_rect must have full card height (~{}), got {}",
+            card_sz.y,
+            rect0.height()
+        );
+        let rect_ap0 = s_ap.last_rect.expect("artist_picks last_rect");
+        assert!(
+            rect_ap0.height() >= card_sz.y - 2.0,
+            "artist_picks shelf last_rect must have full card height (~{}), got {}",
+            card_sz.y,
+            rect_ap0.height()
+        );
+        let _ = s_dyn1;
+
+        // (a) Simulate horizontal pointer drag on the card body of lower dynamic shelf 0
+        let drag_start = Pos2::new(rect0.center().x + 120.0, rect0.min.y + card_sz.y * 0.5);
+        let mut t = 0.064;
+        let _ = render_frame(
+            t,
+            vec![
+                egui::Event::PointerMoved(drag_start),
+                egui::Event::PointerButton {
+                    pos: drag_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let mut px = drag_start.x;
+        for _ in 0..8 {
+            t += 0.016;
+            px -= 24.0;
+            let _ = render_frame(t, vec![egui::Event::PointerMoved(Pos2::new(px, drag_start.y))]);
+        }
+        t += 0.016;
+        let _ = render_frame(
+            t,
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(px, drag_start.y),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        t += 0.016;
+        let _ = render_frame(t, Vec::new());
+        let x_after_drag = shelf_scroll_offset_and_id(&ctx, dyn_shelf_0).0;
+        assert!(
+            x_after_drag > 0.0,
+            "horizontal pointer drag on lower dynamic shelf must advance offset, got {x_after_drag}"
+        );
+
+        // (b) Simulate Shift + MouseWheel over lower dynamic shelf 1
+        let mut st = egui::scroll_area::State::load(&ctx, vscroll_id).unwrap_or_default();
+        st.offset.y = 840.0;
+        st.store(&ctx, vscroll_id);
+        t += 0.016;
+        let _ = render_frame(t, Vec::new());
+        t += 0.016;
+        let (out_dyn1, _, _) = render_frame(t, Vec::new());
+        let s_dyn1 = shelf_state(dyn_shelf_1);
+        let rect1 = s_dyn1.last_rect.expect("dyn_shelf_1 last_rect");
+        let wheel_pt = Pos2::new(rect1.center().x, rect1.min.y + card_sz.y * 0.5);
+
+        t += 0.016;
+        let _ = render_frame(
+            t,
+            vec![
+                egui::Event::PointerMoved(wheel_pt),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -140.0),
+                    modifiers: egui::Modifiers::SHIFT,
+                },
+            ],
+        );
+        for _ in 0..4 {
+            t += 0.016;
+            let _ = render_frame(t, Vec::new());
+        }
+        let x_after_wheel = shelf_scroll_offset_and_id(&ctx, dyn_shelf_1).0;
+        assert!(
+            x_after_wheel > 0.0,
+            "Shift+MouseWheel on lower dynamic shelf must advance offset, got {x_after_wheel}"
+        );
+
+        // (c) Clicking < > stepper arrows on lower dynamic shelf 1 advances and retreats offset cleanly.
+        // Locate the header row Y from the shelf title text, and the two 30x30 right-aligned steppers.
+        let header_y = out_dyn1
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Tuyển chọn & Mix Beta" => {
+                    Some(t.pos.y + t.galley.size().y * 0.5)
+                }
+                _ => None,
+            })
+            .expect("dyn_shelf_1 header title must be visible");
+        let right_arrow = Pos2::new(rect1.right() - 15.0, header_y);
+        let left_arrow = Pos2::new(rect1.right() - 51.0, header_y);
+
+        let mut click_at = |pt: Pos2| {
+            t += 0.016;
+            let _ = render_frame(
+                t,
+                vec![
+                    egui::Event::PointerMoved(pt),
+                    egui::Event::PointerButton {
+                        pos: pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            t += 0.016;
+            let _ = render_frame(
+                t,
+                vec![egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            for _ in 0..20 {
+                t += 0.016;
+                let _ = render_frame(t, Vec::new());
+            }
+        };
+
+        let x_before_right = shelf_scroll_offset_and_id(&ctx, dyn_shelf_1).0;
+        click_at(right_arrow);
+        let x_after_right = shelf_scroll_offset_and_id(&ctx, dyn_shelf_1).0;
+        assert!(
+            x_after_right > x_before_right + 50.0,
+            "clicking > stepper must advance shelf offset ({x_before_right} -> {x_after_right})"
+        );
+        click_at(left_arrow);
+        let x_after_left = shelf_scroll_offset_and_id(&ctx, dyn_shelf_1).0;
+        assert!(
+            x_after_left < x_after_right - 50.0,
+            "clicking < stepper must retreat shelf offset ({x_after_right} -> {x_after_left})"
+        );
+
+        // Also verify `Từ nghệ sĩ bạn hay nghe` (artist_picks_shelf) scrolls via drag & Shift+Wheel.
+        let mut st = egui::scroll_area::State::load(&ctx, vscroll_id).unwrap_or_default();
+        st.offset.y = 1120.0;
+        st.store(&ctx, vscroll_id);
+        t += 0.016;
+        let _ = render_frame(t, Vec::new());
+        t += 0.016;
+        let _ = render_frame(t, Vec::new());
+        let rect_ap = shelf_state(ap_shelf).last_rect.expect("ap last_rect");
+        let ap_pt = Pos2::new(rect_ap.center().x, rect_ap.min.y + card_sz.y * 0.5);
+        t += 0.016;
+        let _ = render_frame(
+            t,
+            vec![
+                egui::Event::PointerMoved(ap_pt),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -140.0),
+                    modifiers: egui::Modifiers::SHIFT,
+                },
+            ],
+        );
+        for _ in 0..4 {
+            t += 0.016;
+            let _ = render_frame(t, Vec::new());
+        }
+        let ap_x = shelf_scroll_offset_and_id(&ctx, ap_shelf).0;
+        assert!(
+            ap_x > 0.0,
+            "Shift+MouseWheel on artist_picks shelf must advance offset, got {ap_x}"
+        );
+    }
 }
