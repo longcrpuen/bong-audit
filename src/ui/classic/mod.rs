@@ -422,7 +422,6 @@ impl ClassicShell {
                 input.artwork,
                 &mut self.seek_latch,
                 Some(input.seek_wheel),
-                self.appearance.system.close_to_tray,
                 now,
             );
             return ClassicFrameOutput {

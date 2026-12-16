@@ -1808,7 +1808,10 @@ mod tests {
         assert!(empty.audio_dsp.peak_limiter);
         assert!(empty.audio_dsp.taskbar_thumbbar);
         assert_eq!(empty.language, bong::config::AppLanguage::Vi);
-        assert!(empty.system.close_to_tray);
+        assert_eq!(
+            empty.system.close_action,
+            bong::config::CloseAction::MinimizeToTray
+        );
         assert_eq!(empty.system.mini_player_pos, None);
 
         // Backward compatibility: legacy `shelf_title_lang` key maps to `language`.
@@ -1836,7 +1839,7 @@ mod tests {
         s.audio_dsp.late_night = true;
         s.audio_dsp.peak_limiter = false;
         s.audio_dsp.taskbar_thumbbar = false;
-        s.system.close_to_tray = false;
+        s.system.close_action = bong::config::CloseAction::SwitchToMiniPlayer;
         s.system.mini_player_pos = Some((120, 240));
         s.save(&path);
 

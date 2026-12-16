@@ -67,27 +67,54 @@ pub struct AudioDspConfig {
     pub taskbar_thumbbar: bool,
 }
 
-const fn default_true() -> bool {
-    true
+/// Action taken when closing the main window (`×` / `CloseRequested`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseAction {
+    #[default]
+    MinimizeToTray,
+    SwitchToMiniPlayer,
+    Exit,
+}
+
+impl CloseAction {
+    pub const ALL: [Self; 3] = [Self::MinimizeToTray, Self::SwitchToMiniPlayer, Self::Exit];
 }
 
 /// Persisted system tray and Mini Player preferences stored in `config.json`.
-/// Uses `#[serde(default)]` for full backward compatibility with legacy configs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+/// Supports backward-compatible deserialization from legacy `close_to_tray: bool`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct SystemConfig {
-    #[serde(default = "default_true")]
-    pub close_to_tray: bool,
-    #[serde(default)]
+    pub close_action: CloseAction,
     pub mini_player_pos: Option<(i32, i32)>,
 }
 
-impl Default for SystemConfig {
-    fn default() -> Self {
-        Self {
-            close_to_tray: true,
-            mini_player_pos: None,
+impl<'de> Deserialize<'de> for SystemConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawSystemConfig {
+            #[serde(default)]
+            close_action: Option<CloseAction>,
+            #[serde(default)]
+            close_to_tray: Option<bool>,
+            #[serde(default)]
+            mini_player_pos: Option<(i32, i32)>,
         }
+
+        let raw = RawSystemConfig::deserialize(deserializer)?;
+        let close_action = match (raw.close_action, raw.close_to_tray) {
+            (Some(action), _) => action,
+            (None, Some(true)) => CloseAction::MinimizeToTray,
+            (None, Some(false)) => CloseAction::Exit,
+            (None, None) => CloseAction::default(),
+        };
+        Ok(Self {
+            close_action,
+            mini_player_pos: raw.mini_player_pos,
+        })
     }
 }
 
@@ -193,20 +220,39 @@ mod tests {
     }
 
     #[test]
-    fn system_config_defaults_close_to_tray_true_and_loads_legacy_json() {
-        let cfg: SystemConfig = serde_json::from_str("{}").expect("empty json");
-        assert!(cfg.close_to_tray);
-        assert_eq!(cfg.mini_player_pos, None);
+    fn system_config_defaults_and_migrates_legacy_close_to_tray() {
+        let empty: SystemConfig = serde_json::from_str("{}").expect("empty json");
+        assert_eq!(empty.close_action, CloseAction::MinimizeToTray);
+        assert_eq!(empty.mini_player_pos, None);
+
+        let legacy_true: SystemConfig =
+            serde_json::from_str(r#"{"close_to_tray": true}"#).expect("legacy true");
+        assert_eq!(legacy_true.close_action, CloseAction::MinimizeToTray);
+
+        let legacy_false: SystemConfig =
+            serde_json::from_str(r#"{"close_to_tray": false, "mini_player_pos": [100, 200]}"#)
+                .expect("legacy false");
+        assert_eq!(legacy_false.close_action, CloseAction::Exit);
+        assert_eq!(legacy_false.mini_player_pos, Some((100, 200)));
+
+        // Explicit close_action takes precedence over legacy close_to_tray if both are present.
+        let both: SystemConfig =
+            serde_json::from_str(r#"{"close_action": "switch_to_mini_player", "close_to_tray": false}"#)
+                .expect("both fields");
+        assert_eq!(both.close_action, CloseAction::SwitchToMiniPlayer);
     }
 
     #[test]
-    fn system_config_serde_roundtrip_preserves_close_to_tray_and_mini_pos() {
-        let cfg = SystemConfig {
-            close_to_tray: false,
-            mini_player_pos: Some((1480, 920)),
-        };
-        let raw = serde_json::to_string(&cfg).expect("serialize");
-        let parsed: SystemConfig = serde_json::from_str(&raw).expect("deserialize");
-        assert_eq!(parsed, cfg);
+    fn system_config_serde_roundtrip_preserves_all_close_actions_and_mini_pos() {
+        for action in CloseAction::ALL {
+            let cfg = SystemConfig {
+                close_action: action,
+                mini_player_pos: Some((1480, 920)),
+            };
+            let raw = serde_json::to_string(&cfg).expect("serialize");
+            assert!(!raw.contains("close_to_tray"));
+            let parsed: SystemConfig = serde_json::from_str(&raw).expect("deserialize");
+            assert_eq!(parsed, cfg);
+        }
     }
 }

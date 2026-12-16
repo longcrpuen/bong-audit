@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use bong::audio::{AudioEngine, AudioState, ProcessMemoryMb, read_process_memory_mb};
-use bong::auth::{AuthCredentials, SecretToken, SignInResult};
+use bong::auth::{SecretToken, SignInResult};
 use bong::db::Db;
 use bong::downloads::{DownloadEvent, DownloadManager};
 use bong::models::{
@@ -317,40 +317,9 @@ enum AuthOutcome {
         auth_gen: u64,
         message: String,
     },
-    RemoteLikeSyncFailed {
-        auth_gen: u64,
-        like_gen: u64,
-        track: Box<Track>,
-        revert_to_liked: bool,
-        message: Option<String>,
-    },
     SessionExpired {
         auth_gen: u64,
     },
-}
-
-fn format_like_sync_error_toast(lang: bong::config::AppLanguage, err: &ScError) -> String {
-    let base = crate::ui::i18n::tr(
-        lang,
-        "Không đồng bộ được lượt thích",
-        "Couldn't sync like",
-    );
-    match err {
-        ScError::ApiStatus(code, _) => format!("{base} (HTTP {code})"),
-        ScError::Timeout => format!(
-            "{base} ({})",
-            crate::ui::i18n::tr(lang, "Hết thời gian", "Timed out")
-        ),
-        ScError::Http(_) => format!(
-            "{base} ({})",
-            crate::ui::i18n::tr(lang, "Lỗi mạng", "Network error")
-        ),
-        ScError::ClientIdDiscovery => format!(
-            "{base} ({})",
-            crate::ui::i18n::tr(lang, "Lỗi client_id", "client_id error")
-        ),
-        _ => base.to_string(),
-    }
 }
 
 struct OwnedSmtcMetadata {
@@ -448,8 +417,6 @@ pub struct BongApp {
     home_feed_cancel: Option<CancellationToken>,
     liked_tracks: Vec<Track>,
     liked_ids: HashSet<u64>,
-    like_mutation_seq: u64,
-    track_like_gen: HashMap<u64, u64>,
     history: Vec<PlayHistoryEntry>,
     status_msg: String,
     error_msg: Option<String>,
@@ -610,10 +577,10 @@ impl BongApp {
         let mut account = AccountUiState::default();
         let mut startup_auth_pending = false;
         if has_config_path {
-            if let Ok(Some(saved_auth)) =
-                bong::auth::load_saved_auth_at(&bong::auth::auth_file_path(&data_dir))
+            if let Ok(Some(saved_token)) =
+                bong::auth::load_saved_token_at(&bong::auth::auth_file_path(&data_dir))
             {
-                sc.set_auth_credentials(saved_auth);
+                sc.set_oauth_token(saved_token);
                 account.is_loading_profile = true;
                 startup_auth_pending = true;
             }
@@ -676,8 +643,6 @@ impl BongApp {
             home_feed_cancel: None,
             liked_tracks,
             liked_ids,
-            like_mutation_seq: 0,
-            track_like_gen: HashMap::new(),
             history,
             status_msg: String::new(),
             error_msg: None,
@@ -751,8 +716,8 @@ impl BongApp {
         self.shell.classic().appearance.audio_dsp.taskbar_thumbbar
     }
 
-    pub fn close_to_tray(&self) -> bool {
-        self.shell.classic().appearance.system.close_to_tray
+    pub fn close_action(&self) -> bong::config::CloseAction {
+        self.shell.classic().appearance.system.close_action
     }
 
     pub fn mini_player_pos(&self) -> Option<(i32, i32)> {
@@ -1494,9 +1459,6 @@ impl BongApp {
     ) {
         let was_liked = self.liked_ids.contains(&track.id);
         let now_liked = !was_liked;
-        self.like_mutation_seq = self.like_mutation_seq.wrapping_add(1);
-        let like_gen = self.like_mutation_seq;
-        self.track_like_gen.insert(track.id, like_gen);
         self.apply_local_like_state(track, now_liked);
         if show_toast {
             let msg = if now_liked {
@@ -1531,49 +1493,6 @@ impl BongApp {
             }
             repaint_ctx.request_repaint();
         }));
-
-        if let Some(uid) = self.account.profile.as_ref().map(|p| p.id) {
-            let sc = self.sc.clone();
-            let auth_tx = self.auth_tx.clone();
-            let auth_gen = self.auth_gen;
-            let track_for_rollback = track.clone();
-            let track_id = track.id;
-            let lang = self.lang();
-            let repaint_ctx = ctx.clone();
-            let cancel = CancellationToken::new();
-            self.rt.spawn(async move {
-                let res = if now_liked {
-                    sc.like_track(uid, track_id, &cancel).await
-                } else {
-                    sc.unlike_track(uid, track_id, &cancel).await
-                };
-                match res {
-                    Ok(()) | Err(ScError::Cancelled) => {}
-                    Err(ScError::Unauthorized) => {
-                        let _ = auth_tx.send(AuthOutcome::RemoteLikeSyncFailed {
-                            auth_gen,
-                            like_gen,
-                            track: Box::new(track_for_rollback),
-                            revert_to_liked: was_liked,
-                            message: None,
-                        });
-                        let _ = auth_tx.send(AuthOutcome::SessionExpired { auth_gen });
-                        repaint_ctx.request_repaint();
-                    }
-                    Err(err) => {
-                        let message = format_like_sync_error_toast(lang, &err);
-                        let _ = auth_tx.send(AuthOutcome::RemoteLikeSyncFailed {
-                            auth_gen,
-                            like_gen,
-                            track: Box::new(track_for_rollback),
-                            revert_to_liked: was_liked,
-                            message: Some(message),
-                        });
-                        repaint_ctx.request_repaint();
-                    }
-                }
-            });
-        }
     }
 
     #[cfg(test)]
@@ -3673,14 +3592,14 @@ impl BongApp {
         self.shell.classic_mut().toast.show(msg, None, Instant::now());
     }
 
-    fn complete_sign_in_with_credentials(&mut self, ctx: &egui::Context, creds: AuthCredentials) {
+    fn complete_sign_in_with_token(&mut self, ctx: &egui::Context, token: SecretToken) {
         self.auth_gen = self.auth_gen.wrapping_add(1);
         self.cancel_account_tasks();
-        self.sc.set_auth_credentials(creds.clone());
+        self.sc.set_oauth_token(token.clone());
         let auth_path = bong::auth::auth_file_path(&self.data_dir);
         let _ = self.db_ui_tx.send(Box::new(move |_db| {
-            if let Err(err) = bong::auth::save_auth_at(&auth_path, &creds) {
-                tracing::warn!("Failed to persist DPAPI auth credentials: {err}");
+            if let Err(err) = bong::auth::save_token_at(&auth_path, token.as_str()) {
+                tracing::warn!("Failed to persist DPAPI oauth token: {err}");
             }
         }));
         self.account.status_error = None;
@@ -4048,9 +3967,9 @@ impl BongApp {
     fn poll_auth_events(&mut self, ctx: &egui::Context) {
         if let Some(rx) = self.signin_rx.take() {
             match rx.try_recv() {
-                Ok(SignInResult::Success(creds)) => {
+                Ok(SignInResult::Success(token)) => {
                     self.account.is_signing_in = false;
-                    self.complete_sign_in_with_credentials(ctx, creds);
+                    self.complete_sign_in_with_token(ctx, token);
                 }
                 Ok(SignInResult::Cancelled) => {
                     self.account.is_signing_in = false;
@@ -4300,37 +4219,6 @@ impl BongApp {
                     self.account.followings.loading = false;
                     self.account.followings.loading_more = false;
                     tracing::warn!("Remote followings load error: {message}");
-                }
-                AuthOutcome::RemoteLikeSyncFailed {
-                    auth_gen,
-                    like_gen,
-                    track,
-                    revert_to_liked,
-                    message,
-                } => {
-                    if auth_gen != self.auth_gen {
-                        continue;
-                    }
-                    if self.track_like_gen.get(&track.id).copied() == Some(like_gen) {
-                        self.apply_local_like_state(&track, revert_to_liked);
-                        let track_db = *track;
-                        let bg_tx = self.bg_tx.clone();
-                        let repaint_ctx = ctx.clone();
-                        let _ = self.db_ui_tx.send(Box::new(move |db| {
-                            if db.is_liked(track_db.id).ok() != Some(revert_to_liked) {
-                                let _ = db.toggle_like(&track_db);
-                            }
-                            let res = db.list_liked_tracks().map_err(|e| e.to_string());
-                            let _ = bg_tx.send(BgOutcome::LikedLoaded(res));
-                            repaint_ctx.request_repaint();
-                        }));
-                        if let Some(msg) = message {
-                            self.shell
-                                .classic_mut()
-                                .toast
-                                .show(msg, None, Instant::now());
-                        }
-                    }
                 }
                 AuthOutcome::SessionExpired { auth_gen } => {
                     if auth_gen == self.auth_gen {
@@ -4876,7 +4764,7 @@ impl BongApp {
         }
         if let Some(raw_token) = actions.submit_manual_token {
             if let Some(secret) = SecretToken::new(raw_token) {
-                self.complete_sign_in_with_credentials(ctx, AuthCredentials::new(secret, None));
+                self.complete_sign_in_with_token(ctx, secret);
             } else {
                 let msg = self
                     .tr("oauth_token không hợp lệ.", "Invalid oauth_token.")
@@ -8024,30 +7912,7 @@ mod tests {
     }
 
     #[test]
-    fn format_like_sync_error_toast_is_concise_and_preserves_http_status() {
-        use bong::config::AppLanguage;
-        let vi_403 = format_like_sync_error_toast(
-            AppLanguage::Vi,
-            &ScError::ApiStatus(403, "Forbidden verbose upstream html payload".into()),
-        );
-        assert_eq!(vi_403, "Không đồng bộ được lượt thích (HTTP 403)");
-        assert!(vi_403.chars().count() <= 48);
-
-        let en_403 = format_like_sync_error_toast(
-            AppLanguage::En,
-            &ScError::ApiStatus(403, "Forbidden".into()),
-        );
-        assert_eq!(en_403, "Couldn't sync like (HTTP 403)");
-
-        let vi_timeout = format_like_sync_error_toast(AppLanguage::Vi, &ScError::Timeout);
-        assert_eq!(vi_timeout, "Không đồng bộ được lượt thích (Hết thời gian)");
-
-        let en_timeout = format_like_sync_error_toast(AppLanguage::En, &ScError::Timeout);
-        assert_eq!(en_timeout, "Couldn't sync like (Timed out)");
-    }
-
-    #[test]
-    fn optimistic_like_and_unlike_revert_cleanly_on_remote_failure() {
+    fn heart_toggle_updates_local_sqlite_and_state_without_remote_errors() {
         use bong::config::AppLanguage;
         use bong::models::AccountProfile;
 
@@ -8062,6 +7927,18 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = BongApp::new(rt, db.clone(), sc, engine, None, "Test GPU".into());
         app.shell.classic_mut().appearance.language = AppLanguage::En;
+        app.account.profile = Some(AccountProfile {
+            id: 42,
+            username: "tester".into(),
+            full_name: None,
+            permalink: "tester".into(),
+            permalink_url: "https://soundcloud.com/tester".into(),
+            avatar_url: None,
+            followers_count: 0,
+            followings_count: 0,
+            track_count: 0,
+            playlist_count: 0,
+        });
 
         let track = Track {
             id: 777,
@@ -8084,115 +7961,28 @@ mod tests {
             false
         };
 
-        // 1. Optimistic LIKE fails remotely (HTTP 403) -> reverts liked_ids, liked_tracks, and DB + shows toast.
         app.toggle_like_track_with_toast(&ctx, &track, true);
         assert!(app.liked_ids.contains(&track.id));
         assert!(app.liked_tracks.iter().any(|t| t.id == track.id));
         assert!(wait_db_liked(&db, track.id, true));
         app.poll_async_results();
-
-        let like_gen = app.like_mutation_seq;
-        let err_msg = format_like_sync_error_toast(
-            AppLanguage::En,
-            &ScError::ApiStatus(403, "blocked".into()),
-        );
-        app.auth_tx
-            .send(AuthOutcome::RemoteLikeSyncFailed {
-                auth_gen: app.auth_gen,
-                like_gen,
-                track: Box::new(track.clone()),
-                revert_to_liked: false,
-                message: Some(err_msg.clone()),
-            })
-            .expect("send fail");
         app.poll_auth_events(&ctx);
-        assert!(!app.liked_ids.contains(&track.id));
-        assert!(!app.liked_tracks.iter().any(|t| t.id == track.id));
+        assert!(app.liked_ids.contains(&track.id));
         assert_eq!(
             app.shell.classic().toast.message.as_deref(),
-            Some(err_msg.as_str())
+            Some("Liked \"Cloud Nine\"")
         );
-        assert!(wait_db_liked(&db, track.id, false));
-        app.poll_async_results();
-        assert!(!app.liked_ids.contains(&track.id));
-        assert!(!app.liked_tracks.iter().any(|t| t.id == track.id));
 
-        // 2. Optimistic UNLIKE fails remotely -> restores liked_ids, liked_tracks, and DB + shows toast.
-        app.toggle_like_track_with_toast(&ctx, &track, false);
-        assert!(wait_db_liked(&db, track.id, true));
-        app.poll_async_results();
         app.toggle_like_track_with_toast(&ctx, &track, true);
         assert!(!app.liked_ids.contains(&track.id));
+        assert!(!app.liked_tracks.iter().any(|t| t.id == track.id));
         assert!(wait_db_liked(&db, track.id, false));
         app.poll_async_results();
-
-        let unlike_gen = app.like_mutation_seq;
-        app.auth_tx
-            .send(AuthOutcome::RemoteLikeSyncFailed {
-                auth_gen: app.auth_gen,
-                like_gen: unlike_gen,
-                track: Box::new(track.clone()),
-                revert_to_liked: true,
-                message: Some(err_msg.clone()),
-            })
-            .expect("send fail");
         app.poll_auth_events(&ctx);
-        assert!(app.liked_ids.contains(&track.id));
-        assert!(app.liked_tracks.iter().any(|t| t.id == track.id));
-        assert!(wait_db_liked(&db, track.id, true));
-        app.poll_async_results();
-        assert!(app.liked_ids.contains(&track.id));
-        assert!(app.liked_tracks.iter().any(|t| t.id == track.id));
+        assert!(!app.liked_ids.contains(&track.id));
         assert_eq!(
             app.shell.classic().toast.message.as_deref(),
-            Some(err_msg.as_str())
+            Some("Removed from likes")
         );
-
-        // 3. Stale failure from an older toggle does NOT clobber a newer user toggle.
-        app.toggle_like_track_with_toast(&ctx, &track, false);
-        assert!(!app.liked_ids.contains(&track.id));
-        assert!(wait_db_liked(&db, track.id, false));
-        app.poll_async_results();
-        app.auth_tx
-            .send(AuthOutcome::RemoteLikeSyncFailed {
-                auth_gen: app.auth_gen,
-                like_gen: unlike_gen,
-                track: Box::new(track.clone()),
-                revert_to_liked: true,
-                message: Some("stale".into()),
-            })
-            .expect("send stale");
-        app.poll_auth_events(&ctx);
-        assert!(!app.liked_ids.contains(&track.id));
-        assert_eq!(db.is_liked(track.id).ok(), Some(false));
-
-        // 4. End-to-end signed-in toggle_like_track_with_toast when sc.like_track fails (Unauthorized)
-        //    reverts local like state and DB cleanly.
-        app.account.profile = Some(AccountProfile {
-            id: 42,
-            username: "tester".into(),
-            full_name: None,
-            permalink: "tester".into(),
-            permalink_url: "https://soundcloud.com/tester".into(),
-            avatar_url: None,
-            followers_count: 0,
-            followings_count: 0,
-            track_count: 0,
-            playlist_count: 0,
-        });
-        app.toggle_like_track_with_toast(&ctx, &track, true);
-        assert!(app.liked_ids.contains(&track.id));
-        for _ in 0..50 {
-            app.poll_auth_events(&ctx);
-            if !app.liked_ids.contains(&track.id) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(!app.liked_ids.contains(&track.id));
-        assert!(!app.liked_tracks.iter().any(|t| t.id == track.id));
-        assert!(wait_db_liked(&db, track.id, false));
-        app.poll_async_results();
-        assert!(!app.liked_ids.contains(&track.id));
     }
 }

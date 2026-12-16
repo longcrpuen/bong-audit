@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use crate::auth::{AuthCredentials, SecretToken};
+use crate::auth::SecretToken;
 use crate::db::{Db, DbError};
 use crate::models::{
     AccountProfile, ArtistProfile, ArtistSummary, ChartKind, ExploreGenre, FeedEntryKind, FeedItem,
@@ -672,16 +672,12 @@ pub type SoundCloudClient = ScClient;
 
 const API_BASE: &str = "https://api-v2.soundcloud.com";
 const SOUNDCLOUD_HOME_URL: &str = "https://soundcloud.com";
-const SOUNDCLOUD_ORIGIN: &str = "https://soundcloud.com";
-const SOUNDCLOUD_REFERER: &str = "https://soundcloud.com/";
-const SOUNDCLOUD_MUTATION_ACCEPT: &str = "application/json, text/javascript, */*; q=0.01";
-const DEFAULT_APP_VERSION: &str = "1734350892";
 const MAX_ASSET_SCRIPTS_TO_SCAN: usize = 8;
 /// Tight connect/API/chunk timeouts so stalled endpoints fail fast and cannot hang switches.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CHUNK_STALL_TIMEOUT: Duration = Duration::from_secs(5);
-pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScError {
@@ -715,8 +711,7 @@ pub struct ScClient {
     db: Db,
     api_base: String,
     client_id: Arc<RwLock<Option<String>>>,
-    app_version: Arc<RwLock<String>>,
-    oauth_credentials: Arc<std::sync::RwLock<Option<(u64, AuthCredentials)>>>,
+    oauth_token: Arc<std::sync::RwLock<Option<(u64, SecretToken)>>>,
     next_oauth_gen: Arc<AtomicU64>,
     expired_oauth_gen: Arc<AtomicU64>,
     refresh_lock: Arc<Mutex<()>>,
@@ -746,7 +741,7 @@ impl ScClient {
 
     fn new_with_base(db: Db, api_base: String) -> Result<Self, ScError> {
         let base_parsed = reqwest::Url::parse(&api_base).ok();
-        let oauth_credentials: Arc<std::sync::RwLock<Option<(u64, AuthCredentials)>>> =
+        let oauth_token: Arc<std::sync::RwLock<Option<(u64, SecretToken)>>> =
             Arc::new(std::sync::RwLock::new(None));
         let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 10 {
@@ -799,8 +794,7 @@ impl ScClient {
             db,
             api_base,
             client_id: Arc::new(RwLock::new(None)),
-            app_version: Arc::new(RwLock::new(DEFAULT_APP_VERSION.to_string())),
-            oauth_credentials,
+            oauth_token,
             next_oauth_gen: Arc::new(AtomicU64::new(1)),
             expired_oauth_gen: Arc::new(AtomicU64::new(0)),
             refresh_lock: Arc::new(Mutex::new(())),
@@ -810,27 +804,23 @@ impl ScClient {
         })
     }
 
-    pub fn set_auth_credentials(&self, creds: AuthCredentials) {
+    pub fn set_oauth_token(&self, token: SecretToken) {
         let gen_id = self.next_oauth_gen.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut guard) = self.oauth_credentials.write() {
-            *guard = Some((gen_id, creds));
+        if let Ok(mut guard) = self.oauth_token.write() {
+            *guard = Some((gen_id, token));
         }
         self.expired_oauth_gen.store(0, Ordering::Release);
     }
 
-    pub fn set_oauth_token(&self, token: SecretToken) {
-        self.set_auth_credentials(AuthCredentials::new(token, None));
-    }
-
     pub fn clear_oauth_token(&self) {
-        if let Ok(mut guard) = self.oauth_credentials.write() {
+        if let Ok(mut guard) = self.oauth_token.write() {
             *guard = None;
         }
         self.expired_oauth_gen.store(0, Ordering::Release);
     }
 
     pub fn is_authenticated(&self) -> bool {
-        self.oauth_credentials
+        self.oauth_token
             .read()
             .map(|g| g.is_some())
             .unwrap_or(false)
@@ -839,7 +829,7 @@ impl ScClient {
     /// Returns `true` once when any endpoint received HTTP 401 for the currently active OAuth token.
     pub fn take_session_expired(&self) -> bool {
         let current_gen = self
-            .oauth_credentials
+            .oauth_token
             .read()
             .ok()
             .and_then(|g| g.as_ref().map(|(id, _)| *id));
@@ -851,20 +841,13 @@ impl ScClient {
             .is_ok()
     }
 
-    fn current_auth_credentials(&self) -> Option<(u64, AuthCredentials)> {
-        self.oauth_credentials.read().ok().and_then(|g| g.clone())
-    }
-
-    fn current_datadome_cookie(&self) -> Option<SecretToken> {
-        self.oauth_credentials
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().and_then(|(_, creds)| creds.datadome.clone()))
+    fn current_oauth_token(&self) -> Option<(u64, SecretToken)> {
+        self.oauth_token.read().ok().and_then(|g| g.clone())
     }
 
     fn mark_oauth_expired(&self, req_gen: u64) {
         let current_gen = self
-            .oauth_credentials
+            .oauth_token
             .read()
             .ok()
             .and_then(|g| g.as_ref().map(|(id, _)| *id));
@@ -942,9 +925,6 @@ impl ScClient {
 
         let home_bytes = read_bytes(home_resp, cancel).await?;
         let html = String::from_utf8_lossy(&home_bytes);
-        if let Some(ver) = client_id::extract_app_version_from_html(&html) {
-            *self.app_version.write().await = ver;
-        }
         let script_urls = client_id::extract_script_urls(&html);
 
         for asset_url in script_urls.into_iter().rev().take(MAX_ASSET_SCRIPTS_TO_SCAN) {
@@ -1012,10 +992,10 @@ impl ScClient {
         let api_base = reqwest::Url::parse(&self.api_base).ok();
         let mut req = self.http.request(method, url.clone());
         let sent_oauth_gen = if is_allowed_oauth_url(&url, api_base.as_ref()) {
-            if let Some((gen_id, creds)) = self.current_auth_credentials() {
+            if let Some((gen_id, token)) = self.current_oauth_token() {
                 req = req.header(
                     reqwest::header::AUTHORIZATION,
-                    format!("OAuth {}", creds.oauth_token.as_str()),
+                    format!("OAuth {}", token.as_str()),
                 );
                 Some(gen_id)
             } else {
@@ -1089,144 +1069,6 @@ impl ScClient {
         }
 
         Ok(bytes)
-    }
-
-    async fn send_mutation_request(
-        &self,
-        method: reqwest::Method,
-        url: reqwest::Url,
-        datadome: Option<&SecretToken>,
-        cancel: &CancellationToken,
-    ) -> Result<(reqwest::Response, Option<u64>), ScError> {
-        if cancel.is_cancelled() {
-            return Err(ScError::Cancelled);
-        }
-        let api_base = reqwest::Url::parse(&self.api_base).ok();
-        if !is_allowed_oauth_url(&url, api_base.as_ref()) {
-            return Err(ScError::InvalidUrl);
-        }
-        let Some((gen_id, creds)) = self.current_auth_credentials() else {
-            return Err(ScError::Unauthorized);
-        };
-        let mut req = self
-            .http
-            .request(method.clone(), url)
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("OAuth {}", creds.oauth_token.as_str()),
-            )
-            .header(reqwest::header::ORIGIN, SOUNDCLOUD_ORIGIN)
-            .header(reqwest::header::REFERER, SOUNDCLOUD_REFERER)
-            .header(reqwest::header::ACCEPT, SOUNDCLOUD_MUTATION_ACCEPT)
-            .header("Sec-Fetch-Site", "same-site")
-            .header("Sec-Fetch-Mode", "cors")
-            .header("Sec-Fetch-Dest", "empty");
-        if let Some(dd) = datadome {
-            req = req.header(
-                reqwest::header::COOKIE,
-                format!("datadome={}", dd.as_str()),
-            );
-        }
-        if method == reqwest::Method::PUT {
-            req = req
-                .header(reqwest::header::CONTENT_LENGTH, "0")
-                .body(Vec::<u8>::new());
-        }
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(ScError::Cancelled),
-            res = tokio::time::timeout(API_REQUEST_TIMEOUT, req.send()) => {
-                match res {
-                    Ok(inner) => Ok((inner?, Some(gen_id))),
-                    Err(_) => Err(ScError::Timeout),
-                }
-            }
-        }
-    }
-
-    async fn send_api_mutation(
-        &self,
-        method: reqwest::Method,
-        base_url: &str,
-        datadome: Option<&SecretToken>,
-        cancel: &CancellationToken,
-    ) -> Result<(), ScError> {
-        if !self.is_authenticated() {
-            return Err(ScError::Unauthorized);
-        }
-        let client_id = self.get_client_id(cancel).await?;
-        let app_version = self.app_version.read().await.clone();
-        let url =
-            build_url_preserving_client_id(base_url, &[("app_version", &app_version)], &client_id)?;
-        let (resp, sent_oauth_gen) = self
-            .send_mutation_request(method.clone(), url, datadome, cancel)
-            .await?;
-
-        if resp.status() == StatusCode::UNAUTHORIZED {
-            if let Some(req_gen) = sent_oauth_gen {
-                self.mark_oauth_expired(req_gen);
-            }
-            return Err(ScError::Unauthorized);
-        }
-
-        let resp = if resp.status() == StatusCode::FORBIDDEN {
-            let has_datadome_header = resp.headers().contains_key("x-datadome");
-            let forbidden_bytes = read_bytes(resp, cancel).await?;
-            if has_datadome_header || is_datadome_challenge_body(&forbidden_bytes) {
-                let snippet = truncate_response_snippet(&forbidden_bytes, 240);
-                warn!(
-                    method = %method,
-                    endpoint = %base_url,
-                    status = StatusCode::FORBIDDEN.as_u16(),
-                    has_datadome_header,
-                    body = %snippet,
-                    "SoundCloud API mutation blocked by DataDome; skipping client_id retry"
-                );
-                return Err(ScError::ApiStatus(StatusCode::FORBIDDEN.as_u16(), snippet));
-            }
-            let fresh_id = self.refresh_client_id(&client_id, cancel).await?;
-            let fresh_ver = self.app_version.read().await.clone();
-            let retry_url = build_url_preserving_client_id(
-                base_url,
-                &[("app_version", &fresh_ver)],
-                &fresh_id,
-            )?;
-            let (retry_resp, retry_oauth_gen) = self
-                .send_mutation_request(method.clone(), retry_url, datadome, cancel)
-                .await?;
-            if retry_resp.status() == StatusCode::UNAUTHORIZED {
-                if let Some(req_gen) = retry_oauth_gen {
-                    self.mark_oauth_expired(req_gen);
-                }
-                return Err(ScError::Unauthorized);
-            }
-            retry_resp
-        } else {
-            resp
-        };
-
-        let status = resp.status();
-        let bytes = read_bytes(resp, cancel).await?;
-        if method == reqwest::Method::DELETE && status == StatusCode::NOT_FOUND {
-            debug!(
-                method = %method,
-                endpoint = %base_url,
-                "SoundCloud API DELETE returned 404; treating as idempotent success"
-            );
-            return Ok(());
-        }
-        if !status.is_success() {
-            let snippet = truncate_response_snippet(&bytes, 240);
-            warn!(
-                method = %method,
-                endpoint = %base_url,
-                status = status.as_u16(),
-                body = %snippet,
-                "SoundCloud API mutation failed"
-            );
-            return Err(ScError::ApiStatus(status.as_u16(), snippet));
-        }
-        Ok(())
     }
 
     async fn request_json_with_refresh<T: serde::de::DeserializeOwned>(
@@ -2083,37 +1925,6 @@ impl ScClient {
         Track::parse_page_bytes(&bytes)
     }
 
-    /// Likes `track_id` on SoundCloud for the authenticated user (`PUT /users/{user_id}/track_likes/{track_id}`).
-    pub async fn like_track(
-        &self,
-        user_id: u64,
-        track_id: u64,
-        cancel: &CancellationToken,
-    ) -> Result<(), ScError> {
-        let endpoint = format!("{}/users/{user_id}/track_likes/{track_id}", self.api_base);
-        let datadome = self.current_datadome_cookie();
-        self.send_api_mutation(reqwest::Method::PUT, &endpoint, datadome.as_ref(), cancel)
-            .await
-    }
-
-    /// Unlikes `track_id` on SoundCloud for the authenticated user (`DELETE /users/{user_id}/track_likes/{track_id}`).
-    pub async fn unlike_track(
-        &self,
-        user_id: u64,
-        track_id: u64,
-        cancel: &CancellationToken,
-    ) -> Result<(), ScError> {
-        let endpoint = format!("{}/users/{user_id}/track_likes/{track_id}", self.api_base);
-        let datadome = self.current_datadome_cookie();
-        self.send_api_mutation(
-            reqwest::Method::DELETE,
-            &endpoint,
-            datadome.as_ref(),
-            cancel,
-        )
-        .await
-    }
-
     /// Fetches playlists owned/created by `user_id` (`/users/{user_id}/playlists`).
     pub async fn fetch_my_playlists(
         &self,
@@ -2638,26 +2449,6 @@ impl ScPageItem for PlaylistSummary {
             items: collect_unique_playlists(resp.collection),
             next_href: normalize_next_href(resp.next_href),
         })
-    }
-}
-
-/// Returns true when a 403 response body contains a DataDome challenge marker.
-fn is_datadome_challenge_body(bytes: &[u8]) -> bool {
-    String::from_utf8_lossy(bytes)
-        .to_ascii_lowercase()
-        .contains("captcha-delivery.com")
-}
-
-/// Collapses whitespace and truncates an HTTP response body for safe diagnostic logging.
-fn truncate_response_snippet(bytes: &[u8], max_chars: usize) -> String {
-    let raw = String::from_utf8_lossy(bytes);
-    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = collapsed.chars();
-    let snippet: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{snippet}...")
-    } else {
-        snippet
     }
 }
 
@@ -5654,353 +5445,5 @@ mod tests {
 
         api_srv.abort();
         ext_srv.abort();
-    }
-
-    #[tokio::test]
-    async fn like_and_unlike_send_web_headers_query_params_and_handle_403_retry_and_401() {
-        use std::sync::Mutex as StdMutex;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let captured: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
-        let captured_srv = Arc::clone(&captured);
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-
-        let srv = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let captured_srv = Arc::clone(&captured_srv);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    let first_line = req.lines().next().unwrap_or("").to_string();
-                    captured_srv.lock().unwrap().push(req);
-
-                    let resp = if first_line.contains("track_likes/401") {
-                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 14\r\n\r\n{\"err\":\"auth\"}"
-                    } else if first_line.contains("track_likes/403")
-                        && first_line.contains("client_id=StaleClientIdToken1234567890")
-                    {
-                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 15\r\n\r\n{\"err\":\"stale\"}"
-                    } else if first_line.contains("track_likes/500") {
-                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 19\r\n\r\nupstream error body"
-                    } else {
-                        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrue"
-                    };
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
-
-        let db = Db::open_in_memory().expect("db");
-        db.set_cached_client_id("StaleClientIdToken1234567890")
-            .expect("seed client_id");
-        let sc = ScClient::new_with_api_base(db, format!("http://{addr}"))
-            .expect("sc")
-            .with_test_refresh_client_id("FreshClientIdToken0987654321");
-        let cancel = CancellationToken::new();
-        sc.set_oauth_token(SecretToken::new("like-oauth-tok-999").unwrap());
-
-        // 1. PUT like_track with headers, empty body / Content-Length: 0, client_id + app_version
-        sc.like_track(42, 1001, &cancel).await.expect("like ok");
-        // 2. DELETE unlike_track
-        sc.unlike_track(42, 1001, &cancel).await.expect("unlike ok");
-        // 3. 403 refreshes client_id and retries once cleanly
-        sc.like_track(42, 403, &cancel)
-            .await
-            .expect("403 retry should succeed with fresh client_id");
-        // 4. Non-2xx returns ApiStatus with status code and body snippet
-        let err_500 = sc.like_track(42, 500, &cancel).await.unwrap_err();
-        match err_500 {
-            ScError::ApiStatus(code, body) => {
-                assert_eq!(code, 500);
-                assert!(body.contains("upstream error body"));
-            }
-            other => panic!("expected ApiStatus(500), got {other:?}"),
-        }
-        // 5. 401 maps to Unauthorized and latches generation-scoped session expiry
-        let err_401 = sc.unlike_track(42, 401, &cancel).await.unwrap_err();
-        assert!(matches!(err_401, ScError::Unauthorized));
-        assert!(sc.take_session_expired());
-        assert!(!sc.take_session_expired());
-
-        let reqs = captured.lock().unwrap().clone();
-        assert!(reqs.len() >= 6, "expected PUT, DELETE, 403+retry, 500, 401");
-
-        let put_req = &reqs[0];
-        let put_line = put_req.lines().next().unwrap_or("");
-        assert!(put_line.starts_with("PUT /users/42/track_likes/1001?"));
-        assert!(put_line.contains("client_id=StaleClientIdToken1234567890"));
-        assert!(put_line.contains(&format!("app_version={DEFAULT_APP_VERSION}")));
-        let put_lower = put_req.to_ascii_lowercase();
-        assert!(put_lower.contains("authorization: oauth like-oauth-tok-999"));
-        assert!(put_lower.contains("origin: https://soundcloud.com"));
-        assert!(put_lower.contains("referer: https://soundcloud.com/"));
-        assert!(put_lower.contains("accept: application/json, text/javascript, */*; q=0.01"));
-        assert!(put_lower.contains("sec-fetch-site: same-site"));
-        assert!(put_lower.contains("sec-fetch-mode: cors"));
-        assert!(put_lower.contains("sec-fetch-dest: empty"));
-        assert!(put_lower.contains("content-length: 0"));
-
-        let del_req = &reqs[1];
-        let del_line = del_req.lines().next().unwrap_or("");
-        assert!(del_line.starts_with("DELETE /users/42/track_likes/1001?"));
-        assert!(del_line.contains("client_id=StaleClientIdToken1234567890"));
-        assert!(del_line.contains(&format!("app_version={DEFAULT_APP_VERSION}")));
-        let del_lower = del_req.to_ascii_lowercase();
-        assert!(del_lower.contains("authorization: oauth like-oauth-tok-999"));
-        assert!(del_lower.contains("origin: https://soundcloud.com"));
-        assert!(del_lower.contains("referer: https://soundcloud.com/"));
-        assert!(del_lower.contains("sec-fetch-site: same-site"));
-        assert!(del_lower.contains("sec-fetch-mode: cors"));
-        assert!(del_lower.contains("sec-fetch-dest: empty"));
-
-        let retry_line = reqs[3].lines().next().unwrap_or("");
-        assert!(retry_line.starts_with("PUT /users/42/track_likes/403?"));
-        assert!(retry_line.contains("client_id=FreshClientIdToken0987654321"));
-
-        srv.abort();
-    }
-
-    #[tokio::test]
-    async fn mutation_attaches_host_scoped_datadome_cookie_and_delete_404_is_idempotent() {
-        use std::sync::Mutex as StdMutex;
-        use std::sync::atomic::AtomicBool;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let ext_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ext");
-        let ext_addr = ext_listener.local_addr().expect("ext addr");
-        let ext_received_secret = Arc::new(AtomicBool::new(false));
-        let ext_flag = Arc::clone(&ext_received_secret);
-        let ext_srv = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = ext_listener.accept().await else {
-                    break;
-                };
-                let ext_flag = Arc::clone(&ext_flag);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
-                    if req.contains("cookie:") || req.contains("datadome") || req.contains("authorization:") {
-                        ext_flag.store(true, Ordering::SeqCst);
-                    }
-                    let _ = sock
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                        .await;
-                });
-            }
-        });
-
-        let captured: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
-        let captured_srv = Arc::clone(&captured);
-        let api_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind api");
-        let api_addr = api_listener.local_addr().expect("api addr");
-        let ext_url = format!("http://{ext_addr}/users/42/track_likes/999");
-
-        let api_srv = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = api_listener.accept().await else {
-                    break;
-                };
-                let captured_srv = Arc::clone(&captured_srv);
-                let ext_url = ext_url.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    let first_line = req.lines().next().unwrap_or("").to_string();
-                    captured_srv.lock().unwrap().push(req);
-
-                    let resp = if first_line.contains("track_likes/404") {
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found".to_string()
-                    } else if first_line.contains("track_likes/302") {
-                        format!(
-                            "HTTP/1.1 302 Found\r\nLocation: {ext_url}\r\nContent-Length: 0\r\n\r\n"
-                        )
-                    } else {
-                        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrue".to_string()
-                    };
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
-
-        let db = Db::open_in_memory().expect("db");
-        db.set_cached_client_id("ValidCachedClientIdToken1234567890")
-            .expect("seed client_id");
-        let sc = ScClient::new_with_api_base(db, format!("http://{api_addr}")).expect("sc");
-        let cancel = CancellationToken::new();
-
-        let dd_cookie = SecretToken::new_cookie_value("dd~TestCookieValue_42").expect("dd");
-        sc.set_auth_credentials(AuthCredentials::new(
-            SecretToken::new("oauth-tok-dd-test").expect("oauth"),
-            Some(dd_cookie.clone()),
-        ));
-
-        // 1. PUT & DELETE to allowed api_base attach `Cookie: datadome=<value>`
-        sc.like_track(42, 2001, &cancel).await.expect("like with dd");
-        sc.unlike_track(42, 2001, &cancel)
-            .await
-            .expect("unlike with dd");
-
-        // 2. DELETE returning 404 is treated as idempotent success; PUT returning 404 still errors
-        sc.unlike_track(42, 404, &cancel)
-            .await
-            .expect("DELETE 404 must be idempotent success");
-        let put_404 = sc.like_track(42, 404, &cancel).await.unwrap_err();
-        assert!(matches!(put_404, ScError::ApiStatus(404, _)));
-
-        // 3. Off-host mutation URL is rejected before sending (never leaks datadome cookie)
-        let off_host_err = sc
-            .send_api_mutation(
-                reqwest::Method::PUT,
-                &format!("http://{ext_addr}/users/42/track_likes/999"),
-                Some(&dd_cookie),
-                &cancel,
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(off_host_err, ScError::InvalidUrl));
-
-        // 4. Cross-host redirect during mutation is blocked (never leaks datadome cookie)
-        let redir_err = sc.like_track(42, 302, &cancel).await.unwrap_err();
-        assert!(matches!(redir_err, ScError::Http(_)));
-
-        // 5. GET to external host never leaks datadome cookie either
-        let _ = sc
-            .send_get(
-                reqwest::Url::parse(&format!("http://{ext_addr}/cdn/track.mp3")).unwrap(),
-                &cancel,
-            )
-            .await
-            .expect("get ext");
-        assert!(
-            !ext_received_secret.load(Ordering::SeqCst),
-            "Cookie/Authorization leaked to external host"
-        );
-
-        // 6. Clearing auth clears datadome too; setting oauth token alone omits Cookie header
-        sc.clear_oauth_token();
-        assert!(sc.current_datadome_cookie().is_none());
-        sc.set_oauth_token(SecretToken::new("oauth-no-dd").expect("oauth"));
-        assert!(sc.current_datadome_cookie().is_none());
-        sc.like_track(42, 2002, &cancel)
-            .await
-            .expect("like without dd");
-
-        let reqs = captured.lock().unwrap().clone();
-        assert!(reqs.len() >= 6);
-        assert!(
-            reqs[0]
-                .to_ascii_lowercase()
-                .contains("cookie: datadome=dd~testcookievalue_42")
-        );
-        assert!(
-            reqs[1]
-                .to_ascii_lowercase()
-                .contains("cookie: datadome=dd~testcookievalue_42")
-        );
-        assert!(
-            reqs[2]
-                .to_ascii_lowercase()
-                .contains("cookie: datadome=dd~testcookievalue_42")
-        );
-        let last_req = reqs.last().expect("last req").to_ascii_lowercase();
-        assert!(!last_req.contains("cookie:"));
-
-        api_srv.abort();
-        ext_srv.abort();
-    }
-
-    #[tokio::test]
-    async fn datadome_403_skips_client_id_refresh_retry_and_sends_sec_fetch_headers() {
-        use std::sync::Mutex as StdMutex;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let captured: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
-        let captured_srv = Arc::clone(&captured);
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-
-        let srv = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let captured_srv = Arc::clone(&captured_srv);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    let first_line = req.lines().next().unwrap_or("").to_string();
-                    captured_srv.lock().unwrap().push(req);
-
-                    let resp = if first_line.contains("track_likes/4031") {
-                        let body = "{\"blocked\":\"dd_hdr\"}";
-                        format!(
-                            "HTTP/1.1 403 Forbidden\r\nX-DataDome: protected\r\nContent-Length: {}\r\n\r\n{body}",
-                            body.len()
-                        )
-                    } else {
-                        let body = "{\"url\":\"https://geo.captcha-delivery.com/captcha/\"}";
-                        format!(
-                            "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\n\r\n{body}",
-                            body.len()
-                        )
-                    };
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
-
-        let db = Db::open_in_memory().expect("db");
-        db.set_cached_client_id("OriginalClientIdToken1234567890")
-            .expect("seed client_id");
-        let sc = ScClient::new_with_api_base(db.clone(), format!("http://{addr}"))
-            .expect("sc")
-            .with_test_refresh_client_id("RefreshedClientIdShouldNotBeUsed");
-        let cancel = CancellationToken::new();
-        sc.set_oauth_token(SecretToken::new("dd-403-oauth-token").expect("oauth"));
-
-        // 1. 403 with `x-datadome` header returns immediately without refreshing client_id or retrying.
-        let err_hdr = sc.like_track(42, 4031, &cancel).await.unwrap_err();
-        match err_hdr {
-            ScError::ApiStatus(403, body) => assert!(body.contains("dd_hdr")),
-            other => panic!("expected ApiStatus(403), got {other:?}"),
-        }
-        assert_eq!(
-            captured.lock().unwrap().len(),
-            1,
-            "x-datadome 403 must not retry"
-        );
-        assert_eq!(
-            db.get_cached_client_id(3600).expect("db").as_deref(),
-            Some("OriginalClientIdToken1234567890"),
-            "client_id must not be refreshed on x-datadome 403"
-        );
-
-        // 2. 403 with `captcha-delivery.com` in body also skips retry immediately.
-        let err_body = sc.unlike_track(42, 4032, &cancel).await.unwrap_err();
-        match err_body {
-            ScError::ApiStatus(403, body) => assert!(body.contains("captcha-delivery.com")),
-            other => panic!("expected ApiStatus(403), got {other:?}"),
-        }
-        let reqs = captured.lock().unwrap().clone();
-        assert_eq!(reqs.len(), 2, "captcha-delivery.com 403 must not retry");
-        for req in &reqs {
-            let lower = req.to_ascii_lowercase();
-            assert!(lower.contains("sec-fetch-site: same-site"));
-            assert!(lower.contains("sec-fetch-mode: cors"));
-            assert!(lower.contains("sec-fetch-dest: empty"));
-        }
-
-        srv.abort();
     }
 }

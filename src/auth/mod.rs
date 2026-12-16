@@ -38,28 +38,6 @@ impl SecretToken {
         }
     }
 
-    /// Validates a cookie value token (such as `datadome`): non-empty ASCII-graphic bytes
-    /// with no `;` separator so it cannot inject extra cookies into a `Cookie` header.
-    pub fn new_cookie_value(raw: impl Into<String>) -> Option<Self> {
-        let mut s = raw.into();
-        let trimmed = s.trim();
-        if trimmed.is_empty()
-            || !trimmed
-                .bytes()
-                .all(|b| b.is_ascii_graphic() && b != b';')
-        {
-            zeroize_string(&mut s);
-            return None;
-        }
-        if trimmed.len() == s.len() {
-            Some(Self(s))
-        } else {
-            let clean = trimmed.to_string();
-            zeroize_string(&mut s);
-            Some(Self(clean))
-        }
-    }
-
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -105,23 +83,8 @@ fn zeroize_string(s: &mut String) {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuthCredentials {
-    pub oauth_token: SecretToken,
-    pub datadome: Option<SecretToken>,
-}
-
-impl AuthCredentials {
-    pub fn new(oauth_token: SecretToken, datadome: Option<SecretToken>) -> Self {
-        Self {
-            oauth_token,
-            datadome,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignInResult {
-    Success(AuthCredentials),
+    Success(SecretToken),
     Cancelled,
     Unavailable(String),
     Failed(String),
@@ -295,61 +258,27 @@ pub fn dpapi_decrypt(_ciphertext: &[u8]) -> io::Result<Vec<u8>> {
     ))
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct PersistedAuthPayload {
+#[derive(serde::Deserialize)]
+struct LegacyAuthPayload {
     oauth_token: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    datadome: Option<String>,
 }
 
-fn parse_auth_payload(mut text: String) -> Option<AuthCredentials> {
+fn parse_auth_payload(mut text: String) -> Option<SecretToken> {
     let trimmed = text.trim();
     if trimmed.starts_with('{') {
-        let parsed = serde_json::from_str::<PersistedAuthPayload>(trimmed);
+        let parsed = serde_json::from_str::<LegacyAuthPayload>(trimmed);
         zeroize_string(&mut text);
         let mut payload = parsed.ok()?;
         let oauth_raw = std::mem::take(&mut payload.oauth_token);
-        let datadome_raw = payload.datadome.take();
-        let Some(oauth_token) = SecretToken::new(oauth_raw) else {
-            if let Some(mut dd) = datadome_raw {
-                zeroize_string(&mut dd);
-            }
-            return None;
-        };
-        let datadome = datadome_raw.and_then(SecretToken::new_cookie_value);
-        return Some(AuthCredentials {
-            oauth_token,
-            datadome,
-        });
+        return SecretToken::new(oauth_raw);
     }
-    // Backward compatibility: legacy auth.bin stored raw oauth_token plaintext.
-    let oauth_token = SecretToken::new(text)?;
-    Some(AuthCredentials {
-        oauth_token,
-        datadome: None,
-    })
+    SecretToken::new(text)
 }
 
-pub fn save_auth_at(path: &Path, creds: &AuthCredentials) -> io::Result<()> {
-    let oauth_secret = SecretToken::new(creds.oauth_token.as_str())
+pub fn save_token_at(path: &Path, token: &str) -> io::Result<()> {
+    let secret = SecretToken::new(token)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid oauth_token"))?;
-    let datadome_secret = creds
-        .datadome
-        .as_ref()
-        .and_then(|d| SecretToken::new_cookie_value(d.as_str()));
-    let mut payload = PersistedAuthPayload {
-        oauth_token: oauth_secret.as_str().to_string(),
-        datadome: datadome_secret.as_ref().map(|d| d.as_str().to_string()),
-    };
-    let mut json = serde_json::to_string(&payload)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-    zeroize_string(&mut payload.oauth_token);
-    if let Some(ref mut dd) = payload.datadome {
-        zeroize_string(dd);
-    }
-    let encrypted = dpapi_encrypt(json.as_bytes());
-    zeroize_string(&mut json);
-    let encrypted = encrypted?;
+    let encrypted = dpapi_encrypt(secret.as_str().as_bytes())?;
 
     let parent = path
         .parent()
@@ -372,7 +301,7 @@ pub fn save_auth_at(path: &Path, creds: &AuthCredentials) -> io::Result<()> {
     write_res
 }
 
-pub fn load_saved_auth_at(path: &Path) -> io::Result<Option<AuthCredentials>> {
+pub fn load_saved_token_at(path: &Path) -> io::Result<Option<SecretToken>> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -401,21 +330,11 @@ pub fn load_saved_auth_at(path: &Path) -> io::Result<Option<AuthCredentials>> {
             return Ok(None);
         }
     };
-    let creds = parse_auth_payload(text);
-    if creds.is_none() {
+    let token = parse_auth_payload(text);
+    if token.is_none() {
         warn!("Ignoring malformed auth payload at {}", path.display());
     }
-    Ok(creds)
-}
-
-pub fn save_token_at(path: &Path, token: &str) -> io::Result<()> {
-    let secret = SecretToken::new(token)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid oauth_token"))?;
-    save_auth_at(path, &AuthCredentials::new(secret, None))
-}
-
-pub fn load_saved_token_at(path: &Path) -> io::Result<Option<SecretToken>> {
-    Ok(load_saved_auth_at(path)?.map(|creds| creds.oauth_token))
+    Ok(token)
 }
 
 pub fn delete_saved_token_at(path: &Path) -> io::Result<()> {
@@ -492,68 +411,33 @@ mod tests {
         assert!(!disp.contains("123456"));
         assert!(dbg.contains("REDACTED"));
         assert_eq!(disp, "[REDACTED]");
-
-        assert!(SecretToken::new_cookie_value("").is_none());
-        assert!(SecretToken::new_cookie_value("   ").is_none());
-        assert!(SecretToken::new_cookie_value("dd\r\nEvil: 1").is_none());
-        assert!(SecretToken::new_cookie_value("dd; other=1").is_none());
-        assert!(SecretToken::new_cookie_value("dd with space").is_none());
-        assert!(SecretToken::new_cookie_value("dd-tiếng-việt").is_none());
-        let dd = SecretToken::new_cookie_value("  dd_token~AbC-123.XYZ  ").expect("valid datadome");
-        assert_eq!(dd.as_str(), "dd_token~AbC-123.XYZ");
-        assert!(!format!("{dd:?}").contains("dd_token"));
     }
 
     #[test]
-    fn parse_auth_payload_is_backward_compatible_with_and_without_datadome() {
-        // Legacy raw oauth_token string (pre-DataDome auth.bin)
-        let legacy = parse_auth_payload("2-111111-222222-LegacyRawToken".to_string())
-            .expect("legacy raw payload");
-        assert_eq!(legacy.oauth_token.as_str(), "2-111111-222222-LegacyRawToken");
-        assert_eq!(legacy.datadome, None);
+    fn parse_auth_payload_supports_raw_and_legacy_json_formats() {
+        let raw = parse_auth_payload("2-111111-222222-RawToken".to_string()).expect("raw token");
+        assert_eq!(raw.as_str(), "2-111111-222222-RawToken");
 
-        // JSON payload without datadome field
-        let json_no_dd =
-            parse_auth_payload(r#"{"oauth_token":"2-333333-444444-JsonNoDd"}"#.to_string())
-                .expect("json without datadome");
-        assert_eq!(json_no_dd.oauth_token.as_str(), "2-333333-444444-JsonNoDd");
-        assert_eq!(json_no_dd.datadome, None);
+        let json_only =
+            parse_auth_payload(r#"{"oauth_token":"2-333333-444444-JsonOnly"}"#.to_string())
+                .expect("json oauth_token");
+        assert_eq!(json_only.as_str(), "2-333333-444444-JsonOnly");
 
-        // JSON payload with valid datadome cookie
-        let json_with_dd = parse_auth_payload(
-            r#"{"oauth_token":"2-555555-666666-JsonWithDd","datadome":"dd~ValidCookie_123"}"#
+        let json_with_legacy_dd = parse_auth_payload(
+            r#"{"oauth_token":"2-555555-666666-JsonWithDd","datadome":"dd~LegacyCookie"}"#
                 .to_string(),
         )
-        .expect("json with datadome");
-        assert_eq!(
-            json_with_dd.oauth_token.as_str(),
-            "2-555555-666666-JsonWithDd"
-        );
-        assert_eq!(
-            json_with_dd.datadome.as_ref().map(SecretToken::as_str),
-            Some("dd~ValidCookie_123")
-        );
+        .expect("json with legacy datadome");
+        assert_eq!(json_with_legacy_dd.as_str(), "2-555555-666666-JsonWithDd");
 
-        // JSON payload with invalid datadome drops datadome cleanly while preserving valid oauth_token
-        let json_bad_dd = parse_auth_payload(
-            r#"{"oauth_token":"2-777777-888888-GoodOauth","datadome":"bad;injected=1"}"#.to_string(),
-        )
-        .expect("json with invalid datadome");
-        assert_eq!(
-            json_bad_dd.oauth_token.as_str(),
-            "2-777777-888888-GoodOauth"
-        );
-        assert_eq!(json_bad_dd.datadome, None);
-
-        // Malformed JSON object returns None
         assert!(parse_auth_payload("{not-valid-json".to_string()).is_none());
+        assert!(parse_auth_payload(r#"{"oauth_token":""}"#.to_string()).is_none());
     }
 
     #[cfg(windows)]
     #[test]
     fn dpapi_roundtrip_and_corrupt_missing_auth_file_handling() {
         let plain = "2-999999-12345678-SecretTestToken";
-        let dd_plain = "dd~SecretDataDomeCookie_987654";
         let cipher = dpapi_encrypt(plain.as_bytes()).expect("DPAPI encrypt");
         assert_ne!(cipher.as_slice(), plain.as_bytes());
         assert!(!String::from_utf8_lossy(&cipher).contains("SecretTestToken"));
@@ -564,36 +448,19 @@ mod tests {
         let dir = unique_test_dir("roundtrip");
         let auth_path = auth_file_path(&dir);
         assert_eq!(load_saved_token_at(&auth_path).expect("missing"), None);
-        assert_eq!(load_saved_auth_at(&auth_path).expect("missing auth"), None);
 
-        // Legacy raw-token DPAPI blob must deserialize cleanly with datadome = None.
+        // Legacy JSON DPAPI blob (`{"oauth_token":"...","datadome":"..."}`) loads cleanly.
+        let legacy_json =
+            format!(r#"{{"oauth_token":"{plain}","datadome":"dd~OldIgnoredCookie"}}"#);
+        let legacy_cipher = dpapi_encrypt(legacy_json.as_bytes()).expect("encrypt legacy json");
         fs::create_dir_all(&dir).expect("create test dir");
-        fs::write(&auth_path, &cipher).expect("write legacy auth.bin");
-        let legacy_loaded = load_saved_auth_at(&auth_path)
-            .expect("load legacy auth")
-            .expect("legacy creds");
-        assert_eq!(legacy_loaded.oauth_token.as_str(), plain);
-        assert_eq!(legacy_loaded.datadome, None);
+        fs::write(&auth_path, &legacy_cipher).expect("write legacy json auth.bin");
+        let legacy_loaded = load_saved_token_at(&auth_path)
+            .expect("load legacy json auth")
+            .expect("legacy token");
+        assert_eq!(legacy_loaded.as_str(), plain);
 
-        // Save with datadome and verify both secrets are encrypted on disk and round-trip cleanly.
-        let creds_with_dd = AuthCredentials::new(
-            SecretToken::new(plain).expect("oauth"),
-            SecretToken::new_cookie_value(dd_plain),
-        );
-        save_auth_at(&auth_path, &creds_with_dd).expect("save_auth_at with datadome");
-        let raw_disk_dd = fs::read(&auth_path).expect("read auth.bin with datadome");
-        assert!(!String::from_utf8_lossy(&raw_disk_dd).contains("SecretTestToken"));
-        assert!(!String::from_utf8_lossy(&raw_disk_dd).contains("SecretDataDomeCookie"));
-        let loaded_dd = load_saved_auth_at(&auth_path)
-            .expect("load_saved_auth_at with datadome")
-            .expect("saved creds with datadome");
-        assert_eq!(loaded_dd.oauth_token.as_str(), plain);
-        assert_eq!(
-            loaded_dd.datadome.as_ref().map(SecretToken::as_str),
-            Some(dd_plain)
-        );
-
-        // Save without datadome via save_token_at and verify backward-compatible load.
+        // Standard save_token_at round-trip keeps secret encrypted on disk.
         save_token_at(&auth_path, plain).expect("save_token_at");
         let raw_disk = fs::read(&auth_path).expect("read auth.bin");
         assert!(!String::from_utf8_lossy(&raw_disk).contains("SecretTestToken"));
@@ -601,19 +468,13 @@ mod tests {
             .expect("load_saved_token_at")
             .expect("saved token");
         assert_eq!(loaded.as_str(), plain);
-        let loaded_no_dd = load_saved_auth_at(&auth_path)
-            .expect("load_saved_auth_at without datadome")
-            .expect("saved creds without datadome");
-        assert_eq!(loaded_no_dd.oauth_token.as_str(), plain);
-        assert_eq!(loaded_no_dd.datadome, None);
 
         // Corrupt auth.bin must return Ok(None) safely without crashing.
         fs::write(&auth_path, b"not-a-valid-dpapi-blob").expect("corrupt auth.bin");
         assert_eq!(load_saved_token_at(&auth_path).expect("corrupt"), None);
-        assert_eq!(load_saved_auth_at(&auth_path).expect("corrupt auth"), None);
 
-        // Clear auth data removes auth.bin (both oauth_token + datadome) and webview2_auth dir.
-        save_auth_at(&auth_path, &creds_with_dd).expect("re-save before clear");
+        // Clear auth data removes auth.bin and webview2_auth dir.
+        save_token_at(&auth_path, plain).expect("re-save before clear");
         let wv_dir = webview_data_dir(&dir);
         fs::create_dir_all(&wv_dir).expect("create wv dir");
         fs::write(wv_dir.join("dummy.txt"), b"x").expect("dummy file");

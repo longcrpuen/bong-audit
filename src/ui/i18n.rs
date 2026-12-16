@@ -1,6 +1,6 @@
 //! Lightweight app-wide Vietnamese (default) / English localization helpers.
 
-pub use bong::config::{AppLanguage, localize_soundcloud_shelf_title};
+pub use bong::config::{AppLanguage, CloseAction, localize_soundcloud_shelf_title};
 
 use bong::models::{ChartKind, ExploreGenre};
 
@@ -34,6 +34,14 @@ pub fn settings_tab_label(lang: AppLanguage, tab: SettingsTab) -> &'static str {
         SettingsTab::Audio => tr(lang, "Âm thanh", "Audio"),
         SettingsTab::Equalizer => "Equalizer",
         SettingsTab::System => tr(lang, "Hệ thống", "System"),
+    }
+}
+
+pub fn close_action_label(lang: AppLanguage, action: CloseAction) -> &'static str {
+    match action {
+        CloseAction::MinimizeToTray => tr(lang, "Thu về khay", "Minimize to tray"),
+        CloseAction::SwitchToMiniPlayer => "Mini Player",
+        CloseAction::Exit => tr(lang, "Thoát hẳn", "Exit app"),
     }
 }
 
@@ -133,6 +141,31 @@ mod tests {
         assert_eq!(settings_tab_label(AppLanguage::En, SettingsTab::Equalizer), "Equalizer");
         assert_eq!(settings_tab_label(AppLanguage::Vi, SettingsTab::System), "Hệ thống");
         assert_eq!(settings_tab_label(AppLanguage::En, SettingsTab::System), "System");
+
+        assert_eq!(
+            close_action_label(AppLanguage::Vi, CloseAction::MinimizeToTray),
+            "Thu về khay"
+        );
+        assert_eq!(
+            close_action_label(AppLanguage::En, CloseAction::MinimizeToTray),
+            "Minimize to tray"
+        );
+        assert_eq!(
+            close_action_label(AppLanguage::Vi, CloseAction::SwitchToMiniPlayer),
+            "Mini Player"
+        );
+        assert_eq!(
+            close_action_label(AppLanguage::En, CloseAction::SwitchToMiniPlayer),
+            "Mini Player"
+        );
+        assert_eq!(
+            close_action_label(AppLanguage::Vi, CloseAction::Exit),
+            "Thoát hẳn"
+        );
+        assert_eq!(
+            close_action_label(AppLanguage::En, CloseAction::Exit),
+            "Exit app"
+        );
 
         assert_eq!(search_tab_label(AppLanguage::Vi, SearchTab::All), "Tất cả");
         assert_eq!(search_tab_label(AppLanguage::En, SearchTab::All), "All");

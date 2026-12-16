@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use bong::audio::{AudioState, ProcessMemoryMb, eq};
-use bong::config::{AppLanguage, AudioDspConfig};
+use bong::config::{AppLanguage, AudioDspConfig, CloseAction};
 use bong::models::{CrossfadeStyle, MAX_CROSSFADE_MS, format_bytes_human};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Pos2, Rect, RichText,
@@ -2037,23 +2037,97 @@ fn render_window_tray_card(
 
     arrive::item(ui, settings_since, 0, arrive::RISE, |ui| {
         classic_section_card(ui, theme, |ui| {
-            if toggle_row(
-                ui,
-                theme,
-                "bong_settings_close_to_tray",
-                theme.tr(
-                    "Thu xuống khay hệ thống khi đóng",
-                    "Minimize to system tray on close",
+            ui.label(
+                RichText::new(theme.tr("Khi bấm nút đóng (×)", "When closing window (×)"))
+                    .font(theme.medium(13.5))
+                    .color(theme.on_surface),
+            );
+            ui.add_space(2.0);
+            let desc = match cfg.system.close_action {
+                CloseAction::MinimizeToTray => theme.tr(
+                    "Ẩn Bông xuống khay hệ thống và tiếp tục phát nhạc.",
+                    "Hide Bông to the system tray while playback continues.",
                 ),
-                theme.tr(
-                    "Nhấn nút đóng (X) sẽ ẩn Bông xuống khay hệ thống và tiếp tục phát nhạc.",
-                    "Clicking Close (X) hides Bông to the system tray while playback continues.",
+                CloseAction::SwitchToMiniPlayer => theme.tr(
+                    "Thu gọn thành cửa sổ Mini Player nổi và tiếp tục phát nhạc.",
+                    "Switch to the floating Mini Player while playback continues.",
                 ),
-                cfg.system.close_to_tray,
-            ) {
-                cfg.system.close_to_tray = !cfg.system.close_to_tray;
-                *changed = true;
-            }
+                CloseAction::Exit => theme.tr(
+                    "Thoát hẳn Bông và dừng phát nhạc.",
+                    "Quit Bông completely and stop playback.",
+                ),
+            };
+            ui.label(
+                RichText::new(desc)
+                    .font(theme.regular(11.5))
+                    .color(theme.on_surface_variant),
+            );
+            ui.add_space(10.0);
+
+            let outer_radius = CornerRadius::same(theme.classic.chip_radius.saturating_add(4));
+            let pill_radius = CornerRadius::same(theme.classic.chip_radius);
+            let (active_fill, _, active_fg) = theme.chip(true);
+
+            Frame::new()
+                .fill(unorm_ink(theme.is_light, 0.05))
+                .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)))
+                .corner_radius(outer_radius)
+                .inner_margin(Margin::same(4))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                        for action in CloseAction::ALL {
+                            let selected = cfg.system.close_action == action;
+                            let font = if selected {
+                                theme.medium(12.5)
+                            } else {
+                                theme.ui_font(12.5)
+                            };
+                            let label = i18n::close_action_label(theme.lang, action);
+                            let galley = ui.painter().layout_no_wrap(
+                                label.to_owned(),
+                                font,
+                                Color32::PLACEHOLDER,
+                            );
+                            let text_size = galley.size();
+                            let size = vec2(text_size.x + 24.0, 30.0);
+                            let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                            let hovered = resp.hovered();
+                            if hovered {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+
+                            let fill = if selected {
+                                active_fill
+                            } else if hovered {
+                                unorm_ink(theme.is_light, 0.09)
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let fg = if selected {
+                                active_fg
+                            } else if hovered {
+                                theme.on_surface
+                            } else {
+                                theme.on_surface_variant
+                            };
+
+                            if fill != Color32::TRANSPARENT {
+                                ui.painter().rect_filled(rect, pill_radius, fill);
+                            }
+                            let text_pos = pos2(
+                                rect.center().x - text_size.x * 0.5,
+                                rect.center().y - text_size.y * 0.5,
+                            );
+                            ui.painter().galley(text_pos, galley, fg);
+
+                            if resp.clicked() && !selected {
+                                cfg.system.close_action = action;
+                                *changed = true;
+                            }
+                        }
+                    });
+                });
         });
     });
 }
@@ -2754,7 +2828,10 @@ mod tests {
                             "Lưu trữ & Bộ nhớ đệm",
                             "Xóa bộ nhớ đệm",
                             "Cửa sổ & Khay hệ thống",
-                            "Thu xuống khay hệ thống khi đóng",
+                            "Khi bấm nút đóng (×)",
+                            "Thu về khay",
+                            "Mini Player",
+                            "Thoát hẳn",
                             "Thông tin ứng dụng & Hệ thống",
                         ],
                     ),

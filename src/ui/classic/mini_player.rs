@@ -35,7 +35,6 @@ pub fn render_mini_player(
     artwork: &mut ArtworkCache,
     latch: &mut SeekLatchState,
     seek_wheel: Option<&mut SeekWheel>,
-    close_to_tray: bool,
     now: Instant,
 ) -> (PlayerBarActions, WindowActions) {
     let mut player_actions = PlayerBarActions::default();
@@ -209,11 +208,7 @@ pub fn render_mini_player(
                     .layout(Layout::right_to_left(Align::Min)),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    let close_tip = if close_to_tray {
-                        theme.tr("Ẩn xuống khay hệ thống", "Hide to system tray")
-                    } else {
-                        theme.tr("Đóng Bông", "Close Bông")
-                    };
+                    let close_tip = theme.tr("Thoát Bông", "Exit Bông");
                     if mini_icon_button(
                         ui,
                         theme,
@@ -579,7 +574,6 @@ mod tests {
                         &mut artwork,
                         &mut latch,
                         None,
-                        true,
                         now,
                     );
                 },

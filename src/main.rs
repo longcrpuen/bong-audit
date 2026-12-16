@@ -896,6 +896,38 @@ impl BongShellApp {
         }
     }
 
+    fn handle_close_request(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        textures_delta: Option<&egui::TexturesDelta>,
+    ) {
+        let configured = self
+            .runtime
+            .as_ref()
+            .map_or(bong::config::CloseAction::Exit, |rt| rt.app.close_action());
+        match effective_close_action(self.mini_player, configured) {
+            bong::config::CloseAction::MinimizeToTray => self.hide_to_tray(textures_delta),
+            bong::config::CloseAction::SwitchToMiniPlayer => {
+                #[cfg(windows)]
+                if let (Some(delta), Some(rt)) = (textures_delta, self.runtime.as_mut()) {
+                    if !delta.is_empty() {
+                        if let Some(ref mut renderer) = rt.renderer {
+                            if let Err(err) = renderer.apply_textures_delta(delta) {
+                                tracing::warn!(
+                                    "D3D11 texture upload before switch-to-mini failed: {err}"
+                                );
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                let _ = textures_delta;
+                self.enter_mini_player();
+            }
+            bong::config::CloseAction::Exit => self.quit_app(event_loop),
+        }
+    }
+
     fn quit_app(&mut self, event_loop: &ActiveEventLoop) {
         if self.mini_player {
             let work = self.current_work_area();
@@ -1535,15 +1567,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         }
 
         if matches!(event, WindowEvent::CloseRequested) {
-            let close_to_tray = self
-                .runtime
-                .as_ref()
-                .is_some_and(|rt| rt.app.close_to_tray());
-            if close_to_tray {
-                self.hide_to_tray(None);
-            } else {
-                self.quit_app(event_loop);
-            }
+            self.handle_close_request(event_loop, None);
             return;
         }
         if let WindowEvent::Focused(focused) = event {
@@ -1727,12 +1751,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     .handle_platform_output(&rt.window, full_output.platform_output);
 
                 if win_actions.close {
-                    let close_to_tray = rt.app.close_to_tray();
-                    if close_to_tray {
-                        self.hide_to_tray(Some(&full_output.textures_delta));
-                    } else {
-                        self.quit_app(event_loop);
-                    }
+                    self.handle_close_request(event_loop, Some(&full_output.textures_delta));
                     return;
                 }
                 if win_actions.minimize {
@@ -2026,6 +2045,17 @@ fn main() {
 
     if let Err(err) = event_loop.run_app(&mut shell) {
         tracing::error!("winit event loop exited with error: {err}");
+    }
+}
+
+fn effective_close_action(
+    in_mini_player: bool,
+    configured: bong::config::CloseAction,
+) -> bong::config::CloseAction {
+    if in_mini_player {
+        bong::config::CloseAction::Exit
+    } else {
+        configured
     }
 }
 
@@ -2707,5 +2737,31 @@ mod tests {
             decide_tray_left_click(true, false, false, false, false),
             TrayClickAction::Show
         );
+    }
+
+    #[test]
+    fn close_action_always_exits_from_mini_player_and_respects_config_in_full_window() {
+        use bong::config::CloseAction;
+
+        assert_eq!(
+            effective_close_action(false, CloseAction::MinimizeToTray),
+            CloseAction::MinimizeToTray
+        );
+        assert_eq!(
+            effective_close_action(false, CloseAction::SwitchToMiniPlayer),
+            CloseAction::SwitchToMiniPlayer
+        );
+        assert_eq!(
+            effective_close_action(false, CloseAction::Exit),
+            CloseAction::Exit
+        );
+
+        for configured in CloseAction::ALL {
+            assert_eq!(
+                effective_close_action(true, configured),
+                CloseAction::Exit,
+                "closing while in mini player must always exit cleanly"
+            );
+        }
     }
 }
