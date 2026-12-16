@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use crate::auth::SecretToken;
+use crate::auth::{AuthCredentials, SecretToken};
 use crate::db::{Db, DbError};
 use crate::models::{
     AccountProfile, ArtistProfile, ArtistSummary, ChartKind, ExploreGenre, FeedEntryKind, FeedItem,
@@ -716,7 +716,7 @@ pub struct ScClient {
     api_base: String,
     client_id: Arc<RwLock<Option<String>>>,
     app_version: Arc<RwLock<String>>,
-    oauth_token: Arc<std::sync::RwLock<Option<(u64, SecretToken)>>>,
+    oauth_credentials: Arc<std::sync::RwLock<Option<(u64, AuthCredentials)>>>,
     next_oauth_gen: Arc<AtomicU64>,
     expired_oauth_gen: Arc<AtomicU64>,
     refresh_lock: Arc<Mutex<()>>,
@@ -746,7 +746,7 @@ impl ScClient {
 
     fn new_with_base(db: Db, api_base: String) -> Result<Self, ScError> {
         let base_parsed = reqwest::Url::parse(&api_base).ok();
-        let oauth_token: Arc<std::sync::RwLock<Option<(u64, SecretToken)>>> =
+        let oauth_credentials: Arc<std::sync::RwLock<Option<(u64, AuthCredentials)>>> =
             Arc::new(std::sync::RwLock::new(None));
         let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 10 {
@@ -800,7 +800,7 @@ impl ScClient {
             api_base,
             client_id: Arc::new(RwLock::new(None)),
             app_version: Arc::new(RwLock::new(DEFAULT_APP_VERSION.to_string())),
-            oauth_token,
+            oauth_credentials,
             next_oauth_gen: Arc::new(AtomicU64::new(1)),
             expired_oauth_gen: Arc::new(AtomicU64::new(0)),
             refresh_lock: Arc::new(Mutex::new(())),
@@ -810,23 +810,27 @@ impl ScClient {
         })
     }
 
-    pub fn set_oauth_token(&self, token: SecretToken) {
+    pub fn set_auth_credentials(&self, creds: AuthCredentials) {
         let gen_id = self.next_oauth_gen.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut guard) = self.oauth_token.write() {
-            *guard = Some((gen_id, token));
+        if let Ok(mut guard) = self.oauth_credentials.write() {
+            *guard = Some((gen_id, creds));
         }
         self.expired_oauth_gen.store(0, Ordering::Release);
     }
 
+    pub fn set_oauth_token(&self, token: SecretToken) {
+        self.set_auth_credentials(AuthCredentials::new(token, None));
+    }
+
     pub fn clear_oauth_token(&self) {
-        if let Ok(mut guard) = self.oauth_token.write() {
+        if let Ok(mut guard) = self.oauth_credentials.write() {
             *guard = None;
         }
         self.expired_oauth_gen.store(0, Ordering::Release);
     }
 
     pub fn is_authenticated(&self) -> bool {
-        self.oauth_token
+        self.oauth_credentials
             .read()
             .map(|g| g.is_some())
             .unwrap_or(false)
@@ -835,7 +839,7 @@ impl ScClient {
     /// Returns `true` once when any endpoint received HTTP 401 for the currently active OAuth token.
     pub fn take_session_expired(&self) -> bool {
         let current_gen = self
-            .oauth_token
+            .oauth_credentials
             .read()
             .ok()
             .and_then(|g| g.as_ref().map(|(id, _)| *id));
@@ -847,13 +851,20 @@ impl ScClient {
             .is_ok()
     }
 
-    fn current_oauth_token(&self) -> Option<(u64, SecretToken)> {
-        self.oauth_token.read().ok().and_then(|g| g.clone())
+    fn current_auth_credentials(&self) -> Option<(u64, AuthCredentials)> {
+        self.oauth_credentials.read().ok().and_then(|g| g.clone())
+    }
+
+    fn current_datadome_cookie(&self) -> Option<SecretToken> {
+        self.oauth_credentials
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|(_, creds)| creds.datadome.clone()))
     }
 
     fn mark_oauth_expired(&self, req_gen: u64) {
         let current_gen = self
-            .oauth_token
+            .oauth_credentials
             .read()
             .ok()
             .and_then(|g| g.as_ref().map(|(id, _)| *id));
@@ -1001,10 +1012,10 @@ impl ScClient {
         let api_base = reqwest::Url::parse(&self.api_base).ok();
         let mut req = self.http.request(method, url.clone());
         let sent_oauth_gen = if is_allowed_oauth_url(&url, api_base.as_ref()) {
-            if let Some((gen_id, tok)) = self.current_oauth_token() {
+            if let Some((gen_id, creds)) = self.current_auth_credentials() {
                 req = req.header(
                     reqwest::header::AUTHORIZATION,
-                    format!("OAuth {}", tok.as_str()),
+                    format!("OAuth {}", creds.oauth_token.as_str()),
                 );
                 Some(gen_id)
             } else {
@@ -1084,6 +1095,7 @@ impl ScClient {
         &self,
         method: reqwest::Method,
         url: reqwest::Url,
+        datadome: Option<&SecretToken>,
         cancel: &CancellationToken,
     ) -> Result<(reqwest::Response, Option<u64>), ScError> {
         if cancel.is_cancelled() {
@@ -1093,7 +1105,7 @@ impl ScClient {
         if !is_allowed_oauth_url(&url, api_base.as_ref()) {
             return Err(ScError::InvalidUrl);
         }
-        let Some((gen_id, tok)) = self.current_oauth_token() else {
+        let Some((gen_id, creds)) = self.current_auth_credentials() else {
             return Err(ScError::Unauthorized);
         };
         let mut req = self
@@ -1101,11 +1113,17 @@ impl ScClient {
             .request(method.clone(), url)
             .header(
                 reqwest::header::AUTHORIZATION,
-                format!("OAuth {}", tok.as_str()),
+                format!("OAuth {}", creds.oauth_token.as_str()),
             )
             .header(reqwest::header::ORIGIN, SOUNDCLOUD_ORIGIN)
             .header(reqwest::header::REFERER, SOUNDCLOUD_REFERER)
             .header(reqwest::header::ACCEPT, SOUNDCLOUD_MUTATION_ACCEPT);
+        if let Some(dd) = datadome {
+            req = req.header(
+                reqwest::header::COOKIE,
+                format!("datadome={}", dd.as_str()),
+            );
+        }
         if method == reqwest::Method::PUT {
             req = req
                 .header(reqwest::header::CONTENT_LENGTH, "0")
@@ -1127,6 +1145,7 @@ impl ScClient {
         &self,
         method: reqwest::Method,
         base_url: &str,
+        datadome: Option<&SecretToken>,
         cancel: &CancellationToken,
     ) -> Result<(), ScError> {
         if !self.is_authenticated() {
@@ -1137,7 +1156,7 @@ impl ScClient {
         let url =
             build_url_preserving_client_id(base_url, &[("app_version", &app_version)], &client_id)?;
         let (resp, sent_oauth_gen) = self
-            .send_mutation_request(method.clone(), url, cancel)
+            .send_mutation_request(method.clone(), url, datadome, cancel)
             .await?;
 
         if resp.status() == StatusCode::UNAUTHORIZED {
@@ -1156,7 +1175,7 @@ impl ScClient {
                 &fresh_id,
             )?;
             let (retry_resp, retry_oauth_gen) = self
-                .send_mutation_request(method.clone(), retry_url, cancel)
+                .send_mutation_request(method.clone(), retry_url, datadome, cancel)
                 .await?;
             if retry_resp.status() == StatusCode::UNAUTHORIZED {
                 if let Some(req_gen) = retry_oauth_gen {
@@ -1171,6 +1190,14 @@ impl ScClient {
 
         let status = resp.status();
         let bytes = read_bytes(resp, cancel).await?;
+        if method == reqwest::Method::DELETE && status == StatusCode::NOT_FOUND {
+            debug!(
+                method = %method,
+                endpoint = %base_url,
+                "SoundCloud API DELETE returned 404; treating as idempotent success"
+            );
+            return Ok(());
+        }
         if !status.is_success() {
             let snippet = truncate_response_snippet(&bytes, 240);
             warn!(
@@ -2047,7 +2074,8 @@ impl ScClient {
         cancel: &CancellationToken,
     ) -> Result<(), ScError> {
         let endpoint = format!("{}/users/{user_id}/track_likes/{track_id}", self.api_base);
-        self.send_api_mutation(reqwest::Method::PUT, &endpoint, cancel)
+        let datadome = self.current_datadome_cookie();
+        self.send_api_mutation(reqwest::Method::PUT, &endpoint, datadome.as_ref(), cancel)
             .await
     }
 
@@ -2059,8 +2087,14 @@ impl ScClient {
         cancel: &CancellationToken,
     ) -> Result<(), ScError> {
         let endpoint = format!("{}/users/{user_id}/track_likes/{track_id}", self.api_base);
-        self.send_api_mutation(reqwest::Method::DELETE, &endpoint, cancel)
-            .await
+        let datadome = self.current_datadome_cookie();
+        self.send_api_mutation(
+            reqwest::Method::DELETE,
+            &endpoint,
+            datadome.as_ref(),
+            cancel,
+        )
+        .await
     }
 
     /// Fetches playlists owned/created by `user_id` (`/users/{user_id}/playlists`).
@@ -5700,5 +5734,157 @@ mod tests {
         assert!(retry_line.contains("client_id=FreshClientIdToken0987654321"));
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn mutation_attaches_host_scoped_datadome_cookie_and_delete_404_is_idempotent() {
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let ext_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ext");
+        let ext_addr = ext_listener.local_addr().expect("ext addr");
+        let ext_received_secret = Arc::new(AtomicBool::new(false));
+        let ext_flag = Arc::clone(&ext_received_secret);
+        let ext_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = ext_listener.accept().await else {
+                    break;
+                };
+                let ext_flag = Arc::clone(&ext_flag);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    if req.contains("cookie:") || req.contains("datadome") || req.contains("authorization:") {
+                        ext_flag.store(true, Ordering::SeqCst);
+                    }
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+
+        let captured: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let captured_srv = Arc::clone(&captured);
+        let api_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind api");
+        let api_addr = api_listener.local_addr().expect("api addr");
+        let ext_url = format!("http://{ext_addr}/users/42/track_likes/999");
+
+        let api_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = api_listener.accept().await else {
+                    break;
+                };
+                let captured_srv = Arc::clone(&captured_srv);
+                let ext_url = ext_url.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let first_line = req.lines().next().unwrap_or("").to_string();
+                    captured_srv.lock().unwrap().push(req);
+
+                    let resp = if first_line.contains("track_likes/404") {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found".to_string()
+                    } else if first_line.contains("track_likes/302") {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {ext_url}\r\nContent-Length: 0\r\n\r\n"
+                        )
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrue".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let db = Db::open_in_memory().expect("db");
+        db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+            .expect("seed client_id");
+        let sc = ScClient::new_with_api_base(db, format!("http://{api_addr}")).expect("sc");
+        let cancel = CancellationToken::new();
+
+        let dd_cookie = SecretToken::new_cookie_value("dd~TestCookieValue_42").expect("dd");
+        sc.set_auth_credentials(AuthCredentials::new(
+            SecretToken::new("oauth-tok-dd-test").expect("oauth"),
+            Some(dd_cookie.clone()),
+        ));
+
+        // 1. PUT & DELETE to allowed api_base attach `Cookie: datadome=<value>`
+        sc.like_track(42, 2001, &cancel).await.expect("like with dd");
+        sc.unlike_track(42, 2001, &cancel)
+            .await
+            .expect("unlike with dd");
+
+        // 2. DELETE returning 404 is treated as idempotent success; PUT returning 404 still errors
+        sc.unlike_track(42, 404, &cancel)
+            .await
+            .expect("DELETE 404 must be idempotent success");
+        let put_404 = sc.like_track(42, 404, &cancel).await.unwrap_err();
+        assert!(matches!(put_404, ScError::ApiStatus(404, _)));
+
+        // 3. Off-host mutation URL is rejected before sending (never leaks datadome cookie)
+        let off_host_err = sc
+            .send_api_mutation(
+                reqwest::Method::PUT,
+                &format!("http://{ext_addr}/users/42/track_likes/999"),
+                Some(&dd_cookie),
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(off_host_err, ScError::InvalidUrl));
+
+        // 4. Cross-host redirect during mutation is blocked (never leaks datadome cookie)
+        let redir_err = sc.like_track(42, 302, &cancel).await.unwrap_err();
+        assert!(matches!(redir_err, ScError::Http(_)));
+
+        // 5. GET to external host never leaks datadome cookie either
+        let _ = sc
+            .send_get(
+                reqwest::Url::parse(&format!("http://{ext_addr}/cdn/track.mp3")).unwrap(),
+                &cancel,
+            )
+            .await
+            .expect("get ext");
+        assert!(
+            !ext_received_secret.load(Ordering::SeqCst),
+            "Cookie/Authorization leaked to external host"
+        );
+
+        // 6. Clearing auth clears datadome too; setting oauth token alone omits Cookie header
+        sc.clear_oauth_token();
+        assert!(sc.current_datadome_cookie().is_none());
+        sc.set_oauth_token(SecretToken::new("oauth-no-dd").expect("oauth"));
+        assert!(sc.current_datadome_cookie().is_none());
+        sc.like_track(42, 2002, &cancel)
+            .await
+            .expect("like without dd");
+
+        let reqs = captured.lock().unwrap().clone();
+        assert!(reqs.len() >= 6);
+        assert!(
+            reqs[0]
+                .to_ascii_lowercase()
+                .contains("cookie: datadome=dd~testcookievalue_42")
+        );
+        assert!(
+            reqs[1]
+                .to_ascii_lowercase()
+                .contains("cookie: datadome=dd~testcookievalue_42")
+        );
+        assert!(
+            reqs[2]
+                .to_ascii_lowercase()
+                .contains("cookie: datadome=dd~testcookievalue_42")
+        );
+        let last_req = reqs.last().expect("last req").to_ascii_lowercase();
+        assert!(!last_req.contains("cookie:"));
+
+        api_srv.abort();
+        ext_srv.abort();
     }
 }

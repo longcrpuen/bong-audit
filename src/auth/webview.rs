@@ -100,6 +100,13 @@ pub(crate) fn compute_signin_popup_bounds(
     (x, y, w, h)
 }
 
+/// Accepts cookies scoped strictly to `soundcloud.com` or `.soundcloud.com`.
+pub(crate) fn is_soundcloud_cookie_domain(domain: &str) -> bool {
+    let trimmed = domain.trim();
+    let host = trimmed.strip_prefix('.').unwrap_or(trimmed);
+    host.eq_ignore_ascii_case("soundcloud.com")
+}
+
 #[cfg(windows)]
 mod win {
     use core::ffi::c_void;
@@ -135,8 +142,8 @@ mod win {
     };
     use windows::core::{Interface, PCWSTR, w};
 
-    use super::compute_signin_popup_bounds;
-    use crate::auth::{SecretToken, SignInResult};
+    use super::{compute_signin_popup_bounds, is_soundcloud_cookie_domain};
+    use crate::auth::{AuthCredentials, SecretToken, SignInResult};
 
     const SIGNIN_URL: PCWSTR = w!("https://soundcloud.com/signin");
     const COOKIE_TARGET_URL: PCWSTR = w!("https://soundcloud.com");
@@ -276,7 +283,8 @@ mod win {
 
         state.checking_cookies = true;
         let handler = GetCookiesCompletedHandler::create(Box::new(move |res, list| {
-            let mut captured: Option<SecretToken> = None;
+            let mut captured_oauth: Option<SecretToken> = None;
+            let mut captured_datadome: Option<SecretToken> = None;
             if res.is_ok() {
                 if let Some(cookies) = list {
                     let mut count = 0u32;
@@ -285,8 +293,18 @@ mod win {
                             let Ok(cookie) = (unsafe { cookies.GetValueAtIndex(idx) }) else {
                                 continue;
                             };
-                            if let Some(tok) = extract_oauth_cookie(&cookie) {
-                                captured = Some(tok);
+                            match extract_auth_cookie(&cookie) {
+                                Some(HarvestedCookie::OAuth(tok)) if captured_oauth.is_none() => {
+                                    captured_oauth = Some(tok);
+                                }
+                                Some(HarvestedCookie::DataDome(dd))
+                                    if captured_datadome.is_none() =>
+                                {
+                                    captured_datadome = Some(dd);
+                                }
+                                _ => {}
+                            }
+                            if captured_oauth.is_some() && captured_datadome.is_some() {
                                 break;
                             }
                         }
@@ -297,8 +315,11 @@ mod win {
             if let Some(state) = unsafe { state_mut(hwnd) } {
                 state.checking_cookies = false;
             }
-            if let Some(token) = captured {
-                finish_with(hwnd, SignInResult::Success(token));
+            if let Some(oauth_token) = captured_oauth {
+                finish_with(
+                    hwnd,
+                    SignInResult::Success(AuthCredentials::new(oauth_token, captured_datadome)),
+                );
             }
             Ok(())
         }));
@@ -310,17 +331,32 @@ mod win {
         }
     }
 
-    fn extract_oauth_cookie(cookie: &ICoreWebView2Cookie) -> Option<SecretToken> {
+    enum HarvestedCookie {
+        OAuth(SecretToken),
+        DataDome(SecretToken),
+    }
+
+    fn extract_auth_cookie(cookie: &ICoreWebView2Cookie) -> Option<HarvestedCookie> {
         let mut raw_name = windows::core::PWSTR::null();
         unsafe { cookie.Name(&mut raw_name) }.ok()?;
         let name = take_pwstr(raw_name);
-        if name != "oauth_token" {
+        if name != "oauth_token" && name != "datadome" {
+            return None;
+        }
+        let mut raw_domain = windows::core::PWSTR::null();
+        unsafe { cookie.Domain(&mut raw_domain) }.ok()?;
+        let domain = take_pwstr(raw_domain);
+        if !is_soundcloud_cookie_domain(&domain) {
             return None;
         }
         let mut raw_val = windows::core::PWSTR::null();
         unsafe { cookie.Value(&mut raw_val) }.ok()?;
         let val = take_pwstr(raw_val);
-        SecretToken::new(val)
+        if name == "oauth_token" {
+            SecretToken::new(val).map(HarvestedCookie::OAuth)
+        } else {
+            SecretToken::new_cookie_value(val).map(HarvestedCookie::DataDome)
+        }
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -706,7 +742,19 @@ mod win {
 
 #[cfg(test)]
 mod tests {
-    use super::compute_signin_popup_bounds;
+    use super::{compute_signin_popup_bounds, is_soundcloud_cookie_domain};
+
+    #[test]
+    fn soundcloud_cookie_domain_filter_allows_only_root_domains() {
+        assert!(is_soundcloud_cookie_domain("soundcloud.com"));
+        assert!(is_soundcloud_cookie_domain(".soundcloud.com"));
+        assert!(is_soundcloud_cookie_domain(" .SoundCloud.COM "));
+        assert!(!is_soundcloud_cookie_domain("..soundcloud.com"));
+        assert!(!is_soundcloud_cookie_domain("api.soundcloud.com"));
+        assert!(!is_soundcloud_cookie_domain("evil-soundcloud.com"));
+        assert!(!is_soundcloud_cookie_domain("example.com"));
+        assert!(!is_soundcloud_cookie_domain(""));
+    }
 
     #[test]
     fn signin_popup_bounds_are_1024x760_dpi_scaled_centered_and_clamped() {

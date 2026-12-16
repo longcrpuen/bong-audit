@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use bong::audio::{AudioEngine, AudioState, ProcessMemoryMb, read_process_memory_mb};
-use bong::auth::{SecretToken, SignInResult};
+use bong::auth::{AuthCredentials, SecretToken, SignInResult};
 use bong::db::Db;
 use bong::downloads::{DownloadEvent, DownloadManager};
 use bong::models::{
@@ -605,10 +605,10 @@ impl BongApp {
         let mut account = AccountUiState::default();
         let mut startup_auth_pending = false;
         if has_config_path {
-            if let Ok(Some(saved_token)) =
-                bong::auth::load_saved_token_at(&bong::auth::auth_file_path(&data_dir))
+            if let Ok(Some(saved_auth)) =
+                bong::auth::load_saved_auth_at(&bong::auth::auth_file_path(&data_dir))
             {
-                sc.set_oauth_token(saved_token);
+                sc.set_auth_credentials(saved_auth);
                 account.is_loading_profile = true;
                 startup_auth_pending = true;
             }
@@ -3645,15 +3645,14 @@ impl BongApp {
         self.shell.classic_mut().toast.show(msg, None, Instant::now());
     }
 
-    fn complete_sign_in_with_token(&mut self, ctx: &egui::Context, token: SecretToken) {
+    fn complete_sign_in_with_credentials(&mut self, ctx: &egui::Context, creds: AuthCredentials) {
         self.auth_gen = self.auth_gen.wrapping_add(1);
         self.cancel_account_tasks();
-        self.sc.set_oauth_token(token.clone());
+        self.sc.set_auth_credentials(creds.clone());
         let auth_path = bong::auth::auth_file_path(&self.data_dir);
-        let tok_clone = token.clone();
         let _ = self.db_ui_tx.send(Box::new(move |_db| {
-            if let Err(err) = bong::auth::save_token_at(&auth_path, tok_clone.as_str()) {
-                tracing::warn!("Failed to persist DPAPI auth token: {err}");
+            if let Err(err) = bong::auth::save_auth_at(&auth_path, &creds) {
+                tracing::warn!("Failed to persist DPAPI auth credentials: {err}");
             }
         }));
         self.account.status_error = None;
@@ -4021,9 +4020,9 @@ impl BongApp {
     fn poll_auth_events(&mut self, ctx: &egui::Context) {
         if let Some(rx) = self.signin_rx.take() {
             match rx.try_recv() {
-                Ok(SignInResult::Success(token)) => {
+                Ok(SignInResult::Success(creds)) => {
                     self.account.is_signing_in = false;
-                    self.complete_sign_in_with_token(ctx, token);
+                    self.complete_sign_in_with_credentials(ctx, creds);
                 }
                 Ok(SignInResult::Cancelled) => {
                     self.account.is_signing_in = false;
@@ -4824,7 +4823,7 @@ impl BongApp {
         }
         if let Some(raw_token) = actions.submit_manual_token {
             if let Some(secret) = SecretToken::new(raw_token) {
-                self.complete_sign_in_with_token(ctx, secret);
+                self.complete_sign_in_with_credentials(ctx, AuthCredentials::new(secret, None));
             } else {
                 let msg = self
                     .tr("oauth_token không hợp lệ.", "Invalid oauth_token.")
