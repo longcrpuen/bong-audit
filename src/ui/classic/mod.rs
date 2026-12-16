@@ -2,6 +2,7 @@ pub mod arrive;
 pub mod backdrop;
 pub mod chrome;
 pub mod icons;
+pub mod mini_player;
 pub mod now_playing;
 pub mod pages;
 pub mod player_bar;
@@ -156,6 +157,7 @@ pub struct ClassicShell {
     pub tab_changed_this_frame: bool,
     pub last_search_header_visible: bool,
     pub last_vertical_scroll_id: Option<Id>,
+    pub mini_player: bool,
 }
 
 impl ClassicShell {
@@ -226,6 +228,7 @@ impl ClassicShell {
             tab_changed_this_frame: false,
             last_search_header_visible: true,
             last_vertical_scroll_id: None,
+            mini_player: false,
         }
     }
 
@@ -298,9 +301,14 @@ impl ClassicShell {
             self.theme.apply(ctx);
         }
         install_fonts(ctx, self.appearance.resolved_font(), self.theme.classic.all_bold);
-        if (self.appearance.ui_zoom - self.applied_zoom).abs() > 0.001 {
-            ctx.set_zoom_factor(self.appearance.ui_zoom);
-            self.applied_zoom = self.appearance.ui_zoom;
+        let target_zoom = if self.mini_player {
+            1.0
+        } else {
+            self.appearance.ui_zoom
+        };
+        if (target_zoom - self.applied_zoom).abs() > 0.001 {
+            ctx.set_zoom_factor(target_zoom);
+            self.applied_zoom = target_zoom;
         }
         if force_update {
             self.save_config();
@@ -377,7 +385,9 @@ impl ClassicShell {
             } else {
                 self.theme.lang = self.appearance.language;
             }
-            input.wallpaper_backdrop.paint(ctx);
+            if !self.mini_player {
+                input.wallpaper_backdrop.paint(ctx);
+            }
         } else if input.wallpaper_backdrop.has_texture() {
             input.wallpaper_backdrop.clear();
         }
@@ -393,6 +403,34 @@ impl ClassicShell {
         }
         let raw_cover_accent = cover_url.and_then(|u| input.artwork.accent_color(u));
         self.sync_appearance(ctx, raw_cover_accent, input.theme_preset, false);
+
+        if self.mini_player {
+            self.bg_drift_active = false;
+            self.backdrop_animating = false;
+            self.disc_spin_active = false;
+            self.disc_slide_animating = false;
+            self.queue_drawer_animating = false;
+            self.now_playing_animating = false;
+            self.arrive_active = false;
+            self.shelf_scroll_active = false;
+            self.row_drag_active = false;
+            let (player_actions, win_actions) = mini_player::render_mini_player(
+                ctx,
+                &self.theme,
+                input.state,
+                input.liked_ids,
+                input.artwork,
+                &mut self.seek_latch,
+                Some(input.seek_wheel),
+                self.appearance.system.close_to_tray,
+                now,
+            );
+            return ClassicFrameOutput {
+                win_actions,
+                player_actions,
+                ..Default::default()
+            };
+        }
 
         // Step Now Playing visibility & accent BEFORE Search Bar check (Bug 1 root fix).
         let preset_idle_accent = self.theme.classic.preset_idle_accent(self.sys_accent);
@@ -897,6 +935,7 @@ impl ClassicShell {
         icons::render_unlike_hold_hint(ctx, &self.theme);
         handle_edge_resize_hit_targets(ctx, input.window_maximized, &mut out.win_actions);
 
+        out.win_actions.toggle_mini_player |= out.player_actions.toggle_mini_player;
         out.debounce_repaint = debounce_repaint;
         self.arrive_active = arrive::is_active(ctx);
         self.shelf_scroll_active = shelf::is_active(ctx);

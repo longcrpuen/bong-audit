@@ -53,6 +53,8 @@ pub enum IconKey {
     Download,
     CheckCircle,
     Folder,
+    MiniPlayer,
+    RestoreWindow,
 }
 
 #[cfg(test)]
@@ -299,6 +301,19 @@ const ICON_FOLDER: [VectorIcon; 1] = [stroke24(
     1.9,
 )];
 
+const ICON_MINI_PLAYER: [VectorIcon; 2] = [
+    stroke24(
+        "M 3.5 5.5 Q 3.5 4 5 4 L 19 4 Q 20.5 4 20.5 5.5 L 20.5 18.5 Q 20.5 20 19 20 L 5 20 Q 3.5 20 3.5 18.5 Z",
+        1.85,
+    ),
+    fill24("M 11.5 12.2 Q 11.5 11.2 12.5 11.2 L 17.5 11.2 Q 18.5 11.2 18.5 12.2 L 18.5 16.5 Q 18.5 17.5 17.5 17.5 L 12.5 17.5 Q 11.5 17.5 11.5 16.5 Z"),
+];
+
+const ICON_RESTORE_WINDOW: [VectorIcon; 2] = [
+    stroke24("M 9.5 5.5 L 18.5 5.5 L 18.5 14.5", 2.0),
+    stroke24("M 18.2 5.8 L 5.8 18.2", 2.0),
+];
+
 fn fallback_layers(key: IconKey) -> &'static [VectorIcon] {
     match key {
         IconKey::Gear => &ICON_GEAR,
@@ -341,6 +356,8 @@ fn fallback_layers(key: IconKey) -> &'static [VectorIcon] {
         IconKey::Download => &ICON_DOWNLOAD,
         IconKey::CheckCircle => &ICON_CHECK_CIRCLE,
         IconKey::Folder => &ICON_FOLDER,
+        IconKey::MiniPlayer => &ICON_MINI_PLAYER,
+        IconKey::RestoreWindow => &ICON_RESTORE_WINDOW,
     }
 }
 

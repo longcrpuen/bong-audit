@@ -179,6 +179,7 @@ pub fn render_settings_view_with_downloads(
                         settings_since,
                         storage,
                         downloads,
+                        &mut appearance_changed,
                         &mut actions,
                     ),
                 }
@@ -1962,12 +1963,13 @@ fn render_system_tab(
     ui: &mut egui::Ui,
     theme: &BongTheme,
     state: &AudioState,
-    cfg: &AppearanceConfig,
+    cfg: &mut AppearanceConfig,
     ram: ProcessMemoryMb,
     gpu_adapter_name: &str,
     settings_since: Option<f64>,
     storage: Option<(&mut cache::Storage, &Path, &mut Option<String>)>,
     downloads: Option<&mut DownloadsUiState>,
+    changed: &mut bool,
     actions: &mut ViewsActions,
 ) {
     let avail_w = ui.available_width();
@@ -1985,6 +1987,8 @@ fn render_system_tab(
             ui.add_space(COLUMN_GAP_X);
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(col_w);
+                render_window_tray_card(ui, theme, cfg, settings_since, changed);
+                ui.add_space(SECTION_GAP_Y);
                 render_system_info_card(
                     ui,
                     theme,
@@ -2003,6 +2007,8 @@ fn render_system_tab(
             render_downloads_storage_card(ui, theme, settings_since, dl, actions);
         }
         ui.add_space(SECTION_GAP_Y);
+        render_window_tray_card(ui, theme, cfg, settings_since, changed);
+        ui.add_space(SECTION_GAP_Y);
         render_system_info_card(
             ui,
             theme,
@@ -2013,6 +2019,43 @@ fn render_system_tab(
             settings_since,
         );
     }
+}
+
+fn render_window_tray_card(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    cfg: &mut AppearanceConfig,
+    settings_since: Option<f64>,
+    changed: &mut bool,
+) {
+    ui.label(
+        RichText::new(theme.tr("Cửa sổ & Khay hệ thống", "Window & System Tray"))
+            .font(theme.semibold(16.0))
+            .color(theme.on_surface),
+    );
+    ui.add_space(8.0);
+
+    arrive::item(ui, settings_since, 0, arrive::RISE, |ui| {
+        classic_section_card(ui, theme, |ui| {
+            if toggle_row(
+                ui,
+                theme,
+                "bong_settings_close_to_tray",
+                theme.tr(
+                    "Thu xuống khay hệ thống khi đóng",
+                    "Minimize to system tray on close",
+                ),
+                theme.tr(
+                    "Nhấn nút đóng (X) sẽ ẩn Bông xuống khay hệ thống và tiếp tục phát nhạc.",
+                    "Clicking Close (X) hides Bông to the system tray while playback continues.",
+                ),
+                cfg.system.close_to_tray,
+            ) {
+                cfg.system.close_to_tray = !cfg.system.close_to_tray;
+                *changed = true;
+            }
+        });
+    });
 }
 
 fn render_downloads_storage_card(
@@ -2710,6 +2753,8 @@ mod tests {
                         &[
                             "Lưu trữ & Bộ nhớ đệm",
                             "Xóa bộ nhớ đệm",
+                            "Cửa sổ & Khay hệ thống",
+                            "Thu xuống khay hệ thống khi đóng",
                             "Thông tin ứng dụng & Hệ thống",
                         ],
                     ),

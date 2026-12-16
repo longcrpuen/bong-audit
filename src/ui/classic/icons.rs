@@ -283,6 +283,14 @@ pub fn paint_folder_icon(painter: &Painter, center: Pos2, size: f32, color: Colo
     vector::paint_icon(painter, IconKey::Folder, center, size, color);
 }
 
+pub fn paint_mini_player_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    vector::paint_icon(painter, IconKey::MiniPlayer, center, size, color);
+}
+
+pub fn paint_restore_window_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    vector::paint_icon(painter, IconKey::RestoreWindow, center, size, color);
+}
+
 /// Allocates and renders an icon-only clickable button with pointer cursor and optional tooltip.
 pub fn icon_only_button(
     ui: &mut Ui,

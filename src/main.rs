@@ -7,6 +7,9 @@ mod occluded;
 #[cfg(windows)]
 mod renderer;
 mod rtss;
+mod smtc_identity;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod tray;
 mod trim;
 mod ui;
 
@@ -21,16 +24,17 @@ use bong::sc_api::ScClient;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tracing_subscriber::EnvFilter;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::window::{Window, WindowId};
+use winit::window::{Icon, Window, WindowId, WindowLevel};
 
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
     RequestRepaint,
     RequestRepaintAfter(Duration),
     SyncMediaState,
+    Tray(tray::TrayCmd),
 }
 
 fn resolve_db_path() -> PathBuf {
@@ -92,9 +96,147 @@ struct InitDeps {
     proxy: EventLoopProxy<UserEvent>,
 }
 
+const MINI_PLAYER_LOGICAL_W: f64 = ui::classic::mini_player::MINI_PLAYER_W as f64;
+const MINI_PLAYER_LOGICAL_H: f64 = ui::classic::mini_player::MINI_PLAYER_H as f64;
+const MINI_PLAYER_MARGIN_LOGICAL: f64 = 16.0;
+const FULL_WINDOW_DEFAULT_W: f64 = 1160.0;
+const FULL_WINDOW_DEFAULT_H: f64 = 740.0;
+const FULL_WINDOW_MIN_W: f64 = 860.0;
+const FULL_WINDOW_MIN_H: f64 = 560.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FullWindowGeometry {
+    outer_pos: Option<(i32, i32)>,
+    inner_size: (u32, u32),
+    maximized: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorkAreaRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+fn clamp_window_pos_to_work_area(
+    pos: (i32, i32),
+    win_size: (u32, u32),
+    work: WorkAreaRect,
+) -> (i32, i32) {
+    let max_x = (work.right - win_size.0 as i32).max(work.left);
+    let max_y = (work.bottom - win_size.1 as i32).max(work.top);
+    (pos.0.clamp(work.left, max_x), pos.1.clamp(work.top, max_y))
+}
+
+fn default_mini_player_pos(win_size: (u32, u32), work: WorkAreaRect, margin_px: i32) -> (i32, i32) {
+    let raw = (
+        work.right - win_size.0 as i32 - margin_px,
+        work.bottom - win_size.1 as i32 - margin_px,
+    );
+    clamp_window_pos_to_work_area(raw, win_size, work)
+}
+
+fn resolve_mini_player_pos(
+    saved: Option<(i32, i32)>,
+    win_size: (u32, u32),
+    work: WorkAreaRect,
+    margin_px: i32,
+) -> (i32, i32) {
+    match saved {
+        Some(pos) => clamp_window_pos_to_work_area(pos, win_size, work),
+        None => default_mini_player_pos(win_size, work, margin_px),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayClickAction {
+    Show,
+    Hide,
+}
+
+fn decide_tray_left_click(
+    visible: bool,
+    minimized: bool,
+    occluded: bool,
+    focused: bool,
+    focus_just_lost: bool,
+) -> TrayClickAction {
+    if !visible || minimized || occluded {
+        TrayClickAction::Show
+    } else if focused || focus_just_lost {
+        TrayClickAction::Hide
+    } else {
+        TrayClickAction::Show
+    }
+}
+
+#[cfg(windows)]
+fn monitor_work_area_for_hwnd(hwnd_raw: isize) -> Option<WorkAreaRect> {
+    use core::ffi::c_void;
+    use std::mem::size_of;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    // SAFETY: `MonitorFromWindow` accepts any HWND with `MONITOR_DEFAULTTONEAREST`; `MONITORINFO`
+    // has `cbSize` initialized before calling `GetMonitorInfoW`.
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_invalid() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut info).as_bool() {
+            return None;
+        }
+        Some(WorkAreaRect {
+            left: info.rcWork.left,
+            top: info.rcWork.top,
+            right: info.rcWork.right,
+            bottom: info.rcWork.bottom,
+        })
+    }
+}
+
+#[cfg(not(windows))]
+fn monitor_work_area_for_hwnd(_hwnd_raw: isize) -> Option<WorkAreaRect> {
+    None
+}
+
+#[cfg(windows)]
+fn restore_and_focus_hwnd(hwnd_raw: isize) {
+    use core::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    };
+
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    // SAFETY: `hwnd` is our live top-level Win32 window on the UI thread.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+#[cfg(not(windows))]
+fn restore_and_focus_hwnd(_hwnd_raw: isize) {}
+
 struct ShellRuntime {
-    // Declared before `window` so `ThumbBarHandle` subclass detach, `D3d11Renderer` SwapChain
-    // release, and `BongApp` SMTC worker join all complete while `HWND` is still alive.
+    // Declared before `window` so TrayHandle / ThumbBarHandle subclass detach, `D3d11Renderer`
+    // SwapChain release, and `BongApp` SMTC worker join all complete while `HWND` is still alive.
+    #[cfg(windows)]
+    tray: Option<tray::TrayHandle>,
     #[cfg(windows)]
     thumbbar: Option<media::thumbbar::ThumbBarHandle>,
     #[cfg(windows)]
@@ -134,6 +276,7 @@ pub(crate) fn compute_is_hidden(
 pub(crate) struct VisibilityGate {
     pub window_occluded: bool,
     pub is_minimized: bool,
+    pub is_invisible: bool,
     pub zero_sized: bool,
     pub is_hidden: bool,
 }
@@ -148,6 +291,7 @@ impl VisibilityGate {
     ) -> VisibilityTransition {
         self.window_occluded = window_occluded;
         self.is_minimized = is_minimized;
+        self.is_invisible = !is_visible;
         self.zero_sized = zero_sized;
         let now_hidden = compute_is_hidden(window_occluded, is_minimized, is_visible, zero_sized);
         let prev = self.is_hidden;
@@ -429,6 +573,9 @@ struct BongShellApp {
     ws_trimmer: trim::Trimmer,
     awake: Arc<Mutex<Option<awake::Awake>>>,
     window_focused: bool,
+    last_focus_lost_at: Option<Instant>,
+    mini_player: bool,
+    full_window_geom: Option<FullWindowGeometry>,
     pending_resize: Option<(u32, u32)>,
     force_immediate_redraw: bool,
     pacer: FramePacer,
@@ -523,6 +670,256 @@ impl BongShellApp {
     #[cfg(not(windows))]
     fn sync_thumbbar(&mut self) {}
 
+    #[cfg(windows)]
+    fn sync_tray(&mut self) {
+        let Some(ref rt) = self.runtime else {
+            return;
+        };
+        if let Some(ref tray) = rt.tray {
+            let visible =
+                rt.window.is_visible().unwrap_or(true) && !rt.window.is_minimized().unwrap_or(false);
+            tray.update(rt.app.tray_state(visible));
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn sync_tray(&mut self) {}
+
+    fn current_work_area(&self) -> WorkAreaRect {
+        let fallback_from_winit = self.runtime.as_ref().and_then(|rt| {
+            rt.window.current_monitor().map(|m| {
+                let p = m.position();
+                let s = m.size();
+                WorkAreaRect {
+                    left: p.x,
+                    top: p.y,
+                    right: p.x + s.width as i32,
+                    bottom: p.y + s.height as i32,
+                }
+            })
+        });
+        #[cfg(windows)]
+        let hwnd_work = self
+            .runtime
+            .as_ref()
+            .and_then(|rt| monitor_work_area_for_hwnd(rt.hwnd_raw));
+        #[cfg(not(windows))]
+        let hwnd_work = None;
+
+        hwnd_work.or(fallback_from_winit).unwrap_or(WorkAreaRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        })
+    }
+
+    fn hide_to_tray(&mut self, textures_delta: Option<&egui::TexturesDelta>) {
+        let Some(ref mut rt) = self.runtime else {
+            return;
+        };
+        #[cfg(windows)]
+        if let Some(delta) = textures_delta {
+            if !delta.is_empty() {
+                if let Some(ref mut renderer) = rt.renderer {
+                    if let Err(err) = renderer.apply_textures_delta(delta) {
+                        tracing::warn!("D3D11 texture upload before hide-to-tray failed: {err}");
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = textures_delta;
+
+        rt.window.set_visible(false);
+        self.window_focused = false;
+        self.winit_occluded = false;
+        self.occlusion_watcher.clear_on_wake();
+        self.vis_gate.update(
+            false,
+            rt.window.is_minimized().unwrap_or(false),
+            false,
+            self.vis_gate.zero_sized,
+        );
+        self.hidden_flag
+            .store(self.vis_gate.is_hidden, Ordering::Release);
+        rt.app.set_window_visibility(false, true);
+        self.sync_awake();
+        self.enter_hidden(true);
+        self.sync_tray();
+    }
+
+    fn show_from_tray(&mut self) {
+        let Some(ref mut rt) = self.runtime else {
+            return;
+        };
+        if rt.window.is_minimized().unwrap_or(false) {
+            rt.window.set_minimized(false);
+        }
+        rt.window.set_visible(true);
+        #[cfg(windows)]
+        restore_and_focus_hwnd(rt.hwnd_raw);
+        rt.window.focus_window();
+        apply_win11_dwm_attributes(&rt.window);
+        if self.mini_player {
+            rt.window.set_window_level(WindowLevel::AlwaysOnTop);
+        }
+        self.window_focused = true;
+        self.last_focus_lost_at = None;
+        self.winit_occluded = false;
+        self.occlusion_watcher.clear_on_wake();
+        let size = rt.window.inner_size();
+        self.vis_gate
+            .update(false, false, true, size.width == 0 || size.height == 0);
+        self.hidden_flag
+            .store(self.vis_gate.is_hidden, Ordering::Release);
+        rt.app.set_window_visibility(true, false);
+        self.exit_hidden();
+        self.sync_tray();
+    }
+
+    fn enter_mini_player(&mut self) {
+        if self.mini_player {
+            return;
+        }
+        let work = self.current_work_area();
+        let Some(ref mut rt) = self.runtime else {
+            return;
+        };
+
+        let maximized = rt.window.is_maximized();
+        let fullscreen = rt.window.fullscreen().is_some();
+        let inner = rt.window.inner_size();
+        let outer_pos = (!maximized && !fullscreen)
+            .then(|| rt.window.outer_position().ok())
+            .flatten()
+            .map(|p| (p.x, p.y));
+        self.full_window_geom = Some(FullWindowGeometry {
+            outer_pos,
+            inner_size: (inner.width.max(1), inner.height.max(1)),
+            maximized,
+        });
+
+        if fullscreen {
+            rt.window.set_fullscreen(None);
+        }
+        if maximized {
+            rt.window.set_maximized(false);
+        }
+
+        let scale = rt.window.scale_factor().max(0.5);
+        let mini_logical = LogicalSize::new(MINI_PLAYER_LOGICAL_W, MINI_PLAYER_LOGICAL_H);
+        let mini_phys: PhysicalSize<u32> = mini_logical.to_physical(scale);
+        let margin_px = (MINI_PLAYER_MARGIN_LOGICAL * scale).round() as i32;
+        let pos = resolve_mini_player_pos(
+            rt.app.mini_player_pos(),
+            (mini_phys.width.max(1), mini_phys.height.max(1)),
+            work,
+            margin_px,
+        );
+
+        rt.window.set_min_inner_size(Some(mini_logical));
+        rt.window.set_resizable(false);
+        rt.window.set_window_level(WindowLevel::AlwaysOnTop);
+        let _ = rt.window.request_inner_size(mini_logical);
+        rt.window
+            .set_outer_position(PhysicalPosition::new(pos.0, pos.1));
+        apply_win11_dwm_attributes(&rt.window);
+
+        self.mini_player = true;
+        rt.app.set_mini_player(true, &rt.egui_ctx);
+        self.force_immediate_redraw = true;
+        rt.window.request_redraw();
+        self.sync_tray();
+    }
+
+    fn exit_mini_player(&mut self) {
+        if !self.mini_player {
+            return;
+        }
+        let work = self.current_work_area();
+        let Some(ref mut rt) = self.runtime else {
+            return;
+        };
+
+        if let Ok(pos) = rt.window.outer_position() {
+            let outer_size = rt.window.outer_size();
+            let clamped = clamp_window_pos_to_work_area(
+                (pos.x, pos.y),
+                (outer_size.width.max(1), outer_size.height.max(1)),
+                work,
+            );
+            rt.app.set_mini_player_pos(Some(clamped));
+        }
+
+        rt.window.set_window_level(WindowLevel::Normal);
+        rt.window.set_resizable(true);
+        rt.window
+            .set_min_inner_size(Some(LogicalSize::new(FULL_WINDOW_MIN_W, FULL_WINDOW_MIN_H)));
+
+        let geom = self.full_window_geom.take().unwrap_or_else(|| {
+            let scale = rt.window.scale_factor().max(0.5);
+            let default_phys: PhysicalSize<u32> =
+                LogicalSize::new(FULL_WINDOW_DEFAULT_W, FULL_WINDOW_DEFAULT_H).to_physical(scale);
+            FullWindowGeometry {
+                outer_pos: None,
+                inner_size: (default_phys.width, default_phys.height),
+                maximized: false,
+            }
+        });
+        let _ = rt.window.request_inner_size(PhysicalSize::new(
+            geom.inner_size.0.max(1),
+            geom.inner_size.1.max(1),
+        ));
+        if let Some((x, y)) = geom.outer_pos {
+            let clamped = clamp_window_pos_to_work_area((x, y), geom.inner_size, work);
+            rt.window
+                .set_outer_position(PhysicalPosition::new(clamped.0, clamped.1));
+        }
+        if geom.maximized {
+            rt.window.set_maximized(true);
+        }
+        apply_win11_dwm_attributes(&rt.window);
+
+        self.mini_player = false;
+        rt.app.set_mini_player(false, &rt.egui_ctx);
+        self.force_immediate_redraw = true;
+        rt.window.request_redraw();
+        self.sync_tray();
+    }
+
+    fn toggle_mini_player(&mut self) {
+        if self.mini_player {
+            self.exit_mini_player();
+        } else {
+            self.enter_mini_player();
+        }
+    }
+
+    fn quit_app(&mut self, event_loop: &ActiveEventLoop) {
+        if self.mini_player {
+            let work = self.current_work_area();
+            if let Some(ref mut rt) = self.runtime {
+                if let Ok(pos) = rt.window.outer_position() {
+                    let outer_size = rt.window.outer_size();
+                    let clamped = clamp_window_pos_to_work_area(
+                        (pos.x, pos.y),
+                        (outer_size.width.max(1), outer_size.height.max(1)),
+                        work,
+                    );
+                    rt.app.set_mini_player_pos(Some(clamped));
+                }
+            }
+        }
+        if let Some(ref mut rt) = self.runtime {
+            rt.app.save_config();
+            rt.app.shutdown_audio();
+        }
+        self.runtime = None;
+        self.release_awake();
+        event_loop.exit();
+    }
+
     fn release_awake(&mut self) {
         if let Ok(mut guard) = self.awake.lock() {
             guard.take();
@@ -607,9 +1004,10 @@ impl BongShellApp {
                 self.trimmed_for_idle = true;
             }
         }
-        if self.vis_gate.is_minimized {
+        if self.vis_gate.is_minimized || self.vis_gate.is_invisible {
             self.ws_trimmer.trim_now(Instant::now());
         }
+        self.sync_tray();
     }
 
     #[cfg(windows)]
@@ -683,6 +1081,7 @@ impl BongShellApp {
         }
         self.sync_awake();
         self.sync_thumbbar();
+        self.sync_tray();
     }
 
     fn schedule_repaint_at(&mut self, target: Instant) {
@@ -755,12 +1154,14 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             return;
         };
 
+        let win_icon = Icon::from_rgba(smtc_identity::render_app_icon_rgba(32), 32, 32).ok();
         let attrs = Window::default_attributes()
             .with_title("Bông")
-            .with_inner_size(LogicalSize::new(1160.0, 740.0))
-            .with_min_inner_size(LogicalSize::new(860.0, 560.0))
+            .with_inner_size(LogicalSize::new(FULL_WINDOW_DEFAULT_W, FULL_WINDOW_DEFAULT_H))
+            .with_min_inner_size(LogicalSize::new(FULL_WINDOW_MIN_W, FULL_WINDOW_MIN_H))
             .with_decorations(false)
-            .with_visible(false);
+            .with_visible(false)
+            .with_window_icon(win_icon);
 
         let window = match event_loop.create_window(attrs) {
             Ok(w) => w,
@@ -941,6 +1342,19 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             (None, false)
         };
 
+        #[cfg(windows)]
+        let tray = {
+            let proxy_tray = deps.proxy.clone();
+            let initial_tray = app.tray_state(true);
+            tray::TrayHandle::install(
+                hwnd_raw as *mut core::ffi::c_void,
+                initial_tray,
+                Arc::new(move |cmd| {
+                    let _ = proxy_tray.send_event(UserEvent::Tray(cmd));
+                }),
+            )
+        };
+
         window.set_visible(true);
         self.vis_gate = VisibilityGate::default();
         self.hidden_flag.store(false, Ordering::Release);
@@ -949,6 +1363,8 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         window.request_redraw();
 
         self.runtime = Some(ShellRuntime {
+            #[cfg(windows)]
+            tray,
             #[cfg(windows)]
             thumbbar,
             #[cfg(windows)]
@@ -968,15 +1384,85 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         });
         self.sync_awake();
         self.sync_thumbbar();
+        self.sync_tray();
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        if let UserEvent::Tray(cmd) = event {
+            match cmd {
+                tray::TrayCmd::ToggleShow => {
+                    let (visible, minimized) = self
+                        .runtime
+                        .as_ref()
+                        .map(|rt| {
+                            (
+                                rt.window.is_visible().unwrap_or(true),
+                                rt.window.is_minimized().unwrap_or(false),
+                            )
+                        })
+                        .unwrap_or((true, false));
+                    let focus_just_lost = self
+                        .last_focus_lost_at
+                        .is_some_and(|t| t.elapsed() <= Duration::from_millis(350));
+                    match decide_tray_left_click(
+                        visible,
+                        minimized,
+                        self.vis_gate.window_occluded,
+                        self.window_focused,
+                        focus_just_lost,
+                    ) {
+                        TrayClickAction::Show => self.show_from_tray(),
+                        TrayClickAction::Hide => self.hide_to_tray(None),
+                    }
+                }
+                tray::TrayCmd::ToggleMiniPlayer => {
+                    let (visible, minimized) = self
+                        .runtime
+                        .as_ref()
+                        .map(|rt| {
+                            (
+                                rt.window.is_visible().unwrap_or(true),
+                                rt.window.is_minimized().unwrap_or(false),
+                            )
+                        })
+                        .unwrap_or((true, false));
+                    if minimized {
+                        // Restore before snapshotting FullWindowGeometry so inner_size is non-zero.
+                        self.show_from_tray();
+                        self.toggle_mini_player();
+                    } else {
+                        self.toggle_mini_player();
+                        if !visible {
+                            self.show_from_tray();
+                        }
+                    }
+                }
+                tray::TrayCmd::PlayPause | tray::TrayCmd::Prev | tray::TrayCmd::Next => {
+                    if let Some(ref mut rt) = self.runtime {
+                        rt.app.handle_tray_media_cmd(&rt.egui_ctx, cmd);
+                        rt.app.sync_background(&rt.egui_ctx);
+                        if !self.vis_gate.is_hidden {
+                            self.force_immediate_redraw = true;
+                            rt.window.request_redraw();
+                        }
+                    }
+                    self.sync_awake();
+                    self.sync_thumbbar();
+                    self.sync_tray();
+                }
+                tray::TrayCmd::Quit => {
+                    self.quit_app(event_loop);
+                }
+            }
+            return;
+        }
         if matches!(event, UserEvent::SyncMediaState) {
             if let Some(ref mut rt) = self.runtime {
                 rt.app.sync_background(&rt.egui_ctx);
             }
             self.sync_awake();
             self.sync_thumbbar();
+            self.sync_tray();
             return;
         }
         self.sync_awake();
@@ -1022,7 +1508,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     self.schedule_repaint_at(now + delay.max(min_wait));
                 }
             }
-            UserEvent::SyncMediaState => {}
+            UserEvent::SyncMediaState | UserEvent::Tray(_) => {}
         }
     }
 
@@ -1041,14 +1527,24 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         }
 
         if matches!(event, WindowEvent::CloseRequested) {
-            self.release_awake();
-            event_loop.exit();
+            let close_to_tray = self
+                .runtime
+                .as_ref()
+                .is_some_and(|rt| rt.app.close_to_tray());
+            if close_to_tray {
+                self.hide_to_tray(None);
+            } else {
+                self.quit_app(event_loop);
+            }
             return;
         }
         if let WindowEvent::Focused(focused) = event {
             self.window_focused = focused;
             if focused {
+                self.last_focus_lost_at = None;
                 self.occlusion_watcher.clear_on_wake();
+            } else {
+                self.last_focus_lost_at = Some(Instant::now());
             }
         }
         if self.occlusion_watcher.is_occluded()
@@ -1223,8 +1719,12 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     .handle_platform_output(&rt.window, full_output.platform_output);
 
                 if win_actions.close {
-                    self.release_awake();
-                    event_loop.exit();
+                    let close_to_tray = rt.app.close_to_tray();
+                    if close_to_tray {
+                        self.hide_to_tray(Some(&full_output.textures_delta));
+                    } else {
+                        self.quit_app(event_loop);
+                    }
                     return;
                 }
                 if win_actions.minimize {
@@ -1250,7 +1750,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     self.enter_hidden(true);
                     return;
                 }
-                if win_actions.toggle_fullscreen {
+                if win_actions.toggle_fullscreen && !self.mini_player {
                     let next_fs = if is_fullscreen {
                         None
                     } else {
@@ -1258,9 +1758,10 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     };
                     rt.window.set_fullscreen(next_fs);
                 }
-                if win_actions.toggle_maximize {
+                if win_actions.toggle_maximize && !self.mini_player {
                     rt.window.set_maximized(!is_maximized);
                 }
+                let toggle_mini_after_frame = win_actions.toggle_mini_player;
                 if win_actions.start_drag {
                     let _ = rt.window.drag_window();
                 }
@@ -1348,6 +1849,10 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                 }
                 self.sync_awake();
                 self.sync_thumbbar();
+                self.sync_tray();
+                if toggle_mini_after_frame {
+                    self.toggle_mini_player();
+                }
             }
             _ => {}
         }
@@ -1411,6 +1916,8 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
 fn main() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("bong=info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    smtc_identity::register_process_aumid_and_icon();
 
     let mem_a = read_process_memory_mb();
     tracing::info!(
@@ -1501,6 +2008,9 @@ fn main() {
         ws_trimmer: trim::Trimmer::default(),
         awake: Arc::new(Mutex::new(awake::Awake::spawn())),
         window_focused: true,
+        last_focus_lost_at: None,
+        mini_player: false,
+        full_window_geom: None,
         pending_resize: None,
         force_immediate_redraw: false,
         pacer: FramePacer::new(Instant::now()),
@@ -1586,6 +2096,7 @@ mod tests {
             vis_gate: VisibilityGate {
                 window_occluded: true,
                 is_minimized: false,
+                is_invisible: false,
                 zero_sized: false,
                 is_hidden: true,
             },
@@ -1595,6 +2106,9 @@ mod tests {
             ws_trimmer: trim::Trimmer::default(),
             awake: Arc::new(Mutex::new(None)),
             window_focused: true,
+            last_focus_lost_at: None,
+            mini_player: false,
+            full_window_geom: None,
             pending_resize: None,
             force_immediate_redraw: true,
             pacer: FramePacer::new(now),
@@ -1769,6 +2283,9 @@ mod tests {
             ws_trimmer: trim::Trimmer::default(),
             awake: Arc::new(Mutex::new(None)),
             window_focused: true,
+            last_focus_lost_at: None,
+            mini_player: false,
+            full_window_geom: None,
             pending_resize: None,
             force_immediate_redraw: true,
             pacer,
@@ -1815,6 +2332,9 @@ mod tests {
                 ws_trimmer: trim::Trimmer::default(),
                 awake: Arc::new(Mutex::new(None)),
                 window_focused: true,
+                last_focus_lost_at: None,
+                mini_player: false,
+                full_window_geom: None,
                 pending_resize: None,
                 force_immediate_redraw: false,
                 pacer,
@@ -1992,6 +2512,9 @@ mod tests {
             ws_trimmer: trim::Trimmer::default(),
             awake: Arc::new(Mutex::new(None)),
             window_focused: false,
+            last_focus_lost_at: None,
+            mini_player: false,
+            full_window_geom: None,
             pending_resize: None,
             force_immediate_redraw: false,
             pacer: FramePacer::new(t0),
@@ -2086,5 +2609,95 @@ mod tests {
         pacer.mode = select_pace_mode(false, false, false, false, true, focused);
         assert_eq!(pacer.mode, Paused);
         assert_eq!(FramePacer::fps(144.0, pacer.mode), 0.0);
+    }
+
+    #[test]
+    fn hide_to_tray_triggers_immediate_trim_and_3s_settled_followup() {
+        let t0 = Instant::now();
+        let mut shell = BongShellApp {
+            pending: None,
+            runtime: None,
+            next_repaint_at: Some(t0 + Duration::from_millis(16)),
+            trimmed_for_idle: false,
+            vis_gate: VisibilityGate::default(),
+            hidden_flag: Arc::new(AtomicBool::new(false)),
+            winit_occluded: false,
+            occlusion_watcher: occluded::Watcher::default(),
+            ws_trimmer: trim::Trimmer::default(),
+            awake: Arc::new(Mutex::new(None)),
+            window_focused: true,
+            last_focus_lost_at: None,
+            mini_player: false,
+            full_window_geom: None,
+            pending_resize: None,
+            force_immediate_redraw: true,
+            pacer: FramePacer::new(t0),
+        };
+
+        assert_eq!(
+            shell.vis_gate.update(false, false, false, false),
+            VisibilityTransition::BecameHidden
+        );
+        assert!(shell.vis_gate.is_invisible);
+        shell.enter_hidden(true);
+        assert!(shell.ws_trimmer.is_trimmed());
+        assert!(shell.ws_trimmer.next_deadline().is_some());
+        assert_eq!(shell.pacer.mode, PaceMode::Paused);
+        assert_eq!(shell.next_repaint_at, None);
+    }
+
+    #[test]
+    fn mini_player_geometry_clamp_and_default_bottom_right_work_area() {
+        let work = WorkAreaRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let win_size = (364, 116);
+        assert_eq!(
+            default_mini_player_pos(win_size, work, 16),
+            (1920 - 364 - 16, 1032 - 116 - 16)
+        );
+        assert_eq!(
+            resolve_mini_player_pos(None, win_size, work, 16),
+            (1540, 900)
+        );
+        // Saved off-screen position (e.g. disconnected monitor) clamps inside active work area.
+        assert_eq!(
+            resolve_mini_player_pos(Some((3000, 1500)), win_size, work, 16),
+            (1920 - 364, 1032 - 116)
+        );
+        assert_eq!(
+            resolve_mini_player_pos(Some((-500, -40)), win_size, work, 16),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn tray_left_click_toggles_visibility_and_handles_taskbar_focus_steal() {
+        // Hidden or minimized -> always Show.
+        assert_eq!(
+            decide_tray_left_click(false, false, false, false, false),
+            TrayClickAction::Show
+        );
+        assert_eq!(
+            decide_tray_left_click(true, true, false, false, false),
+            TrayClickAction::Show
+        );
+        // Visible and focused (or taskbar just stole focus on tray click) -> Hide.
+        assert_eq!(
+            decide_tray_left_click(true, false, false, true, false),
+            TrayClickAction::Hide
+        );
+        assert_eq!(
+            decide_tray_left_click(true, false, false, false, true),
+            TrayClickAction::Hide
+        );
+        // Visible behind other windows (not recently focused) -> Show (restore to foreground).
+        assert_eq!(
+            decide_tray_left_click(true, false, false, false, false),
+            TrayClickAction::Show
+        );
     }
 }

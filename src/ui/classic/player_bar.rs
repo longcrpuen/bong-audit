@@ -140,7 +140,7 @@ pub fn seek_tooltip_rect(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn step_seek_interaction(
+pub(crate) fn step_seek_interaction(
     ui: &mut egui::Ui,
     seek_id: Id,
     hit_rect: Rect,
@@ -153,6 +153,7 @@ fn step_seek_interaction(
     theme: &BongTheme,
     now: Instant,
     seek_wheel: Option<&mut SeekWheel>,
+    include_total_tip: bool,
     calc_track_rect: impl FnOnce(f32) -> (Rect, CornerRadius),
 ) -> (u64, Option<u64>, Option<u64>, Rect) {
     if !has_track {
@@ -318,7 +319,15 @@ fn step_seek_interaction(
         {
             let frac = ((hx - left) / (right - left)).clamp(0.0, 1.0);
             let hover_ms = ((duration_ms as f64) * f64::from(frac)).round() as u64;
-            let tip_text = format_duration_ms(hover_ms);
+            let tip_text = if include_total_tip {
+                format!(
+                    "{} / {}",
+                    format_duration_ms(hover_ms),
+                    format_duration_ms(duration_ms)
+                )
+            } else {
+                format_duration_ms(hover_ms)
+            };
             let tip_layer = egui::LayerId::new(egui::Order::Tooltip, Id::new("bong_seek_hover_tip"));
             let tip_painter = ui.ctx().layer_painter(tip_layer);
             let font = theme.semibold(11.5);
@@ -395,6 +404,7 @@ fn step_top_edge_seek_bar_ex(
         theme,
         now,
         seek_wheel,
+        false,
         |hover_t| {
             let idle_h = theme.classic.progress_px.max(2.0);
             let hover_h = (idle_h + 2.0).max(5.0);
@@ -453,6 +463,7 @@ fn step_inline_pill_seek_bar(
         theme,
         now,
         seek_wheel,
+        false,
         |hover_t| {
             let idle_h = theme.classic.progress_px.max(4.0);
             let hover_h = (idle_h + 1.5).max(6.0);
@@ -2080,6 +2091,27 @@ fn render_right_controls_zone(
             .clicked()
             {
                 actions.toggle_now_playing = true;
+            }
+
+            if scaled_control_icon_button(
+                ui,
+                theme,
+                "bong_bar_mini_btn",
+                vec2(34.0, 34.0),
+                hover_pill,
+                theme.tr("Mini Player (Ctrl+M)", "Mini Player (Ctrl+M)"),
+                |painter, center, hovered, scale| {
+                    let fg = if hovered {
+                        theme.on_surface
+                    } else {
+                        theme.on_surface_variant
+                    };
+                    icons::paint_mini_player_icon(painter, center, 18.5 * scale, fg);
+                },
+            )
+            .clicked()
+            {
+                actions.toggle_mini_player = true;
             }
 
             if scaled_control_icon_button(

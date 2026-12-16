@@ -98,6 +98,7 @@ pub enum ShortcutAction {
     VolumeUp,
     VolumeDown,
     FocusSearch,
+    ToggleMiniPlayer,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -475,6 +476,7 @@ pub struct BongApp {
     last_screen_rect: Option<egui::Rect>,
     equalizer_active_last_frame: bool,
     last_applied_dsp: bong::config::AudioDspConfig,
+    pending_toggle_mini_player: bool,
     // Keep runtime last so workers/channels drop before runtime shutdown waits.
     rt: tokio::runtime::Runtime,
 }
@@ -700,6 +702,7 @@ impl BongApp {
             last_screen_rect: None,
             equalizer_active_last_frame: false,
             last_applied_dsp,
+            pending_toggle_mini_player: false,
         }
     }
 
@@ -715,6 +718,79 @@ impl BongApp {
 
     pub fn taskbar_thumbbar_enabled(&self) -> bool {
         self.shell.classic().appearance.audio_dsp.taskbar_thumbbar
+    }
+
+    pub fn close_to_tray(&self) -> bool {
+        self.shell.classic().appearance.system.close_to_tray
+    }
+
+    pub fn mini_player_pos(&self) -> Option<(i32, i32)> {
+        self.shell.classic().appearance.system.mini_player_pos
+    }
+
+    pub fn set_mini_player_pos(&mut self, pos: Option<(i32, i32)>) {
+        let classic = self.shell.classic_mut();
+        if classic.appearance.system.mini_player_pos != pos {
+            classic.appearance.system.mini_player_pos = pos;
+            classic.save_config();
+        }
+    }
+
+    pub fn is_mini_player(&self) -> bool {
+        self.shell.classic().mini_player
+    }
+
+    pub fn set_mini_player(&mut self, enabled: bool, ctx: &egui::Context) {
+        let classic = self.shell.classic_mut();
+        classic.mini_player = enabled;
+        let target_zoom = if enabled {
+            1.0
+        } else {
+            classic.appearance.ui_zoom
+        };
+        ctx.set_zoom_factor(target_zoom);
+        classic.applied_zoom = target_zoom;
+    }
+
+    pub fn save_config(&mut self) {
+        self.shell.classic_mut().save_config();
+    }
+
+    pub fn shutdown_audio(&mut self) {
+        self.engine.set_paused(true);
+    }
+
+    pub fn tray_state(&self, visible: bool) -> crate::tray::TrayState {
+        let snap = self.engine.snapshot();
+        let track = snap.active_track.as_ref().or(snap.loading_track.as_ref());
+        crate::tray::TrayState {
+            visible,
+            mini_player: self.is_mini_player(),
+            is_playing: snap.is_playing,
+            track_title: track.map(|t| t.title.clone()),
+            track_artist: track.map(|t| t.artist.clone()),
+            lang: self.lang(),
+        }
+    }
+
+    pub fn handle_tray_media_cmd(&mut self, ctx: &egui::Context, cmd: crate::tray::TrayCmd) {
+        match cmd {
+            crate::tray::TrayCmd::PlayPause => {
+                self.was_playing_last_frame = false;
+                self.engine.toggle_pause();
+            }
+            crate::tray::TrayCmd::Prev => {
+                self.shell.classic_mut().seek_latch.clear();
+                self.engine.prev();
+            }
+            crate::tray::TrayCmd::Next => {
+                let state = self.engine.snapshot();
+                self.advance_next_or_auto_vibe(ctx, &state);
+            }
+            crate::tray::TrayCmd::ToggleShow
+            | crate::tray::TrayCmd::ToggleMiniPlayer
+            | crate::tray::TrayCmd::Quit => {}
+        }
     }
 
     pub fn set_download_repaint_wakeup(&self, wakeup: Arc<dyn Fn() + Send + Sync>) {
@@ -4861,6 +4937,9 @@ impl BongApp {
                     classic.search_bar.focus_requested = true;
                     ctx.request_repaint();
                 }
+                ShortcutAction::ToggleMiniPlayer => {
+                    self.pending_toggle_mini_player = true;
+                }
                 ShortcutAction::TogglePause => {
                     self.was_playing_last_frame = false;
                     self.engine.toggle_pause();
@@ -5018,27 +5097,31 @@ impl BongApp {
         if std::mem::take(&mut self.startup_auth_pending) {
             self.start_fetch_account_profile(ctx, false);
         }
-        if self.shell.classic().nav == NavDestination::Home && self.playlist_page.is_none() {
-            self.maybe_start_home_feed(ctx, false);
-        } else if self.shell.classic().nav == NavDestination::Feed
-            && self.playlist_page.is_none()
-            && self.account.is_signed_in()
-            && !self.feed_state.loaded
-            && !self.feed_state.loading
-            && self.feed_state.error_msg.is_none()
-        {
-            self.start_fetch_feed(ctx, false);
+        if !self.is_mini_player() {
+            if self.shell.classic().nav == NavDestination::Home && self.playlist_page.is_none() {
+                self.maybe_start_home_feed(ctx, false);
+            } else if self.shell.classic().nav == NavDestination::Feed
+                && self.playlist_page.is_none()
+                && self.account.is_signed_in()
+                && !self.feed_state.loaded
+                && !self.feed_state.loading
+                && self.feed_state.error_msg.is_none()
+            {
+                self.start_fetch_feed(ctx, false);
+            }
         }
         self.poll_async_results();
         self.poll_auth_events(ctx);
         self.poll_download_events();
-        self.maybe_spawn_autocomplete(ctx);
+        if !self.is_mini_player() {
+            self.maybe_spawn_autocomplete(ctx);
 
-        if self.shell.classic().nav == NavDestination::Settings
-            && self.last_ram_sample.elapsed() >= Duration::from_secs(2)
-        {
-            self.last_ram_sample = now;
-            self.spawn_ram_sample(ctx);
+            if self.shell.classic().nav == NavDestination::Settings
+                && self.last_ram_sample.elapsed() >= Duration::from_secs(2)
+            {
+                self.last_ram_sample = now;
+                self.spawn_ram_sample(ctx);
+            }
         }
 
         let state = self.engine.snapshot();
@@ -5324,7 +5407,9 @@ impl BongApp {
             (None, None) => None,
         };
 
-        (frame_out.win_actions, next_repaint)
+        let mut win_actions = frame_out.win_actions;
+        win_actions.toggle_mini_player |= std::mem::take(&mut self.pending_toggle_mini_player);
+        (win_actions, next_repaint)
     }
 
     pub fn volume_by_wheel(
@@ -5897,6 +5982,9 @@ pub fn consume_shortcut_actions_with_repeat(ctx: &egui::Context) -> Vec<(Shortcu
         if wants_kb {
             return;
         }
+        if i.consume_key(egui::Modifiers::CTRL, egui::Key::M) {
+            actions.push((ShortcutAction::ToggleMiniPlayer, false));
+        }
         if i.consume_key(egui::Modifiers::CTRL, egui::Key::ArrowLeft) {
             actions.push((ShortcutAction::PreviousTrack, false));
         }
@@ -6233,6 +6321,13 @@ mod tests {
                     repeat: false,
                     modifiers: egui::Modifiers::CTRL,
                 },
+                egui::Event::Key {
+                    key: egui::Key::M,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::CTRL,
+                },
             ],
             ..Default::default()
         };
@@ -6244,6 +6339,7 @@ mod tests {
             captured,
             vec![
                 ShortcutAction::FocusSearch,
+                ShortcutAction::ToggleMiniPlayer,
                 ShortcutAction::PreviousTrack,
                 ShortcutAction::TogglePause,
                 ShortcutAction::SeekForward,
@@ -6260,13 +6356,22 @@ mod tests {
         });
 
         let focused_raw = egui::RawInput {
-            events: vec![egui::Event::Key {
-                key: egui::Key::Space,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
+            events: vec![
+                egui::Event::Key {
+                    key: egui::Key::Space,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: egui::Key::M,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::CTRL,
+                },
+            ],
             ..Default::default()
         };
         let mut captured_while_focused = Vec::new();
