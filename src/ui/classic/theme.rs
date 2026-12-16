@@ -9,6 +9,7 @@ use crate::ui::color::{
     hct_tone_color, mix_rgb, relative_luminance, rgb_to_hct, unorm_ink, unorm_tint, wcag_contrast,
 };
 use crate::ui::fonts::{FontWeight, bold, light, medium, regular, semibold};
+use crate::ui::i18n::{self, AppLanguage};
 
 /// Theme preset identifier (`Bông Warm` Classic; `M3eTonal` and `LinuxRice` reserved for
 /// dedicated future theme waves).
@@ -110,6 +111,7 @@ pub fn np_chrome_t(is_light: bool, raw_np_t: f32) -> f32 {
 /// Theme palette + resolved Classic preset appearance tokens.
 #[derive(Debug, Clone, Copy)]
 pub struct BongTheme {
+    pub lang: AppLanguage,
     pub preset: ThemePreset,
     pub classic: ClassicPreset,
     pub is_light: bool,
@@ -153,6 +155,7 @@ impl BongTheme {
         let classic = PresetId::BetterYtm.spec();
         match preset {
             ThemePreset::BongWarm => Self {
+                lang: AppLanguage::default(),
                 preset,
                 classic,
                 is_light: false,
@@ -189,6 +192,7 @@ impl BongTheme {
                 error_container: Color32::from_rgb(0x5E, 0x1F, 0x1D),
             },
             ThemePreset::M3eTonal => Self {
+                lang: AppLanguage::default(),
                 preset,
                 classic,
                 is_light: false,
@@ -372,6 +376,7 @@ impl BongTheme {
         };
 
         Self {
+            lang: cfg.language,
             preset: ThemePreset::BongWarm,
             classic,
             is_light,
@@ -407,6 +412,11 @@ impl BongTheme {
             error,
             error_container,
         }
+    }
+
+    #[inline]
+    pub fn tr<'a>(&self, vi: &'a str, en: &'a str) -> &'a str {
+        i18n::tr(self.lang, vi, en)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -752,6 +762,7 @@ impl BongTheme {
         let secondary_chroma = (raw_chroma * 0.34).clamp(16.0, 30.0);
 
         Self {
+            lang: AppLanguage::default(),
             preset: ThemePreset::LinuxRice,
             classic: PresetId::BetterYtm.spec(),
             is_light: false,

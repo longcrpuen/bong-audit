@@ -634,6 +634,7 @@ pub struct StreamDecodeRequest {
     pub dst_sample_rate: u32,
     pub compressed_buffer_bytes: usize,
     pub is_seek: bool,
+    pub is_prefetch: bool,
     pub reject_low_rate_aac: bool,
     pub yield_while: Option<Arc<AtomicUsize>>,
     pub cancel: CancellationToken,
@@ -810,13 +811,14 @@ pub async fn start_track_decoder_with_fallback_bounded(
         preferred_session,
         compressed_buffer_bytes,
         is_seek,
+        false,
         None,
         cancel,
     )
     .await
 }
 
-/// Resolves and starts decoding a `Track` with explicit buffer cap, `is_seek`, and optional prefetch yield flag.
+/// Resolves and starts decoding a `Track` with explicit buffer cap, `is_seek`, `is_prefetch`, and optional prefetch yield flag.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_track_decoder_with_options(
     sc: ScClient,
@@ -828,6 +830,7 @@ pub async fn start_track_decoder_with_options(
     preferred_session: Option<Arc<TrackStreamSession>>,
     compressed_buffer_bytes: usize,
     is_seek: bool,
+    is_prefetch: bool,
     yield_while: Option<Arc<AtomicUsize>>,
     cancel: CancellationToken,
 ) -> Result<(Arc<TrackStreamSession>, DecodedVoiceStream), String> {
@@ -854,6 +857,7 @@ pub async fn start_track_decoder_with_options(
                 dst_sample_rate,
                 compressed_buffer_bytes: cap_bytes,
                 is_seek,
+                is_prefetch,
                 reject_low_rate_aac: false,
                 yield_while: yield_while.clone(),
                 cancel: cancel.clone(),
@@ -993,6 +997,7 @@ pub async fn start_track_decoder_with_options(
                 dst_sample_rate,
                 compressed_buffer_bytes: cap_bytes,
                 is_seek,
+                is_prefetch,
                 reject_low_rate_aac,
                 yield_while: yield_while.clone(),
                 cancel: cancel.clone(),
@@ -1423,7 +1428,7 @@ async fn feed_progressive(
         req.dst_sample_rate,
         skip_ms,
         req.is_seek,
-        req.yield_while.is_some(),
+        req.is_prefetch || req.yield_while.is_some(),
         req.reject_low_rate_aac,
         pcm_tx,
         Arc::clone(&eof),
@@ -2300,7 +2305,7 @@ async fn feed_hls(
         req.dst_sample_rate,
         skip_ms,
         req.is_seek,
-        req.yield_while.is_some(),
+        req.is_prefetch || req.yield_while.is_some(),
         req.reject_low_rate_aac,
         pcm_tx,
         Arc::clone(&eof),
@@ -4819,6 +4824,7 @@ mod tests {
                 None,
                 PREFETCH_COMPRESSED_BUFFER_BYTES,
                 false,
+                false,
                 None,
                 cancel1.clone(),
             )
@@ -4839,6 +4845,7 @@ mod tests {
                 None,
                 PREFETCH_COMPRESSED_BUFFER_BYTES,
                 false,
+                false,
                 None,
                 cancel2.clone(),
             )
@@ -4857,6 +4864,7 @@ mod tests {
                 48_000,
                 None,
                 PREFETCH_COMPRESSED_BUFFER_BYTES,
+                false,
                 false,
                 None,
                 CancellationToken::new(),
@@ -4883,6 +4891,7 @@ mod tests {
                 None,
                 PREFETCH_COMPRESSED_BUFFER_BYTES,
                 false,
+                false,
                 None,
                 cancel_pre,
             )
@@ -4906,6 +4915,7 @@ mod tests {
                 48_000,
                 None,
                 PREFETCH_COMPRESSED_BUFFER_BYTES,
+                false,
                 false,
                 None,
                 cancel_mid,

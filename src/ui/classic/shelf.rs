@@ -414,11 +414,23 @@ pub fn render_shelf_steppers(ui: &mut Ui, theme: &BongTheme, shelf_id: &str) {
 
     ui.spacing_mut().item_spacing.x = 6.0;
     let mut stepped = false;
-    if stepper_circle_button(ui, theme, true, can_right, "Cuộn sang phải") {
+    if stepper_circle_button(
+        ui,
+        theme,
+        true,
+        can_right,
+        theme.tr("Cuộn sang phải", "Scroll right"),
+    ) {
         state.step_page(1);
         stepped = true;
     }
-    if stepper_circle_button(ui, theme, false, can_left, "Cuộn sang trái") {
+    if stepper_circle_button(
+        ui,
+        theme,
+        false,
+        can_left,
+        theme.tr("Cuộn sang trái", "Scroll left"),
+    ) {
         state.step_page(-1);
         stepped = true;
     }

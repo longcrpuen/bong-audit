@@ -1676,6 +1676,7 @@ impl AudioEngine {
                 st.snapshot.is_playing = !st.desired_paused;
                 st.host_active_reported = !st.desired_paused;
                 let new_paused = st.desired_paused;
+                send_mixer_cmd(&self.inner.cmd_tx, MixerCmd::SetPaused(new_paused));
                 if !new_paused {
                     self.inner
                         .host_paused_request
@@ -1687,7 +1688,6 @@ impl AudioEngine {
                     }
                     send_host_cmd(&self.inner.host_tx, AudioHostCmd::SetPlaybackActive(false));
                 }
-                send_mixer_cmd(&self.inner.cmd_tx, MixerCmd::SetPaused(new_paused));
                 ToggleAction::None
             }
         };
@@ -1769,8 +1769,8 @@ impl AudioEngine {
                     self.inner
                         .host_paused_request
                         .store(false, Ordering::Release);
-                    send_host_cmd(&self.inner.host_tx, AudioHostCmd::EnsureStream);
                     send_mixer_cmd(&self.inner.cmd_tx, MixerCmd::SetPaused(false));
+                    send_host_cmd(&self.inner.host_tx, AudioHostCmd::EnsureStream);
                     PauseAction::None
                 }
             } else if st.snapshot.active_track.is_none() || st.desired_paused == paused {
@@ -1782,8 +1782,8 @@ impl AudioEngine {
                 if self.inner.window_hidden.load(Ordering::Acquire) {
                     st.cancel_prefetch();
                 }
-                send_host_cmd(&self.inner.host_tx, AudioHostCmd::SetPlaybackActive(false));
                 send_mixer_cmd(&self.inner.cmd_tx, MixerCmd::SetPaused(true));
+                send_host_cmd(&self.inner.host_tx, AudioHostCmd::SetPlaybackActive(false));
                 PauseAction::None
             }
         };
@@ -2332,11 +2332,8 @@ impl AudioEngine {
             if active_now && prev.is_some() && params.crossfade_ms > 0 {
                 st.snapshot.is_crossfading = true;
             }
-            // Dispatch host + mixer commands atomically under `state` so rapid skips or
-            // concurrent error/pause transitions can never reorder past this generation.
-            if active_now {
-                send_host_cmd(&self.inner.host_tx, AudioHostCmd::EnsureStream);
-            }
+            // Dispatch mixer commands BEFORE `EnsureStream` under `state` so newly opened or
+            // resumed streams drain `AutoMixTo` + `SetPaused(false)` on callback #1 with zero race.
             send_mixer_cmd(
                 &self.inner.cmd_tx,
                 MixerCmd::AutoMixTo {
@@ -2348,6 +2345,7 @@ impl AudioEngine {
             );
             if active_now {
                 send_mixer_cmd(&self.inner.cmd_tx, MixerCmd::SetPaused(false));
+                send_host_cmd(&self.inner.host_tx, AudioHostCmd::EnsureStream);
             }
             (prev, active_now, params)
         };
@@ -2364,7 +2362,10 @@ impl AudioEngine {
                 &self.inner.rt,
                 self.inner.monitor_cancel.clone(),
                 prev.cancel,
-                params.crossfade_ms.saturating_add(align_headroom),
+                params
+                    .crossfade_ms
+                    .max(MICRO_RAMP_MS)
+                    .saturating_add(align_headroom),
                 !unpause_mixer,
             );
         }
@@ -3068,6 +3069,7 @@ fn maybe_schedule_prefetch(inner: &Arc<EngineInner>) {
                 ready_notify.notify_waiters();
                 if armed_ok {
                     notify_ui(&inner_bg);
+                    inner_bg.wake_monitor();
                 }
             }
             Err(_) => {
@@ -3202,6 +3204,7 @@ async fn try_start_local_or_network_decoder(
         effective_pref,
         compressed_buffer_bytes,
         is_seek,
+        is_prefetch,
         yield_while,
         cancel,
     )
@@ -3351,7 +3354,6 @@ fn try_trigger_prefetched_transition(
             if prev_cancel.is_some() && params.crossfade_ms > 0 {
                 st.snapshot.is_crossfading = true;
             }
-            send_host_cmd(&inner.host_tx, AudioHostCmd::EnsureStream);
         }
         send_mixer_cmd(
             &inner.cmd_tx,
@@ -3364,6 +3366,7 @@ fn try_trigger_prefetched_transition(
         );
         if ensure_stream {
             send_mixer_cmd(&inner.cmd_tx, MixerCmd::SetPaused(false));
+            send_host_cmd(&inner.host_tx, AudioHostCmd::EnsureStream);
         }
 
         ArmedHandoff {
@@ -3386,7 +3389,11 @@ fn try_trigger_prefetched_transition(
             &inner.rt,
             inner.monitor_cancel.clone(),
             prev_cancel,
-            handoff.params.crossfade_ms.saturating_add(align_headroom),
+            handoff
+                .params
+                .crossfade_ms
+                .max(MICRO_RAMP_MS)
+                .saturating_add(align_headroom),
             !handoff.ensure_stream,
         );
     }
@@ -8248,6 +8255,83 @@ mod tests {
             assert_eq!(decoded2.probed_sample_rate, 48_000);
 
             srv_cancel.cancel();
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_file_decoder_honors_180ms_cold_prebuffer_and_zero_crossfade_preserves_20ms_tail() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+
+        let dir = std::env::temp_dir().join(format!(
+            "bong_local_prebuf_fade_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("prebuf.wav");
+        // 500 ms stereo 48 kHz WAV
+        let wav = make_test_wav_48k(0, 24_000, 440.0);
+        std::fs::write(&wav_path, &wav).unwrap();
+
+        rt.block_on(async {
+            let cancel_fg = CancellationToken::new();
+            let fg = spawn_local_file_decoder_verified(
+                &tokio::runtime::Handle::current(),
+                wav_path.clone(),
+                Some("audio/wav".to_string()),
+                0,
+                48_000,
+                false,
+                false,
+                cancel_fg.clone(),
+            )
+            .await
+            .expect("local cold foreground decode");
+            let min_180ms_samples = ((48_000usize * 180) / 1000) * 2;
+            assert!(
+                fg.pcm_rx.occupied_len() >= min_180ms_samples,
+                "local cold foreground decode must pre-buffer >=180ms ({min_180ms_samples} samples), got {}",
+                fg.pcm_rx.occupied_len()
+            );
+            cancel_fg.cancel();
+
+            // Outgoing cancel with mandatory MICRO_RAMP_MS floor stays alive during 20ms anti-click tail.
+            let prev_cancel = CancellationToken::new();
+            let shutdown = CancellationToken::new();
+            let zero_params = compute_automix_params(
+                TransitionKind::ManualSwitch,
+                false,
+                0,
+                CrossfadeStyle::Smooth,
+                180_000,
+            );
+            assert_eq!(zero_params.crossfade_ms, 0);
+            cancel_outgoing_after_fade(
+                &tokio::runtime::Handle::current(),
+                shutdown,
+                prev_cancel.clone(),
+                zero_params.crossfade_ms.max(MICRO_RAMP_MS),
+                false,
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(
+                !prev_cancel.is_cancelled(),
+                "outgoing decoder must stay alive across the 20ms anti-click crossfade"
+            );
+            tokio::time::sleep(Duration::from_millis(140)).await;
+            assert!(
+                prev_cancel.is_cancelled(),
+                "outgoing decoder must cancel cleanly once fade tail + headroom finishes"
+            );
         });
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -28,7 +28,7 @@ use crate::ui::classic::backdrop::CoverBackdrop;
 use crate::ui::classic::chrome::{
     RAIL_COLLAPSED_W, RAIL_EXPANDED_W, central_fill, paint_ambient_backdrop_ex,
     paint_page_top_fade, render_floating_search_header, render_nav_rail_with_overlay,
-    render_window_controls,
+    render_window_controls_with_account,
 };
 use crate::ui::classic::now_playing::{
     NOW_PLAYING_ANIM_SECS, NowPlayingTransition, NpTab, np_covers_page,
@@ -36,9 +36,9 @@ use crate::ui::classic::now_playing::{
 };
 use crate::ui::classic::pages::{
     artist::render_artist_view_with_drag, explore::render_explore_view_with_drag,
-    home::render_home_view_with_drag, library::render_library_view_with_drag,
-    playlist::render_playlist_view_with_drag, search::render_search_view_with_drag,
-    settings::render_settings_view_with_downloads,
+    feed::render_feed_view_with_drag, home::render_home_view_with_drag,
+    library::render_library_view_with_drag, playlist::render_playlist_view_with_drag,
+    search::render_search_view_with_drag, settings::render_settings_view_with_downloads,
 };
 use crate::ui::classic::player_bar::{
     DISC_ANGLE_KEY, DISC_SLIDE_ANIM_KEY, compute_floating_bar_rect, render_player_bar_ex,
@@ -54,10 +54,10 @@ use crate::ui::fonts::install_fonts;
 use crate::ui::row_drag::{self, RowDrag};
 use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{
-    ArtistPageState, ArtistSubTab, DetailKindKey, DownloadsUiState, ExploreState, HomeFeedState,
-    LibrarySubTab, MascotSlots, NavDestination, PlayerBarActions, PlaylistPageState,
-    SearchBarAction, SearchBarState, SearchState, SearchTab, SeekLatchState, SettingsTab,
-    ToastState, ToastUndoAction, ViewKey, ViewsActions, WindowActions,
+    AccountUiState, ArtistPageState, ArtistSubTab, DetailKindKey, DownloadsUiState, ExploreState,
+    FeedState, HomeFeedState, LibrarySubTab, MascotSlots, NavDestination, PlayerBarActions,
+    PlaylistPageState, SearchBarAction, SearchBarState, SearchState, SearchTab, SeekLatchState,
+    SettingsTab, ToastState, ToastUndoAction, ViewKey, ViewsActions, WindowActions,
 };
 use crate::ui::volume_wheel::VolumeWheel;
 use crate::ui::wallpaper::WallpaperBackdrop;
@@ -68,6 +68,8 @@ const RAIL_ANIM_SECS: f32 = 0.18;
 pub struct ClassicFrameInput<'a> {
     pub state: &'a AudioState,
     pub audio_level: f32,
+    pub account: &'a mut AccountUiState,
+    pub feed_state: &'a FeedState,
     pub liked_ids: &'a HashSet<u64>,
     pub liked_tracks: &'a [Track],
     pub history: &'a [PlayHistoryEntry],
@@ -370,7 +372,10 @@ impl ClassicShell {
                 .ensure_loaded(ctx, input.wallpaper_path);
             if !had_tex {
                 self.theme = BongTheme::linux_rice_from_seed(seed);
+                self.theme.lang = self.appearance.language;
                 self.theme.apply(ctx);
+            } else {
+                self.theme.lang = self.appearance.language;
             }
             input.wallpaper_backdrop.paint(ctx);
         } else if input.wallpaper_backdrop.has_texture() {
@@ -680,6 +685,8 @@ impl ClassicShell {
                                     input.history,
                                     false,
                                     input.home_feed,
+                                    input.account.is_signed_in(),
+                                    self.appearance.language,
                                     reset_scroll,
                                     input.artwork,
                                     page_row_drag,
@@ -691,6 +698,19 @@ impl ClassicShell {
                                     input.state,
                                     input.explore_state,
                                     input.liked_ids,
+                                    reset_scroll,
+                                    input.artwork,
+                                    page_row_drag,
+                                    side_queue_open,
+                                ),
+                                NavDestination::Feed => render_feed_view_with_drag(
+                                    ui,
+                                    &self.theme,
+                                    input.state,
+                                    input.account,
+                                    input.feed_state,
+                                    input.liked_ids,
+                                    input.downloads,
                                     reset_scroll,
                                     input.artwork,
                                     page_row_drag,
@@ -716,6 +736,7 @@ impl ClassicShell {
                                     &self.theme,
                                     input.state,
                                     self.library_subtab,
+                                    input.account,
                                     input.liked_tracks,
                                     input.liked_ids,
                                     input.history,
@@ -769,6 +790,8 @@ impl ClassicShell {
                                             input.history,
                                             false,
                                             input.home_feed,
+                                            input.account.is_signed_in(),
+                                            self.appearance.language,
                                             reset_scroll,
                                             input.artwork,
                                             page_row_drag,
@@ -849,6 +872,10 @@ impl ClassicShell {
 
         out.toast_undo = render_toast(ctx, &self.theme, &mut self.toast, np_bottom_reserve, now);
 
+        // Merge page actions first so Top Bar account popover actions are preserved.
+        out.view_actions = merge_views_actions(queue_actions, view_actions, np_actions);
+        out.view_actions.reload_page |= header_reload_clicked;
+
         let np_raw_t = ctx.animate_bool_with_time(
             Id::new("now-playing-overlay"),
             self.now_playing_open,
@@ -857,19 +884,19 @@ impl ClassicShell {
         let win_ctrl_theme = self
             .theme
             .lerp_to_dark(np_chrome_t(self.theme.is_light, np_raw_t));
-        render_window_controls(
+        render_window_controls_with_account(
             ctx,
             &win_ctrl_theme,
             input.window_maximized,
             np_step.avatar_alpha,
+            input.account,
+            input.artwork,
             &mut out.win_actions,
+            &mut out.view_actions,
         );
         icons::render_unlike_hold_hint(ctx, &self.theme);
         handle_edge_resize_hit_targets(ctx, input.window_maximized, &mut out.win_actions);
 
-        // Merge actions cleanly (queue -> page -> now playing; at most one set per frame).
-        out.view_actions = merge_views_actions(queue_actions, view_actions, np_actions);
-        out.view_actions.reload_page |= header_reload_clicked;
         out.debounce_repaint = debounce_repaint;
         self.arrive_active = arrive::is_active(ctx);
         self.shelf_scroll_active = shelf::is_active(ctx);
@@ -996,5 +1023,26 @@ fn merge_views_actions(a: ViewsActions, b: ViewsActions, c: ViewsActions) -> Vie
         clear_all_downloads: a.clear_all_downloads
             || b.clear_all_downloads
             || c.clear_all_downloads,
+        start_signin_webview: a.start_signin_webview
+            || b.start_signin_webview
+            || c.start_signin_webview,
+        submit_manual_token: c
+            .submit_manual_token
+            .or(b.submit_manual_token)
+            .or(a.submit_manual_token),
+        sign_out: a.sign_out || b.sign_out || c.sign_out,
+        sync_account: a.sync_account || b.sync_account || c.sync_account,
+        open_my_profile: a.open_my_profile || b.open_my_profile || c.open_my_profile,
+        toggle_feed_reposts: a.toggle_feed_reposts
+            || b.toggle_feed_reposts
+            || c.toggle_feed_reposts,
+        load_more_feed: a.load_more_feed || b.load_more_feed || c.load_more_feed,
+        load_more_my_likes: a.load_more_my_likes || b.load_more_my_likes || c.load_more_my_likes,
+        load_more_my_playlists: a.load_more_my_playlists
+            || b.load_more_my_playlists
+            || c.load_more_my_playlists,
+        load_more_my_followings: a.load_more_my_followings
+            || b.load_more_my_followings
+            || c.load_more_my_followings,
     }
 }

@@ -6,6 +6,7 @@ use egui::{
 };
 use winit::window::ResizeDirection;
 
+use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::backdrop::{
     BackdropFrame, CoverBackdrop, KAWARP_DEFAULT_DITHER, KawarpUniforms, kawarp_beat_pulse,
     paint_kawarp_frame,
@@ -19,11 +20,16 @@ use crate::ui::classic::search_bar::{
 };
 use crate::ui::classic::theme::{BongTheme, TEXT_LIGHT, ThemePreset, lerp_premul};
 use crate::ui::classic::vector::{self, IconKey};
+use crate::ui::classic::widgets::format_compact_count;
 use crate::ui::color::{
     anim_bool_timed, attenuate_wash_color, lerp_color, mix_rgb, unorm_black, unorm_ink, unorm_tint,
     unorm_white,
 };
-use crate::ui::state::{MascotSlots, NavDestination, SearchBarAction, SearchBarState, WindowActions};
+use crate::ui::i18n;
+use crate::ui::state::{
+    AccountUiState, MascotSlots, NavDestination, SearchBarAction, SearchBarState, ViewsActions,
+    WindowActions,
+};
 use crate::ui::window_frame::handle_drag_response;
 
 pub const TOP_BAR_HEIGHT: f32 = 58.0;
@@ -122,9 +128,10 @@ const NOTCH_CURVE: u8 = 14;
 pub(crate) const NOTCH_BUTTON_RADIUS: u8 = 7;
 const WINDOW_CORNER_RADIUS: u8 = 8;
 
-pub const NAV_MAIN_ITEMS: [(NavDestination, &str); 3] = [
+pub const NAV_MAIN_ITEMS: [(NavDestination, &str); 4] = [
     (NavDestination::Home, "Trang chủ"),
     (NavDestination::Explore, "Khám phá"),
+    (NavDestination::Feed, "Bảng tin"),
     (NavDestination::Library, "Thư viện"),
 ];
 
@@ -179,7 +186,8 @@ pub fn titlebar_buttons_rect(screen: Rect, classic_titlebar: bool) -> Rect {
 }
 
 pub fn titlebar_right_gap(screen: Rect, classic_titlebar: bool) -> f32 {
-    (screen.right() - titlebar_buttons_rect(screen, classic_titlebar).left()) + 12.0
+    let extra = if classic_titlebar { 28.0 } else { 0.0 };
+    (screen.right() - titlebar_buttons_rect(screen, classic_titlebar).left()) + 12.0 + extra
 }
 
 const RELOAD_BTN_SIZE: f32 = 34.0;
@@ -191,7 +199,7 @@ fn render_reload_button(ui: &mut egui::Ui, theme: &BongTheme, hover_pill: Color3
         CornerRadius::same(17),
         Color32::TRANSPARENT,
         hover_pill,
-        Some("Tải lại trang"),
+        Some(theme.tr("Tải lại trang", "Reload page")),
         |p, c, hov| {
             let fg = if hov {
                 theme.on_surface
@@ -623,12 +631,61 @@ pub fn render_floating_search_header(
     (search_action, reload_clicked, debounce_repaint)
 }
 
+#[cfg(test)]
 pub fn render_window_controls(
     ctx: &egui::Context,
     theme: &BongTheme,
     window_maximized: bool,
     avatar_alpha: f32,
     actions: &mut WindowActions,
+) {
+    let mut account = AccountUiState::default();
+    let mut view_actions = ViewsActions::default();
+    render_window_controls_core(
+        ctx,
+        theme,
+        window_maximized,
+        avatar_alpha,
+        &mut account,
+        None,
+        actions,
+        &mut view_actions,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_window_controls_with_account(
+    ctx: &egui::Context,
+    theme: &BongTheme,
+    window_maximized: bool,
+    avatar_alpha: f32,
+    account: &mut AccountUiState,
+    artwork: &mut ArtworkCache,
+    actions: &mut WindowActions,
+    view_actions: &mut ViewsActions,
+) {
+    render_window_controls_core(
+        ctx,
+        theme,
+        window_maximized,
+        avatar_alpha,
+        account,
+        Some(artwork),
+        actions,
+        view_actions,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_window_controls_core(
+    ctx: &egui::Context,
+    theme: &BongTheme,
+    window_maximized: bool,
+    avatar_alpha: f32,
+    account: &mut AccountUiState,
+    mut artwork: Option<&mut ArtworkCache>,
+    actions: &mut WindowActions,
+    view_actions: &mut ViewsActions,
 ) {
     let avatar_alpha = avatar_alpha.clamp(0.0, 1.0);
     let screen = ctx.screen_rect();
@@ -644,14 +701,18 @@ pub fn render_window_controls(
     let items_w = page_items.unwrap_or(NOTCH_ACTION_SLOT_W);
     let notch_body = notch_body_rect(screen, items_w, px);
     let classic_rects = classic_titlebar_button_rects(screen);
+    let mut avatar_anchor: Option<Rect> = None;
 
     if theme.classic_titlebar {
-        render_classic_window_buttons(
+        avatar_anchor = render_classic_window_buttons(
             ctx,
             theme,
             screen,
             classic_rects,
             window_maximized,
+            avatar_alpha,
+            account,
+            artwork.as_deref_mut(),
             snap_pt,
             actions,
         );
@@ -703,7 +764,17 @@ pub fn render_window_controls(
                     Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.18)),
                 );
                 if avatar_alpha > 0.0 && page_items.is_none() {
-                    paint_avatar_slot(ui, &notch_gfx_painter, theme, screen, avatar_alpha);
+                    let slot_rect = notch_action_slot_rect(screen);
+                    paint_avatar_slot(
+                        ui,
+                        &notch_gfx_painter,
+                        theme,
+                        slot_rect,
+                        avatar_alpha,
+                        account,
+                        artwork.as_deref_mut(),
+                    );
+                    avatar_anchor = Some(slot_rect);
                 }
 
                 let buttons_left = notch_body.right() - NOTCH_PAD_EDGE - NOTCH_BUTTONS_W;
@@ -786,26 +857,127 @@ pub fn render_window_controls(
                 }
             });
     }
+
+    if avatar_alpha <= 0.02 {
+        account.popover_open = false;
+        account.manual_token_open = false;
+        account.manual_token_input.clear();
+    } else if account.popover_open {
+        let anchor = avatar_anchor.unwrap_or_else(|| notch_action_slot_rect(screen));
+        render_account_popover(ctx, theme, anchor, account, artwork, view_actions);
+    }
 }
 
-/// Guest account slot (`24x24` disc centered in the locked `30x24` notch slot).
+/// Top-bar account slot (`24x24` disc centered inside `slot_rect`).
 fn paint_avatar_slot(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
     theme: &BongTheme,
-    screen: Rect,
+    rect: Rect,
     alpha: f32,
+    account: &mut AccountUiState,
+    artwork: Option<&mut ArtworkCache>,
 ) {
-    let rect = notch_action_slot_rect(screen);
     let id = ui.make_persistent_id("bong_notch_avatar");
+    let hover_tip = if let Some(ref prof) = account.profile {
+        if prof.permalink.is_empty() {
+            prof.display_name().to_string()
+        } else {
+            format!("{} (@{})", prof.display_name(), prof.permalink)
+        }
+    } else if account.is_signing_in || account.is_loading_profile {
+        theme
+            .tr("Đang đăng nhập SoundCloud...", "Signing in to SoundCloud...")
+            .to_string()
+    } else {
+        theme
+            .tr("Đăng nhập SoundCloud", "Sign in to SoundCloud")
+            .to_string()
+    };
     let resp = ui
         .interact(rect, id, Sense::click())
-        .on_hover_text("Tài khoản SoundCloud (Sắp hỗ trợ)");
-    let h = anim_bool_timed(ui.ctx(), id.with("h"), resp.hovered(), theme.scaled_anim_secs(0.12));
+        .on_hover_text(hover_tip);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        account.popover_open = !account.popover_open;
+        if !account.popover_open {
+            account.manual_token_open = false;
+            account.manual_token_input.clear();
+        }
+        ui.ctx().request_repaint();
+    }
+    let h = anim_bool_timed(
+        ui.ctx(),
+        id.with("h"),
+        resp.hovered() || account.popover_open,
+        theme.scaled_anim_secs(0.12),
+    );
     let c = rect.center();
+    let radius = NOTCH_AVATAR * 0.5;
+
+    if let Some(ref prof) = account.profile {
+        let url = prof
+            .avatar_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty() && !u.contains("default_avatar"));
+        let tex_id = url.and_then(|u| artwork.and_then(|cache| cache.get_or_request(ui.ctx(), u)));
+        if let Some(tid) = tex_id {
+            let mut mesh = egui::Mesh::with_texture(tid);
+            let steps = 20usize;
+            let uv_c = pos2(0.5, 0.5);
+            let tint = unorm_white(alpha);
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: c,
+                uv: uv_c,
+                color: tint,
+            });
+            for i in 0..=steps {
+                let ang = (i as f32 / steps as f32) * std::f32::consts::TAU;
+                let (s, cs) = ang.sin_cos();
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: pos2(c.x + radius * cs, c.y + radius * s),
+                    uv: pos2(0.5 + 0.5 * cs, 0.5 + 0.5 * s),
+                    color: tint,
+                });
+                if i > 0 {
+                    mesh.indices.extend_from_slice(&[0, i as u32, (i + 1) as u32]);
+                }
+            }
+            painter.add(egui::Shape::mesh(mesh));
+        } else {
+            let fill = unorm_tint(theme.primary_container, (0.85 + 0.15 * h) * alpha);
+            painter.circle_filled(c, radius, fill);
+            let initial = prof
+                .display_name()
+                .chars()
+                .next()
+                .unwrap_or('B')
+                .to_uppercase()
+                .to_string();
+            painter.text(
+                c,
+                egui::Align2::CENTER_CENTER,
+                initial,
+                theme.semibold(11.5),
+                unorm_tint(theme.on_primary_container, alpha),
+            );
+        }
+        if h > 0.02 {
+            painter.circle_stroke(
+                c,
+                radius,
+                Stroke::new(1.5_f32, unorm_tint(theme.primary, h * alpha)),
+            );
+        }
+        return;
+    }
+
     painter.circle_filled(
         c,
-        NOTCH_AVATAR * 0.5,
+        radius,
         unorm_ink(theme.is_light, (0.08 + 0.08 * h) * alpha),
     );
     let fg = unorm_tint(mix_rgb(theme.on_surface_variant, theme.on_surface, h), alpha);
@@ -816,20 +988,34 @@ fn paint_avatar_slot(
         .circle_filled(c + vec2(0.0, 9.0), 6.0, fg);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_classic_window_buttons(
     ctx: &egui::Context,
     theme: &BongTheme,
     screen: Rect,
     rects: [Rect; 3],
     window_maximized: bool,
+    avatar_alpha: f32,
+    account: &mut AccountUiState,
+    artwork: Option<&mut ArtworkCache>,
     snap_pt: impl Fn(Pos2) -> Pos2,
     actions: &mut WindowActions,
-) {
-    let area_rect = Rect::from_min_max(rects[0].min, pos2(screen.right(), rects[2].bottom()));
+) -> Option<Rect> {
+    let avatar_slot = Rect::from_center_size(
+        pos2(rects[0].left() - 14.0, screen.top() + CLASSIC_BTN_H * 0.5),
+        vec2(24.0, NOTCH_AVATAR),
+    );
+    let left_edge = if avatar_alpha > 0.0 {
+        avatar_slot.left() - 2.0
+    } else {
+        rects[0].left()
+    };
+    let area_rect = Rect::from_min_max(pos2(left_edge, screen.top()), pos2(screen.right(), rects[2].bottom()));
     let gfx = ctx.layer_painter(egui::LayerId::new(
         Order::Foreground,
         egui::Id::new("bong_classic_titlebar_gfx"),
     ));
+    let mut returned_anchor = None;
     egui::Area::new(egui::Id::new("bong_classic_titlebar_area"))
         .order(Order::Foreground)
         .movable(false)
@@ -839,6 +1025,18 @@ fn render_classic_window_buttons(
         .show(ctx, |ui| {
             ui.set_clip_rect(area_rect);
             let _ = ui.allocate_exact_size(area_rect.size(), Sense::empty());
+            if avatar_alpha > 0.0 {
+                paint_avatar_slot(
+                    ui,
+                    &gfx,
+                    theme,
+                    avatar_slot,
+                    avatar_alpha,
+                    account,
+                    artwork,
+                );
+                returned_anchor = Some(avatar_slot);
+            }
             for (idx, rect) in rects.into_iter().enumerate() {
                 let id = ui.make_persistent_id(("bong_classic_win_ctrl", idx));
                 let resp = ui.interact(rect, id, Sense::click());
@@ -881,6 +1079,320 @@ fn render_classic_window_buttons(
                 }
             }
         });
+    returned_anchor
+}
+
+fn render_account_popover(
+    ctx: &egui::Context,
+    theme: &BongTheme,
+    anchor: Rect,
+    account: &mut AccountUiState,
+    artwork: Option<&mut ArtworkCache>,
+    view_actions: &mut ViewsActions,
+) {
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        account.popover_open = false;
+        account.manual_token_open = false;
+        account.manual_token_input.clear();
+        return;
+    }
+    let screen = ctx.screen_rect();
+    let pad = 16_i8;
+    let pad_f = f32::from(pad);
+    let pop_w = 316.0_f32.min((screen.width() - 24.0).max(240.0));
+    let inner_w = (pop_w - pad_f * 2.0 - 2.0).max(180.0);
+    let min_x = screen.left() + 12.0;
+    let max_x = (screen.right() - pop_w - 12.0).max(min_x);
+    let pos_x = (anchor.right() - pop_w).clamp(min_x, max_x);
+    let min_y = screen.top() + 36.0;
+    let max_y = (screen.bottom() - 180.0).max(min_y);
+    let pos_y = (anchor.bottom() + 8.0).clamp(min_y, max_y);
+    let bg = if theme.is_light {
+        unorm_tint(theme.surface_container_high, 0.98)
+    } else {
+        unorm_tint(theme.surface_container, 0.98)
+    };
+    let area_resp = egui::Area::new(egui::Id::new("bong_account_popover"))
+        .order(Order::Tooltip)
+        .movable(false)
+        .fade_in(false)
+        .constrain(true)
+        .default_width(pop_w)
+        .fixed_pos(pos2(pos_x, pos_y))
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(bg)
+                .corner_radius(CornerRadius::same(16))
+                .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.12)))
+                .inner_margin(Margin::same(pad))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 8],
+                    blur: 24,
+                    spread: 0,
+                    color: unorm_black(0.32),
+                })
+                .show(ui, |ui| {
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    if let Some(prof) = account.profile.clone() {
+                        ui.horizontal(|ui| {
+                            if let Some(cache) = artwork {
+                                crate::ui::classic::widgets::paint_avatar(
+                                    ui,
+                                    cache,
+                                    prof.avatar_url.as_deref(),
+                                    44.0,
+                                    theme,
+                                );
+                            } else {
+                                let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::empty());
+                                ui.painter().circle_filled(
+                                    r.center(),
+                                    22.0,
+                                    theme.surface_container_high,
+                                );
+                            }
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(prof.display_name())
+                                            .font(theme.semibold(14.5))
+                                            .color(theme.on_surface),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                                if !prof.permalink.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!("@{}", prof.permalink))
+                                                .font(theme.ui_font(12.0))
+                                                .color(theme.on_surface_variant),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    );
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {} • {} {} • {} {}",
+                                format_compact_count(prof.followers_count),
+                                theme.tr("người theo dõi", "followers"),
+                                format_compact_count(prof.followings_count),
+                                theme.tr("đang theo dõi", "following"),
+                                prof.playlist_count,
+                                theme.tr("playlist", "playlists")
+                            ))
+                            .font(theme.ui_font(11.5))
+                            .color(theme.on_surface_variant),
+                        );
+                        ui.add_space(12.0);
+                        let (sec_fill, _, sec_fg) = theme.secondary_button();
+                        let btn_w = ui.available_width();
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(theme.tr("Hồ sơ của tôi", "My profile"))
+                                        .font(theme.medium(13.0))
+                                        .color(sec_fg),
+                                )
+                                .fill(sec_fill)
+                                .stroke(Stroke::NONE)
+                                .min_size(vec2(btn_w, 34.0))
+                                .corner_radius(CornerRadius::same(10)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            view_actions.open_my_profile = true;
+                            account.popover_open = false;
+                        }
+                        ui.add_space(6.0);
+                        let sync_label = if account.is_syncing {
+                            theme.tr("Đang đồng bộ...", "Syncing...")
+                        } else {
+                            theme.tr("Đồng bộ lại", "Sync now")
+                        };
+                        if ui
+                            .add_enabled(
+                                !account.is_syncing,
+                                egui::Button::new(
+                                    egui::RichText::new(sync_label)
+                                        .font(theme.medium(13.0))
+                                        .color(sec_fg),
+                                )
+                                .fill(sec_fill)
+                                .stroke(Stroke::NONE)
+                                .min_size(vec2(btn_w, 34.0))
+                                .corner_radius(CornerRadius::same(10)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            view_actions.sync_account = true;
+                        }
+                        ui.add_space(6.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(theme.tr("Đăng xuất", "Sign out"))
+                                        .font(theme.medium(13.0))
+                                        .color(theme.on_surface),
+                                )
+                                .fill(unorm_ink(theme.is_light, 0.08))
+                                .stroke(Stroke::NONE)
+                                .min_size(vec2(btn_w, 34.0))
+                                .corner_radius(CornerRadius::same(10)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            view_actions.sign_out = true;
+                            account.popover_open = false;
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new(theme.tr("Tài khoản SoundCloud", "SoundCloud Account"))
+                                .font(theme.semibold(14.5))
+                                .color(theme.on_surface),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(theme.tr(
+                                "Đăng nhập để đồng bộ Bảng tin, Bài đã thích và Playlist của bạn.",
+                                "Sign in to sync your Feed, Likes, and Playlists.",
+                            ))
+                            .font(theme.ui_font(12.0))
+                            .color(theme.on_surface_variant),
+                        );
+                        ui.add_space(12.0);
+                        let (cta_fill, _, cta_fg) = theme.primary_cta();
+                        let btn_w = ui.available_width();
+                        let busy = account.is_signing_in || account.is_loading_profile;
+                        let primary_label = if account.is_signing_in {
+                            theme.tr("Đang mở cửa sổ đăng nhập...", "Opening sign-in window...")
+                        } else if account.is_loading_profile {
+                            theme.tr("Đang tải hồ sơ...", "Loading profile...")
+                        } else {
+                            theme.tr("Đăng nhập SoundCloud", "Sign in to SoundCloud")
+                        };
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(
+                                    egui::RichText::new(primary_label)
+                                        .font(theme.semibold(13.0))
+                                        .color(cta_fg),
+                                )
+                                .fill(cta_fill)
+                                .stroke(Stroke::NONE)
+                                .min_size(vec2(btn_w, 36.0))
+                                .corner_radius(CornerRadius::same(10)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            view_actions.start_signin_webview = true;
+                            account.status_error = None;
+                        }
+
+                        ui.add_space(8.0);
+                        let toggle_text = if account.manual_token_open {
+                            theme.tr(
+                                "▾ Nhập oauth_token thủ công",
+                                "▾ Enter oauth_token manually",
+                            )
+                        } else {
+                            theme.tr(
+                                "▸ Nhập oauth_token thủ công",
+                                "▸ Enter oauth_token manually",
+                            )
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(toggle_text)
+                                        .font(theme.ui_font(12.0))
+                                        .color(theme.on_surface_variant),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            account.manual_token_open = !account.manual_token_open;
+                        }
+
+                        if account.manual_token_open {
+                            ui.add_space(4.0);
+                            let edit = egui::TextEdit::singleline(&mut account.manual_token_input)
+                                .password(true)
+                                .hint_text(theme.tr(
+                                    "Dán cookie oauth_token...",
+                                    "Paste oauth_token cookie...",
+                                ))
+                                .desired_width(btn_w);
+                            let resp = ui.add(edit);
+                            let submit_enter = resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            ui.add_space(6.0);
+                            let (sec_fill, _, sec_fg) = theme.secondary_button();
+                            let can_submit = !account.manual_token_input.trim().is_empty() && !busy;
+                            let clicked_submit = ui
+                                .add_enabled(
+                                    can_submit,
+                                    egui::Button::new(
+                                        egui::RichText::new(theme.tr("Xác nhận", "Confirm"))
+                                            .font(theme.medium(12.5))
+                                            .color(sec_fg),
+                                    )
+                                    .fill(sec_fill)
+                                    .stroke(Stroke::NONE)
+                                    .min_size(vec2(btn_w, 32.0))
+                                    .corner_radius(CornerRadius::same(8)),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked();
+                            if (clicked_submit || submit_enter) && can_submit {
+                                let raw = std::mem::take(&mut account.manual_token_input);
+                                view_actions.submit_manual_token = Some(raw);
+                                account.manual_token_open = false;
+                                account.popover_open = false;
+                            }
+                        }
+                    }
+
+                    if let Some(ref err) = account.status_error {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(err)
+                                .font(theme.ui_font(11.5))
+                                .color(Color32::from_rgb(0xEF, 0x6C, 0x6C)),
+                        );
+                    }
+                    });
+                });
+        });
+
+    let pop_rect = area_resp.response.rect;
+    let outside_click = ctx.input(|i| {
+        i.pointer.primary_pressed()
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|p| !pop_rect.contains(p) && !anchor.contains(p))
+    });
+    if outside_click {
+        account.popover_open = false;
+        account.manual_token_open = false;
+        account.manual_token_input.clear();
+    }
 }
 
 fn paint_window_ctrl_glyph(
@@ -1227,7 +1739,8 @@ pub(crate) fn render_nav_rail_measured(
 
             ui.add_space(6.0);
 
-            for (dest, label) in NAV_MAIN_ITEMS {
+            for (dest, _) in NAV_MAIN_ITEMS {
+                let label = i18n::nav_label(theme.lang, dest);
                 let (d, icon_center) = render_nav_item_row(
                     ui,
                     theme,
@@ -1254,7 +1767,7 @@ pub(crate) fn render_nav_rail_measured(
                     ui,
                     theme,
                     NavDestination::Settings,
-                    "Cài đặt",
+                    i18n::nav_label(theme.lang, NavDestination::Settings),
                     active,
                     label_alpha,
                     show_tooltip,
@@ -1400,6 +1913,7 @@ fn draw_nav_icon(
     let key = match dest {
         NavDestination::Home => IconKey::Home,
         NavDestination::Explore => IconKey::Explore,
+        NavDestination::Feed => IconKey::Feed,
         NavDestination::Search => IconKey::Search,
         NavDestination::Library => IconKey::Library,
         NavDestination::Settings => IconKey::Gear,
@@ -1831,7 +2345,7 @@ mod tests {
             "hamburger x={} vs rail center x={rail_cx}",
             geom.hamburger_center.x
         );
-        assert_eq!(geom.item_icon_centers.len(), 4);
+        assert_eq!(geom.item_icon_centers.len(), 5);
         for (dest, pos) in &geom.item_icon_centers {
             assert!(
                 (pos.x - rail_cx).abs() <= 0.5,
@@ -2713,6 +3227,124 @@ mod tests {
                 0,
                 "{preset:?} Sidebar must emit 0 blur passes"
             );
+        }
+    }
+
+    #[test]
+    fn signed_out_account_popover_has_inner_padding_no_left_clipping_and_viewport_clamping() {
+        use crate::ui::classic::preset::{AppearanceConfig, PresetId};
+        use crate::ui::fonts::configure_vietnamese_fonts;
+
+        let theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::BetterYtm,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+
+        for screen_size in [vec2(1280.0, 720.0), vec2(640.0, 480.0)] {
+            let ctx = egui::Context::default();
+            configure_vietnamese_fonts(&ctx);
+            theme.apply(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, screen_size);
+            let mut account = AccountUiState {
+                popover_open: true,
+                ..Default::default()
+            };
+            let mut win_actions = WindowActions::default();
+            let mut view_actions = ViewsActions::default();
+
+            let mut out = egui::FullOutput::default();
+            for t in [0.0_f64, 0.1] {
+                out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(t),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        render_window_controls_core(
+                            ctx,
+                            &theme,
+                            false,
+                            1.0,
+                            &mut account,
+                            None,
+                            &mut win_actions,
+                            &mut view_actions,
+                        );
+                    },
+                );
+            }
+
+            fn collect_rects(shape: &egui::Shape, out: &mut Vec<Rect>) {
+                match shape {
+                    egui::Shape::Rect(r) => out.push(r.rect),
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            collect_rects(s, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut rects = Vec::new();
+            for cs in &out.shapes {
+                collect_rects(&cs.shape, &mut rects);
+            }
+            let pop_rect = rects
+                .into_iter()
+                .find(|r| {
+                    r.width() >= 240.0
+                        && r.width() <= 340.0
+                        && r.height() >= 100.0
+                        && r.top() >= 30.0
+                })
+                .expect("account popover outer frame rect");
+
+            assert!(
+                pop_rect.left() >= screen.left() + 8.0 && pop_rect.right() <= screen.right() - 8.0,
+                "popover {pop_rect:?} must stay clamped inside {screen:?}"
+            );
+
+            for expected_prefix in [
+                "Tài khoản SoundCloud",
+                "Đăng nhập để đồng bộ",
+                "▸ Nhập oauth_token thủ công",
+            ] {
+                let text = out
+                    .shapes
+                    .iter()
+                    .find_map(|cs| match &cs.shape {
+                        egui::Shape::Text(t) if t.galley.job.text.starts_with(expected_prefix) => {
+                            Some((t.pos, t.galley.size(), cs.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing popover text starting with {expected_prefix:?}"));
+
+                assert!(
+                    text.0.x >= pop_rect.left() + 14.0,
+                    "{expected_prefix:?} left x={} must sit inside left padding of pop_rect={:?}",
+                    text.0.x,
+                    pop_rect
+                );
+                assert!(
+                    text.0.x + text.1.x <= pop_rect.right() - 14.0,
+                    "{expected_prefix:?} right edge {} must sit inside right padding of pop_rect={:?}",
+                    text.0.x + text.1.x,
+                    pop_rect
+                );
+                assert!(
+                    text.0.x >= text.2.left(),
+                    "{expected_prefix:?} x={} must never be clipped by clip_rect={:?}",
+                    text.0.x,
+                    text.2
+                );
+            }
         }
     }
 }

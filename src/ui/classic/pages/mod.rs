@@ -1,5 +1,6 @@
 pub mod artist;
 pub mod explore;
+pub mod feed;
 pub mod home;
 pub mod library;
 pub mod playlist;
@@ -78,9 +79,9 @@ pub fn render_load_more_button(
         }
         let (fill, _hover, fg) = theme.secondary_button();
         let label = if is_loading_more {
-            "Đang tải thêm..."
+            theme.tr("Đang tải thêm...", "Loading more...")
         } else {
-            "Tải thêm"
+            theme.tr("Tải thêm", "Load more")
         };
         let btn = egui::Button::new(RichText::new(label).font(theme.medium(13.0)).color(fg))
             .fill(fill)
@@ -286,9 +287,13 @@ pub fn render_playlist_card(
                     } else {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!("{} bài", pl.track_count))
-                                    .font(theme.body_font(SQUARE_CARD_ARTIST_FONT_PX))
-                                    .color(theme.card_subtitle_color()),
+                                RichText::new(format!(
+                                    "{} {}",
+                                    pl.track_count,
+                                    theme.tr("bài", "tracks")
+                                ))
+                                .font(theme.body_font(SQUARE_CARD_ARTIST_FONT_PX))
+                                .color(theme.card_subtitle_color()),
                             )
                             .truncate()
                             .selectable(false),
@@ -357,7 +362,7 @@ pub fn render_playlist_row(
 
     let text_left = art_rect.right() + 14.0;
     let right_pad = 12.0_f32;
-    let count_label = format!("{} bài hát", pl.track_count);
+    let count_label = format!("{} {}", pl.track_count, theme.tr("bài hát", "tracks"));
     let count_w = 78.0_f32;
     let text_right = (row_rect.right() - right_pad - count_w).max(text_left + 80.0);
     let text_rect = Rect::from_min_max(
@@ -509,9 +514,11 @@ pub fn render_artist_row(
                 .selectable(false),
             );
             let meta = format!(
-                "{} người theo dõi • {} bài hát",
+                "{} {} • {} {}",
                 format_compact_count(artist.followers_count),
-                artist.track_count
+                theme.tr("người theo dõi", "followers"),
+                artist.track_count,
+                theme.tr("bài hát", "tracks")
             );
             ui.add(
                 egui::Label::new(

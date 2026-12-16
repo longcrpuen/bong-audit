@@ -142,15 +142,27 @@ pub fn frame_download_status(ctx: &egui::Context, track_id: u64) -> TrackDownloa
     .unwrap_or(TrackDownloadStatus::NotDownloaded)
 }
 
-pub(crate) const REVEAL_MENU_LABEL: &str = "Hiển thị trong Explorer";
+pub(crate) fn reveal_menu_label(lang: crate::ui::i18n::AppLanguage) -> &'static str {
+    crate::ui::i18n::tr(lang, "Hiển thị trong Explorer", "Show in Explorer")
+}
 
-pub(crate) fn download_menu_item(status: TrackDownloadStatus) -> (&'static str, DownloadMenuAction) {
+pub(crate) fn download_menu_item(
+    status: TrackDownloadStatus,
+    lang: crate::ui::i18n::AppLanguage,
+) -> (&'static str, DownloadMenuAction) {
     match status {
-        TrackDownloadStatus::NotDownloaded => ("Tải xuống", DownloadMenuAction::Download),
-        TrackDownloadStatus::Queued | TrackDownloadStatus::Downloading { .. } => {
-            ("Đang tải... (Hủy)", DownloadMenuAction::Cancel)
-        }
-        TrackDownloadStatus::Downloaded => ("Xóa bản tải", DownloadMenuAction::Remove),
+        TrackDownloadStatus::NotDownloaded => (
+            crate::ui::i18n::tr(lang, "Tải xuống", "Download"),
+            DownloadMenuAction::Download,
+        ),
+        TrackDownloadStatus::Queued | TrackDownloadStatus::Downloading { .. } => (
+            crate::ui::i18n::tr(lang, "Đang tải... (Hủy)", "Downloading... (Cancel)"),
+            DownloadMenuAction::Cancel,
+        ),
+        TrackDownloadStatus::Downloaded => (
+            crate::ui::i18n::tr(lang, "Xóa bản tải", "Remove download"),
+            DownloadMenuAction::Remove,
+        ),
     }
 }
 
@@ -187,7 +199,10 @@ pub(crate) fn paint_download_status_badge(
         TrackDownloadStatus::Downloaded => {
             let (rect, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
             icons::paint_downloaded_badge_icon(ui.painter(), rect.center(), 13.5, theme.primary);
-            resp.on_hover_text("Đã tải xuống (phát ngoại tuyến)");
+            resp.on_hover_text(theme.tr(
+                "Đã tải xuống (phát ngoại tuyến)",
+                "Downloaded (offline playback)",
+            ));
         }
         TrackDownloadStatus::Queued | TrackDownloadStatus::Downloading { .. } => {
             let progress = match status {
@@ -198,9 +213,12 @@ pub(crate) fn paint_download_status_badge(
             let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 16.0), Sense::hover());
             paint_progress_pill(ui.painter(), rect, pct, theme);
             let tip = if matches!(status, TrackDownloadStatus::Queued) {
-                "Đang chờ tải xuống...".to_string()
+                theme.tr("Đang chờ tải xuống...", "Queued for download...").to_string()
             } else {
-                format!("Đang tải xuống ({pct}%)")
+                match theme.lang {
+                    crate::ui::i18n::AppLanguage::Vi => format!("Đang tải xuống ({pct}%)"),
+                    crate::ui::i18n::AppLanguage::En => format!("Downloading ({pct}%)"),
+                }
             };
             resp.on_hover_text(tip);
         }
@@ -234,10 +252,6 @@ fn run_in_vertical_scroll_scope(
         d.insert_temp(cur_hov_key, None::<Id>);
         (moving, prev_hov, outer_m, outer_h)
     });
-
-    if scroll_moving || offset_y > 1.0 {
-        crate::ui::arrive::mark_scrolled(ui.ctx());
-    }
 
     add_contents(ui);
 
@@ -890,7 +904,7 @@ pub fn render_error_banner(
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("Lỗi: {err}"))
+                            RichText::new(format!("{}: {err}", theme.tr("Lỗi", "Error")))
                                 .font(theme.body_font(13.0))
                                 .color(theme.error),
                         );
@@ -898,7 +912,7 @@ pub fn render_error_banner(
                             && ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Đóng")
+                                        RichText::new(theme.tr("Đóng", "Dismiss"))
                                             .font(theme.medium(12.0))
                                             .color(theme.error),
                                     )
@@ -1097,15 +1111,15 @@ pub fn render_track_context_menu_button_tinted_with_download(
                     .show(ui, |ui| {
                         ui.set_width(menu_w - 12.0);
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        let (dl_label, dl_action) = download_menu_item(download_status);
+                        let (dl_label, dl_action) = download_menu_item(download_status, theme.lang);
                         let mut items = vec![
-                            "Phát tiếp theo",
-                            "Thêm vào hàng đợi",
-                            "Sao chép liên kết",
+                            theme.tr("Phát tiếp theo", "Play next"),
+                            theme.tr("Thêm vào hàng đợi", "Add to queue"),
+                            theme.tr("Sao chép liên kết", "Copy link"),
                             dl_label,
                         ];
                         if downloaded {
-                            items.push(REVEAL_MENU_LABEL);
+                            items.push(reveal_menu_label(theme.lang));
                         }
                         for (idx, label) in items.iter().enumerate() {
                             let item_w = ui.available_width();
@@ -1805,7 +1819,6 @@ pub fn render_track_rows_slice_draggable(
     let row_h = theme.classic.row_look.height;
     let stride = row_h + TRACK_ROW_GAP;
     let list_id = Id::new(("bong_track_rows_drag", group_key));
-    let list_since = arrive::group(ui, ("track_list", group_key));
     let (first, last) = visible_rows_range(rows.len(), ui.cursor().min.y, stride, ui.clip_rect());
 
     if first > 0 {
@@ -1813,9 +1826,11 @@ pub fn render_track_rows_slice_draggable(
         ui.allocate_space(vec2(ui.available_width().max(1.0), top_h));
     }
 
+    const ROW_ARRIVE_CHUNK: usize = 6;
     for (local_idx, track) in rows.iter().enumerate().take(last).skip(first) {
         let queue_idx = index_offset + local_idx;
-        arrive::item(ui, list_since, local_idx, arrive::RISE, |ui| {
+        let chunk_since = arrive::group(ui, ("track_list", group_key, local_idx / ROW_ARRIVE_CHUNK));
+        arrive::item(ui, chunk_since, local_idx % ROW_ARRIVE_CHUNK, arrive::RISE, |ui| {
             let prev_op = ui.opacity();
             if let Some(drag) = row_drag.as_deref_mut() {
                 row_drag::grip(ui, drag, list_id, queue_idx, track, row_h);
@@ -1973,8 +1988,11 @@ pub fn render_auto_vibe_row(
     let check_center = pos2(row_rect.right() - 15.0, row_rect.center().y);
     paint_circular_check(ui, row_id, check_center, enabled, theme);
 
-    resp.on_hover_text("Tự động thêm nhạc cùng vibe khi sắp hết hàng đợi")
-        .clicked()
+    resp.on_hover_text(theme.tr(
+        "Tự động thêm nhạc cùng vibe khi sắp hết hàng đợi",
+        "Automatically queue related tracks near the end of your queue",
+    ))
+    .clicked()
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -2597,7 +2615,7 @@ pub fn render_skeleton_unified_search(ui: &mut Ui, theme: &BongTheme) {
 
     let render_hero_card = |ui: &mut Ui, width: f32| {
         ui.label(
-            RichText::new("Kết quả hàng đầu")
+            RichText::new(theme.tr("Kết quả hàng đầu", "Top result"))
                 .font(theme.display(18.0))
                 .color(theme.on_surface),
         );
@@ -2654,7 +2672,7 @@ pub fn render_skeleton_unified_search(ui: &mut Ui, theme: &BongTheme) {
                     ui.set_min_width(right_w);
                     ui.set_max_width(right_w);
                     ui.label(
-                        RichText::new("Bài hát nổi bật")
+                        RichText::new(theme.tr("Bài hát nổi bật", "Featured tracks"))
                             .font(theme.display(18.0))
                             .color(theme.on_surface),
                     );
@@ -2675,7 +2693,7 @@ pub fn render_skeleton_unified_search(ui: &mut Ui, theme: &BongTheme) {
         render_hero_card(ui, avail_w);
         ui.add_space(16.0);
         ui.label(
-            RichText::new("Bài hát nổi bật")
+            RichText::new(theme.tr("Bài hát nổi bật", "Featured tracks"))
                 .font(theme.display(18.0))
                 .color(theme.on_surface),
         );
@@ -2685,7 +2703,7 @@ pub fn render_skeleton_unified_search(ui: &mut Ui, theme: &BongTheme) {
 
     ui.add_space(18.0);
     ui.label(
-        RichText::new("Nghệ sĩ")
+        RichText::new(theme.tr("Nghệ sĩ", "Artists"))
             .font(theme.display(18.0))
             .color(theme.on_surface),
     );
@@ -2694,7 +2712,7 @@ pub fn render_skeleton_unified_search(ui: &mut Ui, theme: &BongTheme) {
 
     ui.add_space(18.0);
     ui.label(
-        RichText::new("Album & Playlist")
+        RichText::new(theme.tr("Album & Playlist", "Albums & Playlists"))
             .font(theme.display(18.0))
             .color(theme.on_surface),
     );

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use bong::audio::AudioState;
-use bong::models::PlayHistoryEntry;
+use bong::models::{MixedSelection, PlayHistoryEntry};
 #[cfg(test)]
 use bong::models::Track;
 use egui::{Align, CornerRadius, Frame, Id, Layout, Margin, Rect, RichText, Stroke, vec2};
@@ -19,6 +19,7 @@ use crate::ui::classic::widgets::{
     render_square_track_card_with_download, show_vertical_scroll, square_card_size,
 };
 use crate::ui::color::unorm_ink;
+use crate::ui::i18n::{AppLanguage, localize_soundcloud_shelf_title};
 use crate::ui::row_drag::{self, RowDrag};
 use crate::ui::state::{HomeFeedState, NavDestination, ViewsActions};
 
@@ -49,11 +50,112 @@ pub fn render_home_view(
         history,
         recent_loading,
         &feed,
+        false,
+        theme.lang,
         reset_scroll,
         artwork,
         None,
         false,
     )
+}
+
+type IndexedSelection<'a> = (usize, &'a MixedSelection);
+
+fn partition_mixed_selections<'a>(
+    selections: &'a [MixedSelection],
+    is_signed_in: bool,
+) -> (
+    Vec<IndexedSelection<'a>>,
+    Vec<IndexedSelection<'a>>,
+    Vec<IndexedSelection<'a>>,
+) {
+    let mut top_hero = Vec::new();
+    let mut middle = Vec::new();
+    let mut lower_recent = Vec::new();
+
+    for (orig_idx, sel) in selections
+        .iter()
+        .filter(|s| !s.playlists.is_empty())
+        .enumerate()
+    {
+        if is_signed_in {
+            let trimmed = sel.title.trim();
+            if trimmed.eq_ignore_ascii_case("more of what you like") {
+                top_hero.push((orig_idx, sel));
+            } else if trimmed.eq_ignore_ascii_case("recently played") {
+                lower_recent.push((orig_idx, sel));
+            } else {
+                middle.push((orig_idx, sel));
+            }
+        } else {
+            middle.push((orig_idx, sel));
+        }
+    }
+    (top_hero, middle, lower_recent)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mixed_selection_shelf(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    sel_idx: usize,
+    sel: &MixedSelection,
+    shelf_title_lang: AppLanguage,
+    card_sz: egui::Vec2,
+    reset_scroll: bool,
+    queue_drawer_open: bool,
+    artwork: &mut ArtworkCache,
+    actions: &mut ViewsActions,
+) {
+    let shelf_id = format!("home_mixed_shelf_{}_{}", sel_idx, sel.id);
+    let display_title = localize_soundcloud_shelf_title(&sel.title, shelf_title_lang);
+    render_shelf_header(ui, theme, &display_title, &shelf_id, true);
+    if let Some(ref desc) = sel.description {
+        if !desc.trim().is_empty() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(desc)
+                        .font(theme.body_font(12.5))
+                        .color(theme.on_surface_variant),
+                )
+                .truncate()
+                .selectable(false),
+            );
+        }
+    }
+    ui.add_space(8.0);
+    let mix_since = arrive::group(ui, ("home_mixed_items", sel_idx, &sel.id));
+    SmoothShelf::new(&shelf_id, theme)
+        .card_stride(card_sz.x + SQUARE_CARD_GAP)
+        .reset(reset_scroll)
+        .drag_scroll(!queue_drawer_open)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
+                for (idx, pl) in sel.playlists.iter().enumerate() {
+                    let card_rect = Rect::from_min_size(ui.cursor().min, card_sz);
+                    if !ui.is_rect_visible(card_rect) {
+                        ui.allocate_space(card_sz);
+                        continue;
+                    }
+                    arrive::item(ui, mix_since, idx, arrive::RISE, |ui| {
+                        let pl_out = render_playlist_card(
+                            ui,
+                            theme,
+                            artwork,
+                            ("home_mixed_pl", sel_idx, pl.id),
+                            pl,
+                        );
+                        if pl_out.artist_clicked {
+                            actions.open_artist_by_name =
+                                Some((pl.creator.clone(), pl.permalink_url.clone()));
+                        } else if pl_out.clicked {
+                            actions.open_playlist_detail = Some(pl.clone());
+                        }
+                    });
+                }
+            });
+        });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -65,6 +167,8 @@ pub fn render_home_view_with_drag(
     history: &[PlayHistoryEntry],
     recent_loading: bool,
     home_feed: &HomeFeedState,
+    is_signed_in: bool,
+    shelf_title_lang: AppLanguage,
     reset_scroll: bool,
     artwork: &mut ArtworkCache,
     mut row_drag: Option<&mut Option<RowDrag>>,
@@ -72,6 +176,11 @@ pub fn render_home_view_with_drag(
 ) -> (ViewsActions, f32, Id) {
     let mut actions = ViewsActions::default();
     let active_id = state.active_track.as_ref().map(|t| t.id);
+    let (top_hero_selections, middle_selections, lower_recent_selections) =
+        partition_mixed_selections(&home_feed.mixed_selections, is_signed_in);
+    let has_any_mixed = !top_hero_selections.is_empty()
+        || !middle_selections.is_empty()
+        || !lower_recent_selections.is_empty();
 
     let salt = NavDestination::Home.scroll_id_salt();
     let scroll_out = show_vertical_scroll(ui, salt, reset_scroll, |ui| {
@@ -81,160 +190,193 @@ pub fn render_home_view_with_drag(
                 ui.set_width(ui.available_width());
                 ui.add_space(6.0);
 
-                let mut seen_ids = HashSet::new();
-                let deduped_recent: Vec<&PlayHistoryEntry> = history
-                    .iter()
-                    .filter(|entry| seen_ids.insert(entry.track_id))
-                    .take(14)
-                    .collect();
-
-                // Section 1: Nghe gần đây
-                render_shelf_header(
-                    ui,
-                    theme,
-                    "Nghe gần đây",
-                    "home_recent_shelf",
-                    !deduped_recent.is_empty(),
-                );
-                ui.add_space(8.0);
-
                 let card_sz = square_card_size(ui.ctx(), theme);
-                if recent_loading && deduped_recent.is_empty() {
-                    render_skeleton_square_card_shelf(
+                let mut has_section_above = false;
+
+                if is_signed_in {
+                    // Authenticated top fold: place `More of what you like` FIRST at the very top.
+                    for &(sel_idx, sel) in &top_hero_selections {
+                        if has_section_above {
+                            ui.add_space(SHELF_HEADING_GAP);
+                        }
+                        render_mixed_selection_shelf(
+                            ui,
+                            theme,
+                            sel_idx,
+                            sel,
+                            shelf_title_lang,
+                            card_sz,
+                            reset_scroll,
+                            queue_drawer_open,
+                            artwork,
+                            &mut actions,
+                        );
+                        has_section_above = true;
+                    }
+                } else {
+                    let mut seen_ids = HashSet::new();
+                    let deduped_recent: Vec<&PlayHistoryEntry> = history
+                        .iter()
+                        .filter(|entry| seen_ids.insert(entry.track_id))
+                        .take(14)
+                        .collect();
+
+                    // Guest mode Section 1: local Recently Played
+                    render_shelf_header(
                         ui,
                         theme,
-                        card_sz.x,
-                        card_sz.y,
-                        SQUARE_CARD_ART,
-                        6,
+                        theme.tr("Nghe gần đây", "Recently Played"),
+                        "home_recent_shelf",
+                        !deduped_recent.is_empty(),
                     );
-                } else if deduped_recent.is_empty() {
-                    let card_r = CornerRadius::same(theme.classic.card_radius.max(12));
-                    Frame::new()
-                        .fill(unorm_ink(theme.is_light, 0.05))
-                        .corner_radius(card_r)
-                        .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)))
-                        .inner_margin(Margin::same(18))
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(
-                                    RichText::new("Chưa có lịch sử nghe gần đây.")
+                    ui.add_space(8.0);
+
+                    if recent_loading && deduped_recent.is_empty() {
+                        render_skeleton_square_card_shelf(
+                            ui,
+                            theme,
+                            card_sz.x,
+                            card_sz.y,
+                            SQUARE_CARD_ART,
+                            6,
+                        );
+                    } else if deduped_recent.is_empty() {
+                        let card_r = CornerRadius::same(theme.classic.card_radius.max(12));
+                        Frame::new()
+                            .fill(unorm_ink(theme.is_light, 0.05))
+                            .corner_radius(card_r)
+                            .stroke(Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.08)))
+                            .inner_margin(Margin::same(18))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(theme.tr(
+                                            "Chưa có lịch sử nghe gần đây.",
+                                            "No recent listening history yet.",
+                                        ))
                                         .font(theme.body_font(13.5))
                                         .color(theme.on_surface_variant),
-                                );
-                                ui.add_space(10.0);
-                                let (cta_fill, cta_hover, cta_fg) = theme.primary_cta();
-                                if icons::pill_icon_button(
-                                    ui,
-                                    theme,
-                                    "Khám phá tìm kiếm",
-                                    13.0,
-                                    cta_fill,
-                                    cta_hover,
-                                    cta_fg,
-                                    14.0,
-                                    |p, c, fg| icons::paint_play_icon(p, c, 14.0, fg),
-                                )
-                                .clicked()
-                                {
-                                    actions.go_search = true;
-                                }
-                            });
-                        });
-                } else {
-                    let recent_list_id = Id::new("bong_home_recent_drag");
-                    SmoothShelf::new("home_recent_shelf", theme)
-                        .card_stride(card_sz.x + SQUARE_CARD_GAP)
-                        .reset(reset_scroll)
-                        .drag_scroll(!queue_drawer_open)
-                        .show(ui, |ui| {
-                            let recent_since = arrive::group(ui, "home_recent_shelf_items");
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
-                                for (idx, entry) in deduped_recent.iter().enumerate() {
-                                    let card_rect = Rect::from_min_size(ui.cursor().min, card_sz);
-                                    if !ui.is_rect_visible(card_rect) {
-                                        ui.allocate_space(card_sz);
-                                        continue;
+                                    );
+                                    ui.add_space(10.0);
+                                    let (cta_fill, cta_hover, cta_fg) = theme.primary_cta();
+                                    if icons::pill_icon_button(
+                                        ui,
+                                        theme,
+                                        theme.tr("Khám phá tìm kiếm", "Explore & search"),
+                                        13.0,
+                                        cta_fill,
+                                        cta_hover,
+                                        cta_fg,
+                                        14.0,
+                                        |p, c, fg| icons::paint_play_icon(p, c, 14.0, fg),
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.go_search = true;
                                     }
-                                    arrive::item(ui, recent_since, idx, arrive::RISE, |ui| {
-                                        let prev_op = ui.opacity();
-                                        if queue_drawer_open {
-                                            if let Some(drag) = row_drag.as_deref_mut() {
+                                });
+                            });
+                    } else {
+                        let recent_list_id = Id::new("bong_home_recent_drag");
+                        let recent_since = arrive::group(ui, "home_recent_shelf_items");
+                        SmoothShelf::new("home_recent_shelf", theme)
+                            .card_stride(card_sz.x + SQUARE_CARD_GAP)
+                            .reset(reset_scroll)
+                            .drag_scroll(!queue_drawer_open)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
+                                    for (idx, entry) in deduped_recent.iter().enumerate() {
+                                        let card_rect = Rect::from_min_size(ui.cursor().min, card_sz);
+                                        if !ui.is_rect_visible(card_rect) {
+                                            ui.allocate_space(card_sz);
+                                            continue;
+                                        }
+                                        arrive::item(ui, recent_since, idx, arrive::RISE, |ui| {
+                                            let prev_op = ui.opacity();
+                                            if queue_drawer_open {
+                                                if let Some(drag) = row_drag.as_deref_mut() {
+                                                    let entry_track = (*entry).to_track();
+                                                    row_drag::grip_rect(
+                                                        ui,
+                                                        drag,
+                                                        recent_list_id,
+                                                        idx,
+                                                        &entry_track,
+                                                        card_rect,
+                                                    );
+                                                }
+                                            }
+                                            let dl_status =
+                                                frame_download_status(ui.ctx(), entry.track_id);
+                                            let card_out = render_square_track_card_with_download(
+                                                ui,
+                                                theme,
+                                                artwork,
+                                                ("home_recent_card", entry.track_id),
+                                                &entry.title,
+                                                &entry.artist,
+                                                entry.artwork_url.as_deref(),
+                                                active_id == Some(entry.track_id),
+                                                state.is_playing,
+                                                true,
+                                                dl_status,
+                                            );
+                                            ui.set_opacity(prev_op);
+                                            if card_out.play_next_clicked {
+                                                actions.play_next = Some((*entry).to_track());
+                                            }
+                                            if card_out.enqueue_clicked {
+                                                actions.enqueue = Some((*entry).to_track());
+                                            }
+                                            if card_out.copy_url_clicked {
+                                                actions.copy_url =
+                                                    Some(entry.permalink_url.clone());
+                                            }
+                                            if let Some(dl_act) = card_out.download_action {
                                                 let entry_track = (*entry).to_track();
-                                                row_drag::grip_rect(
-                                                    ui,
-                                                    drag,
-                                                    recent_list_id,
-                                                    idx,
+                                                apply_download_menu_action(
+                                                    Some(dl_act),
                                                     &entry_track,
-                                                    card_rect,
+                                                    &mut actions,
                                                 );
                                             }
-                                        }
-                                        let dl_status = frame_download_status(ui.ctx(), entry.track_id);
-                                        let card_out = render_square_track_card_with_download(
-                                            ui,
-                                            theme,
-                                            artwork,
-                                            ("home_recent_card", entry.track_id),
-                                            &entry.title,
-                                            &entry.artist,
-                                            entry.artwork_url.as_deref(),
-                                            active_id == Some(entry.track_id),
-                                            state.is_playing,
-                                            true,
-                                            dl_status,
-                                        );
-                                        ui.set_opacity(prev_op);
-                                        if card_out.play_next_clicked {
-                                            actions.play_next = Some((*entry).to_track());
-                                        }
-                                        if card_out.enqueue_clicked {
-                                            actions.enqueue = Some((*entry).to_track());
-                                        }
-                                        if card_out.copy_url_clicked {
-                                            actions.copy_url = Some(entry.permalink_url.clone());
-                                        }
-                                        if let Some(dl_act) = card_out.download_action {
-                                            let entry_track = (*entry).to_track();
-                                            apply_download_menu_action(
-                                                Some(dl_act),
-                                                &entry_track,
-                                                &mut actions,
-                                            );
-                                        }
-                                        if card_out.artist_clicked {
-                                            actions.open_artist_by_name = Some((
-                                                entry.artist.clone(),
-                                                entry.permalink_url.clone(),
-                                            ));
-                                        } else if card_out.clicked {
-                                            actions.play_history_entry = Some((*entry).clone());
-                                        }
-                                    });
-                                }
+                                            if card_out.artist_clicked {
+                                                actions.open_artist_by_name = Some((
+                                                    entry.artist.clone(),
+                                                    entry.permalink_url.clone(),
+                                                ));
+                                            } else if card_out.clicked {
+                                                actions.play_history_entry =
+                                                    Some((*entry).clone());
+                                            }
+                                        });
+                                    }
+                                });
                             });
-                        });
-                    if let Some(drag) = row_drag.as_deref_mut() {
-                        row_drag::carry(ui, drag, recent_list_id, theme, artwork);
+                        if let Some(drag) = row_drag.as_deref_mut() {
+                            row_drag::carry(ui, drag, recent_list_id, theme, artwork);
+                        }
                     }
+                    has_section_above = true;
                 }
 
-                ui.add_space(SHELF_HEADING_GAP);
+                if has_section_above {
+                    ui.add_space(SHELF_HEADING_GAP);
+                }
 
-                // Section 2: Gợi ý nhanh (Quick Picks)
+                // Section 2: Quick Picks
                 let quick_picks = &home_feed.quick_picks;
                 ui.horizontal(|ui| {
-                    ui.label(theme.heading_rich_text("Gợi ý nhanh"));
+                    ui.label(theme.heading_rich_text(theme.tr("Gợi ý nhanh", "Quick Picks")));
                     if !quick_picks.is_empty() {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let (cta_fill, cta_hover, cta_fg) = theme.primary_cta();
                             if icons::pill_icon_button(
                                 ui,
                                 theme,
-                                "Phát tất cả",
+                                theme.tr("Phát tất cả", "Play all"),
                                 12.5,
                                 cta_fill,
                                 cta_hover,
@@ -257,7 +399,10 @@ pub fn render_home_view_with_drag(
                     empty_box(
                         ui,
                         theme,
-                        "Nghe một bài hát hoặc vào Khám phá để nhận gợi ý.",
+                        theme.tr(
+                            "Nghe một bài hát hoặc vào Khám phá để nhận gợi ý.",
+                            "Play a track or visit Explore to get recommendations.",
+                        ),
                     );
                 } else {
                     let avail_w = ui.available_width();
@@ -336,14 +481,15 @@ pub fn render_home_view_with_drag(
                 }
 
                 // Section 3: Dynamic Mixed Selections shelves from /mixed-selections
-                let non_empty_selections: Vec<_> = home_feed
-                    .mixed_selections
-                    .iter()
-                    .filter(|s| !s.playlists.is_empty())
-                    .collect();
-                if home_feed.is_loading && non_empty_selections.is_empty() {
+                if home_feed.is_loading && !has_any_mixed {
                     ui.add_space(SHELF_HEADING_GAP);
-                    render_shelf_header(ui, theme, "Tuyển chọn & Mix", "home_mixed_shelf", false);
+                    render_shelf_header(
+                        ui,
+                        theme,
+                        theme.tr("Tuyển chọn & Mix", "Selections & Mixes"),
+                        "home_mixed_shelf",
+                        false,
+                    );
                     ui.add_space(8.0);
                     render_skeleton_square_card_shelf(
                         ui,
@@ -354,69 +500,31 @@ pub fn render_home_view_with_drag(
                         6,
                     );
                 } else {
-                    for (sel_idx, sel) in non_empty_selections.iter().enumerate() {
-                        let shelf_id = format!("home_mixed_shelf_{}_{}", sel_idx, sel.id);
+                    for &(sel_idx, sel) in &middle_selections {
                         ui.add_space(SHELF_HEADING_GAP);
-                        render_shelf_header(ui, theme, &sel.title, &shelf_id, true);
-                        if let Some(ref desc) = sel.description {
-                            if !desc.trim().is_empty() {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(desc)
-                                            .font(theme.body_font(12.5))
-                                            .color(theme.on_surface_variant),
-                                    )
-                                    .truncate()
-                                    .selectable(false),
-                                );
-                            }
-                        }
-                        ui.add_space(8.0);
-                        SmoothShelf::new(&shelf_id, theme)
-                            .card_stride(card_sz.x + SQUARE_CARD_GAP)
-                            .reset(reset_scroll)
-                            .drag_scroll(!queue_drawer_open)
-                            .show(ui, |ui| {
-                                let mix_since = arrive::group(ui, ("home_mixed_items", sel_idx, &sel.id));
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
-                                    for (idx, pl) in sel.playlists.iter().enumerate() {
-                                        let card_rect = Rect::from_min_size(ui.cursor().min, card_sz);
-                                        if !ui.is_rect_visible(card_rect) {
-                                            ui.allocate_space(card_sz);
-                                            continue;
-                                        }
-                                        arrive::item(ui, mix_since, idx, arrive::RISE, |ui| {
-                                            let pl_out = render_playlist_card(
-                                                ui,
-                                                theme,
-                                                artwork,
-                                                ("home_mixed_pl", sel_idx, pl.id),
-                                                pl,
-                                            );
-                                            if pl_out.artist_clicked {
-                                                actions.open_artist_by_name = Some((
-                                                    pl.creator.clone(),
-                                                    pl.permalink_url.clone(),
-                                                ));
-                                            } else if pl_out.clicked {
-                                                actions.open_playlist_detail = Some(pl.clone());
-                                            }
-                                        });
-                                    }
-                                });
-                            });
+                        render_mixed_selection_shelf(
+                            ui,
+                            theme,
+                            sel_idx,
+                            sel,
+                            shelf_title_lang,
+                            card_sz,
+                            reset_scroll,
+                            queue_drawer_open,
+                            artwork,
+                            &mut actions,
+                        );
                     }
                 }
 
-                // Section 4: Từ nghệ sĩ bạn hay nghe (More from Artists You Listen To)
+                // Section 4: More from Artists You Listen To
                 let artist_picks = &home_feed.artist_picks;
                 if home_feed.is_loading && artist_picks.is_empty() {
                     ui.add_space(SHELF_HEADING_GAP);
                     render_shelf_header(
                         ui,
                         theme,
-                        "Từ nghệ sĩ bạn hay nghe",
+                        theme.tr("Từ nghệ sĩ bạn hay nghe", "More from Artists You Listen To"),
                         "home_artist_picks_shelf",
                         false,
                     );
@@ -434,7 +542,7 @@ pub fn render_home_view_with_drag(
                     render_shelf_header(
                         ui,
                         theme,
-                        "Từ nghệ sĩ bạn hay nghe",
+                        theme.tr("Từ nghệ sĩ bạn hay nghe", "More from Artists You Listen To"),
                         "home_artist_picks_shelf",
                         true,
                     );
@@ -451,12 +559,12 @@ pub fn render_home_view_with_drag(
                     }
                     ui.add_space(8.0);
                     let artist_list_id = Id::new("bong_home_artist_picks_drag");
+                    let ap_since = arrive::group(ui, "home_artist_picks_items");
                     SmoothShelf::new("home_artist_picks_shelf", theme)
                         .card_stride(card_sz.x + SQUARE_CARD_GAP)
                         .reset(reset_scroll)
                         .drag_scroll(!queue_drawer_open)
                         .show(ui, |ui| {
-                            let ap_since = arrive::group(ui, "home_artist_picks_items");
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                                 for (idx, track) in artist_picks.iter().enumerate() {
@@ -525,6 +633,24 @@ pub fn render_home_view_with_drag(
                         row_drag::carry(ui, drag, artist_list_id, theme, artwork);
                     }
                 }
+
+                // Authenticated lower fold: SoundCloud `Recently Played` moved lower down the page.
+                for &(sel_idx, sel) in &lower_recent_selections {
+                    ui.add_space(SHELF_HEADING_GAP);
+                    render_mixed_selection_shelf(
+                        ui,
+                        theme,
+                        sel_idx,
+                        sel,
+                        shelf_title_lang,
+                        card_sz,
+                        reset_scroll,
+                        queue_drawer_open,
+                        artwork,
+                        &mut actions,
+                    );
+                }
+
                 let bottom_sp = theme.page_bottom_spacer();
                 if bottom_sp > 0.0 {
                     ui.add_space(bottom_sp);
@@ -782,6 +908,8 @@ mod tests {
                     false,
                     &feed,
                     false,
+                    AppLanguage::Vi,
+                    false,
                     &mut artwork,
                     None,
                     false,
@@ -898,6 +1026,8 @@ mod tests {
                                         false,
                                         &feed,
                                         false,
+                                        AppLanguage::Vi,
+                                        false,
                                         &mut artwork,
                                         None,
                                         false,
@@ -920,7 +1050,7 @@ mod tests {
                         "Home ({preset:?}, {mode:?}, loading={is_loading}) must NOT render duplicate refresh button"
                     );
 
-                    // Both dynamic /mixed-selections shelves render with their own section titles.
+                    // Both dynamic /mixed-selections shelves render with localized Vietnamese titles by default.
                     let texts: Vec<&str> = out
                         .shapes
                         .iter()
@@ -929,8 +1059,8 @@ mod tests {
                             _ => None,
                         })
                         .collect();
-                    assert!(texts.contains(&"Trending by genre"));
-                    assert!(texts.contains(&"Made for you"));
+                    assert!(texts.contains(&"Thịnh hành theo thể loại"));
+                    assert!(texts.contains(&"Dành riêng cho bạn"));
 
                     // Verify identical card art dimensions (144x144) across Recent, Mixed, and Artist Picks cards.
                     let recent_pos = out
@@ -1056,6 +1186,8 @@ mod tests {
                                     &history,
                                     false,
                                     &feed,
+                                    false,
+                                    AppLanguage::Vi,
                                     false,
                                     &mut artwork,
                                     None,
@@ -1266,6 +1398,8 @@ mod tests {
                             &history,
                             false,
                             &feed,
+                            false,
+                            AppLanguage::Vi,
                             false,
                             &mut artwork,
                             None,
@@ -1497,5 +1631,178 @@ mod tests {
             ap_x > 0.0,
             "Shift+MouseWheel on artist_picks shelf must advance offset, got {ap_x}"
         );
+    }
+
+    #[test]
+    fn authenticated_home_hides_local_recent_reorders_shelves_and_respects_vi_en_language() {
+        use bong::models::{MixedSelection, PlaylistSummary};
+        use crate::ui::classic::pages::test_support::{sample_audio_state, sample_track};
+        use crate::ui::classic::preset::{AppearanceConfig, PresetId, ThemeMode};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+
+        let make_pl = |id: u64, title: &str| PlaylistSummary {
+            id,
+            system_urn: None,
+            title: title.into(),
+            creator: "SoundCloud".into(),
+            artwork_url: None,
+            permalink_url: format!("https://soundcloud.com/sc/sets/{id}"),
+            track_count: 10,
+            is_album: false,
+        };
+        let history = vec![PlayHistoryEntry {
+            id: 1,
+            track_id: 999,
+            title: "Local History Track Only".into(),
+            artist: "Local Artist".into(),
+            duration_ms: 180_000,
+            permalink_url: "https://soundcloud.com/local/999".into(),
+            artwork_url: None,
+            waveform_url: None,
+            transcodings: Vec::new(),
+            played_at: 1_700_000_000,
+        }];
+        let feed = HomeFeedState {
+            quick_picks: vec![sample_track(1, "Quick Track", "QP Artist")],
+            mixed_selections: vec![
+                MixedSelection {
+                    id: "recent".into(),
+                    title: "Recently Played".into(),
+                    description: None,
+                    playlists: vec![make_pl(10, "SC Recent Set")],
+                },
+                MixedSelection {
+                    id: "albums".into(),
+                    title: "Albums for you".into(),
+                    description: None,
+                    playlists: vec![make_pl(11, "Album Pick")],
+                },
+                MixedSelection {
+                    id: "more".into(),
+                    title: "More of what you like".into(),
+                    description: None,
+                    playlists: vec![make_pl(12, "Hero Mix")],
+                },
+                MixedSelection {
+                    id: "mixed".into(),
+                    title: "Mixed for Minh".into(),
+                    description: None,
+                    playlists: vec![make_pl(13, "Minh Mix")],
+                },
+            ],
+            artist_picks: vec![sample_track(2, "Artist Pick Track", "Fav Artist")],
+            artist_pick_names: vec!["Fav Artist".into()],
+            ..Default::default()
+        };
+        let state = sample_audio_state(None);
+        let liked = HashSet::new();
+        let theme = BongTheme::from_appearance(
+            &AppearanceConfig {
+                preset: PresetId::BetterYtm,
+                theme_mode: ThemeMode::Dark,
+                ..Default::default()
+            },
+            None,
+            Color32::WHITE,
+            false,
+        );
+
+        let run_home = |is_signed_in: bool, lang: AppLanguage, art: &mut ArtworkCache| {
+            let ctx = egui::Context::default();
+            configure_vietnamese_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 2600.0));
+            let mut out = egui::FullOutput::default();
+            for t in [0.0_f64, 1.5] {
+                out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(t),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let _ = render_home_view_with_drag(
+                                ui,
+                                &theme,
+                                &state,
+                                &liked,
+                                &history,
+                                false,
+                                &feed,
+                                is_signed_in,
+                                lang,
+                                false,
+                                art,
+                                None,
+                                false,
+                            );
+                        });
+                    },
+                );
+            }
+            out
+        };
+
+        let find_y = |out: &egui::FullOutput, label: &str| -> Option<f32> {
+            out.shapes.iter().find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos.y),
+                _ => None,
+            })
+        };
+        let count_label = |out: &egui::FullOutput, label: &str| -> usize {
+            out.shapes
+                .iter()
+                .filter(|cs| matches!(&cs.shape, egui::Shape::Text(t) if t.galley.job.text == label))
+                .count()
+        };
+
+        // 1. Signed-in + Vi (default): local recent hidden, no duplicate "Nghe gần đây", strict order.
+        let vi_signed_in = run_home(true, AppLanguage::Vi, &mut artwork);
+        assert!(
+            find_y(&vi_signed_in, "Local History Track Only").is_none(),
+            "signed-in Home must hide local recent history shelf"
+        );
+        assert_eq!(
+            count_label(&vi_signed_in, "Nghe gần đây"),
+            1,
+            "signed-in Home must show exactly one 'Nghe gần đây' (from SoundCloud)"
+        );
+        let y_hero = find_y(&vi_signed_in, "Có thể bạn sẽ thích").expect("hero Vi heading");
+        let y_qp = find_y(&vi_signed_in, "Gợi ý nhanh").expect("Quick Picks heading");
+        let y_albums = find_y(&vi_signed_in, "Album dành cho bạn").expect("Albums Vi heading");
+        let y_mixed = find_y(&vi_signed_in, "Mix dành cho Minh").expect("Mixed Vi heading");
+        let y_artist = find_y(&vi_signed_in, "Từ nghệ sĩ bạn hay nghe").expect("Artist Picks");
+        let y_recent = find_y(&vi_signed_in, "Nghe gần đây").expect("SC Recently Played Vi");
+        assert!(
+            y_hero < y_qp && y_qp < y_albums && y_albums < y_mixed && y_mixed < y_artist && y_artist < y_recent,
+            "expected order hero < qp < albums < mixed < artist < recent; got {y_hero}, {y_qp}, {y_albums}, {y_mixed}, {y_artist}, {y_recent}"
+        );
+
+        // 2. Signed-in + En: original English SoundCloud shelf titles in the same clean order.
+        let en_signed_in = run_home(true, AppLanguage::En, &mut artwork);
+        assert!(find_y(&en_signed_in, "Local History Track Only").is_none());
+        let y_en_hero = find_y(&en_signed_in, "More of what you like").expect("hero En");
+        let y_en_qp = find_y(&en_signed_in, "Gợi ý nhanh").expect("qp");
+        let y_en_albums = find_y(&en_signed_in, "Albums for you").expect("albums En");
+        let y_en_mixed = find_y(&en_signed_in, "Mixed for Minh").expect("mixed En");
+        let y_en_recent = find_y(&en_signed_in, "Recently Played").expect("recent En");
+        assert!(
+            y_en_hero < y_en_qp && y_en_qp < y_en_albums && y_en_albums < y_en_mixed && y_en_mixed < y_en_recent
+        );
+
+        // 3. Guest mode (signed out): local `Nghe gần đây` shelf remains visible at top.
+        let guest_out = run_home(false, AppLanguage::Vi, &mut artwork);
+        assert!(
+            find_y(&guest_out, "Local History Track Only").is_some(),
+            "guest Home must keep local recent history shelf"
+        );
+        let y_local_recent = find_y(&guest_out, "Nghe gần đây").expect("local recent");
+        let y_guest_qp = find_y(&guest_out, "Gợi ý nhanh").expect("guest qp");
+        assert!(y_local_recent < y_guest_qp);
     }
 }

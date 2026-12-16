@@ -7,8 +7,9 @@ use bong::downloads::DownloadEvent;
 #[cfg(test)]
 use bong::models::ExploreVibe;
 use bong::models::{
-    ArtistSummary, ChartKind, CrossfadeStyle, DownloadedTrack, EXPLORE_GENRES, EXPLORE_VIBES,
-    ExploreGenre, MixedSelection, PlayHistoryEntry, PlaylistSummary, Track, UnifiedSearchResults,
+    AccountProfile, ArtistSummary, ChartKind, CrossfadeStyle, DownloadedTrack, EXPLORE_GENRES,
+    EXPLORE_VIBES, ExploreGenre, FeedItem, MixedSelection, PlayHistoryEntry, PlaylistSummary,
+    Track, UnifiedSearchResults,
 };
 use winit::window::ResizeDirection;
 
@@ -20,6 +21,7 @@ pub const EXPLORE_PAGE_CACHE_CAP: usize = 4;
 pub enum NavDestination {
     Home,
     Explore,
+    Feed,
     Search,
     Library,
     Settings,
@@ -33,6 +35,7 @@ impl NavDestination {
         match self {
             Self::Home => "bong_tab_home_scroll",
             Self::Explore => "bong_tab_explore_scroll",
+            Self::Feed => "bong_tab_feed_scroll",
             Self::Search => "bong_tab_search_scroll",
             Self::Library => "bong_tab_library_scroll",
             Self::Settings => "bong_tab_settings_scroll",
@@ -45,6 +48,8 @@ impl NavDestination {
 pub enum LibrarySubTab {
     History,
     Liked,
+    Playlists,
+    Followings,
     Downloads,
 }
 
@@ -185,15 +190,6 @@ pub enum SettingsTab {
 
 impl SettingsTab {
     pub const ALL: [Self; 4] = [Self::Appearance, Self::Audio, Self::Equalizer, Self::System];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Appearance => "Giao diện",
-            Self::Audio => "Âm thanh",
-            Self::Equalizer => "Equalizer",
-            Self::System => "Hệ thống",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -207,15 +203,6 @@ pub enum SearchTab {
 
 impl SearchTab {
     pub const ALL: [Self; 4] = [Self::All, Self::Tracks, Self::Playlists, Self::Artists];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "Tất cả",
-            Self::Tracks => "Bài hát",
-            Self::Playlists => "Playlist & Album",
-            Self::Artists => "Nghệ sĩ",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -263,6 +250,104 @@ impl<T> Default for PagedListState<T> {
             loading: false,
             loading_more: false,
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FeedState {
+    pub items: Vec<FeedItem>,
+    pub next_href: Option<String>,
+    pub show_reposts: bool,
+    pub loaded: bool,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub error_msg: Option<String>,
+    pub request_gen: u64,
+}
+
+impl Default for FeedState {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            next_href: None,
+            show_reposts: true,
+            loaded: false,
+            loading: false,
+            loading_more: false,
+            error_msg: None,
+            request_gen: 0,
+        }
+    }
+}
+
+impl FeedState {
+    pub fn visible_items(&self) -> Vec<&FeedItem> {
+        self.items
+            .iter()
+            .filter(|item| self.show_reposts || !item.is_repost)
+            .collect()
+    }
+
+    pub fn is_loading_any(&self) -> bool {
+        self.loading || self.loading_more
+    }
+
+    pub fn reset(&mut self) {
+        self.items.clear();
+        self.next_href = None;
+        self.loaded = false;
+        self.loading = false;
+        self.loading_more = false;
+        self.error_msg = None;
+        self.request_gen = self.request_gen.wrapping_add(1);
+    }
+}
+
+#[derive(Default)]
+pub struct AccountUiState {
+    pub profile: Option<AccountProfile>,
+    pub is_signing_in: bool,
+    pub is_loading_profile: bool,
+    pub is_syncing: bool,
+    pub popover_open: bool,
+    pub manual_token_open: bool,
+    pub manual_token_input: String,
+    pub status_error: Option<String>,
+    pub likes_next_href: Option<String>,
+    pub likes_loading: bool,
+    pub likes_loading_more: bool,
+    pub playlists: PagedListState<PlaylistSummary>,
+    pub followings: PagedListState<ArtistSummary>,
+}
+
+impl AccountUiState {
+    pub fn is_signed_in(&self) -> bool {
+        self.profile.is_some()
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.is_loading_profile
+            || self.is_syncing
+            || self.likes_loading
+            || self.likes_loading_more
+            || self.playlists.loading
+            || self.playlists.loading_more
+            || self.followings.loading
+            || self.followings.loading_more
+    }
+
+    pub fn clear_session(&mut self) {
+        self.profile = None;
+        self.is_signing_in = false;
+        self.is_loading_profile = false;
+        self.is_syncing = false;
+        self.manual_token_input.clear();
+        self.status_error = None;
+        self.likes_next_href = None;
+        self.likes_loading = false;
+        self.likes_loading_more = false;
+        self.playlists = PagedListState::default();
+        self.followings = PagedListState::default();
     }
 }
 
@@ -639,10 +724,27 @@ pub struct ToastState {
 }
 
 impl ToastState {
-    pub fn show_download(&mut self, track_id: u64, title: &str, progress: f32, now: Instant) {
+    pub fn show_download_lang(
+        &mut self,
+        lang: bong::config::AppLanguage,
+        track_id: u64,
+        title: &str,
+        progress: f32,
+        now: Instant,
+    ) {
         let p = progress.clamp(0.0, 1.0);
-        self.show(format!("Đang tải {}% · {title}", (p * 100.0).round() as u32), None, now);
+        let prefix = crate::ui::i18n::tr(lang, "Đang tải", "Downloading");
+        self.show(
+            format!("{prefix} {}% · {title}", (p * 100.0).round() as u32),
+            None,
+            now,
+        );
         self.download = Some((track_id, p));
+    }
+
+    #[cfg(test)]
+    pub fn show_download(&mut self, track_id: u64, title: &str, progress: f32, now: Instant) {
+        self.show_download_lang(bong::config::AppLanguage::Vi, track_id, title, progress, now);
     }
 
     pub fn show(
@@ -726,6 +828,16 @@ pub struct ViewsActions {
     pub download_playlist_tracks: Option<(String, Vec<Track>)>,
     pub open_downloads_dir: bool,
     pub clear_all_downloads: bool,
+    pub start_signin_webview: bool,
+    pub submit_manual_token: Option<String>,
+    pub sign_out: bool,
+    pub sync_account: bool,
+    pub open_my_profile: bool,
+    pub toggle_feed_reposts: bool,
+    pub load_more_feed: bool,
+    pub load_more_my_likes: bool,
+    pub load_more_my_playlists: bool,
+    pub load_more_my_followings: bool,
 }
 
 /// Formats a millisecond duration as `MM:SS` (`< 1h`) or `H:MM:SS` (`>= 1h`).

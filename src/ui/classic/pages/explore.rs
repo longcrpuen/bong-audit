@@ -15,6 +15,7 @@ use crate::ui::classic::widgets::{
     render_skeleton_track_rows, render_square_track_card, render_track_rows_slice_draggable,
     shelf_is_overflowing, show_vertical_scroll, square_card_size,
 };
+use crate::ui::i18n;
 use crate::ui::row_drag::{self, RowDrag};
 use crate::ui::state::{ExploreState, NavDestination, ViewsActions};
 
@@ -74,7 +75,7 @@ pub fn render_explore_view_with_drag(
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.spacing_mut().item_spacing.y = 6.0;
                     ui.label(
-                        RichText::new("Khám phá")
+                        RichText::new(theme.tr("Khám phá", "Explore"))
                             .font(theme.display(24.0))
                             .color(theme.on_surface),
                     );
@@ -83,7 +84,7 @@ pub fn render_explore_view_with_drag(
                         let selected = explore_state.kind == kind;
                         let (fill, _, fg) = theme.chip(selected);
                         let btn = egui::Button::new(
-                            RichText::new(kind.label())
+                            RichText::new(i18n::chart_kind_label(theme.lang, kind))
                                 .font(theme.ui_font(12.5))
                                 .color(fg),
                         )
@@ -103,8 +104,10 @@ pub fn render_explore_view_with_drag(
                 });
                 ui.add_space(8.0);
 
-                let genre_items: Vec<(&'static str, &'static str)> =
-                    EXPLORE_GENRES.iter().map(|g| (g.id, g.label)).collect();
+                let genre_items: Vec<(&'static str, &'static str)> = EXPLORE_GENRES
+                    .iter()
+                    .map(|g| (g.id, i18n::explore_genre_label(theme.lang, g)))
+                    .collect();
                 if let Some(picked_genre) = render_filter_chips(
                     ui,
                     theme,
@@ -126,7 +129,11 @@ pub fn render_explore_view_with_drag(
                 ui.add_space(14.0);
 
                 let highlight_shelf_id = "explore_highlight_cards_shelf";
-                let section_title = format!("{} — {}", explore_state.kind.label(), selected_genre.label);
+                let section_title = format!(
+                    "{} — {}",
+                    i18n::chart_kind_label(theme.lang, explore_state.kind),
+                    i18n::explore_genre_label(theme.lang, selected_genre)
+                );
                 render_shelf_header(
                     ui,
                     theme,
@@ -149,7 +156,11 @@ pub fn render_explore_view_with_drag(
                     ui.add_space(18.0);
                     render_skeleton_track_rows(ui, theme, 6);
                 } else if tracks.is_empty() {
-                    empty_box(ui, theme, "Chưa có bài hát nào để hiển thị.");
+                    empty_box(
+                        ui,
+                        theme,
+                        theme.tr("Chưa có bài hát nào để hiển thị.", "No tracks to display."),
+                    );
                 } else {
                     let highlights = &tracks[..tracks.len().min(10)];
                     let hl_list_id = Id::new((
@@ -157,19 +168,19 @@ pub fn render_explore_view_with_drag(
                         explore_state.kind.as_api_str(),
                         selected_genre.id,
                     ));
+                    let shelf_since = arrive::group(
+                        ui,
+                        (
+                            "explore_highlights",
+                            explore_state.kind.as_api_str(),
+                            selected_genre.id,
+                        ),
+                    );
                     SmoothShelf::new(highlight_shelf_id, theme)
                         .card_stride(card_sz.x + SQUARE_CARD_GAP)
                         .reset(reset_scroll)
                         .drag_scroll(!queue_drawer_open)
                         .show(ui, |ui| {
-                            let shelf_since = arrive::group(
-                                ui,
-                                (
-                                    "explore_highlights",
-                                    explore_state.kind.as_api_str(),
-                                    selected_genre.id,
-                                ),
-                            );
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = SQUARE_CARD_GAP;
                                 for (idx, track) in highlights.iter().enumerate() {
@@ -229,21 +240,25 @@ pub fn render_explore_view_with_drag(
                     ui.add_space(18.0);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Danh sách bài hát")
+                            RichText::new(theme.tr("Danh sách bài hát", "Tracks"))
                                 .font(theme.display(18.0))
                                 .color(theme.on_surface),
                         );
                         ui.label(
-                            RichText::new(format!("({} bài hát)", tracks.len()))
-                                .font(theme.body_font(12.5))
-                                .color(theme.on_surface_variant),
+                            RichText::new(format!(
+                                "({} {})",
+                                tracks.len(),
+                                theme.tr("bài hát", "tracks")
+                            ))
+                            .font(theme.body_font(12.5))
+                            .color(theme.on_surface_variant),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let (cta_fill, cta_hover, cta_fg) = theme.primary_cta();
                             if icons::pill_icon_button(
                                 ui,
                                 theme,
-                                "Phát tất cả",
+                                theme.tr("Phát tất cả", "Play all"),
                                 13.0,
                                 cta_fill,
                                 cta_hover,

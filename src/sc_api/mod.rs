@@ -12,11 +12,13 @@ use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+use crate::auth::SecretToken;
 use crate::db::{Db, DbError};
 use crate::models::{
-    ArtistProfile, ArtistSummary, ChartKind, ExploreGenre, HlsSegment, MixedSelection, PagedResult,
-    PlaylistRawLoad, PlaylistSummary, ResolvedResource, StreamInfo, StreamProtocol, Track,
-    Transcoding, UnifiedSearchResults, normalize_soundcloud_artwork_opt, stable_urn_id,
+    AccountProfile, ArtistProfile, ArtistSummary, ChartKind, ExploreGenre, FeedEntryKind, FeedItem,
+    HlsSegment, MixedSelection, PagedResult, PlaylistRawLoad, PlaylistSummary, ResolvedResource,
+    StreamInfo, StreamProtocol, Track, Transcoding, UnifiedSearchResults,
+    normalize_soundcloud_artwork_opt, stable_urn_id,
 };
 
 pub const CLIENT_ID_TTL_SECS: i64 = 86_400;
@@ -694,9 +696,13 @@ pub enum ScError {
     InvalidUrl,
     #[error("SoundCloud API returned status {0}: {1}")]
     ApiStatus(u16, String),
+    #[error("SoundCloud OAuth session expired or unauthorized")]
+    Unauthorized,
     #[error("Database error: {0}")]
     Db(#[from] DbError),
 }
+
+pub type ScApiError = ScError;
 
 #[derive(Clone)]
 pub struct ScClient {
@@ -704,6 +710,7 @@ pub struct ScClient {
     db: Db,
     api_base: String,
     client_id: Arc<RwLock<Option<String>>>,
+    oauth_token: Arc<std::sync::RwLock<Option<SecretToken>>>,
     refresh_lock: Arc<Mutex<()>>,
     discovered_system_urns: Arc<RwLock<Option<Vec<String>>>>,
     #[cfg(test)]
@@ -731,9 +738,26 @@ impl ScClient {
 
     fn new_with_base(db: Db, api_base: String) -> Result<Self, ScError> {
         let base_parsed = reqwest::Url::parse(&api_base).ok();
+        let oauth_token: Arc<std::sync::RwLock<Option<SecretToken>>> =
+            Arc::new(std::sync::RwLock::new(None));
+        let oauth_for_redirect = Arc::clone(&oauth_token);
         let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 10 {
                 return attempt.error("too many redirects");
+            }
+            // Reject cross-host redirects whenever an authenticated request carried `Authorization`.
+            let has_oauth = oauth_for_redirect
+                .read()
+                .map(|g| g.is_some())
+                .unwrap_or(false);
+            if has_oauth
+                && attempt
+                    .previous()
+                    .iter()
+                    .any(|u| is_allowed_oauth_url(u, base_parsed.as_ref()))
+                && !is_allowed_oauth_url(attempt.url(), base_parsed.as_ref())
+            {
+                return attempt.error("blocked cross-host redirect with Authorization header");
             }
             let carries_client_id = attempt
                 .previous()
@@ -772,11 +796,35 @@ impl ScClient {
             db,
             api_base,
             client_id: Arc::new(RwLock::new(None)),
+            oauth_token,
             refresh_lock: Arc::new(Mutex::new(())),
             discovered_system_urns: Arc::new(RwLock::new(None)),
             #[cfg(test)]
             test_refresh_client_id: None,
         })
+    }
+
+    pub fn set_oauth_token(&self, token: SecretToken) {
+        if let Ok(mut guard) = self.oauth_token.write() {
+            *guard = Some(token);
+        }
+    }
+
+    pub fn clear_oauth_token(&self) {
+        if let Ok(mut guard) = self.oauth_token.write() {
+            *guard = None;
+        }
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.oauth_token
+            .read()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    fn current_oauth_token(&self) -> Option<SecretToken> {
+        self.oauth_token.read().ok().and_then(|g| g.clone())
     }
 
     pub fn http_client(&self) -> &reqwest::Client {
@@ -903,24 +951,49 @@ impl ScClient {
         self.discover_and_cache_client_id(cancel).await
     }
 
+    async fn send_request(
+        &self,
+        method: reqwest::Method,
+        url: reqwest::Url,
+        cancel: &CancellationToken,
+    ) -> Result<(reqwest::Response, bool), ScError> {
+        if cancel.is_cancelled() {
+            return Err(ScError::Cancelled);
+        }
+        let api_base = reqwest::Url::parse(&self.api_base).ok();
+        let mut req = self.http.request(method, url.clone());
+        let sent_oauth = if is_allowed_oauth_url(&url, api_base.as_ref()) {
+            if let Some(tok) = self.current_oauth_token() {
+                req = req.header(
+                    reqwest::header::AUTHORIZATION,
+                    format!("OAuth {}", tok.as_str()),
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(ScError::Cancelled),
+            res = tokio::time::timeout(API_REQUEST_TIMEOUT, req.send()) => {
+                match res {
+                    Ok(inner) => Ok((inner?, sent_oauth)),
+                    Err(_) => Err(ScError::Timeout),
+                }
+            }
+        }
+    }
+
     async fn send_get(
         &self,
         url: reqwest::Url,
         cancel: &CancellationToken,
     ) -> Result<reqwest::Response, ScError> {
-        if cancel.is_cancelled() {
-            return Err(ScError::Cancelled);
-        }
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(ScError::Cancelled),
-            res = tokio::time::timeout(API_REQUEST_TIMEOUT, self.http.get(url).send()) => {
-                match res {
-                    Ok(inner) => Ok(inner?),
-                    Err(_) => Err(ScError::Timeout),
-                }
-            }
-        }
+        let (resp, _) = self.send_request(reqwest::Method::GET, url, cancel).await?;
+        Ok(resp)
     }
 
     async fn fetch_api_bytes(
@@ -931,7 +1004,11 @@ impl ScClient {
     ) -> Result<Vec<u8>, ScError> {
         let client_id = self.get_client_id(cancel).await?;
         let url = build_url_preserving_client_id(base_url, params, &client_id)?;
-        let resp = self.send_get(url, cancel).await?;
+        let (resp, sent_oauth) = self.send_request(reqwest::Method::GET, url, cancel).await?;
+
+        if sent_oauth && resp.status() == StatusCode::UNAUTHORIZED {
+            return Err(ScError::Unauthorized);
+        }
 
         let resp = if matches!(
             resp.status(),
@@ -952,6 +1029,30 @@ impl ScClient {
         }
 
         Ok(bytes)
+    }
+
+    async fn send_api_mutation(
+        &self,
+        method: reqwest::Method,
+        base_url: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), ScError> {
+        if !self.is_authenticated() {
+            return Err(ScError::Unauthorized);
+        }
+        let client_id = self.get_client_id(cancel).await?;
+        let url = build_url_preserving_client_id(base_url, &[], &client_id)?;
+        let (resp, _) = self.send_request(method, url, cancel).await?;
+        let status = resp.status();
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(ScError::Unauthorized);
+        }
+        let bytes = read_bytes(resp, cancel).await?;
+        if !status.is_success() {
+            let msg = String::from_utf8_lossy(&bytes).into_owned();
+            return Err(ScError::ApiStatus(status.as_u16(), msg));
+        }
+        Ok(())
     }
 
     async fn request_json_with_refresh<T: serde::de::DeserializeOwned>(
@@ -1313,6 +1414,7 @@ impl ScClient {
                 }
             }
             Err(ScError::Cancelled) => return Err(ScError::Cancelled),
+            Err(ScError::Unauthorized) => return Err(ScError::Unauthorized),
             Err(ScError::ApiStatus(404, _)) => {
                 debug!("mixed-selections returned 404, falling back to playlist search");
             }
@@ -1740,6 +1842,153 @@ impl ScClient {
         }
     }
 
+    /// Fetches the authenticated user's SoundCloud `/me` profile.
+    pub async fn fetch_me(&self, cancel: &CancellationToken) -> Result<AccountProfile, ScError> {
+        if !self.is_authenticated() {
+            return Err(ScError::Unauthorized);
+        }
+        let endpoint = format!("{}/me", self.api_base);
+        let user: ApiUser = self.request_json_with_refresh(&endpoint, &[], cancel).await?;
+        user.into_account_profile()
+            .ok_or_else(|| ScError::ApiStatus(422, "Account profile missing identity".into()))
+    }
+
+    /// Fetches the authenticated user's SoundCloud `/stream` feed (`track`, `track-repost`,
+    /// `playlist`, `playlist-repost`), or continues pagination via `next_href`.
+    pub async fn fetch_stream(
+        &self,
+        next_href: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<PagedResult<FeedItem>, ScError> {
+        if !self.is_authenticated() {
+            return Err(ScError::Unauthorized);
+        }
+        let bytes = match next_href {
+            Some(href) => {
+                self.validate_next_href(href)?;
+                self.fetch_api_bytes(href, &[], cancel).await?
+            }
+            None => {
+                let endpoint = format!("{}/stream", self.api_base);
+                self.fetch_api_bytes(
+                    &endpoint,
+                    &[("limit", "25"), ("linked_partitioning", "1")],
+                    cancel,
+                )
+                .await?
+            }
+        };
+        parse_stream_page_bytes(&bytes)
+    }
+
+    /// Fetches tracks liked by `user_id` (`/users/{user_id}/track_likes`).
+    pub async fn fetch_my_likes(
+        &self,
+        user_id: u64,
+        next_href: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<PagedResult<Track>, ScError> {
+        if !self.is_authenticated() {
+            return Err(ScError::Unauthorized);
+        }
+        let bytes = match next_href {
+            Some(href) => {
+                self.validate_next_href(href)?;
+                self.fetch_api_bytes(href, &[], cancel).await?
+            }
+            None => {
+                let endpoint = format!("{}/users/{user_id}/track_likes", self.api_base);
+                self.fetch_api_bytes(
+                    &endpoint,
+                    &[("limit", "50"), ("linked_partitioning", "1")],
+                    cancel,
+                )
+                .await?
+            }
+        };
+        Track::parse_page_bytes(&bytes)
+    }
+
+    /// Likes `track_id` on SoundCloud for the authenticated user (`PUT /users/{user_id}/track_likes/{track_id}`).
+    pub async fn like_track(
+        &self,
+        user_id: u64,
+        track_id: u64,
+        cancel: &CancellationToken,
+    ) -> Result<(), ScError> {
+        let endpoint = format!("{}/users/{user_id}/track_likes/{track_id}", self.api_base);
+        self.send_api_mutation(reqwest::Method::PUT, &endpoint, cancel)
+            .await
+    }
+
+    /// Unlikes `track_id` on SoundCloud for the authenticated user (`DELETE /users/{user_id}/track_likes/{track_id}`).
+    pub async fn unlike_track(
+        &self,
+        user_id: u64,
+        track_id: u64,
+        cancel: &CancellationToken,
+    ) -> Result<(), ScError> {
+        let endpoint = format!("{}/users/{user_id}/track_likes/{track_id}", self.api_base);
+        self.send_api_mutation(reqwest::Method::DELETE, &endpoint, cancel)
+            .await
+    }
+
+    /// Fetches playlists owned/created by `user_id` (`/users/{user_id}/playlists`).
+    pub async fn fetch_my_playlists(
+        &self,
+        user_id: u64,
+        next_href: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<PagedResult<PlaylistSummary>, ScError> {
+        if !self.is_authenticated() {
+            return Err(ScError::Unauthorized);
+        }
+        let bytes = match next_href {
+            Some(href) => {
+                self.validate_next_href(href)?;
+                self.fetch_api_bytes(href, &[], cancel).await?
+            }
+            None => {
+                let endpoint = format!("{}/users/{user_id}/playlists", self.api_base);
+                self.fetch_api_bytes(
+                    &endpoint,
+                    &[("limit", "25"), ("linked_partitioning", "1")],
+                    cancel,
+                )
+                .await?
+            }
+        };
+        PlaylistSummary::parse_page_bytes(&bytes)
+    }
+
+    /// Fetches artists followed by `user_id` (`/users/{user_id}/followings`).
+    pub async fn fetch_my_followings(
+        &self,
+        user_id: u64,
+        next_href: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<PagedResult<ArtistSummary>, ScError> {
+        if !self.is_authenticated() {
+            return Err(ScError::Unauthorized);
+        }
+        let bytes = match next_href {
+            Some(href) => {
+                self.validate_next_href(href)?;
+                self.fetch_api_bytes(href, &[], cancel).await?
+            }
+            None => {
+                let endpoint = format!("{}/users/{user_id}/followings", self.api_base);
+                self.fetch_api_bytes(
+                    &endpoint,
+                    &[("limit", "30"), ("linked_partitioning", "1")],
+                    cancel,
+                )
+                .await?
+            }
+        };
+        ArtistSummary::parse_page_bytes(&bytes)
+    }
+
     pub async fn fetch_user_tracks(
         &self,
         user_id: u64,
@@ -1992,6 +2241,7 @@ impl ScClient {
         };
 
         let status = resp.status();
+        // Free signed-in accounts still get 401/403 on Go+ `hq` transcodings; fall back to next candidate.
         if matches!(
             status,
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
@@ -2250,6 +2500,33 @@ fn build_url_with_client_id(
     build_url_preserving_client_id(base_url, params, client_id)
 }
 
+/// Strict OAuth host check: attaches `Authorization: OAuth` ONLY to `https://api-v2.soundcloud.com`
+/// (and exact `api_base` under `#[cfg(test)]`), never to CDN or third-party hosts.
+fn is_allowed_oauth_url(parsed: &reqwest::Url, api_base: Option<&reqwest::Url>) -> bool {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    #[cfg(test)]
+    if let Some(base) = api_base {
+        if let Some(base_host) = base.host_str() {
+            if parsed.scheme() == base.scheme()
+                && host.eq_ignore_ascii_case(base_host)
+                && parsed.port_or_known_default() == base.port_or_known_default()
+            {
+                return true;
+            }
+        }
+    }
+    #[cfg(not(test))]
+    let _ = api_base;
+    parsed.scheme() == "https"
+        && matches!(parsed.port(), None | Some(443))
+        && host.eq_ignore_ascii_case("api-v2.soundcloud.com")
+}
+
 fn is_allowed_sc_api_url(parsed: &reqwest::Url, api_base: Option<&reqwest::Url>) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
@@ -2451,6 +2728,83 @@ struct ApiTrackCollection {
     collection: Vec<ApiTrack>,
     #[serde(default)]
     next_href: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiStreamCollection {
+    #[serde(default)]
+    collection: Vec<ApiStreamEntry>,
+    #[serde(default)]
+    next_href: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiStreamEntry {
+    #[serde(default, rename = "type")]
+    entry_type: String,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    user: Option<ApiUser>,
+    #[serde(default)]
+    track: Option<ApiTrack>,
+    #[serde(default)]
+    playlist: Option<Box<ApiPlaylist>>,
+}
+
+fn parse_stream_page_bytes(bytes: &[u8]) -> Result<PagedResult<FeedItem>, ScError> {
+    let resp: ApiStreamCollection = serde_json::from_slice(bytes)?;
+    let mut seen = HashSet::with_capacity(resp.collection.len());
+    let mut items = Vec::with_capacity(resp.collection.len());
+    for entry in resp.collection {
+        let kind_str = entry.entry_type.trim().to_ascii_lowercase();
+        let is_repost = kind_str.ends_with("-repost");
+        let reposted_by = if is_repost {
+            entry
+                .user
+                .as_ref()
+                .and_then(|u| u.username.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        let created_at = entry
+            .created_at
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+
+        let item_kind = match kind_str.as_str() {
+            "track" | "track-repost" => entry
+                .track
+                .and_then(ApiTrack::into_playable_track)
+                .map(FeedEntryKind::Track),
+            "playlist" | "playlist-repost" => entry
+                .playlist
+                .and_then(|p| p.into_playlist_summary())
+                .map(FeedEntryKind::Playlist),
+            _ => continue,
+        };
+        let Some(kind) = item_kind else {
+            continue;
+        };
+        let item = FeedItem {
+            kind,
+            is_repost,
+            reposted_by,
+            created_at,
+        };
+        if seen.insert(item.stable_key()) {
+            items.push(item);
+        }
+    }
+    Ok(PagedResult {
+        items,
+        next_href: normalize_next_href(resp.next_href),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -2749,13 +3103,21 @@ struct ApiUser {
     #[serde(default)]
     username: Option<String>,
     #[serde(default)]
+    full_name: Option<String>,
+    #[serde(default)]
+    permalink: Option<String>,
+    #[serde(default)]
     avatar_url: Option<String>,
     #[serde(default)]
     permalink_url: Option<String>,
     #[serde(default)]
     followers_count: u64,
     #[serde(default)]
+    followings_count: u64,
+    #[serde(default)]
     track_count: u64,
+    #[serde(default)]
+    playlist_count: u64,
     #[serde(default)]
     description: Option<String>,
 }
@@ -2773,6 +3135,42 @@ impl ApiUser {
             permalink_url: self.permalink_url.unwrap_or_default(),
             followers_count: self.followers_count,
             track_count: self.track_count,
+        })
+    }
+
+    fn into_account_profile(self) -> Option<AccountProfile> {
+        let username = self
+            .username
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let full_name = self
+            .full_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let permalink = self
+            .permalink
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if username.is_empty() && full_name.is_none() && permalink.is_empty() {
+            return None;
+        }
+        Some(AccountProfile {
+            id: self.id,
+            username,
+            full_name,
+            permalink,
+            permalink_url: self.permalink_url.unwrap_or_default(),
+            avatar_url: normalize_soundcloud_artwork_opt(self.avatar_url),
+            followers_count: self.followers_count,
+            followings_count: self.followings_count,
+            track_count: self.track_count,
+            playlist_count: self.playlist_count,
         })
     }
 }
@@ -4737,5 +5135,314 @@ mod tests {
         let parsed = sel.into_mixed_selection().expect("short_title fallback");
         assert_eq!(parsed.title, "Chill Mix");
         assert_eq!(parsed.playlists[0].title, "Lo-Fi");
+    }
+
+    #[test]
+    fn oauth_host_scoping_allows_only_api_v2_and_exact_test_base() {
+        let api_base = reqwest::Url::parse("http://127.0.0.1:45123").unwrap();
+        assert!(is_allowed_oauth_url(
+            &reqwest::Url::parse("https://api-v2.soundcloud.com/me").unwrap(),
+            Some(&api_base),
+        ));
+        assert!(is_allowed_oauth_url(
+            &reqwest::Url::parse("http://127.0.0.1:45123/me").unwrap(),
+            Some(&api_base),
+        ));
+        assert!(!is_allowed_oauth_url(
+            &reqwest::Url::parse("https://cf-media.sndcdn.com/track.mp3").unwrap(),
+            Some(&api_base),
+        ));
+        assert!(!is_allowed_oauth_url(
+            &reqwest::Url::parse("https://soundcloud.com/me").unwrap(),
+            Some(&api_base),
+        ));
+        assert!(!is_allowed_oauth_url(
+            &reqwest::Url::parse("http://api-v2.soundcloud.com/me").unwrap(),
+            Some(&api_base),
+        ));
+        assert!(!is_allowed_oauth_url(
+            &reqwest::Url::parse("http://127.0.0.1:49999/me").unwrap(),
+            Some(&api_base),
+        ));
+        assert!(!is_allowed_oauth_url(
+            &reqwest::Url::parse("https://user:pass@api-v2.soundcloud.com/me").unwrap(),
+            Some(&api_base),
+        ));
+    }
+
+    #[test]
+    fn parses_authenticated_me_stream_likes_playlists_and_followings_fixtures() {
+        let me_json = r#"{
+            "id": 4242,
+            "username": "BongUser",
+            "full_name": "Bông Listener",
+            "permalink": "bong-user",
+            "permalink_url": "https://soundcloud.com/bong-user",
+            "avatar_url": "https://i1.sndcdn.com/avatars-001-large.jpg",
+            "followers_count": 120,
+            "followings_count": 45,
+            "track_count": 3,
+            "playlist_count": 7
+        }"#;
+        let api_me: ApiUser = serde_json::from_str(me_json).expect("me json");
+        let profile = api_me.into_account_profile().expect("profile");
+        assert_eq!(profile.id, 4242);
+        assert_eq!(profile.display_name(), "BongUser");
+        assert_eq!(
+            profile.avatar_url.as_deref(),
+            Some("https://i1.sndcdn.com/avatars-001-t300x300.jpg")
+        );
+        assert_eq!(profile.followings_count, 45);
+        assert_eq!(profile.playlist_count, 7);
+
+        let stream_json = r#"{
+            "collection": [
+                {
+                    "type": "track",
+                    "created_at": "2026-12-15T10:00:00Z",
+                    "track": {
+                        "id": 101,
+                        "title": "New Track",
+                        "user": { "id": 11, "username": "Artist One" },
+                        "duration": 180000,
+                        "artwork_url": "https://i1.sndcdn.com/art-101-large.jpg",
+                        "permalink_url": "https://soundcloud.com/a1/101",
+                        "media": { "transcodings": [{ "url": "https://api-v2.soundcloud.com/media/101", "snipped": false, "quality": "sq", "format": { "protocol": "progressive", "mime_type": "audio/mpeg" } }] }
+                    }
+                },
+                {
+                    "type": "track-repost",
+                    "created_at": "2026-12-15T09:00:00Z",
+                    "user": { "id": 99, "username": "DJ Reposter" },
+                    "track": {
+                        "id": 102,
+                        "title": "Reposted Track",
+                        "user": { "id": 12, "username": "Artist Two" },
+                        "duration": 210000,
+                        "permalink_url": "https://soundcloud.com/a2/102",
+                        "media": { "transcodings": [{ "url": "https://api-v2.soundcloud.com/media/102", "snipped": false, "quality": "sq", "format": { "protocol": "progressive", "mime_type": "audio/mpeg" } }] }
+                    }
+                },
+                {
+                    "type": "playlist",
+                    "created_at": "2026-12-15T08:00:00Z",
+                    "playlist": {
+                        "id": 501,
+                        "title": "Fresh EP",
+                        "is_album": true,
+                        "track_count": 4,
+                        "user": { "id": 13, "username": "Artist Three" },
+                        "tracks": []
+                    }
+                },
+                {
+                    "type": "playlist-repost",
+                    "created_at": "2026-12-15T07:00:00Z",
+                    "user": { "id": 88, "username": "Curator Repost" },
+                    "playlist": {
+                        "id": 502,
+                        "title": "Weekend Mix",
+                        "track_count": 9,
+                        "user": { "id": 14, "username": "Curator" },
+                        "tracks": []
+                    }
+                }
+            ],
+            "next_href": "https://api-v2.soundcloud.com/stream?offset=4"
+        }"#;
+        let stream_page = parse_stream_page_bytes(stream_json.as_bytes()).expect("stream page");
+        assert_eq!(stream_page.items.len(), 4);
+        assert!(!stream_page.items[0].is_repost);
+        assert!(stream_page.items[1].is_repost);
+        assert_eq!(
+            stream_page.items[1].reposted_by.as_deref(),
+            Some("DJ Reposter")
+        );
+        assert!(stream_page.items[2].as_playlist().unwrap().is_album);
+        assert!(stream_page.items[3].is_repost);
+        assert_eq!(
+            stream_page.items[3].reposted_by.as_deref(),
+            Some("Curator Repost")
+        );
+        assert_eq!(
+            stream_page.next_href.as_deref(),
+            Some("https://api-v2.soundcloud.com/stream?offset=4")
+        );
+
+        let likes_json = r#"{
+            "collection": [
+                {
+                    "created_at": "2026-12-14T12:00:00Z",
+                    "track": {
+                        "id": 701,
+                        "title": "Liked Song",
+                        "user": { "id": 21, "username": "Singer" },
+                        "duration": 200000,
+                        "permalink_url": "https://soundcloud.com/singer/701",
+                        "media": { "transcodings": [{ "url": "https://api-v2.soundcloud.com/media/701", "snipped": false, "quality": "sq", "format": { "protocol": "progressive", "mime_type": "audio/mpeg" } }] }
+                    }
+                }
+            ],
+            "next_href": null
+        }"#;
+        let likes_page = Track::parse_page_bytes(likes_json.as_bytes()).expect("likes");
+        assert_eq!(likes_page.items.len(), 1);
+        assert_eq!(likes_page.items[0].id, 701);
+
+        let playlists_json = r#"{
+            "collection": [{ "id": 801, "title": "My Favorites", "track_count": 12, "user": { "id": 4242, "username": "BongUser" }, "tracks": [] }],
+            "next_href": null
+        }"#;
+        let playlists_page =
+            PlaylistSummary::parse_page_bytes(playlists_json.as_bytes()).expect("playlists");
+        assert_eq!(playlists_page.items.len(), 1);
+        assert_eq!(playlists_page.items[0].title, "My Favorites");
+
+        let followings_json = r#"{
+            "collection": [{ "id": 901, "username": "Followed DJ", "followers_count": 5000, "track_count": 30 }],
+            "next_href": null
+        }"#;
+        let followings_page =
+            ArtistSummary::parse_page_bytes(followings_json.as_bytes()).expect("followings");
+        assert_eq!(followings_page.items.len(), 1);
+        assert_eq!(followings_page.items[0].username, "Followed DJ");
+    }
+
+    #[tokio::test]
+    async fn oauth_header_scoping_redirect_block_and_401_unauthorized_work() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let external_received_auth = Arc::new(AtomicBool::new(false));
+        let ext_flag = Arc::clone(&external_received_auth);
+        let ext_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ext");
+        let ext_addr = ext_listener.local_addr().expect("ext addr");
+        let ext_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = ext_listener.accept().await else {
+                    break;
+                };
+                let ext_flag = Arc::clone(&ext_flag);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_text = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    if req_text.contains("authorization:") {
+                        ext_flag.store(true, Ordering::SeqCst);
+                    }
+                    let body = "external-ok";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let return_401 = Arc::new(AtomicBool::new(false));
+        let flag_401 = Arc::clone(&return_401);
+        let api_seen_auth = Arc::new(AtomicBool::new(false));
+        let flag_api_auth = Arc::clone(&api_seen_auth);
+
+        let api_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind api");
+        let api_addr = api_listener.local_addr().expect("api addr");
+        let ext_url = format!("http://{ext_addr}/steal");
+        let api_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = api_listener.accept().await else {
+                    break;
+                };
+                let flag_401 = Arc::clone(&flag_401);
+                let flag_api_auth = Arc::clone(&flag_api_auth);
+                let ext_url = ext_url.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_text = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_text.lines().next().unwrap_or("");
+                    let lower = req_text.to_ascii_lowercase();
+                    if lower.contains("authorization: oauth test-secret-token-123") {
+                        flag_api_auth.store(true, Ordering::SeqCst);
+                    }
+
+                    let resp = if first_line.starts_with("GET /redirect-evil") {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {ext_url}\r\nContent-Length: 0\r\n\r\n"
+                        )
+                    } else if flag_401.load(Ordering::SeqCst) {
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\n{}".to_string()
+                    } else if first_line.starts_with("GET /me") {
+                        let body = r#"{"id":77,"username":"OAuthUser","permalink":"oauth-user","permalink_url":"https://soundcloud.com/oauth-user","followers_count":5,"followings_count":2,"track_count":1,"playlist_count":0}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if first_line.starts_with("GET /transcode/1") {
+                        let body = format!(r#"{{"url":"{ext_url}"}}"#);
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let db = Db::open_in_memory().expect("db");
+        db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+            .expect("seed client_id");
+        let sc = ScClient::new_with_api_base(db, format!("http://{api_addr}")).expect("sc");
+        let cancel = CancellationToken::new();
+
+        sc.set_oauth_token(SecretToken::new("test-secret-token-123").unwrap());
+        let me = sc.fetch_me(&cancel).await.expect("fetch_me");
+        assert_eq!(me.id, 77);
+        assert!(api_seen_auth.load(Ordering::SeqCst));
+
+        // Resolving transcoding sends Authorization to api_base, NOT to returned external/CDN URL.
+        let t = Transcoding {
+            url: format!("http://{api_addr}/transcode/1"),
+            protocol: StreamProtocol::Progressive,
+            mime_type: "audio/mpeg".into(),
+            quality: "sq".into(),
+            preset: Some("mp3_0_0".into()),
+            snipped: false,
+        };
+        let resolved = sc
+            .resolve_transcoding_stream_url(&t, &cancel)
+            .await
+            .expect("resolve")
+            .expect("stream info");
+        let _ = sc
+            .send_get(reqwest::Url::parse(&resolved.url).unwrap(), &cancel)
+            .await
+            .expect("fetch cdn url");
+        assert!(
+            !external_received_auth.load(Ordering::SeqCst),
+            "Authorization header leaked to external/CDN URL"
+        );
+
+        // Cross-host redirect from api_base to external host MUST be blocked.
+        let redir_res = sc
+            .fetch_stream(Some(&format!("http://{api_addr}/redirect-evil")), &cancel)
+            .await;
+        assert!(redir_res.is_err());
+        assert!(
+            !external_received_auth.load(Ordering::SeqCst),
+            "Authorization header leaked across cross-host redirect"
+        );
+
+        // 401 on authenticated API endpoint maps cleanly to ScError::Unauthorized.
+        return_401.store(true, Ordering::SeqCst);
+        let unauth_res = sc.fetch_me(&cancel).await;
+        assert!(matches!(unauth_res, Err(ScError::Unauthorized)));
+
+        api_srv.abort();
+        ext_srv.abort();
     }
 }

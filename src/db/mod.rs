@@ -324,6 +324,52 @@ impl Db {
         rows.into_iter().map(TrackRow::into_track).collect()
     }
 
+    /// Merges remote SoundCloud liked tracks into `liked_tracks` in a single transaction,
+    /// preserving local likes and returning the merged list ordered by recency.
+    pub fn merge_remote_liked_tracks(&self, remote_tracks: &[Track]) -> Result<Vec<Track>, DbError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let base_ts = now_unix_secs();
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO liked_tracks (
+                     track_id, title, artist, duration_ms, artwork_url,
+                     permalink_url, transcodings_json, liked_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(track_id) DO UPDATE SET
+                     title = excluded.title,
+                     artist = excluded.artist,
+                     duration_ms = excluded.duration_ms,
+                     artwork_url = COALESCE(excluded.artwork_url, liked_tracks.artwork_url),
+                     permalink_url = CASE
+                         WHEN excluded.permalink_url != '' THEN excluded.permalink_url
+                         ELSE liked_tracks.permalink_url
+                     END,
+                     transcodings_json = CASE
+                         WHEN excluded.transcodings_json != '[]' THEN excluded.transcodings_json
+                         ELSE liked_tracks.transcodings_json
+                     END",
+            )?;
+            for (idx, track) in remote_tracks.iter().enumerate() {
+                let transcodings_json = serde_json::to_string(&track.transcodings)?;
+                let liked_at = base_ts.saturating_sub(idx as i64);
+                stmt.execute(params![
+                    track.id as i64,
+                    track.title,
+                    track.artist,
+                    track.duration_ms as i64,
+                    track.artwork_url,
+                    track.permalink_url,
+                    transcodings_json,
+                    liked_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        drop(conn);
+        self.list_liked_tracks()
+    }
+
     pub fn create_playlist(&self, name: &str) -> Result<i64, DbError> {
         let conn = self.lock()?;
         conn.execute(
@@ -1412,5 +1458,53 @@ mod tests {
         assert_eq!(db.clear_all_downloads().unwrap(), 1);
         assert_eq!(db.total_downloads_bytes().unwrap(), 0);
         assert!(db.list_downloads().unwrap().is_empty());
+    }
+
+    #[test]
+    fn merge_remote_liked_tracks_preserves_local_likes_and_updates_metadata() {
+        let db = Db::open_in_memory().unwrap();
+        let local_only = Track {
+            id: 10,
+            title: "Local Track".to_string(),
+            artist: "Local Artist".to_string(),
+            duration_ms: 120_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: "https://soundcloud.com/local/10".to_string(),
+            transcodings: vec![],
+        };
+        assert!(db.toggle_like(&local_only).unwrap());
+
+        let remote_1 = Track {
+            id: 20,
+            title: "Remote One".to_string(),
+            artist: "Artist R1".to_string(),
+            duration_ms: 180_000,
+            artwork_url: Some("https://i1.sndcdn.com/r1-t300x300.jpg".to_string()),
+            waveform_url: None,
+            permalink_url: "https://soundcloud.com/r1/20".to_string(),
+            transcodings: vec![],
+        };
+        let remote_local_updated = Track {
+            id: 10,
+            title: "Local Track (HQ)".to_string(),
+            artist: "Local Artist".to_string(),
+            duration_ms: 125_000,
+            artwork_url: Some("https://i1.sndcdn.com/l1-t300x300.jpg".to_string()),
+            waveform_url: None,
+            permalink_url: "https://soundcloud.com/local/10".to_string(),
+            transcodings: vec![],
+        };
+
+        let merged = db
+            .merge_remote_liked_tracks(&[remote_1, remote_local_updated])
+            .unwrap();
+        assert_eq!(merged.len(), 2);
+        let ids: Vec<u64> = merged.iter().map(|t| t.id).collect();
+        assert!(ids.contains(&10));
+        assert!(ids.contains(&20));
+        let updated_10 = merged.iter().find(|t| t.id == 10).unwrap();
+        assert_eq!(updated_10.title, "Local Track (HQ)");
+        assert!(updated_10.artwork_url.is_some());
     }
 }

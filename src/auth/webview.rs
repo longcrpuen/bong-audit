@@ -1,0 +1,656 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+
+use super::SignInResult;
+
+static SIGNIN_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct SignInActiveGuard;
+
+impl Drop for SignInActiveGuard {
+    fn drop(&mut self) {
+        SIGNIN_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Spawns an ephemeral Win32 + WebView2 popup window for `https://soundcloud.com/signin`.
+/// The WebView2 controller, environment, and popup window are immediately closed and destroyed
+/// as soon as `oauth_token` is captured or the user closes the window.
+pub fn spawn_soundcloud_signin(
+    user_data_dir: PathBuf,
+    wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> mpsc::Receiver<SignInResult> {
+    let (tx, rx) = mpsc::channel();
+    if SIGNIN_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        let _ = tx.send(SignInResult::Failed(
+            "Cửa sổ đăng nhập SoundCloud đang mở".to_string(),
+        ));
+        if let Some(cb) = wakeup {
+            cb();
+        }
+        return rx;
+    }
+
+    #[cfg(windows)]
+    {
+        let tx_thread = tx.clone();
+        let wakeup_thread = wakeup.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("bong-webview2-auth".to_string())
+            .spawn(move || {
+                let _guard = SignInActiveGuard;
+                let result = win::run_signin_window(&user_data_dir);
+                let _ = tx_thread.send(result);
+                if let Some(cb) = wakeup_thread {
+                    cb();
+                }
+            })
+        {
+            SIGNIN_ACTIVE.store(false, Ordering::SeqCst);
+            let _ = tx.send(SignInResult::Failed(format!(
+                "Không thể khởi tạo luồng đăng nhập: {err}"
+            )));
+            if let Some(cb) = wakeup {
+                cb();
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = user_data_dir;
+        let _guard = SignInActiveGuard;
+        let _ = tx.send(SignInResult::Unavailable(
+            "Đăng nhập WebView2 chỉ hỗ trợ trên Windows".to_string(),
+        ));
+        if let Some(cb) = wakeup {
+            cb();
+        }
+    }
+
+    rx
+}
+
+/// Computes DPI-scaled, work-area-clamped, centered `(x, y, width, height)` for the WebView2
+/// sign-in popup from logical `1024x760` dimensions.
+pub(crate) fn compute_signin_popup_bounds(
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    dpi_x: u32,
+    dpi_y: u32,
+) -> (i32, i32, i32, i32) {
+    const LOGICAL_W: i64 = 1024;
+    const LOGICAL_H: i64 = 760;
+    let eff_dpi_x = i64::from(dpi_x.clamp(72, 480));
+    let eff_dpi_y = i64::from(dpi_y.clamp(72, 480));
+    let scaled_w = ((LOGICAL_W * eff_dpi_x + 48) / 96) as i32;
+    let scaled_h = ((LOGICAL_H * eff_dpi_y + 48) / 96) as i32;
+    let work_w = (work_right - work_left).max(400);
+    let work_h = (work_bottom - work_top).max(360);
+    let w = scaled_w.min(work_w);
+    let h = scaled_h.min(work_h);
+    let x = work_left + ((work_w - w) / 2).max(0);
+    let y = work_top + ((work_h - h) / 2).max(0);
+    (x, y, w, h)
+}
+
+#[cfg(windows)]
+mod win {
+    use core::ffi::c_void;
+    use std::mem::size_of;
+    use std::path::Path;
+
+    use tracing::warn;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2_2,
+        ICoreWebView2Controller, ICoreWebView2Cookie, ICoreWebView2Environment,
+    };
+    use webview2_com::{
+        CreateCoreWebView2ControllerCompletedHandler,
+        CreateCoreWebView2EnvironmentCompletedHandler, GetCookiesCompletedHandler,
+        NavigationCompletedEventHandler, SourceChangedEventHandler, take_pwstr,
+    };
+    use windows::Win32::Foundation::{
+        ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    };
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, IDC_ARROW,
+        KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+        SPI_GETWORKAREA, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_APP, WM_CLOSE,
+        WM_DESTROY, WM_DPICHANGED, WM_SIZE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+    use windows::core::{Interface, PCWSTR, w};
+
+    use super::compute_signin_popup_bounds;
+    use crate::auth::{SecretToken, SignInResult};
+
+    const SIGNIN_URL: PCWSTR = w!("https://soundcloud.com/signin");
+    const COOKIE_TARGET_URL: PCWSTR = w!("https://soundcloud.com");
+    const WINDOW_CLASS: PCWSTR = w!("BongSoundCloudAuthWindow");
+    const WINDOW_TITLE: PCWSTR = w!("Đăng nhập SoundCloud — Bông");
+    const WM_AUTH_FINISH: u32 = WM_APP + 1;
+    const COOKIE_POLL_TIMER_ID: usize = 1;
+    const COOKIE_POLL_INTERVAL_MS: u32 = 900;
+
+    struct ComInitGuard;
+
+    impl Drop for ComInitGuard {
+        fn drop(&mut self) {
+            // SAFETY: Balanced with `CoInitializeEx` on this STA thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct AuthWindowState {
+        environment: Option<ICoreWebView2Environment>,
+        controller: Option<ICoreWebView2Controller>,
+        webview: Option<ICoreWebView2>,
+        result: Option<SignInResult>,
+        checking_cookies: bool,
+        nav_token: i64,
+        source_token: i64,
+        closed: bool,
+    }
+
+    impl AuthWindowState {
+        fn close_and_release_webview(&mut self) {
+            if let Some(ref wv) = self.webview {
+                if self.nav_token != 0 {
+                    let _ = unsafe {
+                        wv.remove_NavigationCompleted(
+                            windows::Win32::System::WinRT::EventRegistrationToken {
+                                value: self.nav_token,
+                            },
+                        )
+                    };
+                    self.nav_token = 0;
+                }
+                if self.source_token != 0 {
+                    let _ = unsafe {
+                        wv.remove_SourceChanged(
+                            windows::Win32::System::WinRT::EventRegistrationToken {
+                                value: self.source_token,
+                            },
+                        )
+                    };
+                    self.source_token = 0;
+                }
+            }
+            if let Some(ref ctrl) = self.controller {
+                let _ = unsafe { ctrl.Close() };
+            }
+            self.webview = None;
+            self.controller = None;
+            self.environment = None;
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn state_mut<'a>(hwnd: HWND) -> Option<&'a mut AuthWindowState> {
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut AuthWindowState;
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { &mut *ptr })
+        }
+    }
+
+    fn finish_with(hwnd: HWND, result: SignInResult) {
+        if let Some(state) = unsafe { state_mut(hwnd) } {
+            if state.result.is_none() {
+                state.result = Some(result);
+            }
+        }
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_AUTH_FINISH, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn resize_webview_to_client(hwnd: HWND, ctrl: &ICoreWebView2Controller) {
+        let mut rect = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() {
+            let _ = unsafe { ctrl.SetBounds(rect) };
+        }
+    }
+
+    fn trigger_cookie_check(hwnd: HWND) {
+        let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            return;
+        };
+        if state.closed || state.checking_cookies || state.result.is_some() {
+            return;
+        }
+        let Some(ref webview) = state.webview else {
+            return;
+        };
+        let Ok(webview2) = webview.cast::<ICoreWebView2_2>() else {
+            return;
+        };
+        let Ok(cookie_mgr) = (unsafe { webview2.CookieManager() }) else {
+            return;
+        };
+
+        state.checking_cookies = true;
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |res, list| {
+            let mut captured: Option<SecretToken> = None;
+            if res.is_ok() {
+                if let Some(cookies) = list {
+                    let mut count = 0u32;
+                    if unsafe { cookies.Count(&mut count) }.is_ok() {
+                        for idx in 0..count {
+                            let Ok(cookie) = (unsafe { cookies.GetValueAtIndex(idx) }) else {
+                                continue;
+                            };
+                            if let Some(tok) = extract_oauth_cookie(&cookie) {
+                                captured = Some(tok);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(state) = unsafe { state_mut(hwnd) } {
+                state.checking_cookies = false;
+            }
+            if let Some(token) = captured {
+                finish_with(hwnd, SignInResult::Success(token));
+            }
+            Ok(())
+        }));
+
+        if unsafe { cookie_mgr.GetCookies(COOKIE_TARGET_URL, &handler) }.is_err() {
+            if let Some(state) = unsafe { state_mut(hwnd) } {
+                state.checking_cookies = false;
+            }
+        }
+    }
+
+    fn extract_oauth_cookie(cookie: &ICoreWebView2Cookie) -> Option<SecretToken> {
+        let mut raw_name = windows::core::PWSTR::null();
+        unsafe { cookie.Name(&mut raw_name) }.ok()?;
+        let name = take_pwstr(raw_name);
+        if name != "oauth_token" {
+            return None;
+        }
+        let mut raw_val = windows::core::PWSTR::null();
+        unsafe { cookie.Value(&mut raw_val) }.ok()?;
+        let val = take_pwstr(raw_val);
+        SecretToken::new(val)
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_SIZE => {
+                if let Some(state) = unsafe { state_mut(hwnd) } {
+                    if let Some(ref ctrl) = state.controller {
+                        resize_webview_to_client(hwnd, ctrl);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let suggested = lparam.0 as *const RECT;
+                if !suggested.is_null() {
+                    // SAFETY: Windows passes a valid suggested `RECT` pointer in `lparam` for `WM_DPICHANGED`.
+                    let rect = unsafe { *suggested };
+                    let _ = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            None,
+                            rect.left,
+                            rect.top,
+                            rect.right - rect.left,
+                            rect.bottom - rect.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                    };
+                }
+                if let Some(state) = unsafe { state_mut(hwnd) } {
+                    if let Some(ref ctrl) = state.controller {
+                        resize_webview_to_client(hwnd, ctrl);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                if wparam.0 == COOKIE_POLL_TIMER_ID {
+                    trigger_cookie_check(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_AUTH_FINISH => {
+                if let Some(state) = unsafe { state_mut(hwnd) } {
+                    if !state.closed {
+                        state.closed = true;
+                        let _ = unsafe { KillTimer(hwnd, COOKIE_POLL_TIMER_ID) };
+                        state.close_and_release_webview();
+                        let _ = unsafe { DestroyWindow(hwnd) };
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                if let Some(state) = unsafe { state_mut(hwnd) } {
+                    if !state.closed {
+                        state.closed = true;
+                        if state.result.is_none() {
+                            state.result = Some(SignInResult::Cancelled);
+                        }
+                        let _ = unsafe { KillTimer(hwnd, COOKIE_POLL_TIMER_ID) };
+                        state.close_and_release_webview();
+                    }
+                }
+                let _ = unsafe { DestroyWindow(hwnd) };
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                if let Some(state) = unsafe { state_mut(hwnd) } {
+                    let _ = unsafe { KillTimer(hwnd, COOKIE_POLL_TIMER_ID) };
+                    state.close_and_release_webview();
+                }
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    PostQuitMessage(0);
+                }
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    pub fn run_signin_window(user_data_dir: &Path) -> SignInResult {
+        if let Err(err) = std::fs::create_dir_all(user_data_dir) {
+            return SignInResult::Failed(format!(
+                "Không tạo được thư mục dữ liệu WebView2: {err}"
+            ));
+        }
+
+        // SAFETY: Dedicated STA thread initialized once before any COM/WebView2 calls.
+        let co_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if co_hr.is_err() {
+            return SignInResult::Failed(format!("CoInitializeEx failed: {co_hr}"));
+        }
+        let _com_guard = ComInitGuard;
+
+        let hinstance = match unsafe { GetModuleHandleW(None) } {
+            Ok(m) => m.into(),
+            Err(err) => return SignInResult::Failed(format!("GetModuleHandleW failed: {err}")),
+        };
+
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance,
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+            lpszClassName: WINDOW_CLASS,
+            ..Default::default()
+        };
+        let atom = unsafe { RegisterClassW(&wc) };
+        if atom == 0 {
+            let err = windows::core::Error::from_win32();
+            if err.code() != ERROR_CLASS_ALREADY_EXISTS.into() {
+                return SignInResult::Failed(format!("RegisterClassW failed: {err}"));
+            }
+        }
+
+        let mut work_area = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 800,
+        };
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+
+        let mut cursor = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut cursor) };
+        let hmon = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY) };
+        let mut mon_info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !hmon.is_invalid() && unsafe { GetMonitorInfoW(hmon, &mut mon_info) }.as_bool() {
+            work_area = mon_info.rcWork;
+            let mut mx = 96u32;
+            let mut my = 96u32;
+            if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut mx, &mut my) }.is_ok() {
+                dpi_x = mx;
+                dpi_y = my;
+            }
+        } else {
+            let _ = unsafe {
+                SystemParametersInfoW(
+                    SPI_GETWORKAREA,
+                    0,
+                    Some((&raw mut work_area).cast::<c_void>()),
+                    Default::default(),
+                )
+            };
+        }
+
+        let (x, y, popup_w, popup_h) = compute_signin_popup_bounds(
+            work_area.left,
+            work_area.top,
+            work_area.right,
+            work_area.bottom,
+            dpi_x,
+            dpi_y,
+        );
+
+        let hwnd = match unsafe {
+            CreateWindowExW(
+                Default::default(),
+                WINDOW_CLASS,
+                WINDOW_TITLE,
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                x,
+                y,
+                popup_w,
+                popup_h,
+                None,
+                None,
+                hinstance,
+                None,
+            )
+        } {
+            Ok(h) => h,
+            Err(err) => return SignInResult::Failed(format!("CreateWindowExW failed: {err}")),
+        };
+
+        let state_ptr = Box::into_raw(Box::new(AuthWindowState::default()));
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+
+        let user_data_wide = to_wide_null(&user_data_dir.to_string_lossy());
+        let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+            move |hr, env_opt| {
+                if hr.is_err() || env_opt.is_none() {
+                    warn!("WebView2 environment creation failed: {hr:?}");
+                    finish_with(
+                        hwnd,
+                        SignInResult::Unavailable(
+                            "Không tìm thấy Microsoft Edge WebView2 Runtime. Hãy dùng mục 'Nhập oauth_token thủ công'."
+                                .to_string(),
+                        ),
+                    );
+                    return Ok(());
+                }
+                let env = env_opt.expect("checked is_some");
+                if let Some(state) = unsafe { state_mut(hwnd) } {
+                    state.environment = Some(env.clone());
+                }
+
+                let ctrl_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+                    move |ctrl_hr, ctrl_opt| {
+                        if ctrl_hr.is_err() || ctrl_opt.is_none() {
+                            warn!("WebView2 controller creation failed: {ctrl_hr:?}");
+                            finish_with(
+                                hwnd,
+                                SignInResult::Unavailable(
+                                    "Không khởi tạo được WebView2 Controller. Hãy dùng mục 'Nhập oauth_token thủ công'."
+                                        .to_string(),
+                                ),
+                            );
+                            return Ok(());
+                        }
+                        let ctrl = ctrl_opt.expect("checked is_some");
+                        let wv = match unsafe { ctrl.CoreWebView2() } {
+                            Ok(w) => w,
+                            Err(err) => {
+                                finish_with(
+                                    hwnd,
+                                    SignInResult::Failed(format!("CoreWebView2 failed: {err}")),
+                                );
+                                return Ok(());
+                            }
+                        };
+
+                        resize_webview_to_client(hwnd, &ctrl);
+                        let _ = unsafe { ctrl.SetIsVisible(true) };
+
+                        let mut nav_token = windows::Win32::System::WinRT::EventRegistrationToken::default();
+                        let nav_handler =
+                            NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+                                trigger_cookie_check(hwnd);
+                                Ok(())
+                            }));
+                        let _ = unsafe { wv.add_NavigationCompleted(&nav_handler, &mut nav_token) };
+
+                        let mut source_token = windows::Win32::System::WinRT::EventRegistrationToken::default();
+                        let src_handler =
+                            SourceChangedEventHandler::create(Box::new(move |_, _| {
+                                trigger_cookie_check(hwnd);
+                                Ok(())
+                            }));
+                        let _ = unsafe { wv.add_SourceChanged(&src_handler, &mut source_token) };
+
+                        if let Some(state) = unsafe { state_mut(hwnd) } {
+                            state.controller = Some(ctrl);
+                            state.webview = Some(wv.clone());
+                            state.nav_token = nav_token.value;
+                            state.source_token = source_token.value;
+                        }
+
+                        unsafe {
+                            let _ = SetTimer(
+                                hwnd,
+                                COOKIE_POLL_TIMER_ID,
+                                COOKIE_POLL_INTERVAL_MS,
+                                None,
+                            );
+                        }
+                        if let Err(err) = unsafe { wv.Navigate(SIGNIN_URL) } {
+                            finish_with(
+                                hwnd,
+                                SignInResult::Failed(format!("Không mở được trang đăng nhập: {err}")),
+                            );
+                        }
+                        Ok(())
+                    },
+                ));
+
+                if let Err(err) = unsafe { env.CreateCoreWebView2Controller(hwnd, &ctrl_handler) } {
+                    finish_with(
+                        hwnd,
+                        SignInResult::Failed(format!(
+                            "CreateCoreWebView2Controller failed: {err}"
+                        )),
+                    );
+                }
+                Ok(())
+            },
+        ));
+
+        if let Err(err) = unsafe {
+            CreateCoreWebView2EnvironmentWithOptions(
+                PCWSTR::null(),
+                PCWSTR(user_data_wide.as_ptr()),
+                None,
+                &env_handler,
+            )
+        } {
+            warn!("CreateCoreWebView2EnvironmentWithOptions error: {err}");
+            finish_with(
+                hwnd,
+                SignInResult::Unavailable(
+                    "Không tìm thấy Microsoft Edge WebView2 Runtime. Hãy dùng mục 'Nhập oauth_token thủ công'."
+                        .to_string(),
+                ),
+            );
+        }
+
+        let mut msg = MSG::default();
+        loop {
+            let status = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0).0 };
+            if status <= 0 {
+                break;
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        // Reclaim and drop all COM objects BEFORE `_com_guard` runs `CoUninitialize`.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        }
+        let mut owned = unsafe { Box::from_raw(state_ptr) };
+        owned.close_and_release_webview();
+        owned.result.take().unwrap_or(SignInResult::Cancelled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_signin_popup_bounds;
+
+    #[test]
+    fn signin_popup_bounds_are_1024x760_dpi_scaled_centered_and_clamped() {
+        // 100% DPI (96) on 1920x1040 work area -> exact 1024x760 centered.
+        let (x, y, w, h) = compute_signin_popup_bounds(0, 0, 1920, 1040, 96, 96);
+        assert_eq!((w, h), (1024, 760));
+        assert_eq!(x, (1920 - 1024) / 2);
+        assert_eq!(y, (1040 - 760) / 2);
+
+        // 125% DPI (120) on 2560x1400 work area -> 1280x950 centered.
+        let (x2, y2, w2, h2) = compute_signin_popup_bounds(0, 0, 2560, 1400, 120, 120);
+        assert_eq!((w2, h2), (1280, 950));
+        assert_eq!(x2, (2560 - 1280) / 2);
+        assert_eq!(y2, (1400 - 950) / 2);
+
+        // Small screen clamping (1366x728 @ 125% DPI) never overflows work area.
+        let (x3, y3, w3, h3) = compute_signin_popup_bounds(0, 0, 1366, 728, 120, 120);
+        assert_eq!((w3, h3), (1280, 728));
+        assert_eq!(x3, (1366 - 1280) / 2);
+        assert_eq!(y3, 0);
+    }
+}
