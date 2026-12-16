@@ -169,8 +169,18 @@ mod win {
         closed: bool,
     }
 
-    impl AuthWindowState {
-        fn close_and_release_webview(&mut self) {
+    struct WebViewHandles {
+        webview: Option<ICoreWebView2>,
+        controller: Option<ICoreWebView2Controller>,
+        environment: Option<ICoreWebView2Environment>,
+        nav_token: i64,
+        source_token: i64,
+    }
+
+    impl WebViewHandles {
+        /// Closes and drops COM handles strictly after any `&mut AuthWindowState` borrow has ended,
+        /// so synchronous Win32/COM re-entrancy inside `Close()` cannot alias `AuthWindowState`.
+        fn close_and_release(mut self) {
             if let Some(ref wv) = self.webview {
                 if self.nav_token != 0 {
                     let _ = unsafe {
@@ -199,6 +209,20 @@ mod win {
             self.webview = None;
             self.controller = None;
             self.environment = None;
+        }
+    }
+
+    impl AuthWindowState {
+        fn take_webview_handles(&mut self) -> WebViewHandles {
+            let nav_token = std::mem::take(&mut self.nav_token);
+            let source_token = std::mem::take(&mut self.source_token);
+            WebViewHandles {
+                webview: self.webview.take(),
+                controller: self.controller.take(),
+                environment: self.environment.take(),
+                nav_token,
+                source_token,
+            }
         }
     }
 
@@ -307,10 +331,9 @@ mod win {
     ) -> LRESULT {
         match msg {
             WM_SIZE => {
-                if let Some(state) = unsafe { state_mut(hwnd) } {
-                    if let Some(ref ctrl) = state.controller {
-                        resize_webview_to_client(hwnd, ctrl);
-                    }
+                let ctrl = unsafe { state_mut(hwnd) }.and_then(|s| s.controller.clone());
+                if let Some(ctrl) = ctrl {
+                    resize_webview_to_client(hwnd, &ctrl);
                 }
                 LRESULT(0)
             }
@@ -331,10 +354,9 @@ mod win {
                         )
                     };
                 }
-                if let Some(state) = unsafe { state_mut(hwnd) } {
-                    if let Some(ref ctrl) = state.controller {
-                        resize_webview_to_client(hwnd, ctrl);
-                    }
+                let ctrl = unsafe { state_mut(hwnd) }.and_then(|s| s.controller.clone());
+                if let Some(ctrl) = ctrl {
+                    resize_webview_to_client(hwnd, &ctrl);
                 }
                 LRESULT(0)
             }
@@ -345,37 +367,59 @@ mod win {
                 LRESULT(0)
             }
             WM_AUTH_FINISH => {
-                if let Some(state) = unsafe { state_mut(hwnd) } {
+                let handles = if let Some(state) = unsafe { state_mut(hwnd) } {
                     if !state.closed {
                         state.closed = true;
                         let _ = unsafe { KillTimer(hwnd, COOKIE_POLL_TIMER_ID) };
-                        state.close_and_release_webview();
-                        let _ = unsafe { DestroyWindow(hwnd) };
+                        Some(state.take_webview_handles())
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                if let Some(h) = handles {
+                    h.close_and_release();
+                    let _ = unsafe { DestroyWindow(hwnd) };
                 }
                 LRESULT(0)
             }
             WM_CLOSE => {
-                if let Some(state) = unsafe { state_mut(hwnd) } {
+                let handles = if let Some(state) = unsafe { state_mut(hwnd) } {
                     if !state.closed {
                         state.closed = true;
                         if state.result.is_none() {
                             state.result = Some(SignInResult::Cancelled);
                         }
                         let _ = unsafe { KillTimer(hwnd, COOKIE_POLL_TIMER_ID) };
-                        state.close_and_release_webview();
+                        Some(state.take_webview_handles())
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                if let Some(h) = handles {
+                    h.close_and_release();
                 }
                 let _ = unsafe { DestroyWindow(hwnd) };
                 LRESULT(0)
             }
             WM_DESTROY => {
-                if let Some(state) = unsafe { state_mut(hwnd) } {
+                let handles = if let Some(state) = unsafe { state_mut(hwnd) } {
+                    state.closed = true;
                     let _ = unsafe { KillTimer(hwnd, COOKIE_POLL_TIMER_ID) };
-                    state.close_and_release_webview();
-                }
+                    Some(state.take_webview_handles())
+                } else {
+                    None
+                };
                 unsafe {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
+                if let Some(h) = handles {
+                    h.close_and_release();
+                }
+                unsafe {
                     PostQuitMessage(0);
                 }
                 LRESULT(0)
@@ -492,7 +536,7 @@ mod win {
         let user_data_wide = to_wide_null(&user_data_dir.to_string_lossy());
         let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
             move |hr, env_opt| {
-                if hr.is_err() || env_opt.is_none() {
+                let (Ok(()), Some(env)) = (&hr, env_opt) else {
                     warn!("WebView2 environment creation failed: {hr:?}");
                     finish_with(
                         hwnd,
@@ -502,15 +546,24 @@ mod win {
                         ),
                     );
                     return Ok(());
-                }
-                let env = env_opt.expect("checked is_some");
-                if let Some(state) = unsafe { state_mut(hwnd) } {
-                    state.environment = Some(env.clone());
+                };
+                let still_open = if let Some(state) = unsafe { state_mut(hwnd) } {
+                    if state.closed {
+                        false
+                    } else {
+                        state.environment = Some(env.clone());
+                        true
+                    }
+                } else {
+                    false
+                };
+                if !still_open {
+                    return Ok(());
                 }
 
                 let ctrl_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                     move |ctrl_hr, ctrl_opt| {
-                        if ctrl_hr.is_err() || ctrl_opt.is_none() {
+                        let (Ok(()), Some(ctrl)) = (&ctrl_hr, ctrl_opt) else {
                             warn!("WebView2 controller creation failed: {ctrl_hr:?}");
                             finish_with(
                                 hwnd,
@@ -520,11 +573,15 @@ mod win {
                                 ),
                             );
                             return Ok(());
+                        };
+                        if !unsafe { state_mut(hwnd) }.is_some_and(|s| !s.closed) {
+                            let _ = unsafe { ctrl.Close() };
+                            return Ok(());
                         }
-                        let ctrl = ctrl_opt.expect("checked is_some");
                         let wv = match unsafe { ctrl.CoreWebView2() } {
                             Ok(w) => w,
                             Err(err) => {
+                                let _ = unsafe { ctrl.Close() };
                                 finish_with(
                                     hwnd,
                                     SignInResult::Failed(format!("CoreWebView2 failed: {err}")),
@@ -552,11 +609,29 @@ mod win {
                             }));
                         let _ = unsafe { wv.add_SourceChanged(&src_handler, &mut source_token) };
 
-                        if let Some(state) = unsafe { state_mut(hwnd) } {
-                            state.controller = Some(ctrl);
-                            state.webview = Some(wv.clone());
-                            state.nav_token = nav_token.value;
-                            state.source_token = source_token.value;
+                        let attached = if let Some(state) = unsafe { state_mut(hwnd) } {
+                            if state.closed {
+                                false
+                            } else {
+                                state.controller = Some(ctrl.clone());
+                                state.webview = Some(wv.clone());
+                                state.nav_token = nav_token.value;
+                                state.source_token = source_token.value;
+                                true
+                            }
+                        } else {
+                            false
+                        };
+                        if !attached {
+                            WebViewHandles {
+                                webview: Some(wv),
+                                controller: Some(ctrl),
+                                environment: None,
+                                nav_token: nav_token.value,
+                                source_token: source_token.value,
+                            }
+                            .close_and_release();
+                            return Ok(());
                         }
 
                         unsafe {
@@ -624,7 +699,7 @@ mod win {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         }
         let mut owned = unsafe { Box::from_raw(state_ptr) };
-        owned.close_and_release_webview();
+        owned.take_webview_handles().close_and_release();
         owned.result.take().unwrap_or(SignInResult::Cancelled)
     }
 }

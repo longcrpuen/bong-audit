@@ -4200,6 +4200,9 @@ impl BongApp {
         {
             self.account.is_syncing = false;
         }
+        if self.sc.take_session_expired() {
+            expired = true;
+        }
         if expired {
             self.handle_session_expired(ctx);
         }

@@ -20,11 +20,12 @@ const WEBVIEW_DATA_DIR_NAME: &str = "webview2_auth";
 pub struct SecretToken(String);
 
 impl SecretToken {
-    /// Trims surrounding whitespace and rejects empty tokens or strings containing control chars.
+    /// Trims surrounding whitespace and rejects empty tokens or strings containing
+    /// non-ASCII/whitespace/control characters that cannot safely appear in an `Authorization` header.
     pub fn new(raw: impl Into<String>) -> Option<Self> {
         let mut s = raw.into();
         let trimmed = s.trim();
-        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
             zeroize_string(&mut s);
             return None;
         }
@@ -380,6 +381,9 @@ mod tests {
         assert!(SecretToken::new("   \t\n  ").is_none());
         assert!(SecretToken::new("tok\r\nX-Evil: 1").is_none());
         assert!(SecretToken::new("tok\0bad").is_none());
+        assert!(SecretToken::new("oauth_token: 2-123456").is_none());
+        assert!(SecretToken::new("2-123-tiếng-việt").is_none());
+        assert!(SecretToken::new("\u{200b}2-123456").is_none());
 
         let tok = SecretToken::new("  2-123456-7890-AbCdEf  ").expect("valid token");
         assert_eq!(tok.as_str(), "2-123456-7890-AbCdEf");

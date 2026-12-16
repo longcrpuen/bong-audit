@@ -2,6 +2,7 @@ pub mod client_id;
 pub mod stream;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -710,7 +711,9 @@ pub struct ScClient {
     db: Db,
     api_base: String,
     client_id: Arc<RwLock<Option<String>>>,
-    oauth_token: Arc<std::sync::RwLock<Option<SecretToken>>>,
+    oauth_token: Arc<std::sync::RwLock<Option<(u64, SecretToken)>>>,
+    next_oauth_gen: Arc<AtomicU64>,
+    expired_oauth_gen: Arc<AtomicU64>,
     refresh_lock: Arc<Mutex<()>>,
     discovered_system_urns: Arc<RwLock<Option<Vec<String>>>>,
     #[cfg(test)]
@@ -738,26 +741,21 @@ impl ScClient {
 
     fn new_with_base(db: Db, api_base: String) -> Result<Self, ScError> {
         let base_parsed = reqwest::Url::parse(&api_base).ok();
-        let oauth_token: Arc<std::sync::RwLock<Option<SecretToken>>> =
+        let oauth_token: Arc<std::sync::RwLock<Option<(u64, SecretToken)>>> =
             Arc::new(std::sync::RwLock::new(None));
-        let oauth_for_redirect = Arc::clone(&oauth_token);
         let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 10 {
                 return attempt.error("too many redirects");
             }
-            // Reject cross-host redirects whenever an authenticated request carried `Authorization`.
-            let has_oauth = oauth_for_redirect
-                .read()
-                .map(|g| g.is_some())
-                .unwrap_or(false);
-            if has_oauth
-                && attempt
-                    .previous()
-                    .iter()
-                    .any(|u| is_allowed_oauth_url(u, base_parsed.as_ref()))
+            // Reject cross-host redirects off OAuth-scoped API hosts unconditionally so a concurrent
+            // sign-out can never allow an in-flight authenticated request to redirect off-host.
+            if attempt
+                .previous()
+                .iter()
+                .any(|u| is_allowed_oauth_url(u, base_parsed.as_ref()))
                 && !is_allowed_oauth_url(attempt.url(), base_parsed.as_ref())
             {
-                return attempt.error("blocked cross-host redirect with Authorization header");
+                return attempt.error("blocked cross-host redirect from OAuth API host");
             }
             let carries_client_id = attempt
                 .previous()
@@ -797,6 +795,8 @@ impl ScClient {
             api_base,
             client_id: Arc::new(RwLock::new(None)),
             oauth_token,
+            next_oauth_gen: Arc::new(AtomicU64::new(1)),
+            expired_oauth_gen: Arc::new(AtomicU64::new(0)),
             refresh_lock: Arc::new(Mutex::new(())),
             discovered_system_urns: Arc::new(RwLock::new(None)),
             #[cfg(test)]
@@ -805,15 +805,18 @@ impl ScClient {
     }
 
     pub fn set_oauth_token(&self, token: SecretToken) {
+        let gen_id = self.next_oauth_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.oauth_token.write() {
-            *guard = Some(token);
+            *guard = Some((gen_id, token));
         }
+        self.expired_oauth_gen.store(0, Ordering::Release);
     }
 
     pub fn clear_oauth_token(&self) {
         if let Ok(mut guard) = self.oauth_token.write() {
             *guard = None;
         }
+        self.expired_oauth_gen.store(0, Ordering::Release);
     }
 
     pub fn is_authenticated(&self) -> bool {
@@ -823,8 +826,34 @@ impl ScClient {
             .unwrap_or(false)
     }
 
-    fn current_oauth_token(&self) -> Option<SecretToken> {
+    /// Returns `true` once when any endpoint received HTTP 401 for the currently active OAuth token.
+    pub fn take_session_expired(&self) -> bool {
+        let current_gen = self
+            .oauth_token
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(id, _)| *id));
+        let Some(cur) = current_gen else {
+            return false;
+        };
+        self.expired_oauth_gen
+            .compare_exchange(cur, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn current_oauth_token(&self) -> Option<(u64, SecretToken)> {
         self.oauth_token.read().ok().and_then(|g| g.clone())
+    }
+
+    fn mark_oauth_expired(&self, req_gen: u64) {
+        let current_gen = self
+            .oauth_token
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(id, _)| *id));
+        if current_gen == Some(req_gen) {
+            self.expired_oauth_gen.store(req_gen, Ordering::Release);
+        }
     }
 
     pub fn http_client(&self) -> &reqwest::Client {
@@ -956,31 +985,31 @@ impl ScClient {
         method: reqwest::Method,
         url: reqwest::Url,
         cancel: &CancellationToken,
-    ) -> Result<(reqwest::Response, bool), ScError> {
+    ) -> Result<(reqwest::Response, Option<u64>), ScError> {
         if cancel.is_cancelled() {
             return Err(ScError::Cancelled);
         }
         let api_base = reqwest::Url::parse(&self.api_base).ok();
         let mut req = self.http.request(method, url.clone());
-        let sent_oauth = if is_allowed_oauth_url(&url, api_base.as_ref()) {
-            if let Some(tok) = self.current_oauth_token() {
+        let sent_oauth_gen = if is_allowed_oauth_url(&url, api_base.as_ref()) {
+            if let Some((gen_id, tok)) = self.current_oauth_token() {
                 req = req.header(
                     reqwest::header::AUTHORIZATION,
                     format!("OAuth {}", tok.as_str()),
                 );
-                true
+                Some(gen_id)
             } else {
-                false
+                None
             }
         } else {
-            false
+            None
         };
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(ScError::Cancelled),
             res = tokio::time::timeout(API_REQUEST_TIMEOUT, req.send()) => {
                 match res {
-                    Ok(inner) => Ok((inner?, sent_oauth)),
+                    Ok(inner) => Ok((inner?, sent_oauth_gen)),
                     Err(_) => Err(ScError::Timeout),
                 }
             }
@@ -1004,10 +1033,13 @@ impl ScClient {
     ) -> Result<Vec<u8>, ScError> {
         let client_id = self.get_client_id(cancel).await?;
         let url = build_url_preserving_client_id(base_url, params, &client_id)?;
-        let (resp, sent_oauth) = self.send_request(reqwest::Method::GET, url, cancel).await?;
+        let (resp, sent_oauth_gen) = self.send_request(reqwest::Method::GET, url, cancel).await?;
 
-        if sent_oauth && resp.status() == StatusCode::UNAUTHORIZED {
-            return Err(ScError::Unauthorized);
+        if let Some(req_gen) = sent_oauth_gen {
+            if resp.status() == StatusCode::UNAUTHORIZED {
+                self.mark_oauth_expired(req_gen);
+                return Err(ScError::Unauthorized);
+            }
         }
 
         let resp = if matches!(
@@ -1016,7 +1048,15 @@ impl ScClient {
         ) {
             let fresh_id = self.refresh_client_id(&client_id, cancel).await?;
             let retry_url = build_url_preserving_client_id(base_url, params, &fresh_id)?;
-            self.send_get(retry_url, cancel).await?
+            let (retry_resp, retry_oauth_gen) =
+                self.send_request(reqwest::Method::GET, retry_url, cancel).await?;
+            if let Some(req_gen) = retry_oauth_gen {
+                if retry_resp.status() == StatusCode::UNAUTHORIZED {
+                    self.mark_oauth_expired(req_gen);
+                    return Err(ScError::Unauthorized);
+                }
+            }
+            retry_resp
         } else {
             resp
         };
@@ -1042,9 +1082,12 @@ impl ScClient {
         }
         let client_id = self.get_client_id(cancel).await?;
         let url = build_url_preserving_client_id(base_url, &[], &client_id)?;
-        let (resp, _) = self.send_request(method, url, cancel).await?;
+        let (resp, sent_oauth_gen) = self.send_request(method, url, cancel).await?;
         let status = resp.status();
         if status == StatusCode::UNAUTHORIZED {
+            if let Some(req_gen) = sent_oauth_gen {
+                self.mark_oauth_expired(req_gen);
+            }
             return Err(ScError::Unauthorized);
         }
         let bytes = read_bytes(resp, cancel).await?;
@@ -5437,10 +5480,19 @@ mod tests {
             "Authorization header leaked across cross-host redirect"
         );
 
-        // 401 on authenticated API endpoint maps cleanly to ScError::Unauthorized.
+        // 401 on authenticated API endpoint maps cleanly to ScError::Unauthorized
+        // and raises the generation-scoped session-expired latch once.
         return_401.store(true, Ordering::SeqCst);
         let unauth_res = sc.fetch_me(&cancel).await;
         assert!(matches!(unauth_res, Err(ScError::Unauthorized)));
+        assert!(sc.take_session_expired());
+        assert!(!sc.take_session_expired());
+
+        // Setting a fresh token clears any prior expiry latch cleanly.
+        let unauth_again = sc.fetch_me(&cancel).await;
+        assert!(matches!(unauth_again, Err(ScError::Unauthorized)));
+        sc.set_oauth_token(SecretToken::new("fresh-token-456").unwrap());
+        assert!(!sc.take_session_expired());
 
         api_srv.abort();
         ext_srv.abort();
