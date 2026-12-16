@@ -326,6 +326,30 @@ enum AuthOutcome {
     },
 }
 
+fn format_like_sync_error_toast(lang: bong::config::AppLanguage, err: &ScError) -> String {
+    let base = crate::ui::i18n::tr(
+        lang,
+        "Không đồng bộ được lượt thích",
+        "Couldn't sync like",
+    );
+    match err {
+        ScError::ApiStatus(code, _) => format!("{base} (HTTP {code})"),
+        ScError::Timeout => format!(
+            "{base} ({})",
+            crate::ui::i18n::tr(lang, "Hết thời gian", "Timed out")
+        ),
+        ScError::Http(_) => format!(
+            "{base} ({})",
+            crate::ui::i18n::tr(lang, "Lỗi mạng", "Network error")
+        ),
+        ScError::ClientIdDiscovery => format!(
+            "{base} ({})",
+            crate::ui::i18n::tr(lang, "Lỗi client_id", "client_id error")
+        ),
+        _ => base.to_string(),
+    }
+}
+
 struct OwnedSmtcMetadata {
     title: Option<String>,
     artist: Option<String>,
@@ -1515,15 +1539,8 @@ impl BongApp {
                         repaint_ctx.request_repaint();
                     }
                     Err(err) => {
-                        let prefix = crate::ui::i18n::tr(
-                            lang,
-                            "Không đồng bộ được lượt thích lên SoundCloud",
-                            "Failed to sync like to SoundCloud",
-                        );
-                        let _ = auth_tx.send(AuthOutcome::RemoteLikeSyncFailed {
-                            auth_gen,
-                            message: format!("{prefix}: {err}"),
-                        });
+                        let message = format_like_sync_error_toast(lang, &err);
+                        let _ = auth_tx.send(AuthOutcome::RemoteLikeSyncFailed { auth_gen, message });
                         repaint_ctx.request_repaint();
                     }
                 }
@@ -7952,5 +7969,28 @@ mod tests {
         app.poll_async_results();
         assert!(app.explore_state.error_msg.is_none());
         assert_eq!(app.explore_state.loading_key, Some((ChartKind::Top, "electronic")));
+    }
+
+    #[test]
+    fn format_like_sync_error_toast_is_concise_and_preserves_http_status() {
+        use bong::config::AppLanguage;
+        let vi_403 = format_like_sync_error_toast(
+            AppLanguage::Vi,
+            &ScError::ApiStatus(403, "Forbidden verbose upstream html payload".into()),
+        );
+        assert_eq!(vi_403, "Không đồng bộ được lượt thích (HTTP 403)");
+        assert!(vi_403.chars().count() <= 48);
+
+        let en_403 = format_like_sync_error_toast(
+            AppLanguage::En,
+            &ScError::ApiStatus(403, "Forbidden".into()),
+        );
+        assert_eq!(en_403, "Couldn't sync like (HTTP 403)");
+
+        let vi_timeout = format_like_sync_error_toast(AppLanguage::Vi, &ScError::Timeout);
+        assert_eq!(vi_timeout, "Không đồng bộ được lượt thích (Hết thời gian)");
+
+        let en_timeout = format_like_sync_error_toast(AppLanguage::En, &ScError::Timeout);
+        assert_eq!(en_timeout, "Couldn't sync like (Timed out)");
     }
 }

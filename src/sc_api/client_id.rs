@@ -6,10 +6,12 @@ use regex::{Regex, RegexBuilder};
 const SCRIPT_URL_PATTERN: &str = r#"https://a-v2\.sndcdn\.com/assets/[^\s"'<>\\]+?\.js"#;
 const CLIENT_ID_ASSIGN_PATTERN: &str = r#"client_id["']?\s*[:=]\s*["']([A-Za-z0-9]{20,64})["']"#;
 const CLIENT_ID_QUERY_PATTERN: &str = r#"client_id=([A-Za-z0-9]{20,64})"#;
+const APP_VERSION_PATTERN: &str = r#"__sc_version\s*=\s*["']([0-9]{6,16})["']"#;
 
 static SCRIPT_URL_RE: OnceLock<Option<Regex>> = OnceLock::new();
 static CLIENT_ID_ASSIGN_RE: OnceLock<Option<Regex>> = OnceLock::new();
 static CLIENT_ID_QUERY_RE: OnceLock<Option<Regex>> = OnceLock::new();
+static APP_VERSION_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
 fn compile_cached<'a>(slot: &'a OnceLock<Option<Regex>>, pattern: &str) -> Option<&'a Regex> {
     slot.get_or_init(|| {
@@ -38,6 +40,14 @@ pub fn extract_script_urls(html: &str) -> Vec<String> {
         }
     }
     urls
+}
+
+/// Extract SoundCloud's web `app_version` (`window.__sc_version="..."`) from HTML.
+pub fn extract_app_version_from_html(html: &str) -> Option<String> {
+    let re = compile_cached(&APP_VERSION_RE, APP_VERSION_PATTERN)?;
+    re.captures(html)
+        .and_then(|caps| caps.get(1))
+        .map(|m| m.as_str().to_string())
 }
 
 /// Extract a valid `client_id` token from a SoundCloud JS bundle.
@@ -195,5 +205,15 @@ mod tests {
             extract_client_id_from_js(js).as_deref(),
             Some("ZxCvBnMaSdFgHjKlQwErTyUiOp123456")
         );
+    }
+
+    #[test]
+    fn extracts_app_version_from_soundcloud_html() {
+        let html = r#"<html><script>window.__sc_version="1734350892"</script></html>"#;
+        assert_eq!(
+            extract_app_version_from_html(html).as_deref(),
+            Some("1734350892")
+        );
+        assert_eq!(extract_app_version_from_html("<html>no version</html>"), None);
     }
 }

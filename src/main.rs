@@ -1155,13 +1155,21 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         };
 
         let win_icon = Icon::from_rgba(smtc_identity::render_app_icon_rgba(32), 32, 32).ok();
-        let attrs = Window::default_attributes()
+        #[allow(unused_mut)]
+        let mut attrs = Window::default_attributes()
             .with_title("Bông")
             .with_inner_size(LogicalSize::new(FULL_WINDOW_DEFAULT_W, FULL_WINDOW_DEFAULT_H))
             .with_min_inner_size(LogicalSize::new(FULL_WINDOW_MIN_W, FULL_WINDOW_MIN_H))
             .with_decorations(false)
             .with_visible(false)
             .with_window_icon(win_icon);
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            let taskbar_icon =
+                Icon::from_rgba(smtc_identity::render_app_icon_rgba(64), 64, 64).ok();
+            attrs = attrs.with_taskbar_icon(taskbar_icon);
+        }
 
         let window = match event_loop.create_window(attrs) {
             Ok(w) => w,

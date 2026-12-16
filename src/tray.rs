@@ -178,7 +178,8 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, DestroyIcon, DestroyMenu,
         GetCursorPos, HICON, HMENU, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW,
-        PostMessageW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, TPM_NONOTIFY,
+        PostMessageW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow,
+        TPM_NONOTIFY,
         TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP,
         WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
     };
@@ -384,7 +385,9 @@ mod imp {
             // SAFETY: `hwnd` is a live top-level Win32 window created on the current UI thread.
             unsafe {
                 let dpi = GetDpiForWindow(hwnd);
-                let px = GetSystemMetricsForDpi(SM_CXSMICON, dpi).max(16);
+                let px = GetSystemMetricsForDpi(SM_CXSMICON, dpi)
+                    .max(GetSystemMetricsForDpi(SM_CYSMICON, dpi))
+                    .max(16);
                 let hicon = crate::smtc_identity::create_app_hicon(px)?;
 
                 let tip = format_tray_tooltip(

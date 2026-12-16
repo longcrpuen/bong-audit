@@ -672,6 +672,10 @@ pub type SoundCloudClient = ScClient;
 
 const API_BASE: &str = "https://api-v2.soundcloud.com";
 const SOUNDCLOUD_HOME_URL: &str = "https://soundcloud.com";
+const SOUNDCLOUD_ORIGIN: &str = "https://soundcloud.com";
+const SOUNDCLOUD_REFERER: &str = "https://soundcloud.com/";
+const SOUNDCLOUD_MUTATION_ACCEPT: &str = "application/json, text/javascript, */*; q=0.01";
+const DEFAULT_APP_VERSION: &str = "1734350892";
 const MAX_ASSET_SCRIPTS_TO_SCAN: usize = 8;
 /// Tight connect/API/chunk timeouts so stalled endpoints fail fast and cannot hang switches.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -711,6 +715,7 @@ pub struct ScClient {
     db: Db,
     api_base: String,
     client_id: Arc<RwLock<Option<String>>>,
+    app_version: Arc<RwLock<String>>,
     oauth_token: Arc<std::sync::RwLock<Option<(u64, SecretToken)>>>,
     next_oauth_gen: Arc<AtomicU64>,
     expired_oauth_gen: Arc<AtomicU64>,
@@ -794,6 +799,7 @@ impl ScClient {
             db,
             api_base,
             client_id: Arc::new(RwLock::new(None)),
+            app_version: Arc::new(RwLock::new(DEFAULT_APP_VERSION.to_string())),
             oauth_token,
             next_oauth_gen: Arc::new(AtomicU64::new(1)),
             expired_oauth_gen: Arc::new(AtomicU64::new(0)),
@@ -925,6 +931,9 @@ impl ScClient {
 
         let home_bytes = read_bytes(home_resp, cancel).await?;
         let html = String::from_utf8_lossy(&home_bytes);
+        if let Some(ver) = client_id::extract_app_version_from_html(&html) {
+            *self.app_version.write().await = ver;
+        }
         let script_urls = client_id::extract_script_urls(&html);
 
         for asset_url in script_urls.into_iter().rev().take(MAX_ASSET_SCRIPTS_TO_SCAN) {
@@ -1071,6 +1080,49 @@ impl ScClient {
         Ok(bytes)
     }
 
+    async fn send_mutation_request(
+        &self,
+        method: reqwest::Method,
+        url: reqwest::Url,
+        cancel: &CancellationToken,
+    ) -> Result<(reqwest::Response, Option<u64>), ScError> {
+        if cancel.is_cancelled() {
+            return Err(ScError::Cancelled);
+        }
+        let api_base = reqwest::Url::parse(&self.api_base).ok();
+        if !is_allowed_oauth_url(&url, api_base.as_ref()) {
+            return Err(ScError::InvalidUrl);
+        }
+        let Some((gen_id, tok)) = self.current_oauth_token() else {
+            return Err(ScError::Unauthorized);
+        };
+        let mut req = self
+            .http
+            .request(method.clone(), url)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("OAuth {}", tok.as_str()),
+            )
+            .header(reqwest::header::ORIGIN, SOUNDCLOUD_ORIGIN)
+            .header(reqwest::header::REFERER, SOUNDCLOUD_REFERER)
+            .header(reqwest::header::ACCEPT, SOUNDCLOUD_MUTATION_ACCEPT);
+        if method == reqwest::Method::PUT {
+            req = req
+                .header(reqwest::header::CONTENT_LENGTH, "0")
+                .body(Vec::<u8>::new());
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(ScError::Cancelled),
+            res = tokio::time::timeout(API_REQUEST_TIMEOUT, req.send()) => {
+                match res {
+                    Ok(inner) => Ok((inner?, Some(gen_id))),
+                    Err(_) => Err(ScError::Timeout),
+                }
+            }
+        }
+    }
+
     async fn send_api_mutation(
         &self,
         method: reqwest::Method,
@@ -1081,19 +1133,54 @@ impl ScClient {
             return Err(ScError::Unauthorized);
         }
         let client_id = self.get_client_id(cancel).await?;
-        let url = build_url_preserving_client_id(base_url, &[], &client_id)?;
-        let (resp, sent_oauth_gen) = self.send_request(method, url, cancel).await?;
-        let status = resp.status();
-        if status == StatusCode::UNAUTHORIZED {
+        let app_version = self.app_version.read().await.clone();
+        let url =
+            build_url_preserving_client_id(base_url, &[("app_version", &app_version)], &client_id)?;
+        let (resp, sent_oauth_gen) = self
+            .send_mutation_request(method.clone(), url, cancel)
+            .await?;
+
+        if resp.status() == StatusCode::UNAUTHORIZED {
             if let Some(req_gen) = sent_oauth_gen {
                 self.mark_oauth_expired(req_gen);
             }
             return Err(ScError::Unauthorized);
         }
+
+        let resp = if resp.status() == StatusCode::FORBIDDEN {
+            let fresh_id = self.refresh_client_id(&client_id, cancel).await?;
+            let fresh_ver = self.app_version.read().await.clone();
+            let retry_url = build_url_preserving_client_id(
+                base_url,
+                &[("app_version", &fresh_ver)],
+                &fresh_id,
+            )?;
+            let (retry_resp, retry_oauth_gen) = self
+                .send_mutation_request(method.clone(), retry_url, cancel)
+                .await?;
+            if retry_resp.status() == StatusCode::UNAUTHORIZED {
+                if let Some(req_gen) = retry_oauth_gen {
+                    self.mark_oauth_expired(req_gen);
+                }
+                return Err(ScError::Unauthorized);
+            }
+            retry_resp
+        } else {
+            resp
+        };
+
+        let status = resp.status();
         let bytes = read_bytes(resp, cancel).await?;
         if !status.is_success() {
-            let msg = String::from_utf8_lossy(&bytes).into_owned();
-            return Err(ScError::ApiStatus(status.as_u16(), msg));
+            let snippet = truncate_response_snippet(&bytes, 240);
+            warn!(
+                method = %method,
+                endpoint = %base_url,
+                status = status.as_u16(),
+                body = %snippet,
+                "SoundCloud API mutation failed"
+            );
+            return Err(ScError::ApiStatus(status.as_u16(), snippet));
         }
         Ok(())
     }
@@ -2500,6 +2587,19 @@ impl ScPageItem for PlaylistSummary {
             items: collect_unique_playlists(resp.collection),
             next_href: normalize_next_href(resp.next_href),
         })
+    }
+}
+
+/// Collapses whitespace and truncates an HTTP response body for safe diagnostic logging.
+fn truncate_response_snippet(bytes: &[u8], max_chars: usize) -> String {
+    let raw = String::from_utf8_lossy(bytes);
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let snippet: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{snippet}...")
+    } else {
+        snippet
     }
 }
 
@@ -5496,5 +5596,109 @@ mod tests {
 
         api_srv.abort();
         ext_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn like_and_unlike_send_web_headers_query_params_and_handle_403_retry_and_401() {
+        use std::sync::Mutex as StdMutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let captured: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let captured_srv = Arc::clone(&captured);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured_srv = Arc::clone(&captured_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let first_line = req.lines().next().unwrap_or("").to_string();
+                    captured_srv.lock().unwrap().push(req);
+
+                    let resp = if first_line.contains("track_likes/401") {
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 14\r\n\r\n{\"err\":\"auth\"}"
+                    } else if first_line.contains("track_likes/403")
+                        && first_line.contains("client_id=StaleClientIdToken1234567890")
+                    {
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 16\r\n\r\n{\"err\":\"stale\"}"
+                    } else if first_line.contains("track_likes/500") {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 19\r\n\r\nupstream error body"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrue"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let db = Db::open_in_memory().expect("db");
+        db.set_cached_client_id("StaleClientIdToken1234567890")
+            .expect("seed client_id");
+        let sc = ScClient::new_with_api_base(db, format!("http://{addr}"))
+            .expect("sc")
+            .with_test_refresh_client_id("FreshClientIdToken0987654321");
+        let cancel = CancellationToken::new();
+        sc.set_oauth_token(SecretToken::new("like-oauth-tok-999").unwrap());
+
+        // 1. PUT like_track with headers, empty body / Content-Length: 0, client_id + app_version
+        sc.like_track(42, 1001, &cancel).await.expect("like ok");
+        // 2. DELETE unlike_track
+        sc.unlike_track(42, 1001, &cancel).await.expect("unlike ok");
+        // 3. 403 refreshes client_id and retries once cleanly
+        sc.like_track(42, 403, &cancel)
+            .await
+            .expect("403 retry should succeed with fresh client_id");
+        // 4. Non-2xx returns ApiStatus with status code and body snippet
+        let err_500 = sc.like_track(42, 500, &cancel).await.unwrap_err();
+        match err_500 {
+            ScError::ApiStatus(code, body) => {
+                assert_eq!(code, 500);
+                assert!(body.contains("upstream error body"));
+            }
+            other => panic!("expected ApiStatus(500), got {other:?}"),
+        }
+        // 5. 401 maps to Unauthorized and latches generation-scoped session expiry
+        let err_401 = sc.unlike_track(42, 401, &cancel).await.unwrap_err();
+        assert!(matches!(err_401, ScError::Unauthorized));
+        assert!(sc.take_session_expired());
+        assert!(!sc.take_session_expired());
+
+        let reqs = captured.lock().unwrap().clone();
+        assert!(reqs.len() >= 6, "expected PUT, DELETE, 403+retry, 500, 401");
+
+        let put_req = &reqs[0];
+        let put_line = put_req.lines().next().unwrap_or("");
+        assert!(put_line.starts_with("PUT /users/42/track_likes/1001?"));
+        assert!(put_line.contains("client_id=StaleClientIdToken1234567890"));
+        assert!(put_line.contains(&format!("app_version={DEFAULT_APP_VERSION}")));
+        let put_lower = put_req.to_ascii_lowercase();
+        assert!(put_lower.contains("authorization: oauth like-oauth-tok-999"));
+        assert!(put_lower.contains("origin: https://soundcloud.com"));
+        assert!(put_lower.contains("referer: https://soundcloud.com/"));
+        assert!(put_lower.contains("accept: application/json, text/javascript, */*; q=0.01"));
+        assert!(put_lower.contains("content-length: 0"));
+
+        let del_req = &reqs[1];
+        let del_line = del_req.lines().next().unwrap_or("");
+        assert!(del_line.starts_with("DELETE /users/42/track_likes/1001?"));
+        assert!(del_line.contains("client_id=StaleClientIdToken1234567890"));
+        assert!(del_line.contains(&format!("app_version={DEFAULT_APP_VERSION}")));
+        let del_lower = del_req.to_ascii_lowercase();
+        assert!(del_lower.contains("authorization: oauth like-oauth-tok-999"));
+        assert!(del_lower.contains("origin: https://soundcloud.com"));
+        assert!(del_lower.contains("referer: https://soundcloud.com/"));
+
+        let retry_line = reqs[3].lines().next().unwrap_or("");
+        assert!(retry_line.starts_with("PUT /users/42/track_likes/403?"));
+        assert!(retry_line.contains("client_id=FreshClientIdToken0987654321"));
+
+        srv.abort();
     }
 }
