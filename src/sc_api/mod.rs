@@ -681,7 +681,7 @@ const MAX_ASSET_SCRIPTS_TO_SCAN: usize = 8;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CHUNK_STALL_TIMEOUT: Duration = Duration::from_secs(5);
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScError {
@@ -1117,7 +1117,10 @@ impl ScClient {
             )
             .header(reqwest::header::ORIGIN, SOUNDCLOUD_ORIGIN)
             .header(reqwest::header::REFERER, SOUNDCLOUD_REFERER)
-            .header(reqwest::header::ACCEPT, SOUNDCLOUD_MUTATION_ACCEPT);
+            .header(reqwest::header::ACCEPT, SOUNDCLOUD_MUTATION_ACCEPT)
+            .header("Sec-Fetch-Site", "same-site")
+            .header("Sec-Fetch-Mode", "cors")
+            .header("Sec-Fetch-Dest", "empty");
         if let Some(dd) = datadome {
             req = req.header(
                 reqwest::header::COOKIE,
@@ -1167,6 +1170,20 @@ impl ScClient {
         }
 
         let resp = if resp.status() == StatusCode::FORBIDDEN {
+            let has_datadome_header = resp.headers().contains_key("x-datadome");
+            let forbidden_bytes = read_bytes(resp, cancel).await?;
+            if has_datadome_header || is_datadome_challenge_body(&forbidden_bytes) {
+                let snippet = truncate_response_snippet(&forbidden_bytes, 240);
+                warn!(
+                    method = %method,
+                    endpoint = %base_url,
+                    status = StatusCode::FORBIDDEN.as_u16(),
+                    has_datadome_header,
+                    body = %snippet,
+                    "SoundCloud API mutation blocked by DataDome; skipping client_id retry"
+                );
+                return Err(ScError::ApiStatus(StatusCode::FORBIDDEN.as_u16(), snippet));
+            }
             let fresh_id = self.refresh_client_id(&client_id, cancel).await?;
             let fresh_ver = self.app_version.read().await.clone();
             let retry_url = build_url_preserving_client_id(
@@ -2622,6 +2639,13 @@ impl ScPageItem for PlaylistSummary {
             next_href: normalize_next_href(resp.next_href),
         })
     }
+}
+
+/// Returns true when a 403 response body contains a DataDome challenge marker.
+fn is_datadome_challenge_body(bytes: &[u8]) -> bool {
+    String::from_utf8_lossy(bytes)
+        .to_ascii_lowercase()
+        .contains("captcha-delivery.com")
 }
 
 /// Collapses whitespace and truncates an HTTP response body for safe diagnostic logging.
@@ -5661,7 +5685,7 @@ mod tests {
                     } else if first_line.contains("track_likes/403")
                         && first_line.contains("client_id=StaleClientIdToken1234567890")
                     {
-                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 16\r\n\r\n{\"err\":\"stale\"}"
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 15\r\n\r\n{\"err\":\"stale\"}"
                     } else if first_line.contains("track_likes/500") {
                         "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 19\r\n\r\nupstream error body"
                     } else {
@@ -5717,6 +5741,9 @@ mod tests {
         assert!(put_lower.contains("origin: https://soundcloud.com"));
         assert!(put_lower.contains("referer: https://soundcloud.com/"));
         assert!(put_lower.contains("accept: application/json, text/javascript, */*; q=0.01"));
+        assert!(put_lower.contains("sec-fetch-site: same-site"));
+        assert!(put_lower.contains("sec-fetch-mode: cors"));
+        assert!(put_lower.contains("sec-fetch-dest: empty"));
         assert!(put_lower.contains("content-length: 0"));
 
         let del_req = &reqs[1];
@@ -5728,6 +5755,9 @@ mod tests {
         assert!(del_lower.contains("authorization: oauth like-oauth-tok-999"));
         assert!(del_lower.contains("origin: https://soundcloud.com"));
         assert!(del_lower.contains("referer: https://soundcloud.com/"));
+        assert!(del_lower.contains("sec-fetch-site: same-site"));
+        assert!(del_lower.contains("sec-fetch-mode: cors"));
+        assert!(del_lower.contains("sec-fetch-dest: empty"));
 
         let retry_line = reqs[3].lines().next().unwrap_or("");
         assert!(retry_line.starts_with("PUT /users/42/track_likes/403?"));
@@ -5886,5 +5916,91 @@ mod tests {
 
         api_srv.abort();
         ext_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn datadome_403_skips_client_id_refresh_retry_and_sends_sec_fetch_headers() {
+        use std::sync::Mutex as StdMutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let captured: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let captured_srv = Arc::clone(&captured);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured_srv = Arc::clone(&captured_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let first_line = req.lines().next().unwrap_or("").to_string();
+                    captured_srv.lock().unwrap().push(req);
+
+                    let resp = if first_line.contains("track_likes/4031") {
+                        let body = "{\"blocked\":\"dd_hdr\"}";
+                        format!(
+                            "HTTP/1.1 403 Forbidden\r\nX-DataDome: protected\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        let body = "{\"url\":\"https://geo.captcha-delivery.com/captcha/\"}";
+                        format!(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let db = Db::open_in_memory().expect("db");
+        db.set_cached_client_id("OriginalClientIdToken1234567890")
+            .expect("seed client_id");
+        let sc = ScClient::new_with_api_base(db.clone(), format!("http://{addr}"))
+            .expect("sc")
+            .with_test_refresh_client_id("RefreshedClientIdShouldNotBeUsed");
+        let cancel = CancellationToken::new();
+        sc.set_oauth_token(SecretToken::new("dd-403-oauth-token").expect("oauth"));
+
+        // 1. 403 with `x-datadome` header returns immediately without refreshing client_id or retrying.
+        let err_hdr = sc.like_track(42, 4031, &cancel).await.unwrap_err();
+        match err_hdr {
+            ScError::ApiStatus(403, body) => assert!(body.contains("dd_hdr")),
+            other => panic!("expected ApiStatus(403), got {other:?}"),
+        }
+        assert_eq!(
+            captured.lock().unwrap().len(),
+            1,
+            "x-datadome 403 must not retry"
+        );
+        assert_eq!(
+            db.get_cached_client_id(3600).expect("db").as_deref(),
+            Some("OriginalClientIdToken1234567890"),
+            "client_id must not be refreshed on x-datadome 403"
+        );
+
+        // 2. 403 with `captcha-delivery.com` in body also skips retry immediately.
+        let err_body = sc.unlike_track(42, 4032, &cancel).await.unwrap_err();
+        match err_body {
+            ScError::ApiStatus(403, body) => assert!(body.contains("captcha-delivery.com")),
+            other => panic!("expected ApiStatus(403), got {other:?}"),
+        }
+        let reqs = captured.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2, "captcha-delivery.com 403 must not retry");
+        for req in &reqs {
+            let lower = req.to_ascii_lowercase();
+            assert!(lower.contains("sec-fetch-site: same-site"));
+            assert!(lower.contains("sec-fetch-mode: cors"));
+            assert!(lower.contains("sec-fetch-dest: empty"));
+        }
+
+        srv.abort();
     }
 }

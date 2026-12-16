@@ -319,7 +319,10 @@ enum AuthOutcome {
     },
     RemoteLikeSyncFailed {
         auth_gen: u64,
-        message: String,
+        like_gen: u64,
+        track: Box<Track>,
+        revert_to_liked: bool,
+        message: Option<String>,
     },
     SessionExpired {
         auth_gen: u64,
@@ -445,6 +448,8 @@ pub struct BongApp {
     home_feed_cancel: Option<CancellationToken>,
     liked_tracks: Vec<Track>,
     liked_ids: HashSet<u64>,
+    like_mutation_seq: u64,
+    track_like_gen: HashMap<u64, u64>,
     history: Vec<PlayHistoryEntry>,
     status_msg: String,
     error_msg: Option<String>,
@@ -671,6 +676,8 @@ impl BongApp {
             home_feed_cancel: None,
             liked_tracks,
             liked_ids,
+            like_mutation_seq: 0,
+            track_like_gen: HashMap::new(),
             history,
             status_msg: String::new(),
             error_msg: None,
@@ -1468,6 +1475,17 @@ impl BongApp {
         });
     }
 
+    fn apply_local_like_state(&mut self, track: &Track, liked: bool) {
+        if liked {
+            self.liked_ids.insert(track.id);
+            self.liked_tracks.retain(|t| t.id != track.id);
+            self.liked_tracks.insert(0, track.clone());
+        } else {
+            self.liked_ids.remove(&track.id);
+            self.liked_tracks.retain(|t| t.id != track.id);
+        }
+    }
+
     fn toggle_like_track_with_toast(
         &mut self,
         ctx: &egui::Context,
@@ -1476,14 +1494,10 @@ impl BongApp {
     ) {
         let was_liked = self.liked_ids.contains(&track.id);
         let now_liked = !was_liked;
-        if now_liked {
-            self.liked_ids.insert(track.id);
-            self.liked_tracks.retain(|t| t.id != track.id);
-            self.liked_tracks.insert(0, track.clone());
-        } else {
-            self.liked_ids.remove(&track.id);
-            self.liked_tracks.retain(|t| t.id != track.id);
-        }
+        self.like_mutation_seq = self.like_mutation_seq.wrapping_add(1);
+        let like_gen = self.like_mutation_seq;
+        self.track_like_gen.insert(track.id, like_gen);
+        self.apply_local_like_state(track, now_liked);
         if show_toast {
             let msg = if now_liked {
                 format!("{} \"{}\"", self.tr("Đã thích", "Liked"), track.title)
@@ -1522,6 +1536,7 @@ impl BongApp {
             let sc = self.sc.clone();
             let auth_tx = self.auth_tx.clone();
             let auth_gen = self.auth_gen;
+            let track_for_rollback = track.clone();
             let track_id = track.id;
             let lang = self.lang();
             let repaint_ctx = ctx.clone();
@@ -1535,12 +1550,25 @@ impl BongApp {
                 match res {
                     Ok(()) | Err(ScError::Cancelled) => {}
                     Err(ScError::Unauthorized) => {
+                        let _ = auth_tx.send(AuthOutcome::RemoteLikeSyncFailed {
+                            auth_gen,
+                            like_gen,
+                            track: Box::new(track_for_rollback),
+                            revert_to_liked: was_liked,
+                            message: None,
+                        });
                         let _ = auth_tx.send(AuthOutcome::SessionExpired { auth_gen });
                         repaint_ctx.request_repaint();
                     }
                     Err(err) => {
                         let message = format_like_sync_error_toast(lang, &err);
-                        let _ = auth_tx.send(AuthOutcome::RemoteLikeSyncFailed { auth_gen, message });
+                        let _ = auth_tx.send(AuthOutcome::RemoteLikeSyncFailed {
+                            auth_gen,
+                            like_gen,
+                            track: Box::new(track_for_rollback),
+                            revert_to_liked: was_liked,
+                            message: Some(message),
+                        });
                         repaint_ctx.request_repaint();
                     }
                 }
@@ -4273,11 +4301,36 @@ impl BongApp {
                     self.account.followings.loading_more = false;
                     tracing::warn!("Remote followings load error: {message}");
                 }
-                AuthOutcome::RemoteLikeSyncFailed { auth_gen, message } => {
+                AuthOutcome::RemoteLikeSyncFailed {
+                    auth_gen,
+                    like_gen,
+                    track,
+                    revert_to_liked,
+                    message,
+                } => {
                     if auth_gen != self.auth_gen {
                         continue;
                     }
-                    self.shell.classic_mut().toast.show(message, None, Instant::now());
+                    if self.track_like_gen.get(&track.id).copied() == Some(like_gen) {
+                        self.apply_local_like_state(&track, revert_to_liked);
+                        let track_db = *track;
+                        let bg_tx = self.bg_tx.clone();
+                        let repaint_ctx = ctx.clone();
+                        let _ = self.db_ui_tx.send(Box::new(move |db| {
+                            if db.is_liked(track_db.id).ok() != Some(revert_to_liked) {
+                                let _ = db.toggle_like(&track_db);
+                            }
+                            let res = db.list_liked_tracks().map_err(|e| e.to_string());
+                            let _ = bg_tx.send(BgOutcome::LikedLoaded(res));
+                            repaint_ctx.request_repaint();
+                        }));
+                        if let Some(msg) = message {
+                            self.shell
+                                .classic_mut()
+                                .toast
+                                .show(msg, None, Instant::now());
+                        }
+                    }
                 }
                 AuthOutcome::SessionExpired { auth_gen } => {
                     if auth_gen == self.auth_gen {
@@ -7991,5 +8044,155 @@ mod tests {
 
         let en_timeout = format_like_sync_error_toast(AppLanguage::En, &ScError::Timeout);
         assert_eq!(en_timeout, "Couldn't sync like (Timed out)");
+    }
+
+    #[test]
+    fn optimistic_like_and_unlike_revert_cleanly_on_remote_failure() {
+        use bong::config::AppLanguage;
+        use bong::models::AccountProfile;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let ctx = egui::Context::default();
+        let mut app = BongApp::new(rt, db.clone(), sc, engine, None, "Test GPU".into());
+        app.shell.classic_mut().appearance.language = AppLanguage::En;
+
+        let track = Track {
+            id: 777,
+            title: "Cloud Nine".into(),
+            artist: "Bong".into(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: "https://soundcloud.com/bong/cloud-nine".into(),
+            transcodings: Vec::new(),
+        };
+
+        let wait_db_liked = |db: &Db, id: u64, expected: bool| {
+            for _ in 0..50 {
+                if db.is_liked(id).ok() == Some(expected) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        };
+
+        // 1. Optimistic LIKE fails remotely (HTTP 403) -> reverts liked_ids, liked_tracks, and DB + shows toast.
+        app.toggle_like_track_with_toast(&ctx, &track, true);
+        assert!(app.liked_ids.contains(&track.id));
+        assert!(app.liked_tracks.iter().any(|t| t.id == track.id));
+        assert!(wait_db_liked(&db, track.id, true));
+        app.poll_async_results();
+
+        let like_gen = app.like_mutation_seq;
+        let err_msg = format_like_sync_error_toast(
+            AppLanguage::En,
+            &ScError::ApiStatus(403, "blocked".into()),
+        );
+        app.auth_tx
+            .send(AuthOutcome::RemoteLikeSyncFailed {
+                auth_gen: app.auth_gen,
+                like_gen,
+                track: Box::new(track.clone()),
+                revert_to_liked: false,
+                message: Some(err_msg.clone()),
+            })
+            .expect("send fail");
+        app.poll_auth_events(&ctx);
+        assert!(!app.liked_ids.contains(&track.id));
+        assert!(!app.liked_tracks.iter().any(|t| t.id == track.id));
+        assert_eq!(
+            app.shell.classic().toast.message.as_deref(),
+            Some(err_msg.as_str())
+        );
+        assert!(wait_db_liked(&db, track.id, false));
+        app.poll_async_results();
+        assert!(!app.liked_ids.contains(&track.id));
+        assert!(!app.liked_tracks.iter().any(|t| t.id == track.id));
+
+        // 2. Optimistic UNLIKE fails remotely -> restores liked_ids, liked_tracks, and DB + shows toast.
+        app.toggle_like_track_with_toast(&ctx, &track, false);
+        assert!(wait_db_liked(&db, track.id, true));
+        app.poll_async_results();
+        app.toggle_like_track_with_toast(&ctx, &track, true);
+        assert!(!app.liked_ids.contains(&track.id));
+        assert!(wait_db_liked(&db, track.id, false));
+        app.poll_async_results();
+
+        let unlike_gen = app.like_mutation_seq;
+        app.auth_tx
+            .send(AuthOutcome::RemoteLikeSyncFailed {
+                auth_gen: app.auth_gen,
+                like_gen: unlike_gen,
+                track: Box::new(track.clone()),
+                revert_to_liked: true,
+                message: Some(err_msg.clone()),
+            })
+            .expect("send fail");
+        app.poll_auth_events(&ctx);
+        assert!(app.liked_ids.contains(&track.id));
+        assert!(app.liked_tracks.iter().any(|t| t.id == track.id));
+        assert!(wait_db_liked(&db, track.id, true));
+        app.poll_async_results();
+        assert!(app.liked_ids.contains(&track.id));
+        assert!(app.liked_tracks.iter().any(|t| t.id == track.id));
+        assert_eq!(
+            app.shell.classic().toast.message.as_deref(),
+            Some(err_msg.as_str())
+        );
+
+        // 3. Stale failure from an older toggle does NOT clobber a newer user toggle.
+        app.toggle_like_track_with_toast(&ctx, &track, false);
+        assert!(!app.liked_ids.contains(&track.id));
+        assert!(wait_db_liked(&db, track.id, false));
+        app.poll_async_results();
+        app.auth_tx
+            .send(AuthOutcome::RemoteLikeSyncFailed {
+                auth_gen: app.auth_gen,
+                like_gen: unlike_gen,
+                track: Box::new(track.clone()),
+                revert_to_liked: true,
+                message: Some("stale".into()),
+            })
+            .expect("send stale");
+        app.poll_auth_events(&ctx);
+        assert!(!app.liked_ids.contains(&track.id));
+        assert_eq!(db.is_liked(track.id).ok(), Some(false));
+
+        // 4. End-to-end signed-in toggle_like_track_with_toast when sc.like_track fails (Unauthorized)
+        //    reverts local like state and DB cleanly.
+        app.account.profile = Some(AccountProfile {
+            id: 42,
+            username: "tester".into(),
+            full_name: None,
+            permalink: "tester".into(),
+            permalink_url: "https://soundcloud.com/tester".into(),
+            avatar_url: None,
+            followers_count: 0,
+            followings_count: 0,
+            track_count: 0,
+            playlist_count: 0,
+        });
+        app.toggle_like_track_with_toast(&ctx, &track, true);
+        assert!(app.liked_ids.contains(&track.id));
+        for _ in 0..50 {
+            app.poll_auth_events(&ctx);
+            if !app.liked_ids.contains(&track.id) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.liked_ids.contains(&track.id));
+        assert!(!app.liked_tracks.iter().any(|t| t.id == track.id));
+        assert!(wait_db_liked(&db, track.id, false));
+        app.poll_async_results();
+        assert!(!app.liked_ids.contains(&track.id));
     }
 }

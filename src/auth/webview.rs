@@ -1,8 +1,13 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
-use super::SignInResult;
+use super::{AuthCredentials, SecretToken, SignInResult};
+
+#[cfg(windows)]
+const DATADOME_GRACE_POLL_INTERVAL_MS: u32 = 350;
+const DATADOME_GRACE_DEADLINE: Duration = Duration::from_secs(5);
 
 static SIGNIN_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -100,11 +105,54 @@ pub(crate) fn compute_signin_popup_bounds(
     (x, y, w, h)
 }
 
-/// Accepts cookies scoped strictly to `soundcloud.com` or `.soundcloud.com`.
-pub(crate) fn is_soundcloud_cookie_domain(domain: &str) -> bool {
+/// Accepts `oauth_token` cookies strictly on `soundcloud.com` / `.soundcloud.com`,
+/// and `datadome` cookies on `soundcloud.com`, `.soundcloud.com`, `api-v2.soundcloud.com`,
+/// or `.api-v2.soundcloud.com`.
+pub(crate) fn is_soundcloud_cookie_domain(cookie_name: &str, domain: &str) -> bool {
     let trimmed = domain.trim();
     let host = trimmed.strip_prefix('.').unwrap_or(trimmed);
-    host.eq_ignore_ascii_case("soundcloud.com")
+    if host.eq_ignore_ascii_case("soundcloud.com") {
+        return true;
+    }
+    cookie_name == "datadome" && host.eq_ignore_ascii_case("api-v2.soundcloud.com")
+}
+
+#[derive(Debug)]
+pub(crate) enum CookieCaptureDecision {
+    ContinuePolling,
+    WaitForDataDome { first_observation: bool },
+    Finish(AuthCredentials),
+}
+
+pub(crate) fn evaluate_cookie_capture(
+    captured_oauth: Option<SecretToken>,
+    captured_datadome: Option<SecretToken>,
+    oauth_first_seen_at: &mut Option<Instant>,
+    pending_oauth: &mut Option<SecretToken>,
+    now: Instant,
+    grace_deadline: Duration,
+) -> CookieCaptureDecision {
+    if let Some(oauth) = captured_oauth {
+        *pending_oauth = Some(oauth);
+    }
+    if pending_oauth.is_none() {
+        return CookieCaptureDecision::ContinuePolling;
+    }
+    if captured_datadome.is_some() {
+        let Some(oauth) = pending_oauth.take() else {
+            return CookieCaptureDecision::ContinuePolling;
+        };
+        return CookieCaptureDecision::Finish(AuthCredentials::new(oauth, captured_datadome));
+    }
+    let first_observation = oauth_first_seen_at.is_none();
+    let first_seen = *oauth_first_seen_at.get_or_insert(now);
+    if now.saturating_duration_since(first_seen) >= grace_deadline {
+        let Some(oauth) = pending_oauth.take() else {
+            return CookieCaptureDecision::ContinuePolling;
+        };
+        return CookieCaptureDecision::Finish(AuthCredentials::new(oauth, None));
+    }
+    CookieCaptureDecision::WaitForDataDome { first_observation }
 }
 
 #[cfg(windows)]
@@ -113,10 +161,13 @@ mod win {
     use std::mem::size_of;
     use std::path::Path;
 
+    use std::time::Instant;
+
     use tracing::warn;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2_2,
         ICoreWebView2Controller, ICoreWebView2Cookie, ICoreWebView2Environment,
+        ICoreWebView2Settings2,
     };
     use webview2_com::{
         CreateCoreWebView2ControllerCompletedHandler,
@@ -142,11 +193,14 @@ mod win {
     };
     use windows::core::{Interface, PCWSTR, w};
 
-    use super::{compute_signin_popup_bounds, is_soundcloud_cookie_domain};
-    use crate::auth::{AuthCredentials, SecretToken, SignInResult};
+    use super::{
+        CookieCaptureDecision, DATADOME_GRACE_DEADLINE, DATADOME_GRACE_POLL_INTERVAL_MS,
+        compute_signin_popup_bounds, evaluate_cookie_capture, is_soundcloud_cookie_domain,
+    };
+    use crate::auth::{SecretToken, SignInResult};
 
     const SIGNIN_URL: PCWSTR = w!("https://soundcloud.com/signin");
-    const COOKIE_TARGET_URL: PCWSTR = w!("https://soundcloud.com");
+    const COOKIE_TARGET_URL: PCWSTR = w!("https://api-v2.soundcloud.com");
     const WINDOW_CLASS: PCWSTR = w!("BongSoundCloudAuthWindow");
     const WINDOW_TITLE: PCWSTR = w!("Đăng nhập SoundCloud — Bông");
     const WM_AUTH_FINISH: u32 = WM_APP + 1;
@@ -171,6 +225,8 @@ mod win {
         webview: Option<ICoreWebView2>,
         result: Option<SignInResult>,
         checking_cookies: bool,
+        oauth_first_seen_at: Option<Instant>,
+        pending_oauth: Option<SecretToken>,
         nav_token: i64,
         source_token: i64,
         closed: bool,
@@ -312,14 +368,40 @@ mod win {
                 }
             }
 
-            if let Some(state) = unsafe { state_mut(hwnd) } {
+            let decision = if let Some(state) = unsafe { state_mut(hwnd) } {
                 state.checking_cookies = false;
-            }
-            if let Some(oauth_token) = captured_oauth {
-                finish_with(
-                    hwnd,
-                    SignInResult::Success(AuthCredentials::new(oauth_token, captured_datadome)),
-                );
+                if state.closed || state.result.is_some() {
+                    CookieCaptureDecision::ContinuePolling
+                } else {
+                    evaluate_cookie_capture(
+                        captured_oauth,
+                        captured_datadome,
+                        &mut state.oauth_first_seen_at,
+                        &mut state.pending_oauth,
+                        Instant::now(),
+                        DATADOME_GRACE_DEADLINE,
+                    )
+                }
+            } else {
+                CookieCaptureDecision::ContinuePolling
+            };
+            match decision {
+                CookieCaptureDecision::Finish(creds) => {
+                    finish_with(hwnd, SignInResult::Success(creds));
+                }
+                CookieCaptureDecision::WaitForDataDome { first_observation } => {
+                    if first_observation {
+                        unsafe {
+                            let _ = SetTimer(
+                                hwnd,
+                                COOKIE_POLL_TIMER_ID,
+                                DATADOME_GRACE_POLL_INTERVAL_MS,
+                                None,
+                            );
+                        }
+                    }
+                }
+                CookieCaptureDecision::ContinuePolling => {}
             }
             Ok(())
         }));
@@ -346,7 +428,7 @@ mod win {
         let mut raw_domain = windows::core::PWSTR::null();
         unsafe { cookie.Domain(&mut raw_domain) }.ok()?;
         let domain = take_pwstr(raw_domain);
-        if !is_soundcloud_cookie_domain(&domain) {
+        if !is_soundcloud_cookie_domain(&name, &domain) {
             return None;
         }
         let mut raw_val = windows::core::PWSTR::null();
@@ -678,6 +760,16 @@ mod win {
                                 None,
                             );
                         }
+                        if let Ok(settings) = unsafe { wv.Settings() } {
+                            if let Ok(settings2) = settings.cast::<ICoreWebView2Settings2>() {
+                                let ua_wide = to_wide_null(crate::sc_api::USER_AGENT);
+                                if let Err(err) =
+                                    unsafe { settings2.SetUserAgent(PCWSTR(ua_wide.as_ptr())) }
+                                {
+                                    warn!("WebView2 SetUserAgent failed: {err}");
+                                }
+                            }
+                        }
                         if let Err(err) = unsafe { wv.Navigate(SIGNIN_URL) } {
                             finish_with(
                                 hwnd,
@@ -742,18 +834,187 @@ mod win {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_signin_popup_bounds, is_soundcloud_cookie_domain};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        CookieCaptureDecision, DATADOME_GRACE_DEADLINE, compute_signin_popup_bounds,
+        evaluate_cookie_capture, is_soundcloud_cookie_domain,
+    };
+    use crate::auth::SecretToken;
 
     #[test]
-    fn soundcloud_cookie_domain_filter_allows_only_root_domains() {
-        assert!(is_soundcloud_cookie_domain("soundcloud.com"));
-        assert!(is_soundcloud_cookie_domain(".soundcloud.com"));
-        assert!(is_soundcloud_cookie_domain(" .SoundCloud.COM "));
-        assert!(!is_soundcloud_cookie_domain("..soundcloud.com"));
-        assert!(!is_soundcloud_cookie_domain("api.soundcloud.com"));
-        assert!(!is_soundcloud_cookie_domain("evil-soundcloud.com"));
-        assert!(!is_soundcloud_cookie_domain("example.com"));
-        assert!(!is_soundcloud_cookie_domain(""));
+    fn soundcloud_cookie_domain_filter_allows_root_and_api_v2_for_datadome() {
+        assert!(is_soundcloud_cookie_domain("oauth_token", "soundcloud.com"));
+        assert!(is_soundcloud_cookie_domain("oauth_token", ".soundcloud.com"));
+        assert!(is_soundcloud_cookie_domain("oauth_token", " .SoundCloud.COM "));
+        assert!(!is_soundcloud_cookie_domain(
+            "oauth_token",
+            "api-v2.soundcloud.com"
+        ));
+        assert!(!is_soundcloud_cookie_domain(
+            "oauth_token",
+            ".api-v2.soundcloud.com"
+        ));
+        assert!(!is_soundcloud_cookie_domain("oauth_token", "..soundcloud.com"));
+        assert!(!is_soundcloud_cookie_domain("oauth_token", "api.soundcloud.com"));
+        assert!(!is_soundcloud_cookie_domain("oauth_token", "evil-soundcloud.com"));
+        assert!(!is_soundcloud_cookie_domain("oauth_token", "example.com"));
+        assert!(!is_soundcloud_cookie_domain("oauth_token", ""));
+
+        assert!(is_soundcloud_cookie_domain("datadome", "soundcloud.com"));
+        assert!(is_soundcloud_cookie_domain("datadome", ".soundcloud.com"));
+        assert!(is_soundcloud_cookie_domain("datadome", "api-v2.soundcloud.com"));
+        assert!(is_soundcloud_cookie_domain("datadome", ".api-v2.soundcloud.com"));
+        assert!(is_soundcloud_cookie_domain(
+            "datadome",
+            " .API-V2.SoundCloud.COM "
+        ));
+        assert!(!is_soundcloud_cookie_domain(
+            "datadome",
+            "..api-v2.soundcloud.com"
+        ));
+        assert!(!is_soundcloud_cookie_domain("datadome", "api.soundcloud.com"));
+        assert!(!is_soundcloud_cookie_domain("datadome", "evil-soundcloud.com"));
+        assert!(!is_soundcloud_cookie_domain("datadome", "example.com"));
+        assert!(!is_soundcloud_cookie_domain("datadome", ""));
+    }
+
+    #[test]
+    fn oauth_ready_grace_wait_captures_delayed_datadome_or_falls_back_after_deadline() {
+        let t0 = Instant::now();
+        let oauth = || SecretToken::new("oauth-token-123").expect("oauth");
+        let dd = || SecretToken::new_cookie_value("dd~cookie_val").expect("dd");
+
+        // 1. Neither cookie yet -> keep polling without starting grace timer.
+        let mut first_seen = None;
+        let mut pending = None;
+        assert!(matches!(
+            evaluate_cookie_capture(
+                None,
+                None,
+                &mut first_seen,
+                &mut pending,
+                t0,
+                DATADOME_GRACE_DEADLINE,
+            ),
+            CookieCaptureDecision::ContinuePolling
+        ));
+        assert!(first_seen.is_none());
+
+        // 2. Both cookies already present -> finish immediately with both.
+        let mut first_seen = None;
+        let mut pending = None;
+        match evaluate_cookie_capture(
+            Some(oauth()),
+            Some(dd()),
+            &mut first_seen,
+            &mut pending,
+            t0,
+            DATADOME_GRACE_DEADLINE,
+        ) {
+            CookieCaptureDecision::Finish(creds) => {
+                assert_eq!(creds.oauth_token.as_str(), "oauth-token-123");
+                assert_eq!(
+                    creds.datadome.as_ref().map(SecretToken::as_str),
+                    Some("dd~cookie_val")
+                );
+            }
+            other => panic!("expected immediate Finish, got {other:?}"),
+        }
+
+        // 3. oauth_token arrives first -> wait during grace window, finish immediately when datadome appears.
+        let mut first_seen = None;
+        let mut pending = None;
+        assert!(matches!(
+            evaluate_cookie_capture(
+                Some(oauth()),
+                None,
+                &mut first_seen,
+                &mut pending,
+                t0,
+                DATADOME_GRACE_DEADLINE,
+            ),
+            CookieCaptureDecision::WaitForDataDome {
+                first_observation: true
+            }
+        ));
+        assert_eq!(first_seen, Some(t0));
+
+        assert!(matches!(
+            evaluate_cookie_capture(
+                Some(oauth()),
+                None,
+                &mut first_seen,
+                &mut pending,
+                t0 + Duration::from_millis(1400),
+                DATADOME_GRACE_DEADLINE,
+            ),
+            CookieCaptureDecision::WaitForDataDome {
+                first_observation: false
+            }
+        ));
+
+        match evaluate_cookie_capture(
+            Some(oauth()),
+            Some(dd()),
+            &mut first_seen,
+            &mut pending,
+            t0 + Duration::from_millis(1750),
+            DATADOME_GRACE_DEADLINE,
+        ) {
+            CookieCaptureDecision::Finish(creds) => {
+                assert_eq!(creds.oauth_token.as_str(), "oauth-token-123");
+                assert_eq!(
+                    creds.datadome.as_ref().map(SecretToken::as_str),
+                    Some("dd~cookie_val")
+                );
+            }
+            other => panic!("expected Finish once datadome arrived, got {other:?}"),
+        }
+
+        // 4. datadome never arrives -> keep waiting until 5s deadline, then fall back cleanly with None.
+        let mut first_seen = None;
+        let mut pending = None;
+        assert!(matches!(
+            evaluate_cookie_capture(
+                Some(oauth()),
+                None,
+                &mut first_seen,
+                &mut pending,
+                t0,
+                DATADOME_GRACE_DEADLINE,
+            ),
+            CookieCaptureDecision::WaitForDataDome {
+                first_observation: true
+            }
+        ));
+        assert!(matches!(
+            evaluate_cookie_capture(
+                Some(oauth()),
+                None,
+                &mut first_seen,
+                &mut pending,
+                t0 + Duration::from_millis(4999),
+                DATADOME_GRACE_DEADLINE,
+            ),
+            CookieCaptureDecision::WaitForDataDome {
+                first_observation: false
+            }
+        ));
+        match evaluate_cookie_capture(
+            Some(oauth()),
+            None,
+            &mut first_seen,
+            &mut pending,
+            t0 + DATADOME_GRACE_DEADLINE,
+            DATADOME_GRACE_DEADLINE,
+        ) {
+            CookieCaptureDecision::Finish(creds) => {
+                assert_eq!(creds.oauth_token.as_str(), "oauth-token-123");
+                assert!(creds.datadome.is_none());
+            }
+            other => panic!("expected fallback Finish after deadline, got {other:?}"),
+        }
     }
 
     #[test]
