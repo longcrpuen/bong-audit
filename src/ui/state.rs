@@ -406,6 +406,7 @@ pub struct WindowActions {
     pub toggle_fullscreen: bool,
     pub minimize: bool,
     pub close: bool,
+    pub toggle_mini_player: bool,
     pub start_resize: Option<ResizeDirection>,
 }
 
@@ -703,6 +704,7 @@ pub struct PlayerBarActions {
     pub open_external_url: Option<String>,
     pub toggle_queue_drawer: bool,
     pub toggle_now_playing: bool,
+    pub toggle_mini_player: bool,
     pub download_track: Option<Track>,
     pub cancel_download: Option<u64>,
     pub remove_download: Option<u64>,

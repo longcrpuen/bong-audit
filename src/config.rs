@@ -67,6 +67,30 @@ pub struct AudioDspConfig {
     pub taskbar_thumbbar: bool,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+/// Persisted system tray and Mini Player preferences stored in `config.json`.
+/// Uses `#[serde(default)]` for full backward compatibility with legacy configs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SystemConfig {
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub mini_player_pos: Option<(i32, i32)>,
+}
+
+impl Default for SystemConfig {
+    fn default() -> Self {
+        Self {
+            close_to_tray: true,
+            mini_player_pos: None,
+        }
+    }
+}
+
 impl Default for AudioDspConfig {
     fn default() -> Self {
         Self {
@@ -166,5 +190,23 @@ mod tests {
                 "En must keep original title for {raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn system_config_defaults_close_to_tray_true_and_loads_legacy_json() {
+        let cfg: SystemConfig = serde_json::from_str("{}").expect("empty json");
+        assert!(cfg.close_to_tray);
+        assert_eq!(cfg.mini_player_pos, None);
+    }
+
+    #[test]
+    fn system_config_serde_roundtrip_preserves_close_to_tray_and_mini_pos() {
+        let cfg = SystemConfig {
+            close_to_tray: false,
+            mini_player_pos: Some((1480, 920)),
+        };
+        let raw = serde_json::to_string(&cfg).expect("serialize");
+        let parsed: SystemConfig = serde_json::from_str(&raw).expect("deserialize");
+        assert_eq!(parsed, cfg);
     }
 }

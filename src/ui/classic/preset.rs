@@ -1195,6 +1195,8 @@ pub struct AppearanceConfig {
     pub language: bong::config::AppLanguage,
     #[serde(flatten)]
     pub audio_dsp: bong::config::AudioDspConfig,
+    #[serde(flatten)]
+    pub system: bong::config::SystemConfig,
 }
 
 impl Default for AppearanceConfig {
@@ -1225,6 +1227,7 @@ impl Default for AppearanceConfig {
             volume_step: crate::ui::volume_wheel::DEFAULT_STEP,
             language: bong::config::AppLanguage::default(),
             audio_dsp: bong::config::AudioDspConfig::default(),
+            system: bong::config::SystemConfig::default(),
         }
     }
 }
@@ -1805,6 +1808,8 @@ mod tests {
         assert!(empty.audio_dsp.peak_limiter);
         assert!(empty.audio_dsp.taskbar_thumbbar);
         assert_eq!(empty.language, bong::config::AppLanguage::Vi);
+        assert!(empty.system.close_to_tray);
+        assert_eq!(empty.system.mini_player_pos, None);
 
         // Backward compatibility: legacy `shelf_title_lang` key maps to `language`.
         let legacy_en: AppearanceConfig =
@@ -1831,11 +1836,14 @@ mod tests {
         s.audio_dsp.late_night = true;
         s.audio_dsp.peak_limiter = false;
         s.audio_dsp.taskbar_thumbbar = false;
+        s.system.close_to_tray = false;
+        s.system.mini_player_pos = Some((120, 240));
         s.save(&path);
 
         let reloaded = AppearanceConfig::load(&path);
         assert_eq!(reloaded.audio_dsp, s.audio_dsp);
         assert_eq!(reloaded.language, bong::config::AppLanguage::En);
+        assert_eq!(reloaded.system, s.system);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
