@@ -833,7 +833,7 @@ impl BongShellApp {
         self.sync_tray();
     }
 
-    fn exit_mini_player(&mut self) {
+    fn save_mini_player_pos(&mut self) {
         if !self.mini_player {
             return;
         }
@@ -841,16 +841,30 @@ impl BongShellApp {
         let Some(ref mut rt) = self.runtime else {
             return;
         };
-
+        let minimized = rt.window.is_minimized().unwrap_or(false);
+        let outer_size = rt.window.outer_size();
+        if !should_persist_mini_player_pos(minimized, (outer_size.width, outer_size.height)) {
+            return;
+        }
         if let Ok(pos) = rt.window.outer_position() {
-            let outer_size = rt.window.outer_size();
             let clamped = clamp_window_pos_to_work_area(
                 (pos.x, pos.y),
-                (outer_size.width.max(1), outer_size.height.max(1)),
+                (outer_size.width, outer_size.height),
                 work,
             );
             rt.app.set_mini_player_pos(Some(clamped));
         }
+    }
+
+    fn exit_mini_player(&mut self) {
+        if !self.mini_player {
+            return;
+        }
+        self.save_mini_player_pos();
+        let work = self.current_work_area();
+        let Some(ref mut rt) = self.runtime else {
+            return;
+        };
 
         rt.window.set_window_level(WindowLevel::Normal);
         rt.window.set_resizable(true);
@@ -929,20 +943,7 @@ impl BongShellApp {
     }
 
     fn quit_app(&mut self, event_loop: &ActiveEventLoop) {
-        if self.mini_player {
-            let work = self.current_work_area();
-            if let Some(ref mut rt) = self.runtime {
-                if let Ok(pos) = rt.window.outer_position() {
-                    let outer_size = rt.window.outer_size();
-                    let clamped = clamp_window_pos_to_work_area(
-                        (pos.x, pos.y),
-                        (outer_size.width.max(1), outer_size.height.max(1)),
-                        work,
-                    );
-                    rt.app.set_mini_player_pos(Some(clamped));
-                }
-            }
-        }
+        self.save_mini_player_pos();
         if let Some(ref mut rt) = self.runtime {
             rt.app.save_config();
             rt.app.shutdown_audio();
@@ -2048,6 +2049,10 @@ fn main() {
     }
 }
 
+fn should_persist_mini_player_pos(minimized: bool, outer_size: (u32, u32)) -> bool {
+    !minimized && outer_size.0 > 0 && outer_size.1 > 0
+}
+
 fn effective_close_action(
     in_mini_player: bool,
     configured: bong::config::CloseAction,
@@ -2763,5 +2768,13 @@ mod tests {
                 "closing while in mini player must always exit cleanly"
             );
         }
+    }
+
+    #[test]
+    fn mini_player_pos_persistence_skips_minimized_or_zero_sized_window() {
+        assert!(should_persist_mini_player_pos(false, (364, 116)));
+        assert!(!should_persist_mini_player_pos(true, (364, 116)));
+        assert!(!should_persist_mini_player_pos(false, (0, 116)));
+        assert!(!should_persist_mini_player_pos(false, (364, 0)));
     }
 }

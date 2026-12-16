@@ -356,17 +356,21 @@ mod imp {
         if msg == WM_TRAY_CALLBACK {
             let ev = (lp.0 as u32) & 0xFFFF;
             if ev == WM_LBUTTONUP {
-                (hook.on_cmd)(TrayCmd::ToggleShow);
+                let on_cmd = Arc::clone(&hook.on_cmd);
+                on_cmd(TrayCmd::ToggleShow);
                 return LRESULT(0);
             }
             if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+                // Clone `on_cmd` before `TrackPopupMenuEx`'s nested modal loop so `TrayHandle::drop`
+                // cannot free `Hook` underneath an active borrow if the window closes mid-menu.
+                let on_cmd = Arc::clone(&hook.on_cmd);
                 let snapshot = hook
                     .state
                     .try_borrow()
                     .map(|s| s.clone())
                     .unwrap_or_default();
                 unsafe {
-                    show_context_menu(hwnd, &snapshot, &*hook.on_cmd);
+                    show_context_menu(hwnd, &snapshot, &*on_cmd);
                 }
                 return LRESULT(0);
             }
