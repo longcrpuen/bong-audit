@@ -1167,6 +1167,8 @@ impl ClassicPreset {
 #[serde(default)]
 pub struct AppearanceConfig {
     pub theme_family: ThemeFamily,
+    #[serde(default)]
+    pub ui_family: bong::config::UiFamily,
     pub preset: PresetId,
     pub theme_mode: ThemeMode,
     pub accent_source: AccentSource,
@@ -1205,6 +1207,7 @@ impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
             theme_family: ThemeFamily::Classic,
+            ui_family: bong::config::UiFamily::Classic,
             preset: PresetId::BetterYtm,
             theme_mode: ThemeMode::Dark,
             accent_source: AccentSource::Preset,
@@ -2002,5 +2005,27 @@ mod tests {
             assert!(!s.card_look.shadow_rest, "{sib:?}");
             assert_eq!(s.card_look.subtitle_alpha, 1.0, "{sib:?}");
         }
+    }
+
+    #[test]
+    fn ui_family_defaults_to_classic_and_roundtrips_in_appearance_config() {
+        let legacy: AppearanceConfig = serde_json::from_str("{}").expect("legacy config");
+        assert_eq!(legacy.ui_family, bong::config::UiFamily::Classic);
+
+        let dir = std::env::temp_dir().join("bong_ui_family_roundtrip_test");
+        let path = dir.join("config.json");
+        let mut cfg = AppearanceConfig {
+            ui_family: bong::config::UiFamily::M3eExpressive,
+            ..Default::default()
+        };
+        cfg.save(&path);
+        let reloaded = AppearanceConfig::load(&path);
+        assert_eq!(reloaded.ui_family, bong::config::UiFamily::M3eExpressive);
+
+        cfg.ui_family = bong::config::UiFamily::Classic;
+        cfg.save(&path);
+        let reloaded_classic = AppearanceConfig::load(&path);
+        assert_eq!(reloaded_classic.ui_family, bong::config::UiFamily::Classic);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

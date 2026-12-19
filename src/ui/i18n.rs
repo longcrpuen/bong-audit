@@ -2,7 +2,7 @@
 
 pub use bong::config::{
     AppLanguage, CloseAction, M3eColorScheme, M3eContrast, M3eMotionPreset, M3eSeedSource,
-    localize_soundcloud_shelf_title,
+    UiFamily, localize_soundcloud_shelf_title,
 };
 
 use bong::models::{ChartKind, ExploreGenre};
@@ -153,19 +153,31 @@ pub fn m3e_motion_preset_label(_lang: AppLanguage, preset: M3eMotionPreset) -> &
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_ui_family_label(_lang: AppLanguage, family: UiFamily) -> &'static str {
+    family.display_name()
+}
+
 /// Localization keys for M3E wallpaper, color, motion, and Bento layout controls.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum M3eTextKey {
+    UiFamily,
+    DarkMode,
+    LightMode,
     ColorScheme,
     Contrast,
     SeedSource,
     CustomColor,
     MotionPreset,
+    AlbumShape,
     Wallpaper,
     ChooseWallpaper,
     ClearWallpaper,
     BackgroundScrim,
+    WallpaperNone,
+    WallpaperLoading,
+    WallpaperFormatHint,
     WallpaperErrInvalidPath,
     WallpaperErrUnsupportedFormat,
     WallpaperErrTooLarge,
@@ -177,20 +189,46 @@ pub enum M3eTextKey {
     BentoCenterStage,
     BentoEditorialSplit,
     BentoMinimalZen,
+    BentoStudio,
+    M3eSettings,
+    WidgetCatalog,
+    WidgetHeroArt,
+    WidgetPlayerControls,
+    WidgetUpNext,
+    WidgetQuickPicks,
+    WidgetAudioStats,
+    AllWidgetsVisible,
+    EmptyQueue,
+    NoTracksYet,
+    NoTrackPlaying,
+    CodecStream,
+    EqPreset,
+    Crossfade,
+    OfflineBadge,
+    OnlineBadge,
+    ExpandNav,
+    CollapseNav,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl M3eTextKey {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 46] = [
+        Self::UiFamily,
+        Self::DarkMode,
+        Self::LightMode,
         Self::ColorScheme,
         Self::Contrast,
         Self::SeedSource,
         Self::CustomColor,
         Self::MotionPreset,
+        Self::AlbumShape,
         Self::Wallpaper,
         Self::ChooseWallpaper,
         Self::ClearWallpaper,
         Self::BackgroundScrim,
+        Self::WallpaperNone,
+        Self::WallpaperLoading,
+        Self::WallpaperFormatHint,
         Self::WallpaperErrInvalidPath,
         Self::WallpaperErrUnsupportedFormat,
         Self::WallpaperErrTooLarge,
@@ -202,21 +240,49 @@ impl M3eTextKey {
         Self::BentoCenterStage,
         Self::BentoEditorialSplit,
         Self::BentoMinimalZen,
+        Self::BentoStudio,
+        Self::M3eSettings,
+        Self::WidgetCatalog,
+        Self::WidgetHeroArt,
+        Self::WidgetPlayerControls,
+        Self::WidgetUpNext,
+        Self::WidgetQuickPicks,
+        Self::WidgetAudioStats,
+        Self::AllWidgetsVisible,
+        Self::EmptyQueue,
+        Self::NoTracksYet,
+        Self::NoTrackPlaying,
+        Self::CodecStream,
+        Self::EqPreset,
+        Self::Crossfade,
+        Self::OfflineBadge,
+        Self::OnlineBadge,
+        Self::ExpandNav,
+        Self::CollapseNav,
     ];
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn m3e_text(lang: AppLanguage, key: M3eTextKey) -> &'static str {
     match key {
+        M3eTextKey::UiFamily => tr(lang, "Hệ giao diện", "UI Family"),
+        M3eTextKey::DarkMode => tr(lang, "Tối", "Dark"),
+        M3eTextKey::LightMode => tr(lang, "Sáng", "Light"),
         M3eTextKey::ColorScheme => tr(lang, "Bảng màu", "Color scheme"),
         M3eTextKey::Contrast => tr(lang, "Độ tương phản", "Contrast"),
         M3eTextKey::SeedSource => tr(lang, "Nguồn màu chủ đạo", "Color source"),
         M3eTextKey::CustomColor => tr(lang, "Màu tùy chọn", "Custom color"),
         M3eTextKey::MotionPreset => tr(lang, "Chuyển động", "Motion"),
+        M3eTextKey::AlbumShape => tr(lang, "Hình dáng bìa nhạc", "Album art shape"),
         M3eTextKey::Wallpaper => tr(lang, "Ảnh nền", "Wallpaper"),
         M3eTextKey::ChooseWallpaper => tr(lang, "Chọn ảnh nền", "Choose wallpaper"),
         M3eTextKey::ClearWallpaper => tr(lang, "Xóa ảnh nền", "Clear wallpaper"),
         M3eTextKey::BackgroundScrim => tr(lang, "Độ phủ tối nền", "Background scrim"),
+        M3eTextKey::WallpaperNone => tr(lang, "Chưa chọn ảnh nền", "No wallpaper selected"),
+        M3eTextKey::WallpaperLoading => tr(lang, "Đang tải ảnh nền...", "Loading wallpaper..."),
+        M3eTextKey::WallpaperFormatHint => {
+            tr(lang, "Chỉ hỗ trợ PNG / JPG (tối đa 25 MB)", "PNG / JPG only (max 25 MB)")
+        }
         M3eTextKey::WallpaperErrInvalidPath => tr(
             lang,
             "Đường dẫn ảnh nền không hợp lệ",
@@ -244,6 +310,25 @@ pub fn m3e_text(lang: AppLanguage, key: M3eTextKey) -> &'static str {
         M3eTextKey::BentoCenterStage => "Center Stage",
         M3eTextKey::BentoEditorialSplit => "Editorial Split",
         M3eTextKey::BentoMinimalZen => "Minimal Zen",
+        M3eTextKey::BentoStudio => "Bento Studio",
+        M3eTextKey::M3eSettings => tr(lang, "Tùy chỉnh M3E", "M3E Studio"),
+        M3eTextKey::WidgetCatalog => tr(lang, "Thêm thẻ", "Add widgets"),
+        M3eTextKey::WidgetHeroArt => tr(lang, "Bìa nhạc", "Album Art"),
+        M3eTextKey::WidgetPlayerControls => tr(lang, "Điều khiển phát", "Player Controls"),
+        M3eTextKey::WidgetUpNext => tr(lang, "Tiếp theo", "Up Next"),
+        M3eTextKey::WidgetQuickPicks => tr(lang, "Gợi ý nhanh", "Quick Picks"),
+        M3eTextKey::WidgetAudioStats => tr(lang, "Thông số âm thanh", "Audio Telemetry"),
+        M3eTextKey::AllWidgetsVisible => tr(lang, "Tất cả thẻ đang hiển thị", "All widgets are visible"),
+        M3eTextKey::EmptyQueue => tr(lang, "Hàng đợi trống", "Queue is empty"),
+        M3eTextKey::NoTracksYet => tr(lang, "Chưa có bài hát nào", "No tracks available yet"),
+        M3eTextKey::NoTrackPlaying => tr(lang, "Chưa phát bài nào", "Nothing playing"),
+        M3eTextKey::CodecStream => tr(lang, "Luồng phát", "Stream"),
+        M3eTextKey::EqPreset => "EQ",
+        M3eTextKey::Crossfade => tr(lang, "Chuyển bài", "Crossfade"),
+        M3eTextKey::OfflineBadge => tr(lang, "Ngoại tuyến", "Offline"),
+        M3eTextKey::OnlineBadge => tr(lang, "Trực tuyến", "Online"),
+        M3eTextKey::ExpandNav => tr(lang, "Mở rộng menu", "Expand rail"),
+        M3eTextKey::CollapseNav => tr(lang, "Thu gọn menu", "Collapse rail"),
     }
 }
 

@@ -146,6 +146,27 @@ impl AudioDspConfig {
     }
 }
 
+/// Top-level UI shell family (`Classic` default for backwards compatibility).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiFamily {
+    #[default]
+    Classic,
+    #[serde(alias = "m3e")]
+    M3eExpressive,
+}
+
+impl UiFamily {
+    pub const ALL: [Self; 2] = [Self::Classic, Self::M3eExpressive];
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::M3eExpressive => "M3E Expressive",
+        }
+    }
+}
+
 /// Default M3E dynamic seed RGB (`#B9D89C`, soft sage green).
 pub const DEFAULT_M3E_SEED: [u8; 3] = [0xB9, 0xD8, 0x9C];
 pub const DEFAULT_M3E_SEED_HEX: &str = "#B9D89C";
@@ -306,16 +327,11 @@ pub fn is_unsafe_wallpaper_path(raw: &str) -> bool {
         || trimmed.contains("://")
 }
 
-/// Returns `true` if `path` has an allowed static wallpaper image extension (`png`, `jpg`, `jpeg`, `webp`).
+/// Returns `true` if `path` has an allowed static wallpaper image extension (`png`, `jpg`, `jpeg`).
 pub fn has_allowed_wallpaper_ext(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .map(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp"
-            )
-        })
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
         .unwrap_or(false)
 }
 
@@ -586,5 +602,45 @@ mod tests {
         assert_eq!(parse_hex_rgb("#123"), None);
         assert_eq!(parse_hex_rgb("ZZZZZZ"), None);
         assert_eq!(format_hex_rgb([0x09, 0xAB, 0xCD]), "#09ABCD");
+    }
+
+    #[test]
+    fn ui_family_defaults_to_classic_and_roundtrips() {
+        #[derive(Deserialize)]
+        struct Wrap {
+            #[serde(default)]
+            ui_family: UiFamily,
+        }
+        let legacy: Wrap = serde_json::from_str("{}").expect("empty wrap");
+        assert_eq!(legacy.ui_family, UiFamily::Classic);
+
+        let alias: Wrap = serde_json::from_str(r#"{"ui_family":"m3e"}"#).expect("m3e alias");
+        assert_eq!(alias.ui_family, UiFamily::M3eExpressive);
+
+        let classic_json = serde_json::to_string(&UiFamily::Classic).expect("ser classic");
+        assert_eq!(classic_json, "\"classic\"");
+        assert_eq!(
+            serde_json::from_str::<UiFamily>(&classic_json).expect("de classic"),
+            UiFamily::Classic
+        );
+
+        let m3e_json = serde_json::to_string(&UiFamily::M3eExpressive).expect("ser m3e");
+        assert_eq!(m3e_json, "\"m3e-expressive\"");
+        assert_eq!(
+            serde_json::from_str::<UiFamily>(&m3e_json).expect("de m3e"),
+            UiFamily::M3eExpressive
+        );
+    }
+
+    #[test]
+    fn has_allowed_wallpaper_ext_accepts_only_png_and_jpg() {
+        assert!(has_allowed_wallpaper_ext(Path::new("wall.png")));
+        assert!(has_allowed_wallpaper_ext(Path::new("wall.PNG")));
+        assert!(has_allowed_wallpaper_ext(Path::new("wall.jpg")));
+        assert!(has_allowed_wallpaper_ext(Path::new("wall.JPEG")));
+        assert!(!has_allowed_wallpaper_ext(Path::new("wall.webp")));
+        assert!(!has_allowed_wallpaper_ext(Path::new("wall.WEBP")));
+        assert!(!has_allowed_wallpaper_ext(Path::new("wall.gif")));
+        assert!(!has_allowed_wallpaper_ext(Path::new("wall")));
     }
 }

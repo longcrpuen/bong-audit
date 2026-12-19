@@ -134,8 +134,7 @@ pub fn load_wallpaper(path: &Path, max_dim: u32) -> Result<LoadedWallpaper, Wall
         });
     }
 
-    // shortcut: Cargo.toml enables `jpeg` & `png` on `image` without `webp`; `.webp` passes extension
-    // validation and cleanly returns `WallpaperError::Decode` until the `webp` feature is added.
+    // Decode PNG or JPEG bytes off the UI thread.
     let img = image::load_from_memory(&bytes).map_err(|e| WallpaperError::Decode(e.to_string()))?;
     if img.width() == 0 || img.height() == 0 {
         return Err(WallpaperError::Decode("image has zero dimension".to_string()));
@@ -371,5 +370,23 @@ mod tests {
         assert_eq!(state.source_path(), None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_webp_at_extension_check() {
+        assert!(matches!(
+            load_wallpaper(
+                Path::new(r"C:\Wallpapers\photo.webp"),
+                DEFAULT_MAX_WALLPAPER_DIM
+            ),
+            Err(WallpaperError::UnsupportedExtension(_))
+        ));
+        assert!(matches!(
+            load_wallpaper(
+                Path::new(r"C:\Wallpapers\photo.WEBP"),
+                DEFAULT_MAX_WALLPAPER_DIM
+            ),
+            Err(WallpaperError::UnsupportedExtension(_))
+        ));
     }
 }

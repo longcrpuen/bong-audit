@@ -380,6 +380,7 @@ pub struct BongApp {
     sc: ScClient,
     engine: AudioEngine,
     pub shell: UiShell,
+    m3e_shell: crate::ui::m3e::M3eShellState,
     window_visible: bool,
     window_minimized: bool,
     window_fullscreen: bool,
@@ -606,6 +607,7 @@ impl BongApp {
             sc,
             engine,
             shell,
+            m3e_shell: crate::ui::m3e::M3eShellState::default(),
             window_visible: true,
             window_minimized: false,
             window_fullscreen: false,
@@ -901,10 +903,19 @@ impl BongApp {
         self.engine.clone()
     }
 
+    #[inline]
+    fn is_m3e_active(&self) -> bool {
+        self.shell.classic().appearance.ui_family == bong::config::UiFamily::M3eExpressive
+            && !self.is_mini_player()
+    }
+
     pub fn set_window_visibility(&mut self, visible: bool, minimized: bool) {
         self.window_visible = visible;
         self.window_minimized = minimized;
         self.engine.set_window_hidden(!visible || minimized);
+        if !visible || minimized {
+            self.m3e_shell.release_wallpaper_buffers();
+        }
     }
 
     pub fn evict_non_pinned_artwork(&mut self) {
@@ -943,6 +954,8 @@ impl BongApp {
             self.search_state.playlists_loaded = false;
             self.search_state.artists_loaded = false;
         }
+
+        self.m3e_shell.release_wallpaper_buffers();
     }
 
     pub fn set_window_fullscreen(&mut self, fullscreen: bool) {
@@ -957,12 +970,17 @@ impl BongApp {
     pub fn on_gpu_device_reset(&mut self, ctx: &egui::Context) {
         self.artwork.clear_gpu_textures();
         self.wallpaper_backdrop.clear();
+        self.m3e_shell.on_gpu_device_reset();
         self.shell.classic_mut().clear_gpu_textures(ctx);
         self.apply_initial_ui(ctx);
     }
 
     pub fn clear_rgba(&self) -> [f32; 4] {
-        self.shell.clear_rgba()
+        if self.is_m3e_active() {
+            self.m3e_shell.clear_rgba()
+        } else {
+            self.shell.clear_rgba()
+        }
     }
 
     pub fn smooth_scroll(&self) -> bool {
@@ -970,7 +988,11 @@ impl BongApp {
     }
 
     pub fn has_active_animation(&self) -> bool {
-        self.shell.has_active_animation()
+        if self.is_m3e_active() {
+            self.m3e_shell.needs_repaint()
+        } else {
+            self.shell.has_active_animation()
+        }
     }
 
     pub fn has_active_scroll(&self) -> bool {
@@ -978,11 +1000,19 @@ impl BongApp {
     }
 
     pub fn is_backdrop_animating(&self) -> bool {
-        self.shell.classic().is_backdrop_animating()
+        if self.is_m3e_active() {
+            false
+        } else {
+            self.shell.classic().is_backdrop_animating()
+        }
     }
 
     pub fn is_shader_only_animating(&self) -> bool {
-        self.shell.classic().is_shader_only_animating() || self.was_playing_last_frame
+        if self.is_m3e_active() {
+            self.was_playing_last_frame
+        } else {
+            self.shell.classic().is_shader_only_animating() || self.was_playing_last_frame
+        }
     }
 
     pub fn is_equalizer_active(&self) -> bool {
@@ -5173,46 +5203,50 @@ impl BongApp {
                 self.error_msg.as_deref()
             };
             let UiShell::Classic(ref mut classic) = self.shell;
-            classic.render_frame(
-                ctx,
-                ClassicFrameInput {
-                    state: &state,
-                    audio_level: self.engine.audio_level(),
-                    account: &mut self.account,
-                    feed_state: &self.feed_state,
-                    liked_ids: &self.liked_ids,
-                    liked_tracks: &self.liked_tracks,
-                    history: &self.history,
-                    home_feed: &self.home_feed,
-                    np_related_tracks,
-                    np_artist_tracks: &np_artist_tracks,
-                    np_related_loading,
-                    explore_state: &self.explore_state,
-                    search_state: &self.search_state,
-                    artist_page: self.artist_page.as_ref(),
-                    playlist_page: self.playlist_page.as_ref(),
-                    is_searching: self.is_searching,
-                    status_msg,
-                    error_msg: err_ref,
-                    has_dismissable_error: self.error_msg.is_some(),
-                    ram: self.ram,
-                    gpu_adapter_name: &self.gpu_adapter_name,
-                    window_maximized,
-                    window_fullscreen: self.window_fullscreen,
-                    window_visible: self.window_visible,
-                    window_minimized: self.window_minimized,
-                    theme_preset: self.theme_preset,
-                    wallpaper_path: self.wallpaper_path.as_deref(),
-                    wallpaper_backdrop: &mut self.wallpaper_backdrop,
-                    artwork: &mut self.artwork,
-                    row_drag: &mut self.row_drag,
-                    volume_wheel: &mut self.volume_wheel,
-                    seek_wheel: &mut self.seek_wheel,
-                    cache_storage: &mut self.cache_storage,
-                    data_dir: &self.data_dir,
-                    downloads: &mut self.downloads_ui,
-                },
-            )
+            let frame_input = ClassicFrameInput {
+                state: &state,
+                audio_level: self.engine.audio_level(),
+                account: &mut self.account,
+                feed_state: &self.feed_state,
+                liked_ids: &self.liked_ids,
+                liked_tracks: &self.liked_tracks,
+                history: &self.history,
+                home_feed: &self.home_feed,
+                np_related_tracks,
+                np_artist_tracks: &np_artist_tracks,
+                np_related_loading,
+                explore_state: &self.explore_state,
+                search_state: &self.search_state,
+                artist_page: self.artist_page.as_ref(),
+                playlist_page: self.playlist_page.as_ref(),
+                is_searching: self.is_searching,
+                status_msg,
+                error_msg: err_ref,
+                has_dismissable_error: self.error_msg.is_some(),
+                ram: self.ram,
+                gpu_adapter_name: &self.gpu_adapter_name,
+                window_maximized,
+                window_fullscreen: self.window_fullscreen,
+                window_visible: self.window_visible,
+                window_minimized: self.window_minimized,
+                theme_preset: self.theme_preset,
+                wallpaper_path: self.wallpaper_path.as_deref(),
+                wallpaper_backdrop: &mut self.wallpaper_backdrop,
+                artwork: &mut self.artwork,
+                row_drag: &mut self.row_drag,
+                volume_wheel: &mut self.volume_wheel,
+                seek_wheel: &mut self.seek_wheel,
+                cache_storage: &mut self.cache_storage,
+                data_dir: &self.data_dir,
+                downloads: &mut self.downloads_ui,
+            };
+            let use_m3e = classic.appearance.ui_family == bong::config::UiFamily::M3eExpressive
+                && !classic.mini_player;
+            if use_m3e {
+                self.m3e_shell.render_frame(ctx, classic, frame_input)
+            } else {
+                classic.render_frame(ctx, frame_input)
+            }
         };
         // Sweep stale/over-budget covers AFTER render_frame updates `drawn` on visible covers.
         self.artwork.sweep(Instant::now());
@@ -5330,17 +5364,30 @@ impl BongApp {
                 .is_some_and(|p| p.is_loading_any())
             || self.feed_state.is_loading_any()
             || self.account.is_busy();
-        let eq_shown = equalizer_shown(ctx);
+        let use_m3e = self.is_m3e_active();
+        let eq_shown = if use_m3e { false } else { equalizer_shown(ctx) };
         self.equalizer_active_last_frame = !window_hidden && eq_shown && state.is_playing;
         let classic = self.shell.classic();
         let next_repaint = compute_next_repaint(RepaintScheduleInput {
             window_hidden,
-            has_active_animation: classic.has_active_animation(),
+            has_active_animation: if use_m3e {
+                self.m3e_shell.needs_repaint()
+            } else {
+                classic.has_active_animation()
+            },
             active_scroll: classic.has_active_scroll(),
             active_interaction: input_activity.active_interaction,
             pointer_moved: input_activity.pointer_moved,
-            bg_drift_active: classic.bg_drift_active || classic.backdrop_animating,
-            disc_spin_active: classic.disc_spin_active,
+            bg_drift_active: if use_m3e {
+                false
+            } else {
+                classic.bg_drift_active || classic.backdrop_animating
+            },
+            disc_spin_active: if use_m3e {
+                false
+            } else {
+                classic.disc_spin_active
+            },
             skeleton_shown: skeleton_shown(ctx),
             equalizer_shown: eq_shown,
             pending_key_seek: classic.seek_latch.pending_key_seek.is_some(),

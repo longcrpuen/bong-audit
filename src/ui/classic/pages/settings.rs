@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use bong::audio::{AudioState, ProcessMemoryMb, eq};
-use bong::config::{AppLanguage, AudioDspConfig, CloseAction};
+use bong::config::{AppLanguage, AudioDspConfig, CloseAction, UiFamily};
 use bong::models::{CrossfadeStyle, MAX_CROSSFADE_MS, format_bytes_human};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Pos2, Rect, RichText,
@@ -264,7 +264,12 @@ fn render_settings_tab_bar(ui: &mut egui::Ui, theme: &BongTheme, active_tab: &mu
         });
 }
 
-fn render_theme_family_header(ui: &mut egui::Ui, theme: &BongTheme, cfg: &mut AppearanceConfig) {
+fn render_theme_family_header(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    cfg: &mut AppearanceConfig,
+    changed: &mut bool,
+) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
         ui.label(
@@ -273,18 +278,23 @@ fn render_theme_family_header(ui: &mut egui::Ui, theme: &BongTheme, cfg: &mut Ap
                 .color(theme.on_surface),
         );
         for fam in ThemeFamily::ALL {
-            let active = cfg.theme_family == fam;
-            let available = fam.is_available();
+            let target_ui = match fam {
+                ThemeFamily::Classic => Some(UiFamily::Classic),
+                ThemeFamily::M3e => Some(UiFamily::M3eExpressive),
+                ThemeFamily::Rice => None,
+            };
+            let available = target_ui.is_some();
+            let active = target_ui == Some(cfg.ui_family);
             let (fill, _, chip_fg) = theme.chip(active);
             let fg = if available { chip_fg } else { theme.text_faint };
-            let label = if available {
-                fam.display_name().to_string()
-            } else {
-                format!(
+            let label = match fam {
+                ThemeFamily::Classic => fam.display_name().to_string(),
+                ThemeFamily::M3e => UiFamily::M3eExpressive.display_name().to_string(),
+                ThemeFamily::Rice => format!(
                     "{} • {}",
                     fam.display_name(),
                     theme.tr("Sắp ra mắt", "Coming soon")
-                )
+                ),
             };
             let btn = egui::Button::new(RichText::new(label).font(theme.medium(12.0)).color(fg))
                 .fill(fill)
@@ -295,8 +305,11 @@ fn render_theme_family_header(ui: &mut egui::Ui, theme: &BongTheme, cfg: &mut Ap
             if available && resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            if available && resp.clicked() {
-                cfg.theme_family = fam;
+            if let Some(next_ui) = target_ui {
+                if resp.clicked() && !active {
+                    cfg.ui_family = next_ui;
+                    *changed = true;
+                }
             }
         }
     });
@@ -319,7 +332,7 @@ fn render_appearance_section(
 
     arrive::item(ui, settings_since, 0, arrive::RISE, |ui| {
         classic_section_card(ui, theme, |ui| {
-            render_theme_family_header(ui, theme, cfg);
+            render_theme_family_header(ui, theme, cfg, changed);
             ui.add_space(12.0);
 
             let avail_w = ui.available_width();
