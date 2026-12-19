@@ -1,6 +1,9 @@
 //! Lightweight app-wide Vietnamese (default) / English localization helpers.
 
-pub use bong::config::{AppLanguage, CloseAction, localize_soundcloud_shelf_title};
+pub use bong::config::{
+    AppLanguage, CloseAction, M3eColorScheme, M3eContrast, M3eMotionPreset, M3eSeedSource,
+    localize_soundcloud_shelf_title,
+};
 
 use bong::models::{ChartKind, ExploreGenre};
 
@@ -105,6 +108,142 @@ pub fn preset_blurb(lang: AppLanguage, preset: PresetId) -> &'static str {
             "Lấy màu hệ thống Windows, chỉ báo thanh bên dạng vạch.",
             "Follows Windows system accent with left-bar sidebar indicator.",
         ),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_scheme_label(lang: AppLanguage, scheme: M3eColorScheme) -> &'static str {
+    match scheme {
+        M3eColorScheme::Expressive => tr(lang, "Biểu cảm", "Expressive"),
+        M3eColorScheme::Vibrant => tr(lang, "Rực rỡ", "Vibrant"),
+        M3eColorScheme::TonalSpot => tr(lang, "Sắc độ cân bằng", "Tonal Spot"),
+        M3eColorScheme::Fidelity => tr(lang, "Trung thực", "Fidelity"),
+        M3eColorScheme::Content => tr(lang, "Hài hòa nội dung", "Content"),
+        M3eColorScheme::Rainbow => tr(lang, "Cầu vồng", "Rainbow"),
+        M3eColorScheme::FruitSalad => tr(lang, "Đa sắc", "Fruit Salad"),
+        M3eColorScheme::Neutral => tr(lang, "Trung tính", "Neutral"),
+        M3eColorScheme::Monochrome => tr(lang, "Đơn sắc", "Monochrome"),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_contrast_label(lang: AppLanguage, contrast: M3eContrast) -> &'static str {
+    match contrast {
+        M3eContrast::Standard => tr(lang, "Tiêu chuẩn", "Standard"),
+        M3eContrast::Medium => tr(lang, "Trung bình", "Medium"),
+        M3eContrast::High => tr(lang, "Cao", "High"),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_seed_source_label(lang: AppLanguage, source: M3eSeedSource) -> &'static str {
+    match source {
+        M3eSeedSource::AlbumArt => tr(lang, "Bìa nhạc", "Album Art"),
+        M3eSeedSource::Wallpaper => tr(lang, "Ảnh nền", "Wallpaper"),
+        M3eSeedSource::Custom => tr(lang, "Màu tùy chọn", "Custom Color"),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_motion_preset_label(_lang: AppLanguage, preset: M3eMotionPreset) -> &'static str {
+    match preset {
+        M3eMotionPreset::Expressive => "Expressive",
+        M3eMotionPreset::Standard => "Standard",
+        M3eMotionPreset::Fluid => "Fluid",
+    }
+}
+
+/// Localization keys for M3E wallpaper, color, motion, and Bento layout controls.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum M3eTextKey {
+    ColorScheme,
+    Contrast,
+    SeedSource,
+    CustomColor,
+    MotionPreset,
+    Wallpaper,
+    ChooseWallpaper,
+    ClearWallpaper,
+    BackgroundScrim,
+    WallpaperErrInvalidPath,
+    WallpaperErrUnsupportedFormat,
+    WallpaperErrTooLarge,
+    WallpaperErrLoadFailed,
+    BentoPreset,
+    EditLayout,
+    Done,
+    ResetLayout,
+    BentoCenterStage,
+    BentoEditorialSplit,
+    BentoMinimalZen,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl M3eTextKey {
+    pub const ALL: [Self; 20] = [
+        Self::ColorScheme,
+        Self::Contrast,
+        Self::SeedSource,
+        Self::CustomColor,
+        Self::MotionPreset,
+        Self::Wallpaper,
+        Self::ChooseWallpaper,
+        Self::ClearWallpaper,
+        Self::BackgroundScrim,
+        Self::WallpaperErrInvalidPath,
+        Self::WallpaperErrUnsupportedFormat,
+        Self::WallpaperErrTooLarge,
+        Self::WallpaperErrLoadFailed,
+        Self::BentoPreset,
+        Self::EditLayout,
+        Self::Done,
+        Self::ResetLayout,
+        Self::BentoCenterStage,
+        Self::BentoEditorialSplit,
+        Self::BentoMinimalZen,
+    ];
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_text(lang: AppLanguage, key: M3eTextKey) -> &'static str {
+    match key {
+        M3eTextKey::ColorScheme => tr(lang, "Bảng màu", "Color scheme"),
+        M3eTextKey::Contrast => tr(lang, "Độ tương phản", "Contrast"),
+        M3eTextKey::SeedSource => tr(lang, "Nguồn màu chủ đạo", "Color source"),
+        M3eTextKey::CustomColor => tr(lang, "Màu tùy chọn", "Custom color"),
+        M3eTextKey::MotionPreset => tr(lang, "Chuyển động", "Motion"),
+        M3eTextKey::Wallpaper => tr(lang, "Ảnh nền", "Wallpaper"),
+        M3eTextKey::ChooseWallpaper => tr(lang, "Chọn ảnh nền", "Choose wallpaper"),
+        M3eTextKey::ClearWallpaper => tr(lang, "Xóa ảnh nền", "Clear wallpaper"),
+        M3eTextKey::BackgroundScrim => tr(lang, "Độ phủ tối nền", "Background scrim"),
+        M3eTextKey::WallpaperErrInvalidPath => tr(
+            lang,
+            "Đường dẫn ảnh nền không hợp lệ",
+            "Invalid wallpaper path",
+        ),
+        M3eTextKey::WallpaperErrUnsupportedFormat => tr(
+            lang,
+            "Định dạng ảnh nền không được hỗ trợ",
+            "Unsupported wallpaper format",
+        ),
+        M3eTextKey::WallpaperErrTooLarge => tr(
+            lang,
+            "Ảnh nền vượt quá giới hạn 25 MB",
+            "Wallpaper exceeds the 25 MB limit",
+        ),
+        M3eTextKey::WallpaperErrLoadFailed => tr(
+            lang,
+            "Không thể tải ảnh nền",
+            "Failed to load wallpaper",
+        ),
+        M3eTextKey::BentoPreset => tr(lang, "Bố cục Bento", "Bento layout"),
+        M3eTextKey::EditLayout => tr(lang, "Sửa bố cục", "Edit Layout"),
+        M3eTextKey::Done => tr(lang, "Xong", "Done"),
+        M3eTextKey::ResetLayout => tr(lang, "Đặt lại bố cục", "Reset layout"),
+        M3eTextKey::BentoCenterStage => "Center Stage",
+        M3eTextKey::BentoEditorialSplit => "Editorial Split",
+        M3eTextKey::BentoMinimalZen => "Minimal Zen",
     }
 }
 
@@ -294,5 +433,74 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn contains_emoji(s: &str) -> bool {
+        s.chars().any(|ch| {
+            let cp = ch as u32;
+            (0x1F300..=0x1FAFF).contains(&cp)
+                || (0x2600..=0x27BF).contains(&cp)
+                || cp == 0xFE0F
+                || cp == 0x200D
+        })
+    }
+
+    #[test]
+    fn m3e_i18n_keys_return_non_empty_vi_and_en_without_emoji() {
+        for lang in [AppLanguage::Vi, AppLanguage::En] {
+            for scheme in M3eColorScheme::ALL {
+                let s = m3e_scheme_label(lang, scheme);
+                assert!(!s.trim().is_empty(), "{lang:?} {scheme:?} empty");
+                assert!(!contains_emoji(s), "{lang:?} {scheme:?} contains emoji: {s:?}");
+            }
+            for contrast in M3eContrast::ALL {
+                let s = m3e_contrast_label(lang, contrast);
+                assert!(!s.trim().is_empty(), "{lang:?} {contrast:?} empty");
+                assert!(!contains_emoji(s), "{lang:?} {contrast:?} contains emoji: {s:?}");
+            }
+            for src in M3eSeedSource::ALL {
+                let s = m3e_seed_source_label(lang, src);
+                assert!(!s.trim().is_empty(), "{lang:?} {src:?} empty");
+                assert!(!contains_emoji(s), "{lang:?} {src:?} contains emoji: {s:?}");
+            }
+            for motion in M3eMotionPreset::ALL {
+                let s = m3e_motion_preset_label(lang, motion);
+                assert!(!s.trim().is_empty(), "{lang:?} {motion:?} empty");
+                assert!(!contains_emoji(s), "{lang:?} {motion:?} contains emoji: {s:?}");
+            }
+            for key in M3eTextKey::ALL {
+                let s = m3e_text(lang, key);
+                assert!(!s.trim().is_empty(), "{lang:?} {key:?} empty");
+                assert!(!contains_emoji(s), "{lang:?} {key:?} contains emoji: {s:?}");
+            }
+        }
+
+        // Spot-check key Vi/En pairs required by Wave UI-1a.
+        assert_eq!(m3e_contrast_label(AppLanguage::Vi, M3eContrast::Standard), "Tiêu chuẩn");
+        assert_eq!(m3e_contrast_label(AppLanguage::En, M3eContrast::Standard), "Standard");
+        assert_eq!(m3e_contrast_label(AppLanguage::Vi, M3eContrast::Medium), "Trung bình");
+        assert_eq!(m3e_contrast_label(AppLanguage::En, M3eContrast::Medium), "Medium");
+        assert_eq!(m3e_contrast_label(AppLanguage::Vi, M3eContrast::High), "Cao");
+        assert_eq!(m3e_contrast_label(AppLanguage::En, M3eContrast::High), "High");
+
+        assert_eq!(m3e_seed_source_label(AppLanguage::Vi, M3eSeedSource::AlbumArt), "Bìa nhạc");
+        assert_eq!(m3e_seed_source_label(AppLanguage::En, M3eSeedSource::AlbumArt), "Album Art");
+        assert_eq!(m3e_seed_source_label(AppLanguage::Vi, M3eSeedSource::Wallpaper), "Ảnh nền");
+        assert_eq!(m3e_seed_source_label(AppLanguage::En, M3eSeedSource::Wallpaper), "Wallpaper");
+        assert_eq!(m3e_seed_source_label(AppLanguage::Vi, M3eSeedSource::Custom), "Màu tùy chọn");
+        assert_eq!(m3e_seed_source_label(AppLanguage::En, M3eSeedSource::Custom), "Custom Color");
+
+        assert_eq!(m3e_text(AppLanguage::Vi, M3eTextKey::ChooseWallpaper), "Chọn ảnh nền");
+        assert_eq!(m3e_text(AppLanguage::En, M3eTextKey::ChooseWallpaper), "Choose wallpaper");
+        assert_eq!(m3e_text(AppLanguage::Vi, M3eTextKey::ClearWallpaper), "Xóa ảnh nền");
+        assert_eq!(m3e_text(AppLanguage::En, M3eTextKey::ClearWallpaper), "Clear wallpaper");
+        assert_eq!(m3e_text(AppLanguage::Vi, M3eTextKey::BackgroundScrim), "Độ phủ tối nền");
+        assert_eq!(m3e_text(AppLanguage::En, M3eTextKey::BackgroundScrim), "Background scrim");
+        assert_eq!(m3e_text(AppLanguage::Vi, M3eTextKey::EditLayout), "Sửa bố cục");
+        assert_eq!(m3e_text(AppLanguage::En, M3eTextKey::EditLayout), "Edit Layout");
+        assert_eq!(m3e_text(AppLanguage::Vi, M3eTextKey::Done), "Xong");
+        assert_eq!(m3e_text(AppLanguage::En, M3eTextKey::Done), "Done");
+        assert_eq!(m3e_text(AppLanguage::Vi, M3eTextKey::ResetLayout), "Đặt lại bố cục");
+        assert_eq!(m3e_text(AppLanguage::En, M3eTextKey::ResetLayout), "Reset layout");
     }
 }

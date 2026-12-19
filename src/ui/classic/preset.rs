@@ -1197,6 +1197,8 @@ pub struct AppearanceConfig {
     pub audio_dsp: bong::config::AudioDspConfig,
     #[serde(flatten)]
     pub system: bong::config::SystemConfig,
+    #[serde(default)]
+    pub m3e: bong::config::M3eConfig,
 }
 
 impl Default for AppearanceConfig {
@@ -1228,6 +1230,7 @@ impl Default for AppearanceConfig {
             language: bong::config::AppLanguage::default(),
             audio_dsp: bong::config::AudioDspConfig::default(),
             system: bong::config::SystemConfig::default(),
+            m3e: bong::config::M3eConfig::default(),
         }
     }
 }
@@ -1270,6 +1273,7 @@ impl AppearanceConfig {
         }
 
         self.audio_dsp.sanitize();
+        self.m3e.sanitize();
     }
 
     pub fn resolved_font(&self) -> UiFontFamily {
@@ -1813,6 +1817,7 @@ mod tests {
             bong::config::CloseAction::MinimizeToTray
         );
         assert_eq!(empty.system.mini_player_pos, None);
+        assert_eq!(empty.m3e, bong::config::M3eConfig::default());
 
         // Backward compatibility: legacy `shelf_title_lang` key maps to `language`.
         let legacy_en: AppearanceConfig =
@@ -1841,12 +1846,22 @@ mod tests {
         s.audio_dsp.taskbar_thumbbar = false;
         s.system.close_action = bong::config::CloseAction::SwitchToMiniPlayer;
         s.system.mini_player_pos = Some((120, 240));
+        s.m3e.color_scheme = bong::config::M3eColorScheme::Vibrant;
+        s.m3e.contrast = bong::config::M3eContrast::Medium;
+        s.m3e.wallpaper_scrim = 9.0; // out of range: save() must sanitize to 0.85
+        s.m3e.custom_seed_hex = "bad".to_string(); // invalid hex: save() must fallback to #B9D89C
+        s.m3e.wallpaper_path = Some(r"\\server\share\bad.png".to_string()); // UNC: must clear
         s.save(&path);
 
         let reloaded = AppearanceConfig::load(&path);
         assert_eq!(reloaded.audio_dsp, s.audio_dsp);
         assert_eq!(reloaded.language, bong::config::AppLanguage::En);
         assert_eq!(reloaded.system, s.system);
+        assert_eq!(reloaded.m3e.color_scheme, bong::config::M3eColorScheme::Vibrant);
+        assert_eq!(reloaded.m3e.contrast, bong::config::M3eContrast::Medium);
+        assert_eq!(reloaded.m3e.wallpaper_scrim, bong::config::M3E_SCRIM_MAX);
+        assert_eq!(reloaded.m3e.custom_seed_hex, bong::config::DEFAULT_M3E_SEED_HEX);
+        assert_eq!(reloaded.m3e.wallpaper_path, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

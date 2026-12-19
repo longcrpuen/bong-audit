@@ -4,6 +4,7 @@ pub mod classic;
 pub mod color;
 pub mod fonts;
 pub mod i18n;
+pub mod m3e;
 pub mod row_drag;
 pub mod seek_wheel;
 pub mod state;

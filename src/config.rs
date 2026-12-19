@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 use crate::audio::eq::{Gains, MAX_DB};
@@ -144,6 +146,217 @@ impl AudioDspConfig {
     }
 }
 
+/// Default M3E dynamic seed RGB (`#B9D89C`, soft sage green).
+pub const DEFAULT_M3E_SEED: [u8; 3] = [0xB9, 0xD8, 0x9C];
+pub const DEFAULT_M3E_SEED_HEX: &str = "#B9D89C";
+pub const M3E_SCRIM_MIN: f32 = 0.20;
+pub const M3E_SCRIM_MAX: f32 = 0.85;
+pub const M3E_SCRIM_DEFAULT: f32 = 0.55;
+pub const M3E_GRID_COLS: u8 = 12;
+pub const M3E_GRID_MAX_H: u8 = 12;
+pub const DEFAULT_M3E_ALBUM_SHAPE: &str = "cookie_9";
+pub const DEFAULT_M3E_BENTO_PRESET: &str = "center_stage";
+
+/// Material 3 Expressive dynamic color schemes (9 variants).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum M3eColorScheme {
+    #[default]
+    Expressive,
+    Vibrant,
+    TonalSpot,
+    Fidelity,
+    Content,
+    Rainbow,
+    FruitSalad,
+    Neutral,
+    Monochrome,
+}
+
+impl M3eColorScheme {
+    pub const ALL: [Self; 9] = [
+        Self::Expressive,
+        Self::Vibrant,
+        Self::TonalSpot,
+        Self::Fidelity,
+        Self::Content,
+        Self::Rainbow,
+        Self::FruitSalad,
+        Self::Neutral,
+        Self::Monochrome,
+    ];
+}
+
+/// Material 3 contrast level for tonal separation and WCAG contrast floors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum M3eContrast {
+    #[default]
+    Standard,
+    Medium,
+    High,
+}
+
+impl M3eContrast {
+    pub const ALL: [Self; 3] = [Self::Standard, Self::Medium, Self::High];
+}
+
+/// Dynamic palette seed source for the M3E shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum M3eSeedSource {
+    #[default]
+    AlbumArt,
+    Wallpaper,
+    Custom,
+}
+
+impl M3eSeedSource {
+    pub const ALL: [Self; 3] = [Self::AlbumArt, Self::Wallpaper, Self::Custom];
+}
+
+/// Motion physics preset for M3E transitions and spring animations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum M3eMotionPreset {
+    #[default]
+    Expressive,
+    Standard,
+    Fluid,
+}
+
+impl M3eMotionPreset {
+    pub const ALL: [Self; 3] = [Self::Expressive, Self::Standard, Self::Fluid];
+}
+
+/// Grid placement of a single widget in the 12-column M3E Bento layout.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct M3eWidgetPlacement {
+    pub id: String,
+    pub col: u8,
+    pub row: u8,
+    pub w: u8,
+    pub h: u8,
+}
+
+/// Persisted Material 3 Expressive shell preferences stored under `"m3e"` in `config.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct M3eConfig {
+    pub color_scheme: M3eColorScheme,
+    pub contrast: M3eContrast,
+    pub seed_source: M3eSeedSource,
+    pub custom_seed_hex: String,
+    pub wallpaper_enabled: bool,
+    pub wallpaper_path: Option<String>,
+    pub wallpaper_scrim: f32,
+    pub cached_wallpaper_seed: Option<[u8; 3]>,
+    pub motion_preset: M3eMotionPreset,
+    pub album_shape: String,
+    pub bento_preset: String,
+    pub bento_widgets: Vec<M3eWidgetPlacement>,
+}
+
+impl Default for M3eConfig {
+    fn default() -> Self {
+        Self {
+            color_scheme: M3eColorScheme::Expressive,
+            contrast: M3eContrast::Standard,
+            seed_source: M3eSeedSource::AlbumArt,
+            custom_seed_hex: DEFAULT_M3E_SEED_HEX.to_string(),
+            wallpaper_enabled: false,
+            wallpaper_path: None,
+            wallpaper_scrim: M3E_SCRIM_DEFAULT,
+            cached_wallpaper_seed: None,
+            motion_preset: M3eMotionPreset::Expressive,
+            album_shape: DEFAULT_M3E_ALBUM_SHAPE.to_string(),
+            bento_preset: DEFAULT_M3E_BENTO_PRESET.to_string(),
+            bento_widgets: Vec::new(),
+        }
+    }
+}
+
+/// Parses a `#RRGGBB` or `RRGGBB` hex string into sRGB `[r, g, b]`.
+pub fn parse_hex_rgb(input: &str) -> Option<[u8; 3]> {
+    let trimmed = input.trim();
+    let s = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+/// Formats an sRGB `[r, g, b]` triple as uppercase `#RRGGBB`.
+pub fn format_hex_rgb(rgb: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
+
+/// Returns `true` when `raw` looks like a UNC, network, device, URI, or NUL-containing path.
+pub fn is_unsafe_wallpaper_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with(r"\??\")
+        || trimmed.contains("://")
+}
+
+/// Returns `true` if `path` has an allowed static wallpaper image extension (`png`, `jpg`, `jpeg`, `webp`).
+pub fn has_allowed_wallpaper_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp"
+            )
+        })
+        .unwrap_or(false)
+}
+
+impl M3eConfig {
+    /// Clamps numeric ranges, normalizes custom hex seed, clears unsafe wallpaper paths,
+    /// and bounds Bento widget placements to the 12-column grid.
+    pub fn sanitize(&mut self) {
+        if !self.wallpaper_scrim.is_finite() {
+            self.wallpaper_scrim = M3E_SCRIM_DEFAULT;
+        }
+        self.wallpaper_scrim = self.wallpaper_scrim.clamp(M3E_SCRIM_MIN, M3E_SCRIM_MAX);
+
+        self.custom_seed_hex = parse_hex_rgb(&self.custom_seed_hex)
+            .map(format_hex_rgb)
+            .unwrap_or_else(|| DEFAULT_M3E_SEED_HEX.to_string());
+
+        self.wallpaper_path = self.wallpaper_path.take().and_then(|raw| {
+            let trimmed = raw.trim();
+            if is_unsafe_wallpaper_path(trimmed) || !has_allowed_wallpaper_ext(Path::new(trimmed)) {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+
+        if self.album_shape.trim().is_empty() {
+            self.album_shape = DEFAULT_M3E_ALBUM_SHAPE.to_string();
+        }
+        if self.bento_preset.trim().is_empty() {
+            self.bento_preset = DEFAULT_M3E_BENTO_PRESET.to_string();
+        }
+
+        for widget in &mut self.bento_widgets {
+            widget.col = widget.col.min(M3E_GRID_COLS - 1);
+            let max_w = M3E_GRID_COLS - widget.col;
+            widget.w = widget.w.clamp(1, max_w);
+            widget.h = widget.h.clamp(1, M3E_GRID_MAX_H);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,5 +467,124 @@ mod tests {
             let parsed: SystemConfig = serde_json::from_str(&raw).expect("deserialize");
             assert_eq!(parsed, cfg);
         }
+    }
+
+    #[test]
+    fn m3e_config_legacy_json_deserializes_with_defaults() {
+        let cfg: M3eConfig = serde_json::from_str("{}").expect("empty m3e json");
+        assert_eq!(cfg.color_scheme, M3eColorScheme::Expressive);
+        assert_eq!(cfg.contrast, M3eContrast::Standard);
+        assert_eq!(cfg.seed_source, M3eSeedSource::AlbumArt);
+        assert_eq!(cfg.custom_seed_hex, "#B9D89C");
+        assert!(!cfg.wallpaper_enabled);
+        assert_eq!(cfg.wallpaper_path, None);
+        assert_eq!(cfg.wallpaper_scrim, 0.55);
+        assert_eq!(cfg.cached_wallpaper_seed, None);
+        assert_eq!(cfg.motion_preset, M3eMotionPreset::Expressive);
+        assert_eq!(cfg.album_shape, "cookie_9");
+        assert_eq!(cfg.bento_preset, "center_stage");
+        assert!(cfg.bento_widgets.is_empty());
+    }
+
+    #[test]
+    fn m3e_config_sanitize_clamps_scrim_hex_unc_paths_and_bento_grid() {
+        let mut cfg = M3eConfig {
+            wallpaper_scrim: 2.5,
+            custom_seed_hex: "not-a-hex".to_string(),
+            wallpaper_path: Some(r"\\server\share\wall.png".to_string()),
+            album_shape: "   ".to_string(),
+            bento_preset: String::new(),
+            bento_widgets: vec![
+                M3eWidgetPlacement {
+                    id: "hero".to_string(),
+                    col: 20,
+                    row: 1,
+                    w: 0,
+                    h: 50,
+                },
+                M3eWidgetPlacement {
+                    id: "queue".to_string(),
+                    col: 8,
+                    row: 2,
+                    w: 9,
+                    h: 0,
+                },
+            ],
+            ..M3eConfig::default()
+        };
+        cfg.sanitize();
+
+        assert_eq!(cfg.wallpaper_scrim, M3E_SCRIM_MAX);
+        assert_eq!(cfg.custom_seed_hex, DEFAULT_M3E_SEED_HEX);
+        assert_eq!(cfg.wallpaper_path, None);
+        assert_eq!(cfg.album_shape, DEFAULT_M3E_ALBUM_SHAPE);
+        assert_eq!(cfg.bento_preset, DEFAULT_M3E_BENTO_PRESET);
+        assert_eq!(cfg.bento_widgets[0].col, 11);
+        assert_eq!(cfg.bento_widgets[0].w, 1);
+        assert_eq!(cfg.bento_widgets[0].h, 12);
+        assert_eq!(cfg.bento_widgets[1].col, 8);
+        assert_eq!(cfg.bento_widgets[1].w, 4);
+        assert_eq!(cfg.bento_widgets[1].h, 1);
+
+        // Lower bound, NaN scrim, lowercase hex normalization, and forward-slash UNC rejection.
+        cfg.wallpaper_scrim = f32::NAN;
+        cfg.custom_seed_hex = " a1b2c3 ".to_string();
+        cfg.wallpaper_path = Some("//nas/share/bg.jpg".to_string());
+        cfg.sanitize();
+        assert_eq!(cfg.wallpaper_scrim, M3E_SCRIM_DEFAULT);
+        assert_eq!(cfg.custom_seed_hex, "#A1B2C3");
+        assert_eq!(cfg.wallpaper_path, None);
+
+        cfg.wallpaper_scrim = 0.01;
+        cfg.wallpaper_path = Some(r"C:\Wallpapers\forest.PNG".to_string());
+        cfg.sanitize();
+        assert_eq!(cfg.wallpaper_scrim, M3E_SCRIM_MIN);
+        assert_eq!(
+            cfg.wallpaper_path.as_deref(),
+            Some(r"C:\Wallpapers\forest.PNG")
+        );
+    }
+
+    #[test]
+    fn m3e_config_serde_roundtrip_preserves_all_fields() {
+        let cfg = M3eConfig {
+            color_scheme: M3eColorScheme::FruitSalad,
+            contrast: M3eContrast::High,
+            seed_source: M3eSeedSource::Custom,
+            custom_seed_hex: "#42A5F5".to_string(),
+            wallpaper_enabled: true,
+            wallpaper_path: Some(r"C:\Media\bg.jpg".to_string()),
+            wallpaper_scrim: 0.68,
+            cached_wallpaper_seed: Some([12, 180, 240]),
+            motion_preset: M3eMotionPreset::Fluid,
+            album_shape: "clover_4".to_string(),
+            bento_preset: "editorial_split".to_string(),
+            bento_widgets: vec![M3eWidgetPlacement {
+                id: "now_playing".to_string(),
+                col: 0,
+                row: 0,
+                w: 6,
+                h: 4,
+            }],
+        };
+        let json = serde_json::to_string(&cfg).expect("serialize m3e");
+        assert!(json.contains("\"fruit-salad\""));
+        assert!(json.contains("\"high\""));
+        assert!(json.contains("\"custom\""));
+        assert!(json.contains("\"fluid\""));
+
+        let mut parsed: M3eConfig = serde_json::from_str(&json).expect("deserialize m3e");
+        parsed.sanitize();
+        assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn hex_rgb_helpers_reject_signs_and_invalid_lengths() {
+        assert_eq!(parse_hex_rgb("#B9D89C"), Some([0xB9, 0xD8, 0x9C]));
+        assert_eq!(parse_hex_rgb("00ff10"), Some([0x00, 0xFF, 0x10]));
+        assert_eq!(parse_hex_rgb("#+12233"), None);
+        assert_eq!(parse_hex_rgb("#123"), None);
+        assert_eq!(parse_hex_rgb("ZZZZZZ"), None);
+        assert_eq!(format_hex_rgb([0x09, 0xAB, 0xCD]), "#09ABCD");
     }
 }
