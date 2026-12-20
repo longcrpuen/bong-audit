@@ -1,8 +1,8 @@
 //! Lightweight app-wide Vietnamese (default) / English localization helpers.
 
 pub use bong::config::{
-    AppLanguage, CloseAction, M3eColorScheme, M3eContrast, M3eMotionPreset, M3eSeedSource,
-    UiFamily, localize_soundcloud_shelf_title,
+    AppLanguage, CloseAction, M3eColorPreset, M3eColorScheme, M3eContrast, M3eMotionPreset,
+    M3eSeedSource, UiFamily, localize_soundcloud_shelf_title,
 };
 
 use bong::models::{ChartKind, ExploreGenre};
@@ -139,8 +139,24 @@ pub fn m3e_contrast_label(lang: AppLanguage, contrast: M3eContrast) -> &'static 
 pub fn m3e_seed_source_label(lang: AppLanguage, source: M3eSeedSource) -> &'static str {
     match source {
         M3eSeedSource::AlbumArt => tr(lang, "Bìa nhạc", "Album Art"),
+        M3eSeedSource::Preset => tr(lang, "Bộ màu sẵn", "Preset"),
         M3eSeedSource::Wallpaper => tr(lang, "Ảnh nền", "Wallpaper"),
         M3eSeedSource::Custom => tr(lang, "Màu tùy chọn", "Custom Color"),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_color_preset_label(lang: AppLanguage, preset: M3eColorPreset) -> &'static str {
+    match preset {
+        M3eColorPreset::OceanBlue => tr(lang, "Xanh dương", "Ocean Blue"),
+        M3eColorPreset::Indigo => tr(lang, "Chàm", "Indigo"),
+        M3eColorPreset::Sage => tr(lang, "Xanh xô thơm", "Sage"),
+        M3eColorPreset::Teal => tr(lang, "Xanh ngọc", "Teal"),
+        M3eColorPreset::Rose => tr(lang, "Hồng phấn", "Rose"),
+        M3eColorPreset::Terracotta => tr(lang, "Đất nung", "Terracotta"),
+        M3eColorPreset::Honey => tr(lang, "Mật ong", "Honey"),
+        M3eColorPreset::Lavender => tr(lang, "Oải hương", "Lavender"),
+        M3eColorPreset::Monochrome => tr(lang, "Đơn sắc", "Monochrome"),
     }
 }
 
@@ -166,6 +182,7 @@ pub enum M3eTextKey {
     DarkMode,
     LightMode,
     ColorScheme,
+    ColorPresets,
     Contrast,
     SeedSource,
     CustomColor,
@@ -212,11 +229,12 @@ pub enum M3eTextKey {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl M3eTextKey {
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 47] = [
         Self::UiFamily,
         Self::DarkMode,
         Self::LightMode,
         Self::ColorScheme,
+        Self::ColorPresets,
         Self::Contrast,
         Self::SeedSource,
         Self::CustomColor,
@@ -269,6 +287,7 @@ pub fn m3e_text(lang: AppLanguage, key: M3eTextKey) -> &'static str {
         M3eTextKey::DarkMode => tr(lang, "Tối", "Dark"),
         M3eTextKey::LightMode => tr(lang, "Sáng", "Light"),
         M3eTextKey::ColorScheme => tr(lang, "Bảng màu", "Color scheme"),
+        M3eTextKey::ColorPresets => tr(lang, "Bộ màu chọn sẵn", "Color presets"),
         M3eTextKey::Contrast => tr(lang, "Độ tương phản", "Contrast"),
         M3eTextKey::SeedSource => tr(lang, "Nguồn màu chủ đạo", "Color source"),
         M3eTextKey::CustomColor => tr(lang, "Màu tùy chọn", "Custom color"),
@@ -547,6 +566,11 @@ mod tests {
                 let s = m3e_seed_source_label(lang, src);
                 assert!(!s.trim().is_empty(), "{lang:?} {src:?} empty");
                 assert!(!contains_emoji(s), "{lang:?} {src:?} contains emoji: {s:?}");
+            }
+            for preset in M3eColorPreset::ALL {
+                let s = m3e_color_preset_label(lang, preset);
+                assert!(!s.trim().is_empty(), "{lang:?} {preset:?} empty");
+                assert!(!contains_emoji(s), "{lang:?} {preset:?} contains emoji: {s:?}");
             }
             for motion in M3eMotionPreset::ALL {
                 let s = m3e_motion_preset_label(lang, motion);

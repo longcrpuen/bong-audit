@@ -6,8 +6,8 @@
 use egui::Color32;
 
 pub use bong::config::{
-    DEFAULT_M3E_SEED, DEFAULT_M3E_SEED_HEX, M3eColorScheme, M3eContrast, M3eSeedSource,
-    format_hex_rgb, parse_hex_rgb,
+    DEFAULT_M3E_SEED, DEFAULT_M3E_SEED_HEX, M3eColorPreset, M3eColorScheme, M3eContrast,
+    M3eSeedSource, format_hex_rgb, parse_hex_rgb,
 };
 
 use crate::ui::artwork::{oklch_to_color, rgb_to_oklch};
@@ -16,7 +16,7 @@ use crate::ui::color::{unorm_ink, unorm_tint, wcag_contrast};
 const HUE_BINS: usize = 30;
 const BIN_WIDTH_DEG: f32 = 360.0 / HUE_BINS as f32;
 const MAX_SAMPLES: f64 = 4096.0;
-const FALLBACK_HUE_DEG: f32 = 130.0;
+const FALLBACK_HUE_DEG: f32 = 255.0;
 const ERROR_HUE_DEG: f32 = 25.0;
 
 /// Opaque Material 3 tonal palette roles for borderless, blur-free M3E surfaces.
@@ -222,7 +222,7 @@ struct SchemeSpec {
 fn scheme_spec(seed: [u8; 3], scheme: M3eColorScheme) -> SchemeSpec {
     let (_seed_l, raw_c, raw_h) = rgb_to_oklch(seed[0], seed[1], seed[2]);
     let seed_c = if raw_c.is_finite() { raw_c } else { 0.0 };
-    let seed_h = if raw_h.is_finite() && seed_c >= 0.015 {
+    let seed_h = if raw_h.is_finite() && seed_c >= 0.02 {
         raw_h.rem_euclid(360.0)
     } else {
         FALLBACK_HUE_DEG
@@ -231,27 +231,27 @@ fn scheme_spec(seed: [u8; 3], scheme: M3eColorScheme) -> SchemeSpec {
 
     match scheme {
         M3eColorScheme::Expressive => SchemeSpec {
-            primary_h: rot(240.0),
-            primary_c: 0.145,
-            secondary_h: rot(60.0),
-            secondary_c: 0.085,
-            tertiary_h: rot(120.0),
-            tertiary_c: 0.115,
-            neutral_h: rot(15.0),
-            neutral_c: 0.014,
-            neutral_var_c: 0.024,
-            error_c: 0.175,
+            primary_h: seed_h,
+            primary_c: 0.135,
+            secondary_h: rot(28.0),
+            secondary_c: 0.088,
+            tertiary_h: rot(315.0),
+            tertiary_c: 0.118,
+            neutral_h: rot(8.0),
+            neutral_c: 0.011,
+            neutral_var_c: 0.018,
+            error_c: 0.165,
         },
         M3eColorScheme::Vibrant => SchemeSpec {
             primary_h: seed_h,
-            primary_c: 0.195,
-            secondary_h: rot(18.0),
+            primary_c: 0.185,
+            secondary_h: rot(16.0),
             secondary_c: 0.095,
-            tertiary_h: rot(32.0),
-            tertiary_c: 0.125,
+            tertiary_h: rot(42.0),
+            tertiary_c: 0.130,
             neutral_h: seed_h,
-            neutral_c: 0.016,
-            neutral_var_c: 0.028,
+            neutral_c: 0.014,
+            neutral_var_c: 0.024,
             error_c: 0.185,
         },
         M3eColorScheme::TonalSpot => SchemeSpec {
@@ -292,26 +292,26 @@ fn scheme_spec(seed: [u8; 3], scheme: M3eColorScheme) -> SchemeSpec {
         },
         M3eColorScheme::Rainbow => SchemeSpec {
             primary_h: seed_h,
-            primary_c: 0.155,
-            secondary_h: seed_h,
-            secondary_c: 0.065,
-            tertiary_h: rot(60.0),
-            tertiary_c: 0.105,
+            primary_c: 0.150,
+            secondary_h: rot(90.0),
+            secondary_c: 0.095,
+            tertiary_h: rot(180.0),
+            tertiary_c: 0.120,
             neutral_h: seed_h,
             neutral_c: 0.0,
             neutral_var_c: 0.0,
             error_c: 0.165,
         },
         M3eColorScheme::FruitSalad => SchemeSpec {
-            primary_h: rot(310.0),
-            primary_c: 0.155,
-            secondary_h: rot(310.0),
-            secondary_c: 0.100,
+            primary_h: rot(325.0),
+            primary_c: 0.150,
+            secondary_h: rot(35.0),
+            secondary_c: 0.105,
             tertiary_h: seed_h,
             tertiary_c: 0.125,
             neutral_h: rot(10.0),
-            neutral_c: 0.018,
-            neutral_var_c: 0.030,
+            neutral_c: 0.014,
+            neutral_var_c: 0.024,
             error_c: 0.175,
         },
         M3eColorScheme::Neutral => SchemeSpec {
@@ -442,7 +442,8 @@ pub fn generate_palette(
         M3eContrast::High => (0.030, 0.105, 0.105),
     };
 
-    let tone_neutral = |l: f32| oklch_to_color(l.clamp(0.0, 1.0), spec.neutral_c, spec.neutral_h);
+    let surface_c = spec.neutral_c.min(if is_dark { 0.014 } else { 0.012 });
+    let tone_neutral = |l: f32| oklch_to_color(l.clamp(0.0, 1.0), surface_c, spec.neutral_h);
 
     let (
         surface_dim,
@@ -455,25 +456,25 @@ pub fn generate_palette(
         surface_bright,
     ) = if is_dark {
         (
-            tone_neutral(0.16 - surf_shift),
-            tone_neutral(0.17 - surf_shift),
-            tone_neutral(0.13 - surf_shift),
-            tone_neutral(0.20 - surf_shift),
-            tone_neutral(0.23 - surf_shift),
-            tone_neutral(0.26 - surf_shift),
-            tone_neutral(0.30 - surf_shift),
-            tone_neutral(0.35 - surf_shift),
+            tone_neutral(0.150 - surf_shift * 0.5),
+            tone_neutral(0.165 - surf_shift * 0.5),
+            tone_neutral(0.135 - surf_shift * 0.5),
+            tone_neutral(0.195 - surf_shift * 0.3),
+            tone_neutral(0.225 - surf_shift * 0.2),
+            tone_neutral(0.255),
+            tone_neutral(0.290 + surf_shift * 0.3),
+            tone_neutral(0.335 + surf_shift * 0.4),
         )
     } else {
         (
-            tone_neutral(0.875 + surf_shift * 0.9),
-            tone_neutral(0.975 + surf_shift * 0.4),
-            tone_neutral((0.995 + surf_shift * 0.2).min(1.0)),
-            tone_neutral(0.955 + surf_shift * 0.55),
-            tone_neutral(0.935 + surf_shift * 0.7),
-            tone_neutral(0.915 + surf_shift * 0.8),
-            tone_neutral(0.895 + surf_shift * 0.9),
-            tone_neutral((0.985 + surf_shift * 0.3).min(1.0)),
+            tone_neutral(0.900),
+            tone_neutral(0.980 + surf_shift * 0.2),
+            tone_neutral((0.992 + surf_shift * 0.2).min(1.0)),
+            tone_neutral(0.962 + surf_shift * 0.25),
+            tone_neutral(0.942 + surf_shift * 0.3),
+            tone_neutral(0.922 + surf_shift * 0.35),
+            tone_neutral(0.900 + surf_shift * 0.4),
+            tone_neutral((0.985 + surf_shift * 0.2).min(1.0)),
         )
     };
 
@@ -495,7 +496,7 @@ pub fn generate_palette(
     };
     let on_surface = ensure_contrast_against(
         on_surface_base_l,
-        spec.neutral_c * 0.5,
+        surface_c * 0.5,
         spec.neutral_h,
         &all_surfaces,
         min_ratio,
@@ -517,6 +518,7 @@ pub fn generate_palette(
     );
 
     let build_accent_group = |h: f32, c: f32| -> (Color32, Color32, Color32, Color32) {
+        let c = c.min(if is_dark { 0.14 } else { 0.16 });
         if is_dark {
             let role_l = (0.80 + accent_shift).min(0.93);
             let role = make_bg_with_headroom(role_l, c, h, false, min_ratio);
@@ -595,13 +597,13 @@ pub fn generate_palette(
     );
 
     let inverse_surface = if is_dark {
-        oklch_to_color(0.91 + surf_shift, spec.neutral_c, spec.neutral_h)
+        oklch_to_color(0.91 + surf_shift, surface_c, spec.neutral_h)
     } else {
-        oklch_to_color(0.24 - surf_shift, spec.neutral_c, spec.neutral_h)
+        oklch_to_color(0.24 - surf_shift, surface_c, spec.neutral_h)
     };
     let inverse_on_surface = ensure_contrast_against(
         if is_dark { 0.22 } else { 0.94 },
-        spec.neutral_c * 0.5,
+        surface_c * 0.5,
         spec.neutral_h,
         &[inverse_surface],
         min_ratio,
@@ -609,7 +611,7 @@ pub fn generate_palette(
     );
     let inverse_primary = ensure_contrast_against(
         if is_dark { 0.48 } else { 0.80 },
-        spec.primary_c,
+        spec.primary_c.min(if is_dark { 0.16 } else { 0.14 }),
         spec.primary_h,
         &[inverse_surface],
         min_ratio,
@@ -650,6 +652,21 @@ pub fn generate_palette(
         inverse_primary,
         scrim: Color32::BLACK,
     }
+}
+
+/// Generates a tonal palette for a curated `M3eColorPreset` swatch.
+/// `M3eColorPreset::Monochrome` maps to `M3eColorScheme::Monochrome` for a true zero-chroma neutral palette.
+pub fn palette_for_preset(
+    preset: M3eColorPreset,
+    scheme: M3eColorScheme,
+    contrast: M3eContrast,
+    is_dark: bool,
+) -> M3ePalette {
+    let effective_scheme = match preset {
+        M3eColorPreset::Monochrome => M3eColorScheme::Monochrome,
+        _ => scheme,
+    };
+    generate_palette(preset.seed_rgb(), effective_scheme, contrast, is_dark)
 }
 
 #[cfg(test)]
@@ -879,5 +896,81 @@ mod tests {
         );
         assert_eq!(M3ePalette::neutral_state_layer(true, 0.06).to_array(), [15, 15, 15, 15]);
         assert_eq!(M3ePalette::neutral_state_layer(false, 0.06).to_array(), [0, 0, 0, 15]);
+    }
+
+    #[test]
+    fn presets_produce_9_distinct_palettes_with_clean_neutral_surfaces() {
+        for scheme in M3eColorScheme::ALL {
+            if scheme == M3eColorScheme::Monochrome {
+                continue;
+            }
+            for contrast in M3eContrast::ALL {
+                for is_dark in [true, false] {
+                    let mut signatures = HashSet::new();
+                    for preset in M3eColorPreset::ALL {
+                        let p = palette_for_preset(preset, scheme, contrast, is_dark);
+                        let surfaces = [
+                            p.surface_dim,
+                            p.surface,
+                            p.surface_container_lowest,
+                            p.surface_container_low,
+                            p.surface_container,
+                            p.surface_container_high,
+                            p.surface_container_highest,
+                            p.surface_bright,
+                        ];
+                        for s in surfaces {
+                            let (_l, c, _h) = rgb_to_oklch(s.r(), s.g(), s.b());
+                            assert!(
+                                c <= 0.02,
+                                "surface chroma {c:.4} > 0.02 for preset={preset:?} scheme={scheme:?} contrast={contrast:?} dark={is_dark}"
+                            );
+                        }
+                        if preset == M3eColorPreset::Monochrome {
+                            let (_l, pc, _h) = rgb_to_oklch(p.primary.r(), p.primary.g(), p.primary.b());
+                            assert!(pc < 0.01, "Monochrome preset primary should be zero chroma, got {pc:.4}");
+                        }
+                        let sig = (
+                            p.primary.to_array(),
+                            p.secondary.to_array(),
+                            p.tertiary.to_array(),
+                        );
+                        assert!(
+                            signatures.insert(sig),
+                            "preset {preset:?} collided under scheme={scheme:?} contrast={contrast:?} dark={is_dark}"
+                        );
+                    }
+                    assert_eq!(signatures.len(), 9);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expressive_keeps_primary_within_30_deg_of_seed_hue() {
+        let seeds = [
+            [0x4A, 0x8C, 0xFF],
+            [0x6F, 0xA3, 0x6B],
+            [0xE0, 0x6C, 0x88],
+            [0xDF, 0xA6, 0x3B],
+            [0x9E, 0x82, 0xE8],
+        ];
+        for seed in seeds {
+            let (_sl, _sc, seed_h) = rgb_to_oklch(seed[0], seed[1], seed[2]);
+            for is_dark in [true, false] {
+                let p = generate_palette(seed, M3eColorScheme::Expressive, M3eContrast::Standard, is_dark);
+                let (_pl, pc, ph) = rgb_to_oklch(p.primary.r(), p.primary.g(), p.primary.b());
+                let hue_diff = ((ph - seed_h + 540.0) % 360.0 - 180.0).abs();
+                assert!(
+                    hue_diff <= 30.0,
+                    "Expressive primary hue drifted {hue_diff:.1} deg (>30) for seed={seed:?} dark={is_dark} (seed_h={seed_h:.1}, primary_h={ph:.1})"
+                );
+                let cap = if is_dark { 0.145 } else { 0.165 };
+                assert!(
+                    pc <= cap,
+                    "Expressive primary chroma {pc:.4} exceeded {cap} for seed={seed:?} dark={is_dark}"
+                );
+            }
+        }
     }
 }

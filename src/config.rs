@@ -228,12 +228,73 @@ impl M3eContrast {
 pub enum M3eSeedSource {
     #[default]
     AlbumArt,
+    Preset,
     Wallpaper,
     Custom,
 }
 
 impl M3eSeedSource {
-    pub const ALL: [Self; 3] = [Self::AlbumArt, Self::Wallpaper, Self::Custom];
+    pub const ALL: [Self; 4] = [Self::AlbumArt, Self::Preset, Self::Wallpaper, Self::Custom];
+}
+
+/// Curated Material 3 Expressive color presets (9 distinct palettes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum M3eColorPreset {
+    #[default]
+    OceanBlue,
+    Indigo,
+    Sage,
+    Teal,
+    Rose,
+    Terracotta,
+    Honey,
+    Lavender,
+    Monochrome,
+}
+
+impl M3eColorPreset {
+    pub const ALL: [Self; 9] = [
+        Self::OceanBlue,
+        Self::Indigo,
+        Self::Sage,
+        Self::Teal,
+        Self::Rose,
+        Self::Terracotta,
+        Self::Honey,
+        Self::Lavender,
+        Self::Monochrome,
+    ];
+
+    #[inline]
+    pub const fn seed_rgb(self) -> [u8; 3] {
+        match self {
+            Self::OceanBlue => [0x4A, 0x8C, 0xFF],
+            Self::Indigo => [0x7B, 0x68, 0xEE],
+            Self::Sage => [0x6F, 0xA3, 0x6B],
+            Self::Teal => [0x26, 0xA6, 0x9A],
+            Self::Rose => [0xE0, 0x6C, 0x88],
+            Self::Terracotta => [0xD9, 0x7B, 0x59],
+            Self::Honey => [0xDF, 0xA6, 0x3B],
+            Self::Lavender => [0x9E, 0x82, 0xE8],
+            Self::Monochrome => [0x8E, 0x91, 0x99],
+        }
+    }
+
+    #[inline]
+    pub const fn hex(self) -> &'static str {
+        match self {
+            Self::OceanBlue => "#4A8CFF",
+            Self::Indigo => "#7B68EE",
+            Self::Sage => "#6FA36B",
+            Self::Teal => "#26A69A",
+            Self::Rose => "#E06C88",
+            Self::Terracotta => "#D97B59",
+            Self::Honey => "#DFA63B",
+            Self::Lavender => "#9E82E8",
+            Self::Monochrome => "#8E9199",
+        }
+    }
 }
 
 /// Motion physics preset for M3E transitions and spring animations.
@@ -268,6 +329,8 @@ pub struct M3eConfig {
     pub color_scheme: M3eColorScheme,
     pub contrast: M3eContrast,
     pub seed_source: M3eSeedSource,
+    #[serde(default)]
+    pub color_preset: M3eColorPreset,
     pub custom_seed_hex: String,
     pub wallpaper_enabled: bool,
     pub wallpaper_path: Option<String>,
@@ -285,6 +348,7 @@ impl Default for M3eConfig {
             color_scheme: M3eColorScheme::Expressive,
             contrast: M3eContrast::Standard,
             seed_source: M3eSeedSource::AlbumArt,
+            color_preset: M3eColorPreset::OceanBlue,
             custom_seed_hex: DEFAULT_M3E_SEED_HEX.to_string(),
             wallpaper_enabled: false,
             wallpaper_path: None,
@@ -491,6 +555,7 @@ mod tests {
         assert_eq!(cfg.color_scheme, M3eColorScheme::Expressive);
         assert_eq!(cfg.contrast, M3eContrast::Standard);
         assert_eq!(cfg.seed_source, M3eSeedSource::AlbumArt);
+        assert_eq!(cfg.color_preset, M3eColorPreset::OceanBlue);
         assert_eq!(cfg.custom_seed_hex, "#B9D89C");
         assert!(!cfg.wallpaper_enabled);
         assert_eq!(cfg.wallpaper_path, None);
@@ -567,6 +632,7 @@ mod tests {
             color_scheme: M3eColorScheme::FruitSalad,
             contrast: M3eContrast::High,
             seed_source: M3eSeedSource::Custom,
+            color_preset: M3eColorPreset::Terracotta,
             custom_seed_hex: "#42A5F5".to_string(),
             wallpaper_enabled: true,
             wallpaper_path: Some(r"C:\Media\bg.jpg".to_string()),
@@ -592,6 +658,22 @@ mod tests {
         let mut parsed: M3eConfig = serde_json::from_str(&json).expect("deserialize m3e");
         parsed.sanitize();
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn m3e_color_presets_roundtrip_and_match_hex_rgb() {
+        for preset in M3eColorPreset::ALL {
+            assert_eq!(parse_hex_rgb(preset.hex()), Some(preset.seed_rgb()));
+            assert_eq!(format_hex_rgb(preset.seed_rgb()), preset.hex());
+            let json = serde_json::to_string(&preset).expect("serialize preset");
+            let back: M3eColorPreset = serde_json::from_str(&json).expect("deserialize preset");
+            assert_eq!(back, preset);
+        }
+
+        // Legacy JSON missing color_preset defaults cleanly to OceanBlue.
+        let legacy: M3eConfig = serde_json::from_str(r#"{"seed_source":"preset"}"#).expect("legacy");
+        assert_eq!(legacy.seed_source, M3eSeedSource::Preset);
+        assert_eq!(legacy.color_preset, M3eColorPreset::OceanBlue);
     }
 
     #[test]

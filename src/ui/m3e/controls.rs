@@ -1,4 +1,4 @@
-//! Material 3 Expressive (M3E) spring-driven UI primitives (Wave UI-1b).
+//! Material 3 Expressive (M3E) spring-driven UI primitives (Wave UI-1d).
 //!
 //! Pure tonal elevation, zero blur, zero hard gray borders, strictly `unorm_*` alpha,
 //! and strict zero-idle settle (`needs_repaint == false` whenever settled/idle).
@@ -7,14 +7,17 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 
 use bong::config::M3eMotionPreset;
 use egui::{
-    Color32, CornerRadius, CursorIcon, FontId, LayerId, Order, Painter, Pos2, Rect, Response,
-    Sense, Shape, Ui, Vec2, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, LayerId, Order, Painter, Pos2,
+    Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
+use crate::ui::classic::vector::{IconKey, paint_icon};
 use crate::ui::color::{mix_rgb, unorm_tint};
+use crate::ui::fonts::medium;
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::motion::{
-    FAST_EFFECTS, FAST_SPATIAL, LOADING_MORPH, Spring1D, SpringSpec, eval_cubic_bezier,
+    DEFAULT_EFFECTS, FAST_EFFECTS, FAST_SPATIAL, LOADING_MORPH, Spring1D, SpringSpec,
+    eval_cubic_bezier,
 };
 use crate::ui::m3e::shapes::{M3eShapeKind, morph_shapes, paint_morphed_artwork, rotate_polygon};
 use crate::ui::state::format_duration_ms;
@@ -42,13 +45,31 @@ const SEEKBAR_HANDLE_DRAG_W: f32 = 2.5;
 const SEEKBAR_HIT_HEIGHT: f32 = 30.0;
 
 #[inline]
-fn corner_u8(radius: f32) -> CornerRadius {
-    let clamped = if radius.is_finite() {
+fn corner_u8_val(radius: f32) -> u8 {
+    if radius.is_finite() {
         radius.round().clamp(0.0, 255.0) as u8
     } else {
         0
-    };
-    CornerRadius::same(clamped)
+    }
+}
+
+#[inline]
+fn corner_u8(radius: f32) -> CornerRadius {
+    CornerRadius::same(corner_u8_val(radius))
+}
+
+#[inline]
+fn font_medium(ctx: &egui::Context, size: f32) -> FontId {
+    let has_custom = ctx.fonts(|f| {
+        f.families()
+            .iter()
+            .any(|fam| *fam == FontFamily::Name("medium".into()))
+    });
+    if has_custom {
+        medium(size)
+    } else {
+        FontId::new(size, FontFamily::Proportional)
+    }
 }
 
 /// Persistent spring state for `m3e_morph_play_button`.
@@ -264,6 +285,8 @@ pub fn m3e_squircle_icon_button(
 pub struct SeekbarSpringState {
     pub handle_width_spring: Spring1D,
     pub bubble_spring: Spring1D,
+    pub wave_amp_spring: Spring1D,
+    pub wave_phase: f32,
     pub drag_progress: Option<f32>,
     last_bubble_progress: f32,
 }
@@ -273,21 +296,42 @@ impl SeekbarSpringState {
         Self {
             handle_width_spring: Spring1D::new(SEEKBAR_HANDLE_REST_W, FAST_SPATIAL),
             bubble_spring: Spring1D::new(0.0, FAST_EFFECTS),
+            wave_amp_spring: Spring1D::new(0.0, DEFAULT_EFFECTS),
+            wave_phase: 0.0,
             drag_progress: None,
             last_bubble_progress: 0.0,
         }
     }
 
-    pub fn step(&mut self, is_dragging: bool, show_bubble: bool, dt_secs: f32) -> bool {
+    /// Advances handle, bubble, and wave amplitude springs; advances `wave_phase` while active.
+    ///
+    /// Steady wave phase glide during playback is paced externally at 30 FPS by the shell/app,
+    /// so `needs_repaint` settles to `false` whenever paused & settled.
+    pub fn step(
+        &mut self,
+        is_dragging: bool,
+        show_bubble: bool,
+        wave_active: bool,
+        dt_secs: f32,
+    ) -> bool {
         self.handle_width_spring.set_target(if is_dragging {
             SEEKBAR_HANDLE_DRAG_W
         } else {
             SEEKBAR_HANDLE_REST_W
         });
         self.bubble_spring.set_target(if show_bubble { 1.0 } else { 0.0 });
-        let a = self.handle_width_spring.step(dt_secs);
-        let b = self.bubble_spring.step(dt_secs);
-        a || b
+        self.wave_amp_spring.set_target(if wave_active { 1.0 } else { 0.0 });
+
+        let handle = self.handle_width_spring.step(dt_secs);
+        let bubble = self.bubble_spring.step(dt_secs);
+        let wave_amp = self.wave_amp_spring.step(dt_secs);
+
+        if wave_active && self.wave_amp_spring.value > 0.01 && dt_secs.is_finite() && dt_secs > 0.0
+        {
+            self.wave_phase = (self.wave_phase + dt_secs.clamp(0.0, 0.05) * 4.2).rem_euclid(TAU);
+        }
+
+        handle || bubble || wave_amp
     }
 }
 
@@ -326,13 +370,14 @@ pub fn format_seekbar_time(progress: f32, duration_secs: f32) -> String {
 }
 
 /// Thick Material 3 Expressive seekbar:
-/// - `7.0` px active/inactive tracks with `6.0` px gaps flanking the handle
+/// - `7.0` px active/inactive tracks (animated sine wave while playing) with `6.0` px gaps flanking the handle
 /// - `26.0` px vertical pill handle (`4.0` px resting -> `2.5` px dragging)
 /// - Floating `MM:SS` (`inverse_surface` / `inverse_on_surface`) bubble only while hovered/dragged
 pub fn m3e_expressive_seekbar(
     ui: &mut Ui,
     progress: f32,
     duration_secs: f32,
+    is_playing: bool,
     palette: &M3ePalette,
     motion: M3eMotionPreset,
     state: &mut SeekbarSpringState,
@@ -386,6 +431,7 @@ pub fn m3e_expressive_seekbar(
     let display_progress = state.drag_progress.or(seek_to).unwrap_or(base_progress);
     let hovered = response.hovered();
     let show_bubble = hovered || is_dragging;
+    let wave_active = is_playing && (0.03..=0.97).contains(&display_progress);
 
     let handle_spec = match motion {
         M3eMotionPreset::Fluid => SpringSpec::from_preset(M3eMotionPreset::Fluid),
@@ -394,7 +440,7 @@ pub fn m3e_expressive_seekbar(
     state.handle_width_spring.set_spec(handle_spec);
 
     let dt = ui.input(|i| i.stable_dt);
-    let needs_repaint = state.step(is_dragging, show_bubble, dt);
+    let needs_repaint = state.step(is_dragging, show_bubble, wave_active, dt);
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -405,7 +451,30 @@ pub fn m3e_expressive_seekbar(
         let track_r = corner_u8(SEEKBAR_TRACK_HEIGHT * 0.5);
 
         let active_right = handle_x - half_handle - SEEKBAR_HANDLE_GAP;
-        if active_right > track_left + 0.5 {
+        let active_w = active_right - track_left;
+        let amp = state.wave_amp_spring.value.clamp(0.0, 1.0);
+        if amp > 0.15 && active_w > 10.0 {
+            const WAVELENGTH_PX: f32 = 32.0;
+            const WAVE_STROKE_PX: f32 = 4.5;
+            const TAPER_PX: f32 = 6.0;
+            let wave_amp = 2.8 * amp;
+            let steps = ((active_w / 2.0).ceil() as usize).clamp(12, 256);
+            let mut pts = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let frac = i as f32 / steps as f32;
+                let x = track_left + frac * active_w;
+                let edge_dist = (x - track_left).min(active_right - x);
+                let t = (edge_dist / TAPER_PX).clamp(0.0, 1.0);
+                let taper = t * t * (3.0 - 2.0 * t);
+                let phase = ((x - track_left) * (TAU / WAVELENGTH_PX)) - state.wave_phase;
+                let y = center_y + phase.sin() * wave_amp * taper;
+                pts.push(pos2(x, y));
+            }
+            painter.add(Shape::line(pts, Stroke::new(WAVE_STROKE_PX, palette.primary)));
+            let cap_r = WAVE_STROKE_PX * 0.5;
+            painter.circle_filled(pos2(track_left, center_y), cap_r, palette.primary);
+            painter.circle_filled(pos2(active_right, center_y), cap_r, palette.primary);
+        } else if active_right > track_left + 0.5 {
             let active_rect = Rect::from_min_max(
                 pos2(track_left, center_y - SEEKBAR_TRACK_HEIGHT * 0.5),
                 pos2(active_right, center_y + SEEKBAR_TRACK_HEIGHT * 0.5),
@@ -547,8 +616,658 @@ pub fn m3e_buffer_loader(
     );
     let rotated = rotate_polygon(&morphed, spin_rad + stepped_rad);
 
-    let rect = Rect::from_center_size(center, Vec2::splat(diameter));
-    paint_morphed_artwork(painter, rect, &rotated, None, palette.primary, Color32::WHITE);
+    let container_rect = Rect::from_center_size(center, Vec2::splat(diameter));
+    let _ = container_rect;
+    painter.circle_filled(center, diameter * 0.5, palette.primary_container);
+
+    let rect = Rect::from_center_size(center, Vec2::splat(diameter * 0.62));
+    paint_morphed_artwork(
+        painter,
+        rect,
+        &rotated,
+        None,
+        palette.on_primary_container,
+        Color32::WHITE,
+    );
+    true
+}
+
+/// Persistent spring state for an M3E connected or standard button group (`N` buttons).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ButtonGroupState<const N: usize> {
+    pub press_springs: [Spring1D; N],
+    pub select_springs: [Spring1D; N],
+    synced: bool,
+}
+
+impl<const N: usize> ButtonGroupState<N> {
+    pub fn new(selected: [bool; N], preset: M3eMotionPreset) -> Self {
+        let spec = SpringSpec::from_preset(preset);
+        let mut select_springs = [Spring1D::new(0.0, spec); N];
+        for (s, &sel) in select_springs.iter_mut().zip(selected.iter()) {
+            if sel {
+                s.snap(1.0);
+            }
+        }
+        Self {
+            press_springs: [Spring1D::new(0.0, FAST_SPATIAL); N],
+            select_springs,
+            synced: true,
+        }
+    }
+
+    /// Advances press & selection springs; snaps `select_springs` on first call when `!synced`.
+    pub fn step(
+        &mut self,
+        pressed: [bool; N],
+        selected: [bool; N],
+        motion: M3eMotionPreset,
+        dt_secs: f32,
+    ) -> bool {
+        let spec = SpringSpec::from_preset(motion);
+        if !self.synced {
+            for (s, &sel) in self.select_springs.iter_mut().zip(selected.iter()) {
+                s.set_spec(spec);
+                s.snap(if sel { 1.0 } else { 0.0 });
+            }
+            self.synced = true;
+        }
+
+        let mut needs_repaint = false;
+        for (((press, select), &is_pressed), &is_selected) in self
+            .press_springs
+            .iter_mut()
+            .zip(self.select_springs.iter_mut())
+            .zip(pressed.iter())
+            .zip(selected.iter())
+        {
+            press.set_target(if is_pressed { 1.0 } else { 0.0 });
+            select.set_spec(spec);
+            select.set_target(if is_selected { 1.0 } else { 0.0 });
+            needs_repaint |= press.step(dt_secs);
+            needs_repaint |= select.step(dt_secs);
+        }
+        needs_repaint
+    }
+
+    /// Returns normalized per-button width factors whose sum equals `N as f32` so expanding
+    /// a pressed (`+0.12`) or selected (`+0.06`) button compresses siblings with zero total width change.
+    pub fn width_factors(&self) -> [f32; N] {
+        if N == 0 {
+            return [1.0; N];
+        }
+        let mut raw = [1.0_f32; N];
+        let mut sum = 0.0_f32;
+        for ((dst, press), select) in raw
+            .iter_mut()
+            .zip(self.press_springs.iter())
+            .zip(self.select_springs.iter())
+        {
+            let p = press.value.clamp(-0.15, 1.15);
+            let s = select.value.clamp(-0.15, 1.15);
+            let w = (1.0 + 0.12 * p + 0.06 * s).max(0.25);
+            *dst = w;
+            sum += w;
+        }
+        let scale = (N as f32) / sum.max(1e-4);
+        for w in &mut raw {
+            *w *= scale;
+        }
+        raw
+    }
+}
+
+impl<const N: usize> Default for ButtonGroupState<N> {
+    fn default() -> Self {
+        Self {
+            press_springs: [Spring1D::new(0.0, FAST_SPATIAL); N],
+            select_springs: [Spring1D::new(0.0, SpringSpec::default()); N],
+            synced: false,
+        }
+    }
+}
+
+fn compute_group_rects<const N: usize>(
+    outer_rect: Rect,
+    gap: f32,
+    factors: [f32; N],
+) -> [Rect; N] {
+    let n_f = N.max(1) as f32;
+    let total_gap = gap * (N.saturating_sub(1) as f32);
+    let content_w = (outer_rect.width() - total_gap).max(n_f);
+    let unit_w = content_w / n_f;
+    let mut x = outer_rect.left();
+    std::array::from_fn(|i| {
+        let w = (unit_w * factors[i]).max(1.0);
+        let r = Rect::from_min_size(pos2(x, outer_rect.top()), vec2(w, outer_rect.height()));
+        x += w + gap;
+        r
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interact_button_group<const N: usize>(
+    ui: &mut Ui,
+    height: f32,
+    unit_aspect: f32,
+    gap: f32,
+    selected: [bool; N],
+    motion: M3eMotionPreset,
+    state: &mut ButtonGroupState<N>,
+    id_salt: &str,
+) -> (Rect, [Rect; N], [Response; N], bool) {
+    let h = height.clamp(24.0, 72.0);
+    let n_f = N.max(1) as f32;
+    let total_gap = gap * (N.saturating_sub(1) as f32);
+    let desired_unit = (h * unit_aspect).max(28.0);
+    let total_w = (desired_unit * n_f + total_gap).min(ui.available_width().max(n_f * 24.0 + total_gap));
+    let (outer_rect, outer_resp) = ui.allocate_exact_size(vec2(total_w, h), Sense::hover());
+
+    let hit_rects = compute_group_rects(outer_rect, gap, state.width_factors());
+    let responses: [Response; N] = std::array::from_fn(|i| {
+        ui.interact(hit_rects[i], outer_resp.id.with((id_salt, i)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+    });
+    let pressed: [bool; N] = std::array::from_fn(|i| responses[i].is_pointer_button_down_on());
+    let dt = ui.input(|i| i.stable_dt);
+    let needs_repaint = state.step(pressed, selected, motion, dt);
+    let draw_rects = compute_group_rects(outer_rect, gap, state.width_factors());
+    (outer_rect, draw_rects, responses, needs_repaint)
+}
+
+pub type TransportGroupState = ButtonGroupState<3>;
+
+pub struct TransportGroupOutput {
+    pub prev: bool,
+    pub toggle_pause: bool,
+    pub next: bool,
+    pub needs_repaint: bool,
+}
+
+/// Connected M3E transport button group `[Prev | Play/Pause | Next]` with pill outer ends,
+/// squircle inner corners, spring corner morphing, and sibling width squeeze.
+pub fn m3e_transport_button_group(
+    ui: &mut Ui,
+    is_playing: bool,
+    height: f32,
+    palette: &M3ePalette,
+    motion: M3eMotionPreset,
+    state: &mut TransportGroupState,
+) -> TransportGroupOutput {
+    const GAP: f32 = 2.0;
+    let selected = [false, is_playing, false];
+    let (outer_rect, draw_rects, responses, needs_repaint) = interact_button_group(
+        ui,
+        height,
+        1.25,
+        GAP,
+        selected,
+        motion,
+        state,
+        "m3e_transport_group",
+    );
+
+    if ui.is_rect_visible(outer_rect) {
+        let painter = ui.painter();
+        let h = outer_rect.height();
+        let pill_r = corner_u8_val(h * 0.5);
+        let squircle_inner = (h * 0.22).clamp(6.0, 10.0);
+        let press_inner = (h * 0.36).min(h * 0.5);
+        let icon_sz = (h * 0.42).clamp(12.0, 22.0);
+
+        for i in 0..3 {
+            let p = state.press_springs[i].value.clamp(0.0, 1.0);
+            let draw_rect = draw_rects[i].shrink2(vec2(0.0, p * 1.0));
+            let rounding = match i {
+                0 => {
+                    let inner = corner_u8_val(squircle_inner + (press_inner - squircle_inner) * p);
+                    CornerRadius {
+                        nw: pill_r,
+                        sw: pill_r,
+                        ne: inner,
+                        se: inner,
+                    }
+                }
+                1 => {
+                    let t_sel = state.select_springs[1].value.clamp(0.0, 1.0);
+                    let r_rest = (h * 0.38).min(h * 0.5);
+                    let r_play = (h * 0.22).clamp(6.0, 11.0);
+                    let r = (r_rest + (r_play - r_rest) * t_sel - p * 1.5).clamp(4.0, h * 0.5);
+                    corner_u8(r)
+                }
+                _ => {
+                    let inner = corner_u8_val(squircle_inner + (press_inner - squircle_inner) * p);
+                    CornerRadius {
+                        ne: pill_r,
+                        se: pill_r,
+                        nw: inner,
+                        sw: inner,
+                    }
+                }
+            };
+
+            let (bg, fg) = if i == 1 {
+                (palette.primary, palette.on_primary)
+            } else {
+                (palette.surface_container_high, palette.on_surface)
+            };
+            painter.rect_filled(draw_rect, rounding, bg);
+
+            let state_alpha = if responses[i].is_pointer_button_down_on() {
+                0.12
+            } else if responses[i].hovered() {
+                0.08
+            } else {
+                0.0
+            };
+            if state_alpha > 0.0 {
+                painter.rect_filled(draw_rect, rounding, unorm_tint(fg, state_alpha));
+            }
+
+            match i {
+                0 => paint_icon(painter, IconKey::Prev, draw_rect.center(), icon_sz, fg),
+                1 => paint_play_pause_glyph(
+                    painter,
+                    draw_rect.center(),
+                    icon_sz * 1.05,
+                    is_playing,
+                    fg,
+                ),
+                _ => paint_icon(painter, IconKey::Next, draw_rect.center(), icon_sz, fg),
+            }
+        }
+    }
+
+    TransportGroupOutput {
+        prev: responses[0].clicked(),
+        toggle_pause: responses[1].clicked(),
+        next: responses[2].clicked(),
+        needs_repaint,
+    }
+}
+
+pub type UtilityGroupState = ButtonGroupState<4>;
+
+pub struct UtilityGroupOutput {
+    pub toggle_like: bool,
+    pub toggle_shuffle: bool,
+    pub cycle_repeat: bool,
+    pub toggle_queue: bool,
+    pub needs_repaint: bool,
+}
+
+/// M3E utility button group `[Like, Shuffle, Repeat, Queue]` with `pill <-> squircle` corner
+/// morphing and spring sibling width squeeze.
+pub fn m3e_utility_button_group(
+    ui: &mut Ui,
+    states: [bool; 4],
+    repeat_one: bool,
+    height: f32,
+    palette: &M3ePalette,
+    motion: M3eMotionPreset,
+    state: &mut UtilityGroupState,
+) -> UtilityGroupOutput {
+    const GAP: f32 = 4.0;
+    let (outer_rect, draw_rects, responses, needs_repaint) = interact_button_group(
+        ui,
+        height,
+        1.12,
+        GAP,
+        states,
+        motion,
+        state,
+        "m3e_utility_group",
+    );
+
+    if ui.is_rect_visible(outer_rect) {
+        let painter = ui.painter();
+        let h = outer_rect.height();
+        let pill_r = h * 0.5;
+        let squircle_r = (h * 0.28).clamp(8.0, 12.0).min(pill_r);
+        let icon_sz = (h * 0.44).clamp(12.0, 20.0);
+
+        let icons = [
+            if states[0] {
+                IconKey::HeartFilled
+            } else {
+                IconKey::HeartOutline
+            },
+            IconKey::Shuffle,
+            if repeat_one {
+                IconKey::RepeatOne
+            } else {
+                IconKey::Repeat
+            },
+            IconKey::UpNext,
+        ];
+
+        for i in 0..4 {
+            let p = state.press_springs[i].value.clamp(0.0, 1.0);
+            let draw_rect = draw_rects[i].shrink2(vec2(0.0, p * 1.0));
+            let t_raw = state.select_springs[i].value;
+            let t_col = t_raw.clamp(0.0, 1.0);
+            let radius =
+                (pill_r + (squircle_r - pill_r) * t_raw).clamp(squircle_r * 0.8, pill_r);
+            let rounding = corner_u8(radius);
+
+            let bg = mix_rgb(
+                palette.surface_container_high,
+                palette.secondary_container,
+                t_col,
+            );
+            let fg = mix_rgb(
+                palette.on_surface_variant,
+                palette.on_secondary_container,
+                t_col,
+            );
+
+            painter.rect_filled(draw_rect, rounding, bg);
+
+            let state_alpha = if responses[i].is_pointer_button_down_on() {
+                0.12
+            } else if responses[i].hovered() {
+                0.08
+            } else {
+                0.0
+            };
+            if state_alpha > 0.0 {
+                painter.rect_filled(draw_rect, rounding, unorm_tint(fg, state_alpha));
+            }
+
+            paint_icon(painter, icons[i], draw_rect.center(), icon_sz, fg);
+        }
+    }
+
+    UtilityGroupOutput {
+        toggle_like: responses[0].clicked(),
+        toggle_shuffle: responses[1].clicked(),
+        cycle_repeat: responses[2].clicked(),
+        toggle_queue: responses[3].clicked(),
+        needs_repaint,
+    }
+}
+
+/// Persistent spring state for `m3e_expressive_switch`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExpressiveSwitchState {
+    pub toggle_spring: Spring1D,
+    pub press_spring: Spring1D,
+    synced: bool,
+}
+
+impl ExpressiveSwitchState {
+    pub fn new(on: bool, preset: M3eMotionPreset) -> Self {
+        Self {
+            toggle_spring: Spring1D::new(
+                if on { 1.0 } else { 0.0 },
+                SpringSpec::from_preset(preset),
+            ),
+            press_spring: Spring1D::new(0.0, FAST_SPATIAL),
+            synced: true,
+        }
+    }
+
+    /// Advances toggle and press springs; snaps `toggle_spring` on first call when `!synced`.
+    pub fn step(
+        &mut self,
+        on: bool,
+        is_pressed: bool,
+        motion: M3eMotionPreset,
+        dt_secs: f32,
+    ) -> bool {
+        let spec = SpringSpec::from_preset(motion);
+        if !self.synced {
+            self.toggle_spring.set_spec(spec);
+            self.toggle_spring.snap(if on { 1.0 } else { 0.0 });
+            self.synced = true;
+        }
+        self.toggle_spring.set_spec(spec);
+        self.toggle_spring.set_target(if on { 1.0 } else { 0.0 });
+        self.press_spring.set_target(if is_pressed { 1.0 } else { 0.0 });
+        let a = self.toggle_spring.step(dt_secs);
+        let b = self.press_spring.step(dt_secs);
+        a || b
+    }
+}
+
+impl Default for ExpressiveSwitchState {
+    fn default() -> Self {
+        Self {
+            toggle_spring: Spring1D::new(0.0, SpringSpec::default()),
+            press_spring: Spring1D::new(0.0, FAST_SPATIAL),
+            synced: false,
+        }
+    }
+}
+
+/// `52x32 px` M3E switch with spring thumb morphing (`16 -> 24 -> 28 px`) and ON checkmark.
+pub fn m3e_expressive_switch(
+    ui: &mut Ui,
+    on: bool,
+    palette: &M3ePalette,
+    motion: M3eMotionPreset,
+    state: &mut ExpressiveSwitchState,
+) -> (Response, bool) {
+    let (rect, mut response) = ui.allocate_exact_size(vec2(52.0, 32.0), Sense::click());
+    response = response.on_hover_cursor(CursorIcon::PointingHand);
+
+    let is_pressed = response.is_pointer_button_down_on();
+    let dt = ui.input(|i| i.stable_dt);
+    let needs_repaint = state.step(on, is_pressed, motion, dt);
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let t = state.toggle_spring.value.clamp(0.0, 1.0);
+        let t_pos = state.toggle_spring.value.clamp(-0.1, 1.1);
+        let p = state.press_spring.value.clamp(0.0, 1.0);
+        let track_r = corner_u8(16.0);
+
+        let track_fill = mix_rgb(palette.surface_container_highest, palette.primary, t);
+        painter.rect_filled(rect, track_r, track_fill);
+        if t < 0.99 {
+            painter.rect_stroke(
+                rect,
+                track_r,
+                Stroke::new(1.5_f32, unorm_tint(palette.outline, 1.0 - t)),
+                StrokeKind::Inside,
+            );
+        }
+
+        let base_diam = 16.0 + (24.0 - 16.0) * t;
+        let thumb_diam = (base_diam + (28.0 - base_diam) * p).clamp(14.0, 29.0);
+        let thumb_x = (rect.left() + 16.0) + (rect.width() - 32.0) * t_pos;
+        let thumb_center = pos2(thumb_x, rect.center().y);
+
+        let state_alpha = if is_pressed {
+            0.12
+        } else if response.hovered() {
+            0.08
+        } else {
+            0.0
+        };
+        if state_alpha > 0.0 {
+            let halo_base = mix_rgb(palette.on_surface, palette.primary, t);
+            painter.circle_filled(thumb_center, 18.0, unorm_tint(halo_base, state_alpha));
+        }
+
+        let thumb_color = mix_rgb(palette.outline, palette.on_primary, t);
+        painter.circle_filled(thumb_center, thumb_diam * 0.5, thumb_color);
+
+        if t > 0.35 {
+            let check_alpha = ((t - 0.35) / 0.65).clamp(0.0, 1.0);
+            let check_color = unorm_tint(palette.primary, check_alpha);
+            let s = thumb_diam * 0.5;
+            let pts = vec![
+                thumb_center + vec2(-0.30 * s, 0.02 * s),
+                thumb_center + vec2(-0.07 * s, 0.26 * s),
+                thumb_center + vec2(0.32 * s, -0.22 * s),
+            ];
+            painter.add(Shape::line(pts, Stroke::new(1.8_f32, check_color)));
+        }
+    }
+
+    (response, needs_repaint)
+}
+
+/// Persistent spring state for `m3e_segmented_control`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SegmentedControlState {
+    pub index_spring: Spring1D,
+    synced_len: usize,
+}
+
+impl SegmentedControlState {
+    pub fn new(initial_index: usize, len: usize, preset: M3eMotionPreset) -> Self {
+        Self {
+            index_spring: Spring1D::new(initial_index as f32, SpringSpec::from_preset(preset)),
+            synced_len: len,
+        }
+    }
+
+    /// Advances the indicator spring; snaps to `active_idx` when `synced_len != len`.
+    pub fn step(
+        &mut self,
+        active_idx: usize,
+        len: usize,
+        motion: M3eMotionPreset,
+        dt_secs: f32,
+    ) -> bool {
+        let spec = SpringSpec::from_preset(motion);
+        self.index_spring.set_spec(spec);
+        if self.synced_len != len {
+            self.index_spring.snap(active_idx as f32);
+            self.synced_len = len;
+        } else {
+            self.index_spring.set_target(active_idx as f32);
+        }
+        self.index_spring.step(dt_secs)
+    }
+}
+
+impl Default for SegmentedControlState {
+    fn default() -> Self {
+        Self {
+            index_spring: Spring1D::new(0.0, SpringSpec::default()),
+            synced_len: 0,
+        }
+    }
+}
+
+/// Spring-sliding M3E segmented control pill (`surface_container` outer + `secondary_container` pill).
+pub fn m3e_segmented_control<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    options: &[(T, &str)],
+    active: T,
+    palette: &M3ePalette,
+    motion: M3eMotionPreset,
+    state: &mut SegmentedControlState,
+) -> (Option<T>, bool) {
+    if options.is_empty() {
+        return (None, false);
+    }
+
+    let active_idx = options
+        .iter()
+        .position(|(val, _)| *val == active)
+        .unwrap_or(0);
+    let dt = ui.input(|i| i.stable_dt);
+    let needs_repaint = state.step(active_idx, options.len(), motion, dt);
+
+    let h = 36.0_f32;
+    let pad = 3.0_f32;
+    let n_f = options.len() as f32;
+    let total_w = ui.available_width().max(n_f * 56.0);
+    let (outer_rect, outer_resp) = ui.allocate_exact_size(vec2(total_w, h), Sense::hover());
+    let inner_rect = outer_rect.shrink(pad);
+    let seg_w = (inner_rect.width() / n_f).max(1.0);
+    let pill_r = corner_u8(inner_rect.height() * 0.5);
+
+    let visible = ui.is_rect_visible(outer_rect);
+    let painter = ui.painter();
+    if visible {
+        painter.rect_filled(outer_rect, corner_u8(h * 0.5), palette.surface_container);
+        let pos_idx = state.index_spring.value.clamp(0.0, (options.len() - 1) as f32);
+        let ind_rect = Rect::from_min_size(
+            pos2(inner_rect.left() + pos_idx * seg_w, inner_rect.top()),
+            vec2(seg_w, inner_rect.height()),
+        );
+        painter.rect_filled(ind_rect, pill_r, palette.secondary_container);
+    }
+
+    let mut chosen = None;
+    let pos_idx = state.index_spring.value.clamp(0.0, (options.len() - 1) as f32);
+    let font_id = font_medium(ui.ctx(), 12.5);
+    for (idx, (val, label)) in options.iter().enumerate() {
+        let seg_rect = Rect::from_min_size(
+            pos2(inner_rect.left() + idx as f32 * seg_w, inner_rect.top()),
+            vec2(seg_w, inner_rect.height()),
+        );
+        let resp = ui
+            .interact(seg_rect, outer_resp.id.with(("m3e_seg", idx)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+
+        if resp.clicked() && *val != active {
+            chosen = Some(*val);
+        }
+
+        if visible {
+            let dist = (pos_idx - idx as f32).abs().clamp(0.0, 1.0);
+            let fg = mix_rgb(
+                palette.on_secondary_container,
+                palette.on_surface_variant,
+                dist,
+            );
+            let state_alpha = if resp.is_pointer_button_down_on() {
+                0.12
+            } else if resp.hovered() {
+                0.08
+            } else {
+                0.0
+            };
+            if state_alpha > 0.0 {
+                painter.rect_filled(seg_rect, pill_r, unorm_tint(fg, state_alpha));
+            }
+            let clipped = painter.with_clip_rect(seg_rect);
+            clipped.text(
+                seg_rect.center(),
+                Align2::CENTER_CENTER,
+                *label,
+                font_id.clone(),
+                fg,
+            );
+        }
+    }
+
+    (chosen, needs_repaint)
+}
+
+/// M3E tonal skeleton block pulsing gently at ~1.2 Hz between `surface_container_high` and
+/// `surface_container_highest`. Strictly paints nothing and returns `false` when `!is_loading`.
+pub fn m3e_skeleton_rect(
+    ui: &Ui,
+    rect: Rect,
+    rounding: CornerRadius,
+    is_loading: bool,
+    palette: &M3ePalette,
+) -> bool {
+    if !is_loading || !ui.is_rect_visible(rect) {
+        return false;
+    }
+
+    let t = ui.input(|i| i.time);
+    let pulse = (0.5 + 0.5 * (t * 2.4).sin()) as f32;
+    let color = mix_rgb(
+        palette.surface_container_high,
+        palette.surface_container_highest,
+        pulse,
+    );
+    ui.painter().rect_filled(rect, rounding, color);
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(crate::ui::classic::widgets::skeleton_id(), pass);
+    });
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(66));
     true
 }
 
@@ -628,6 +1347,13 @@ mod tests {
             );
         });
         assert!(active_repaint);
+        assert!(
+            active_out.shapes.iter().any(|cs| matches!(
+                cs.shape,
+                Shape::Circle(ref c) if (c.radius - 16.0).abs() < 0.1 && c.fill == palette.primary_container
+            )),
+            "active buffer loader must draw contained primary_container circle"
+        );
         assert!(
             active_out
                 .shapes
@@ -727,6 +1453,7 @@ mod tests {
                     ui,
                     0.35,
                     0.0,
+                    false,
                     &palette,
                     M3eMotionPreset::Expressive,
                     &mut state,
@@ -757,6 +1484,7 @@ mod tests {
                         ui,
                         0.0,
                         180.0,
+                        false,
                         &palette,
                         M3eMotionPreset::Expressive,
                         &mut state,
@@ -769,6 +1497,233 @@ mod tests {
         }
         let landed = seek_to.expect("click on seekbar must emit seek_to");
         assert!((landed - 0.5).abs() < 0.05, "expected ~0.5 seek, got {landed}");
+    }
+
+    #[test]
+    fn wavy_seekbar_activates_during_playback_and_settles_to_zero_when_paused() {
+        let mut state = SeekbarSpringState::new();
+        for _ in 0..45 {
+            state.step(false, false, true, 1.0 / 60.0);
+        }
+        assert!(state.wave_amp_spring.value > 0.9);
+        assert!(state.wave_phase > 0.0);
+
+        let mut settled = false;
+        for _ in 0..120 {
+            if !state.step(false, false, false, 1.0 / 60.0) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "wave_amp_spring must settle when paused");
+        assert_eq!(state.wave_amp_spring.value, 0.0);
+        assert!(!state.step(false, false, false, 1.0 / 60.0));
+
+        // Render playing seekbar with active wave -> emits Path/Line shape.
+        let ctx = egui::Context::default();
+        let palette = test_palette();
+        let mut playing_state = SeekbarSpringState::new();
+        playing_state.wave_amp_spring.snap(1.0);
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let res = m3e_expressive_seekbar(
+                    ui,
+                    0.5,
+                    180.0,
+                    true,
+                    &palette,
+                    M3eMotionPreset::Expressive,
+                    &mut playing_state,
+                );
+                assert!(!res.needs_repaint || playing_state.wave_amp_spring.value > 0.9);
+            });
+        });
+        assert!(
+            out.shapes.iter().any(|cs| matches!(cs.shape, Shape::Path(_))),
+            "playing wavy seekbar must emit a sinusoidal Path shape"
+        );
+    }
+
+    #[test]
+    fn button_group_width_sum_invariant_and_zero_idle_settle() {
+        let mut state: ButtonGroupState<4> = ButtonGroupState::default();
+        // First step with !synced must snap select_springs and report false.
+        assert!(!state.step(
+            [false, false, false, false],
+            [true, false, true, false],
+            M3eMotionPreset::Expressive,
+            1.0 / 60.0,
+        ));
+        let sum_settled: f32 = state.width_factors().iter().sum();
+        assert!((sum_settled - 4.0).abs() < 1e-4, "sum={sum_settled}");
+
+        // Press button 1 -> it expands, siblings compress, sum remains 4.0.
+        for _ in 0..30 {
+            state.step(
+                [false, true, false, false],
+                [true, false, true, false],
+                M3eMotionPreset::Expressive,
+                1.0 / 60.0,
+            );
+            let f = state.width_factors();
+            let sum: f32 = f.iter().sum();
+            assert!((sum - 4.0).abs() < 1e-4, "mid-spring sum={sum}");
+        }
+        let factors = state.width_factors();
+        assert!(factors[1] > factors[3]);
+
+        // Release -> settles cleanly to false.
+        let mut settled = false;
+        for _ in 0..180 {
+            if !state.step(
+                [false, false, false, false],
+                [true, false, true, false],
+                M3eMotionPreset::Expressive,
+                1.0 / 60.0,
+            ) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled);
+        assert!(!state.step(
+            [false, false, false, false],
+            [true, false, true, false],
+            M3eMotionPreset::Expressive,
+            1.0 / 60.0,
+        ));
+
+        let ctx = egui::Context::default();
+        let palette = test_palette();
+        let mut t_state = TransportGroupState::new([false, true, false], M3eMotionPreset::Expressive);
+        let mut u_state = UtilityGroupState::new([true, false, false, true], M3eMotionPreset::Expressive);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let t_out = m3e_transport_button_group(
+                    ui,
+                    true,
+                    40.0,
+                    &palette,
+                    M3eMotionPreset::Expressive,
+                    &mut t_state,
+                );
+                assert!(!t_out.needs_repaint);
+                let u_out = m3e_utility_button_group(
+                    ui,
+                    [true, false, false, true],
+                    false,
+                    36.0,
+                    &palette,
+                    M3eMotionPreset::Expressive,
+                    &mut u_state,
+                );
+                assert!(!u_out.needs_repaint);
+            });
+        });
+    }
+
+    #[test]
+    fn expressive_switch_and_segmented_control_settle_to_zero_repaint() {
+        let mut sw_init = ExpressiveSwitchState::new(true, M3eMotionPreset::Standard);
+        assert!(!sw_init.step(true, false, M3eMotionPreset::Standard, 1.0 / 60.0));
+        assert_eq!(sw_init.toggle_spring.value, 1.0);
+
+        let mut sw = ExpressiveSwitchState::default();
+        assert!(!sw.step(true, false, M3eMotionPreset::Expressive, 1.0 / 60.0));
+        assert_eq!(sw.toggle_spring.value, 1.0);
+
+        let mut sw_settled = false;
+        for _ in 0..180 {
+            if !sw.step(false, false, M3eMotionPreset::Expressive, 1.0 / 60.0) {
+                sw_settled = true;
+                break;
+            }
+        }
+        assert!(sw_settled);
+        assert_eq!(sw.toggle_spring.value, 0.0);
+
+        let mut seg_init = SegmentedControlState::new(1, 3, M3eMotionPreset::Standard);
+        assert!(!seg_init.step(1, 3, M3eMotionPreset::Standard, 1.0 / 60.0));
+        assert_eq!(seg_init.index_spring.value, 1.0);
+
+        let mut seg = SegmentedControlState::default();
+        assert!(!seg.step(2, 3, M3eMotionPreset::Expressive, 1.0 / 60.0));
+        assert_eq!(seg.index_spring.value, 2.0);
+
+        let mut seg_settled = false;
+        for _ in 0..180 {
+            if !seg.step(0, 3, M3eMotionPreset::Expressive, 1.0 / 60.0) {
+                seg_settled = true;
+                break;
+            }
+        }
+        assert!(seg_settled);
+        assert_eq!(seg.index_spring.value, 0.0);
+
+        let ctx = egui::Context::default();
+        let palette = test_palette();
+        let options = [(0_u8, "Warm"), (1_u8, "Tonal"), (2_u8, "Rice")];
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (_, sw_repaint) = m3e_expressive_switch(
+                    ui,
+                    false,
+                    &palette,
+                    M3eMotionPreset::Expressive,
+                    &mut sw,
+                );
+                assert!(!sw_repaint);
+                let (picked, seg_repaint) = m3e_segmented_control(
+                    ui,
+                    &options,
+                    0_u8,
+                    &palette,
+                    M3eMotionPreset::Expressive,
+                    &mut seg,
+                );
+                assert!(picked.is_none());
+                assert!(!seg_repaint);
+            });
+        });
+    }
+
+    #[test]
+    fn skeleton_rect_strict_idle_gate() {
+        let ctx = egui::Context::default();
+        let palette = test_palette();
+        let rect = Rect::from_min_size(pos2(16.0, 16.0), vec2(120.0, 18.0));
+
+        let idle_out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert!(!m3e_skeleton_rect(
+                    ui,
+                    rect,
+                    CornerRadius::same(8),
+                    false,
+                    &palette,
+                ));
+            });
+        });
+        assert!(!idle_out
+            .shapes
+            .iter()
+            .any(|cs| matches!(cs.shape, Shape::Rect(ref r) if r.rect == rect)));
+
+        let active_out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert!(m3e_skeleton_rect(
+                    ui,
+                    rect,
+                    CornerRadius::same(8),
+                    true,
+                    &palette,
+                ));
+            });
+        });
+        assert!(active_out
+            .shapes
+            .iter()
+            .any(|cs| matches!(cs.shape, Shape::Rect(ref r) if r.rect == rect)));
     }
 
     #[test]

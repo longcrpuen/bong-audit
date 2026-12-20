@@ -1,6 +1,6 @@
-//! Curated Android 16 Material 3 Expressive (M3E) 64-point resampled shape engine (Wave UI-1b).
+//! Curated Android 16 Material 3 Expressive (M3E) 160-point resampled shape engine (Wave UI-1d).
 //!
-//! Every shape is precomputed once into a static 64-point unit polygon with:
+//! Every shape is precomputed once into a static 160-point unit polygon with:
 //! - Zero sharp corners
 //! - Consistent clockwise screen-space winding (`signed_area > 0`)
 //! - Aligned 12 o'clock starting phase (`index 0` at `-PI / 2`)
@@ -10,16 +10,17 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::OnceLock;
 
 use egui::epaint::{Vertex, WHITE_UV};
-use egui::{Color32, Mesh, Painter, Rect, Shape, TextureId, Vec2, pos2};
+use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, TextureId, Vec2, pos2, vec2};
 
 use crate::ui::color::unorm_tint;
 use crate::ui::m3e::color::M3ePalette;
 
 /// Fixed vertex count for every resampled M3E polygon.
-pub const SHAPE_POINTS: usize = 64;
+pub const SHAPE_POINTS: usize = 160;
 
-const DENSE_SAMPLES: usize = 512;
+const DENSE_SAMPLES: usize = 1024;
 const SHAPE_COUNT: usize = 16;
+const FEATHER_PX: f32 = 1.25;
 
 /// Curated set of 16 smooth Android 16 Material 3 Expressive shapes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -123,14 +124,14 @@ impl M3eShapeKind {
         }
     }
 
-    /// Returns the precomputed, arc-length-uniform 64-point unit polygon for this shape.
+    /// Returns the precomputed, arc-length-uniform 160-point unit polygon for this shape.
     #[inline]
     pub fn polygon(self) -> &'static ShapePolygon {
         &cached_polygons()[self as usize]
     }
 }
 
-/// 64-point unit polygon centered at `(0.0, 0.0)` with radius `<= 1.0`.
+/// 160-point unit polygon centered at `(0.0, 0.0)` with radius `<= 1.0`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShapePolygon {
     pub points: [[f32; 2]; SHAPE_POINTS],
@@ -149,7 +150,7 @@ impl ShapePolygon {
     }
 }
 
-/// Smoothly morphs between two phase-aligned 64-point polygons with zero heap allocations.
+/// Smoothly morphs between two phase-aligned 160-point polygons with zero heap allocations.
 /// Supports spring overshoot (`t` safely clamped to `-0.15..=1.15`).
 pub fn morph_shapes(a: &ShapePolygon, b: &ShapePolygon, t: f32) -> ShapePolygon {
     if !t.is_finite() {
@@ -188,7 +189,8 @@ pub fn rotate_polygon(poly: &ShapePolygon, angle_rad: f32) -> ShapePolygon {
     ShapePolygon { points }
 }
 
-/// Paints a morphed M3E shape as a triangle-fan `egui::Mesh` inside `rect`.
+/// Paints a morphed M3E shape as a triangle-fan `egui::Mesh` with a `1.25 px` anti-aliased
+/// perimeter feather ring inside `rect`.
 ///
 /// Maps UV `(0.5, 0.5)` at center and `(0.5 + x * 0.5, 0.5 + y * 0.5)` on the perimeter
 /// when `texture_id` is `Some`, or fills with `fallback_fill` when `texture_id` is `None`.
@@ -213,8 +215,8 @@ pub fn paint_morphed_artwork(
         None => (Mesh::default(), fallback_fill, false),
     };
 
-    mesh.vertices.reserve(SHAPE_POINTS + 1);
-    mesh.indices.reserve(SHAPE_POINTS * 3);
+    mesh.vertices.reserve(1 + 2 * SHAPE_POINTS);
+    mesh.indices.reserve(3 * SHAPE_POINTS * 3);
 
     mesh.vertices.push(Vertex {
         pos: center,
@@ -222,7 +224,10 @@ pub fn paint_morphed_artwork(
         color,
     });
 
-    for &[px, py] in &poly.points {
+    let mut inner_pos = [Pos2::ZERO; SHAPE_POINTS];
+    let mut inner_uv = [WHITE_UV; SHAPE_POINTS];
+
+    for (i, &[px, py]) in poly.points.iter().enumerate() {
         let pos = pos2(center.x + px * half_w, center.y + py * half_h);
         let uv = if textured {
             pos2(
@@ -232,13 +237,45 @@ pub fn paint_morphed_artwork(
         } else {
             WHITE_UV
         };
+        inner_pos[i] = pos;
+        inner_uv[i] = uv;
         mesh.vertices.push(Vertex { pos, uv, color });
     }
 
+    let norm_or_zero = |v: Vec2| -> Vec2 {
+        let len = v.length();
+        if len > 1e-6 { v / len } else { Vec2::ZERO }
+    };
+
     for i in 0..SHAPE_POINTS {
-        let curr = (i + 1) as u32;
-        let next = ((i + 1) % SHAPE_POINTS + 1) as u32;
+        let p_prev = inner_pos[(i + SHAPE_POINTS - 1) % SHAPE_POINTS];
+        let p_curr = inner_pos[i];
+        let p_next = inner_pos[(i + 1) % SHAPE_POINTS];
+        let e0 = p_curr - p_prev;
+        let e1 = p_next - p_curr;
+        // Clockwise screen-space (+y down) outward edge normal is (dy, -dx).
+        let n0 = norm_or_zero(vec2(e0.y, -e0.x));
+        let n1 = norm_or_zero(vec2(e1.y, -e1.x));
+        let mut n = norm_or_zero(n0 + n1);
+        if n == Vec2::ZERO {
+            n = norm_or_zero(p_curr - center);
+        }
+        mesh.vertices.push(Vertex {
+            pos: p_curr + n * FEATHER_PX,
+            uv: inner_uv[i],
+            color: Color32::TRANSPARENT,
+        });
+    }
+
+    for i in 0..SHAPE_POINTS {
+        let next_i = (i + 1) % SHAPE_POINTS;
+        let curr = (1 + i) as u32;
+        let next = (1 + next_i) as u32;
+        let outer_curr = (1 + SHAPE_POINTS + i) as u32;
+        let outer_next = (1 + SHAPE_POINTS + next_i) as u32;
         mesh.indices.extend_from_slice(&[0, curr, next]);
+        mesh.indices.extend_from_slice(&[curr, outer_curr, outer_next]);
+        mesh.indices.extend_from_slice(&[curr, outer_next, next]);
     }
 
     painter.add(Shape::mesh(mesh));
@@ -304,42 +341,42 @@ fn cached_polygons() -> &'static [ShapePolygon; SHAPE_COUNT] {
 
 fn build_shape_polygon(kind: M3eShapeKind) -> ShapePolygon {
     match kind {
-        M3eShapeKind::Circle => resample_uniform_64(&sample_polar(|_| 1.0)),
-        M3eShapeKind::Squircle => resample_uniform_64(&sample_polar(|phi| {
+        M3eShapeKind::Circle => resample_uniform(&sample_polar(|_| 1.0)),
+        M3eShapeKind::Squircle => resample_uniform(&sample_polar(|phi| {
             let (s, c) = phi.sin_cos();
             let denom = (s.abs().powi(4) + c.abs().powi(4)).powf(0.25);
             1.0 / denom.max(1e-4)
         })),
-        M3eShapeKind::Cookie4 => resample_uniform_64(&sample_polar(|phi| {
+        M3eShapeKind::Cookie4 => resample_uniform(&sample_polar(|phi| {
             0.87 + 0.125 * (4.0 * phi).cos() + 0.015 * (8.0 * phi).cos()
         })),
-        M3eShapeKind::Cookie7 => resample_uniform_64(&sample_polar(|phi| {
+        M3eShapeKind::Cookie7 => resample_uniform(&sample_polar(|phi| {
             0.90 + 0.095 * (7.0 * phi).cos() + 0.010 * (14.0 * phi).cos()
         })),
-        M3eShapeKind::Cookie9 => resample_uniform_64(&sample_polar(|phi| {
+        M3eShapeKind::Cookie9 => resample_uniform(&sample_polar(|phi| {
             0.91 + 0.085 * (9.0 * phi).cos() + 0.008 * (18.0 * phi).cos()
         })),
-        M3eShapeKind::Cookie12 => resample_uniform_64(&sample_polar(|phi| {
+        M3eShapeKind::Cookie12 => resample_uniform(&sample_polar(|phi| {
             0.925 + 0.070 * (12.0 * phi).cos() + 0.006 * (24.0 * phi).cos()
         })),
-        M3eShapeKind::Clover4 => resample_uniform_64(&sample_polar(|phi| {
+        M3eShapeKind::Clover4 => resample_uniform(&sample_polar(|phi| {
             0.78 - 0.20 * (4.0 * phi).cos() + 0.03 * (8.0 * phi).cos()
         })),
-        M3eShapeKind::Clover8 => resample_uniform_64(&sample_polar(|phi| {
+        M3eShapeKind::Clover8 => resample_uniform(&sample_polar(|phi| {
             0.82 + 0.165 * (8.0 * phi).cos() - 0.025 * (16.0 * phi).cos()
         })),
-        M3eShapeKind::SoftBurst => resample_uniform_64(&sample_polar(|phi| {
+        M3eShapeKind::SoftBurst => resample_uniform(&sample_polar(|phi| {
             0.84 + 0.145 * (10.0 * phi).cos() + 0.025 * (20.0 * phi).cos()
         })),
-        M3eShapeKind::Sunny => resample_uniform_64(&sample_polar(|phi| {
+        M3eShapeKind::Sunny => resample_uniform(&sample_polar(|phi| {
             0.83 + 0.155 * (8.0 * phi).cos() + 0.032 * (16.0 * phi).cos()
         })),
-        M3eShapeKind::Pentagon => resample_uniform_64(&sample_rounded_ngon(5, 0.28)),
-        M3eShapeKind::Hexagon => resample_uniform_64(&sample_rounded_ngon(6, 0.25)),
-        M3eShapeKind::Pill => resample_uniform_64(&sample_pill(1.0, 0.58)),
-        M3eShapeKind::Oval => resample_uniform_64(&sample_oval(1.0, 0.72)),
-        M3eShapeKind::Arch => resample_uniform_64(&sample_arch()),
-        M3eShapeKind::Flower => resample_uniform_64(&sample_polar(|phi| {
+        M3eShapeKind::Pentagon => resample_uniform(&sample_rounded_ngon(5, 0.28)),
+        M3eShapeKind::Hexagon => resample_uniform(&sample_rounded_ngon(6, 0.25)),
+        M3eShapeKind::Pill => resample_uniform(&sample_pill(1.0, 0.58)),
+        M3eShapeKind::Oval => resample_uniform(&sample_oval(1.0, 0.72)),
+        M3eShapeKind::Arch => resample_uniform(&sample_arch()),
+        M3eShapeKind::Flower => resample_uniform(&sample_polar(|phi| {
             0.80 + 0.19 * (6.0 * phi).cos() - 0.02 * (12.0 * phi).cos()
         })),
     }
@@ -401,14 +438,14 @@ fn sample_rounded_ngon(sides: usize, fillet_r: f32) -> Vec<[f32; 2]> {
     let step = TAU / n;
     let half_arc = PI / n;
 
-    let mut poly = Vec::with_capacity(sides * 56);
+    let arc_segs = 64;
+    let edge_segs = 48;
+
+    let mut poly = Vec::with_capacity(sides * (arc_segs + edge_segs));
     let corner_center = |k: usize| -> (f32, f32, f32) {
         let theta = -FRAC_PI_2 + k as f32 * step;
         (inner_r * theta.cos(), inner_r * theta.sin(), theta)
     };
-
-    let arc_segs = 32;
-    let edge_segs = 24;
 
     let (cx0, cy0, th0) = corner_center(0);
     push_arc(&mut poly, cx0, cy0, fillet_r, th0, th0 + half_arc, arc_segs / 2);
@@ -447,13 +484,13 @@ fn sample_rounded_ngon(sides: usize, fillet_r: f32) -> Vec<[f32; 2]> {
 fn sample_pill(half_w: f32, half_h: f32) -> Vec<[f32; 2]> {
     let r = half_h.min(half_w);
     let flat = (half_w - r).max(0.0);
-    let mut poly = Vec::with_capacity(320);
+    let mut poly = Vec::with_capacity(640);
 
-    push_line(&mut poly, [0.0, -r], [flat, -r], 32);
-    push_arc(&mut poly, flat, 0.0, r, -FRAC_PI_2, FRAC_PI_2, 96);
-    push_line(&mut poly, [flat, r], [-flat, r], 64);
-    push_arc(&mut poly, -flat, 0.0, r, FRAC_PI_2, FRAC_PI_2 + PI, 96);
-    push_line(&mut poly, [-flat, -r], [0.0, -r], 32);
+    push_line(&mut poly, [0.0, -r], [flat, -r], 64);
+    push_arc(&mut poly, flat, 0.0, r, -FRAC_PI_2, FRAC_PI_2, 192);
+    push_line(&mut poly, [flat, r], [-flat, r], 128);
+    push_arc(&mut poly, -flat, 0.0, r, FRAC_PI_2, FRAC_PI_2 + PI, 192);
+    push_line(&mut poly, [-flat, -r], [0.0, -r], 64);
 
     poly
 }
@@ -464,23 +501,23 @@ fn sample_arch() -> Vec<[f32; 2]> {
     let y_dome = -0.14_f32;
     let y_bot = 0.80_f32;
     let r_b = 0.24_f32;
-    let mut poly = Vec::with_capacity(320);
+    let mut poly = Vec::with_capacity(640);
 
     // Start at top center (0, y_dome - w) = 12 o'clock, sweep clockwise.
-    push_arc(&mut poly, 0.0, y_dome, w, -FRAC_PI_2, 0.0, 64);
-    push_line(&mut poly, [w, y_dome], [w, y_bot - r_b], 32);
-    push_arc(&mut poly, w - r_b, y_bot - r_b, r_b, 0.0, FRAC_PI_2, 32);
-    push_line(&mut poly, [w - r_b, y_bot], [-(w - r_b), y_bot], 48);
-    push_arc(&mut poly, -(w - r_b), y_bot - r_b, r_b, FRAC_PI_2, PI, 32);
-    push_line(&mut poly, [-w, y_bot - r_b], [-w, y_dome], 32);
-    push_arc(&mut poly, 0.0, y_dome, w, PI, PI + FRAC_PI_2, 64);
+    push_arc(&mut poly, 0.0, y_dome, w, -FRAC_PI_2, 0.0, 128);
+    push_line(&mut poly, [w, y_dome], [w, y_bot - r_b], 64);
+    push_arc(&mut poly, w - r_b, y_bot - r_b, r_b, 0.0, FRAC_PI_2, 64);
+    push_line(&mut poly, [w - r_b, y_bot], [-(w - r_b), y_bot], 96);
+    push_arc(&mut poly, -(w - r_b), y_bot - r_b, r_b, FRAC_PI_2, PI, 64);
+    push_line(&mut poly, [-w, y_bot - r_b], [-w, y_dome], 64);
+    push_arc(&mut poly, 0.0, y_dome, w, PI, PI + FRAC_PI_2, 128);
 
     poly
 }
 
 /// Normalizes a dense closed clockwise loop to unit max radius and resamples into
 /// exactly `SHAPE_POINTS` arc-length-uniform vertices preserving `raw[0]` (12 o'clock anchor).
-fn resample_uniform_64(raw: &[[f32; 2]]) -> ShapePolygon {
+fn resample_uniform(raw: &[[f32; 2]]) -> ShapePolygon {
     let n = raw.len();
     let mut cum = Vec::with_capacity(n + 1);
     cum.push(0.0_f32);
@@ -524,7 +561,8 @@ mod tests {
     use crate::ui::m3e::color::{DEFAULT_M3E_SEED, M3eColorScheme, M3eContrast, generate_palette};
 
     #[test]
-    fn all_16_shapes_have_64_finite_points_unit_radius_cw_winding_and_top_phase() {
+    fn all_16_shapes_have_160_finite_points_unit_radius_cw_winding_and_top_phase() {
+        assert_eq!(SHAPE_POINTS, 160);
         assert_eq!(M3eShapeKind::ALL.len(), 16);
 
         for &kind in M3eShapeKind::ALL {
@@ -557,7 +595,7 @@ mod tests {
                 "{kind:?} start point ({x0}, {y0}) angle {start_angle} drifted from -PI/2 by {phase_err}"
             );
 
-            // Verify arc-length uniformity across the 64 segments.
+            // Verify arc-length uniformity across the 160 segments.
             let mut min_seg = f32::INFINITY;
             let mut max_seg = 0.0_f32;
             for i in 0..SHAPE_POINTS {
@@ -646,13 +684,29 @@ mod tests {
         for clipped in &output.shapes {
             if let Shape::Mesh(mesh) = &clipped.shape {
                 mesh_count += 1;
+                assert_eq!(mesh.vertices.len(), 1 + 2 * SHAPE_POINTS);
+                assert_eq!(mesh.indices.len(), 3 * SHAPE_POINTS * 3);
+                for v in &mesh.vertices[1 + SHAPE_POINTS..] {
+                    assert_eq!(v.color, Color32::TRANSPARENT);
+                }
                 if mesh.texture_id == tex_id {
                     textured_found = true;
-                    assert_eq!(mesh.vertices.len(), SHAPE_POINTS + 1);
-                    assert_eq!(mesh.indices.len(), SHAPE_POINTS * 3);
-                    for v in &mesh.vertices {
+                    for (i, v) in mesh.vertices.iter().enumerate() {
                         assert!((0.0..=1.0).contains(&v.uv.x));
                         assert!((0.0..=1.0).contains(&v.uv.y));
+                        if i <= SHAPE_POINTS {
+                            assert_eq!(v.color, Color32::WHITE);
+                        }
+                    }
+                    for i in 0..SHAPE_POINTS {
+                        let inner = mesh.vertices[1 + i];
+                        let outer = mesh.vertices[1 + SHAPE_POINTS + i];
+                        assert_eq!(outer.uv, inner.uv);
+                        let offset = (outer.pos - inner.pos).length();
+                        assert!(
+                            (offset - FEATHER_PX).abs() < 1e-3,
+                            "expected {FEATHER_PX}px outward feather at {i}, got {offset}"
+                        );
                     }
                 }
             }

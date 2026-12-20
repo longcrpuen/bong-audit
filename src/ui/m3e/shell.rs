@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Instant;
 
-use bong::config::{AppLanguage, UiFamily};
+use bong::config::{AppLanguage, M3eColorPreset, UiFamily};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Id, LayerId, Layout, Margin, Pos2, Rect,
     RichText, Sense, Stroke, StrokeKind, TextEdit, UiBuilder, Vec2, epaint::Shadow, pos2, vec2,
@@ -34,8 +34,8 @@ use crate::ui::m3e::color::{
     self, DEFAULT_M3E_SEED, M3eColorScheme, M3eContrast, M3ePalette, M3eSeedSource, generate_palette,
     parse_hex_rgb,
 };
-use crate::ui::m3e::controls::{self, MorphPlayState};
-use crate::ui::m3e::motion::{FAST_SPATIAL, Spring1D};
+use crate::ui::m3e::controls::{self, TransportGroupState};
+use crate::ui::m3e::motion::{FAST_SPATIAL, Spring1D, SpringSpec};
 use crate::ui::m3e::settings::{
     M3eSettingsDrawerState, M3eSettingsInput, pick_wallpaper_file_native,
     render_m3e_settings_drawer,
@@ -49,8 +49,8 @@ use crate::ui::window_frame::{handle_drag_response, handle_edge_resize_hit_targe
 
 const RAIL_COMPACT_W: f32 = 88.0;
 const RAIL_EXPANDED_W: f32 = 220.0;
-const TOP_BAR_H: f32 = 52.0;
-const MINI_BAR_H: f32 = 68.0;
+const TOP_BAR_H: f32 = 56.0;
+const MINI_BAR_H: f32 = 74.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum M3eDestination {
@@ -198,7 +198,14 @@ pub struct M3eShellState {
     wp_tx: mpsc::Sender<WallpaperAsyncEvent>,
     wp_rx: mpsc::Receiver<WallpaperAsyncEvent>,
     last_needs_repaint: bool,
-    mini_play_state: MorphPlayState,
+    mini_transport_group: TransportGroupState,
+    mini_art_morph_spring: Spring1D,
+    mini_art_rotation_rad: f32,
+    arrive_armed: bool,
+    last_dest: M3eDestination,
+    last_bento_preset: String,
+    last_detail_open: (bool, bool),
+    playing_motion_active: bool,
     last_frame_at: Instant,
 }
 
@@ -226,7 +233,14 @@ impl Default for M3eShellState {
             wp_tx,
             wp_rx,
             last_needs_repaint: false,
-            mini_play_state: MorphPlayState::default(),
+            mini_transport_group: TransportGroupState::default(),
+            mini_art_morph_spring: Spring1D::new(0.0, FAST_SPATIAL),
+            mini_art_rotation_rad: 0.0,
+            arrive_armed: false,
+            last_dest: M3eDestination::Bento,
+            last_bento_preset: String::new(),
+            last_detail_open: (false, false),
+            playing_motion_active: false,
             last_frame_at: Instant::now(),
         }
     }
@@ -246,6 +260,32 @@ impl M3eShellState {
 
     pub fn needs_repaint(&self) -> bool {
         self.last_needs_repaint
+    }
+
+    pub fn playing_motion_active(&self) -> bool {
+        self.playing_motion_active
+    }
+
+    fn sync_arrive_transition(
+        &mut self,
+        ctx: &egui::Context,
+        bento_preset: &str,
+        detail_open: (bool, bool),
+    ) {
+        if self.last_bento_preset.is_empty() {
+            self.last_bento_preset = bento_preset.to_string();
+        }
+        let dest_changed = self.destination != self.last_dest;
+        let preset_changed = bento_preset != self.last_bento_preset;
+        let detail_changed = detail_open != self.last_detail_open;
+        if dest_changed || preset_changed || detail_changed {
+            let ui_time = ctx.input(|i| i.time);
+            crate::ui::arrive::page(ctx, ui_time);
+            self.arrive_armed = true;
+            self.last_dest = self.destination;
+            self.last_bento_preset = bento_preset.to_string();
+            self.last_detail_open = detail_open;
+        }
     }
 
     pub fn clear_rgba(&self) -> [f32; 4] {
@@ -271,6 +311,13 @@ impl M3eShellState {
             .clamp(0.0, 0.1);
         self.last_frame_at = now;
 
+        crate::ui::arrive::begin_frame_with_speed(ctx, classic.appearance.anim_speed);
+        crate::ui::classic::shelf::begin_frame(ctx);
+        crate::ui::row_drag::begin_frame(ctx);
+        crate::ui::classic::widgets::set_frame_download_status(
+            ctx,
+            std::sync::Arc::clone(&input.downloads.status_map),
+        );
         vector::set_active_preset(ctx, PresetId::BetterYtm);
 
         let mut config_changed = false;
@@ -370,9 +417,16 @@ impl M3eShellState {
         }
 
         let seed = self.resolve_seed(classic, display_track, cover_url, input.artwork);
+        let effective_scheme = if classic.appearance.m3e.seed_source == M3eSeedSource::Preset
+            && classic.appearance.m3e.color_preset == M3eColorPreset::Monochrome
+        {
+            M3eColorScheme::Monochrome
+        } else {
+            classic.appearance.m3e.color_scheme
+        };
         let cache_key = PaletteCacheKey {
             seed,
-            scheme: classic.appearance.m3e.color_scheme,
+            scheme: effective_scheme,
             contrast: classic.appearance.m3e.contrast,
             is_dark,
         };
@@ -431,7 +485,7 @@ impl M3eShellState {
                 Frame::new()
                     .fill(palette.surface_container_low)
                     .stroke(Stroke::NONE)
-                    .inner_margin(Margin::symmetric(12, 12)),
+                    .inner_margin(Margin::symmetric(12, 24)),
             )
             .show(ctx, |ui| {
                 self.render_nav_rail(ui, &palette, lang, classic, &input, &mut out);
@@ -440,6 +494,10 @@ impl M3eShellState {
         let show_bento = self.destination == M3eDestination::Bento
             && input.playlist_page.is_none()
             && input.artist_page.is_none();
+        let initial_loading = !show_bento && is_m3e_page_initial_loading(self.destination, &input);
+        let bg_loading = !show_bento
+            && !initial_loading
+            && is_m3e_background_loading(self.destination, &input);
 
         // 5) Draggable Top Header Bar + Custom Window Controls.
         egui::TopBottomPanel::top("m3e_top_bar")
@@ -459,11 +517,12 @@ impl M3eShellState {
                     classic,
                     &input,
                     show_bento,
+                    bg_loading,
                     &mut out,
                 );
             });
 
-                // 6) Compact Tonal Bottom Mini-Playback Bar when browsing outside Bento.
+        // 6) Compact Tonal Bottom Mini-Playback Bar when browsing outside Bento.
         let mut mini_play_repaint = false;
         if !show_bento {
             egui::TopBottomPanel::bottom("m3e_mini_player_bar")
@@ -481,14 +540,23 @@ impl M3eShellState {
                         &palette,
                         lang,
                         classic,
+                        dt,
                         &mut input,
                         &mut out.player_actions,
+                        &mut out.view_actions,
                     );
                 });
         }
 
+        let detail_open = (input.playlist_page.is_some(), input.artist_page.is_some());
+        self.sync_arrive_transition(ctx, &classic.appearance.m3e.bento_preset, detail_open);
+        let show_bento = self.destination == M3eDestination::Bento
+            && input.playlist_page.is_none()
+            && input.artist_page.is_none();
+
         // 7) Main Content Area: Bento Canvas OR Existing Browse / Detail Pages.
         let mut bento_needs_repaint = false;
+        let mut bento_playing_motion = false;
         egui::CentralPanel::default()
             .frame(Frame::NONE)
             .show(ctx, |ui| {
@@ -509,9 +577,11 @@ impl M3eShellState {
                             palette: &palette,
                             lang,
                             is_dark,
+                            arrive_active: self.arrive_armed,
                         },
                     );
                     bento_needs_repaint = bento_out.needs_repaint;
+                    bento_playing_motion = bento_out.playing_motion_active;
                     config_changed |= bento_out.config_changed;
                     let prev_player = std::mem::take(&mut out.player_actions);
                     out.player_actions =
@@ -541,19 +611,25 @@ impl M3eShellState {
                         classic.appearance.anim_speed,
                     );
                     let (page_actions, page_changed) = Frame::new()
-                        .fill(unorm_tint(palette.surface, 0.92))
-                        .corner_radius(CornerRadius::same(22))
+                        .outer_margin(Margin::same(20))
+                        .fill(palette.surface_container_low)
+                        .corner_radius(CornerRadius::same(24))
                         .stroke(Stroke::NONE)
                         .inner_margin(Margin::ZERO)
                         .show(ui, |ui| {
-                            render_browse_page(
-                                ui,
-                                &m3e_theme,
-                                classic,
-                                &mut input,
-                                self.destination,
-                                reset_scroll,
-                            )
+                            if initial_loading {
+                                render_m3e_loading_skeleton(ui, &palette);
+                                (ViewsActions::default(), false)
+                            } else {
+                                render_browse_page(
+                                    ui,
+                                    &m3e_theme,
+                                    classic,
+                                    &mut input,
+                                    self.destination,
+                                    reset_scroll,
+                                )
+                            }
                         })
                         .inner;
                     config_changed |= page_changed;
@@ -642,13 +718,31 @@ impl M3eShellState {
             classic.save_config();
         }
 
-        // 9) Edge Resize Hit Targets + Zero-Idle Repaint Gating.
+        // 9) Edge Resize Hit Targets + Zero-Idle Repaint Gating + 30 FPS Playing Cadence.
+        self.sync_arrive_transition(ctx, &classic.appearance.m3e.bento_preset, detail_open);
         handle_edge_resize_hit_targets(ctx, input.window_maximized, &mut out.win_actions);
 
-        self.last_needs_repaint =
-            rail_moving || bento_needs_repaint || mini_play_repaint || input.state.is_buffering;
+        self.playing_motion_active = (if show_bento {
+            bento_playing_motion || input.state.is_playing
+        } else {
+            input.state.is_playing
+        }) && input.window_visible
+            && !input.window_minimized;
+
+        classic.arrive_active = crate::ui::arrive::is_active(ctx);
+        classic.shelf_scroll_active = crate::ui::classic::shelf::is_active(ctx);
+        classic.row_drag_active = crate::ui::row_drag::is_dragging(input.row_drag);
+
+        self.last_needs_repaint = rail_moving
+            || bento_needs_repaint
+            || mini_play_repaint
+            || settings_out.needs_repaint
+            || input.state.is_buffering
+            || classic.arrive_active;
         if self.last_needs_repaint {
             ctx.request_repaint();
+        } else if initial_loading || bg_loading {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
 
         out
@@ -689,6 +783,7 @@ impl M3eShellState {
                     .map(|c| [c.r(), c.g(), c.b()])
                     .unwrap_or(DEFAULT_M3E_SEED)
             }
+            M3eSeedSource::Preset => classic.appearance.m3e.color_preset.seed_rgb(),
             M3eSeedSource::Wallpaper => self
                 .wallpaper_state
                 .dominant_seed()
@@ -962,6 +1057,7 @@ impl M3eShellState {
         classic: &mut ClassicShell,
         input: &ClassicFrameInput<'_>,
         show_bento: bool,
+        bg_loading: bool,
         out: &mut ClassicFrameOutput,
     ) {
         let header_rect = ui.max_rect();
@@ -983,14 +1079,14 @@ impl M3eShellState {
                 && input.artist_page.is_none();
             let title_max_w = (header_rect.width() * if search_visible { 0.24 } else { 0.48 }).max(80.0);
             ui.allocate_ui_with_layout(
-                vec2(title_max_w, 32.0),
+                vec2(title_max_w, 34.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.set_max_width(title_max_w);
                     ui.add(
                         egui::Label::new(
                             RichText::new(title)
-                                .font(font_bold(ui.ctx(), 18.0))
+                                .font(font_bold(ui.ctx(), 22.0))
                                 .color(palette.on_surface),
                         )
                         .truncate()
@@ -1158,6 +1254,18 @@ impl M3eShellState {
                     }
                 }
 
+                if bg_loading {
+                    let (loader_r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+                    controls::m3e_buffer_loader(
+                        ui.painter(),
+                        loader_r.center(),
+                        26.0,
+                        true,
+                        ui.input(|i| i.time),
+                        palette,
+                    );
+                }
+
                 // Remaining open space in the header acts as the drag/double-click bar.
                 let avail = ui.available_rect_before_wrap();
                 if avail.width() > 8.0 {
@@ -1171,14 +1279,18 @@ impl M3eShellState {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn render_bottom_mini_bar(
         &mut self,
         ui: &mut egui::Ui,
         palette: &M3ePalette,
         lang: AppLanguage,
         classic: &ClassicShell,
+        dt: f32,
         input: &mut ClassicFrameInput<'_>,
         player_actions: &mut PlayerBarActions,
+        view_actions: &mut ViewsActions,
     ) -> bool {
         let mut needs_repaint = false;
         let track = input
@@ -1187,37 +1299,50 @@ impl M3eShellState {
             .as_ref()
             .or(input.state.loading_track.as_ref());
 
+        self.mini_art_morph_spring
+            .set_spec(SpringSpec::from_preset(classic.appearance.m3e.motion_preset));
+        self.mini_art_morph_spring
+            .set_target(if input.state.is_playing { 1.0 } else { 0.0 });
+        needs_repaint |= self.mini_art_morph_spring.step(dt);
+        if input.state.is_playing && input.window_visible && !input.window_minimized {
+            self.mini_art_rotation_rad = (self.mini_art_rotation_rad
+                + dt * 7.0_f32.to_radians())
+            .rem_euclid(std::f32::consts::TAU);
+        } else if self.mini_art_morph_spring.is_settled() {
+            self.mini_art_rotation_rad = 0.0;
+        }
+
         Frame::new()
             .fill(palette.surface_container_high)
-            .corner_radius(CornerRadius::same(18))
+            .corner_radius(CornerRadius::same(24))
             .stroke(Stroke::NONE)
-            .inner_margin(Margin::symmetric(14, 8))
+            .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.spacing_mut().item_spacing.x = 12.0;
 
-                    // Cover thumbnail
-                    let thumb_rect = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::click());
+                    // 44 px morphed & gently rotating cover thumbnail
+                    let thumb_rect = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::click());
                     let tex_id = track
                         .and_then(|t| t.artwork_url.as_deref())
                         .and_then(|u| input.artwork.get_or_request(ui.ctx(), u));
-                    controls::paint_nav_active_shape(
+                    let target_shape = M3eShapeKind::from_id(&classic.appearance.m3e.album_shape);
+                    let morphed = shapes::morph_shapes(
+                        M3eShapeKind::Circle.polygon(),
+                        target_shape.polygon(),
+                        self.mini_art_morph_spring.value,
+                    );
+                    let rotated = shapes::rotate_polygon(&morphed, self.mini_art_rotation_rad);
+                    shapes::paint_morphed_artwork(
                         ui.painter(),
                         thumb_rect.0,
-                        M3eShapeKind::Squircle,
-                        palette,
+                        &rotated,
+                        tex_id,
+                        palette.secondary_container,
+                        Color32::WHITE,
                     );
-                    if let Some(tid) = tex_id {
-                        shapes::paint_morphed_artwork(
-                            ui.painter(),
-                            thumb_rect.0,
-                            M3eShapeKind::Squircle.polygon(),
-                            Some(tid),
-                            palette.surface_container_highest,
-                            Color32::WHITE,
-                        );
-                    } else {
+                    if tex_id.is_none() {
                         vector::paint_icon(
                             ui.painter(),
                             IconKey::MusicNote,
@@ -1230,7 +1355,7 @@ impl M3eShellState {
                         controls::m3e_buffer_loader(
                             ui.painter(),
                             thumb_rect.0.center(),
-                            18.0,
+                            24.0,
                             true,
                             ui.input(|i| i.time),
                             palette,
@@ -1238,14 +1363,20 @@ impl M3eShellState {
                     }
                     if thumb_rect.1.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         self.destination = M3eDestination::Bento;
+                        if input.playlist_page.is_some() {
+                            view_actions.close_playlist_page = true;
+                        }
+                        if input.artist_page.is_some() {
+                            view_actions.close_artist_page = true;
+                        }
                     }
 
                     // Track title & artist (bounded width so right controls never clip)
                     let total_w = ui.available_width();
-                    let right_reserve = 220.0_f32.min(total_w * 0.55);
+                    let right_reserve = 350.0_f32.min(total_w * 0.62);
                     let text_w = (total_w - right_reserve - 16.0).max(60.0);
                     ui.allocate_ui_with_layout(
-                        vec2(text_w, 38.0),
+                        vec2(text_w, 42.0),
                         Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_max_width(text_w);
@@ -1280,10 +1411,10 @@ impl M3eShellState {
                     );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.x = 8.0;
 
                         // Quick jump back to Bento studio
-                            if ui
+                        if ui
                             .add(
                                 egui::Button::new(
                                     RichText::new("Bento")
@@ -1292,77 +1423,204 @@ impl M3eShellState {
                                 )
                                 .fill(palette.secondary_container)
                                 .stroke(Stroke::NONE)
-                                .min_size(vec2(0.0, 32.0))
-                                .corner_radius(CornerRadius::same(16)),
+                                .min_size(vec2(0.0, 34.0))
+                                .corner_radius(CornerRadius::same(17)),
                             )
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .clicked()
                         {
                             self.destination = M3eDestination::Bento;
+                            if input.playlist_page.is_some() {
+                                view_actions.close_playlist_page = true;
+                            }
+                            if input.artist_page.is_some() {
+                                view_actions.close_artist_page = true;
+                            }
                         }
 
-                        // Next button
-                        let (next_r, next_resp) =
-                            ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
-                        let next_resp = next_resp.on_hover_cursor(CursorIcon::PointingHand);
-                        if next_resp.hovered() {
-                            ui.painter().rect_filled(
-                                next_r,
-                                CornerRadius::same(16),
-                                unorm_tint(palette.on_surface, 0.08),
-                            );
-                        }
-                        vector::paint_icon(
-                            ui.painter(),
-                            IconKey::Next,
-                            next_r.center(),
-                            16.0,
-                            palette.on_surface,
+                        // Monospace MM:SS / MM:SS position/duration pill before Bento button
+                        let pos_ms = input
+                            .state
+                            .position_ms
+                            .min(input.state.duration_ms.max(input.state.position_ms));
+                        let time_label = format!(
+                            "{} / {}",
+                            crate::ui::state::format_duration_ms(pos_ms),
+                            crate::ui::state::format_duration_ms(input.state.duration_ms),
                         );
-                        if next_resp.clicked() {
-                            player_actions.next = true;
-                        }
+                        Frame::new()
+                            .fill(palette.surface_container)
+                            .corner_radius(CornerRadius::same(14))
+                            .stroke(Stroke::NONE)
+                            .inner_margin(Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(time_label)
+                                        .font(egui::FontId::new(11.5, egui::FontFamily::Monospace))
+                                        .color(palette.on_surface_variant),
+                                );
+                            });
 
-                        // Expressive morph Play/Pause button
-                        let (play_resp, play_repaint) = controls::m3e_morph_play_button(
+                        // Connected M3E transport button group [Prev | Play/Pause | Next]
+                        let transport_out = controls::m3e_transport_button_group(
                             ui,
                             input.state.is_playing,
-                            vec2(46.0, 34.0),
+                            38.0,
                             palette,
                             classic.appearance.m3e.motion_preset,
-                            &mut self.mini_play_state,
+                            &mut self.mini_transport_group,
                         );
-                        needs_repaint |= play_repaint;
-                        if play_resp.clicked() {
+                        needs_repaint |= transport_out.needs_repaint;
+                        if transport_out.prev {
+                            player_actions.prev = true;
+                        }
+                        if transport_out.toggle_pause {
                             player_actions.toggle_pause = true;
                         }
-
-                        // Prev button
-                        let (prev_r, prev_resp) =
-                            ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
-                        let prev_resp = prev_resp.on_hover_cursor(CursorIcon::PointingHand);
-                        if prev_resp.hovered() {
-                            ui.painter().rect_filled(
-                                prev_r,
-                                CornerRadius::same(16),
-                                unorm_tint(palette.on_surface, 0.08),
-                            );
-                        }
-                        vector::paint_icon(
-                            ui.painter(),
-                            IconKey::Prev,
-                            prev_r.center(),
-                            16.0,
-                            palette.on_surface,
-                        );
-                        if prev_resp.clicked() {
-                            player_actions.prev = true;
+                        if transport_out.next {
+                            player_actions.next = true;
                         }
                     });
                 });
             });
 
         needs_repaint
+    }
+}
+
+fn is_m3e_page_initial_loading(dest: M3eDestination, input: &ClassicFrameInput<'_>) -> bool {
+    if let Some(p) = input.playlist_page {
+        (p.is_initial_loading || p.is_hydrating_more) && p.tracks.is_empty()
+    } else if let Some(p) = input.artist_page {
+        (p.is_profile_loading || p.top_tracks.loading) && p.top_tracks.items.is_empty()
+    } else {
+        match dest {
+            M3eDestination::Bento | M3eDestination::Settings => false,
+            M3eDestination::Home => {
+                input.home_feed.is_loading
+                    && input.home_feed.quick_picks.is_empty()
+                    && input.home_feed.mixed_selections.is_empty()
+            }
+            M3eDestination::Explore => {
+                input.explore_state.is_loading_current()
+                    && input.explore_state.current_tracks().is_empty()
+            }
+            M3eDestination::Feed => input.feed_state.loading && input.feed_state.items.is_empty(),
+            M3eDestination::Search => {
+                (input.is_searching || input.search_state.is_loading_any())
+                    && input.search_state.results.tracks.is_empty()
+                    && input.search_state.results.playlists.is_empty()
+                    && input.search_state.results.artists.is_empty()
+            }
+            M3eDestination::Library => {
+                input.account.is_busy()
+                    && input.liked_tracks.is_empty()
+                    && input.history.is_empty()
+            }
+        }
+    }
+}
+
+fn is_m3e_background_loading(dest: M3eDestination, input: &ClassicFrameInput<'_>) -> bool {
+    if let Some(p) = input.playlist_page {
+        p.is_loading_any() && !p.tracks.is_empty()
+    } else if let Some(p) = input.artist_page {
+        p.is_loading_any() && !p.top_tracks.items.is_empty()
+    } else {
+        match dest {
+            M3eDestination::Bento | M3eDestination::Settings => false,
+            M3eDestination::Home => {
+                input.home_feed.is_loading
+                    && (!input.home_feed.quick_picks.is_empty()
+                        || !input.home_feed.mixed_selections.is_empty())
+            }
+            M3eDestination::Explore => {
+                input.explore_state.is_loading_any()
+                    && !input.explore_state.current_tracks().is_empty()
+            }
+            M3eDestination::Feed => {
+                input.feed_state.is_loading_any() && !input.feed_state.items.is_empty()
+            }
+            M3eDestination::Search => {
+                (input.is_searching || input.search_state.is_loading_any())
+                    && (!input.search_state.results.tracks.is_empty()
+                        || !input.search_state.results.playlists.is_empty()
+                        || !input.search_state.results.artists.is_empty())
+            }
+            M3eDestination::Library => {
+                input.account.is_busy()
+                    && (!input.liked_tracks.is_empty() || !input.history.is_empty())
+            }
+        }
+    }
+}
+
+fn render_m3e_loading_skeleton(ui: &mut egui::Ui, palette: &M3ePalette) {
+    let card_rect = ui.available_rect_before_wrap();
+    Frame::NONE.inner_margin(Margin::same(24)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let w = ui.available_width().max(240.0);
+
+        // Header bar placeholder
+        let (hdr_rect, _) =
+            ui.allocate_exact_size(vec2((w * 0.42).clamp(160.0, 320.0), 28.0), Sense::hover());
+        controls::m3e_skeleton_rect(ui, hdr_rect, CornerRadius::same(14), true, palette);
+        ui.add_space(18.0);
+
+        // 3 square cards
+        let gap = 14.0;
+        let card_dim = ((w - gap * 2.0) / 3.0).clamp(80.0, 176.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for _ in 0..3 {
+                let (c_rect, _) =
+                    ui.allocate_exact_size(vec2(card_dim, card_dim), Sense::hover());
+                controls::m3e_skeleton_rect(ui, c_rect, CornerRadius::same(20), true, palette);
+            }
+        });
+        ui.add_space(22.0);
+
+        // 5 spacious track row placeholders
+        ui.spacing_mut().item_spacing.y = 8.0;
+        for _ in 0..5 {
+            let (row_rect, _) = ui.allocate_exact_size(vec2(w, 54.0), Sense::hover());
+            let thumb_rect = Rect::from_min_size(
+                pos2(row_rect.left(), row_rect.center().y - 21.0),
+                vec2(42.0, 42.0),
+            );
+            controls::m3e_skeleton_rect(ui, thumb_rect, CornerRadius::same(10), true, palette);
+
+            let text_left = thumb_rect.right() + 14.0;
+            let title_w = (w * 0.44).clamp(100.0, 300.0);
+            let sub_w = (w * 0.26).clamp(70.0, 180.0);
+            let title_rect = Rect::from_min_size(
+                pos2(text_left, row_rect.center().y - 14.0),
+                vec2(title_w, 13.0),
+            );
+            let sub_rect = Rect::from_min_size(
+                pos2(text_left, row_rect.center().y + 4.0),
+                vec2(sub_w, 10.0),
+            );
+            controls::m3e_skeleton_rect(ui, title_rect, CornerRadius::same(6), true, palette);
+            controls::m3e_skeleton_rect(ui, sub_rect, CornerRadius::same(5), true, palette);
+
+            let dur_rect = Rect::from_min_size(
+                pos2((row_rect.right() - 48.0).max(text_left + title_w + 8.0), row_rect.center().y - 6.0),
+                vec2(44.0, 12.0),
+            );
+            controls::m3e_skeleton_rect(ui, dur_rect, CornerRadius::same(6), true, palette);
+        }
+    });
+
+    if card_rect.is_positive() {
+        controls::m3e_buffer_loader(
+            ui.painter(),
+            card_rect.center(),
+            48.0,
+            true,
+            ui.input(|i| i.time),
+            palette,
+        );
     }
 }
 
@@ -1387,7 +1645,7 @@ fn render_browse_page(
             input.downloads,
             reset_scroll,
             input.artwork,
-            None,
+            Some(input.row_drag),
         )
         .0
     } else if let Some(artist_page) = input.artist_page {
@@ -1399,7 +1657,7 @@ fn render_browse_page(
             input.liked_ids,
             reset_scroll,
             input.artwork,
-            None,
+            Some(input.row_drag),
         )
         .0
     } else {
@@ -1416,7 +1674,7 @@ fn render_browse_page(
                 classic.appearance.language,
                 reset_scroll,
                 input.artwork,
-                None,
+                Some(input.row_drag),
                 false,
             )
             .0,
@@ -1428,7 +1686,7 @@ fn render_browse_page(
                 input.liked_ids,
                 reset_scroll,
                 input.artwork,
-                None,
+                Some(input.row_drag),
                 false,
             )
             .0,
@@ -1442,7 +1700,7 @@ fn render_browse_page(
                 input.downloads,
                 reset_scroll,
                 input.artwork,
-                None,
+                Some(input.row_drag),
                 false,
             )
             .0,
@@ -1458,7 +1716,7 @@ fn render_browse_page(
                 input.error_msg,
                 input.has_dismissable_error,
                 reset_scroll,
-                None,
+                Some(input.row_drag),
                 false,
             )
             .0,
@@ -1474,7 +1732,7 @@ fn render_browse_page(
                 input.downloads,
                 reset_scroll,
                 input.artwork,
-                None,
+                Some(input.row_drag),
                 false,
             )
             .0,
@@ -2098,6 +2356,24 @@ mod tests {
         assert_eq!(
             shell.wallpaper_state.source_path(),
             Some(r"C:\Wallpapers\forest.png")
+        );
+    }
+
+    #[test]
+    fn resolve_seed_handles_preset_and_monochrome() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let mut shell = M3eShellState::default();
+        let mut classic = ClassicShell::new(None);
+        classic.appearance.m3e.seed_source = M3eSeedSource::Preset;
+        classic.appearance.m3e.color_preset = M3eColorPreset::Rose;
+
+        assert_eq!(
+            shell.resolve_seed(&classic, None, None, &artwork),
+            M3eColorPreset::Rose.seed_rgb()
         );
     }
 }

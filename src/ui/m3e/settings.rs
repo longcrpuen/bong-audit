@@ -7,8 +7,8 @@
 use std::path::{Path, PathBuf};
 
 use bong::config::{
-    AppLanguage, M3E_SCRIM_DEFAULT, M3E_SCRIM_MAX, M3E_SCRIM_MIN, M3eColorScheme, M3eContrast,
-    M3eMotionPreset, M3eSeedSource, UiFamily, format_hex_rgb, parse_hex_rgb,
+    AppLanguage, M3E_SCRIM_DEFAULT, M3E_SCRIM_MAX, M3E_SCRIM_MIN, M3eColorPreset, M3eColorScheme,
+    M3eContrast, M3eMotionPreset, M3eSeedSource, UiFamily, format_hex_rgb, parse_hex_rgb,
 };
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id, Layout, Margin, Order,
@@ -20,10 +20,11 @@ use crate::ui::classic::vector::{self, IconKey};
 use crate::ui::color::{unorm_black, unorm_tint};
 use crate::ui::fonts;
 use crate::ui::i18n::{
-    M3eTextKey, m3e_contrast_label, m3e_motion_preset_label, m3e_scheme_label,
-    m3e_seed_source_label, m3e_text, m3e_ui_family_label, tr,
+    M3eTextKey, m3e_color_preset_label, m3e_contrast_label, m3e_motion_preset_label,
+    m3e_scheme_label, m3e_seed_source_label, m3e_text, m3e_ui_family_label, tr,
 };
-use crate::ui::m3e::color::{M3ePalette, generate_palette};
+use crate::ui::m3e::color::{M3ePalette, generate_palette, palette_for_preset};
+use crate::ui::m3e::controls::{self, ExpressiveSwitchState, SegmentedControlState};
 use crate::ui::m3e::shapes::{self, M3eShapeKind};
 
 const CURATED_HEX_SWATCHES: [&str; 6] = [
@@ -41,8 +42,17 @@ const BENTO_PRESETS: [(&str, M3eTextKey); 3] = [
 pub struct M3eSettingsDrawerState {
     swatch_cache_key: Option<([u8; 3], M3eContrast, bool)>,
     scheme_swatches: [[Color32; 3]; 9],
+    preset_swatch_cache_key: Option<(M3eColorScheme, M3eContrast, bool)>,
+    preset_swatches: [[Color32; 2]; 9],
     hex_input: String,
     synced_hex: String,
+    ui_family_seg: SegmentedControlState,
+    theme_mode_seg: SegmentedControlState,
+    contrast_seg: SegmentedControlState,
+    seed_source_seg: SegmentedControlState,
+    motion_seg: SegmentedControlState,
+    bento_seg: SegmentedControlState,
+    wallpaper_switch: ExpressiveSwitchState,
 }
 
 impl M3eSettingsDrawerState {
@@ -61,6 +71,24 @@ impl M3eSettingsDrawerState {
             self.swatch_cache_key = Some(key);
         }
         &self.scheme_swatches
+    }
+
+    fn preset_swatches_for(
+        &mut self,
+        scheme: M3eColorScheme,
+        contrast: M3eContrast,
+        is_dark: bool,
+    ) -> &[[Color32; 2]; 9] {
+        let key = (scheme, contrast, is_dark);
+        if self.preset_swatch_cache_key != Some(key) {
+            for (idx, &preset) in M3eColorPreset::ALL.iter().enumerate() {
+                let pal = palette_for_preset(preset, scheme, contrast, is_dark);
+                let seed = preset.seed_rgb();
+                self.preset_swatches[idx] = [pal.primary, Color32::from_rgb(seed[0], seed[1], seed[2])];
+            }
+            self.preset_swatch_cache_key = Some(key);
+        }
+        &self.preset_swatches
     }
 
     fn sync_hex_from_config(&mut self, config_hex: &str) {
@@ -98,6 +126,7 @@ pub struct M3eSettingsOutput {
     pub apply_bento_preset: Option<&'static str>,
     pub reset_bento_layout: bool,
     pub switch_to_classic: bool,
+    pub needs_repaint: bool,
 }
 
 #[inline]
@@ -206,10 +235,11 @@ pub fn render_m3e_settings_drawer(
 
                     render_drawer_header(ui, input.palette, input.lang, &mut out);
 
-                    egui::ScrollArea::vertical()
-                        .id_salt("bong_m3e_settings_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
+                    crate::ui::classic::widgets::show_vertical_scroll(
+                        ui,
+                        "bong_m3e_settings_scroll",
+                        false,
+                        |ui| {
                             Frame::new()
                                 .inner_margin(Margin {
                                     left: 16,
@@ -224,6 +254,7 @@ pub fn render_m3e_settings_drawer(
                                     render_card_ui_family_and_mode(
                                         ui,
                                         appearance,
+                                        drawer_state,
                                         &input,
                                         &mut out,
                                     );
@@ -241,11 +272,24 @@ pub fn render_m3e_settings_drawer(
                                         &input,
                                         &mut out,
                                     );
-                                    render_card_wallpaper(ui, appearance, &input, &mut out);
+                                    render_card_wallpaper(
+                                        ui,
+                                        appearance,
+                                        drawer_state,
+                                        &input,
+                                        &mut out,
+                                    );
                                     render_card_album_shape(ui, appearance, &input, &mut out);
-                                    render_card_motion_and_bento(ui, appearance, &input, &mut out);
+                                    render_card_motion_and_bento(
+                                        ui,
+                                        appearance,
+                                        drawer_state,
+                                        &input,
+                                        &mut out,
+                                    );
                                 });
-                        });
+                        },
+                    );
                 });
         });
 
@@ -376,53 +420,6 @@ fn section_label(ui: &mut Ui, palette: &M3ePalette, text: &str) {
     ui.add_space(6.0);
 }
 
-fn segmented_row<T: Copy + PartialEq>(
-    ui: &mut Ui,
-    palette: &M3ePalette,
-    options: &[(T, &str)],
-    active: T,
-) -> Option<T> {
-    let mut clicked = None;
-    let count = options.len().max(1);
-    let gap = 4.0;
-    let avail = ui.available_width();
-    let item_w = ((avail - gap * (count - 1) as f32) / count as f32).max(40.0);
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        for &(val, label) in options {
-            let is_active = val == active;
-            let (rect, resp) = ui.allocate_exact_size(vec2(item_w, 34.0), Sense::click());
-            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-            let rounding = CornerRadius::same(12);
-            let (bg, fg) = if is_active {
-                (palette.secondary_container, palette.on_secondary_container)
-            } else {
-                (palette.surface_container, palette.on_surface_variant)
-            };
-            ui.painter().rect_filled(rect, rounding, bg);
-            if resp.is_pointer_button_down_on() {
-                ui.painter()
-                    .rect_filled(rect, rounding, unorm_tint(fg, 0.12));
-            } else if resp.hovered() {
-                ui.painter()
-                    .rect_filled(rect, rounding, unorm_tint(fg, 0.08));
-            }
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                label,
-                font_medium(ui.ctx(), 11.5),
-                fg,
-            );
-            if resp.clicked() {
-                clicked = Some(val);
-            }
-        }
-    });
-    clicked
-}
-
 fn tonal_pill_button(
     ui: &mut Ui,
     label: &str,
@@ -467,48 +464,16 @@ fn tonal_pill_button(
     enabled && resp.clicked()
 }
 
-fn m3e_switch(ui: &mut Ui, palette: &M3ePalette, on: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(46.0, 26.0), Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let track_r = CornerRadius::same(13);
-    let track_bg = if on {
-        palette.primary
-    } else {
-        palette.surface_container
-    };
-    let thumb_bg = if on {
-        palette.on_primary
-    } else {
-        palette.outline
-    };
-    ui.painter().rect_filled(rect, track_r, track_bg);
-    if !on {
-        ui.painter().rect_stroke(
-            rect,
-            track_r,
-            Stroke::new(1.5_f32, palette.outline),
-            egui::StrokeKind::Inside,
-        );
-    }
-    let thumb_r = if on { 9.5 } else { 7.5 };
-    let cx = if on {
-        rect.right() - 13.0
-    } else {
-        rect.left() + 13.0
-    };
-    ui.painter()
-        .circle_filled(pos2(cx, rect.center().y), thumb_r, thumb_bg);
-    resp.clicked()
-}
-
 fn render_card_ui_family_and_mode(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
     input: &M3eSettingsInput<'_>,
     out: &mut M3eSettingsOutput,
 ) {
     let p = input.palette;
     let lang = input.lang;
+    let motion = appearance.m3e.motion_preset;
     grouped_card(ui, p, |ui| {
         grouped_sub_item(ui, p, true, false, |ui| {
             section_label(ui, p, m3e_text(lang, M3eTextKey::UiFamily));
@@ -522,7 +487,16 @@ fn render_card_ui_family_and_mode(
                     m3e_ui_family_label(lang, UiFamily::M3eExpressive),
                 ),
             ];
-            if let Some(chosen) = segmented_row(ui, p, &opts, appearance.ui_family) {
+            let (picked, seg_rep) = controls::m3e_segmented_control(
+                ui,
+                &opts,
+                appearance.ui_family,
+                p,
+                motion,
+                &mut drawer_state.ui_family_seg,
+            );
+            out.needs_repaint |= seg_rep;
+            if let Some(chosen) = picked {
                 match chosen {
                     UiFamily::Classic => {
                         appearance.ui_family = UiFamily::Classic;
@@ -545,7 +519,16 @@ fn render_card_ui_family_and_mode(
                 (true, m3e_text(lang, M3eTextKey::DarkMode)),
                 (false, m3e_text(lang, M3eTextKey::LightMode)),
             ];
-            if let Some(dark) = segmented_row(ui, p, &opts, input.is_dark) {
+            let (picked, seg_rep) = controls::m3e_segmented_control(
+                ui,
+                &opts,
+                input.is_dark,
+                p,
+                motion,
+                &mut drawer_state.theme_mode_seg,
+            );
+            out.needs_repaint |= seg_rep;
+            if let Some(dark) = picked {
                 let target_mode = if dark {
                     ThemeMode::Dark
                 } else {
@@ -569,10 +552,83 @@ fn render_card_color_schemes(
 ) {
     let p = input.palette;
     let lang = input.lang;
+    let preset_swatches = *drawer_state.preset_swatches_for(
+        appearance.m3e.color_scheme,
+        appearance.m3e.contrast,
+        input.is_dark,
+    );
     let swatches = *drawer_state.swatches_for(input.seed, appearance.m3e.contrast, input.is_dark);
 
     grouped_card(ui, p, |ui| {
-        grouped_sub_item(ui, p, true, true, |ui| {
+        grouped_sub_item(ui, p, true, false, |ui| {
+            section_label(ui, p, m3e_text(lang, M3eTextKey::ColorPresets));
+
+            let cols = 3usize;
+            let gap = 6.0;
+            let avail = ui.available_width();
+            let card_w = ((avail - gap * (cols - 1) as f32) / cols as f32).max(70.0);
+            let card_h = 58.0;
+
+            for row in 0..3 {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for col in 0..cols {
+                        let idx = row * cols + col;
+                        if let Some(&preset) = M3eColorPreset::ALL.get(idx) {
+                            let active = appearance.m3e.seed_source == M3eSeedSource::Preset
+                                && appearance.m3e.color_preset == preset;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+                            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                            let rounding = CornerRadius::same(12);
+                            let (bg, fg) = if active {
+                                (p.secondary_container, p.on_secondary_container)
+                            } else {
+                                (p.surface_container, p.on_surface)
+                            };
+                            ui.painter().rect_filled(rect, rounding, bg);
+                            if resp.is_pointer_button_down_on() {
+                                ui.painter()
+                                    .rect_filled(rect, rounding, unorm_tint(fg, 0.12));
+                            } else if resp.hovered() {
+                                ui.painter()
+                                    .rect_filled(rect, rounding, unorm_tint(fg, 0.08));
+                            }
+
+                            let [primary_col, seed_col] = preset_swatches[idx];
+                            let swatch_center = pos2(rect.center().x, rect.top() + 17.0);
+                            ui.painter().circle_filled(swatch_center, 9.0, primary_col);
+                            ui.painter().circle_filled(swatch_center, 4.0, seed_col);
+
+                            let label = m3e_color_preset_label(lang, preset);
+                            let galley = ui.painter().layout(
+                                label.to_string(),
+                                font_medium(ui.ctx(), 11.0),
+                                fg,
+                                (card_w - 10.0).max(32.0),
+                            );
+                            let tx = rect.center().x - galley.size().x * 0.5;
+                            let ty = rect.top() + 30.0;
+                            ui.painter().galley(pos2(tx, ty), galley, fg);
+
+                            if resp.clicked()
+                                && (appearance.m3e.seed_source != M3eSeedSource::Preset
+                                    || appearance.m3e.color_preset != preset)
+                            {
+                                appearance.m3e.color_preset = preset;
+                                appearance.m3e.seed_source = M3eSeedSource::Preset;
+                                out.config_changed = true;
+                            }
+                        }
+                    }
+                });
+                if row < 2 {
+                    ui.add_space(6.0);
+                }
+            }
+        });
+
+        grouped_sub_item(ui, p, false, true, |ui| {
             section_label(ui, p, m3e_text(lang, M3eTextKey::ColorScheme));
 
             let cols = 3usize;
@@ -650,6 +706,7 @@ fn render_card_contrast_and_seed(
 ) {
     let p = input.palette;
     let lang = input.lang;
+    let motion = appearance.m3e.motion_preset;
     let show_custom = appearance.m3e.seed_source == M3eSeedSource::Custom;
 
     grouped_card(ui, p, |ui| {
@@ -669,7 +726,16 @@ fn render_card_contrast_and_seed(
                     m3e_contrast_label(lang, M3eContrast::High),
                 ),
             ];
-            if let Some(chosen) = segmented_row(ui, p, &opts, appearance.m3e.contrast) {
+            let (picked, seg_rep) = controls::m3e_segmented_control(
+                ui,
+                &opts,
+                appearance.m3e.contrast,
+                p,
+                motion,
+                &mut drawer_state.contrast_seg,
+            );
+            out.needs_repaint |= seg_rep;
+            if let Some(chosen) = picked {
                 if appearance.m3e.contrast != chosen {
                     appearance.m3e.contrast = chosen;
                     out.config_changed = true;
@@ -685,6 +751,10 @@ fn render_card_contrast_and_seed(
                     m3e_seed_source_label(lang, M3eSeedSource::AlbumArt),
                 ),
                 (
+                    M3eSeedSource::Preset,
+                    m3e_seed_source_label(lang, M3eSeedSource::Preset),
+                ),
+                (
                     M3eSeedSource::Wallpaper,
                     m3e_seed_source_label(lang, M3eSeedSource::Wallpaper),
                 ),
@@ -693,7 +763,16 @@ fn render_card_contrast_and_seed(
                     m3e_seed_source_label(lang, M3eSeedSource::Custom),
                 ),
             ];
-            if let Some(chosen) = segmented_row(ui, p, &opts, appearance.m3e.seed_source) {
+            let (picked, seg_rep) = controls::m3e_segmented_control(
+                ui,
+                &opts,
+                appearance.m3e.seed_source,
+                p,
+                motion,
+                &mut drawer_state.seed_source_seg,
+            );
+            out.needs_repaint |= seg_rep;
+            if let Some(chosen) = picked {
                 if appearance.m3e.seed_source != chosen {
                     appearance.m3e.seed_source = chosen;
                     out.config_changed = true;
@@ -797,6 +876,7 @@ fn render_card_contrast_and_seed(
 fn render_card_wallpaper(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
     input: &M3eSettingsInput<'_>,
     out: &mut M3eSettingsOutput,
 ) {
@@ -812,7 +892,15 @@ fn render_card_wallpaper(
                         .color(p.on_surface),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if m3e_switch(ui, p, appearance.m3e.wallpaper_enabled) {
+                    let (sw_resp, sw_rep) = controls::m3e_expressive_switch(
+                        ui,
+                        appearance.m3e.wallpaper_enabled,
+                        p,
+                        appearance.m3e.motion_preset,
+                        &mut drawer_state.wallpaper_switch,
+                    );
+                    out.needs_repaint |= sw_rep;
+                    if sw_resp.clicked() {
                         appearance.m3e.wallpaper_enabled = !appearance.m3e.wallpaper_enabled;
                         out.config_changed = true;
                     }
@@ -1067,6 +1155,7 @@ fn render_card_album_shape(
 fn render_card_motion_and_bento(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
     input: &M3eSettingsInput<'_>,
     out: &mut M3eSettingsOutput,
 ) {
@@ -1090,7 +1179,16 @@ fn render_card_motion_and_bento(
                     m3e_motion_preset_label(lang, M3eMotionPreset::Fluid),
                 ),
             ];
-            if let Some(chosen) = segmented_row(ui, p, &opts, appearance.m3e.motion_preset) {
+            let (picked, seg_rep) = controls::m3e_segmented_control(
+                ui,
+                &opts,
+                appearance.m3e.motion_preset,
+                p,
+                appearance.m3e.motion_preset,
+                &mut drawer_state.motion_seg,
+            );
+            out.needs_repaint |= seg_rep;
+            if let Some(chosen) = picked {
                 if appearance.m3e.motion_preset != chosen {
                     appearance.m3e.motion_preset = chosen;
                     out.config_changed = true;
@@ -1119,7 +1217,16 @@ fn render_card_motion_and_bento(
                     m3e_text(lang, BENTO_PRESETS[2].1),
                 ),
             ];
-            if let Some(chosen) = segmented_row(ui, p, &opts, active_preset) {
+            let (picked, seg_rep) = controls::m3e_segmented_control(
+                ui,
+                &opts,
+                active_preset,
+                p,
+                appearance.m3e.motion_preset,
+                &mut drawer_state.bento_seg,
+            );
+            out.needs_repaint |= seg_rep;
+            if let Some(chosen) = picked {
                 appearance.m3e.bento_preset = chosen.to_string();
                 out.apply_bento_preset = Some(chosen);
                 out.config_changed = true;
@@ -1393,8 +1500,8 @@ mod tests {
         assert!(!closed_out.config_changed);
         assert!(!closed_out.close_requested);
 
-        // Open drawer renders all schemes, contrast levels, seed sources, and Bento presets.
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 1600.0));
+        // Open drawer renders all presets, schemes, contrast levels, seed sources, and Bento presets.
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 2000.0));
         for lang in [AppLanguage::Vi, AppLanguage::En] {
             let mut open_out = M3eSettingsOutput::default();
             let mut frame = egui::FullOutput::default();
@@ -1425,8 +1532,23 @@ mod tests {
                 );
             }
             assert!(!open_out.close_requested);
+            assert!(
+                !open_out.needs_repaint,
+                "settled drawer must report needs_repaint == false for {lang:?}"
+            );
             let rendered = collect_rendered_text(&frame.shapes);
 
+            assert!(
+                rendered.contains(m3e_text(lang, M3eTextKey::ColorPresets)),
+                "missing ColorPresets heading for {lang:?}"
+            );
+            for preset in M3eColorPreset::ALL {
+                let label = m3e_color_preset_label(lang, preset);
+                assert!(
+                    rendered.contains(label),
+                    "missing color preset label {label:?} for {lang:?}"
+                );
+            }
             for scheme in M3eColorScheme::ALL {
                 let label = m3e_scheme_label(lang, scheme);
                 assert!(

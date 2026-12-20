@@ -989,7 +989,7 @@ impl BongApp {
 
     pub fn has_active_animation(&self) -> bool {
         if self.is_m3e_active() {
-            self.m3e_shell.needs_repaint()
+            self.m3e_shell.needs_repaint() || self.shell.classic().arrive_active
         } else {
             self.shell.has_active_animation()
         }
@@ -5365,13 +5365,17 @@ impl BongApp {
             || self.feed_state.is_loading_any()
             || self.account.is_busy();
         let use_m3e = self.is_m3e_active();
-        let eq_shown = if use_m3e { false } else { equalizer_shown(ctx) };
+        let eq_shown = if use_m3e {
+            self.m3e_shell.playing_motion_active()
+        } else {
+            equalizer_shown(ctx)
+        };
         self.equalizer_active_last_frame = !window_hidden && eq_shown && state.is_playing;
         let classic = self.shell.classic();
         let next_repaint = compute_next_repaint(RepaintScheduleInput {
             window_hidden,
             has_active_animation: if use_m3e {
-                self.m3e_shell.needs_repaint()
+                self.m3e_shell.needs_repaint() || classic.arrive_active
             } else {
                 classic.has_active_animation()
             },

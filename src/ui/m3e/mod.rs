@@ -1,4 +1,4 @@
-//! Material 3 Expressive (M3E) shell foundation & runtime (Waves UI-1a / UI-1b / UI-1c).
+//! Material 3 Expressive (M3E) shell foundation & runtime (Waves UI-1a / UI-1b / UI-1c / UI-1d).
 
 #![allow(unused_imports)]
 #![cfg_attr(not(test), allow(dead_code))]
@@ -20,14 +20,20 @@ pub use bento::{
     reset_layout_to_preset, resize_widget_clamped, widget_bounds,
 };
 pub use bong::config::{
-    DEFAULT_M3E_SEED, DEFAULT_M3E_SEED_HEX, M3eColorScheme, M3eConfig, M3eContrast,
+    DEFAULT_M3E_SEED, DEFAULT_M3E_SEED_HEX, M3eColorPreset, M3eColorScheme, M3eConfig, M3eContrast,
     M3eMotionPreset, M3eSeedSource, M3eWidgetPlacement, UiFamily, format_hex_rgb, parse_hex_rgb,
 };
-pub use color::{M3ePalette, contrast_floor, contrast_ratio, extract_dominant_seed, generate_palette};
+pub use color::{
+    M3ePalette, contrast_floor, contrast_ratio, extract_dominant_seed, generate_palette,
+    palette_for_preset,
+};
 pub use controls::{
-    LOADER_SHAPES, MorphPlayState, SeekbarOutput, SeekbarSpringState, SquircleToggleState,
-    format_seekbar_time, m3e_buffer_loader, m3e_expressive_seekbar, m3e_morph_play_button,
-    m3e_squircle_icon_button, map_seekbar_x_to_progress, paint_nav_active_shape,
+    ButtonGroupState, ExpressiveSwitchState, LOADER_SHAPES, MorphPlayState, SeekbarOutput,
+    SeekbarSpringState, SegmentedControlState, SquircleToggleState, TransportGroupOutput,
+    TransportGroupState, UtilityGroupOutput, UtilityGroupState, format_seekbar_time,
+    m3e_buffer_loader, m3e_expressive_seekbar, m3e_expressive_switch, m3e_morph_play_button,
+    m3e_segmented_control, m3e_skeleton_rect, m3e_squircle_icon_button, m3e_transport_button_group,
+    m3e_utility_button_group, map_seekbar_x_to_progress, paint_nav_active_shape,
 };
 pub use motion::{
     DEFAULT_EFFECTS, FAST_EFFECTS, FAST_SPATIAL, LOADING_MORPH, Spring1D, SpringSpec,

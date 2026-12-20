@@ -1,10 +1,11 @@
-//! Material 3 Expressive (M3E) 12-column Bento layout engine and live widgets (Wave UI-1c).
+//! Material 3 Expressive (M3E) 12-column Bento layout engine and live widgets (Wave UI-1d).
 //!
-//! Pure tonal elevation (`surface_container*`), `22 px` rounded cards, zero hard gray borders,
+//! Pure tonal elevation (`surface_container*`), `24 px` rounded cards, zero hard gray borders,
 //! zero blur, strictly `unorm_*` alpha, and strict zero-idle settle (`needs_repaint == false`
 //! whenever paused/settled).
 
 use std::collections::HashSet;
+use std::f32::consts::TAU;
 
 use bong::audio::AudioState;
 use bong::config::{
@@ -14,28 +15,31 @@ use bong::config::{
 use bong::models::{CrossfadeStyle, PlayHistoryEntry, RepeatMode, StreamProtocol, Track};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Layout, Pos2, Rect, Response,
-    RichText, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2,
+    RichText, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::vector::{IconKey, paint_icon};
+use crate::ui::classic::widgets::show_vertical_scroll;
 use crate::ui::color::unorm_tint;
-use crate::ui::fonts::{medium, regular, semibold};
+use crate::ui::fonts::{bold, medium, regular, semibold};
 use crate::ui::i18n::{M3eTextKey, m3e_text, tr};
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::controls::{
-    MorphPlayState, SeekbarSpringState, SquircleToggleState, m3e_buffer_loader,
-    m3e_expressive_seekbar, m3e_morph_play_button, m3e_squircle_icon_button,
+    SeekbarSpringState, TransportGroupState, UtilityGroupState, m3e_buffer_loader,
+    m3e_expressive_seekbar, m3e_transport_button_group, m3e_utility_button_group,
 };
 use crate::ui::m3e::motion::{FAST_EFFECTS, Spring1D, SpringSpec};
-use crate::ui::m3e::shapes::{M3eShapeKind, ShapePolygon, morph_shapes, paint_morphed_artwork};
+use crate::ui::m3e::shapes::{
+    M3eShapeKind, ShapePolygon, morph_shapes, paint_morphed_artwork, rotate_polygon,
+};
 use crate::ui::state::{
     DownloadsUiState, HomeFeedState, PlayerBarActions, TrackDownloadStatus, ViewsActions,
     format_duration_ms,
 };
 
 pub const BENTO_COLS: u8 = 12;
-pub const BENTO_GUTTER: f32 = 12.0;
+pub const BENTO_GUTTER: f32 = 14.0;
 
 pub const WIDGET_HERO_ART: &str = "hero_art";
 pub const WIDGET_PLAYER_CONTROLS: &str = "player_controls";
@@ -51,7 +55,8 @@ pub const ALL_WIDGET_IDS: [&str; 5] = [
 ];
 
 const MAX_BENTO_ROW: u8 = 24;
-const CARD_CORNER_RADIUS: u8 = 22;
+const CARD_CORNER_RADIUS: u8 = 24;
+const CANVAS_OUTER_PADDING: i8 = 20;
 const EDIT_HANDLE_HEIGHT: f32 = 28.0;
 const QUICK_PICKS_LIMIT: usize = 12;
 
@@ -80,7 +85,7 @@ pub fn widget_bounds(id: &str) -> WidgetBounds {
         WIDGET_UP_NEXT | WIDGET_QUICK_PICKS => WidgetBounds {
             min_w: 3,
             min_h: 2,
-            max_w: 8,
+            max_w: 12,
             max_h: 8,
         },
         WIDGET_AUDIO_STATS => WidgetBounds {
@@ -119,22 +124,21 @@ fn canonical_preset_id(preset_id: &str) -> &'static str {
 pub fn preset_widgets(preset_id: &str) -> Vec<M3eWidgetPlacement> {
     match canonical_preset_id(preset_id) {
         "editorial_split" => vec![
-            placement(WIDGET_HERO_ART, 0, 0, 6, 5),
-            placement(WIDGET_AUDIO_STATS, 0, 5, 6, 1),
-            placement(WIDGET_PLAYER_CONTROLS, 6, 0, 6, 2),
-            placement(WIDGET_UP_NEXT, 6, 2, 6, 2),
-            placement(WIDGET_QUICK_PICKS, 6, 4, 6, 2),
+            placement(WIDGET_HERO_ART, 0, 0, 5, 5),
+            placement(WIDGET_AUDIO_STATS, 0, 5, 5, 1),
+            placement(WIDGET_PLAYER_CONTROLS, 5, 0, 7, 3),
+            placement(WIDGET_UP_NEXT, 5, 3, 7, 3),
         ],
         "minimal_zen" => vec![
-            placement(WIDGET_HERO_ART, 3, 0, 6, 4),
+            placement(WIDGET_HERO_ART, 4, 0, 4, 4),
             placement(WIDGET_PLAYER_CONTROLS, 2, 4, 8, 2),
         ],
         _ => vec![
-            placement(WIDGET_UP_NEXT, 0, 0, 3, 6),
-            placement(WIDGET_HERO_ART, 3, 0, 6, 4),
-            placement(WIDGET_PLAYER_CONTROLS, 3, 4, 6, 2),
-            placement(WIDGET_QUICK_PICKS, 9, 0, 3, 4),
-            placement(WIDGET_AUDIO_STATS, 9, 4, 3, 2),
+            placement(WIDGET_HERO_ART, 0, 0, 4, 4),
+            placement(WIDGET_PLAYER_CONTROLS, 4, 0, 8, 3),
+            placement(WIDGET_AUDIO_STATS, 4, 3, 8, 1),
+            placement(WIDGET_UP_NEXT, 0, 4, 6, 2),
+            placement(WIDGET_QUICK_PICKS, 6, 4, 6, 2),
         ],
     }
 }
@@ -306,11 +310,9 @@ pub struct BentoState {
     hero_to_poly: ShapePolygon,
     hero_target_kind: Option<M3eShapeKind>,
     hero_last_track_id: Option<u64>,
-    play_btn: MorphPlayState,
-    like_toggle: SquircleToggleState,
-    shuffle_toggle: SquircleToggleState,
-    repeat_toggle: SquircleToggleState,
-    queue_toggle: SquircleToggleState,
+    hero_rotation_rad: f32,
+    transport_group: TransportGroupState,
+    utility_group: UtilityGroupState,
     seekbar: SeekbarSpringState,
     up_next_flash: Spring1D,
     drag_op: Option<BentoDragOp>,
@@ -318,20 +320,18 @@ pub struct BentoState {
 
 impl Default for BentoState {
     fn default() -> Self {
-        let squircle = *M3eShapeKind::Squircle.polygon();
+        let circle = *M3eShapeKind::Circle.polygon();
         Self {
             edit_mode: false,
             synced_once: false,
             hero_morph_spring: Spring1D::new(1.0, SpringSpec::default()),
-            hero_from_poly: squircle,
-            hero_to_poly: squircle,
+            hero_from_poly: circle,
+            hero_to_poly: circle,
             hero_target_kind: None,
             hero_last_track_id: None,
-            play_btn: MorphPlayState::default(),
-            like_toggle: SquircleToggleState::default(),
-            shuffle_toggle: SquircleToggleState::default(),
-            repeat_toggle: SquircleToggleState::default(),
-            queue_toggle: SquircleToggleState::default(),
+            hero_rotation_rad: 0.0,
+            transport_group: TransportGroupState::default(),
+            utility_group: UtilityGroupState::default(),
             seekbar: SeekbarSpringState::default(),
             up_next_flash: Spring1D::new(0.0, FAST_EFFECTS),
             drag_op: None,
@@ -351,6 +351,7 @@ pub struct BentoRenderInput<'a> {
     pub palette: &'a M3ePalette,
     pub lang: AppLanguage,
     pub is_dark: bool,
+    pub arrive_active: bool,
 }
 
 #[derive(Default)]
@@ -359,6 +360,7 @@ pub struct BentoRenderOutput {
     pub view_actions: ViewsActions,
     pub config_changed: bool,
     pub needs_repaint: bool,
+    pub playing_motion_active: bool,
 }
 
 #[inline]
@@ -368,6 +370,15 @@ fn has_custom_fonts(ctx: &egui::Context) -> bool {
             .iter()
             .any(|fam| *fam == FontFamily::Name("semibold".into()))
     })
+}
+
+#[inline]
+fn font_bold(ctx: &egui::Context, size: f32) -> FontId {
+    if has_custom_fonts(ctx) {
+        bold(size)
+    } else {
+        FontId::new(size, FontFamily::Proportional)
+    }
 }
 
 #[inline]
@@ -489,7 +500,9 @@ fn render_edit_toolbar(
                     };
                     if paint_tonal_chip(ui, label, bg, fg, selected).clicked() {
                         reset_layout_to_preset(config, id);
+                        crate::ui::arrive::page(ui.ctx(), ui.input(|i| i.time));
                         out.config_changed = true;
+                        out.needs_repaint = true;
                     }
                 }
 
@@ -552,7 +565,9 @@ fn render_edit_toolbar(
                     {
                         let preset = config.bento_preset.clone();
                         reset_layout_to_preset(config, &preset);
+                        crate::ui::arrive::page(ui.ctx(), ui.input(|i| i.time));
                         out.config_changed = true;
+                        out.needs_repaint = true;
                     }
                 });
             });
@@ -608,142 +623,184 @@ pub fn render_bento_canvas(
         out.needs_repaint = true;
     }
 
-    if bento.edit_mode {
-        render_edit_toolbar(ui, config, bento, input.palette, input.lang, &mut out);
-    } else if bento.drag_op.is_some() {
-        bento.drag_op = None;
-    }
+    egui::Frame::new()
+        .inner_margin(egui::Margin::same(CANVAS_OUTER_PADDING))
+        .show(ui, |ui| {
+            if bento.edit_mode {
+                render_edit_toolbar(ui, config, bento, input.palette, input.lang, &mut out);
+            } else if bento.drag_op.is_some() {
+                bento.drag_op = None;
+            }
 
-    let avail_rect = ui.available_rect_before_wrap();
-    let avail_h = avail_rect.height().max(120.0);
-    let total_rows = config
-        .bento_widgets
-        .iter()
-        .map(|w| w.row.saturating_add(w.h))
-        .max()
-        .unwrap_or(6)
-        .max(6);
-    let row_h = ((avail_h - 5.0 * BENTO_GUTTER) / 6.0).clamp(58.0, 128.0);
-    let content_h =
-        f32::from(total_rows) * row_h + f32::from(total_rows.saturating_sub(1)) * BENTO_GUTTER;
+            let avail_rect = ui.available_rect_before_wrap();
+            let avail_h = avail_rect.height().max(120.0);
+            let total_rows = config
+                .bento_widgets
+                .iter()
+                .map(|w| w.row.saturating_add(w.h))
+                .max()
+                .unwrap_or(6)
+                .max(6);
+            let row_h = ((avail_h - 5.0 * BENTO_GUTTER) / 6.0).clamp(58.0, 128.0);
+            let content_h = f32::from(total_rows) * row_h
+                + f32::from(total_rows.saturating_sub(1)) * BENTO_GUTTER;
 
-    let mut render_grid = |ui: &mut Ui| {
-        let grid_w = ui.available_width().max(160.0);
-        let col_w = ((grid_w - BENTO_GUTTER * f32::from(BENTO_COLS - 1))
-            / f32::from(BENTO_COLS))
-            .max(8.0);
-        let (grid_rect, _) = ui.allocate_exact_size(vec2(grid_w, content_h), Sense::hover());
+            let arrive_active = input.arrive_active;
+            let mut render_grid = |ui: &mut Ui| {
+                let card_since = if arrive_active {
+                    crate::ui::arrive::group(
+                        ui,
+                        ("m3e_bento_cards", canonical_preset_id(&config.bento_preset)),
+                    )
+                } else {
+                    None
+                };
 
-        if bento.edit_mode && ui.is_rect_visible(grid_rect) {
-            paint_grid_guides(
-                ui.painter(),
-                grid_rect.min,
-                col_w,
-                row_h,
-                total_rows,
-                input.palette,
-            );
-        }
+                let grid_w = ui.available_width().max(160.0);
+                let col_w = ((grid_w - BENTO_GUTTER * f32::from(BENTO_COLS - 1))
+                    / f32::from(BENTO_COLS))
+                    .max(8.0);
+                let (grid_rect, _) =
+                    ui.allocate_exact_size(vec2(grid_w, content_h), Sense::hover());
 
-        let mut remove_id: Option<String> = None;
-        let can_remove = config.bento_widgets.len() > 1;
-        let widget_count = config.bento_widgets.len();
-
-        for idx in 0..widget_count {
-            let placement_snapshot = config.bento_widgets[idx].clone();
-            let widget_id = placement_snapshot.id.clone();
-            let widget_rect = placement_rect(grid_rect.min, col_w, row_h, &placement_snapshot);
-            let rounding = CornerRadius::same(CARD_CORNER_RADIUS);
-
-            let card_bg = match widget_id.as_str() {
-                WIDGET_PLAYER_CONTROLS => input.palette.surface_container,
-                WIDGET_AUDIO_STATS => input.palette.surface_container_high,
-                _ => input.palette.surface_container_low,
-            };
-
-            if ui.is_rect_visible(widget_rect) {
-                ui.painter().rect_filled(widget_rect, rounding, card_bg);
-                if widget_id == WIDGET_UP_NEXT && bento.up_next_flash.value > 0.01 {
-                    let flash_alpha = (bento.up_next_flash.value * 0.20).clamp(0.0, 0.20);
-                    ui.painter().rect_filled(
-                        widget_rect,
-                        rounding,
-                        unorm_tint(input.palette.primary, flash_alpha),
+                if bento.edit_mode && ui.is_rect_visible(grid_rect) {
+                    paint_grid_guides(
+                        ui.painter(),
+                        grid_rect.min,
+                        col_w,
+                        row_h,
+                        total_rows,
+                        input.palette,
                     );
                 }
-            }
 
-            let inner_top = if bento.edit_mode {
-                widget_rect.top() + EDIT_HANDLE_HEIGHT + 4.0
-            } else {
-                widget_rect.top() + 14.0
-            };
-            let inner_rect = Rect::from_min_max(
-                pos2(widget_rect.left() + 14.0, inner_top),
-                pos2(widget_rect.right() - 14.0, widget_rect.bottom() - 14.0),
-            );
+                let mut remove_id: Option<String> = None;
+                let can_remove = config.bento_widgets.len() > 1;
+                let widget_count = config.bento_widgets.len();
 
-            if inner_rect.width() > 8.0 && inner_rect.height() > 8.0 {
-                ui.scope_builder(
-                    UiBuilder::new()
-                        .id_salt(("bento_widget_content", &widget_id))
-                        .max_rect(inner_rect),
-                    |ui| {
-                        ui.set_clip_rect(inner_rect.intersect(ui.clip_rect()));
-                        match widget_id.as_str() {
-                            WIDGET_HERO_ART => {
-                                render_hero_art(ui, config, bento, &mut input, &mut out);
+                for idx in 0..widget_count {
+                    let placement_snapshot = config.bento_widgets[idx].clone();
+                    let widget_id = placement_snapshot.id.clone();
+                    let widget_rect =
+                        placement_rect(grid_rect.min, col_w, row_h, &placement_snapshot);
+                    let rounding = CornerRadius::same(CARD_CORNER_RADIUS);
+
+                    let card_bg = match widget_id.as_str() {
+                        WIDGET_HERO_ART | WIDGET_AUDIO_STATS => input.palette.surface_container_low,
+                        WIDGET_PLAYER_CONTROLS => input.palette.surface_container_high,
+                        WIDGET_UP_NEXT | WIDGET_QUICK_PICKS => input.palette.surface_container,
+                        _ => input.palette.surface_container_low,
+                    };
+
+                    let mut draw_card = |ui: &mut Ui| {
+                        if ui.is_rect_visible(widget_rect) {
+                            ui.painter().rect_filled(widget_rect, rounding, card_bg);
+                            if widget_id == WIDGET_UP_NEXT && bento.up_next_flash.value > 0.01 {
+                                let flash_alpha =
+                                    (bento.up_next_flash.value * 0.20).clamp(0.0, 0.20);
+                                ui.painter().rect_filled(
+                                    widget_rect,
+                                    rounding,
+                                    unorm_tint(input.palette.primary, flash_alpha),
+                                );
                             }
-                            WIDGET_PLAYER_CONTROLS => {
-                                render_player_controls(ui, config, bento, &input, &mut out);
-                            }
-                            WIDGET_UP_NEXT => {
-                                render_up_next(ui, &mut input, &mut out);
-                            }
-                            WIDGET_QUICK_PICKS => {
-                                render_quick_picks(ui, &mut input, &mut out);
-                            }
-                            WIDGET_AUDIO_STATS => {
-                                render_audio_stats(ui, &input);
-                            }
-                            _ => {}
                         }
-                    },
-                );
-            }
 
-            if bento.edit_mode {
-                render_widget_edit_chrome(
-                    ui,
-                    widget_rect,
-                    &mut config.bento_widgets[idx],
-                    can_remove,
-                    col_w,
-                    row_h,
-                    bento,
-                    input.palette,
-                    input.lang,
-                    &mut out,
-                    &mut remove_id,
-                );
-            }
-        }
+                        let pad = if bento.edit_mode { 14.0 } else { 18.0 };
+                        let inner_top = if bento.edit_mode {
+                            widget_rect.top() + EDIT_HANDLE_HEIGHT + 4.0
+                        } else {
+                            widget_rect.top() + pad
+                        };
+                        let inner_rect = Rect::from_min_max(
+                            pos2(widget_rect.left() + pad, inner_top),
+                            pos2(widget_rect.right() - pad, widget_rect.bottom() - pad),
+                        );
 
-        if let Some(id) = remove_id {
-            if remove_widget(&mut config.bento_widgets, &id) {
-                out.config_changed = true;
-            }
-        }
-    };
+                        if inner_rect.width() > 8.0 && inner_rect.height() > 8.0 {
+                            ui.scope_builder(
+                                UiBuilder::new()
+                                    .id_salt(("bento_widget_content", &widget_id))
+                                    .max_rect(inner_rect),
+                                |ui| {
+                                    ui.set_clip_rect(inner_rect.intersect(ui.clip_rect()));
+                                    match widget_id.as_str() {
+                                        WIDGET_HERO_ART => {
+                                            render_hero_art(
+                                                ui,
+                                                config,
+                                                bento,
+                                                &mut input,
+                                                &mut out,
+                                            );
+                                        }
+                                        WIDGET_PLAYER_CONTROLS => {
+                                            render_player_controls(
+                                                ui,
+                                                config,
+                                                bento,
+                                                &input,
+                                                &mut out,
+                                            );
+                                        }
+                                        WIDGET_UP_NEXT => {
+                                            render_up_next(ui, &mut input, &mut out);
+                                        }
+                                        WIDGET_QUICK_PICKS => {
+                                            render_quick_picks(ui, &mut input, &mut out);
+                                        }
+                                        WIDGET_AUDIO_STATS => {
+                                            render_audio_stats(ui, &input);
+                                        }
+                                        _ => {}
+                                    }
+                                },
+                            );
+                        }
 
-    if content_h > avail_h + 1.0 {
-        ScrollArea::vertical()
-            .id_salt("bento_canvas_scroll")
-            .auto_shrink([false, false])
-            .show(ui, render_grid);
-    } else {
-        render_grid(ui);
-    }
+                        if bento.edit_mode {
+                            render_widget_edit_chrome(
+                                ui,
+                                widget_rect,
+                                &mut config.bento_widgets[idx],
+                                can_remove,
+                                col_w,
+                                row_h,
+                                bento,
+                                input.palette,
+                                input.lang,
+                                &mut out,
+                                &mut remove_id,
+                            );
+                        }
+                    };
+
+                    if arrive_active {
+                        crate::ui::arrive::item(
+                            ui,
+                            card_since,
+                            idx,
+                            crate::ui::arrive::RISE,
+                            draw_card,
+                        );
+                    } else {
+                        draw_card(ui);
+                    }
+                }
+
+                if let Some(id) = remove_id {
+                    if remove_widget(&mut config.bento_widgets, &id) {
+                        out.config_changed = true;
+                    }
+                }
+            };
+
+            if content_h > avail_h + 1.0 {
+                show_vertical_scroll(ui, "bento_canvas_scroll", false, render_grid);
+            } else {
+                render_grid(ui);
+            }
+        });
 
     out
 }
@@ -987,7 +1044,7 @@ fn render_hero_art(
     let target_kind = if input.audio.is_playing {
         M3eShapeKind::from_id(&config.album_shape)
     } else {
-        M3eShapeKind::Squircle
+        M3eShapeKind::Circle
     };
 
     match bento.hero_target_kind {
@@ -1018,7 +1075,7 @@ fn render_hero_art(
                 bento.hero_last_track_id = track_id;
             } else if bento.hero_last_track_id != track_id {
                 if input.audio.is_playing {
-                    bento.hero_from_poly = *M3eShapeKind::Squircle.polygon();
+                    bento.hero_from_poly = *M3eShapeKind::Circle.polygon();
                     bento.hero_to_poly = *target_kind.polygon();
                     bento.hero_morph_spring.value = 0.0;
                     bento.hero_morph_spring.velocity = 0.0;
@@ -1040,14 +1097,30 @@ fn render_hero_art(
         out.needs_repaint = true;
     }
 
-    let poly = morph_shapes(
+    let mut poly = morph_shapes(
         &bento.hero_from_poly,
         &bento.hero_to_poly,
         bento.hero_morph_spring.value,
     );
+    if input.audio.is_playing {
+        if dt.is_finite() && dt > 0.0 {
+            bento.hero_rotation_rad =
+                (bento.hero_rotation_rad + dt * 7.0_f32.to_radians()).rem_euclid(TAU);
+        }
+        poly = rotate_polygon(&poly, bento.hero_rotation_rad);
+        out.playing_motion_active = true;
+    } else if bento.hero_rotation_rad != 0.0 {
+        if bento.hero_morph_spring.is_settled() {
+            bento.hero_rotation_rad = 0.0;
+        } else {
+            poly = rotate_polygon(&poly, bento.hero_rotation_rad);
+        }
+    }
 
     let avail = ui.available_rect_before_wrap();
-    let art_dim = avail.width().min(avail.height()).max(24.0);
+    let art_dim = (avail.width().min(avail.height()) - 8.0)
+        .max(32.0)
+        .min(avail.width().min(avail.height()).max(32.0));
     let art_rect = Rect::from_center_size(avail.center(), Vec2::splat(art_dim));
 
     let art_resp = ui
@@ -1078,17 +1151,11 @@ fn render_hero_art(
         }
 
         if input.audio.is_buffering {
-            let backdrop_r = (art_dim * 0.14).clamp(18.0, 30.0);
-            ui.painter().circle_filled(
-                art_rect.center(),
-                backdrop_r,
-                unorm_tint(input.palette.surface, 0.72),
-            );
             let elapsed = ui.input(|i| i.time);
             let loader_painted = m3e_buffer_loader(
                 ui.painter(),
                 art_rect.center(),
-                backdrop_r * 1.35,
+                48.0_f32.min(art_dim),
                 true,
                 elapsed,
                 input.palette,
@@ -1215,27 +1282,27 @@ fn render_player_controls(
     let queue_visible = config.bento_widgets.iter().any(|w| w.id == WIDGET_UP_NEXT);
 
     if !bento.synced_once {
-        bento.play_btn = MorphPlayState::new(input.audio.is_playing, config.motion_preset);
-        bento.like_toggle = SquircleToggleState::new(is_liked, config.motion_preset);
-        bento.shuffle_toggle = SquircleToggleState::new(shuffle_on, config.motion_preset);
-        bento.repeat_toggle = SquircleToggleState::new(repeat_on, config.motion_preset);
-        bento.queue_toggle = SquircleToggleState::new(queue_visible, config.motion_preset);
+        bento.transport_group =
+            TransportGroupState::new([false, input.audio.is_playing, false], config.motion_preset);
+        bento.utility_group = UtilityGroupState::new(
+            [is_liked, shuffle_on, repeat_on, queue_visible],
+            config.motion_preset,
+        );
         bento.synced_once = true;
     }
 
     let avail = ui.available_rect_before_wrap();
-    let compact_h = avail.height() < 138.0;
-    let narrow_w = avail.width() < 320.0;
-    let wide_vol = avail.width() >= 440.0;
+    let compact_h = avail.height() < 156.0;
+    let title_size = if compact_h { 20.0 } else { 25.0 };
 
     // 1. Track title + clickable artist.
     if let Some(t) = track {
-        if compact_h {
+        if avail.height() < 126.0 {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::Label::new(
                         RichText::new(&t.title)
-                            .font(font_semibold(ui.ctx(), 15.5))
+                            .font(font_bold(ui.ctx(), title_size))
                             .color(input.palette.on_surface),
                     )
                     .truncate(),
@@ -1245,7 +1312,7 @@ fn render_player_controls(
                     .add(
                         egui::Label::new(
                             RichText::new(&t.artist)
-                                .font(font_regular(ui.ctx(), 12.5))
+                                .font(font_medium(ui.ctx(), 14.0))
                                 .color(input.palette.on_surface_variant),
                         )
                         .truncate()
@@ -1261,16 +1328,17 @@ fn render_player_controls(
             ui.add(
                 egui::Label::new(
                     RichText::new(&t.title)
-                        .font(font_semibold(ui.ctx(), 18.0))
+                        .font(font_bold(ui.ctx(), title_size))
                         .color(input.palette.on_surface),
                 )
                 .truncate(),
             );
+            ui.add_space(2.0);
             let artist_resp = ui
                 .add(
                     egui::Label::new(
                         RichText::new(&t.artist)
-                            .font(font_regular(ui.ctx(), 13.5))
+                            .font(font_medium(ui.ctx(), 14.0))
                             .color(input.palette.on_surface_variant),
                     )
                     .truncate()
@@ -1286,14 +1354,16 @@ fn render_player_controls(
         ui.add(
             egui::Label::new(
                 RichText::new(m3e_text(input.lang, M3eTextKey::NoTrackPlaying))
-                    .font(font_semibold(ui.ctx(), if compact_h { 15.5 } else { 18.0 }))
+                    .font(font_bold(ui.ctx(), title_size))
                     .color(input.palette.on_surface_variant),
             )
             .truncate(),
         );
     }
 
-    // 2. Expressive Seekbar + monospace tabular-nums elapsed/total timestamps.
+    ui.add_space(if compact_h { 4.0 } else { 8.0 });
+
+    // 2. Expressive Wavy Seekbar + monospace tabular-nums elapsed/total timestamps.
     let dur_ms = input
         .audio
         .duration_ms
@@ -1310,11 +1380,15 @@ fn render_player_controls(
         ui,
         progress,
         duration_secs,
+        input.audio.is_playing,
         input.palette,
         config.motion_preset,
         &mut bento.seekbar,
     );
     out.needs_repaint |= seek_out.needs_repaint;
+    if input.audio.is_playing {
+        out.playing_motion_active = true;
+    }
     let shown_pos_ms = if let Some(p) = seek_out.seek_to {
         let target_ms = (f64::from(p.clamp(0.0, 1.0)) * dur_ms as f64)
             .round()
@@ -1332,161 +1406,143 @@ fn render_player_controls(
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(format_duration_ms(shown_pos_ms))
-                .font(FontId::monospace(11.5))
+                .font(FontId::monospace(12.0))
                 .color(input.palette.on_surface_variant),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 RichText::new(format_duration_ms(dur_ms))
-                    .font(FontId::monospace(11.5))
+                    .font(FontId::monospace(12.0))
                     .color(input.palette.on_surface_variant),
             );
         });
     });
 
-    // 3. Transport row + inline or stacked volume bar.
-    let toggle_dim = if compact_h || narrow_w { 28.0 } else { 34.0 };
-    let toggle_size = vec2(toggle_dim, toggle_dim);
-    let play_size = if compact_h || narrow_w {
-        vec2(46.0, 32.0)
+    ui.add_space(if compact_h { 4.0 } else { 8.0 });
+
+    // 3. Connected M3E Transport & Utility button groups + inline or stacked volume bar.
+    let transport_h = if compact_h { 38.0 } else { 44.0 };
+    let util_h = if compact_h { 32.0 } else { 36.0 };
+    let wide_vol = avail.width() >= 530.0;
+    let same_row_groups = avail.width() >= 340.0;
+
+    if same_row_groups {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            render_transport_controls(ui, config, bento, input, transport_h, out);
+            render_utility_controls(
+                ui,
+                config,
+                bento,
+                input,
+                track,
+                [is_liked, shuffle_on, repeat_on, queue_visible],
+                util_h,
+                out,
+            );
+            if wide_vol {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    render_volume_control(ui, input.audio.volume, input.palette, 68.0, out);
+                });
+            }
+        });
     } else {
-        vec2(56.0, 38.0)
-    };
-    let icon_sz = if compact_h || narrow_w { 13.5 } else { 15.5 };
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = if narrow_w { 4.0 } else { 6.0 };
-
-        let (like_resp, like_rep) = m3e_squircle_icon_button(
-            ui,
-            is_liked,
-            toggle_size,
-            input.palette,
-            config.motion_preset,
-            &mut bento.like_toggle,
-            |p, r, c| {
-                let key = if is_liked {
-                    IconKey::HeartFilled
-                } else {
-                    IconKey::HeartOutline
-                };
-                let color = if is_liked { input.palette.primary } else { c };
-                paint_icon(p, key, r.center(), icon_sz, color);
-            },
-        );
-        out.needs_repaint |= like_rep;
-        if like_resp.clicked() {
-            if let Some(t) = track {
-                out.player_actions.toggle_like_track = Some(t.clone());
-            }
-        }
-
-        let (shuf_resp, shuf_rep) = m3e_squircle_icon_button(
-            ui,
-            shuffle_on,
-            toggle_size,
-            input.palette,
-            config.motion_preset,
-            &mut bento.shuffle_toggle,
-            |p, r, c| paint_icon(p, IconKey::Shuffle, r.center(), icon_sz, c),
-        );
-        out.needs_repaint |= shuf_rep;
-        if shuf_resp.clicked() {
-            out.player_actions.toggle_shuffle = true;
-        }
-
-        if paint_compact_icon_btn(
-            ui,
-            toggle_size,
-            IconKey::Prev,
-            icon_sz,
-            input.palette.surface_container_high,
-            input.palette.on_surface,
-        )
-        .clicked()
-        {
-            out.player_actions.prev = true;
-        }
-
-        let (play_resp, play_rep) = m3e_morph_play_button(
-            ui,
-            input.audio.is_playing,
-            play_size,
-            input.palette,
-            config.motion_preset,
-            &mut bento.play_btn,
-        );
-        out.needs_repaint |= play_rep;
-        if play_resp.clicked() {
-            out.player_actions.toggle_pause = true;
-        }
-
-        if paint_compact_icon_btn(
-            ui,
-            toggle_size,
-            IconKey::Next,
-            icon_sz,
-            input.palette.surface_container_high,
-            input.palette.on_surface,
-        )
-        .clicked()
-        {
-            out.player_actions.next = true;
-        }
-
-        let repeat_key = if input.audio.repeat_mode == RepeatMode::One {
-            IconKey::RepeatOne
-        } else {
-            IconKey::Repeat
-        };
-        let (rep_resp, rep_rep) = m3e_squircle_icon_button(
-            ui,
-            repeat_on,
-            toggle_size,
-            input.palette,
-            config.motion_preset,
-            &mut bento.repeat_toggle,
-            |p, r, c| paint_icon(p, repeat_key, r.center(), icon_sz, c),
-        );
-        out.needs_repaint |= rep_rep;
-        if rep_resp.clicked() {
-            out.player_actions.cycle_repeat = true;
-        }
-
-        let (q_resp, q_rep) = m3e_squircle_icon_button(
-            ui,
-            queue_visible,
-            toggle_size,
-            input.palette,
-            config.motion_preset,
-            &mut bento.queue_toggle,
-            |p, r, c| paint_icon(p, IconKey::UpNext, r.center(), icon_sz, c),
-        );
-        out.needs_repaint |= q_rep;
-        if q_resp.clicked() {
-            if queue_visible {
-                bento.up_next_flash.value = 1.0;
-                bento.up_next_flash.velocity = 0.0;
-                bento.up_next_flash.set_target(0.0);
-                out.needs_repaint = true;
-            } else if add_widget_from_catalog(&mut config.bento_widgets, WIDGET_UP_NEXT) {
-                out.config_changed = true;
-            }
-        }
-
-        if wide_vol {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                render_volume_control(ui, input.audio.volume, input.palette, 64.0, out);
-            });
-        }
-    });
+        ui.horizontal(|ui| {
+            render_transport_controls(ui, config, bento, input, transport_h, out);
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            render_utility_controls(
+                ui,
+                config,
+                bento,
+                input,
+                track,
+                [is_liked, shuffle_on, repeat_on, queue_visible],
+                util_h,
+                out,
+            );
+        });
+    }
 
     if !wide_vol && ui.available_height() >= 24.0 {
-        ui.add_space(2.0);
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let vol_w = (ui.available_width() - 78.0).clamp(42.0, 120.0);
+            let vol_w = (ui.available_width() - 80.0).clamp(42.0, 140.0);
             render_volume_control(ui, input.audio.volume, input.palette, vol_w, out);
         });
+    }
+}
+
+fn render_transport_controls(
+    ui: &mut Ui,
+    config: &M3eConfig,
+    bento: &mut BentoState,
+    input: &BentoRenderInput<'_>,
+    transport_h: f32,
+    out: &mut BentoRenderOutput,
+) {
+    let t_out = m3e_transport_button_group(
+        ui,
+        input.audio.is_playing,
+        transport_h,
+        input.palette,
+        config.motion_preset,
+        &mut bento.transport_group,
+    );
+    out.needs_repaint |= t_out.needs_repaint;
+    if t_out.prev {
+        out.player_actions.prev = true;
+    }
+    if t_out.toggle_pause {
+        out.player_actions.toggle_pause = true;
+    }
+    if t_out.next {
+        out.player_actions.next = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_utility_controls(
+    ui: &mut Ui,
+    config: &mut M3eConfig,
+    bento: &mut BentoState,
+    input: &BentoRenderInput<'_>,
+    track: Option<&Track>,
+    states: [bool; 4],
+    util_h: f32,
+    out: &mut BentoRenderOutput,
+) {
+    let u_out = m3e_utility_button_group(
+        ui,
+        states,
+        input.audio.repeat_mode == RepeatMode::One,
+        util_h,
+        input.palette,
+        config.motion_preset,
+        &mut bento.utility_group,
+    );
+    out.needs_repaint |= u_out.needs_repaint;
+    if u_out.toggle_like {
+        if let Some(t) = track {
+            out.player_actions.toggle_like_track = Some(t.clone());
+        }
+    }
+    if u_out.toggle_shuffle {
+        out.player_actions.toggle_shuffle = true;
+    }
+    if u_out.cycle_repeat {
+        out.player_actions.cycle_repeat = true;
+    }
+    if u_out.toggle_queue {
+        if states[3] {
+            bento.up_next_flash.value = 1.0;
+            bento.up_next_flash.velocity = 0.0;
+            bento.up_next_flash.set_target(0.0);
+            out.needs_repaint = true;
+        } else if add_widget_from_catalog(&mut config.bento_widgets, WIDGET_UP_NEXT) {
+            out.config_changed = true;
+        }
     }
 }
 
@@ -1497,7 +1553,7 @@ fn paint_track_thumb(
     artwork: &mut ArtworkCache,
     palette: &M3ePalette,
 ) {
-    let rounding = CornerRadius::same(8);
+    let rounding = CornerRadius::same(10);
     let visible = ui.is_rect_visible(rect);
     let tex_id = url.and_then(|u| {
         if visible {
@@ -1517,10 +1573,24 @@ fn paint_track_thumb(
             ui.painter(),
             IconKey::MusicNote,
             rect.center(),
-            13.0,
+            14.0,
             palette.on_surface_variant,
         );
     }
+}
+
+fn paint_count_pill(ui: &mut Ui, count: usize, bg: Color32, fg: Color32) {
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(CornerRadius::same(11))
+        .inner_margin(egui::Margin::symmetric(9, 2))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(format!("{count}"))
+                    .font(FontId::monospace(12.0))
+                    .color(fg),
+            );
+        });
 }
 
 fn render_up_next(
@@ -1532,18 +1602,19 @@ fn render_up_next(
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(m3e_text(input.lang, M3eTextKey::WidgetUpNext))
-                .font(font_semibold(ui.ctx(), 14.5))
+                .font(font_semibold(ui.ctx(), 15.0))
                 .color(palette.on_surface),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(format!("{}", input.audio.queue.len()))
-                    .font(FontId::monospace(11.5))
-                    .color(palette.on_surface_variant),
+            paint_count_pill(
+                ui,
+                input.audio.queue.len(),
+                palette.secondary_container,
+                palette.on_secondary_container,
             );
         });
     });
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 
     if input.audio.queue.is_empty() {
         ui.centered_and_justified(|ui| {
@@ -1556,141 +1627,138 @@ fn render_up_next(
         return;
     }
 
-    ScrollArea::vertical()
-        .id_salt("bento_up_next_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            for (idx, track) in input.audio.queue.iter().enumerate() {
-                let is_active = input.audio.queue_index == Some(idx);
-                let row_w = ui.available_width().max(40.0);
-                let row_h = 42.0;
-                let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
+    show_vertical_scroll(ui, "bento_up_next_scroll", false, |ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for (idx, track) in input.audio.queue.iter().enumerate() {
+            let is_active = input.audio.queue_index == Some(idx);
+            let row_w = ui.available_width().max(40.0);
+            let row_h = 50.0;
+            let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
 
-                let remove_rect = if !is_active {
-                    Some(Rect::from_center_size(
-                        pos2(row_rect.right() - 16.0, row_rect.center().y),
-                        vec2(22.0, 22.0),
-                    ))
+            let remove_rect = if !is_active {
+                Some(Rect::from_center_size(
+                    pos2(row_rect.right() - 18.0, row_rect.center().y),
+                    vec2(24.0, 24.0),
+                ))
+            } else {
+                None
+            };
+
+            let click_rect = match remove_rect {
+                Some(rr) => Rect::from_min_max(
+                    row_rect.min,
+                    pos2((rr.left() - 4.0).max(row_rect.left() + 12.0), row_rect.bottom()),
+                ),
+                None => row_rect,
+            };
+
+            let row_resp = ui
+                .interact(
+                    click_rect,
+                    ui.id().with(("bento_queue_row", idx)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if row_resp.clicked() {
+                out.view_actions.play_queue_index = Some(idx);
+            }
+
+            let remove_resp = remove_rect.map(|rr| {
+                ui.interact(rr, ui.id().with(("bento_queue_rm", idx)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+            });
+            if remove_resp.as_ref().is_some_and(Response::clicked) {
+                out.view_actions.remove_queue_index = Some(idx);
+            }
+
+            if ui.is_rect_visible(row_rect) {
+                let rounding = CornerRadius::same(14);
+                let row_bg = if is_active {
+                    palette.secondary_container
+                } else if row_resp.hovered() {
+                    unorm_tint(palette.on_surface, 0.06)
                 } else {
-                    None
+                    Color32::TRANSPARENT
                 };
-
-                let click_rect = match remove_rect {
-                    Some(rr) => Rect::from_min_max(
-                        row_rect.min,
-                        pos2((rr.left() - 4.0).max(row_rect.left() + 12.0), row_rect.bottom()),
-                    ),
-                    None => row_rect,
-                };
-
-                let row_resp = ui
-                    .interact(
-                        click_rect,
-                        ui.id().with(("bento_queue_row", idx)),
-                        Sense::click(),
-                    )
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                if row_resp.clicked() {
-                    out.view_actions.play_queue_index = Some(idx);
+                if row_bg != Color32::TRANSPARENT {
+                    ui.painter().rect_filled(row_rect, rounding, row_bg);
                 }
 
-                let remove_resp = remove_rect.map(|rr| {
-                    ui.interact(rr, ui.id().with(("bento_queue_rm", idx)), Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                });
-                if remove_resp.as_ref().is_some_and(Response::clicked) {
-                    out.view_actions.remove_queue_index = Some(idx);
-                }
+                let title_fg = if is_active {
+                    palette.on_secondary_container
+                } else {
+                    palette.on_surface
+                };
+                let sub_fg = if is_active {
+                    palette.on_secondary_container
+                } else {
+                    palette.on_surface_variant
+                };
 
-                if ui.is_rect_visible(row_rect) {
-                    let rounding = CornerRadius::same(14);
-                    let row_bg = if is_active {
-                        palette.secondary_container
-                    } else if row_resp.hovered() {
-                        unorm_tint(palette.on_surface, 0.06)
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    if row_bg != Color32::TRANSPARENT {
-                        ui.painter().rect_filled(row_rect, rounding, row_bg);
-                    }
+                let thumb_rect = Rect::from_center_size(
+                    pos2(row_rect.left() + 26.0, row_rect.center().y),
+                    vec2(36.0, 36.0),
+                );
+                paint_track_thumb(
+                    ui,
+                    thumb_rect,
+                    track.artwork_url.as_deref(),
+                    input.artwork,
+                    palette,
+                );
 
-                    let title_fg = if is_active {
-                        palette.on_secondary_container
-                    } else {
-                        palette.on_surface
-                    };
-                    let sub_fg = if is_active {
-                        palette.on_secondary_container
-                    } else {
-                        palette.on_surface_variant
-                    };
+                let right_pad = if remove_rect.is_some() { 36.0 } else { 10.0 };
+                let text_left = thumb_rect.right() + 10.0;
+                let text_right = (row_rect.right() - right_pad).max(text_left + 16.0);
+                let text_rect = Rect::from_min_max(
+                    pos2(text_left, row_rect.top() + 7.0),
+                    pos2(text_right, row_rect.bottom() - 7.0),
+                );
 
-                    let thumb_rect = Rect::from_center_size(
-                        pos2(row_rect.left() + 20.0, row_rect.center().y),
-                        vec2(28.0, 28.0),
-                    );
-                    paint_track_thumb(
-                        ui,
-                        thumb_rect,
-                        track.artwork_url.as_deref(),
-                        input.artwork,
-                        palette,
-                    );
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .id_salt(("bento_queue_txt", idx))
+                        .max_rect(text_rect),
+                    |ui| {
+                        ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&track.title)
+                                    .font(font_medium(ui.ctx(), 13.0))
+                                    .color(title_fg),
+                            )
+                            .truncate(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&track.artist)
+                                    .font(font_regular(ui.ctx(), 11.5))
+                                    .color(sub_fg),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
 
-                    let right_pad = if remove_rect.is_some() { 32.0 } else { 10.0 };
-                    let text_left = thumb_rect.right() + 8.0;
-                    let text_right = (row_rect.right() - right_pad).max(text_left + 16.0);
-                    let text_rect = Rect::from_min_max(
-                        pos2(text_left, row_rect.top() + 5.0),
-                        pos2(text_right, row_rect.bottom() - 5.0),
-                    );
-
-                    ui.scope_builder(
-                        UiBuilder::new()
-                            .id_salt(("bento_queue_txt", idx))
-                            .max_rect(text_rect),
-                        |ui| {
-                            ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&track.title)
-                                        .font(font_medium(ui.ctx(), 12.5))
-                                        .color(title_fg),
-                                )
-                                .truncate(),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&track.artist)
-                                        .font(font_regular(ui.ctx(), 11.0))
-                                        .color(sub_fg),
-                                )
-                                .truncate(),
-                            );
-                        },
-                    );
-
-                    if let (Some(rr), Some(r_resp)) = (remove_rect, remove_resp.as_ref()) {
-                        if r_resp.hovered() {
-                            ui.painter().circle_filled(
-                                rr.center(),
-                                10.0,
-                                unorm_tint(palette.on_surface, 0.10),
-                            );
-                        }
-                        paint_icon(
-                            ui.painter(),
-                            IconKey::Close,
+                if let (Some(rr), Some(r_resp)) = (remove_rect, remove_resp.as_ref()) {
+                    if r_resp.hovered() {
+                        ui.painter().circle_filled(
                             rr.center(),
-                            10.0,
-                            palette.on_surface_variant,
+                            11.0,
+                            unorm_tint(palette.on_surface, 0.10),
                         );
                     }
+                    paint_icon(
+                        ui.painter(),
+                        IconKey::Close,
+                        rr.center(),
+                        10.5,
+                        palette.on_surface_variant,
+                    );
                 }
             }
-        });
+        }
+    });
 }
 
 fn collect_quick_picks(
@@ -1739,20 +1807,21 @@ fn render_quick_picks(
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(m3e_text(input.lang, M3eTextKey::WidgetQuickPicks))
-                .font(font_semibold(ui.ctx(), 14.5))
+                .font(font_semibold(ui.ctx(), 15.0))
                 .color(palette.on_surface),
         );
         if !picks.is_empty() {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("{}", picks.len()))
-                        .font(FontId::monospace(11.5))
-                        .color(palette.on_surface_variant),
+                paint_count_pill(
+                    ui,
+                    picks.len(),
+                    palette.tertiary_container,
+                    palette.on_tertiary_container,
                 );
             });
         }
     });
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 
     if picks.is_empty() {
         ui.centered_and_justified(|ui| {
@@ -1765,74 +1834,71 @@ fn render_quick_picks(
         return;
     }
 
-    ScrollArea::vertical()
-        .id_salt("bento_quick_picks_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            for (idx, track) in picks.iter().enumerate() {
-                let row_w = ui.available_width().max(40.0);
-                let row_h = 44.0;
-                let (row_rect, row_resp) =
-                    ui.allocate_exact_size(vec2(row_w, row_h), Sense::click());
-                let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
-                if row_resp.clicked() {
-                    out.view_actions.set_queue_and_play = Some((picks.clone(), idx));
-                }
-
-                if ui.is_rect_visible(row_rect) {
-                    if row_resp.hovered() {
-                        ui.painter().rect_filled(
-                            row_rect,
-                            CornerRadius::same(14),
-                            unorm_tint(palette.on_surface, 0.06),
-                        );
-                    }
-                    let thumb_rect = Rect::from_center_size(
-                        pos2(row_rect.left() + 20.0, row_rect.center().y),
-                        vec2(32.0, 32.0),
-                    );
-                    paint_track_thumb(
-                        ui,
-                        thumb_rect,
-                        track.artwork_url.as_deref(),
-                        input.artwork,
-                        palette,
-                    );
-
-                    let text_left = thumb_rect.right() + 8.0;
-                    let text_right = (row_rect.right() - 8.0).max(text_left + 16.0);
-                    let text_rect = Rect::from_min_max(
-                        pos2(text_left, row_rect.top() + 5.0),
-                        pos2(text_right, row_rect.bottom() - 5.0),
-                    );
-                    ui.scope_builder(
-                        UiBuilder::new()
-                            .id_salt(("bento_picks_txt", idx))
-                            .max_rect(text_rect),
-                        |ui| {
-                            ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&track.title)
-                                        .font(font_medium(ui.ctx(), 12.5))
-                                        .color(palette.on_surface),
-                                )
-                                .truncate(),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&track.artist)
-                                        .font(font_regular(ui.ctx(), 11.0))
-                                        .color(palette.on_surface_variant),
-                                )
-                                .truncate(),
-                            );
-                        },
-                    );
-                }
+    show_vertical_scroll(ui, "bento_quick_picks_scroll", false, |ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for (idx, track) in picks.iter().enumerate() {
+            let row_w = ui.available_width().max(40.0);
+            let row_h = 50.0;
+            let (row_rect, row_resp) =
+                ui.allocate_exact_size(vec2(row_w, row_h), Sense::click());
+            let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
+            if row_resp.clicked() {
+                out.view_actions.set_queue_and_play = Some((picks.clone(), idx));
             }
-        });
+
+            if ui.is_rect_visible(row_rect) {
+                if row_resp.hovered() {
+                    ui.painter().rect_filled(
+                        row_rect,
+                        CornerRadius::same(14),
+                        unorm_tint(palette.on_surface, 0.06),
+                    );
+                }
+                let thumb_rect = Rect::from_center_size(
+                    pos2(row_rect.left() + 26.0, row_rect.center().y),
+                    vec2(36.0, 36.0),
+                );
+                paint_track_thumb(
+                    ui,
+                    thumb_rect,
+                    track.artwork_url.as_deref(),
+                    input.artwork,
+                    palette,
+                );
+
+                let text_left = thumb_rect.right() + 10.0;
+                let text_right = (row_rect.right() - 10.0).max(text_left + 16.0);
+                let text_rect = Rect::from_min_max(
+                    pos2(text_left, row_rect.top() + 7.0),
+                    pos2(text_right, row_rect.bottom() - 7.0),
+                );
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .id_salt(("bento_picks_txt", idx))
+                        .max_rect(text_rect),
+                    |ui| {
+                        ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&track.title)
+                                    .font(font_medium(ui.ctx(), 13.0))
+                                    .color(palette.on_surface),
+                            )
+                            .truncate(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&track.artist)
+                                    .font(font_regular(ui.ctx(), 11.5))
+                                    .color(palette.on_surface_variant),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+            }
+        }
+    });
 }
 
 fn codec_label(track: Option<&Track>) -> &'static str {
@@ -1894,6 +1960,20 @@ fn crossfade_label(crossfade_ms: u32, style: CrossfadeStyle) -> String {
     format!("{:.1}s · {}", f64::from(crossfade_ms) / 1000.0, style_str)
 }
 
+fn paint_stat_pill(ui: &mut Ui, text: &str, bg: Color32, fg: Color32) {
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(9, 3))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(text)
+                    .font(FontId::monospace(11.5))
+                    .color(fg),
+            );
+        });
+}
+
 fn render_audio_stats(ui: &mut Ui, input: &BentoRenderInput<'_>) {
     let palette = input.palette;
     let track = input
@@ -1920,40 +2000,48 @@ fn render_audio_stats(ui: &mut Ui, input: &BentoRenderInput<'_>) {
         _ => (m3e_text(input.lang, M3eTextKey::OnlineBadge).to_string(), false),
     };
 
+    let (badge_bg, badge_fg) = if is_offline {
+        (palette.primary_container, palette.on_primary_container)
+    } else {
+        (palette.secondary_container, palette.on_secondary_container)
+    };
+
+    let stat_pills = [
+        (
+            m3e_text(input.lang, M3eTextKey::CodecStream),
+            stream_val,
+            palette.primary_container,
+            palette.on_primary_container,
+        ),
+        (
+            m3e_text(input.lang, M3eTextKey::EqPreset),
+            eq_val.as_str(),
+            palette.secondary_container,
+            palette.on_secondary_container,
+        ),
+        (
+            m3e_text(input.lang, M3eTextKey::Crossfade),
+            xfade_val.as_str(),
+            palette.tertiary_container,
+            palette.on_tertiary_container,
+        ),
+    ];
+
     let avail = ui.available_rect_before_wrap();
-    let horizontal_mode = avail.height() < 92.0 && avail.width() > 260.0;
+    let horizontal_mode = avail.height() < 92.0 && avail.width() > 240.0;
 
     if horizontal_mode {
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(12.0, 4.0);
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
             ui.label(
                 RichText::new(m3e_text(input.lang, M3eTextKey::WidgetAudioStats))
                     .font(font_semibold(ui.ctx(), 13.0))
                     .color(palette.on_surface),
             );
-            for (k, v) in [
-                (m3e_text(input.lang, M3eTextKey::CodecStream), stream_val),
-                (m3e_text(input.lang, M3eTextKey::EqPreset), eq_val.as_str()),
-                (m3e_text(input.lang, M3eTextKey::Crossfade), xfade_val.as_str()),
-            ] {
-                ui.label(
-                    RichText::new(format!("{k}: {v}"))
-                        .font(FontId::monospace(11.5))
-                        .color(palette.on_surface_variant),
-                );
+            for (k, v, bg, fg) in stat_pills {
+                paint_stat_pill(ui, &format!("{k}: {v}"), bg, fg);
             }
-            let (bg, fg) = if is_offline {
-                (palette.primary_container, palette.on_primary_container)
-            } else {
-                (palette.secondary_container, palette.on_secondary_container)
-            };
-            egui::Frame::new()
-                .fill(bg)
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(8, 2))
-                .show(ui, |ui| {
-                    ui.label(RichText::new(badge_text).font(FontId::monospace(11.0)).color(fg));
-                });
+            paint_stat_pill(ui, &badge_text, badge_bg, badge_fg);
         });
         return;
     }
@@ -1961,31 +2049,16 @@ fn render_audio_stats(ui: &mut Ui, input: &BentoRenderInput<'_>) {
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(m3e_text(input.lang, M3eTextKey::WidgetAudioStats))
-                .font(font_semibold(ui.ctx(), 14.0))
+                .font(font_semibold(ui.ctx(), 14.5))
                 .color(palette.on_surface),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (bg, fg) = if is_offline {
-                (palette.primary_container, palette.on_primary_container)
-            } else {
-                (palette.secondary_container, palette.on_secondary_container)
-            };
-            egui::Frame::new()
-                .fill(bg)
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(8, 2))
-                .show(ui, |ui| {
-                    ui.label(RichText::new(&badge_text).font(FontId::monospace(10.5)).color(fg));
-                });
+            paint_stat_pill(ui, &badge_text, badge_bg, badge_fg);
         });
     });
     ui.add_space(6.0);
 
-    for (k, v) in [
-        (m3e_text(input.lang, M3eTextKey::CodecStream), stream_val),
-        (m3e_text(input.lang, M3eTextKey::EqPreset), eq_val.as_str()),
-        (m3e_text(input.lang, M3eTextKey::Crossfade), xfade_val.as_str()),
-    ] {
+    for (k, v, bg, fg) in stat_pills {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(k)
@@ -1993,14 +2066,7 @@ fn render_audio_stats(ui: &mut Ui, input: &BentoRenderInput<'_>) {
                     .color(palette.on_surface_variant),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(v)
-                            .font(FontId::monospace(11.5))
-                            .color(palette.on_surface),
-                    )
-                    .truncate(),
-                );
+                paint_stat_pill(ui, v, bg, fg);
             });
         });
     }
@@ -2055,10 +2121,26 @@ mod tests {
             let widgets = preset_widgets(preset_id);
             assert!(!widgets.is_empty(), "{preset_id} must not be empty");
             let mut ids = HashSet::new();
-            for w in &widgets {
+            for (i, w) in widgets.iter().enumerate() {
                 assert!(ALL_WIDGET_IDS.contains(&w.id.as_str()));
                 assert!(ids.insert(w.id.clone()), "duplicate id {} in {preset_id}", w.id);
-                assert!(w.w >= 1 && w.h >= 1);
+                let bounds = widget_bounds(&w.id);
+                assert!(
+                    w.w >= bounds.min_w && w.w <= bounds.max_w,
+                    "{preset_id}: widget {} w={} outside {}..={}",
+                    w.id,
+                    w.w,
+                    bounds.min_w,
+                    bounds.max_w
+                );
+                assert!(
+                    w.h >= bounds.min_h && w.h <= bounds.max_h,
+                    "{preset_id}: widget {} h={} outside {}..={}",
+                    w.id,
+                    w.h,
+                    bounds.min_h,
+                    bounds.max_h
+                );
                 assert!(
                     w.col + w.w <= BENTO_COLS,
                     "{preset_id}: widget {} exceeds 12 cols ({} + {})",
@@ -2066,6 +2148,14 @@ mod tests {
                     w.col,
                     w.w
                 );
+                for other in &widgets[i + 1..] {
+                    assert!(
+                        !placements_overlap(w, other),
+                        "{preset_id}: widgets {} and {} overlap",
+                        w.id,
+                        other.id
+                    );
+                }
             }
         }
     }
@@ -2148,6 +2238,8 @@ mod tests {
 
         let mut first_repaint = true;
         let mut second_repaint = true;
+        let mut first_motion = true;
+        let mut second_motion = true;
 
         for frame in 0..2 {
             let _ = ctx.run(
@@ -2174,12 +2266,15 @@ mod tests {
                                 palette: &palette,
                                 lang: AppLanguage::Vi,
                                 is_dark: true,
+                                arrive_active: false,
                             },
                         );
                         if frame == 0 {
                             first_repaint = out.needs_repaint;
+                            first_motion = out.playing_motion_active;
                         } else {
                             second_repaint = out.needs_repaint;
+                            second_motion = out.playing_motion_active;
                         }
                     });
                 },
@@ -2187,12 +2282,130 @@ mod tests {
         }
 
         assert!(
-            !first_repaint,
-            "initial settled paused bento canvas must report needs_repaint == false"
+            !first_repaint && !first_motion,
+            "initial settled paused bento canvas must report needs_repaint == false && playing_motion_active == false"
         );
         assert!(
-            !second_repaint,
-            "subsequent settled paused bento canvas must report needs_repaint == false"
+            !second_repaint && !second_motion,
+            "subsequent settled paused bento canvas must report needs_repaint == false && playing_motion_active == false"
+        );
+    }
+
+    #[test]
+    fn playing_bento_canvas_rotates_hero_and_settles_on_pause() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let mut audio = sample_audio(true, false);
+        let dsp = AudioDspConfig::default();
+        let liked_ids = HashSet::new();
+        let home_feed = HomeFeedState::default();
+        let downloads = DownloadsUiState::default();
+
+        let mut cfg = M3eConfig::default();
+        let mut bento = BentoState::default();
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+
+        let mut time_secs = 0.0_f64;
+        let mut prev_rot = 0.0_f32;
+        let mut last_motion = false;
+        for frame in 0..8 {
+            time_secs += 0.033;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 760.0))),
+                    time: Some(time_secs),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let out = render_bento_canvas(
+                            ui,
+                            &mut cfg,
+                            &mut bento,
+                            BentoRenderInput {
+                                audio: &audio,
+                                dsp: &dsp,
+                                liked_ids: &liked_ids,
+                                liked_tracks: &[],
+                                history: &[],
+                                home_feed: &home_feed,
+                                downloads: &downloads,
+                                artwork: &mut artwork,
+                                palette: &palette,
+                                lang: AppLanguage::Vi,
+                                is_dark: true,
+                                arrive_active: false,
+                            },
+                        );
+                        last_motion = out.playing_motion_active;
+                    });
+                },
+            );
+            assert!(last_motion, "playing frame {frame} must report playing_motion_active == true");
+            if frame >= 1 {
+                assert!(
+                    bento.hero_rotation_rad > prev_rot,
+                    "hero_rotation_rad must advance smoothly while playing (frame {frame}: {} <= {})",
+                    bento.hero_rotation_rad,
+                    prev_rot
+                );
+            }
+            prev_rot = bento.hero_rotation_rad;
+        }
+        assert!(bento.hero_rotation_rad > 0.0);
+
+        audio.is_playing = false;
+        let mut last_repaint = true;
+        for _ in 0..90 {
+            time_secs += 0.016;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 760.0))),
+                    time: Some(time_secs),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let out = render_bento_canvas(
+                            ui,
+                            &mut cfg,
+                            &mut bento,
+                            BentoRenderInput {
+                                audio: &audio,
+                                dsp: &dsp,
+                                liked_ids: &liked_ids,
+                                liked_tracks: &[],
+                                history: &[],
+                                home_feed: &home_feed,
+                                downloads: &downloads,
+                                artwork: &mut artwork,
+                                palette: &palette,
+                                lang: AppLanguage::Vi,
+                                is_dark: true,
+                                arrive_active: false,
+                            },
+                        );
+                        last_motion = out.playing_motion_active;
+                        last_repaint = out.needs_repaint;
+                    });
+                },
+            );
+        }
+
+        assert!(
+            !last_motion,
+            "paused bento canvas must report playing_motion_active == false"
+        );
+        assert!(
+            !last_repaint,
+            "paused bento canvas must settle to needs_repaint == false"
         );
     }
 }
