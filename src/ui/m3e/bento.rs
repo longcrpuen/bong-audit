@@ -1229,12 +1229,13 @@ fn render_player_card(
         UiBuilder::new().id_salt("m3e_v8_player_inner").max_rect(inner),
         |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
+            ui.spacing_mut().item_spacing.y = if compact { 2.0 } else { 4.0 };
 
             // 1. Header: Display track title + artist on left; compact codec-chip on top-right.
             let chip_label = codec_chip_label(track, input.audio, input.downloads);
             let show_chip = !compact || inner.width() >= 280.0;
-            let header_h = if compact { 44.0 } else { 76.0 };
-            let title_h = if compact { 24.0 } else { 54.0 };
+            let header_h = if compact { 50.0 } else { 82.0 };
+            let title_h = if compact { 26.0 } else { 52.0 };
             let title_size = if compact { 17.5 } else { 21.0 };
 
             ui.horizontal(|ui| {
@@ -1353,13 +1354,13 @@ fn render_player_card(
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format_duration_ms(shown_pos_ms))
-                        .font(FontId::monospace(11.5))
+                        .font(super::controls::font_mono_bold(ui.ctx(), 11.5))
                         .color(palette.on_surface_variant),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format_duration_ms(dur_ms))
-                            .font(FontId::monospace(11.5))
+                            .font(super::controls::font_mono_bold(ui.ctx(), 11.5))
                             .color(palette.on_surface_variant),
                     );
                 });
@@ -1367,8 +1368,9 @@ fn render_player_card(
 
             ui.add_space(if compact { 2.0 } else { 6.0 });
 
-            // 3. Controls row: Left [Like, Shuffle] | Center [Prev | Play/Pause | Next] | Right [Volume]
+            // 3. Controls row: Left [Like, Shuffle] | Center [Prev | Play/Pause | Next] | Right [Volume, Queue, Focus]
             let avail_w = ui.available_width();
+            let inline_vol = !compact && avail_w >= 400.0;
             let side_btn_dim = if compact { 32.0 } else { 36.0 };
             let transport_h = if compact { 38.0 } else { 48.0 };
             ui.horizontal(|ui| {
@@ -1480,12 +1482,12 @@ fn render_player_card(
                         out.player_actions.toggle_queue_drawer = true;
                     }
 
-                    if !compact && avail_w >= 460.0 {
+                    if inline_vol {
                         if let Some(next_vol) = m3e_pill_volume_slider(
                             ui,
                             input.audio.volume,
                             palette,
-                            (avail_w - 410.0).clamp(44.0, 84.0),
+                            (avail_w - 350.0).clamp(44.0, 84.0),
                             Some(&mut *input.volume_wheel),
                         ) {
                             out.player_actions.set_volume = Some(next_vol);
@@ -1493,6 +1495,22 @@ fn render_player_card(
                     }
                 });
             });
+
+            if !inline_vol {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    let vol_bar_w = (avail_w - 84.0).clamp(44.0, 120.0);
+                    if let Some(next_vol) = m3e_pill_volume_slider(
+                        ui,
+                        input.audio.volume,
+                        palette,
+                        vol_bar_w,
+                        Some(&mut *input.volume_wheel),
+                    ) {
+                        out.player_actions.set_volume = Some(next_vol);
+                    }
+                });
+            }
         },
     );
 }
@@ -1758,7 +1776,7 @@ fn render_up_next_list(
         ui.spacing_mut().item_spacing.y = 6.0;
         for (idx, track) in input.audio.queue.iter().enumerate() {
             let is_active = input.audio.queue_index == Some(idx);
-            let row_w = ui.available_width().max(40.0);
+            let row_w = (ui.available_width() - super::focus::QUEUE_SCROLLBAR_GUTTER_PX).max(40.0);
             let row_h = 54.0;
             let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
 
@@ -1851,7 +1869,7 @@ fn render_liked_list(
         let liked_slice: Vec<Track> = input.liked_tracks.iter().take(120).cloned().collect();
         for (idx, track) in liked_slice.iter().enumerate() {
             let is_active = input.audio.active_track.as_ref().is_some_and(|t| t.id == track.id);
-            let row_w = ui.available_width().max(40.0);
+            let row_w = (ui.available_width() - super::focus::QUEUE_SCROLLBAR_GUTTER_PX).max(40.0);
             let (row_rect, row_resp) =
                 ui.allocate_exact_size(vec2(row_w, 54.0), Sense::click());
             let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -1964,13 +1982,14 @@ fn paint_queue_track_row(
     let text_left = thumb_rect.right() + 12.0;
     let text_right = (dur_x - 10.0).max(text_left + 16.0);
     let text_rect = Rect::from_min_max(
-        pos2(text_left, row_rect.top() + 8.0),
-        pos2(text_right, row_rect.bottom() - 8.0),
+        pos2(text_left, row_rect.top() + 5.0),
+        pos2(text_right, row_rect.bottom() - 5.0),
     );
     ui.scope_builder(
         UiBuilder::new().id_salt(id_salt).max_rect(text_rect),
         |ui| {
             ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
+            ui.spacing_mut().item_spacing.y = 1.0;
             ui.add(
                 egui::Label::new(
                     RichText::new(&track.title)
@@ -2720,5 +2739,151 @@ mod tests {
         assert!(!last_motion);
         assert!(!last_repaint);
         assert_eq!(bento.hero_target_kind, Some(M3eShapeKind::Squircle));
+    }
+
+    #[test]
+    fn vibe_player_card_always_registers_volume_wheel_at_default_and_compact_widths() {
+        use std::collections::VecDeque;
+        use crate::ui::volume_wheel::{DEFAULT_STEP, per_px};
+
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let audio = sample_audio(false, false);
+        let dsp = AudioDspConfig::default();
+        let liked_ids = HashSet::new();
+        let home_feed = HomeFeedState::default();
+        let downloads = DownloadsUiState::default();
+
+        fn find_pct_pos(shapes: &[egui::epaint::ClippedShape]) -> Option<Pos2> {
+            fn walk(shape: &egui::Shape) -> Option<Pos2> {
+                match shape {
+                    egui::Shape::Text(ts) if ts.galley.job.text == "75%" => {
+                        Some(ts.pos + ts.galley.size() * 0.5)
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(walk),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape))
+        }
+
+        // Case 1: default desktop width (1200x760, row_span 4).
+        // Case 2: narrow/compact player card (720x520, row_span 3).
+        for (size, row_span) in [(vec2(1200.0, 760.0), 4_u8), (vec2(720.0, 520.0), 3_u8)] {
+            let mut cfg = M3eConfig::default();
+            if row_span == 3 {
+                if let Some(p) = cfg
+                    .bento_widgets
+                    .iter_mut()
+                    .find(|w| w.id == WIDGET_PLAYER_CONTROLS)
+                {
+                    p.h = 3;
+                }
+            }
+            let mut bento = BentoState::default();
+            let mut seek_wheel = SeekWheel::default();
+            let mut volume_wheel = VolumeWheel::default();
+            let ctx = egui::Context::default();
+            configure_vietnamese_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(0.016),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = render_bento_canvas(
+                            ui,
+                            &mut cfg,
+                            &mut bento,
+                            BentoRenderInput {
+                                audio: &audio,
+                                dsp: &dsp,
+                                liked_ids: &liked_ids,
+                                liked_tracks: &[],
+                                history: &[],
+                                home_feed: &home_feed,
+                                downloads: &downloads,
+                                artwork: &mut artwork,
+                                seek_wheel: &mut seek_wheel,
+                                volume_wheel: &mut volume_wheel,
+                                wheel_target_ms: None,
+                                queue_drawer_open: false,
+                                palette: &palette,
+                                lang: AppLanguage::Vi,
+                                is_dark: true,
+                                arrive_active: false,
+                            },
+                        );
+                    });
+                },
+            );
+            let vol_pos = find_pct_pos(&out.shapes)
+                .unwrap_or_else(|| panic!("volume readout missing for {size:?} row_span={row_span}"));
+
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(0.032),
+                    events: vec![egui::Event::PointerMoved(vol_pos)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = render_bento_canvas(
+                            ui,
+                            &mut cfg,
+                            &mut bento,
+                            BentoRenderInput {
+                                audio: &audio,
+                                dsp: &dsp,
+                                liked_ids: &liked_ids,
+                                liked_tracks: &[],
+                                history: &[],
+                                home_feed: &home_feed,
+                                downloads: &downloads,
+                                artwork: &mut artwork,
+                                seek_wheel: &mut seek_wheel,
+                                volume_wheel: &mut volume_wheel,
+                                wheel_target_ms: None,
+                                queue_drawer_open: false,
+                                palette: &palette,
+                                lang: AppLanguage::Vi,
+                                is_dark: true,
+                                arrive_active: false,
+                            },
+                        );
+                    });
+                },
+            );
+
+            let mut events = vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, 1.0),
+                modifiers: egui::Modifiers::NONE,
+            }];
+            let mut phases = VecDeque::from([egui::TouchPhase::Move]);
+            let (delta, consumed) = volume_wheel.take(
+                &mut events,
+                &mut phases,
+                1.0,
+                Some(vol_pos),
+                &[],
+                per_px(DEFAULT_STEP),
+            );
+            assert!(
+                consumed && (delta - 0.05).abs() < 1e-4,
+                "VolumeWheel must register in player card at {size:?} row_span={row_span} (consumed={consumed}, delta={delta})"
+            );
+        }
     }
 }

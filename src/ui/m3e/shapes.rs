@@ -27,6 +27,382 @@ const DENSE_SAMPLES: usize = 1024;
 const SHAPE_COUNT: usize = 22;
 const FEATHER_PX: f32 = 1.25;
 
+/// Corner rounding parameters for `RoundedPolygon` (Material 3 / AndroidX `graphics-shapes`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CornerRounding {
+    pub radius: f32,
+    pub smoothing: f32,
+}
+
+impl CornerRounding {
+    pub const UNROUNDED: Self = Self {
+        radius: 0.0,
+        smoothing: 0.0,
+    };
+
+    #[inline]
+    pub const fn new(radius: f32, smoothing: f32) -> Self {
+        Self { radius, smoothing }
+    }
+}
+
+/// 2D cubic Bézier curve segment (`p0` -> `p3` with control handles `p1`, `p2`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CubicBezier {
+    pub p0: [f32; 2],
+    pub p1: [f32; 2],
+    pub p2: [f32; 2],
+    pub p3: [f32; 2],
+}
+
+impl CubicBezier {
+    #[inline]
+    pub fn line(p0: [f32; 2], p1: [f32; 2]) -> Self {
+        Self {
+            p0,
+            p1: [p0[0] + (p1[0] - p0[0]) / 3.0, p0[1] + (p1[1] - p0[1]) / 3.0],
+            p2: [p0[0] + (p1[0] - p0[0]) * (2.0 / 3.0), p0[1] + (p1[1] - p0[1]) * (2.0 / 3.0)],
+            p3: p1,
+        }
+    }
+
+    /// Evaluates the cubic Bézier curve at parameter `t` in `0.0..=1.0`.
+    #[inline]
+    pub fn eval(&self, t: f32) -> [f32; 2] {
+        let u = 1.0 - t;
+        let u2 = u * u;
+        let t2 = t * t;
+        let b0 = u2 * u;
+        let b1 = 3.0 * u2 * t;
+        let b2 = 3.0 * u * t2;
+        let b3 = t2 * t;
+        [
+            b0 * self.p0[0] + b1 * self.p1[0] + b2 * self.p2[0] + b3 * self.p3[0],
+            b0 * self.p0[1] + b1 * self.p1[1] + b2 * self.p2[1] + b3 * self.p3[1],
+        ]
+    }
+}
+
+/// Smooth closed polygon defined by vertices and per-corner circular-arc + flank rounding.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoundedPolygon {
+    pub vertices: Vec<[f32; 2]>,
+    pub rounding: Vec<CornerRounding>,
+}
+
+impl RoundedPolygon {
+    /// Builds a `RoundedPolygon` from ordered vertices and per-vertex `CornerRounding` entries.
+    pub fn from_vertices(vertices: &[[f32; 2]], rounding: &[CornerRounding]) -> Self {
+        let mut r = Vec::with_capacity(vertices.len());
+        for i in 0..vertices.len() {
+            r.push(rounding.get(i).copied().unwrap_or(CornerRounding::UNROUNDED));
+        }
+        Self {
+            vertices: vertices.to_vec(),
+            rounding: r,
+        }
+    }
+
+    /// Builds a regular `num_vertices`-gon centered at `(0, 0)` starting at `start_angle`.
+    pub fn regular(
+        num_vertices: usize,
+        radius: f32,
+        rounding: CornerRounding,
+        start_angle: f32,
+    ) -> Self {
+        let n = num_vertices.max(3);
+        let step = TAU / n as f32;
+        let mut vertices = Vec::with_capacity(n);
+        for k in 0..n {
+            let a = start_angle + k as f32 * step;
+            vertices.push([radius * a.cos(), radius * a.sin()]);
+        }
+        Self::from_vertices(&vertices, &vec![rounding; n])
+    }
+
+    /// Builds a symmetric star polygon with `num_vertices` outer tips starting at 12 o'clock (`-PI/2`).
+    pub fn star(
+        num_vertices: usize,
+        outer_r: f32,
+        inner_r: f32,
+        outer_rounding: CornerRounding,
+        inner_rounding: CornerRounding,
+    ) -> Self {
+        let n = num_vertices.max(3);
+        let step = TAU / n as f32;
+        let mut vertices = Vec::with_capacity(n * 2);
+        let mut rounding = Vec::with_capacity(n * 2);
+        for k in 0..n {
+            let a_out = -FRAC_PI_2 + k as f32 * step;
+            vertices.push([outer_r * a_out.cos(), outer_r * a_out.sin()]);
+            rounding.push(outer_rounding);
+
+            let a_in = -FRAC_PI_2 + (k as f32 + 0.5) * step;
+            vertices.push([inner_r * a_in.cos(), inner_r * a_in.sin()]);
+            rounding.push(inner_rounding);
+        }
+        Self { vertices, rounding }
+    }
+
+    /// Converts the polygon into a closed, `C^0`-continuous sequence of circular-arc and flank `CubicBezier`s.
+    pub fn to_cubics(&self) -> Vec<CubicBezier> {
+        let n = self.vertices.len();
+        if n < 3 {
+            return Vec::new();
+        }
+
+        let sub = |a: [f32; 2], b: [f32; 2]| [a[0] - b[0], a[1] - b[1]];
+        let add = |a: [f32; 2], b: [f32; 2]| [a[0] + b[0], a[1] + b[1]];
+        let mul = |a: [f32; 2], s: f32| [a[0] * s, a[1] * s];
+        let lerp = |a: [f32; 2], b: [f32; 2], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+        let norm = |v: [f32; 2]| -> ([f32; 2], f32) {
+            let l = v[0].hypot(v[1]);
+            if l > 1e-6 { ([v[0] / l, v[1] / l], l) } else { ([0.0, 0.0], 0.0) }
+        };
+
+        let mut d1 = vec![[0.0_f32; 2]; n];
+        let mut d2 = vec![[0.0_f32; 2]; n];
+        let mut edge_len = vec![0.0_f32; n];
+        let mut alpha = vec![0.0_f32; n];
+        let mut req_cut = vec![0.0_f32; n];
+
+        for i in 0..n {
+            let p = self.vertices[i];
+            let p_prev = self.vertices[(i + n - 1) % n];
+            let p_next = self.vertices[(i + 1) % n];
+            let (u1, _) = norm(sub(p_prev, p));
+            let (u2, l2) = norm(sub(p_next, p));
+            d1[i] = u1;
+            d2[i] = u2;
+            edge_len[i] = l2;
+
+            let dot = (u1[0] * u2[0] + u1[1] * u2[1]).clamp(-0.9999, 0.9999);
+            let half_a = dot.acos() * 0.5;
+            alpha[i] = half_a;
+
+            let round = self.rounding.get(i).copied().unwrap_or(CornerRounding::UNROUNDED);
+            let r = round.radius.max(0.0);
+            let s = round.smoothing.clamp(0.0, 1.0);
+            if r > 1e-5 && half_a.sin() > 1e-4 && half_a.cos() > 1e-4 {
+                req_cut[i] = (r / half_a.tan()) * (1.0 + s);
+            }
+        }
+
+        // Clamp corner cuts per edge so adjacent corners never overlap.
+        let mut allowed_cut = req_cut.clone();
+        for e in 0..n {
+            let j = (e + 1) % n;
+            let sum = req_cut[e] + req_cut[j];
+            let budget = edge_len[e] * 0.999;
+            if sum > budget && sum > 1e-6 {
+                let scale = budget / sum;
+                allowed_cut[e] = allowed_cut[e].min(req_cut[e] * scale);
+                allowed_cut[j] = allowed_cut[j].min(req_cut[j] * scale);
+            }
+        }
+
+        let mut corner_start = vec![[0.0_f32; 2]; n];
+        let mut corner_end = vec![[0.0_f32; 2]; n];
+        let mut corner_cubics: Vec<Vec<CubicBezier>> = vec![Vec::new(); n];
+
+        for i in 0..n {
+            let p = self.vertices[i];
+            let cut_total = allowed_cut[i];
+            if cut_total <= 1e-5 {
+                corner_start[i] = p;
+                corner_end[i] = p;
+                continue;
+            }
+            let s = self
+                .rounding
+                .get(i)
+                .copied()
+                .unwrap_or(CornerRounding::UNROUNDED)
+                .smoothing
+                .clamp(0.0, 1.0);
+            let start_pt = add(p, mul(d1[i], cut_total));
+            let end_pt = add(p, mul(d2[i], cut_total));
+            corner_start[i] = start_pt;
+            corner_end[i] = end_pt;
+
+            let cut_round = cut_total / (1.0 + s);
+            let a = alpha[i];
+            let radius_eff = cut_round * a.tan();
+            let t1 = add(p, mul(d1[i], cut_round));
+            let t2 = add(p, mul(d2[i], cut_round));
+            let (bisector, b_len) = norm(add(d1[i], d2[i]));
+            if b_len <= 1e-5 || radius_eff <= 1e-5 {
+                corner_cubics[i].push(CubicBezier::line(start_pt, end_pt));
+                continue;
+            }
+            let center = add(p, mul(bisector, radius_eff / a.sin()));
+            let u1 = sub(t1, center);
+            let u2 = sub(t2, center);
+            let cross = u1[0] * u2[1] - u1[1] * u2[0];
+            let dot_u = u1[0] * u2[0] + u1[1] * u2[1];
+            let signed_theta = cross.atan2(dot_u);
+            if signed_theta.abs() <= 1e-5 {
+                corner_cubics[i].push(CubicBezier::line(start_pt, end_pt));
+                continue;
+            }
+
+            if s <= 1e-4 {
+                let kappa = (4.0 / 3.0) * (signed_theta.abs() * 0.25).tan();
+                let handle = radius_eff * kappa;
+                corner_cubics[i].push(CubicBezier {
+                    p0: t1,
+                    p1: sub(t1, mul(d1[i], handle)),
+                    p2: sub(t2, mul(d2[i], handle)),
+                    p3: t2,
+                });
+            } else {
+                let sign = signed_theta.signum();
+                let delta = signed_theta * (s * 0.25);
+                let rot_vec = |v: [f32; 2], ang: f32| {
+                    let (sa, ca) = ang.sin_cos();
+                    [v[0] * ca - v[1] * sa, v[0] * sa + v[1] * ca]
+                };
+                let a1 = add(center, rot_vec(u1, delta));
+                let a2 = add(center, rot_vec(u2, -delta));
+                let r1 = mul(sub(a1, center), 1.0 / radius_eff);
+                let r2 = mul(sub(a2, center), 1.0 / radius_eff);
+                let tan_a1 = [-r1[1] * sign, r1[0] * sign];
+                let tan_a2 = [-r2[1] * sign, r2[0] * sign];
+
+                let intersect_lines = |p_a: [f32; 2], dir_a: [f32; 2], p_b: [f32; 2], dir_b: [f32; 2]| {
+                    let det = dir_a[0] * dir_b[1] - dir_a[1] * dir_b[0];
+                    if det.abs() <= 1e-6 {
+                        lerp(p_a, p_b, 0.5)
+                    } else {
+                        let dp = sub(p_b, p_a);
+                        let t = (dp[0] * dir_b[1] - dp[1] * dir_b[0]) / det;
+                        add(p_a, mul(dir_a, t))
+                    }
+                };
+
+                let q1 = intersect_lines(start_pt, mul(d1[i], -1.0), a1, mul(tan_a1, -1.0));
+                corner_cubics[i].push(CubicBezier {
+                    p0: start_pt,
+                    p1: lerp(start_pt, q1, 0.60),
+                    p2: lerp(a1, q1, 0.60),
+                    p3: a1,
+                });
+
+                let theta_arc = signed_theta - 2.0 * delta;
+                let kappa_arc = (4.0 / 3.0) * (theta_arc.abs() * 0.25).tan();
+                let handle_arc = radius_eff * kappa_arc;
+                corner_cubics[i].push(CubicBezier {
+                    p0: a1,
+                    p1: add(a1, mul(tan_a1, handle_arc)),
+                    p2: sub(a2, mul(tan_a2, handle_arc)),
+                    p3: a2,
+                });
+
+                let q2 = intersect_lines(a2, tan_a2, end_pt, mul(d2[i], -1.0));
+                corner_cubics[i].push(CubicBezier {
+                    p0: a2,
+                    p1: lerp(a2, q2, 0.60),
+                    p2: lerp(end_pt, q2, 0.60),
+                    p3: end_pt,
+                });
+            }
+        }
+
+        let mut out = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            out.extend_from_slice(&corner_cubics[i]);
+            let next_start = corner_start[(i + 1) % n];
+            let curr_end = corner_end[i];
+            if (next_start[0] - curr_end[0]).hypot(next_start[1] - curr_end[1]) > 1e-5 {
+                out.push(CubicBezier::line(curr_end, next_start));
+            }
+        }
+
+        // Enforce exact C^0 closure between consecutive cubics.
+        let count = out.len();
+        if count > 1 {
+            for i in 0..count {
+                let next_p0 = out[(i + 1) % count].p0;
+                if (out[i].p3[0] - next_p0[0]).hypot(out[i].p3[1] - next_p0[1]) <= 1e-4 {
+                    out[i].p3 = next_p0;
+                }
+            }
+        }
+        out
+    }
+
+    /// Samples each cubic Bézier segment uniformly in parameter `t` and aligns vertex 0 to 12 o'clock.
+    pub fn sample_dense(&self, samples_per_cubic: usize) -> Vec<[f32; 2]> {
+        let cubics = self.to_cubics();
+        if cubics.is_empty() {
+            return Vec::new();
+        }
+        let steps = samples_per_cubic.max(4);
+        let mut pts = Vec::with_capacity(cubics.len() * steps);
+        for c in &cubics {
+            for k in 0..steps {
+                pts.push(c.eval(k as f32 / steps as f32));
+            }
+        }
+        reindex_to_top(&mut pts);
+        pts
+    }
+}
+
+/// Ensures clockwise screen-space winding and aligns `pts[0]` onto the 12 o'clock `-Y` axis.
+fn reindex_to_top(pts: &mut Vec<[f32; 2]>) {
+    let n = pts.len();
+    if n < 3 {
+        return;
+    }
+    let mut area = 0.0_f32;
+    for i in 0..n {
+        let [x0, y0] = pts[i];
+        let [x1, y1] = pts[(i + 1) % n];
+        area += x0 * y1 - x1 * y0;
+    }
+    if area < 0.0 {
+        pts.reverse();
+    }
+
+    let mut best_crossing: Option<(usize, f32, f32)> = None;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        if (a[0] <= 0.0 && b[0] >= 0.0) || (a[0] >= 0.0 && b[0] <= 0.0) {
+            let dx = b[0] - a[0];
+            let t = if dx.abs() > 1e-6 {
+                (-a[0] / dx).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let y_cross = a[1] + (b[1] - a[1]) * t;
+            if y_cross < 0.0 {
+                let replace = match best_crossing {
+                    None => true,
+                    Some((_, _, best_y)) => y_cross < best_y,
+                };
+                if replace {
+                    best_crossing = Some((i, t, y_cross));
+                }
+            }
+        }
+    }
+
+    if let Some((i, t, y_cross)) = best_crossing {
+        if t <= 1e-4 {
+            pts.rotate_left(i);
+            pts[0][0] = 0.0;
+        } else if t >= 1.0 - 1e-4 {
+            pts.rotate_left((i + 1) % n);
+            pts[0][0] = 0.0;
+        } else {
+            pts.rotate_left((i + 1) % n);
+            pts.insert(0, [0.0, y_cross]);
+        }
+    }
+}
+
 /// Curated set of 22 smooth Android 16 Material 3 Expressive shapes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(usize)]
@@ -641,6 +1017,33 @@ pub fn paint_m3e_backdrop(
     let clipped = painter.with_clip_rect(viewport_rect);
     clipped.rect_filled(viewport_rect, egui::CornerRadius::ZERO, palette.bg_base);
 
+    if preset != M3eBackdropPreset::Clean {
+        // Subtle static organic bottom-right RoundedPolygon morph silhouette outside Center Quiet Zone.
+        let min_dim = viewport_rect.width().min(viewport_rect.height());
+        let morph_r = (min_dim * 0.42).clamp(110.0, 400.0);
+        let morph_center = pos2(
+            viewport_rect.right() - morph_r * 0.28,
+            viewport_rect.bottom() - morph_r * 0.20,
+        );
+        let morph_poly = rotate_polygon(
+            &morph_shapes(
+                M3eShapeKind::Puffy.polygon(),
+                M3eShapeKind::Cookie9.polygon(),
+                0.38,
+            ),
+            -0.28,
+        );
+        let morph_rect = Rect::from_center_size(morph_center, Vec2::splat(morph_r * 2.0));
+        paint_morphed_artwork(
+            &clipped,
+            morph_rect,
+            &morph_poly,
+            None,
+            unorm_tint(palette.bg_lobe, 0.26),
+            Color32::WHITE,
+        );
+    }
+
     let instances = generate_backdrop_composition(viewport_rect, preset, seed);
     for inst in instances {
         let poly = rotate_polygon(inst.kind.polygon(), inst.rotation_rad);
@@ -869,87 +1272,189 @@ fn cached_polygons() -> &'static [ShapePolygon; SHAPE_COUNT] {
 fn build_shape_polygon(kind: M3eShapeKind) -> ShapePolygon {
     match kind {
         M3eShapeKind::Circle => resample_uniform(&sample_polar(|_| 1.0)),
-        M3eShapeKind::Squircle => resample_uniform(&sample_polar(|phi| {
-            let (s, c) = phi.sin_cos();
-            let denom = (s.abs().powi(4) + c.abs().powi(4)).powf(0.25);
-            1.0 / denom.max(1e-4)
-        })),
-        M3eShapeKind::Cookie4 => resample_uniform(&sample_polar(|phi| {
-            0.87 + 0.125 * (4.0 * phi).cos() + 0.015 * (8.0 * phi).cos()
-        })),
-        M3eShapeKind::Cookie7 => resample_uniform(&sample_polar(|phi| {
-            0.90 + 0.095 * (7.0 * phi).cos() + 0.010 * (14.0 * phi).cos()
-        })),
-        M3eShapeKind::Cookie9 => resample_uniform(&sample_polar(|phi| {
-            0.91 + 0.085 * (9.0 * phi).cos() + 0.008 * (18.0 * phi).cos()
-        })),
-        M3eShapeKind::Cookie12 => resample_uniform(&sample_polar(|phi| {
-            0.925 + 0.070 * (12.0 * phi).cos() + 0.006 * (24.0 * phi).cos()
-        })),
-        M3eShapeKind::Clover4 => resample_uniform(&sample_polar(|phi| {
-            0.78 - 0.20 * (4.0 * phi).cos() + 0.03 * (8.0 * phi).cos()
-        })),
-        M3eShapeKind::Clover8 => resample_uniform(&sample_polar(|phi| {
-            0.82 + 0.165 * (8.0 * phi).cos() - 0.025 * (16.0 * phi).cos()
-        })),
-        M3eShapeKind::SoftBurst => resample_uniform(&sample_polar(|phi| {
-            0.84 + 0.145 * (10.0 * phi).cos() + 0.025 * (20.0 * phi).cos()
-        })),
-        M3eShapeKind::Sunny => resample_uniform(&sample_polar(|phi| {
-            0.83 + 0.155 * (8.0 * phi).cos() + 0.032 * (16.0 * phi).cos()
-        })),
-        M3eShapeKind::Pentagon => resample_uniform(&sample_rounded_ngon(5, 0.28)),
-        M3eShapeKind::Hexagon => resample_uniform(&sample_rounded_ngon(6, 0.25)),
-        M3eShapeKind::Pill => resample_uniform(&sample_pill(1.0, 0.58)),
+        M3eShapeKind::Squircle => resample_uniform(
+            &RoundedPolygon::regular(
+                4,
+                1.0,
+                CornerRounding::new(0.46, 0.70),
+                -FRAC_PI_2 + std::f32::consts::FRAC_PI_4,
+            )
+            .sample_dense(20),
+        ),
+        M3eShapeKind::Cookie4 => resample_uniform(
+            &RoundedPolygon::star(
+                4,
+                1.0,
+                0.74,
+                CornerRounding::new(0.28, 0.60),
+                CornerRounding::new(0.22, 0.55),
+            )
+            .sample_dense(20),
+        ),
+        M3eShapeKind::Cookie7 => resample_uniform(
+            &RoundedPolygon::star(
+                7,
+                1.0,
+                0.80,
+                CornerRounding::new(0.20, 0.55),
+                CornerRounding::new(0.16, 0.50),
+            )
+            .sample_dense(18),
+        ),
+        M3eShapeKind::Cookie9 => resample_uniform(
+            &RoundedPolygon::star(
+                9,
+                1.0,
+                0.82,
+                CornerRounding::new(0.17, 0.55),
+                CornerRounding::new(0.14, 0.50),
+            )
+            .sample_dense(18),
+        ),
+        M3eShapeKind::Cookie12 => resample_uniform(
+            &RoundedPolygon::star(
+                12,
+                1.0,
+                0.85,
+                CornerRounding::new(0.13, 0.55),
+                CornerRounding::new(0.11, 0.50),
+            )
+            .sample_dense(16),
+        ),
+        M3eShapeKind::Clover4 => resample_uniform(
+            &RoundedPolygon::star(
+                4,
+                1.0,
+                0.52,
+                CornerRounding::new(0.34, 0.45),
+                CornerRounding::new(0.12, 0.40),
+            )
+            .sample_dense(20),
+        ),
+        M3eShapeKind::Clover8 => resample_uniform(
+            &RoundedPolygon::star(
+                8,
+                1.0,
+                0.64,
+                CornerRounding::new(0.22, 0.50),
+                CornerRounding::new(0.10, 0.40),
+            )
+            .sample_dense(18),
+        ),
+        M3eShapeKind::SoftBurst => resample_uniform(
+            &RoundedPolygon::star(
+                10,
+                1.0,
+                0.71,
+                CornerRounding::new(0.14, 0.45),
+                CornerRounding::new(0.10, 0.40),
+            )
+            .sample_dense(16),
+        ),
+        M3eShapeKind::Sunny => resample_uniform(
+            &RoundedPolygon::star(
+                8,
+                1.0,
+                0.70,
+                CornerRounding::new(0.14, 0.35),
+                CornerRounding::new(0.12, 0.35),
+            )
+            .sample_dense(18),
+        ),
+        M3eShapeKind::Pentagon => resample_uniform(
+            &RoundedPolygon::regular(5, 1.0, CornerRounding::new(0.32, 0.45), -FRAC_PI_2)
+                .sample_dense(20),
+        ),
+        M3eShapeKind::Hexagon => resample_uniform(
+            &RoundedPolygon::regular(6, 1.0, CornerRounding::new(0.28, 0.45), -FRAC_PI_2)
+                .sample_dense(20),
+        ),
+        M3eShapeKind::Pill => resample_uniform(
+            &RoundedPolygon::from_vertices(
+                &[[-1.0, -0.58], [1.0, -0.58], [1.0, 0.58], [-1.0, 0.58]],
+                &[CornerRounding::new(0.58, 0.0); 4],
+            )
+            .sample_dense(24),
+        ),
         M3eShapeKind::Oval => resample_uniform(&sample_oval(1.0, 0.72)),
-        M3eShapeKind::Arch => resample_uniform(&sample_arch()),
-        M3eShapeKind::Flower => resample_uniform(&sample_polar(|phi| {
-            0.80 + 0.19 * (6.0 * phi).cos() - 0.02 * (12.0 * phi).cos()
-        })),
+        M3eShapeKind::Arch => resample_uniform(
+            &RoundedPolygon::from_vertices(
+                &[[-0.82, -0.96], [0.82, -0.96], [0.82, 0.80], [-0.82, 0.80]],
+                &[
+                    CornerRounding::new(0.82, 0.0),
+                    CornerRounding::new(0.82, 0.0),
+                    CornerRounding::new(0.24, 0.35),
+                    CornerRounding::new(0.24, 0.35),
+                ],
+            )
+            .sample_dense(24),
+        ),
+        M3eShapeKind::Flower => resample_uniform(
+            &RoundedPolygon::star(
+                6,
+                1.0,
+                0.60,
+                CornerRounding::new(0.30, 0.50),
+                CornerRounding::new(0.10, 0.35),
+            )
+            .sample_dense(20),
+        ),
         M3eShapeKind::ClamShell => resample_uniform(&sample_polar(|phi| {
             0.80 - 0.14 * (2.0 * phi).cos() + 0.06 * (4.0 * phi).cos() + 0.03 * (6.0 * phi).cos()
         })),
-        M3eShapeKind::Slanted => resample_uniform(&sample_slanted_rect()),
-        M3eShapeKind::Gem => resample_uniform(&scale_xy(&sample_rounded_ngon(6, 0.14), 0.86, 1.0)),
-        M3eShapeKind::Diamond => {
-            resample_uniform(&scale_xy(&sample_rounded_ngon(4, 0.18), 0.82, 1.0))
-        }
-        M3eShapeKind::Puffy => resample_uniform(&sample_polar(|phi| {
-            0.84 - 0.13 * (4.0 * phi).cos() + 0.035 * (2.0 * phi).cos()
-        })),
-        M3eShapeKind::VerySunny => resample_uniform(&sample_polar(|phi| {
-            0.82 + 0.165 * (12.0 * phi).cos() + 0.035 * (24.0 * phi).cos()
-        })),
+        M3eShapeKind::Slanted => resample_uniform(
+            &RoundedPolygon::from_vertices(
+                &[[-0.74, -0.78], [1.02, -0.78], [0.74, 0.78], [-1.02, 0.78]],
+                &[CornerRounding::new(0.24, 0.50); 4],
+            )
+            .sample_dense(20),
+        ),
+        M3eShapeKind::Gem => resample_uniform(
+            &RoundedPolygon::from_vertices(
+                &scale_xy(
+                    &RoundedPolygon::regular(6, 1.0, CornerRounding::UNROUNDED, -FRAC_PI_2)
+                        .vertices,
+                    0.86,
+                    1.0,
+                ),
+                &[CornerRounding::new(0.18, 0.45); 6],
+            )
+            .sample_dense(20),
+        ),
+        M3eShapeKind::Diamond => resample_uniform(
+            &RoundedPolygon::from_vertices(
+                &[[0.0, -1.0], [0.82, 0.0], [0.0, 1.0], [-0.82, 0.0]],
+                &[CornerRounding::new(0.22, 0.50); 4],
+            )
+            .sample_dense(20),
+        ),
+        M3eShapeKind::Puffy => resample_uniform(&scale_xy(
+            &RoundedPolygon::star(
+                4,
+                1.0,
+                0.68,
+                CornerRounding::new(0.34, 0.65),
+                CornerRounding::new(0.20, 0.60),
+            )
+            .sample_dense(20),
+            1.0,
+            0.88,
+        )),
+        M3eShapeKind::VerySunny => resample_uniform(
+            &RoundedPolygon::star(
+                12,
+                1.0,
+                0.70,
+                CornerRounding::new(0.10, 0.35),
+                CornerRounding::new(0.09, 0.35),
+            )
+            .sample_dense(16),
+        ),
     }
 }
 
 fn scale_xy(pts: &[[f32; 2]], sx: f32, sy: f32) -> Vec<[f32; 2]> {
     pts.iter().map(|&[x, y]| [x * sx, y * sy]).collect()
-}
-
-/// Samples a sheared rounded rectangle point-symmetric about `(0, 0)`, rotated to keep
-/// vertex 0 strictly on the 12 o'clock `-Y` axis.
-fn sample_slanted_rect() -> Vec<[f32; 2]> {
-    let base = sample_rounded_ngon(4, 0.22);
-    let mut sheared: Vec<[f32; 2]> = base
-        .iter()
-        .map(|&[x, y]| {
-            let rx = (x - y) * 0.707_106_77;
-            let ry = (x + y) * 0.707_106_77;
-            [rx * 1.05 - ry * 0.26, ry * 0.84]
-        })
-        .collect();
-    // Re-index to the exact ray intersection with the -Y axis (x ~ 0, y < 0).
-    let start_idx = sheared
-        .iter()
-        .enumerate()
-        .filter(|(_, [_, y])| *y < 0.0)
-        .min_by(|(_, [ax, _]), (_, [bx, _])| ax.abs().total_cmp(&bx.abs()))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    sheared.rotate_left(start_idx);
-    sheared[0][0] = 0.0;
-    sheared
 }
 
 /// Samples a smooth clockwise polar curve with `phi = 0` at 12 o'clock (`-PI / 2`).
@@ -976,113 +1481,6 @@ fn sample_oval(rx: f32, ry: f32) -> [[f32; 2]; DENSE_SAMPLES] {
         dst[1] = -ry * c;
     }
     raw
-}
-
-fn push_line(pts: &mut Vec<[f32; 2]>, p0: [f32; 2], p1: [f32; 2], segs: usize) {
-    for s in 0..segs {
-        let u = s as f32 / segs as f32;
-        pts.push([p0[0] + (p1[0] - p0[0]) * u, p0[1] + (p1[1] - p0[1]) * u]);
-    }
-}
-
-fn push_arc(
-    pts: &mut Vec<[f32; 2]>,
-    cx: f32,
-    cy: f32,
-    rad: f32,
-    a0: f32,
-    a1: f32,
-    segs: usize,
-) {
-    for s in 0..segs {
-        let a = a0 + (a1 - a0) * (s as f32 / segs as f32);
-        pts.push([cx + rad * a.cos(), cy + rad * a.sin()]);
-    }
-}
-
-/// Samples a `C^1` rounded regular `n`-gon (Minkowski sum of inner `n`-gon + fillet disk),
-/// starting at the exact 12 o'clock midpoint of the top corner arc.
-fn sample_rounded_ngon(sides: usize, fillet_r: f32) -> Vec<[f32; 2]> {
-    let inner_r = (1.0 - fillet_r).max(0.1);
-    let n = sides as f32;
-    let step = TAU / n;
-    let half_arc = PI / n;
-
-    let arc_segs = 64;
-    let edge_segs = 48;
-
-    let mut poly = Vec::with_capacity(sides * (arc_segs + edge_segs));
-    let corner_center = |k: usize| -> (f32, f32, f32) {
-        let theta = -FRAC_PI_2 + k as f32 * step;
-        (inner_r * theta.cos(), inner_r * theta.sin(), theta)
-    };
-
-    let (cx0, cy0, th0) = corner_center(0);
-    push_arc(&mut poly, cx0, cy0, fillet_r, th0, th0 + half_arc, arc_segs / 2);
-
-    for k in 0..sides {
-        let (cx_a, cy_a, th_a) = corner_center(k);
-        let (cx_b, cy_b, th_b) = corner_center((k + 1) % sides);
-        let end_a = [
-            cx_a + fillet_r * (th_a + half_arc).cos(),
-            cy_a + fillet_r * (th_a + half_arc).sin(),
-        ];
-        let start_b = [
-            cx_b + fillet_r * (th_b - half_arc).cos(),
-            cy_b + fillet_r * (th_b - half_arc).sin(),
-        ];
-        push_line(&mut poly, end_a, start_b, edge_segs);
-        if k + 1 < sides {
-            push_arc(
-                &mut poly,
-                cx_b,
-                cy_b,
-                fillet_r,
-                th_b - half_arc,
-                th_b + half_arc,
-                arc_segs,
-            );
-        } else {
-            push_arc(&mut poly, cx0, cy0, fillet_r, th0 - half_arc, th0, arc_segs / 2);
-        }
-    }
-
-    poly
-}
-
-/// Samples a horizontal stadium / capsule (`C^1` smooth) starting at `(0, -half_h)` (12 o'clock).
-fn sample_pill(half_w: f32, half_h: f32) -> Vec<[f32; 2]> {
-    let r = half_h.min(half_w);
-    let flat = (half_w - r).max(0.0);
-    let mut poly = Vec::with_capacity(640);
-
-    push_line(&mut poly, [0.0, -r], [flat, -r], 64);
-    push_arc(&mut poly, flat, 0.0, r, -FRAC_PI_2, FRAC_PI_2, 192);
-    push_line(&mut poly, [flat, r], [-flat, r], 128);
-    push_arc(&mut poly, -flat, 0.0, r, FRAC_PI_2, FRAC_PI_2 + PI, 192);
-    push_line(&mut poly, [-flat, -r], [0.0, -r], 64);
-
-    poly
-}
-
-/// Samples an Android 16 Arch (semicircular top dome + filleted base), starting at 12 o'clock.
-fn sample_arch() -> Vec<[f32; 2]> {
-    let w = 0.82_f32;
-    let y_dome = -0.14_f32;
-    let y_bot = 0.80_f32;
-    let r_b = 0.24_f32;
-    let mut poly = Vec::with_capacity(640);
-
-    // Start at top center (0, y_dome - w) = 12 o'clock, sweep clockwise.
-    push_arc(&mut poly, 0.0, y_dome, w, -FRAC_PI_2, 0.0, 128);
-    push_line(&mut poly, [w, y_dome], [w, y_bot - r_b], 64);
-    push_arc(&mut poly, w - r_b, y_bot - r_b, r_b, 0.0, FRAC_PI_2, 64);
-    push_line(&mut poly, [w - r_b, y_bot], [-(w - r_b), y_bot], 96);
-    push_arc(&mut poly, -(w - r_b), y_bot - r_b, r_b, FRAC_PI_2, PI, 64);
-    push_line(&mut poly, [-w, y_bot - r_b], [-w, y_dome], 64);
-    push_arc(&mut poly, 0.0, y_dome, w, PI, PI + FRAC_PI_2, 128);
-
-    poly
 }
 
 /// Normalizes a dense closed clockwise loop to unit max radius and resamples into
@@ -1467,5 +1865,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rounded_polygon_to_cubics_has_closed_c0_continuity_and_smooth_curvature() {
+        let poly = RoundedPolygon::star(
+            7,
+            1.0,
+            0.72,
+            CornerRounding::new(0.22, 0.55),
+            CornerRounding::new(0.16, 0.50),
+        );
+        let cubics = poly.to_cubics();
+        assert!(cubics.len() >= 14);
+        for i in 0..cubics.len() {
+            let curr = cubics[i];
+            let next = cubics[(i + 1) % cubics.len()];
+            for p in [curr.p0, curr.p1, curr.p2, curr.p3] {
+                assert!(p[0].is_finite() && p[1].is_finite());
+            }
+            let gap = (curr.p3[0] - next.p0[0]).hypot(curr.p3[1] - next.p0[1]);
+            assert!(
+                gap <= 1e-4,
+                "cubic {i} -> {} C^0 discontinuity gap={gap}",
+                (i + 1) % cubics.len()
+            );
+        }
+
+        // Verify CornerRounding yields smooth interior curvature (no sharp vertex at corner tip).
+        let sq = RoundedPolygon::regular(4, 1.0, CornerRounding::new(0.35, 0.65), -FRAC_PI_2);
+        let dense = sq.sample_dense(16);
+        let mut max_turn_cos = 1.0_f32;
+        for i in 0..dense.len() {
+            let a = dense[i];
+            let b = dense[(i + 1) % dense.len()];
+            let c = dense[(i + 2) % dense.len()];
+            let v0 = [b[0] - a[0], b[1] - a[1]];
+            let v1 = [c[0] - b[0], c[1] - b[1]];
+            let l0 = v0[0].hypot(v0[1]);
+            let l1 = v1[0].hypot(v1[1]);
+            if l0 > 1e-5 && l1 > 1e-5 {
+                let cos_t = (v0[0] * v1[0] + v0[1] * v1[1]) / (l0 * l1);
+                max_turn_cos = max_turn_cos.min(cos_t);
+            }
+        }
+        assert!(
+            max_turn_cos > 0.90,
+            "expected smooth CornerRounding curvature, min step cos={max_turn_cos:.4}"
+        );
     }
 }

@@ -15,9 +15,10 @@ use bong::config::{
     M3eBackdropPreset, M3eColorPreset, M3eColorScheme, M3eContrast, M3eFontPairing,
     M3eMotionPreset, M3eSeedSource, UiFamily, format_hex_rgb, parse_hex_rgb,
 };
+use egui::epaint::{Vertex, WHITE_UV};
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id, Layout, Margin, Order,
-    Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id, Layout, Margin, Mesh,
+    Order, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2,
 };
 
 use crate::ui::classic::preset::{AppearanceConfig, ThemeMode};
@@ -66,6 +67,9 @@ pub struct M3eSettingsDrawerState {
     preset_swatches: [[Color32; 2]; 11],
     hex_input: String,
     synced_hex: String,
+    picker_h: f32,
+    picker_s: f32,
+    picker_v: f32,
     light_mode_switch: ExpressiveSwitchState,
     recent_widget_switch: ExpressiveSwitchState,
     queue_widget_switch: ExpressiveSwitchState,
@@ -87,6 +91,9 @@ impl Default for M3eSettingsDrawerState {
             preset_swatches: [[Color32::TRANSPARENT; 2]; 11],
             hex_input: String::new(),
             synced_hex: String::new(),
+            picker_h: 258.0,
+            picker_s: 0.56,
+            picker_v: 0.93,
             light_mode_switch: ExpressiveSwitchState::default(),
             recent_widget_switch: ExpressiveSwitchState::default(),
             queue_widget_switch: ExpressiveSwitchState::default(),
@@ -141,13 +148,148 @@ impl M3eSettingsDrawerState {
         if self.synced_hex != config_hex {
             self.hex_input = config_hex.to_string();
             self.synced_hex = config_hex.to_string();
+            if let Some(rgb) = parse_hex_rgb(config_hex) {
+                self.sync_hsv_from_rgb(rgb);
+            }
         }
     }
 
     fn set_hex(&mut self, normalized_hex: &str) {
         self.hex_input = normalized_hex.to_string();
         self.synced_hex = normalized_hex.to_string();
+        if let Some(rgb) = parse_hex_rgb(normalized_hex) {
+            self.sync_hsv_from_rgb(rgb);
+        }
     }
+
+    fn sync_hsv_from_rgb(&mut self, rgb: [u8; 3]) {
+        let (h, s, v) = rgb_to_hsv(rgb);
+        if s > 0.001 {
+            self.picker_h = h;
+        }
+        self.picker_s = s;
+        self.picker_v = v;
+    }
+}
+
+fn rgb_to_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
+    let r = f32::from(rgb[0]) / 255.0;
+    let g = f32::from(rgb[1]) / 255.0;
+    let b = f32::from(rgb[2]) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let v = max;
+    let s = if max > 1e-6 { d / max } else { 0.0 };
+    let h = if d <= 1e-6 {
+        0.0
+    } else if (max - r).abs() <= 1e-6 {
+        60.0 * (((g - b) / d).rem_euclid(6.0))
+    } else if (max - g).abs() <= 1e-6 {
+        60.0 * (((b - r) / d) + 2.0)
+    } else {
+        60.0 * (((r - g) / d) + 4.0)
+    };
+    (h.rem_euclid(360.0), s.clamp(0.0, 1.0), v.clamp(0.0, 1.0))
+}
+
+fn hsv_to_rgb(h_deg: f32, s: f32, v: f32) -> [u8; 3] {
+    let h = h_deg.rem_euclid(360.0) / 60.0;
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = if h < 1.0 {
+        (c, x, 0.0)
+    } else if h < 2.0 {
+        (x, c, 0.0)
+    } else if h < 3.0 {
+        (0.0, c, x)
+    } else if h < 4.0 {
+        (0.0, x, c)
+    } else if h < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    [
+        ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn paint_sv_gradient_mesh(ui: &Ui, rect: Rect, hue_deg: f32) {
+    const COLS: usize = 8;
+    const ROWS: usize = 8;
+    let mut mesh = Mesh::default();
+    mesh.vertices.reserve((COLS + 1) * (ROWS + 1));
+    mesh.indices.reserve(COLS * ROWS * 6);
+    for iy in 0..=ROWS {
+        let vy = iy as f32 / ROWS as f32;
+        let v = 1.0 - vy;
+        let y = rect.top() + vy * rect.height();
+        for ix in 0..=COLS {
+            let s = ix as f32 / COLS as f32;
+            let x = rect.left() + s * rect.width();
+            let [r, g, b] = hsv_to_rgb(hue_deg, s, v);
+            mesh.vertices.push(Vertex {
+                pos: pos2(x, y),
+                uv: WHITE_UV,
+                color: Color32::from_rgb(r, g, b),
+            });
+        }
+    }
+    let stride = (COLS + 1) as u32;
+    for iy in 0..ROWS as u32 {
+        for ix in 0..COLS as u32 {
+            let i00 = iy * stride + ix;
+            let i10 = i00 + 1;
+            let i01 = i00 + stride;
+            let i11 = i01 + 1;
+            mesh.indices.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
+        }
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+}
+
+fn paint_hue_spectrum_bar(ui: &Ui, track_rect: Rect) {
+    const SEGS: usize = 12;
+    let r = track_rect.height() * 0.5;
+    let left_cap = pos2(track_rect.left() + r, track_rect.center().y);
+    let right_cap = pos2(track_rect.right() - r, track_rect.center().y);
+    let red = Color32::from_rgb(255, 0, 0);
+    ui.painter().circle_filled(left_cap, r, red);
+    ui.painter().circle_filled(right_cap, r, red);
+
+    let x0 = left_cap.x;
+    let span = (right_cap.x - left_cap.x).max(1.0);
+    let mut mesh = Mesh::default();
+    mesh.vertices.reserve((SEGS + 1) * 2);
+    mesh.indices.reserve(SEGS * 6);
+    for i in 0..=SEGS {
+        let t = i as f32 / SEGS as f32;
+        let x = x0 + t * span;
+        let [cr, cg, cb] = hsv_to_rgb(t * 360.0, 1.0, 1.0);
+        let col = Color32::from_rgb(cr, cg, cb);
+        mesh.vertices.push(Vertex {
+            pos: pos2(x, track_rect.top()),
+            uv: WHITE_UV,
+            color: col,
+        });
+        mesh.vertices.push(Vertex {
+            pos: pos2(x, track_rect.bottom()),
+            uv: WHITE_UV,
+            color: col,
+        });
+    }
+    for i in 0..SEGS as u32 {
+        let a = i * 2;
+        mesh.indices
+            .extend_from_slice(&[a, a + 2, a + 3, a, a + 3, a + 1]);
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
 }
 
 /// Read-only frame inputs supplied by `M3eShell` to the settings drawer.
@@ -907,26 +1049,104 @@ fn render_group_seed_and_wallpaper(
                 .or_else(|| parse_hex_rgb(&appearance.m3e.custom_seed_hex))
                 .unwrap_or(input.seed);
             let preview_col = Color32::from_rgb(preview_rgb[0], preview_rgb[1], preview_rgb[2]);
+            let (ok_l, ok_c, ok_h) =
+                crate::ui::artwork::rgb_to_oklch(preview_rgb[0], preview_rgb[1], preview_rgb[2]);
 
+            // 1) 2D Saturation × Value gradient canvas (opaque egui::Mesh, UNORM-safe).
+            let avail_w = ui.available_width().max(120.0);
+            let (sv_rect, sv_resp) =
+                ui.allocate_exact_size(vec2(avail_w, 112.0), Sense::click_and_drag());
+            let sv_resp = sv_resp.on_hover_cursor(CursorIcon::Crosshair);
+            paint_sv_gradient_mesh(ui, sv_rect, drawer_state.picker_h);
+            ui.painter().rect_stroke(
+                sv_rect,
+                CornerRadius::ZERO,
+                Stroke::new(1.0_f32, p.outline_variant),
+                egui::StrokeKind::Inside,
+            );
+            let sel_pos = pos2(
+                sv_rect.left() + drawer_state.picker_s.clamp(0.0, 1.0) * sv_rect.width(),
+                sv_rect.top() + (1.0 - drawer_state.picker_v.clamp(0.0, 1.0)) * sv_rect.height(),
+            );
+            ui.painter()
+                .circle_stroke(sel_pos, 7.5, Stroke::new(1.5_f32, Color32::BLACK));
+            ui.painter()
+                .circle_stroke(sel_pos, 6.0, Stroke::new(2.0_f32, Color32::WHITE));
+            if (sv_resp.clicked() || sv_resp.dragged())
+                && sv_rect.width() > 0.0
+                && sv_rect.height() > 0.0
+            {
+                if let Some(pos) = sv_resp.interact_pointer_pos() {
+                    let s = ((pos.x - sv_rect.left()) / sv_rect.width()).clamp(0.0, 1.0);
+                    let v = (1.0 - (pos.y - sv_rect.top()) / sv_rect.height()).clamp(0.0, 1.0);
+                    drawer_state.picker_s = s;
+                    drawer_state.picker_v = v;
+                    let rgb = hsv_to_rgb(drawer_state.picker_h, s, v);
+                    let norm = format_hex_rgb(rgb);
+                    if appearance.m3e.custom_seed_hex != norm {
+                        appearance.m3e.custom_seed_hex = norm.clone();
+                        out.config_changed = true;
+                    }
+                    drawer_state.hex_input = norm.clone();
+                    drawer_state.synced_hex = norm;
+                }
+            }
+
+            // 2) Horizontal Hue spectrum bar (12-segment opaque rainbow Mesh + pill end-caps).
+            let (hue_rect, hue_resp) =
+                ui.allocate_exact_size(vec2(avail_w, 16.0), Sense::click_and_drag());
+            let hue_resp = hue_resp.on_hover_cursor(CursorIcon::PointingHand);
+            paint_hue_spectrum_bar(ui, hue_rect);
+            let track_r = hue_rect.height() * 0.5;
+            let track_x0 = hue_rect.left() + track_r;
+            let track_w = (hue_rect.width() - track_r * 2.0).max(1.0);
+            let thumb_pos = pos2(
+                track_x0 + (drawer_state.picker_h.clamp(0.0, 360.0) / 360.0) * track_w,
+                hue_rect.center().y,
+            );
+            let [hr, hg, hb] = hsv_to_rgb(drawer_state.picker_h, 1.0, 1.0);
+            ui.painter()
+                .circle_filled(thumb_pos, 7.5, Color32::from_rgb(hr, hg, hb));
+            ui.painter()
+                .circle_stroke(thumb_pos, 8.5, Stroke::new(1.5_f32, Color32::BLACK));
+            ui.painter()
+                .circle_stroke(thumb_pos, 7.0, Stroke::new(2.0_f32, Color32::WHITE));
+            if (hue_resp.clicked() || hue_resp.dragged()) && track_w > 0.0 {
+                if let Some(pos) = hue_resp.interact_pointer_pos() {
+                    let h = (((pos.x - track_x0) / track_w).clamp(0.0, 1.0)) * 360.0;
+                    drawer_state.picker_h = h;
+                    let rgb = hsv_to_rgb(h, drawer_state.picker_s, drawer_state.picker_v);
+                    let norm = format_hex_rgb(rgb);
+                    if appearance.m3e.custom_seed_hex != norm {
+                        appearance.m3e.custom_seed_hex = norm.clone();
+                        out.config_changed = true;
+                    }
+                    drawer_state.hex_input = norm.clone();
+                    drawer_state.synced_hex = norm;
+                }
+            }
+
+            // 3) Live preview swatch + hex input + compact OKLCH/HCT readout.
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let (sw_rect, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
                 ui.painter()
                     .circle_filled(sw_rect.center(), 12.0, preview_col);
                 Frame::new()
                     .fill(p.surface_container_high)
                     .corner_radius(group_inner_corner_radius())
-                    .inner_margin(Margin::symmetric(10, 5))
+                    .inner_margin(Margin::same(6))
                     .show(ui, |ui| {
                         let edit = egui::TextEdit::singleline(&mut drawer_state.hex_input)
                             .id(Id::new("bong_m3e_custom_hex_input"))
-                            .font(mono_font(12.5))
+                            .font(mono_font(12.0))
                             .frame(false)
                             .text_color(if parsed_input.is_some() {
                                 p.on_surface
                             } else {
                                 p.error
                             })
-                            .desired_width((ui.available_width() - 16.0).max(80.0));
+                            .desired_width(64.0);
                         let resp = ui.add(edit);
                         if resp.changed() {
                             if let Some(rgb) = parse_hex_rgb(&drawer_state.hex_input) {
@@ -936,6 +1156,7 @@ fn render_group_seed_and_wallpaper(
                                     out.config_changed = true;
                                 }
                                 drawer_state.synced_hex = norm;
+                                drawer_state.sync_hsv_from_rgb(rgb);
                             }
                         } else if resp.lost_focus()
                             && parse_hex_rgb(&drawer_state.hex_input).is_none()
@@ -944,6 +1165,13 @@ fn render_group_seed_and_wallpaper(
                             drawer_state.synced_hex = appearance.m3e.custom_seed_hex.clone();
                         }
                     });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("H {ok_h:.0}° · C {ok_c:.2} · L {ok_l:.2}"))
+                            .font(mono_font(10.5))
+                            .color(p.on_surface_variant),
+                    );
+                });
             });
 
             ui.horizontal(|ui| {
@@ -1034,7 +1262,7 @@ fn render_group_seed_and_wallpaper(
             Frame::new()
                 .fill(p.error_container)
                 .corner_radius(group_inner_corner_radius())
-                .inner_margin(Margin::symmetric(10, 6))
+                .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(err)
@@ -1795,5 +2023,167 @@ mod tests {
                 "swatch {swatch} overflowed drawer: {r:?} vs {drawer_rect:?}"
             );
         }
+    }
+
+    #[test]
+    fn custom_color_visual_picker_mutates_seed_hex_and_emits_config_changed() {
+        let ctx = egui::Context::default();
+        fonts::configure_vietnamese_fonts(&ctx);
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let mut appearance = AppearanceConfig {
+            ui_family: UiFamily::M3eExpressive,
+            ..Default::default()
+        };
+        appearance.m3e.seed_source = M3eSeedSource::Custom;
+        appearance.m3e.custom_seed_hex = "#7B68EE".to_string();
+        let initial_hex = appearance.m3e.custom_seed_hex.clone();
+        let mut drawer_state = M3eSettingsDrawerState::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 2000.0));
+
+        let mut last_shapes = Vec::new();
+        for step in 0..80 {
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(step as f64 * 0.016),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = render_m3e_settings_drawer(
+                        ctx,
+                        true,
+                        &mut appearance,
+                        &mut drawer_state,
+                        M3eSettingsInput {
+                            palette: &palette,
+                            seed: DEFAULT_M3E_SEED,
+                            lang: AppLanguage::En,
+                            is_dark: true,
+                            edit_mode: false,
+                            wallpaper_loading: false,
+                            wallpaper_error: None,
+                            top_inset: crate::ui::m3e::shell::TOP_BAR_H,
+                            bottom_inset: 0.0,
+                        },
+                    );
+                },
+            );
+            last_shapes = frame.shapes;
+        }
+
+        fn find_mesh_bounds(shape: &Shape, target_h: f32, out: &mut Option<Rect>) {
+            match shape {
+                Shape::Mesh(m) if (m.calc_bounds().height() - target_h).abs() < 2.0 => {
+                    *out = Some(m.calc_bounds());
+                }
+                Shape::Vec(children) => {
+                    for c in children {
+                        find_mesh_bounds(c, target_h, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut sv_bounds = None;
+        let mut hue_bounds = None;
+        for cs in &last_shapes {
+            find_mesh_bounds(&cs.shape, 112.0, &mut sv_bounds);
+            find_mesh_bounds(&cs.shape, 16.0, &mut hue_bounds);
+        }
+        let sv_rect = sv_bounds.expect("expected 112px SV gradient mesh in Custom Color picker");
+        let hue_rect = hue_bounds.expect("expected 16px Hue spectrum mesh in Custom Color picker");
+
+        // Click near top-right of SV canvas (high saturation & brightness).
+        let sv_click = pos2(sv_rect.right() - 10.0, sv_rect.top() + 10.0);
+        let mut sv_changed = false;
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(sv_click),
+                        egui::Event::PointerButton {
+                            pos: sv_click,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let out = render_m3e_settings_drawer(
+                        ctx,
+                        true,
+                        &mut appearance,
+                        &mut drawer_state,
+                        M3eSettingsInput {
+                            palette: &palette,
+                            seed: DEFAULT_M3E_SEED,
+                            lang: AppLanguage::En,
+                            is_dark: true,
+                            edit_mode: false,
+                            wallpaper_loading: false,
+                            wallpaper_error: None,
+                            top_inset: crate::ui::m3e::shell::TOP_BAR_H,
+                            bottom_inset: 0.0,
+                        },
+                    );
+                    sv_changed |= out.config_changed;
+                },
+            );
+        }
+        assert!(sv_changed, "clicking SV canvas must emit config_changed == true");
+        assert_ne!(appearance.m3e.custom_seed_hex, initial_hex);
+        let after_sv_hex = appearance.m3e.custom_seed_hex.clone();
+
+        // Click near green/cyan region of Hue spectrum bar.
+        let hue_click = pos2(hue_rect.center().x, hue_rect.center().y);
+        let mut hue_changed = false;
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(hue_click),
+                        egui::Event::PointerButton {
+                            pos: hue_click,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let out = render_m3e_settings_drawer(
+                        ctx,
+                        true,
+                        &mut appearance,
+                        &mut drawer_state,
+                        M3eSettingsInput {
+                            palette: &palette,
+                            seed: DEFAULT_M3E_SEED,
+                            lang: AppLanguage::En,
+                            is_dark: true,
+                            edit_mode: false,
+                            wallpaper_loading: false,
+                            wallpaper_error: None,
+                            top_inset: crate::ui::m3e::shell::TOP_BAR_H,
+                            bottom_inset: 0.0,
+                        },
+                    );
+                    hue_changed |= out.config_changed;
+                },
+            );
+        }
+        assert!(hue_changed, "clicking Hue bar must emit config_changed == true");
+        assert_ne!(appearance.m3e.custom_seed_hex, after_sv_hex);
     }
 }

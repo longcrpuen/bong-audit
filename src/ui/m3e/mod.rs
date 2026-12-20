@@ -29,21 +29,26 @@ pub use bong::config::{
     UiFamily, format_hex_rgb, parse_hex_rgb,
 };
 pub use color::{
-    M3ePalette, contrast_floor, contrast_ratio, extract_dominant_seed, generate_palette,
-    palette_for_preset,
+    ColorSpec2025, M3ePalette, SurfaceRole2025, contrast_floor, contrast_ratio,
+    extract_dominant_seed, fix_if_disliked_oklch, generate_palette, palette_for_preset,
+    tone_to_oklch_l,
 };
 pub use controls::{
-    ButtonGroupState, ExpressiveSwitchState, LOADER_SHAPES, MorphPlayState, NavPillTabState,
-    SeekbarOutput, SeekbarSpringState, SegmentedControlState, SquircleToggleState,
-    TransportGroupOutput, TransportGroupState, UtilityGroupOutput, UtilityGroupState,
-    concentric_corner_radius, concentric_radius, format_seekbar_time, m3e_buffer_loader,
-    m3e_codec_chip, m3e_corner_radius_chips, m3e_expressive_seekbar, m3e_expressive_switch,
-    m3e_morph_play_button, m3e_nav_pill_tab, m3e_pill_action_button, m3e_pill_volume_slider,
-    m3e_seekbar_with_timestamps, m3e_segmented_control, m3e_skeleton_rect,
-    m3e_squircle_icon_button, m3e_transport_button_group, m3e_utility_button_group,
-    m3e_vertical_scroll, map_seekbar_x_to_progress, paint_nav_active_shape,
+    ButtonGroupState, ExpressiveSwitchState, LOADER_SHAPES, MorphPlayState, NavIndicatorSpring,
+    NavPillTabState, SeekbarOutput, SeekbarSpringState, SegmentedControlState,
+    SquircleToggleState, TransportGroupOutput, TransportGroupState, UtilityGroupOutput,
+    UtilityGroupState, concentric_corner_radius, concentric_radius, format_seekbar_time,
+    m3e_buffer_loader, m3e_codec_chip, m3e_corner_radius_chips, m3e_expressive_seekbar,
+    m3e_expressive_switch, m3e_morph_play_button, m3e_nav_pill_tab, m3e_nav_pill_tab_label,
+    m3e_pill_action_button, m3e_pill_volume_slider, m3e_seekbar_with_timestamps,
+    m3e_segmented_control, m3e_skeleton_rect, m3e_squircle_icon_button,
+    m3e_transport_button_group, m3e_utility_button_group, m3e_vertical_scroll,
+    map_seekbar_x_to_progress, paint_nav_active_shape,
 };
-pub use focus::{FOCUS_BOTTOM_BAR_H, FocusViewOutput, FocusViewState, render_focus_view};
+pub use focus::{
+    FOCUS_BOTTOM_BAR_H, FocusViewOutput, FocusViewState, QUEUE_SCROLLBAR_GUTTER_PX,
+    paint_vertical_edge_fade, render_focus_view,
+};
 pub use motion::{
     DEFAULT_EFFECTS, FAST_EFFECTS, FAST_SPATIAL, LOADING_MORPH, Spring1D, SpringSpec,
     eval_cubic_bezier,
@@ -53,16 +58,18 @@ pub use settings::{
     format_win32_filter_utf16, pick_wallpaper_file_native, render_m3e_settings_drawer,
 };
 pub use shapes::{
-    BACKDROP_MIN_GAP_PX, BackdropShapeInstance, DASH_EXACT_CONTOUR_SCALE, DASH_OUTER_HALO_SCALE,
-    HoverMorphTileState, M3eShapeKind, PLAYING_DISC_MORPH_SHAPES, SHAPE_POINTS, ShapePolygon,
-    dashed_contour_vertices, generate_backdrop_composition, morph_shapes, paint_dashed_polygon_stroke,
-    paint_dashed_rect_stroke, paint_hover_morph_tile, paint_m3e_backdrop,
-    paint_m3e_collage_backdrop, paint_morphed_artwork, paint_shape_shadow,
+    BACKDROP_MIN_GAP_PX, BackdropShapeInstance, CornerRounding, CubicBezier,
+    DASH_EXACT_CONTOUR_SCALE, DASH_OUTER_HALO_SCALE, HoverMorphTileState, M3eShapeKind,
+    PLAYING_DISC_MORPH_SHAPES, RoundedPolygon, SHAPE_POINTS, ShapePolygon,
+    dashed_contour_vertices, generate_backdrop_composition, morph_shapes,
+    paint_dashed_polygon_stroke, paint_dashed_rect_stroke, paint_hover_morph_tile,
+    paint_m3e_backdrop, paint_m3e_collage_backdrop, paint_morphed_artwork, paint_shape_shadow,
     paint_static_organic_blobs, polygon_centroid, rotate_polygon,
 };
 pub use shell::{
-    M3eDestination, M3eShellState, MINI_DOCK_H, PaletteCacheKey, PaletteMemoCache,
-    QUEUE_DRAWER_WIDTH_PX, TOP_BAR_H, compute_responsive_grid, split_two_column_row,
+    M3eDestination, M3eShellState, M3eSkeletonKind, MINI_DOCK_H, PaletteCacheKey, PaletteMemoCache,
+    QUEUE_DRAWER_WIDTH_PX, SHARED_PLAYER_BAR_H, TOP_BAR_H, compute_responsive_grid,
+    render_m3e_loading_skeleton, skeleton_kind_for, split_two_column_row,
 };
 pub use wallpaper::{
     DEFAULT_MAX_WALLPAPER_DIM, LoadedWallpaper, MAX_WALLPAPER_BYTES, MAX_WALLPAPER_DIM,

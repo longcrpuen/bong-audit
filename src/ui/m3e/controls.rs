@@ -13,7 +13,7 @@ use egui::{
 
 use crate::ui::classic::vector::{IconKey, paint_icon};
 use crate::ui::color::{mix_rgb, unorm_tint};
-use crate::ui::fonts::{m3e_medium, medium};
+use crate::ui::fonts::{m3e_medium, m3e_mono_bold, medium};
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::motion::{
     DEFAULT_EFFECTS, FAST_EFFECTS, FAST_SPATIAL, LOADING_MORPH, Spring1D, SpringSpec,
@@ -92,6 +92,20 @@ fn font_medium(ctx: &egui::Context, size: f32) -> FontId {
         medium(size)
     } else {
         FontId::new(size, FontFamily::Proportional)
+    }
+}
+
+#[inline]
+pub(super) fn font_mono_bold(ctx: &egui::Context, size: f32) -> FontId {
+    let has_bold = ctx.fonts(|f| {
+        f.families()
+            .iter()
+            .any(|fam| *fam == FontFamily::Name("m3e_mono_bold".into()))
+    });
+    if has_bold {
+        m3e_mono_bold(size)
+    } else {
+        FontId::monospace(size)
     }
 }
 
@@ -1322,7 +1336,7 @@ pub fn paint_nav_active_shape(
 
 /// Compact monospace codec/stream pill chip (`primary_container` / `on_primary_container`).
 pub fn m3e_codec_chip(ui: &mut Ui, text: &str, palette: &M3ePalette) {
-    let font = FontId::new(11.0, FontFamily::Monospace);
+    let font = font_mono_bold(ui.ctx(), 11.0);
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_string(), font, palette.on_primary_container);
@@ -1337,6 +1351,82 @@ pub fn m3e_codec_chip(ui: &mut Ui, text: &str, palette: &M3ePalette) {
             galley,
             palette.on_primary_container,
         );
+    }
+}
+
+/// Persistent sliding & stretching spring state for the shared navigation pill indicator.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NavIndicatorSpring {
+    pub left: Spring1D,
+    pub right: Spring1D,
+    pub alpha: Spring1D,
+    synced: bool,
+}
+
+impl Default for NavIndicatorSpring {
+    fn default() -> Self {
+        let spec = SpringSpec::default();
+        Self {
+            left: Spring1D::new(0.0, spec),
+            right: Spring1D::new(0.0, spec),
+            alpha: Spring1D::new(0.0, DEFAULT_EFFECTS),
+            synced: false,
+        }
+    }
+}
+
+impl NavIndicatorSpring {
+    pub fn step(
+        &mut self,
+        target: Option<(f32, f32)>,
+        motion: M3eMotionPreset,
+        dt_secs: f32,
+    ) -> bool {
+        let base_spec = SpringSpec::from_preset(motion);
+        let lead_spec = SpringSpec::new(base_spec.stiffness * 1.25, base_spec.damping_ratio);
+
+        if !self.synced {
+            if let Some((l, r)) = target {
+                self.left.set_spec(base_spec);
+                self.right.set_spec(base_spec);
+                self.left.snap(l);
+                self.right.snap(r);
+                self.alpha.snap(1.0);
+                self.synced = true;
+                return false;
+            }
+            self.alpha.set_spec(DEFAULT_EFFECTS);
+            self.alpha.set_target(0.0);
+            return self.alpha.step(dt_secs);
+        }
+
+        match target {
+            Some((target_left, target_right)) => {
+                if target_left > self.left.value {
+                    self.right.set_spec(lead_spec);
+                    self.left.set_spec(base_spec);
+                } else if target_left < self.left.value {
+                    self.left.set_spec(lead_spec);
+                    self.right.set_spec(base_spec);
+                } else {
+                    self.left.set_spec(base_spec);
+                    self.right.set_spec(base_spec);
+                }
+                self.left.set_target(target_left);
+                self.right.set_target(target_right);
+                self.alpha.set_spec(DEFAULT_EFFECTS);
+                self.alpha.set_target(1.0);
+                let rep_l = self.left.step(dt_secs);
+                let rep_r = self.right.step(dt_secs);
+                let rep_a = self.alpha.step(dt_secs);
+                rep_l || rep_r || rep_a
+            }
+            None => {
+                self.alpha.set_spec(DEFAULT_EFFECTS);
+                self.alpha.set_target(0.0);
+                self.alpha.step(dt_secs)
+            }
+        }
     }
 }
 
@@ -1420,6 +1510,44 @@ pub fn m3e_nav_pill_tab(
     }
 
     (resp, needs_repaint)
+}
+
+/// Pill-shaped navigation tab label that relies on a shared `NavIndicatorSpring`
+/// background pill while rendering UNORM-safe hover/press state layers.
+pub fn m3e_nav_pill_tab_label(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    t_active: f32,
+    palette: &M3ePalette,
+) -> Response {
+    let _ = active;
+    let t_col = t_active.clamp(0.0, 1.0);
+    let fg = mix_rgb(palette.on_surface_variant, palette.on_primary, t_col);
+
+    let font = font_medium(ui.ctx(), 13.0);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let size = vec2((galley.size().x + 28.0).max(64.0), 34.0);
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
+    resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+
+    if ui.is_rect_visible(rect) {
+        let rounding = CornerRadius::same(17);
+        let painter = ui.painter();
+        let state_alpha = if resp.is_pointer_button_down_on() {
+            0.12
+        } else if resp.hovered() {
+            0.08
+        } else {
+            0.0
+        };
+        if state_alpha > 0.0 {
+            painter.rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
+        }
+        painter.galley(rect.center() - galley.size() * 0.5, galley, fg);
+    }
+
+    resp
 }
 
 /// Compact pill action button (`Sửa & Ghim`, `M3E Studio`, CTAs) with UNORM-safe state layer.
@@ -1558,7 +1686,7 @@ pub fn m3e_seekbar_with_timestamps(
         })
         .unwrap_or(pos_ms);
 
-    let mono = FontId::monospace(11.0);
+    let mono = font_mono_bold(ui.ctx(), 11.0);
     let shown_g = ui.painter().layout_no_wrap(
         format_duration_ms(shown_ms),
         mono.clone(),
@@ -1638,67 +1766,101 @@ pub fn m3e_pill_volume_slider(
     } else {
         0.0
     };
-    let speaker_key = if vol <= 0.01 {
-        IconKey::SpeakerMuted
-    } else if vol < 0.5 {
-        IconKey::SpeakerLow
-    } else {
-        IconKey::SpeakerHigh
-    };
-    let (sp_rect, mut sp_resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
-    sp_resp = sp_resp.on_hover_cursor(CursorIcon::PointingHand);
-    if ui.is_rect_visible(sp_rect) {
-        if sp_resp.hovered() {
-            ui.painter().circle_filled(
-                sp_rect.center(),
-                13.0,
-                unorm_tint(palette.on_surface, 0.08),
-            );
-        }
-        paint_icon(
-            ui.painter(),
-            speaker_key,
-            sp_rect.center(),
-            14.0,
-            palette.on_surface_variant,
-        );
-    }
-    if sp_resp.clicked() {
-        next_volume = Some(if vol <= 0.01 { 0.8 } else { 0.0 });
-    }
+    let bar_w = bar_w.max(40.0);
+    let pct_font = FontId::new(11.0, FontFamily::Monospace);
+    let pct_text = format!("{:.0}%", vol * 100.0);
+    let pct_galley =
+        ui.painter()
+            .layout_no_wrap(pct_text, pct_font.clone(), palette.on_surface_variant);
+    let max_pct_w = ui
+        .painter()
+        .layout_no_wrap("100%".to_string(), pct_font, palette.on_surface_variant)
+        .size()
+        .x
+        .max(pct_galley.size().x)
+        .ceil();
+    let gap = 6.0;
+    let total_w = 26.0 + gap + bar_w + gap + max_pct_w;
+    let mut full_rect = Rect::NOTHING;
 
-    let (track_hit, mut track_resp) =
-        ui.allocate_exact_size(vec2(bar_w.max(40.0), 22.0), Sense::click_and_drag());
-    track_resp = track_resp.on_hover_cursor(CursorIcon::PointingHand);
-    if (track_resp.dragged() || track_resp.clicked()) && track_hit.width() > 1.0 {
-        if let Some(pos) = track_resp.interact_pointer_pos() {
-            next_volume = Some(((pos.x - track_hit.left()) / track_hit.width()).clamp(0.0, 1.0));
-        }
-    }
-    if ui.is_rect_visible(track_hit) {
-        let bar_rect = Rect::from_center_size(track_hit.center(), vec2(track_hit.width(), 7.0));
-        ui.painter().rect_filled(
-            bar_rect,
-            CornerRadius::same(4),
-            palette.surface_container_highest,
-        );
-        let fill_w = (bar_rect.width() * vol).max(0.0);
-        if fill_w > 0.5 {
-            ui.painter().rect_filled(
-                Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_rect.height())),
-                CornerRadius::same(4),
-                palette.primary,
-            );
-        }
-    }
-    let lbl_resp = ui.label(
-        egui::RichText::new(format!("{:.0}%", vol * 100.0))
-            .font(FontId::new(11.0, FontFamily::Monospace))
-            .color(palette.on_surface_variant),
+    let inner = ui.allocate_ui_with_layout(
+        vec2(total_w, 26.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+
+            let speaker_key = if vol <= 0.01 {
+                IconKey::SpeakerMuted
+            } else if vol < 0.5 {
+                IconKey::SpeakerLow
+            } else {
+                IconKey::SpeakerHigh
+            };
+            let (sp_rect, mut sp_resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+            sp_resp = sp_resp.on_hover_cursor(CursorIcon::PointingHand);
+            if ui.is_rect_visible(sp_rect) {
+                if sp_resp.hovered() {
+                    ui.painter().circle_filled(
+                        sp_rect.center(),
+                        13.0,
+                        unorm_tint(palette.on_surface, 0.08),
+                    );
+                }
+                paint_icon(
+                    ui.painter(),
+                    speaker_key,
+                    sp_rect.center(),
+                    14.0,
+                    palette.on_surface_variant,
+                );
+            }
+            if sp_resp.clicked() {
+                next_volume = Some(if vol <= 0.01 { 0.8 } else { 0.0 });
+            }
+
+            let (track_hit, mut track_resp) =
+                ui.allocate_exact_size(vec2(bar_w, 22.0), Sense::click_and_drag());
+            track_resp = track_resp.on_hover_cursor(CursorIcon::PointingHand);
+            if (track_resp.dragged() || track_resp.clicked()) && track_hit.width() > 1.0 {
+                if let Some(pos) = track_resp.interact_pointer_pos() {
+                    next_volume =
+                        Some(((pos.x - track_hit.left()) / track_hit.width()).clamp(0.0, 1.0));
+                }
+            }
+            if ui.is_rect_visible(track_hit) {
+                let bar_rect =
+                    Rect::from_center_size(track_hit.center(), vec2(track_hit.width(), 7.0));
+                ui.painter().rect_filled(
+                    bar_rect,
+                    CornerRadius::same(4),
+                    palette.surface_container_highest,
+                );
+                let fill_w = (bar_rect.width() * vol).max(0.0);
+                if fill_w > 0.5 {
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_rect.height())),
+                        CornerRadius::same(4),
+                        palette.primary,
+                    );
+                }
+            }
+
+            let (lbl_rect, _) = ui.allocate_exact_size(vec2(max_pct_w, 20.0), Sense::hover());
+            if ui.is_rect_visible(lbl_rect) {
+                ui.painter().galley(
+                    pos2(
+                        lbl_rect.left(),
+                        lbl_rect.center().y - pct_galley.size().y * 0.5,
+                    ),
+                    pct_galley,
+                    palette.on_surface_variant,
+                );
+            }
+            full_rect = sp_rect.union(track_hit).union(lbl_rect);
+        },
     );
     if let Some(vw) = volume_wheel {
-        let full_rect = sp_rect.union(track_hit).union(lbl_resp.rect);
-        vw.rect_target(ui, full_rect);
+        vw.rect_target(ui, full_rect.union(inner.response.rect));
     }
     next_volume
 }
@@ -2270,13 +2432,24 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let _ = m3e_pill_volume_slider(
+                    let _ = m3e_expressive_seekbar(
                         ui,
-                        0.5,
+                        0.4,
+                        200.0,
+                        false,
                         &palette,
-                        80.0,
-                        Some(&mut volume_wheel),
+                        M3eMotionPreset::Expressive,
+                        &mut seek_state,
                     );
+                    ui.horizontal(|ui| {
+                        let _ = m3e_pill_volume_slider(
+                            ui,
+                            0.5,
+                            &palette,
+                            80.0,
+                            Some(&mut volume_wheel),
+                        );
+                    });
                 });
             },
         );
@@ -2416,5 +2589,83 @@ mod tests {
         assert!(pos_r.left() >= host_rect.left() - 1.0);
         assert!(dur_r.right() <= host_rect.right() + 1.0);
         assert!(pos_r.right() + 20.0 < dur_r.left());
+    }
+
+    #[test]
+    fn nav_indicator_spring_stretches_during_slide_and_settles() {
+        let mut ind = NavIndicatorSpring::default();
+        // First frame snaps to initial tab bounds with alpha == 1.0 and zero repaint.
+        assert!(!ind.step(Some((100.0, 180.0)), M3eMotionPreset::Expressive, 0.016));
+        assert!((ind.left.value - 100.0).abs() < 0.01);
+        assert!((ind.right.value - 180.0).abs() < 0.01);
+        assert!((ind.alpha.value - 1.0).abs() < 0.01);
+
+        // Slide right to a same-width tab (220..300): leading right edge outpaces trailing left edge.
+        let mut max_width = 80.0_f32;
+        let mut settled = false;
+        for _ in 0..120 {
+            let needs = ind.step(Some((220.0, 300.0)), M3eMotionPreset::Expressive, 0.016);
+            max_width = max_width.max(ind.right.value - ind.left.value);
+            if !needs {
+                settled = true;
+                break;
+            }
+        }
+        assert!(
+            max_width > 82.0,
+            "expected liquid stretch > 82.0 during slide, got {max_width}"
+        );
+        assert!(settled, "NavIndicatorSpring must settle to step() == false");
+        assert!((ind.left.value - 220.0).abs() < 0.01);
+        assert!((ind.right.value - 300.0).abs() < 0.01);
+        assert!(!ind.step(Some((220.0, 300.0)), M3eMotionPreset::Expressive, 0.016));
+
+        // Passing None fades alpha to 0.0 while keeping left/right in place, then settles.
+        let mut alpha_settled = false;
+        for _ in 0..120 {
+            if !ind.step(None, M3eMotionPreset::Expressive, 0.016) {
+                alpha_settled = true;
+                break;
+            }
+        }
+        assert!(alpha_settled);
+        assert!((ind.alpha.value - 0.0).abs() < 0.01);
+        assert!((ind.left.value - 220.0).abs() < 0.01);
+        assert!((ind.right.value - 300.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn pill_volume_slider_keeps_ltr_order_inside_rtl_container() {
+        let ctx = egui::Context::default();
+        let palette = test_palette();
+        let mut vw = crate::ui::volume_wheel::VolumeWheel::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 80.0));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let _ = m3e_pill_volume_slider(ui, 0.5, &palette, 80.0, Some(&mut vw));
+                    });
+                });
+            },
+        );
+        fn find_pct_x(shape: &Shape) -> Option<f32> {
+            match shape {
+                Shape::Text(ts) if ts.galley.job.text == "50%" => Some(ts.pos.x),
+                Shape::Vec(v) => v.iter().find_map(find_pct_x),
+                _ => None,
+            }
+        }
+        let pct_x = out
+            .shapes
+            .iter()
+            .find_map(|cs| find_pct_x(&cs.shape))
+            .expect("50% label must render");
+        // In RTL container on 400px screen, '%' label must still be rightmost inside the slider.
+        assert!(pct_x > 340.0, "expected '%' on the right in LTR order, got {pct_x}");
     }
 }

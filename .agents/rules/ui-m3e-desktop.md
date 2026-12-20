@@ -19,3 +19,10 @@ Wave 1 ships a minimal functional `egui` verification harness (`src/app.rs`). Wa
 4. Every seekbar and volume control MUST wire `SeekWheel` (`±5s`) and `VolumeWheel` (`±5%`) on hover scroll, with dynamic `H:MM:SS` width and concentric thumb radii (`concentric_radius(outer, padding)`).
 5. Global Queue Sheet is reachable from every non-Focus tab; inside **Focus View** (`Up Next` + `Autoplay` + bottom bar), toggling Queue toggles Focus View's built-in `Up Next` pane cleanly without spawning a duplicate Queue Sheet.
 6. Home shelves MUST be single-row horizontal carousels (`SmoothShelfState`, fixed `160×216` card slots, stacked 2-line Title/Subtitle, hidden scrollbar), never wrapped multi-row grids; cards rely on M3E tonal elevation (no idle `1.0 px` borders).
+
+## Desktop Polish Invariants (Wave UI-2b)
+
+7. **Optical Concentricity**: Nested M3E surfaces MUST obey `R_outer = R_inner + uniform_pad` with matching corner families (e.g., `22 px` top pill island with `5 px` padding -> `17 px` active indicator / search box; `24 px` player bar with `10 px` padding -> `14 px` artwork radius).
+8. **Shared Persistent Player Bar**: One shared bottom bar (`render_shared_player_bar`, `SHARED_PLAYER_BAR_H = 96.0`) renders across both Normal mode and Focus View with identical geometry, padding, typography, 2-way Focus toggle on artwork/title/artist/empty background (never intercepting child controls), and zero `Open Morph Disc` or `AutoDJ` buttons.
+9. **Bottom Edge Fade**: Scrollable non-Vibe tab/detail viewports clip cleanly inside `CentralPanel` above `SHARED_PLAYER_BAR_H` with `24.0 px` bottom scroll clearance and a `28.0 px` UNORM-safe linear gradient (`paint_vertical_edge_fade`) above the player bar; zero Kawase blur.
+10. **Queue Scrollbar Right Gutter**: Every queue list (`Up Next`, Global Queue Sheet, Bento Queue/Liked) reserves `QUEUE_SCROLLBAR_GUTTER_PX = 14.0` between row timestamps/`×` buttons and the scrollbar bounds.

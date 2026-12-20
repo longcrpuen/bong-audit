@@ -444,7 +444,7 @@ pub fn m3e_text(lang: AppLanguage, key: M3eTextKey) -> &'static str {
         M3eTextKey::OnlineBadge => tr(lang, "Trực tuyến", "Online"),
         M3eTextKey::ExpandNav => tr(lang, "Mở rộng menu", "Expand rail"),
         M3eTextKey::CollapseNav => tr(lang, "Thu gọn menu", "Collapse rail"),
-        M3eTextKey::NowPlaying => tr(lang, "Đang phát", "Now Playing"),
+        M3eTextKey::NowPlaying => "Vibe",
         M3eTextKey::EditAndPin => tr(lang, "Sửa & Ghim", "Edit & Pin"),
         M3eTextKey::RecentAndRecommended => tr(lang, "Gần đây & Gợi ý", "Recent & Recommended"),
         M3eTextKey::HoverToMorph => tr(lang, "Rê chuột để Morph", "Hover to Morph"),
@@ -754,6 +754,8 @@ mod tests {
         assert_eq!(m3e_text(AppLanguage::En, M3eTextKey::EditLayout), "Edit Layout");
         assert_eq!(m3e_text(AppLanguage::Vi, M3eTextKey::Done), "Xong");
         assert_eq!(m3e_text(AppLanguage::En, M3eTextKey::Done), "Done");
+        assert_eq!(m3e_text(AppLanguage::Vi, M3eTextKey::NowPlaying), "Vibe");
+        assert_eq!(m3e_text(AppLanguage::En, M3eTextKey::NowPlaying), "Vibe");
         assert_eq!(m3e_text(AppLanguage::Vi, M3eTextKey::ResetLayout), "Đặt lại bố cục");
         assert_eq!(m3e_text(AppLanguage::En, M3eTextKey::ResetLayout), "Reset layout");
     }

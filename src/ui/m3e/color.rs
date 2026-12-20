@@ -3,6 +3,8 @@
 //! - 9 Material 3 dynamic schemes × 3 contrast levels × Dark/Light tonal palette generator
 //! - Deterministic WCAG 2.1 contrast enforcement & D3D11 UNORM-safe state-layer helpers
 
+use std::collections::BTreeMap;
+
 use egui::Color32;
 
 pub use bong::config::{
@@ -11,11 +13,11 @@ pub use bong::config::{
 };
 
 use crate::ui::artwork::{oklch_to_color, rgb_to_oklch};
-use crate::ui::color::{unorm_ink, unorm_tint, wcag_contrast};
+use crate::ui::color::{relative_luminance, unorm_ink, unorm_tint, wcag_contrast};
 
-const HUE_BINS: usize = 30;
-const BIN_WIDTH_DEG: f32 = 360.0 / HUE_BINS as f32;
 const MAX_SAMPLES: f64 = 4096.0;
+const KMEANS_MAX_CLUSTERS: usize = 16;
+const KMEANS_MAX_ITERS: usize = 8;
 const FALLBACK_HUE_DEG: f32 = 255.0;
 const ERROR_HUE_DEG: f32 = 25.0;
 
@@ -112,8 +114,98 @@ pub const fn contrast_floor(contrast: M3eContrast) -> f32 {
     }
 }
 
+/// Material 3 Expressive 2025 color specification helpers.
+pub struct ColorSpec2025;
+
+/// Surface roles ordered in the M3E 2025 tonal elevation ladder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceRole2025 {
+    BgBase,
+    SurfaceDim,
+    Surface,
+    SurfaceContainerLowest,
+    SurfaceContainerLow,
+    SurfaceContainer,
+    SurfaceContainerHigh,
+    SurfaceContainerHighest,
+    SurfaceBright,
+}
+
+/// Converts Material 3 HCT / CIE `L*` Tone (`0.0..=100.0`) to perceptual OKLCH `L` (`0.0..=1.0`).
+#[inline]
+pub fn tone_to_oklch_l(tone: f32) -> f32 {
+    let t = tone.clamp(0.0, 100.0);
+    let y = if t > 8.0 {
+        ((t + 16.0) / 116.0).powi(3)
+    } else {
+        t / 903.3
+    };
+    y.cbrt()
+}
+
+impl ColorSpec2025 {
+    /// Returns `(tone_0_to_100, chroma_multiplier)` for a surface role under `(is_dark, contrast)`.
+    pub const fn surface_tone_and_chroma_mul(
+        role: SurfaceRole2025,
+        is_dark: bool,
+        contrast: M3eContrast,
+    ) -> (f32, f32) {
+        if is_dark {
+            let shift = match contrast {
+                M3eContrast::Standard => 0.0_f32,
+                M3eContrast::Medium => 1.0_f32,
+                M3eContrast::High => 2.0_f32,
+            };
+            match role {
+                SurfaceRole2025::SurfaceContainerLowest => (0.0, 0.65),
+                SurfaceRole2025::SurfaceDim => (4.0 - shift * 0.5, 0.72),
+                SurfaceRole2025::BgBase => (5.0 - shift * 0.5, 0.78),
+                SurfaceRole2025::SurfaceContainerLow => (6.0 - shift * 0.5, 1.00),
+                SurfaceRole2025::Surface | SurfaceRole2025::SurfaceContainer => {
+                    (9.0 - shift * 0.75, 1.25)
+                }
+                SurfaceRole2025::SurfaceContainerHigh => (12.0 - shift * 1.0, 1.45),
+                SurfaceRole2025::SurfaceContainerHighest => (15.0 - shift * 1.25, 1.65),
+                SurfaceRole2025::SurfaceBright => (24.0 - shift * 1.5, 1.75),
+            }
+        } else {
+            let shift = match contrast {
+                M3eContrast::Standard => 0.0_f32,
+                M3eContrast::Medium => 0.8_f32,
+                M3eContrast::High => 1.5_f32,
+            };
+            match role {
+                SurfaceRole2025::SurfaceContainerLowest => (100.0, 0.0),
+                SurfaceRole2025::SurfaceContainerLow => (98.0 + shift * 0.5, 0.25),
+                SurfaceRole2025::Surface | SurfaceRole2025::SurfaceContainer => {
+                    (96.0 + shift * 0.5, 0.45)
+                }
+                SurfaceRole2025::SurfaceContainerHigh => (94.0 + shift * 0.5, 0.75),
+                SurfaceRole2025::SurfaceContainerHighest => (92.0 + shift * 0.5, 0.95),
+                SurfaceRole2025::SurfaceDim => (90.0 + shift * 0.5, 1.10),
+                SurfaceRole2025::BgBase => (94.0 + shift * 0.5, 1.15),
+                SurfaceRole2025::SurfaceBright => (100.0, 0.0),
+            }
+        }
+    }
+}
+
+/// Material 3 Color dislike correction in OKLCH: lifts dark muddy olive/yellow-green
+/// (`h` in `85°..=118°`, `c >= 0.05`, `l <= 0.62`) to a pleasant lighter chartreuse/sage (`l = 0.68`).
+#[inline]
+pub fn fix_if_disliked_oklch(l: f32, c: f32, h: f32) -> (f32, f32, f32) {
+    let h_norm = h.rem_euclid(360.0);
+    if (85.0..=118.0).contains(&h_norm) && c >= 0.05 && l <= 0.62 {
+        (0.68, c, h_norm)
+    } else {
+        (l, c, h_norm)
+    }
+}
+
 /// Extracts a vivid, muddy-free dominant sRGB `[r, g, b]` seed from an RGBA8 pixel buffer
-/// using deterministic stride sampling (`<= ~4096` samples) and 30 chroma-weighted OKLCH hue bins.
+/// using `QuantizerCelebi`-style 5-5-5 RGB bucketing, deterministic weighted OKLab k-means
+/// (`k <= 16`, up to 8 iterations over `<= 4096` stride samples), Material `Score`-style
+/// hue-proportion + chroma ranking, and OKLCH dislike correction.
 pub fn extract_dominant_seed(rgba: &[u8], width: u32, height: u32) -> [u8; 3] {
     if width == 0 || height == 0 {
         return DEFAULT_M3E_SEED;
@@ -143,74 +235,180 @@ pub fn extract_dominant_seed(rgba: &[u8], width: u32, height: u32) -> [u8; 3] {
         (gx, gy)
     };
 
-    let mut bin_weight = [0.0_f32; HUE_BINS];
-    let mut bin_l = [0.0_f32; HUE_BINS];
-    let mut bin_a = [0.0_f32; HUE_BINS];
-    let mut bin_b = [0.0_f32; HUE_BINS];
-
+    // QuantizerCelebi phase 1: 5-5-5 RGB quantized OKLab buckets in deterministic key order.
+    let mut buckets: BTreeMap<u16, (f32, f32, f32, f32)> = BTreeMap::new();
     for iy in 0..sy {
         let y = (iy * h) / sy;
         let row_offset = y * w;
         for ix in 0..sx {
             let x = (ix * w) / sx;
             let idx = (row_offset + x) * 4;
-            let a = rgba[idx + 3];
-            if a < 128 {
+            if rgba[idx + 3] < 128 {
                 continue;
             }
-            let (l, c, hue) = rgb_to_oklch(rgba[idx], rgba[idx + 1], rgba[idx + 2]);
+            let (r, g, b) = (rgba[idx], rgba[idx + 1], rgba[idx + 2]);
+            let (l, c, hue) = rgb_to_oklch(r, g, b);
             if !l.is_finite() || !c.is_finite() || !hue.is_finite() {
                 continue;
             }
             if !(0.12..=0.94).contains(&l) || c < 0.04 {
                 continue;
             }
-            let bin = ((hue / BIN_WIDTH_DEG).floor() as usize).min(HUE_BINS - 1);
-            let mid_pref = (1.0 - (l - 0.58).abs() * 1.1).clamp(0.25, 1.0);
-            let weight = c.powf(1.5) * mid_pref;
             let (sin_h, cos_h) = hue.to_radians().sin_cos();
-
-            bin_weight[bin] += weight;
-            bin_l[bin] += l * weight;
-            bin_a[bin] += c * cos_h * weight;
-            bin_b[bin] += c * sin_h * weight;
+            let key = (u16::from(r >> 3) << 10) | (u16::from(g >> 3) << 5) | u16::from(b >> 3);
+            let entry = buckets.entry(key).or_insert((0.0, 0.0, 0.0, 0.0));
+            entry.0 += 1.0;
+            entry.1 += l;
+            entry.2 += c * cos_h;
+            entry.3 += c * sin_h;
         }
     }
 
-    let mut peak = 0usize;
-    let mut peak_w = 0.0_f32;
-    for (i, &w_i) in bin_weight.iter().enumerate() {
-        if w_i > peak_w {
-            peak_w = w_i;
-            peak = i;
+    if buckets.is_empty() {
+        return DEFAULT_M3E_SEED;
+    }
+
+    let pts: Vec<(f32, f32, f32, f32)> = buckets
+        .into_values()
+        .map(|(w_sum, sl, sa, sb)| (w_sum, sl / w_sum, sa / w_sum, sb / w_sum))
+        .collect();
+
+    // QuantizerCelebi phase 2: deterministic weighted OKLab k-means (k <= 16, up to 8 iters).
+    let k = pts.len().min(KMEANS_MAX_CLUSTERS);
+    let mut centroids: Vec<[f32; 3]> = Vec::with_capacity(k);
+    if pts.len() <= KMEANS_MAX_CLUSTERS {
+        for &(_, l, a, b) in &pts {
+            centroids.push([l, a, b]);
+        }
+    } else {
+        let first_idx = pts
+            .iter()
+            .enumerate()
+            .max_by(|(ia, pa), (ib, pb)| pa.0.total_cmp(&pb.0).then_with(|| ib.cmp(ia)))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        centroids.push([pts[first_idx].1, pts[first_idx].2, pts[first_idx].3]);
+        let mut chosen = vec![false; pts.len()];
+        chosen[first_idx] = true;
+
+        while centroids.len() < k {
+            let mut best_i = None;
+            let mut best_score = -1.0_f32;
+            for (i, &(w_i, l, a, b)) in pts.iter().enumerate() {
+                if chosen[i] {
+                    continue;
+                }
+                let min_d2 = centroids
+                    .iter()
+                    .map(|c| (l - c[0]).powi(2) + (a - c[1]).powi(2) + (b - c[2]).powi(2))
+                    .fold(f32::INFINITY, f32::min);
+                let score = w_i * min_d2;
+                if score > best_score {
+                    best_score = score;
+                    best_i = Some(i);
+                }
+            }
+            let Some(next_idx) = best_i else {
+                break;
+            };
+            chosen[next_idx] = true;
+            centroids.push([pts[next_idx].1, pts[next_idx].2, pts[next_idx].3]);
         }
     }
 
-    if peak_w <= 1e-6 {
+    let mut cluster_weights = vec![0.0_f32; centroids.len()];
+    for _ in 0..KMEANS_MAX_ITERS {
+        let mut sums = vec![(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); centroids.len()];
+        for &(w_i, l, a, b) in &pts {
+            let mut best_c = 0usize;
+            let mut best_d2 = f32::INFINITY;
+            for (ci, c) in centroids.iter().enumerate() {
+                let d2 = (l - c[0]).powi(2) + (a - c[1]).powi(2) + (b - c[2]).powi(2);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_c = ci;
+                }
+            }
+            sums[best_c].0 += w_i;
+            sums[best_c].1 += w_i * l;
+            sums[best_c].2 += w_i * a;
+            sums[best_c].3 += w_i * b;
+        }
+        let mut max_shift_sq = 0.0_f32;
+        for (ci, c) in centroids.iter_mut().enumerate() {
+            let (sw, sl, sa, sb) = sums[ci];
+            cluster_weights[ci] = sw;
+            if sw > 1e-6 {
+                let nl = sl / sw;
+                let na = sa / sw;
+                let nb = sb / sw;
+                let shift_sq = (nl - c[0]).powi(2) + (na - c[1]).powi(2) + (nb - c[2]).powi(2);
+                max_shift_sq = max_shift_sq.max(shift_sq);
+                *c = [nl, na, nb];
+            }
+        }
+        if max_shift_sq < 1e-6 {
+            break;
+        }
+    }
+
+    // Material Score-style hue-proportion + chroma ranking.
+    let total_w: f32 = cluster_weights.iter().sum();
+    if total_w <= 1e-6 || !total_w.is_finite() {
         return DEFAULT_M3E_SEED;
     }
 
-    // Smooth 3-bin circular neighborhood around the dominant hue peak.
-    let neighbors = [(peak + HUE_BINS - 1) % HUE_BINS, peak, (peak + 1) % HUE_BINS];
-    let (mut tot_w, mut tot_l, mut tot_a, mut tot_b) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
-    for idx in neighbors {
-        tot_w += bin_weight[idx];
-        tot_l += bin_l[idx];
-        tot_a += bin_a[idx];
-        tot_b += bin_b[idx];
+    let mut hue_prop = [0.0_f32; 360];
+    let mut candidates: Vec<(f32, f32, f32)> = Vec::with_capacity(centroids.len());
+    for (ci, &[l, a, b]) in centroids.iter().enumerate() {
+        let cw = cluster_weights[ci];
+        if cw <= 1e-6 {
+            continue;
+        }
+        let c = a.hypot(b);
+        if c < 0.04 || !(0.12..=0.94).contains(&l) {
+            continue;
+        }
+        let h = b.atan2(a).to_degrees().rem_euclid(360.0);
+        let h_bin = (h.round() as usize) % 360;
+        hue_prop[h_bin] += cw / total_w;
+        candidates.push((l, c, h));
     }
 
-    if tot_w <= 1e-6 || !tot_w.is_finite() {
+    if candidates.is_empty() {
         return DEFAULT_M3E_SEED;
     }
 
-    let avg_l = (tot_l / tot_w).clamp(0.22, 0.84);
-    let avg_a = tot_a / tot_w;
-    let avg_b = tot_b / tot_w;
-    let avg_c = avg_a.hypot(avg_b).clamp(0.04, 0.30);
-    let avg_h = avg_b.atan2(avg_a).to_degrees().rem_euclid(360.0);
+    let mut best = None;
+    let mut best_score = f32::NEG_INFINITY;
+    for (l, c, h) in candidates {
+        let center_bin = (h.round() as isize).rem_euclid(360);
+        let mut excited = 0.0_f32;
+        for d in -15..=15 {
+            let idx = (center_bin + d).rem_euclid(360) as usize;
+            excited += hue_prop[idx];
+        }
+        let mid_pref = (1.0 - (l - 0.58).abs() * 0.9).clamp(0.35, 1.0);
+        let score = excited * 70.0 + (c - 0.04).max(0.0) * 180.0 * mid_pref;
+        let wins = match best {
+            None => true,
+            Some((_, bc, _)) => score > best_score || ((score - best_score).abs() < 1e-6 && c > bc),
+        };
+        if wins {
+            best_score = score;
+            best = Some((l, c, h));
+        }
+    }
 
-    let out = oklch_to_color(avg_l, avg_c, avg_h);
+    let Some((best_l, best_c, best_h)) = best else {
+        return DEFAULT_M3E_SEED;
+    };
+    let (fixed_l, fixed_c, fixed_h) = fix_if_disliked_oklch(
+        best_l.clamp(0.22, 0.84),
+        best_c.clamp(0.04, 0.30),
+        best_h,
+    );
+    let out = oklch_to_color(fixed_l, fixed_c, fixed_h);
     [out.r(), out.g(), out.b()]
 }
 
@@ -471,13 +669,15 @@ pub fn generate_palette(
         }
     };
 
-    let tone_surf = |l: f32, c_mul: f32| {
-        oklch_to_color(l.clamp(0.0, 1.0), (base_surf_c * c_mul).clamp(0.0, 0.16), surf_h)
+    let tone_surf = |role: SurfaceRole2025| {
+        let (tone, c_mul) = ColorSpec2025::surface_tone_and_chroma_mul(role, is_dark, contrast);
+        oklch_to_color(tone_to_oklch_l(tone), (base_surf_c * c_mul).max(0.0), surf_h)
     };
-    let dark_surf_headroom = |l: f32, c_mul: f32| {
+    let dark_surf_headroom = |role: SurfaceRole2025| {
+        let (tone, c_mul) = ColorSpec2025::surface_tone_and_chroma_mul(role, is_dark, contrast);
         make_bg_with_headroom(
-            l,
-            (base_surf_c * c_mul).clamp(0.0, 0.16),
+            tone_to_oklch_l(tone),
+            (base_surf_c * c_mul).max(0.0),
             surf_h,
             true,
             min_ratio,
@@ -496,27 +696,27 @@ pub fn generate_palette(
         surface_bright,
     ) = if is_dark {
         (
-            tone_surf(0.175 - surf_shift * 0.6, 0.72),
-            tone_surf(0.155 - surf_shift * 0.6, 0.68),
-            tone_surf(0.258 - surf_shift * 0.4, 1.05),
-            tone_surf(0.145 - surf_shift * 0.6, 0.65),
-            tone_surf(0.205 - surf_shift * 0.45, 0.85),
-            tone_surf(0.258 - surf_shift * 0.4, 1.05),
-            dark_surf_headroom((0.365 - surf_shift * 0.8).max(0.22), 1.38),
-            dark_surf_headroom((0.435 - surf_shift * 1.1).max(0.25), 1.55),
-            dark_surf_headroom((0.470 - surf_shift * 1.2).max(0.27), 1.58),
+            tone_surf(SurfaceRole2025::BgBase),
+            tone_surf(SurfaceRole2025::SurfaceDim),
+            tone_surf(SurfaceRole2025::Surface),
+            tone_surf(SurfaceRole2025::SurfaceContainerLowest),
+            tone_surf(SurfaceRole2025::SurfaceContainerLow),
+            tone_surf(SurfaceRole2025::SurfaceContainer),
+            dark_surf_headroom(SurfaceRole2025::SurfaceContainerHigh),
+            dark_surf_headroom(SurfaceRole2025::SurfaceContainerHighest),
+            dark_surf_headroom(SurfaceRole2025::SurfaceBright),
         )
     } else {
         (
-            tone_surf(0.935, 1.25),
-            tone_surf(0.895, 1.10),
-            tone_surf((0.992 + surf_shift * 0.15).min(1.0), 0.12),
-            Color32::WHITE,
-            tone_surf((0.992 + surf_shift * 0.15).min(1.0), 0.15),
-            tone_surf((0.985 + surf_shift * 0.2).min(1.0), 0.25),
-            tone_surf(0.948 + surf_shift * 0.25, 0.70),
-            tone_surf(0.918 + surf_shift * 0.30, 0.92),
-            Color32::WHITE,
+            tone_surf(SurfaceRole2025::BgBase),
+            tone_surf(SurfaceRole2025::SurfaceDim),
+            tone_surf(SurfaceRole2025::Surface),
+            tone_surf(SurfaceRole2025::SurfaceContainerLowest),
+            tone_surf(SurfaceRole2025::SurfaceContainerLow),
+            tone_surf(SurfaceRole2025::SurfaceContainer),
+            tone_surf(SurfaceRole2025::SurfaceContainerHigh),
+            tone_surf(SurfaceRole2025::SurfaceContainerHighest),
+            tone_surf(SurfaceRole2025::SurfaceBright),
         )
     };
 
@@ -560,7 +760,7 @@ pub fn generate_palette(
     );
 
     let build_accent_group = |h: f32, c: f32| -> (Color32, Color32, Color32, Color32) {
-        let c = c.min(if is_dark { 0.14 } else { 0.16 });
+        let c = c.max(0.0);
         if is_dark {
             let role_l = (0.80 + accent_shift).min(0.93);
             let role = make_bg_with_headroom(role_l, c, h, false, min_ratio);
@@ -653,7 +853,7 @@ pub fn generate_palette(
     );
     let inverse_primary = ensure_contrast_against(
         if is_dark { 0.48 } else { 0.80 },
-        spec.primary_c.min(if is_dark { 0.16 } else { 0.14 }),
+        spec.primary_c.max(0.0),
         spec.primary_h,
         &[inverse_surface],
         min_ratio,
@@ -663,7 +863,7 @@ pub fn generate_palette(
     let (bg_pastel, bg_lobe, bg_scallop, bg_dash, bg_doodle, bg_doodle_2) =
         build_collage_tokens(&spec, surf_h, is_dark);
 
-    M3ePalette {
+    let mut palette = M3ePalette {
         surface_dim,
         surface,
         surface_container_lowest,
@@ -703,7 +903,9 @@ pub fn generate_palette(
         bg_dash,
         bg_doodle,
         bg_doodle_2,
-    }
+    };
+    enforce_palette_contrast(is_dark, min_ratio, &mut palette);
+    palette
 }
 
 fn build_collage_tokens(
@@ -770,8 +972,8 @@ pub fn palette_for_preset(
 
     if effective_scheme == M3eColorScheme::Expressive && contrast == M3eContrast::Standard {
         apply_curated_preset_anchors(preset, is_dark, &mut p);
-        enforce_palette_contrast(is_dark, contrast_floor(contrast), &mut p);
     }
+    enforce_palette_contrast(is_dark, contrast_floor(contrast), &mut p);
     p
 }
 
@@ -915,19 +1117,29 @@ fn enforce_palette_contrast(is_dark: bool, min_ratio: f32, p: &mut M3ePalette) {
         p.surface_container_highest,
         p.surface_bright,
     ];
-    let ensure_pair = |fg: &mut Color32, bgs: &[Color32], prefer_lighter: bool| {
-        if bgs.iter().all(|&bg| contrast_ratio(*fg, bg) >= min_ratio) {
+    let ensure_pair = |fg: &mut Color32, bgs: &[Color32], prefer_lighter: bool, force_dark_ink: bool| {
+        let contrast_ok = bgs.iter().all(|&bg| contrast_ratio(*fg, bg) >= min_ratio);
+        let polarity_ok = !force_dark_ink
+            || bgs
+                .iter()
+                .all(|&bg| relative_luminance(*fg) < relative_luminance(bg));
+        if contrast_ok && polarity_ok {
             return;
         }
         let (l, c, h) = rgb_to_oklch(fg.r(), fg.g(), fg.b());
         *fg = ensure_contrast_against(l, c, h, bgs, min_ratio, prefer_lighter);
     };
-    ensure_pair(&mut p.on_surface, &all_surfaces, is_dark);
-    ensure_pair(&mut p.on_surface_variant, &all_surfaces, is_dark);
-    ensure_pair(&mut p.on_primary, &[p.primary], !is_dark);
-    ensure_pair(&mut p.on_primary_container, &[p.primary_container], is_dark);
-    ensure_pair(&mut p.on_secondary_container, &[p.secondary_container], is_dark);
-    ensure_pair(&mut p.on_tertiary, &[p.tertiary], !is_dark);
+    ensure_pair(&mut p.on_surface, &all_surfaces, is_dark, false);
+    ensure_pair(&mut p.on_surface_variant, &all_surfaces, is_dark, false);
+    ensure_pair(&mut p.on_primary, &[p.primary], !is_dark, is_dark);
+    ensure_pair(&mut p.on_primary_container, &[p.primary_container], is_dark, false);
+    ensure_pair(&mut p.on_secondary, &[p.secondary], !is_dark, is_dark);
+    ensure_pair(&mut p.on_secondary_container, &[p.secondary_container], is_dark, false);
+    ensure_pair(&mut p.on_tertiary, &[p.tertiary], !is_dark, is_dark);
+    ensure_pair(&mut p.on_tertiary_container, &[p.tertiary_container], is_dark, false);
+    ensure_pair(&mut p.on_error, &[p.error], !is_dark, is_dark);
+    ensure_pair(&mut p.on_error_container, &[p.error_container], is_dark, false);
+    ensure_pair(&mut p.inverse_on_surface, &[p.inverse_surface], !is_dark, false);
 }
 
 #[cfg(test)]
@@ -1329,5 +1541,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn color_spec_2025_presets_pass_contrast_and_dark_ink_on_dark_primaries() {
+        for preset in M3eColorPreset::ALL {
+            for is_dark in [true, false] {
+                let p = palette_for_preset(
+                    preset,
+                    M3eColorScheme::Expressive,
+                    M3eContrast::Standard,
+                    is_dark,
+                );
+                for (name, fg, bg) in [
+                    ("on_primary/primary", p.on_primary, p.primary),
+                    ("on_secondary/secondary", p.on_secondary, p.secondary),
+                    ("on_tertiary/tertiary", p.on_tertiary, p.tertiary),
+                    ("on_surface/surface", p.on_surface, p.surface),
+                    ("on_surface_variant/surface", p.on_surface_variant, p.surface),
+                ] {
+                    let ratio = contrast_ratio(fg, bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{preset:?} dark={is_dark} {name} contrast {ratio:.2} < 4.5"
+                    );
+                }
+                if is_dark {
+                    assert!(
+                        relative_luminance(p.on_primary) < relative_luminance(p.primary),
+                        "{preset:?} dark mode on_primary must be darker ink than primary"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dark_surfaces_follow_2025_monotonic_lightness_progression() {
+        assert_eq!(tone_to_oklch_l(0.0), 0.0);
+        assert!((tone_to_oklch_l(100.0) - 1.0).abs() < 1e-4);
+
+        for scheme in M3eColorScheme::ALL {
+            for contrast in M3eContrast::ALL {
+                let p = generate_palette(DEFAULT_M3E_SEED, scheme, contrast, true);
+                let l_lowest = relative_luminance(p.surface_container_lowest);
+                let l_low = relative_luminance(p.surface_container_low);
+                let l_mid = relative_luminance(p.surface_container);
+                let l_high = relative_luminance(p.surface_container_high);
+                let l_highest = relative_luminance(p.surface_container_highest);
+                assert!(
+                    l_lowest < l_low && l_low < l_mid && l_mid < l_high && l_high < l_highest,
+                    "dark surfaces not strictly monotonic for {scheme:?} {contrast:?}: {l_lowest:.5} < {l_low:.5} < {l_mid:.5} < {l_high:.5} < {l_highest:.5}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dislike_correction_lifts_muddy_dark_olive_seeds() {
+        let (fl, fc, fh) = fix_if_disliked_oklch(0.41, 0.08, 108.0);
+        assert!((fl - 0.68).abs() < 1e-5);
+        assert!((fc - 0.08).abs() < 1e-5);
+        assert!((fh - 108.0).abs() < 1e-5);
+
+        // Muddy dark olive solid image must be lifted out of the disliked lightness band.
+        let olive = make_solid_rgba(48, 48, [75, 78, 22, 255]);
+        let seed = extract_dominant_seed(&olive, 48, 48);
+        let (l, c, h) = rgb_to_oklch(seed[0], seed[1], seed[2]);
+        assert!(
+            l > 0.62,
+            "expected dislike correction to lift olive seed lightness > 0.62, got L={l:.3}, C={c:.3}, H={h:.1}"
+        );
     }
 }

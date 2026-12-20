@@ -1,16 +1,15 @@
-//! Material 3 Expressive (M3E) Focus View & shared Up Next queue body (Wave UI-2a).
+//! Material 3 Expressive (M3E) Focus View & shared Up Next queue body (Wave UI-2a / UI-2b).
 //!
-//! - Replaces the stretched Bento fullscreen with a dedicated desktop Focus View:
-//!   Top Bar (`v` collapse, draggable titlebar, subtle Studio gear, Window Controls)
-//!   Main Split Stage (Left: centered artwork + title/artist, Right: Autoplay similar + Up Next)
-//!   Bottom Full-Width Player Bar (Thumb/Like | Shuffle/Transport/Repeat + Seekbar | Volume/AutoDJ/Queue/Collapse)
+//! - Top Bar (`v` collapse, draggable titlebar, subtle Studio gear, Window Controls)
+//! - Main Split Stage (Left: centered artwork + title/artist, Right: Autoplay similar + Up Next)
+//! - Uses the shared persistent bottom player bar rendered by `shell.rs`
 //! - Strictly D3D11 UNORM-safe (`unorm_*`), zero blur, zero-idle settle (`needs_repaint == false`).
 
 use bong::config::{AppLanguage, M3eMotionPreset};
-use bong::models::{RepeatMode, Track};
+use bong::models::Track;
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Layout, Margin, Rect, Response,
-    RichText, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Layout, Margin, Painter, Rect,
+    Response, RichText, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
 use crate::ui::artwork::ArtworkCache;
@@ -21,10 +20,8 @@ use crate::ui::color::{unorm_black, unorm_tint};
 use crate::ui::i18n::{self, M3eTextKey};
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::controls::{
-    ExpressiveSwitchState, SeekbarSpringState, SquircleToggleState, TransportGroupState,
-    concentric_corner_radius, concentric_radius, m3e_expressive_switch, m3e_pill_action_button,
-    m3e_pill_volume_slider, m3e_seekbar_with_timestamps, m3e_squircle_icon_button,
-    m3e_transport_button_group,
+    ExpressiveSwitchState, concentric_corner_radius, concentric_radius, m3e_expressive_switch,
+    m3e_pill_action_button,
 };
 use crate::ui::m3e::motion::{FAST_SPATIAL, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes::{self, M3eShapeKind};
@@ -38,16 +35,11 @@ use super::shell::{
 };
 
 pub const FOCUS_BOTTOM_BAR_H: f32 = 96.0;
-const QUEUE_ROW_H: f32 = 54.0;
-const QUEUE_ROW_GAP: f32 = 6.0;
+pub const QUEUE_SCROLLBAR_GUTTER_PX: f32 = 14.0;
+const QUEUE_ROW_H: f32 = 52.0;
+const QUEUE_ROW_GAP: f32 = 4.0;
 
 pub struct FocusViewState {
-    seekbar: SeekbarSpringState,
-    transport_group: TransportGroupState,
-    like_btn: SquircleToggleState,
-    shuffle_btn: SquircleToggleState,
-    repeat_btn: SquircleToggleState,
-    queue_btn: SquircleToggleState,
     auto_vibe_switch: ExpressiveSwitchState,
     art_hover_spring: Spring1D,
     pub up_next_open: bool,
@@ -56,12 +48,6 @@ pub struct FocusViewState {
 impl Default for FocusViewState {
     fn default() -> Self {
         Self {
-            seekbar: SeekbarSpringState::default(),
-            transport_group: TransportGroupState::default(),
-            like_btn: SquircleToggleState::default(),
-            shuffle_btn: SquircleToggleState::default(),
-            repeat_btn: SquircleToggleState::default(),
-            queue_btn: SquircleToggleState::new(true, M3eMotionPreset::Expressive),
             auto_vibe_switch: ExpressiveSwitchState::default(),
             art_hover_spring: Spring1D::new(0.0, FAST_SPATIAL),
             up_next_open: true,
@@ -72,10 +58,28 @@ impl Default for FocusViewState {
 impl FocusViewState {
     pub(super) fn set_up_next_open_snapped(&mut self, open: bool) {
         self.up_next_open = open;
-        self.queue_btn
-            .morph_spring
-            .snap(if open { 1.0 } else { 0.0 });
     }
+}
+
+/// Paints a UNORM-safe 4-vertex vertical linear fade gradient (`color -> TRANSPARENT` when
+/// `fade_top`, or `TRANSPARENT -> color` when `!fade_top`). Zero Kawase blur.
+pub fn paint_vertical_edge_fade(painter: &Painter, rect: Rect, color: Color32, fade_top: bool) {
+    if !rect.is_positive() || color == Color32::TRANSPARENT {
+        return;
+    }
+    let (top_col, bot_col) = if fade_top {
+        (color, Color32::TRANSPARENT)
+    } else {
+        (Color32::TRANSPARENT, color)
+    };
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top_col);
+    mesh.colored_vertex(rect.right_top(), top_col);
+    mesh.colored_vertex(rect.right_bottom(), bot_col);
+    mesh.colored_vertex(rect.left_bottom(), bot_col);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 #[derive(Default)]
@@ -144,11 +148,11 @@ pub(super) fn render_m3e_queue_panel_body(
         .fill(unorm_tint(palette.surface_container_high, 0.72))
         .corner_radius(inner_r)
         .stroke(Stroke::NONE)
-        .inner_margin(Margin::symmetric(12, 6))
+        .inner_margin(Margin::symmetric(10, 4))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), 32.0),
+                vec2(ui.available_width(), 26.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.label(
@@ -168,7 +172,7 @@ pub(super) fn render_m3e_queue_panel_body(
             );
         });
 
-    ui.add_space(8.0);
+    ui.add_space(6.0);
 
     // 2) Bounded scrollable Up Next list strictly clipped inside remaining vertical space.
     if input.state.queue.is_empty() {
@@ -215,14 +219,14 @@ pub(super) fn render_m3e_queue_panel_body(
         Layout::top_down(Align::LEFT),
         |ui| {
             ui.set_clip_rect(scroll_bounds.intersect(ui.clip_rect()));
-            egui::ScrollArea::vertical()
+            let scroll_out = egui::ScrollArea::vertical()
                 .id_salt(scroll_id)
                 .max_height(scroll_h)
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = QUEUE_ROW_GAP;
-                    let row_w = ui.available_width().max(60.0);
+                    let row_w = (ui.available_width() - QUEUE_SCROLLBAR_GUTTER_PX).max(60.0);
                     let list_top = ui.cursor().min.y;
                     let queue_len = input.state.queue.len();
                     let queue_tracks: Vec<Track> = input.state.queue.iter().cloned().collect();
@@ -336,8 +340,29 @@ pub(super) fn render_m3e_queue_panel_body(
                     {
                         actions.insert_queue_at = Some((gap, track));
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(16.0);
                 });
+
+            let fade_painter = ui.painter().with_clip_rect(scroll_bounds.intersect(ui.clip_rect()));
+            if scroll_out.state.offset.y > 1.0 {
+                let top_h = 20.0_f32.min(scroll_bounds.height());
+                let top_fade = Rect::from_min_size(scroll_bounds.min, vec2(scroll_bounds.width(), top_h));
+                paint_vertical_edge_fade(&fade_painter, top_fade, palette.surface_container_low, true);
+            }
+            if scroll_out.state.offset.y + scroll_bounds.height() < scroll_out.content_size.y - 1.0
+            {
+                let bot_h = 24.0_f32.min(scroll_bounds.height());
+                let bot_fade = Rect::from_min_size(
+                    pos2(scroll_bounds.left(), scroll_bounds.bottom() - bot_h),
+                    vec2(scroll_bounds.width(), bot_h),
+                );
+                paint_vertical_edge_fade(
+                    &fade_painter,
+                    bot_fade,
+                    palette.surface_container_low,
+                    false,
+                );
+            }
         },
     );
 
@@ -436,7 +461,7 @@ fn paint_m3e_queue_row(
     let dur_str = format_duration_ms(track.duration_ms);
     let dur_galley = ui
         .painter()
-        .layout_no_wrap(dur_str, FontId::monospace(11.5), sub_fg);
+        .layout_no_wrap(dur_str, super::controls::font_mono_bold(ui.ctx(), 11.5), sub_fg);
     let right_pad = if remove_rect.is_some() { 34.0 } else { 10.0 };
     let dur_x = (row_rect.right() - right_pad - dur_galley.size().x).max(thumb_rect.right() + 40.0);
     ui.painter().galley(
@@ -448,8 +473,8 @@ fn paint_m3e_queue_row(
     let text_left = thumb_rect.right() + 12.0;
     let text_right = (dur_x - 10.0).max(text_left + 16.0);
     let text_rect = Rect::from_min_max(
-        pos2(text_left, row_rect.top() + 8.0),
-        pos2(text_right, row_rect.bottom() - 8.0),
+        pos2(text_left, row_rect.top() + 5.0),
+        pos2(text_right, row_rect.bottom() - 5.0),
     );
     let mut artist_clicked = false;
     ui.scope_builder(
@@ -458,6 +483,7 @@ fn paint_m3e_queue_row(
             .max_rect(text_rect),
         |ui| {
             ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
+            ui.spacing_mut().item_spacing.y = 1.0;
             ui.add(
                 egui::Label::new(
                     RichText::new(&track.title)
@@ -507,12 +533,14 @@ pub fn render_focus_view(
     is_dark: bool,
     classic: &ClassicShell,
     dt: f32,
+    focus_t: f32,
     settings_open: bool,
     focus_state: &mut FocusViewState,
     input: &mut ClassicFrameInput<'_>,
     out: &mut ClassicFrameOutput,
 ) -> FocusViewOutput {
     let mut focus_out = FocusViewOutput::default();
+    let vis_t = focus_t.clamp(0.06, 1.0);
     let motion = classic.appearance.m3e.motion_preset;
     let card_r = card_corner_radius(&classic.appearance.m3e);
     let track = input
@@ -521,7 +549,6 @@ pub fn render_focus_view(
         .as_ref()
         .or(input.state.loading_track.as_ref())
         .cloned();
-    let is_liked = track.as_ref().is_some_and(|t| input.liked_ids.contains(&t.id));
 
     // 1) Top Bar: collapse chevron at left, draggable spacer, icon-only Studio + window chrome at right.
     egui::TopBottomPanel::top("m3e_focus_top_bar")
@@ -665,608 +692,344 @@ pub fn render_focus_view(
             });
         });
 
-    // 2) Full-Width Bottom Player Bar (`FOCUS_BOTTOM_BAR_H`).
-    egui::TopBottomPanel::bottom("m3e_focus_bottom_bar")
-        .exact_height(FOCUS_BOTTOM_BAR_H)
-        .show_separator_line(false)
-        .frame(
-            Frame::new()
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::NONE)
-                .inner_margin(Margin {
-                    left: 22,
-                    right: 22,
-                    top: 4,
-                    bottom: 10,
-                }),
-        )
-        .show(ctx, |ui| {
-            Frame::new()
-                .fill(unorm_tint(palette.surface_container_high, 0.95))
-                .corner_radius(CornerRadius::same(24))
-                .stroke(Stroke::NONE)
-                .inner_margin(Margin::symmetric(16, 8))
-                .show(ui, |ui| {
-                    let bar_w = ui.available_width().max(320.0);
-                    let left_w = (bar_w * 0.25).clamp(160.0, 290.0);
-                    let right_w = if bar_w >= 980.0 {
-                        316.0
-                    } else if bar_w >= 760.0 {
-                        220.0
-                    } else {
-                        132.0
-                    };
-                    let center_w = (bar_w - left_w - right_w - 24.0).max(200.0);
-                    let bar_h = 66.0;
-                    let (row_rect, _) =
-                        ui.allocate_exact_size(vec2(bar_w, bar_h), Sense::hover());
-
-                    let left_rect = Rect::from_min_size(row_rect.min, vec2(left_w, bar_h));
-                    let right_rect = Rect::from_min_size(
-                        pos2((row_rect.right() - right_w).max(left_rect.right() + 8.0), row_rect.top()),
-                        vec2(right_w, bar_h),
-                    );
-                    let center_left = (left_rect.right() + 12.0).min(right_rect.left());
-                    let center_right = (right_rect.left() - 12.0).max(center_left);
-                    let center_rect = Rect::from_min_max(
-                        pos2(center_left, row_rect.top()),
-                        pos2(center_right, row_rect.bottom()),
-                    );
-
-                    // Left: mini-thumb + title/artist + Like toggle.
-                    ui.scope_builder(
-                        UiBuilder::new().id_salt("m3e_focus_bar_left").max_rect(left_rect),
-                        |ui| {
-                            ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
-                                let (thumb_r, _) =
-                                    ui.allocate_exact_size(vec2(46.0, 46.0), Sense::hover());
-                                let tex_id = track
-                                    .as_ref()
-                                    .and_then(|t| t.artwork_url.as_deref())
-                                    .and_then(|u| input.artwork.get_or_request(ui.ctx(), u));
-                                let thumb_r_corner = concentric_corner_radius(24.0, 8.0);
-                                if let Some(id) = tex_id {
-                                    egui::Image::from_texture(egui::load::SizedTexture::new(
-                                        id,
-                                        thumb_r.size(),
-                                    ))
-                                    .corner_radius(thumb_r_corner)
-                                    .paint_at(ui, thumb_r);
-                                } else {
-                                    ui.painter().rect_filled(
-                                        thumb_r,
-                                        thumb_r_corner,
-                                        palette.secondary_container,
-                                    );
-                                    vector::paint_icon(
-                                        ui.painter(),
-                                        IconKey::MusicNote,
-                                        thumb_r.center(),
-                                        18.0,
-                                        palette.on_secondary_container,
-                                    );
-                                }
-
-                                let txt_w = (left_w - 46.0 - 36.0 - 22.0).max(40.0);
-                                ui.allocate_ui_with_layout(
-                                    vec2(txt_w, 46.0),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        ui.set_max_width(txt_w);
-                                        ui.spacing_mut().item_spacing.y = 1.0;
-                                        let title = track
-                                            .as_ref()
-                                            .map(|t| t.title.as_str())
-                                            .unwrap_or_else(|| {
-                                                i18n::m3e_text(lang, M3eTextKey::NoTrackPlaying)
-                                            });
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(title)
-                                                    .font(font_semibold(ui.ctx(), 13.0))
-                                                    .color(palette.on_surface),
-                                            )
-                                            .truncate()
-                                            .selectable(false),
-                                        );
-                                        if let Some(ref t) = track {
-                                            let art_resp = ui
-                                                .add(
-                                                    egui::Label::new(
-                                                        RichText::new(&t.artist)
-                                                            .font(font_body(ui.ctx(), 11.5))
-                                                            .color(palette.on_surface_variant),
-                                                    )
-                                                    .truncate()
-                                                    .selectable(false)
-                                                    .sense(Sense::click()),
-                                                )
-                                                .on_hover_cursor(CursorIcon::PointingHand);
-                                            if art_resp.clicked() {
-                                                focus_out.close_requested = true;
-                                                out.player_actions.open_artist = Some((
-                                                    t.artist.clone(),
-                                                    t.permalink_url.clone(),
-                                                ));
-                                            }
-                                        }
-                                    },
-                                );
-
-                                let (like_r, like_rep) = m3e_squircle_icon_button(
-                                    ui,
-                                    is_liked,
-                                    vec2(32.0, 32.0),
-                                    palette,
-                                    motion,
-                                    &mut focus_state.like_btn,
-                                    |painter, r, fg| {
-                                        vector::paint_icon(
-                                            painter,
-                                            if is_liked {
-                                                IconKey::HeartFilled
-                                            } else {
-                                                IconKey::HeartOutline
-                                            },
-                                            r.center(),
-                                            14.0,
-                                            fg,
-                                        );
-                                    },
-                                );
-                                focus_out.needs_repaint |= like_rep;
-                                if like_r.clicked() {
-                                    if let Some(ref t) = track {
-                                        out.player_actions.toggle_like_track = Some(t.clone());
-                                    }
-                                }
-                            });
-                        },
-                    );
-
-                    // Center: Shuffle + Transport + Repeat over expressive seekbar with elapsed/total.
-                    ui.scope_builder(
-                        UiBuilder::new()
-                            .id_salt("m3e_focus_bar_center")
-                            .max_rect(center_rect),
-                        |ui| {
-                            ui.set_clip_rect(center_rect.intersect(ui.clip_rect()));
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                let ctrl_row_w = 248.0_f32.min(center_w);
-                                let side_pad = ((center_rect.width() - ctrl_row_w) * 0.5).max(0.0);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    if side_pad > 0.0 {
-                                        ui.add_space(side_pad);
-                                    }
-
-                                    let (shuf_r, shuf_rep) = m3e_squircle_icon_button(
-                                        ui,
-                                        input.state.shuffle_enabled,
-                                        vec2(32.0, 32.0),
-                                        palette,
-                                        motion,
-                                        &mut focus_state.shuffle_btn,
-                                        |painter, r, fg| {
-                                            vector::paint_icon(
-                                                painter,
-                                                IconKey::Shuffle,
-                                                r.center(),
-                                                14.0,
-                                                fg,
-                                            );
-                                        },
-                                    );
-                                    focus_out.needs_repaint |= shuf_rep;
-                                    if shuf_r.clicked() {
-                                        out.player_actions.toggle_shuffle = true;
-                                    }
-
-                                    let t_out = m3e_transport_button_group(
-                                        ui,
-                                        input.state.is_playing,
-                                        34.0,
-                                        palette,
-                                        motion,
-                                        &mut focus_state.transport_group,
-                                    );
-                                    focus_out.needs_repaint |= t_out.needs_repaint;
-                                    if t_out.prev {
-                                        out.player_actions.prev = true;
-                                    }
-                                    if t_out.toggle_pause {
-                                        out.player_actions.toggle_pause = true;
-                                    }
-                                    if t_out.next {
-                                        out.player_actions.next = true;
-                                    }
-
-                                    let repeat_on = input.state.repeat_mode != RepeatMode::Off;
-                                    let repeat_icon = match input.state.repeat_mode {
-                                        RepeatMode::One => IconKey::RepeatOne,
-                                        RepeatMode::Off | RepeatMode::All => IconKey::Repeat,
-                                    };
-                                    let (rep_r, rep_anim) = m3e_squircle_icon_button(
-                                        ui,
-                                        repeat_on,
-                                        vec2(32.0, 32.0),
-                                        palette,
-                                        motion,
-                                        &mut focus_state.repeat_btn,
-                                        |painter, r, fg| {
-                                            vector::paint_icon(
-                                                painter,
-                                                repeat_icon,
-                                                r.center(),
-                                                14.0,
-                                                fg,
-                                            );
-                                        },
-                                    );
-                                    focus_out.needs_repaint |= rep_anim;
-                                    if rep_r
-                                        .on_hover_text(i18n::m3e_text(lang, M3eTextKey::Repeat))
-                                        .clicked()
-                                    {
-                                        out.player_actions.cycle_repeat = true;
-                                    }
-                                });
-
-                                let dur_ms = input
-                                    .state
-                                    .duration_ms
-                                    .max(track.as_ref().map_or(0, |t| t.duration_ms));
-                                let pos_ms = classic
-                                    .seek_latch
-                                    .wheel_target_ms
-                                    .unwrap_or(input.state.position_ms)
-                                    .min(dur_ms.max(input.state.position_ms));
-                                focus_out.needs_repaint |= m3e_seekbar_with_timestamps(
-                                    ui,
-                                    pos_ms,
-                                    dur_ms,
-                                    input.state.is_playing,
-                                    palette,
-                                    motion,
-                                    &mut focus_state.seekbar,
-                                    input.seek_wheel,
-                                    &mut out.player_actions,
-                                );
-                            });
-                        },
-                    );
-
-                    // Right: Volume slider (with VolumeWheel) + AutoDJ status + Queue + Collapse.
-                    ui.scope_builder(
-                        UiBuilder::new()
-                            .id_salt("m3e_focus_bar_right")
-                            .max_rect(right_rect),
-                        |ui| {
-                            ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-
-                                let (col_r, col_resp) =
-                                    ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
-                                let col_resp = col_resp
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(i18n::m3e_text(lang, M3eTextKey::CollapseFocus));
-                                ui.painter().circle_filled(
-                                    col_r.center(),
-                                    16.0,
-                                    if col_resp.hovered() {
-                                        palette.surface_container_highest
-                                    } else {
-                                        palette.surface_container
-                                    },
-                                );
-                                vector::paint_icon(
-                                    ui.painter(),
-                                    IconKey::ChevronDown,
-                                    col_r.center(),
-                                    14.0,
-                                    palette.on_surface,
-                                );
-                                if col_resp.clicked() {
-                                    focus_out.close_requested = true;
-                                }
-
-                                let (q_r, q_rep) = m3e_squircle_icon_button(
-                                    ui,
-                                    focus_state.up_next_open,
-                                    vec2(32.0, 32.0),
-                                    palette,
-                                    motion,
-                                    &mut focus_state.queue_btn,
-                                    |painter, r, fg| {
-                                        vector::paint_icon(
-                                            painter,
-                                            IconKey::UpNext,
-                                            r.center(),
-                                            14.0,
-                                            fg,
-                                        );
-                                    },
-                                );
-                                focus_out.needs_repaint |= q_rep;
-                                if q_r
-                                    .on_hover_text(i18n::m3e_text(lang, M3eTextKey::WidgetUpNext))
-                                    .clicked()
-                                {
-                                    focus_state.up_next_open = !focus_state.up_next_open;
-                                }
-
-                                if bar_w >= 760.0 {
-                                    let auto_on = input.state.auto_radio_enabled;
-                                    if m3e_pill_action_button(
-                                        ui,
-                                        i18n::m3e_text(lang, M3eTextKey::AutoDj),
-                                        auto_on,
-                                        palette.secondary_container,
-                                        palette.on_secondary_container,
-                                        palette.surface_container,
-                                        palette.on_surface_variant,
-                                        28.0,
-                                    )
-                                    .clicked()
-                                    {
-                                        out.view_actions.set_auto_radio_enabled = Some(!auto_on);
-                                    }
-                                }
-
-                                if bar_w >= 980.0 {
-                                    if let Some(next_vol) = m3e_pill_volume_slider(
-                                        ui,
-                                        input.state.volume,
-                                        palette,
-                                        64.0,
-                                        Some(input.volume_wheel),
-                                    ) {
-                                        out.player_actions.set_volume = Some(next_vol);
-                                    }
-                                }
-                            });
-                        },
-                    );
-                });
-        });
-
-    // 3) Main Split Stage: Left (centered when Up Next hidden, ~47% when open) | Right (~53% Up Next).
+    // 2) Main Split Stage inside CentralPanel (shared bottom player bar is already docked by shell.rs).
     egui::CentralPanel::default()
         .frame(Frame::NONE)
         .show(ctx, |ui| {
-            Frame::new()
-                .inner_margin(Margin::symmetric(28, 10))
-                .show(ui, |ui| {
-                    let stage = ui.available_rect_before_wrap();
-                    let w = stage.width().max(320.0);
-                    let h = stage.height().max(220.0);
-                    let gap = 24.0;
-                    let (left_w, left_rect, right_rect) = if focus_state.up_next_open {
-                        let lw = ((w - gap) * 0.47).floor().max(180.0);
-                        let lr = Rect::from_min_size(stage.min, vec2(lw, h));
-                        let rr = Rect::from_min_max(
-                            pos2((lr.right() + gap).min(stage.right()), stage.top()),
-                            stage.max,
-                        );
-                        (lw, lr, Some(rr))
-                    } else {
-                        (w, stage, None)
-                    };
-
-                    // Left stage: large centered artwork + title + artist.
-                    ui.scope_builder(
-                        UiBuilder::new()
-                            .id_salt("m3e_focus_stage_left")
-                            .max_rect(left_rect),
-                        |ui| {
-                            ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
-                            let art_dim = (left_w * 0.78).min(h * 0.62).clamp(160.0, 380.0);
-                            let block_h = art_dim + 92.0;
-                            let top_pad = ((h - block_h) * 0.46).max(8.0);
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(top_pad);
-                                let (art_base, art_resp) =
-                                    ui.allocate_exact_size(Vec2::splat(art_dim), Sense::click());
-                                let art_resp = art_resp.on_hover_cursor(CursorIcon::PointingHand);
-                                if art_resp.clicked() {
-                                    out.player_actions.toggle_pause = true;
-                                }
-
-                                focus_state
-                                    .art_hover_spring
-                                    .set_spec(SpringSpec::from_preset(motion));
-                                focus_state
-                                    .art_hover_spring
-                                    .set_target(if art_resp.hovered() { 1.0 } else { 0.0 });
-                                focus_out.needs_repaint |= focus_state.art_hover_spring.step(dt);
-
-                                let hover_t = focus_state.art_hover_spring.value.clamp(0.0, 1.0);
-                                let scale =
-                                    1.0 + 0.025 * focus_state.art_hover_spring.value.clamp(-0.05, 1.05);
-                                let art_rect = Rect::from_center_size(
-                                    art_base.center(),
-                                    Vec2::splat(art_dim * scale),
-                                );
-                                input.volume_wheel.cover(ui, art_rect, false);
-
-                                let poly = M3eShapeKind::Squircle.polygon();
-                                let tex_id = track
-                                    .as_ref()
-                                    .and_then(|t| t.artwork_url.as_deref())
-                                    .and_then(|u| input.artwork.get_or_request(ui.ctx(), u));
-                                shapes::paint_shape_shadow(
-                                    ui.painter(),
-                                    art_rect,
-                                    poly,
-                                    vec2(0.0, 12.0),
-                                    unorm_black(0.28),
-                                );
-                                shapes::paint_morphed_artwork(
-                                    ui.painter(),
-                                    art_rect,
-                                    poly,
-                                    tex_id,
-                                    palette.primary_container,
-                                    Color32::WHITE,
-                                );
-                                if tex_id.is_none() {
-                                    vector::paint_icon(
-                                        ui.painter(),
-                                        IconKey::MusicNote,
-                                        art_rect.center(),
-                                        (art_dim * 0.25).clamp(28.0, 72.0),
-                                        palette.on_primary_container,
-                                    );
-                                }
-                                if hover_t > 0.04 {
-                                    let r = (art_dim * 0.11).clamp(18.0, 32.0);
-                                    ui.painter().circle_filled(
-                                        art_rect.center(),
-                                        r,
-                                        unorm_tint(palette.scrim, 0.56 * hover_t),
-                                    );
-                                    vector::paint_icon(
-                                        ui.painter(),
-                                        if input.state.is_playing {
-                                            IconKey::Pause
-                                        } else {
-                                            IconKey::Play
-                                        },
-                                        art_rect.center(),
-                                        r * 0.85,
-                                        unorm_tint(Color32::WHITE, hover_t),
-                                    );
-                                }
-
-                                ui.add_space(16.0);
-                                let title_text = track
-                                    .as_ref()
-                                    .map(|t| t.title.as_str())
-                                    .unwrap_or_else(|| {
-                                        i18n::m3e_text(lang, M3eTextKey::NoTrackPlaying)
-                                    });
-                                let title_w = (left_w - 24.0).max(120.0);
-                                ui.allocate_ui_with_layout(
-                                    vec2(title_w, 34.0),
-                                    Layout::top_down(Align::Center),
-                                    |ui| {
-                                        ui.set_max_width(title_w);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(title_text)
-                                                    .font(font_display(ui.ctx(), 24.0))
-                                                    .color(palette.on_surface),
-                                            )
-                                            .truncate(),
-                                        );
-                                    },
-                                );
-                                if let Some(ref t) = track {
-                                    let art_lbl = ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new(&t.artist)
-                                                    .font(font_medium(ui.ctx(), 15.0))
-                                                    .color(palette.on_surface_variant),
-                                            )
-                                            .truncate()
-                                            .sense(Sense::click()),
-                                        )
-                                        .on_hover_cursor(CursorIcon::PointingHand);
-                                    if art_lbl.clicked() {
-                                        focus_out.close_requested = true;
-                                        out.player_actions.open_artist =
-                                            Some((t.artist.clone(), t.permalink_url.clone()));
-                                    }
-                                }
-                            });
-                        },
-                    );
-
-                    // Right stage: tonal Up Next card with Autoplay similar + scrollable queue.
-                    if let Some(right_rect) = right_rect {
-                        let outer_r_px = f32::from(card_r.nw);
-                        ui.scope_builder(
-                            UiBuilder::new()
-                                .id_salt("m3e_focus_stage_right")
-                                .max_rect(right_rect),
-                            |ui| {
-                                ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
-                                Frame::new()
-                                    .fill(unorm_tint(palette.surface_container_low, 0.90))
-                                    .corner_radius(card_r)
-                                    .stroke(Stroke::NONE)
-                                    .inner_margin(Margin::same(18))
-                                    .show(ui, |ui| {
-                                        let card_inner_w = (right_rect.width() - 36.0).max(120.0);
-                                        let card_inner_h = (right_rect.height() - 36.0).max(120.0);
-                                        ui.set_min_size(vec2(card_inner_w, card_inner_h));
-                                        ui.set_max_size(vec2(card_inner_w, card_inner_h));
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} ({})",
-                                                    i18n::m3e_text(lang, M3eTextKey::WidgetUpNext),
-                                                    input.state.queue.len()
-                                                ))
-                                                .font(font_semibold(ui.ctx(), 17.0))
-                                                .color(palette.on_surface),
-                                            );
-                                            if !input.state.queue.is_empty() {
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        if m3e_pill_action_button(
-                                                            ui,
-                                                            i18n::m3e_text(
-                                                                lang,
-                                                                M3eTextKey::ClearQueue,
-                                                            ),
-                                                            false,
-                                                            palette.secondary_container,
-                                                            palette.on_secondary_container,
-                                                            palette.surface_container_high,
-                                                            palette.on_surface_variant,
-                                                            28.0,
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            out.view_actions.clear_queue = true;
-                                                        }
-                                                    },
-                                                );
-                                            }
-                                        });
-                                        ui.add_space(10.0);
-                                        focus_out.needs_repaint |= render_m3e_queue_panel_body(
-                                            ui,
-                                            Id::new("m3e_focus_up_next_list"),
-                                            "m3e_focus_up_next_scroll",
-                                            palette,
-                                            lang,
-                                            is_dark,
-                                            motion,
-                                            outer_r_px,
-                                            18.0,
-                                            classic,
-                                            input,
-                                            &mut focus_state.auto_vibe_switch,
-                                            &mut out.view_actions,
-                                            &mut out.player_actions.open_external_url,
-                                        );
-                                        if out.view_actions.open_artist_by_name.is_some() {
-                                            focus_out.close_requested = true;
-                                        }
-                                    });
-                            },
-                        );
-                    }
-                });
+            render_focus_stage(
+                ui,
+                palette,
+                lang,
+                is_dark,
+                classic,
+                dt,
+                vis_t,
+                true,
+                motion,
+                card_r,
+                track.as_ref(),
+                focus_state,
+                input,
+                out,
+                &mut focus_out,
+            );
         });
 
     focus_out
+}
+
+/// Non-blocking fade/slide-out overlay while Focus View animates closed (`focus_t > 0.005`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_focus_closing_overlay(
+    ctx: &egui::Context,
+    palette: &M3ePalette,
+    lang: AppLanguage,
+    is_dark: bool,
+    classic: &ClassicShell,
+    dt: f32,
+    focus_t: f32,
+    bottom_inset: f32,
+    focus_state: &mut FocusViewState,
+    input: &mut ClassicFrameInput<'_>,
+    out: &mut ClassicFrameOutput,
+) {
+    let t = focus_t.clamp(0.0, 1.0);
+    if t <= 0.005 {
+        return;
+    }
+    let screen = ctx.screen_rect();
+    let top = (screen.top() + TOP_BAR_H).min(screen.bottom());
+    let bottom = (screen.bottom() - bottom_inset.max(0.0)).max(top);
+    let bounds = Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), bottom));
+    if !bounds.is_positive() {
+        return;
+    }
+    let track = input
+        .state
+        .active_track
+        .as_ref()
+        .or(input.state.loading_track.as_ref())
+        .cloned();
+    let motion = classic.appearance.m3e.motion_preset;
+    let card_r = card_corner_radius(&classic.appearance.m3e);
+    let mut dummy_out = FocusViewOutput::default();
+
+    egui::Area::new(Id::new("m3e_focus_closing_overlay"))
+        .order(egui::Order::Middle)
+        .interactable(false)
+        .movable(false)
+        .constrain(false)
+        .fade_in(false)
+        .fixed_pos(bounds.min)
+        .default_size(bounds.size())
+        .show(ctx, |ui| {
+            ui.set_clip_rect(bounds);
+            ui.painter()
+                .rect_filled(bounds, CornerRadius::ZERO, unorm_tint(palette.bg_base, 0.88 * t));
+            render_focus_stage(
+                ui,
+                palette,
+                lang,
+                is_dark,
+                classic,
+                dt,
+                t,
+                false,
+                motion,
+                card_r,
+                track.as_ref(),
+                focus_state,
+                input,
+                out,
+                &mut dummy_out,
+            );
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_focus_stage(
+    ui: &mut Ui,
+    palette: &M3ePalette,
+    lang: AppLanguage,
+    is_dark: bool,
+    classic: &ClassicShell,
+    dt: f32,
+    vis_t: f32,
+    interactive: bool,
+    motion: M3eMotionPreset,
+    card_r: CornerRadius,
+    track: Option<&Track>,
+    focus_state: &mut FocusViewState,
+    input: &mut ClassicFrameInput<'_>,
+    out: &mut ClassicFrameOutput,
+    focus_out: &mut FocusViewOutput,
+) {
+    let slide_y = (1.0 - vis_t) * 36.0;
+    Frame::new()
+        .inner_margin(Margin::symmetric(28, 10))
+        .show(ui, |ui| {
+            let base_stage = ui.available_rect_before_wrap();
+            let stage = base_stage.translate(vec2(0.0, slide_y));
+            let w = stage.width().max(320.0);
+            let h = stage.height().max(220.0);
+            let gap = 24.0;
+            let (left_w, left_rect, right_rect) = if focus_state.up_next_open {
+                let lw = ((w - gap) * 0.47).floor().max(180.0);
+                let lr = Rect::from_min_size(stage.min, vec2(lw, h));
+                let rr = Rect::from_min_max(
+                    pos2((lr.right() + gap).min(stage.right()), stage.top()),
+                    stage.max,
+                );
+                (lw, lr, Some(rr))
+            } else {
+                (w, stage, None)
+            };
+
+            // Left stage: large centered artwork + title + artist.
+            ui.scope_builder(
+                UiBuilder::new()
+                    .id_salt("m3e_focus_stage_left")
+                    .max_rect(left_rect),
+                |ui| {
+                    ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
+                    let art_dim = (left_w * 0.78).min(h * 0.62).clamp(160.0, 380.0);
+                    let block_h = art_dim + 92.0;
+                    let top_pad = ((h - block_h) * 0.46).max(8.0);
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(top_pad);
+                        let (art_base, art_resp) = ui.allocate_exact_size(
+                            Vec2::splat(art_dim),
+                            if interactive { Sense::click() } else { Sense::hover() },
+                        );
+                        if interactive {
+                            let art_resp = art_resp.on_hover_cursor(CursorIcon::PointingHand);
+                            if art_resp.clicked() {
+                                out.player_actions.toggle_pause = true;
+                            }
+                            focus_state
+                                .art_hover_spring
+                                .set_spec(SpringSpec::from_preset(motion));
+                            focus_state
+                                .art_hover_spring
+                                .set_target(if art_resp.hovered() { 1.0 } else { 0.0 });
+                            focus_out.needs_repaint |= focus_state.art_hover_spring.step(dt);
+                        }
+
+                        let hover_t = focus_state.art_hover_spring.value.clamp(0.0, 1.0);
+                        let scale =
+                            1.0 + 0.025 * focus_state.art_hover_spring.value.clamp(-0.05, 1.05);
+                        let art_rect = Rect::from_center_size(
+                            art_base.center(),
+                            Vec2::splat(art_dim * scale),
+                        );
+                        if interactive {
+                            input.volume_wheel.cover(ui, art_rect, false);
+                        }
+
+                        let poly = M3eShapeKind::Squircle.polygon();
+                        let tex_id = track
+                            .and_then(|t| t.artwork_url.as_deref())
+                            .and_then(|u| input.artwork.get_or_request(ui.ctx(), u));
+                        shapes::paint_shape_shadow(
+                            ui.painter(),
+                            art_rect,
+                            poly,
+                            vec2(0.0, 12.0),
+                            unorm_black(0.28 * vis_t),
+                        );
+                        shapes::paint_morphed_artwork(
+                            ui.painter(),
+                            art_rect,
+                            poly,
+                            tex_id,
+                            unorm_tint(palette.primary_container, vis_t),
+                            unorm_tint(Color32::WHITE, vis_t),
+                        );
+                        if tex_id.is_none() {
+                            vector::paint_icon(
+                                ui.painter(),
+                                IconKey::MusicNote,
+                                art_rect.center(),
+                                (art_dim * 0.25).clamp(28.0, 72.0),
+                                unorm_tint(palette.on_primary_container, vis_t),
+                            );
+                        }
+                        if hover_t > 0.04 {
+                            let r = (art_dim * 0.11).clamp(18.0, 32.0);
+                            ui.painter().circle_filled(
+                                art_rect.center(),
+                                r,
+                                unorm_tint(palette.scrim, 0.56 * hover_t * vis_t),
+                            );
+                            vector::paint_icon(
+                                ui.painter(),
+                                if input.state.is_playing {
+                                    IconKey::Pause
+                                } else {
+                                    IconKey::Play
+                                },
+                                art_rect.center(),
+                                r * 0.85,
+                                unorm_tint(Color32::WHITE, hover_t * vis_t),
+                            );
+                        }
+
+                        ui.add_space(16.0);
+                        let title_text = track
+                            .map(|t| t.title.as_str())
+                            .unwrap_or_else(|| i18n::m3e_text(lang, M3eTextKey::NoTrackPlaying));
+                        let title_w = (left_w - 24.0).max(120.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(title_w, 34.0),
+                            Layout::top_down(Align::Center),
+                            |ui| {
+                                ui.set_max_width(title_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(title_text)
+                                            .font(font_display(ui.ctx(), 24.0))
+                                            .color(unorm_tint(palette.on_surface, vis_t)),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                        if let Some(t) = track {
+                            let art_lbl = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(&t.artist)
+                                            .font(font_medium(ui.ctx(), 15.0))
+                                            .color(unorm_tint(palette.on_surface_variant, vis_t)),
+                                    )
+                                    .truncate()
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            if art_lbl.clicked() {
+                                focus_out.close_requested = true;
+                                out.player_actions.open_artist =
+                                    Some((t.artist.clone(), t.permalink_url.clone()));
+                            }
+                        }
+                    });
+                },
+            );
+
+            // Right stage: tonal Up Next card with Autoplay similar + scrollable queue.
+            if let Some(right_rect) = right_rect {
+                let outer_r_px = f32::from(card_r.nw);
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .id_salt("m3e_focus_stage_right")
+                        .max_rect(right_rect),
+                    |ui| {
+                        ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
+                        Frame::new()
+                            .fill(unorm_tint(palette.surface_container_low, 0.90 * vis_t))
+                            .corner_radius(card_r)
+                            .stroke(Stroke::NONE)
+                            .inner_margin(Margin::same(14))
+                            .show(ui, |ui| {
+                                let card_inner_w = (right_rect.width() - 28.0).max(120.0);
+                                let card_inner_h = (right_rect.height() - 28.0).max(120.0);
+                                ui.set_min_size(vec2(card_inner_w, card_inner_h));
+                                ui.set_max_size(vec2(card_inner_w, card_inner_h));
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} ({})",
+                                            i18n::m3e_text(lang, M3eTextKey::WidgetUpNext),
+                                            input.state.queue.len()
+                                        ))
+                                        .font(font_semibold(ui.ctx(), 15.5))
+                                        .color(unorm_tint(palette.on_surface, vis_t)),
+                                    );
+                                    if !input.state.queue.is_empty() {
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if m3e_pill_action_button(
+                                                    ui,
+                                                    i18n::m3e_text(lang, M3eTextKey::ClearQueue),
+                                                    false,
+                                                    palette.secondary_container,
+                                                    palette.on_secondary_container,
+                                                    palette.surface_container_high,
+                                                    palette.on_surface_variant,
+                                                    26.0,
+                                                )
+                                                .clicked()
+                                                {
+                                                    out.view_actions.clear_queue = true;
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                focus_out.needs_repaint |= render_m3e_queue_panel_body(
+                                    ui,
+                                    Id::new("m3e_focus_up_next_list"),
+                                    "m3e_focus_up_next_scroll",
+                                    palette,
+                                    lang,
+                                    is_dark,
+                                    motion,
+                                    outer_r_px,
+                                    14.0,
+                                    classic,
+                                    input,
+                                    &mut focus_state.auto_vibe_switch,
+                                    &mut out.view_actions,
+                                    &mut out.player_actions.open_external_url,
+                                );
+                                if out.view_actions.open_artist_by_name.is_some() {
+                                    focus_out.close_requested = true;
+                                }
+                            });
+                    },
+                );
+            }
+        });
 }

@@ -106,6 +106,11 @@ pub fn m3e_display(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("m3e_display".into()))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_mono_bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_mono_bold".into()))
+}
+
 #[cfg(windows)]
 fn windows_fonts_dir() -> std::path::PathBuf {
     std::env::var_os("SystemRoot")
@@ -224,24 +229,60 @@ fn load_windows_fallback_fonts() -> &'static [(String, Arc<FontData>)] {
 }
 
 #[cfg(windows)]
-fn load_windows_m3e_pairing_fonts() -> &'static [Option<&'static [u8]>; 5] {
-    static PAIRING_FONTS: OnceLock<[Option<&'static [u8]>; 5]> = OnceLock::new();
+struct WindowsM3ePairingBytes {
+    bahnschrift: Option<&'static [u8]>,
+    cambria_bold: Option<&'static [u8]>,
+    sitka_vf: Option<&'static [u8]>,
+    cambria_ttc: Option<&'static [u8]>,
+    georgia_bold: Option<&'static [u8]>,
+    georgia_reg: Option<&'static [u8]>,
+    consolas_bold: Option<&'static [u8]>,
+    cascadia_mono: Option<&'static [u8]>,
+}
+
+#[cfg(windows)]
+fn load_windows_m3e_pairing_fonts() -> &'static WindowsM3ePairingBytes {
+    static PAIRING_FONTS: OnceLock<WindowsM3ePairingBytes> = OnceLock::new();
     PAIRING_FONTS.get_or_init(|| {
         let fonts_dir = windows_fonts_dir();
         let map_opt = |name: &str| map_file_readonly_static(&fonts_dir.join(name));
-        [
-            map_opt("segoeuib.ttf"),
-            map_opt("seguisb.ttf"),
-            map_opt("georgiab.ttf"),
-            map_opt("georgia.ttf"),
-            map_opt("consolab.ttf"),
-        ]
+        WindowsM3ePairingBytes {
+            bahnschrift: map_opt("bahnschrift.ttf"),
+            cambria_bold: map_opt("cambriab.ttf"),
+            sitka_vf: map_opt("SitkaVF.ttf"),
+            cambria_ttc: map_opt("cambria.ttc"),
+            georgia_bold: map_opt("georgiab.ttf"),
+            georgia_reg: map_opt("georgia.ttf"),
+            consolas_bold: map_opt("consolab.ttf"),
+            cascadia_mono: map_opt("CascadiaMono.ttf"),
+        }
     })
 }
 
 #[cfg(not(windows))]
-fn load_windows_m3e_pairing_fonts() -> &'static [Option<&'static [u8]>; 5] {
-    &[None, None, None, None, None]
+struct WindowsM3ePairingBytes {
+    bahnschrift: Option<&'static [u8]>,
+    cambria_bold: Option<&'static [u8]>,
+    sitka_vf: Option<&'static [u8]>,
+    cambria_ttc: Option<&'static [u8]>,
+    georgia_bold: Option<&'static [u8]>,
+    georgia_reg: Option<&'static [u8]>,
+    consolas_bold: Option<&'static [u8]>,
+    cascadia_mono: Option<&'static [u8]>,
+}
+
+#[cfg(not(windows))]
+fn load_windows_m3e_pairing_fonts() -> &'static WindowsM3ePairingBytes {
+    &WindowsM3ePairingBytes {
+        bahnschrift: None,
+        cambria_bold: None,
+        sitka_vf: None,
+        cambria_ttc: None,
+        georgia_bold: None,
+        georgia_reg: None,
+        consolas_bold: None,
+        cascadia_mono: None,
+    }
 }
 
 /// Builds 5-weight Vietnamese-safe `FontDefinitions` (`Proportional` 400, `"light"` 300,
@@ -375,7 +416,11 @@ pub fn build_font_definitions(family: UiFontFamily, all_bold: bool) -> FontDefin
             .insert(FontFamily::Name("extrabold".into()), display_chain);
         fonts
             .families
-            .insert(FontFamily::Monospace, vec![mono_key, inter_regular.clone()]);
+            .insert(FontFamily::Monospace, vec![mono_key.clone(), inter_regular.clone()]);
+        fonts.families.insert(
+            FontFamily::Name("m3e_mono_bold".into()),
+            vec![mono_key, inter_regular.clone()],
+        );
     } else {
         fonts
             .families
@@ -403,7 +448,11 @@ pub fn build_font_definitions(family: UiFontFamily, all_bold: bool) -> FontDefin
             .insert(FontFamily::Name("extrabold".into()), display_chain);
         fonts
             .families
-            .insert(FontFamily::Monospace, vec![mono_key, inter_regular.clone()]);
+            .insert(FontFamily::Monospace, vec![mono_key.clone(), inter_regular.clone()]);
+        fonts.families.insert(
+            FontFamily::Name("m3e_mono_bold".into()),
+            vec![mono_key, inter_regular.clone()],
+        );
     }
 
     // Append Windows system Unicode/symbol/emoji/CJK fallbacks strictly at the END of every
@@ -425,6 +474,7 @@ pub fn build_font_definitions(family: UiFontFamily, all_bold: bool) -> FontDefin
             FontFamily::Name("display".into()),
             FontFamily::Name("extrabold".into()),
             FontFamily::Monospace,
+            FontFamily::Name("m3e_mono_bold".into()),
         ] {
             if let Some(chain) = fonts.families.get_mut(&fam) {
                 chain.extend(fallback_keys.iter().cloned());
@@ -457,21 +507,23 @@ pub fn build_m3e_font_definitions(all_bold: bool, pairing: M3eFontPairing) -> Fo
         .font_data
         .insert(pjs_bold.clone(), Arc::new(FontData::from_static(PJS_BOLD)));
 
-    let [segoe_b, segoe_sb, georgia_b, georgia_reg, consolas_b] =
-        *load_windows_m3e_pairing_fonts();
-    let mut insert_sys = |key: &str, bytes: Option<&'static [u8]>| -> Option<String> {
+    let sys = load_windows_m3e_pairing_fonts();
+    let mut insert_sys = |key: &str, bytes: Option<&'static [u8]>, ttc_idx: u32| -> Option<String> {
         bytes.map(|b| {
-            fonts
-                .font_data
-                .insert(key.to_owned(), Arc::new(FontData::from_static(b)));
+            let mut fd = FontData::from_static(b);
+            fd.index = ttc_idx;
+            fonts.font_data.insert(key.to_owned(), Arc::new(fd));
             key.to_owned()
         })
     };
-    let s_bold = insert_sys("m3e_segoe_bold", segoe_b);
-    let s_sb = insert_sys("m3e_segoe_sb", segoe_sb);
-    let g_bold = insert_sys("m3e_georgia_bold", georgia_b);
-    let g_reg = insert_sys("m3e_georgia_reg", georgia_reg);
-    let c_bold = insert_sys("m3e_consolas_bold", consolas_b);
+    let bahnschrift = insert_sys("m3e_bahnschrift", sys.bahnschrift, 0);
+    let cambria_b = insert_sys("m3e_cambria_bold", sys.cambria_bold, 0);
+    let sitka_vf = insert_sys("m3e_sitka_vf", sys.sitka_vf, 0);
+    let cambria_reg = insert_sys("m3e_cambria_reg", sys.cambria_ttc, 0);
+    let g_bold = insert_sys("m3e_georgia_bold", sys.georgia_bold, 0);
+    let g_reg = insert_sys("m3e_georgia_reg", sys.georgia_reg, 0);
+    let c_bold = insert_sys("m3e_consolas_bold", sys.consolas_bold, 0);
+    let cascadia_mono = insert_sys("m3e_cascadia_mono", sys.cascadia_mono, 0);
 
     let fallback_keys: Vec<String> = load_windows_fallback_fonts()
         .iter()
@@ -490,6 +542,13 @@ pub fn build_m3e_font_definitions(all_bold: bool, pairing: M3eFontPairing) -> Fo
             chain.push(k);
         }
     };
+
+    let mut mono_bold_chain = Vec::new();
+    opt_push(&mut mono_bold_chain, c_bold.clone());
+    opt_push(&mut mono_bold_chain, cascadia_mono.clone());
+    mono_bold_chain.push("bong_mono".to_owned());
+    mono_bold_chain.push("inter_regular".to_owned());
+    add_m3e_fam("m3e_mono_bold", mono_bold_chain);
 
     match pairing {
         M3eFontPairing::Rounded => {
@@ -516,31 +575,41 @@ pub fn build_m3e_font_definitions(all_bold: bool, pairing: M3eFontPairing) -> Fo
             );
         }
         M3eFontPairing::Geometric => {
-            add_m3e_fam("m3e_body", vec!["inter_regular".to_owned()]);
-            add_m3e_fam(
-                "m3e_medium",
-                vec!["inter_medium".to_owned(), "inter_regular".to_owned()],
-            );
+            let mut body_chain = Vec::new();
+            opt_push(&mut body_chain, bahnschrift.clone());
+            body_chain.push("inter_regular".to_owned());
+            add_m3e_fam("m3e_body", body_chain);
+
+            let mut med_chain = Vec::new();
+            opt_push(&mut med_chain, bahnschrift.clone());
+            med_chain.push("inter_medium".to_owned());
+            med_chain.push("inter_regular".to_owned());
+            add_m3e_fam("m3e_medium", med_chain);
+
             let mut sb_chain = Vec::new();
-            opt_push(&mut sb_chain, s_sb);
+            opt_push(&mut sb_chain, bahnschrift.clone());
             sb_chain.push("inter_semibold".to_owned());
             sb_chain.push("inter_regular".to_owned());
             add_m3e_fam("m3e_semibold", sb_chain);
 
             let mut disp_chain = Vec::new();
-            opt_push(&mut disp_chain, s_bold);
+            opt_push(&mut disp_chain, bahnschrift);
             disp_chain.push("inter_extrabold".to_owned());
             disp_chain.push("inter_regular".to_owned());
             add_m3e_fam("m3e_display", disp_chain);
         }
         M3eFontPairing::Editorial => {
             let mut body_chain = Vec::new();
+            opt_push(&mut body_chain, sitka_vf.clone());
+            opt_push(&mut body_chain, cambria_reg.clone());
             opt_push(&mut body_chain, g_reg.clone());
             body_chain.push(pjs_regular);
             body_chain.push("inter_regular".to_owned());
             add_m3e_fam("m3e_body", body_chain);
 
             let mut med_chain = Vec::new();
+            opt_push(&mut med_chain, sitka_vf.clone());
+            opt_push(&mut med_chain, cambria_reg);
             opt_push(&mut med_chain, g_reg);
             med_chain.push(pjs_medium);
             med_chain.push("inter_medium".to_owned());
@@ -548,6 +617,8 @@ pub fn build_m3e_font_definitions(all_bold: bool, pairing: M3eFontPairing) -> Fo
             add_m3e_fam("m3e_medium", med_chain);
 
             let mut sb_chain = Vec::new();
+            opt_push(&mut sb_chain, cambria_b.clone());
+            opt_push(&mut sb_chain, sitka_vf.clone());
             opt_push(&mut sb_chain, g_bold.clone());
             sb_chain.push(pjs_semibold);
             sb_chain.push("inter_semibold".to_owned());
@@ -555,26 +626,31 @@ pub fn build_m3e_font_definitions(all_bold: bool, pairing: M3eFontPairing) -> Fo
             add_m3e_fam("m3e_semibold", sb_chain);
 
             let mut disp_chain = Vec::new();
+            opt_push(&mut disp_chain, cambria_b);
+            opt_push(&mut disp_chain, sitka_vf);
             opt_push(&mut disp_chain, g_bold);
+            disp_chain.push(pjs_bold);
             disp_chain.push("inter_extrabold".to_owned());
             disp_chain.push("inter_regular".to_owned());
             add_m3e_fam("m3e_display", disp_chain);
         }
         M3eFontPairing::Mono => {
-            add_m3e_fam(
-                "m3e_body",
-                vec!["bong_mono".to_owned(), "inter_regular".to_owned()],
-            );
-            add_m3e_fam(
-                "m3e_medium",
-                vec![
-                    "bong_mono".to_owned(),
-                    "inter_medium".to_owned(),
-                    "inter_regular".to_owned(),
-                ],
-            );
+            let mut body_chain = Vec::new();
+            opt_push(&mut body_chain, cascadia_mono.clone());
+            body_chain.push("bong_mono".to_owned());
+            body_chain.push("inter_regular".to_owned());
+            add_m3e_fam("m3e_body", body_chain);
+
+            let mut med_chain = Vec::new();
+            opt_push(&mut med_chain, cascadia_mono.clone());
+            med_chain.push("bong_mono".to_owned());
+            med_chain.push("inter_medium".to_owned());
+            med_chain.push("inter_regular".to_owned());
+            add_m3e_fam("m3e_medium", med_chain);
+
             let mut sb_chain = Vec::new();
             opt_push(&mut sb_chain, c_bold.clone());
+            opt_push(&mut sb_chain, cascadia_mono.clone());
             sb_chain.push("bong_mono".to_owned());
             sb_chain.push("inter_semibold".to_owned());
             sb_chain.push("inter_regular".to_owned());
@@ -582,6 +658,7 @@ pub fn build_m3e_font_definitions(all_bold: bool, pairing: M3eFontPairing) -> Fo
 
             let mut disp_chain = Vec::new();
             opt_push(&mut disp_chain, c_bold);
+            opt_push(&mut disp_chain, cascadia_mono);
             disp_chain.push("bong_mono".to_owned());
             disp_chain.push("inter_extrabold".to_owned());
             disp_chain.push("inter_regular".to_owned());
@@ -823,7 +900,10 @@ mod tests {
     fn m3e_font_pairings_cover_vietnamese_stay_zero_copy_and_leave_classic_untouched() {
         let ctx = egui::Context::default();
         let classic_defs = build_font_definitions(UiFontFamily::Inter, false);
-        let sample = "Đang phát Gần đây & Gợi ý Sửa & Ghim Mở Đĩa Morph";
+        assert!(classic_defs
+            .families
+            .contains_key(&FontFamily::Name("m3e_mono_bold".into())));
+        let sample = "Đời Buồn Hàng đợi Không Trọng Lực Sống Chất Và Đẹp Trai ạ ộ ệ ư ơ ắ ằ ẳ ẵ ặ";
         let mut display_heads = std::collections::HashSet::new();
 
         for pairing in M3eFontPairing::ALL {
@@ -848,18 +928,30 @@ mod tests {
             let _ = ctx.run(Default::default(), |ctx| {
                 ctx.fonts(|f| {
                     for ch in sample.chars().filter(|c| !c.is_whitespace()) {
-                        assert!(
-                            f.has_glyph(&m3e_display(22.0), ch),
-                            "{pairing:?} m3e_display missing glyph '{ch}'"
-                        );
-                        assert!(
-                            f.has_glyph(&m3e_body(14.0), ch),
-                            "{pairing:?} m3e_body missing glyph '{ch}'"
-                        );
+                        for (role_name, font_id) in [
+                            ("m3e_display", m3e_display(22.0)),
+                            ("m3e_semibold", m3e_semibold(16.0)),
+                            ("m3e_medium", m3e_medium(14.0)),
+                            ("m3e_body", m3e_body(14.0)),
+                            ("m3e_mono_bold", m3e_mono_bold(13.0)),
+                        ] {
+                            assert!(
+                                f.has_glyph(&font_id, ch),
+                                "{pairing:?} {role_name} missing glyph '{ch}' (U+{:04X})",
+                                ch as u32
+                            );
+                        }
                     }
                 });
             });
         }
+        #[cfg(windows)]
+        assert_eq!(
+            display_heads.len(),
+            4,
+            "expected all 4 M3E font pairings to have distinct primary display heads on Windows, got {display_heads:?}"
+        );
+        #[cfg(not(windows))]
         assert!(
             display_heads.len() >= 3,
             "expected distinct M3E display chains across pairings, got {display_heads:?}"

@@ -1,10 +1,10 @@
-//! Material 3 Expressive (M3E) V8 desktop shell (Wave UI-1e).
+//! Material 3 Expressive (M3E) V8 desktop shell (Wave UI-1e..UI-2b).
 //!
-//! - Zero vertical sidebar: replaced by a 3-island Floating Top Pill Bar
+//! - Zero vertical sidebar: replaced by separated Floating Top Pill Islands (Brand | Nav | Search | Actions)
 //! - 100% static playful M3E Collage Backdrop behind all views (0% GPU idle)
-//! - Cohesive native M3E layouts across all 5 tabs (`Đang phát`, `Trang chủ`, `Khám phá`,
+//! - Cohesive native M3E layouts across all 5 tabs (`Vibe`, `Trang chủ`, `Khám phá`,
 //!   `Tìm kiếm`, `Thư viện`) + Artist & Playlist detail views, wired with `wheel.rs` + `arrive.rs`
-//! - Floating bottom `mini-dock` pill with `Mở Đĩa Morph` CTA on all non-Now-Playing views
+//! - Shared persistent floating bottom player bar (`96 px`) across Normal mode and Focus View
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ use bong::config::{
     AppLanguage, M3E_CARD_RADIUS_MAX, M3E_CARD_RADIUS_MIN, M3eColorPreset, UiFamily,
 };
 use bong::models::{
-    ArtistSummary, ChartKind, EXPLORE_GENRES, PlaylistSummary, StreamProtocol, Track,
+    ArtistSummary, ChartKind, EXPLORE_GENRES, PlaylistSummary, RepeatMode, StreamProtocol, Track,
 };
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id, LayerId,
@@ -28,7 +28,7 @@ use crate::ui::classic::preset::ThemeMode;
 use crate::ui::classic::shelf::{self, SmoothShelf};
 use crate::ui::classic::vector::{self, IconKey};
 use crate::ui::classic::{ClassicFrameInput, ClassicFrameOutput, ClassicShell};
-use crate::ui::color::{mix_rgb, unorm_black, unorm_tint};
+use crate::ui::color::{unorm_black, unorm_tint};
 use crate::ui::fonts::{
     install_m3e_fonts, m3e_body, m3e_display, m3e_medium, m3e_semibold, medium, regular, bold,
 };
@@ -39,15 +39,14 @@ use crate::ui::m3e::color::{
     generate_palette, palette_for_preset, parse_hex_rgb,
 };
 use crate::ui::m3e::controls::{
-    self, ExpressiveSwitchState, NavPillTabState, SeekbarSpringState, SquircleToggleState,
-    TransportGroupState, concentric_corner_radius, m3e_codec_chip, m3e_expressive_seekbar,
-    m3e_nav_pill_tab, m3e_pill_action_button, m3e_pill_volume_slider,
-    m3e_seekbar_with_timestamps, m3e_squircle_icon_button, m3e_transport_button_group,
-    m3e_vertical_scroll,
+    self, ExpressiveSwitchState, NavIndicatorSpring, NavPillTabState, SeekbarSpringState,
+    SquircleToggleState, TransportGroupState, concentric_corner_radius, m3e_nav_pill_tab_label,
+    m3e_pill_action_button, m3e_pill_volume_slider, m3e_seekbar_with_timestamps,
+    m3e_squircle_icon_button, m3e_transport_button_group, m3e_vertical_scroll,
 };
 use crate::ui::m3e::focus::{
-    FOCUS_BOTTOM_BAR_H, FocusViewState, m3e_drag_theme, render_focus_view,
-    render_m3e_queue_panel_body,
+    FOCUS_BOTTOM_BAR_H, FocusViewState, m3e_drag_theme, paint_vertical_edge_fade,
+    render_focus_closing_overlay, render_focus_view, render_m3e_queue_panel_body,
 };
 use crate::ui::m3e::motion::{FAST_SPATIAL, Spring1D, SpringSpec};
 use crate::ui::m3e::settings::{
@@ -67,12 +66,34 @@ use crate::ui::state::{
 use crate::ui::window_frame::{handle_drag_response, handle_edge_resize_hit_targets};
 
 pub const TOP_BAR_H: f32 = 76.0;
-pub const MINI_DOCK_H: f32 = 100.0;
+pub const SHARED_PLAYER_BAR_H: f32 = super::focus::FOCUS_BOTTOM_BAR_H;
+pub const MINI_DOCK_H: f32 = SHARED_PLAYER_BAR_H;
 pub const QUEUE_DRAWER_WIDTH_PX: f32 = 360.0;
 pub const SHELF_CARD_W: f32 = 160.0;
 pub const SHELF_CARD_GAP: f32 = 16.0;
-pub const SHELF_CARD_H: f32 = 216.0;
+pub const SHELF_CARD_H: f32 = 220.0;
 const GLOBAL_SEARCH_DEBOUNCE_SECS: f32 = 0.28;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum M3eSkeletonKind {
+    Home,
+    Explore,
+    Charts,
+    Library,
+}
+
+pub fn skeleton_kind_for(dest: M3eDestination, explore_kind: ChartKind) -> M3eSkeletonKind {
+    match dest {
+        M3eDestination::Explore => match explore_kind {
+            ChartKind::Top => M3eSkeletonKind::Charts,
+            ChartKind::Trending => M3eSkeletonKind::Explore,
+        },
+        M3eDestination::Library => M3eSkeletonKind::Library,
+        M3eDestination::Bento | M3eDestination::Home | M3eDestination::Search => {
+            M3eSkeletonKind::Home
+        }
+    }
+}
 
 /// Computes responsive grid column count and exact uniform card width (`2..=6` cols).
 pub fn compute_responsive_grid(
@@ -209,9 +230,38 @@ enum WallpaperAsyncEvent {
     },
 }
 
+struct SharedPlayerBarState {
+    synced: bool,
+    shuffle_btn: SquircleToggleState,
+    like_btn: SquircleToggleState,
+    repeat_btn: SquircleToggleState,
+    queue_btn: SquircleToggleState,
+    focus_btn: SquircleToggleState,
+    transport_group: TransportGroupState,
+    seekbar: SeekbarSpringState,
+    art_morph_spring: Spring1D,
+}
+
+impl Default for SharedPlayerBarState {
+    fn default() -> Self {
+        Self {
+            synced: false,
+            shuffle_btn: SquircleToggleState::default(),
+            like_btn: SquircleToggleState::default(),
+            repeat_btn: SquircleToggleState::default(),
+            queue_btn: SquircleToggleState::default(),
+            focus_btn: SquircleToggleState::default(),
+            transport_group: TransportGroupState::default(),
+            seekbar: SeekbarSpringState::default(),
+            art_morph_spring: Spring1D::new(0.0, FAST_SPATIAL),
+        }
+    }
+}
+
 pub struct M3eShellState {
     destination: M3eDestination,
     nav_tab_states: [NavPillTabState; 4],
+    nav_indicator: NavIndicatorSpring,
     home_hover_tiles: HashMap<u64, HoverMorphTileState>,
     bento_state: BentoState,
     settings_open: bool,
@@ -230,16 +280,16 @@ pub struct M3eShellState {
     wp_tx: mpsc::Sender<WallpaperAsyncEvent>,
     wp_rx: mpsc::Receiver<WallpaperAsyncEvent>,
     last_needs_repaint: bool,
-    mini_transport_group: TransportGroupState,
-    mini_art_morph_spring: Spring1D,
-    mini_seekbar: SeekbarSpringState,
-    mini_queue_btn: SquircleToggleState,
-    mini_focus_btn: SquircleToggleState,
+    shared_player_bar: SharedPlayerBarState,
     focus_view_open: bool,
+    focus_spring: Spring1D,
+    focus_synced: bool,
     focus_state: FocusViewState,
     queue_drawer_open: bool,
     queue_drawer_spring: Spring1D,
     queue_auto_vibe_switch: ExpressiveSwitchState,
+    last_nav_pill_rect: Rect,
+    last_search_pill_rect: Rect,
     last_right_island_rect: Rect,
     last_account_btn_rect: Option<Rect>,
     last_settings_drawer_rect: Option<Rect>,
@@ -259,6 +309,7 @@ impl Default for M3eShellState {
         Self {
             destination: M3eDestination::Bento,
             nav_tab_states: [NavPillTabState::default(); 4],
+            nav_indicator: NavIndicatorSpring::default(),
             home_hover_tiles: HashMap::new(),
             bento_state: BentoState::default(),
             settings_open: false,
@@ -277,16 +328,16 @@ impl Default for M3eShellState {
             wp_tx,
             wp_rx,
             last_needs_repaint: false,
-            mini_transport_group: TransportGroupState::default(),
-            mini_art_morph_spring: Spring1D::new(0.0, FAST_SPATIAL),
-            mini_seekbar: SeekbarSpringState::default(),
-            mini_queue_btn: SquircleToggleState::default(),
-            mini_focus_btn: SquircleToggleState::default(),
+            shared_player_bar: SharedPlayerBarState::default(),
             focus_view_open: false,
+            focus_spring: Spring1D::new(0.0, SpringSpec::default()),
+            focus_synced: false,
             focus_state: FocusViewState::default(),
             queue_drawer_open: false,
             queue_drawer_spring: Spring1D::new(0.0, FAST_SPATIAL),
             queue_auto_vibe_switch: ExpressiveSwitchState::default(),
+            last_nav_pill_rect: Rect::NOTHING,
+            last_search_pill_rect: Rect::NOTHING,
             last_right_island_rect: Rect::NOTHING,
             last_account_btn_rect: None,
             last_settings_drawer_rect: None,
@@ -375,6 +426,16 @@ impl M3eShellState {
         }
     }
 
+    #[inline]
+    pub fn last_nav_pill_rect(&self) -> Rect {
+        self.last_nav_pill_rect
+    }
+
+    #[inline]
+    pub fn last_search_pill_rect(&self) -> Rect {
+        self.last_search_pill_rect
+    }
+
     #[cfg(test)]
     pub fn last_right_island_rect(&self) -> Rect {
         self.last_right_island_rect
@@ -458,11 +519,8 @@ impl M3eShellState {
         mut input: ClassicFrameInput<'_>,
     ) -> ClassicFrameOutput {
         let now = Instant::now();
-        let dt = now
-            .saturating_duration_since(self.last_frame_at)
-            .as_secs_f32()
-            .clamp(0.0, 0.1);
         self.last_frame_at = now;
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
 
         crate::ui::arrive::begin_frame_with_speed(ctx, classic.appearance.anim_speed);
         crate::ui::classic::shelf::begin_frame(ctx);
@@ -584,7 +642,11 @@ impl M3eShellState {
         };
         let palette = *self.palette_cache.get_or_update(cache_key);
 
-        install_m3e_fonts(ctx, false, classic.appearance.m3e.font_pairing);
+        if install_m3e_fonts(ctx, false, classic.appearance.m3e.font_pairing) {
+            apply_m3e_style(ctx, &palette, is_dark);
+            self.last_applied_key = Some(cache_key);
+            ctx.request_repaint();
+        }
         let target_zoom = classic.appearance.ui_zoom.clamp(0.8, 1.5);
         if (target_zoom - self.last_applied_zoom).abs() > 0.001 {
             ctx.set_zoom_factor(target_zoom);
@@ -648,12 +710,54 @@ impl M3eShellState {
         }
 
         let in_focus = self.focus_view_open || input.window_fullscreen;
+        let motion = classic.appearance.m3e.motion_preset;
+        self.focus_spring.set_spec(SpringSpec::from_preset(motion));
+        if !self.focus_synced {
+            self.focus_synced = true;
+            if input.window_fullscreen && !self.focus_view_open {
+                self.focus_spring.snap(1.0);
+            }
+        }
+        self.focus_spring.set_target(if in_focus { 1.0 } else { 0.0 });
+        let focus_spring_repaint = self.focus_spring.step(dt);
+        let focus_t = self.focus_spring.value.clamp(0.0, 1.0);
+        let focus_visible = in_focus || focus_t > 0.005;
+
         if in_focus {
-            self.last_mini_dock_rect = None;
             self.queue_drawer_open = false;
             self.queue_drawer_spring.snap(0.0);
             self.last_queue_drawer_rect = None;
             input.account.popover_open = false;
+
+            let mut shared_bar_repaint = false;
+            let dock_resp = egui::TopBottomPanel::bottom("m3e_shared_player_bar")
+                .exact_height(SHARED_PLAYER_BAR_H)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .inner_margin(Margin {
+                            left: 22,
+                            right: 22,
+                            top: 4,
+                            bottom: 10,
+                        }),
+                )
+                .show(ctx, |ui| {
+                    shared_bar_repaint = self.render_shared_player_bar(
+                        ui,
+                        &palette,
+                        lang,
+                        classic,
+                        dt,
+                        true,
+                        &mut input,
+                        &mut out.player_actions,
+                    );
+                });
+            self.last_mini_dock_rect = Some(dock_resp.response.rect);
+
             let focus_out = render_focus_view(
                 ctx,
                 &palette,
@@ -661,13 +765,16 @@ impl M3eShellState {
                 is_dark,
                 classic,
                 dt,
+                focus_t,
                 self.settings_open,
                 &mut self.focus_state,
                 &mut input,
                 &mut out,
             );
+            let mut focus_toggled = false;
             if focus_out.close_requested {
                 self.focus_view_open = false;
+                focus_toggled = true;
                 if input.window_fullscreen {
                     out.win_actions.toggle_fullscreen = true;
                 }
@@ -680,6 +787,7 @@ impl M3eShellState {
             }
             if std::mem::take(&mut out.player_actions.toggle_now_playing) {
                 self.focus_view_open = false;
+                focus_toggled = true;
                 if input.window_fullscreen {
                     out.win_actions.toggle_fullscreen = true;
                 }
@@ -700,7 +808,7 @@ impl M3eShellState {
                     wallpaper_loading: self.wallpaper_loading,
                     wallpaper_error: wp_err_str,
                     top_inset: TOP_BAR_H,
-                    bottom_inset: FOCUS_BOTTOM_BAR_H,
+                    bottom_inset: SHARED_PLAYER_BAR_H,
                 },
             );
             self.apply_settings_drawer_output(
@@ -718,7 +826,7 @@ impl M3eShellState {
                 ctx,
                 &toast_theme,
                 &mut classic.toast,
-                FOCUS_BOTTOM_BAR_H,
+                SHARED_PLAYER_BAR_H,
                 now,
             );
 
@@ -729,6 +837,9 @@ impl M3eShellState {
             classic.shelf_scroll_active = crate::ui::classic::shelf::is_active(ctx);
             classic.row_drag_active = crate::ui::row_drag::is_dragging(input.row_drag);
             self.last_needs_repaint = focus_out.needs_repaint
+                || focus_spring_repaint
+                || focus_toggled
+                || shared_bar_repaint
                 || settings_out.needs_repaint
                 || input.state.is_buffering;
             if self.last_needs_repaint {
@@ -745,7 +856,7 @@ impl M3eShellState {
             && !initial_loading
             && is_m3e_background_loading(self.destination, &input);
 
-        // 4) Floating Top Pill Island Bar (zero vertical sidebar).
+        // 4) Floating Top Pill Island Bar (separated Brand | Nav | Search | Actions).
         let mut top_nav_repaint = false;
         egui::TopBottomPanel::top("m3e_floating_top_bar")
             .exact_height(TOP_BAR_H)
@@ -766,6 +877,7 @@ impl M3eShellState {
                     ui,
                     &palette,
                     lang,
+                    dt,
                     classic,
                     &mut input,
                     bg_loading,
@@ -793,16 +905,17 @@ impl M3eShellState {
             }
         }
 
-        // 5) Floating Bottom `mini-dock` Pill on all non-Now-Playing views.
-        let mut mini_dock_repaint = false;
+        // 5) Shared Persistent Bottom Player Bar (`SHARED_PLAYER_BAR_H = 96.0`).
+        let mut shared_bar_repaint = false;
         let show_bento_post_nav = self.destination == M3eDestination::Bento
             && input.playlist_page.is_none()
             && input.artist_page.is_none()
             && !out.view_actions.close_playlist_page
             && !out.view_actions.close_artist_page;
-        if !show_bento_post_nav {
-            let dock_resp = egui::TopBottomPanel::bottom("m3e_mini_dock")
-                .exact_height(MINI_DOCK_H)
+        let show_shared_bar = !show_bento_post_nav || focus_visible;
+        if show_shared_bar {
+            let dock_resp = egui::TopBottomPanel::bottom("m3e_shared_player_bar")
+                .exact_height(SHARED_PLAYER_BAR_H)
                 .show_separator_line(false)
                 .frame(
                     Frame::new()
@@ -816,15 +929,15 @@ impl M3eShellState {
                         }),
                 )
                 .show(ctx, |ui| {
-                    mini_dock_repaint = self.render_mini_dock(
+                    shared_bar_repaint = self.render_shared_player_bar(
                         ui,
                         &palette,
                         lang,
                         classic,
                         dt,
+                        false,
                         &mut input,
                         &mut out.player_actions,
-                        &mut out.view_actions,
                     );
                 });
             self.last_mini_dock_rect = Some(dock_resp.response.rect);
@@ -906,6 +1019,9 @@ impl M3eShellState {
                     let prev_views = std::mem::take(&mut out.view_actions);
                     out.view_actions = merge_views_actions(prev_views, bento_out.view_actions);
                 } else {
+                    let content_rect = ui.available_rect_before_wrap();
+                    ui.set_clip_rect(content_rect.intersect(ui.clip_rect()));
+
                     let cur_view_key = classic.current_view_key(
                         input.explore_state,
                         input.search_state,
@@ -921,12 +1037,19 @@ impl M3eShellState {
                     let card_r = card_corner_radius(&classic.appearance.m3e);
 
                     if initial_loading {
+                        let skel_kind = if input.playlist_page.is_some()
+                            || input.artist_page.is_some()
+                        {
+                            M3eSkeletonKind::Library
+                        } else {
+                            skeleton_kind_for(self.destination, input.explore_state.kind)
+                        };
                         Frame::new()
                             .inner_margin(Margin::symmetric(22, 8))
                             .fill(Color32::TRANSPARENT)
                             .stroke(Stroke::NONE)
                             .show(ui, |ui| {
-                                render_m3e_loading_skeleton(ui, &palette, card_r);
+                                render_m3e_loading_skeleton(ui, skel_kind, &palette, card_r);
                             });
                     } else {
                         let (page_actions, submit_q, hover_rep) = self.render_native_tab_view(
@@ -948,8 +1071,38 @@ impl M3eShellState {
                         let prev_views = std::mem::take(&mut out.view_actions);
                         out.view_actions = merge_views_actions(prev_views, page_actions);
                     }
+
+                    let fade_h = 28.0_f32.min(content_rect.height());
+                    if fade_h > 1.0 {
+                        let fade_rect = Rect::from_min_size(
+                            pos2(content_rect.left(), content_rect.bottom() - fade_h),
+                            vec2(content_rect.width(), fade_h),
+                        );
+                        paint_vertical_edge_fade(
+                            ui.painter(),
+                            fade_rect,
+                            unorm_tint(palette.bg_base, 0.94),
+                            false,
+                        );
+                    }
                 }
             });
+
+        if focus_visible {
+            render_focus_closing_overlay(
+                ctx,
+                &palette,
+                lang,
+                is_dark,
+                classic,
+                dt,
+                focus_t,
+                if show_shared_bar { SHARED_PLAYER_BAR_H } else { 0.0 },
+                &mut self.focus_state,
+                &mut input,
+                &mut out,
+            );
+        }
 
         if out.view_actions.go_search {
             self.destination = M3eDestination::Search;
@@ -970,8 +1123,8 @@ impl M3eShellState {
         }
 
         // 7) Right Slide-In `M3E Studio` Inspector & SoundCloud Account Popover.
-        let drawer_bottom_inset = if !show_bento_post_nav {
-            MINI_DOCK_H
+        let drawer_bottom_inset = if show_shared_bar {
+            SHARED_PLAYER_BAR_H
         } else {
             0.0
         };
@@ -1041,7 +1194,8 @@ impl M3eShellState {
 
         self.last_needs_repaint = top_nav_repaint
             || bento_needs_repaint
-            || mini_dock_repaint
+            || shared_bar_repaint
+            || focus_spring_repaint
             || page_hover_repaint
             || settings_out.needs_repaint
             || queue_drawer_repaint
@@ -1429,6 +1583,7 @@ impl M3eShellState {
         ui: &mut egui::Ui,
         palette: &M3ePalette,
         lang: AppLanguage,
+        dt: f32,
         classic: &mut ClassicShell,
         input: &mut ClassicFrameInput<'_>,
         bg_loading: bool,
@@ -1437,22 +1592,17 @@ impl M3eShellState {
         let mut needs_repaint = false;
         let bar_rect = ui.max_rect();
         let island_fill = unorm_tint(palette.surface_container_low, 0.88);
-        let pill_r = CornerRadius::same(24);
+        let pill_r = CornerRadius::same(22);
         let motion = classic.appearance.m3e.motion_preset;
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
 
-            // 1) Left Brand Island: circular 32 px `primary` badge (`B`) + bold Display `Bông`
+            // 1) Left Brand Island: circular 32 px `primary` badge (`B`) + bold Display `Bông` (`R_outer = 22`, `pad = 6`).
             let brand_resp = Frame::new()
                 .fill(island_fill)
                 .corner_radius(pill_r)
-                .inner_margin(Margin {
-                    left: 8,
-                    right: 14,
-                    top: 6,
-                    bottom: 6,
-                })
+                .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
@@ -1472,19 +1622,20 @@ impl M3eShellState {
                                 .font(font_display(ui.ctx(), 17.0))
                                 .color(palette.on_surface),
                         );
+                        ui.add_space(6.0);
                     });
                 });
             let left_end = brand_resp.response.rect.right();
 
-            // 2) Center Nav Island + Persistent Global Search Pill
+            // 2) Separated Center Islands: Navigation Pill + `10.0 px` gap + Search Pill.
             let tab_labels: [&str; 4] =
                 std::array::from_fn(|i| M3eDestination::TOP_TABS[i].label(lang));
-            let mut tabs_w = 24.0;
+            let mut tabs_w = 10.0;
             for lbl in tab_labels {
                 let g = ui
                     .painter()
                     .layout_no_wrap(lbl.to_string(), font_medium(ui.ctx(), 13.0), palette.on_surface);
-                tabs_w += (g.size().x + 28.0).max(62.0) + 4.0;
+                tabs_w += (g.size().x + 28.0).max(64.0) + 4.0;
             }
             let search_pill_w = if bar_rect.width() >= 1120.0 {
                 190.0
@@ -1493,7 +1644,7 @@ impl M3eShellState {
             } else {
                 116.0
             };
-            let center_est_w = tabs_w + search_pill_w + 16.0;
+            let center_est_w = tabs_w + 10.0 + search_pill_w + 10.0;
 
             let edit_g = ui.painter().layout_no_wrap(
                 i18n::m3e_text(lang, M3eTextKey::EditAndPin).to_string(),
@@ -1533,47 +1684,91 @@ impl M3eShellState {
             );
             handle_drag_response(&drag_left_resp, &mut out.win_actions);
 
-            // Center Nav + Global Search Pill Island.
-            Frame::new()
+            // 2a) Navigation Pill (`m3e_top_nav_pill`, R_outer = 22, pad = 5 -> R_inner = 17).
+            let nav_resp = Frame::new()
                 .fill(island_fill)
                 .corner_radius(pill_r)
-                .inner_margin(Margin::symmetric(8, 5))
+                .inner_margin(Margin::same(5))
                 .show(ui, |ui| {
+                    let bg_shape_idx = ui.painter().add(egui::Shape::Noop);
+                    let mut tab_rects = [Rect::NOTHING; 4];
+                    let no_detail =
+                        input.playlist_page.is_none() && input.artist_page.is_none();
+
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        let no_detail = input.playlist_page.is_none() && input.artist_page.is_none();
                         for (idx, &dest) in M3eDestination::TOP_TABS.iter().enumerate() {
                             let active = self.destination == dest && no_detail;
-                            let (tab_resp, tab_rep) = m3e_nav_pill_tab(
+                            needs_repaint |= self.nav_tab_states[idx].step(active, motion, dt);
+                            let t_col = self.nav_tab_states[idx].active_spring.value;
+                            let tab_resp = m3e_nav_pill_tab_label(
                                 ui,
                                 dest.label(lang),
                                 active,
+                                t_col,
                                 palette,
-                                motion,
-                                &mut self.nav_tab_states[idx],
                             );
-                            needs_repaint |= tab_rep;
+                            tab_rects[idx] = tab_resp.rect;
                             if tab_resp.clicked() {
                                 self.navigate_to(dest, classic, input, out);
                                 ui.ctx().request_repaint();
                             }
                         }
+                    });
 
-                        ui.add_space(4.0);
+                    let active_idx = if no_detail {
+                        M3eDestination::TOP_TABS
+                            .iter()
+                            .position(|&d| d == self.destination)
+                    } else {
+                        None
+                    };
+                    let target_bounds =
+                        active_idx.map(|i| (tab_rects[i].left(), tab_rects[i].right()));
+                    needs_repaint |= self.nav_indicator.step(target_bounds, motion, dt);
 
-                        // Persistent Global Search Pill (`Tìm nhanh...` / `Search...`).
-                        let search_bg = if self.destination == M3eDestination::Search {
-                            palette.secondary_container
-                        } else {
-                            palette.surface_container_high
-                        };
-                        Frame::new()
-                            .fill(search_bg)
-                            .corner_radius(CornerRadius::same(17))
-                            .inner_margin(Margin::symmetric(10, 4))
-                            .show(ui, |ui| {
-                                ui.set_height(26.0);
-                                ui.horizontal(|ui| {
+                    let ind_alpha = self.nav_indicator.alpha.value.clamp(0.0, 1.0);
+                    if ind_alpha > 0.01 && tab_rects[0].is_positive() {
+                        let ind_rect = Rect::from_min_max(
+                            pos2(self.nav_indicator.left.value, tab_rects[0].top()),
+                            pos2(self.nav_indicator.right.value, tab_rects[0].bottom()),
+                        );
+                        if ind_rect.is_positive() {
+                            ui.painter().set(
+                                bg_shape_idx,
+                                egui::Shape::rect_filled(
+                                    ind_rect,
+                                    CornerRadius::same(17),
+                                    unorm_tint(palette.primary, ind_alpha),
+                                ),
+                            );
+                        }
+                    }
+                });
+            self.last_nav_pill_rect = nav_resp.response.rect;
+
+            ui.add_space(2.0);
+
+            // 2b) Persistent Global Search Pill (`m3e_top_search_pill`, R_outer = 22, pad = 5 -> R_inner = 17).
+            let search_bg = if self.destination == M3eDestination::Search {
+                palette.secondary_container
+            } else {
+                palette.surface_container_high
+            };
+            let search_island = Frame::new()
+                .fill(island_fill)
+                .corner_radius(pill_r)
+                .inner_margin(Margin::same(5))
+                .show(ui, |ui| {
+                    Frame::new()
+                        .fill(search_bg)
+                        .corner_radius(CornerRadius::same(17))
+                        .inner_margin(Margin::symmetric(10, 0))
+                        .show(ui, |ui| {
+                            ui.allocate_ui_with_layout(
+                                vec2(search_pill_w, 34.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     let (ic_r, _) =
                                         ui.allocate_exact_size(vec2(14.0, 22.0), Sense::hover());
@@ -1584,23 +1779,26 @@ impl M3eShellState {
                                         13.0,
                                         palette.on_surface_variant,
                                     );
-                                    let clear_reserve = if classic.search_bar.query_input.is_empty()
-                                    {
-                                        0.0
-                                    } else {
-                                        20.0
-                                    };
-                                    let edit_w = (search_pill_w - 34.0 - clear_reserve).max(60.0);
+                                    let clear_reserve =
+                                        if classic.search_bar.query_input.is_empty() {
+                                            0.0
+                                        } else {
+                                            20.0
+                                        };
+                                    let edit_w =
+                                        (search_pill_w - 22.0 - clear_reserve).max(60.0);
                                     let resp = ui.add(
-                                        TextEdit::singleline(&mut classic.search_bar.query_input)
-                                            .id(Id::new("m3e_global_search_pill"))
-                                            .hint_text(i18n::m3e_text(
-                                                lang,
-                                                M3eTextKey::GlobalSearchHint,
-                                            ))
-                                            .font(font_body(ui.ctx(), 12.5))
-                                            .frame(false)
-                                            .desired_width(edit_w),
+                                        TextEdit::singleline(
+                                            &mut classic.search_bar.query_input,
+                                        )
+                                        .id(Id::new("m3e_global_search_pill"))
+                                        .hint_text(i18n::m3e_text(
+                                            lang,
+                                            M3eTextKey::GlobalSearchHint,
+                                        ))
+                                        .font(font_body(ui.ctx(), 12.5))
+                                        .frame(false)
+                                        .desired_width(edit_w),
                                     );
                                     if classic.search_bar.focus_requested {
                                         resp.request_focus();
@@ -1662,10 +1860,11 @@ impl M3eShellState {
                                             self.global_search_debounce = None;
                                         }
                                     }
-                                });
-                            });
-                    });
+                                },
+                            );
+                        });
                 });
+            self.last_search_pill_rect = search_island.response.rect;
 
             // 3) Right Action Island flush-right + draggable spacer before it.
             // Outer `right_to_left` aligns ONLY the constrained island Frame to the right edge;
@@ -1900,16 +2099,16 @@ impl M3eShellState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_mini_dock(
+    fn render_shared_player_bar(
         &mut self,
         ui: &mut egui::Ui,
         palette: &M3ePalette,
         lang: AppLanguage,
         classic: &ClassicShell,
         dt: f32,
+        in_focus: bool,
         input: &mut ClassicFrameInput<'_>,
         player_actions: &mut PlayerBarActions,
-        view_actions: &mut ViewsActions,
     ) -> bool {
         let mut needs_repaint = false;
         let track = input
@@ -1918,44 +2117,69 @@ impl M3eShellState {
             .as_ref()
             .or(input.state.loading_track.as_ref())
             .cloned();
-
-        self.mini_art_morph_spring
-            .set_spec(SpringSpec::from_preset(classic.appearance.m3e.motion_preset));
-        self.mini_art_morph_spring
-            .set_target(if input.state.is_playing { 1.0 } else { 0.0 });
-        needs_repaint |= self.mini_art_morph_spring.step(dt);
-
+        let is_liked = track.as_ref().is_some_and(|t| input.liked_ids.contains(&t.id));
+        let queue_selected = if in_focus {
+            self.focus_state.up_next_open
+        } else {
+            self.queue_drawer_open
+        };
         let motion = classic.appearance.m3e.motion_preset;
-        let morph_lbl = i18n::m3e_text(lang, M3eTextKey::OpenMorphDisc);
-        let morph_g = ui.painter().layout_no_wrap(
-            morph_lbl.to_string(),
-            font_medium(ui.ctx(), 12.5),
-            palette.on_primary,
-        );
-        let morph_btn_w = morph_g.size().x + 26.0;
+
+        if !self.shared_player_bar.synced {
+            self.shared_player_bar.synced = true;
+            self.shared_player_bar
+                .like_btn
+                .morph_spring
+                .snap(if is_liked { 1.0 } else { 0.0 });
+            self.shared_player_bar
+                .shuffle_btn
+                .morph_spring
+                .snap(if input.state.shuffle_enabled { 1.0 } else { 0.0 });
+            self.shared_player_bar
+                .repeat_btn
+                .morph_spring
+                .snap(if input.state.repeat_mode != RepeatMode::Off { 1.0 } else { 0.0 });
+            self.shared_player_bar
+                .queue_btn
+                .morph_spring
+                .snap(if queue_selected { 1.0 } else { 0.0 });
+            self.shared_player_bar
+                .focus_btn
+                .morph_spring
+                .snap(if in_focus { 1.0 } else { 0.0 });
+        }
+
+        self.shared_player_bar
+            .art_morph_spring
+            .set_spec(SpringSpec::from_preset(motion));
+        self.shared_player_bar
+            .art_morph_spring
+            .set_target(if input.state.is_playing { 1.0 } else { 0.0 });
+        needs_repaint |= self.shared_player_bar.art_morph_spring.step(dt);
 
         Frame::new()
-            .fill(unorm_tint(palette.surface_container_high, 0.94))
-            .corner_radius(CornerRadius::same(26))
+            .fill(unorm_tint(palette.surface_container_high, 0.95))
+            .corner_radius(CornerRadius::same(24))
             .stroke(Stroke::NONE)
-            .inner_margin(Margin::symmetric(16, 8))
+            .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 let total_w = ui.available_width().max(320.0);
-                let show_vol = total_w >= 920.0;
-                let left_w = (total_w * 0.24).clamp(150.0, 250.0);
-                let right_w = morph_btn_w + 80.0 + if show_vol { 132.0 } else { 0.0 };
-                let dock_h = 66.0;
+                let show_vol = total_w >= 860.0;
+                let left_w = (total_w * 0.22).clamp(170.0, 250.0);
+                let right_w = if show_vol { 232.0 } else { 86.0 };
+                let dock_h = 62.0;
                 let (row_rect, _) = ui.allocate_exact_size(vec2(total_w, dock_h), Sense::hover());
 
-                // Register background click-to-expand Focus View BEFORE child zones so transport,
-                // seekbar, volume, Queue toggle, Focus chevron, and Open Morph Disc win hit-testing.
-                let bg_expand_resp = ui
+                // Register background click-to-toggle Focus View BEFORE child zones so transport,
+                // seekbar, volume, Like, Shuffle, Repeat, Queue, and Focus chevron win hit-testing.
+                let bg_toggle_resp = ui
                     .interact(
                         row_rect,
-                        ui.id().with("m3e_mini_dock_bg_expand"),
+                        ui.id().with("m3e_shared_bar_bg_toggle"),
                         Sense::click(),
                     )
                     .on_hover_cursor(CursorIcon::PointingHand);
+                let mut child_clicked = false;
 
                 let left_rect = Rect::from_min_size(row_rect.min, vec2(left_w, dock_h));
                 let right_rect = Rect::from_min_size(
@@ -1972,70 +2196,106 @@ impl M3eShellState {
                     pos2(center_right, row_rect.bottom()),
                 );
 
-                // Left zone: morphing thumb + title & artist (click opens Focus View).
+                // Left zone: [Artwork 46x46] + [Title + Artist (descender-safe)] + [Like Heart SquircleToggle].
+                let left_inner = Rect::from_center_size(
+                    left_rect.center(),
+                    vec2(left_rect.width(), 46.0),
+                );
                 ui.scope_builder(
                     UiBuilder::new()
-                        .id_salt("m3e_mini_dock_left")
-                        .max_rect(left_rect),
+                        .id_salt("m3e_shared_bar_left")
+                        .max_rect(left_inner),
                     |ui| {
-                        ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
+                        ui.set_clip_rect(left_inner.intersect(ui.clip_rect()));
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
-                            let thumb_rect =
+                            let (thumb_rect, thumb_resp) =
                                 ui.allocate_exact_size(vec2(46.0, 46.0), Sense::click());
                             let tex_id = track
                                 .as_ref()
                                 .and_then(|t| t.artwork_url.as_deref())
                                 .and_then(|u| input.artwork.get_or_request(ui.ctx(), u));
-                            let target_shape = PLAYING_DISC_MORPH_SHAPES[0];
-                            let morphed = shapes::morph_shapes(
-                                M3eShapeKind::Squircle.polygon(),
-                                target_shape.polygon(),
-                                self.mini_art_morph_spring.value,
-                            );
-                            shapes::paint_morphed_artwork(
-                                ui.painter(),
-                                thumb_rect.0,
-                                &morphed,
-                                tex_id,
-                                palette.secondary_container,
-                                Color32::WHITE,
-                            );
-                            if tex_id.is_none() {
-                                vector::paint_icon(
-                                    ui.painter(),
-                                    IconKey::MusicNote,
-                                    thumb_rect.0.center(),
-                                    18.0,
-                                    palette.on_secondary_container,
+                            let thumb_r_corner = concentric_corner_radius(24.0, 10.0);
+                            if self.shared_player_bar.art_morph_spring.value <= 0.01 {
+                                if let Some(id) = tex_id {
+                                    egui::Image::from_texture(egui::load::SizedTexture::new(
+                                        id,
+                                        thumb_rect.size(),
+                                    ))
+                                    .corner_radius(thumb_r_corner)
+                                    .paint_at(ui, thumb_rect);
+                                } else {
+                                    ui.painter().rect_filled(
+                                        thumb_rect,
+                                        thumb_r_corner,
+                                        palette.secondary_container,
+                                    );
+                                    vector::paint_icon(
+                                        ui.painter(),
+                                        IconKey::MusicNote,
+                                        thumb_rect.center(),
+                                        18.0,
+                                        palette.on_secondary_container,
+                                    );
+                                }
+                            } else {
+                                let target_shape = PLAYING_DISC_MORPH_SHAPES[0];
+                                let morphed = shapes::morph_shapes(
+                                    M3eShapeKind::Squircle.polygon(),
+                                    target_shape.polygon(),
+                                    self.shared_player_bar.art_morph_spring.value,
                                 );
+                                shapes::paint_morphed_artwork(
+                                    ui.painter(),
+                                    thumb_rect,
+                                    &morphed,
+                                    tex_id,
+                                    palette.secondary_container,
+                                    Color32::WHITE,
+                                );
+                                if tex_id.is_none() {
+                                    vector::paint_icon(
+                                        ui.painter(),
+                                        IconKey::MusicNote,
+                                        thumb_rect.center(),
+                                        18.0,
+                                        palette.on_secondary_container,
+                                    );
+                                }
                             }
                             if input.state.is_buffering {
                                 controls::m3e_buffer_loader(
                                     ui.painter(),
-                                    thumb_rect.0.center(),
+                                    thumb_rect.center(),
                                     24.0,
                                     true,
                                     ui.input(|i| i.time),
                                     palette,
                                 );
                             }
-                            if thumb_rect
-                                .1
+                            if thumb_resp
                                 .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(i18n::m3e_text(lang, M3eTextKey::FocusView))
+                                .on_hover_text(i18n::m3e_text(
+                                    lang,
+                                    if in_focus {
+                                        M3eTextKey::CollapseFocus
+                                    } else {
+                                        M3eTextKey::FocusView
+                                    },
+                                ))
                                 .clicked()
                             {
+                                child_clicked = true;
                                 player_actions.toggle_now_playing = true;
                             }
 
-                            let text_w = (left_w - 58.0).max(50.0);
+                            let text_w = (left_w - 46.0 - 30.0 - 20.0).max(40.0);
                             ui.allocate_ui_with_layout(
                                 vec2(text_w, 46.0),
                                 Layout::top_down(Align::Min),
                                 |ui| {
                                     ui.set_max_width(text_w);
-                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.spacing_mut().item_spacing.y = 2.0;
                                     let title_text = track
                                         .as_ref()
                                         .map(|t| t.title.as_str())
@@ -2066,42 +2326,130 @@ impl M3eShellState {
                                     }
                                 },
                             );
+
+                            let (like_r, like_rep) = m3e_squircle_icon_button(
+                                ui,
+                                is_liked,
+                                vec2(30.0, 30.0),
+                                palette,
+                                motion,
+                                &mut self.shared_player_bar.like_btn,
+                                |painter, r, fg| {
+                                    vector::paint_icon(
+                                        painter,
+                                        if is_liked {
+                                            IconKey::HeartFilled
+                                        } else {
+                                            IconKey::HeartOutline
+                                        },
+                                        r.center(),
+                                        14.0,
+                                        fg,
+                                    );
+                                },
+                            );
+                            needs_repaint |= like_rep;
+                            if like_r.clicked() {
+                                child_clicked = true;
+                                if let Some(ref t) = track {
+                                    player_actions.toggle_like_track = Some(t.clone());
+                                }
+                            }
                         });
                     },
                 );
 
-                // Center zone: transport buttons above expressive seekbar + timestamps.
+                // Center zone: [Shuffle] [Prev | Play/Pause | Next] [Repeat] over `m3e_seekbar_with_timestamps`.
                 ui.scope_builder(
                     UiBuilder::new()
-                        .id_salt("m3e_mini_dock_center")
+                        .id_salt("m3e_shared_bar_center")
                         .max_rect(center_rect),
                     |ui| {
                         ui.set_clip_rect(center_rect.intersect(ui.clip_rect()));
                         ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            let ctrl_w = 156.0_f32.min(center_rect.width());
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let ctrl_w = 196.0_f32.min(center_rect.width());
                             let side_pad = ((center_rect.width() - ctrl_w) * 0.5).max(0.0);
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
                                 if side_pad > 0.0 {
                                     ui.add_space(side_pad);
                                 }
+
+                                let (shuf_r, shuf_rep) = m3e_squircle_icon_button(
+                                    ui,
+                                    input.state.shuffle_enabled,
+                                    vec2(30.0, 30.0),
+                                    palette,
+                                    motion,
+                                    &mut self.shared_player_bar.shuffle_btn,
+                                    |painter, r, fg| {
+                                        vector::paint_icon(
+                                            painter,
+                                            IconKey::Shuffle,
+                                            r.center(),
+                                            14.0,
+                                            fg,
+                                        );
+                                    },
+                                );
+                                needs_repaint |= shuf_rep;
+                                if shuf_r.clicked() {
+                                    child_clicked = true;
+                                    player_actions.toggle_shuffle = true;
+                                }
+
                                 let transport_out = m3e_transport_button_group(
                                     ui,
                                     input.state.is_playing,
-                                    34.0,
+                                    32.0,
                                     palette,
                                     motion,
-                                    &mut self.mini_transport_group,
+                                    &mut self.shared_player_bar.transport_group,
                                 );
                                 needs_repaint |= transport_out.needs_repaint;
                                 if transport_out.prev {
+                                    child_clicked = true;
                                     player_actions.prev = true;
                                 }
                                 if transport_out.toggle_pause {
+                                    child_clicked = true;
                                     player_actions.toggle_pause = true;
                                 }
                                 if transport_out.next {
+                                    child_clicked = true;
                                     player_actions.next = true;
+                                }
+
+                                let repeat_on = input.state.repeat_mode != RepeatMode::Off;
+                                let repeat_icon = match input.state.repeat_mode {
+                                    RepeatMode::One => IconKey::RepeatOne,
+                                    RepeatMode::Off | RepeatMode::All => IconKey::Repeat,
+                                };
+                                let (rep_r, rep_anim) = m3e_squircle_icon_button(
+                                    ui,
+                                    repeat_on,
+                                    vec2(30.0, 30.0),
+                                    palette,
+                                    motion,
+                                    &mut self.shared_player_bar.repeat_btn,
+                                    |painter, r, fg| {
+                                        vector::paint_icon(
+                                            painter,
+                                            repeat_icon,
+                                            r.center(),
+                                            14.0,
+                                            fg,
+                                        );
+                                    },
+                                );
+                                needs_repaint |= rep_anim;
+                                if rep_r
+                                    .on_hover_text(i18n::m3e_text(lang, M3eTextKey::Repeat))
+                                    .clicked()
+                                {
+                                    child_clicked = true;
+                                    player_actions.cycle_repeat = true;
                                 }
                             });
 
@@ -2121,7 +2469,7 @@ impl M3eShellState {
                                 input.state.is_playing,
                                 palette,
                                 motion,
-                                &mut self.mini_seekbar,
+                                &mut self.shared_player_bar.seekbar,
                                 input.seek_wheel,
                                 player_actions,
                             );
@@ -2129,70 +2477,55 @@ impl M3eShellState {
                     },
                 );
 
-                // Right zone: Volume (with VolumeWheel) + Queue Drawer + Focus View + Mở Đĩa Morph.
+                // Right zone: [Volume Slider (with VolumeWheel ±5%)] + [Queue Toggle] + [Focus Toggle].
                 ui.scope_builder(
                     UiBuilder::new()
-                        .id_salt("m3e_mini_dock_right")
+                        .id_salt("m3e_shared_bar_right")
                         .max_rect(right_rect),
                     |ui| {
                         ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
 
-                            if m3e_pill_action_button(
-                                ui,
-                                morph_lbl,
-                                true,
-                                palette.primary,
-                                palette.on_primary,
-                                palette.primary,
-                                palette.on_primary,
-                                34.0,
-                            )
-                            .clicked()
-                            {
-                                self.destination = M3eDestination::Bento;
-                                if input.playlist_page.is_some() {
-                                    view_actions.close_playlist_page = true;
-                                }
-                                if input.artist_page.is_some() {
-                                    view_actions.close_artist_page = true;
-                                }
-                                ui.ctx().request_repaint();
-                            }
-
+                            let focus_icon = if in_focus {
+                                IconKey::ChevronDown
+                            } else {
+                                IconKey::ChevronUp
+                            };
                             let (focus_r, focus_rep) = m3e_squircle_icon_button(
                                 ui,
-                                self.focus_view_open,
+                                in_focus,
                                 vec2(34.0, 34.0),
                                 palette,
                                 motion,
-                                &mut self.mini_focus_btn,
+                                &mut self.shared_player_bar.focus_btn,
                                 |painter, r, fg| {
-                                    vector::paint_icon(
-                                        painter,
-                                        IconKey::ChevronUp,
-                                        r.center(),
-                                        15.0,
-                                        fg,
-                                    );
+                                    vector::paint_icon(painter, focus_icon, r.center(), 15.0, fg);
                                 },
                             );
                             needs_repaint |= focus_rep;
                             if focus_r
-                                .on_hover_text(i18n::m3e_text(lang, M3eTextKey::FocusView))
+                                .on_hover_text(i18n::m3e_text(
+                                    lang,
+                                    if in_focus {
+                                        M3eTextKey::CollapseFocus
+                                    } else {
+                                        M3eTextKey::FocusView
+                                    },
+                                ))
                                 .clicked()
                             {
+                                child_clicked = true;
                                 player_actions.toggle_now_playing = true;
                             }
 
                             let (q_r, q_rep) = m3e_squircle_icon_button(
                                 ui,
-                                self.queue_drawer_open,
+                                queue_selected,
                                 vec2(34.0, 34.0),
                                 palette,
                                 motion,
-                                &mut self.mini_queue_btn,
+                                &mut self.shared_player_bar.queue_btn,
                                 |painter, r, fg| {
                                     vector::paint_icon(
                                         painter,
@@ -2205,9 +2538,17 @@ impl M3eShellState {
                             );
                             needs_repaint |= q_rep;
                             if q_r
-                                .on_hover_text(i18n::m3e_text(lang, M3eTextKey::QueueDrawer))
+                                .on_hover_text(i18n::m3e_text(
+                                    lang,
+                                    if in_focus {
+                                        M3eTextKey::WidgetUpNext
+                                    } else {
+                                        M3eTextKey::QueueDrawer
+                                    },
+                                ))
                                 .clicked()
                             {
+                                child_clicked = true;
                                 player_actions.toggle_queue_drawer = true;
                             }
 
@@ -2219,6 +2560,7 @@ impl M3eShellState {
                                     60.0,
                                     Some(input.volume_wheel),
                                 ) {
+                                    child_clicked = true;
                                     player_actions.set_volume = Some(next_vol);
                                 }
                             }
@@ -2226,16 +2568,19 @@ impl M3eShellState {
                     },
                 );
 
-                let interactive_taken = player_actions.toggle_now_playing
+                let interactive_taken = child_clicked
+                    || player_actions.toggle_now_playing
                     || player_actions.toggle_queue_drawer
                     || player_actions.toggle_pause
                     || player_actions.prev
                     || player_actions.next
+                    || player_actions.toggle_shuffle
+                    || player_actions.cycle_repeat
+                    || player_actions.toggle_like_track.is_some()
                     || player_actions.seek_commit_ms.is_some()
                     || player_actions.seek_preview_ms.is_some()
-                    || player_actions.set_volume.is_some()
-                    || self.destination == M3eDestination::Bento;
-                if bg_expand_resp.clicked() && !interactive_taken {
+                    || player_actions.set_volume.is_some();
+                if bg_toggle_resp.clicked() && !interactive_taken {
                     player_actions.toggle_now_playing = true;
                 }
             });
@@ -2969,7 +3314,7 @@ fn m3e_page_content_margin(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egu
             left: 22,
             right: 22,
             top: 8,
-            bottom: 16,
+            bottom: 24,
         })
         .fill(Color32::TRANSPARENT)
         .stroke(Stroke::NONE)
@@ -3255,7 +3600,7 @@ fn render_m3e_shelf_card(
             }
 
             let text_rect = Rect::from_min_max(
-                pos2(cell_rect.left() + 4.0, art_rect.bottom() + 8.0),
+                pos2(cell_rect.left() + 4.0, art_rect.bottom() + 6.0),
                 pos2(cell_rect.right() - 4.0, cell_rect.bottom()),
             );
             ui.scope_builder(
@@ -3535,7 +3880,7 @@ fn render_explore_tab(
                         let list_id = Id::new("m3e_explore_drag");
                         for pair_start in (0..tracks.len()).step_by(2) {
                             let (full_row_rect, _) =
-                                ui.allocate_exact_size(vec2(avail_w, 58.0), Sense::hover());
+                                ui.allocate_exact_size(vec2(avail_w, 60.0), Sense::hover());
                             let (left_rect, right_rect) = split_two_column_row(full_row_rect, gap);
                             for (col, cell_rect) in [left_rect, right_rect].into_iter().enumerate() {
                                 let idx = pair_start + col;
@@ -3637,8 +3982,8 @@ fn render_explore_tab(
                                         let text_right =
                                             (chip_rect.left() - 8.0).max(text_left + 12.0);
                                         let text_rect = Rect::from_min_max(
-                                            pos2(text_left, cell_rect.top() + 9.0),
-                                            pos2(text_right, cell_rect.bottom() - 9.0),
+                                            pos2(text_left, cell_rect.top() + 6.0),
+                                            pos2(text_right, cell_rect.bottom() - 6.0),
                                         );
                                         ui.scope_builder(
                                             UiBuilder::new()
@@ -3649,6 +3994,7 @@ fn render_explore_tab(
                                                 ui.set_clip_rect(
                                                     text_rect.intersect(ui.clip_rect()),
                                                 );
+                                                ui.spacing_mut().item_spacing.y = 2.0;
                                                 ui.add(
                                                     egui::Label::new(
                                                         RichText::new(&track.title)
@@ -3863,15 +4209,22 @@ fn render_search_tab(
                                 );
                                 ui.add_space(12.0);
                                 ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(&top_track.title)
-                                            .font(font_display(ui.ctx(), 20.0))
-                                            .color(palette.on_primary_container),
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&top_track.title)
+                                                .font(font_display(ui.ctx(), 20.0))
+                                                .color(palette.on_primary_container),
+                                        )
+                                        .truncate(),
                                     );
-                                    ui.label(
-                                        RichText::new(&top_track.artist)
-                                            .font(font_body(ui.ctx(), 13.5))
-                                            .color(unorm_tint(palette.on_primary_container, 0.85)),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&top_track.artist)
+                                                .font(font_body(ui.ctx(), 13.5))
+                                                .color(unorm_tint(palette.on_primary_container, 0.85)),
+                                        )
+                                        .truncate(),
                                     );
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4479,9 +4832,9 @@ fn render_spacious_track_rows(
         let is_active = active_track_id == Some(track.id);
         let row_w = ui.available_width().max(60.0);
         if queue_open {
-            crate::ui::row_drag::grip(ui, row_drag, list_id, idx, track, 54.0);
+            crate::ui::row_drag::grip(ui, row_drag, list_id, idx, track, 56.0);
         }
-        let (row_rect, resp) = ui.allocate_exact_size(vec2(row_w, 54.0), Sense::click());
+        let (row_rect, resp) = ui.allocate_exact_size(vec2(row_w, 56.0), Sense::click());
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
         if !ui.is_rect_visible(row_rect) {
             continue;
@@ -4555,10 +4908,10 @@ fn render_spacious_track_rows(
         };
 
         let text_rect = Rect::from_min_max(
-            pos2(thumb_rect.right() + 12.0, row_rect.top() + 8.0),
+            pos2(thumb_rect.right() + 12.0, row_rect.top() + 6.0),
             pos2(
                 heart_left.max(thumb_rect.right() + 24.0),
-                row_rect.bottom() - 8.0,
+                row_rect.bottom() - 6.0,
             ),
         );
         let mut artist_clicked = false;
@@ -4569,6 +4922,7 @@ fn render_spacious_track_rows(
                 .layout(Layout::top_down(Align::LEFT)),
             |ui| {
                 ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
+                ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add(
                     egui::Label::new(
                         RichText::new(&track.title)
@@ -4641,7 +4995,7 @@ fn render_playlist_rows(
 ) {
     for (idx, pl) in playlists.iter().enumerate() {
         let row_w = ui.available_width().max(60.0);
-        let (row_rect, resp) = ui.allocate_exact_size(vec2(row_w, 54.0), Sense::click());
+        let (row_rect, resp) = ui.allocate_exact_size(vec2(row_w, 56.0), Sense::click());
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
         if resp.clicked() {
             actions.open_playlist_detail = Some(pl.clone());
@@ -4662,13 +5016,14 @@ fn render_playlist_rows(
         );
         paint_simple_thumb(ui, thumb_rect, pl.artwork_url.as_deref(), artwork, palette);
         let text_rect = Rect::from_min_max(
-            pos2(thumb_rect.right() + 12.0, row_rect.top() + 8.0),
-            pos2(row_rect.right() - 12.0, row_rect.bottom() - 8.0),
+            pos2(thumb_rect.right() + 12.0, row_rect.top() + 6.0),
+            pos2(row_rect.right() - 12.0, row_rect.bottom() - 6.0),
         );
         ui.scope_builder(
             UiBuilder::new().id_salt((id_salt, idx)).max_rect(text_rect),
             |ui| {
                 ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
+                ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add(
                     egui::Label::new(
                         RichText::new(&pl.title)
@@ -4700,7 +5055,7 @@ fn render_artist_rows(
 ) {
     for (idx, art) in artists.iter().enumerate() {
         let row_w = ui.available_width().max(60.0);
-        let (row_rect, resp) = ui.allocate_exact_size(vec2(row_w, 54.0), Sense::click());
+        let (row_rect, resp) = ui.allocate_exact_size(vec2(row_w, 56.0), Sense::click());
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
         if resp.clicked() {
             actions.open_artist_detail = Some(art.clone());
@@ -4721,11 +5076,14 @@ fn render_artist_rows(
         );
         paint_simple_thumb(ui, thumb_rect, art.avatar_url.as_deref(), artwork, palette);
         let text_rect = Rect::from_min_max(
-            pos2(thumb_rect.right() + 12.0, row_rect.top() + 8.0),
-            pos2(row_rect.right() - 12.0, row_rect.bottom() - 8.0),
+            pos2(thumb_rect.right() + 12.0, row_rect.top() + 6.0),
+            pos2(row_rect.right() - 12.0, row_rect.bottom() - 6.0),
         );
         ui.scope_builder(
-            UiBuilder::new().id_salt((id_salt, idx)).max_rect(text_rect),
+            UiBuilder::new()
+                .id_salt((id_salt, idx))
+                .max_rect(text_rect)
+                .layout(Layout::left_to_right(Align::Center)),
             |ui| {
                 ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
                 ui.add(
@@ -4866,7 +5224,12 @@ fn is_m3e_background_loading(dest: M3eDestination, input: &ClassicFrameInput<'_>
     }
 }
 
-fn render_m3e_loading_skeleton(ui: &mut egui::Ui, palette: &M3ePalette, card_r: CornerRadius) {
+pub fn render_m3e_loading_skeleton(
+    ui: &mut egui::Ui,
+    kind: M3eSkeletonKind,
+    palette: &M3ePalette,
+    card_r: CornerRadius,
+) {
     let card_rect = ui.available_rect_before_wrap();
     Frame::new()
         .fill(unorm_tint(palette.surface_container_low, 0.90))
@@ -4876,45 +5239,199 @@ fn render_m3e_loading_skeleton(ui: &mut egui::Ui, palette: &M3ePalette, card_r: 
             ui.set_width(ui.available_width());
             let w = ui.available_width().max(240.0);
 
-            let (hdr_rect, _) =
-                ui.allocate_exact_size(vec2((w * 0.42).clamp(160.0, 320.0), 28.0), Sense::hover());
-            controls::m3e_skeleton_rect(ui, hdr_rect, CornerRadius::same(14), true, palette);
-            ui.add_space(18.0);
+            match kind {
+                M3eSkeletonKind::Home => {
+                    let (banner_r, _) = ui.allocate_exact_size(vec2(w, 92.0), Sense::hover());
+                    controls::m3e_skeleton_rect(ui, banner_r, card_r, true, palette);
+                    ui.add_space(18.0);
 
-            let gap = 14.0;
-            let card_dim = ((w - gap * 4.0) / 5.0).clamp(72.0, 150.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for _ in 0..5 {
-                    let (c_rect, _) =
-                        ui.allocate_exact_size(vec2(card_dim, card_dim), Sense::hover());
-                    controls::m3e_skeleton_rect(ui, c_rect, CornerRadius::same(20), true, palette);
+                    let gap = SHELF_CARD_GAP;
+                    let card_w = SHELF_CARD_W;
+                    let card_h = SHELF_CARD_H;
+                    let count = ((w + gap) / (card_w + gap)).floor().max(1.0) as usize;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for _ in 0..count {
+                            let (c_rect, _) =
+                                ui.allocate_exact_size(vec2(card_w, card_h), Sense::hover());
+                            let art_dim = (card_w - 10.0).max(40.0);
+                            let art_rect = Rect::from_min_size(
+                                pos2(c_rect.left() + 5.0, c_rect.top() + 5.0),
+                                Vec2::splat(art_dim),
+                            );
+                            controls::m3e_skeleton_rect(
+                                ui,
+                                art_rect,
+                                CornerRadius::same(20),
+                                true,
+                                palette,
+                            );
+                            let t1 = Rect::from_min_size(
+                                pos2(c_rect.left() + 5.0, art_rect.bottom() + 8.0),
+                                vec2(art_dim * 0.82, 13.0),
+                            );
+                            let t2 = Rect::from_min_size(
+                                pos2(c_rect.left() + 5.0, t1.bottom() + 6.0),
+                                vec2(art_dim * 0.56, 11.0),
+                            );
+                            controls::m3e_skeleton_rect(ui, t1, CornerRadius::same(6), true, palette);
+                            controls::m3e_skeleton_rect(ui, t2, CornerRadius::same(5), true, palette);
+                        }
+                    });
                 }
-            });
-            ui.add_space(22.0);
+                M3eSkeletonKind::Explore => {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        for chip_w in [96.0, 108.0, 76.0, 88.0, 82.0] {
+                            let (cr, _) = ui.allocate_exact_size(vec2(chip_w, 32.0), Sense::hover());
+                            controls::m3e_skeleton_rect(ui, cr, CornerRadius::same(16), true, palette);
+                        }
+                    });
+                    ui.add_space(18.0);
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    for _ in 0..4 {
+                        let (full_row_rect, _) =
+                            ui.allocate_exact_size(vec2(w, 60.0), Sense::hover());
+                        let (left_r, right_r) = split_two_column_row(full_row_rect, 14.0);
+                        for cell in [left_r, right_r] {
+                            let thumb_r = Rect::from_center_size(
+                                pos2(cell.left() + 26.0, cell.center().y),
+                                vec2(42.0, 42.0),
+                            );
+                            controls::m3e_skeleton_rect(
+                                ui,
+                                thumb_r,
+                                CornerRadius::same(10),
+                                true,
+                                palette,
+                            );
+                            let tl = thumb_r.right() + 12.0;
+                            let tw = (cell.width() - 96.0).max(48.0);
+                            controls::m3e_skeleton_rect(
+                                ui,
+                                Rect::from_min_size(pos2(tl, cell.center().y - 14.0), vec2(tw, 13.0)),
+                                CornerRadius::same(6),
+                                true,
+                                palette,
+                            );
+                            controls::m3e_skeleton_rect(
+                                ui,
+                                Rect::from_min_size(
+                                    pos2(tl, cell.center().y + 4.0),
+                                    vec2(tw * 0.62, 10.0),
+                                ),
+                                CornerRadius::same(5),
+                                true,
+                                palette,
+                            );
+                        }
+                    }
+                }
+                M3eSkeletonKind::Charts => {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    for _ in 0..6 {
+                        let (row_rect, _) = ui.allocate_exact_size(vec2(w, 58.0), Sense::hover());
+                        let rank_r = Rect::from_center_size(
+                            pos2(row_rect.left() + 16.0, row_rect.center().y),
+                            vec2(26.0, 26.0),
+                        );
+                        controls::m3e_skeleton_rect(ui, rank_r, CornerRadius::same(8), true, palette);
 
-            ui.spacing_mut().item_spacing.y = 8.0;
-            for _ in 0..5 {
-                let (row_rect, _) = ui.allocate_exact_size(vec2(w, 54.0), Sense::hover());
-                let thumb_rect = Rect::from_min_size(
-                    pos2(row_rect.left(), row_rect.center().y - 21.0),
-                    vec2(42.0, 42.0),
-                );
-                controls::m3e_skeleton_rect(ui, thumb_rect, CornerRadius::same(10), true, palette);
+                        let thumb_r = Rect::from_center_size(
+                            pos2(rank_r.right() + 30.0, row_rect.center().y),
+                            vec2(42.0, 42.0),
+                        );
+                        controls::m3e_skeleton_rect(
+                            ui,
+                            thumb_r,
+                            CornerRadius::same(10),
+                            true,
+                            palette,
+                        );
 
-                let text_left = thumb_rect.right() + 14.0;
-                let title_w = (w * 0.44).clamp(100.0, 300.0);
-                let sub_w = (w * 0.26).clamp(70.0, 180.0);
-                let title_rect = Rect::from_min_size(
-                    pos2(text_left, row_rect.center().y - 14.0),
-                    vec2(title_w, 13.0),
-                );
-                let sub_rect = Rect::from_min_size(
-                    pos2(text_left, row_rect.center().y + 4.0),
-                    vec2(sub_w, 10.0),
-                );
-                controls::m3e_skeleton_rect(ui, title_rect, CornerRadius::same(6), true, palette);
-                controls::m3e_skeleton_rect(ui, sub_rect, CornerRadius::same(5), true, palette);
+                        let chip_r = Rect::from_center_size(
+                            pos2(row_rect.right() - 48.0, row_rect.center().y),
+                            vec2(88.0, 22.0),
+                        );
+                        controls::m3e_skeleton_rect(ui, chip_r, CornerRadius::same(11), true, palette);
+
+                        let text_left = thumb_r.right() + 14.0;
+                        let max_tw = (chip_r.left() - text_left - 14.0).max(60.0);
+                        controls::m3e_skeleton_rect(
+                            ui,
+                            Rect::from_min_size(
+                                pos2(text_left, row_rect.center().y - 14.0),
+                                vec2((max_tw * 0.55).max(56.0), 13.0),
+                            ),
+                            CornerRadius::same(6),
+                            true,
+                            palette,
+                        );
+                        controls::m3e_skeleton_rect(
+                            ui,
+                            Rect::from_min_size(
+                                pos2(text_left, row_rect.center().y + 4.0),
+                                vec2((max_tw * 0.34).max(40.0), 10.0),
+                            ),
+                            CornerRadius::same(5),
+                            true,
+                            palette,
+                        );
+                    }
+                }
+                M3eSkeletonKind::Library => {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        for pill_w in [74.0, 78.0, 96.0, 76.0, 90.0] {
+                            let (pr, _) = ui.allocate_exact_size(vec2(pill_w, 34.0), Sense::hover());
+                            controls::m3e_skeleton_rect(ui, pr, CornerRadius::same(17), true, palette);
+                        }
+                    });
+                    ui.add_space(16.0);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for _ in 0..6 {
+                        let (row_rect, _) = ui.allocate_exact_size(vec2(w, 56.0), Sense::hover());
+                        let thumb_r = Rect::from_center_size(
+                            pos2(row_rect.left() + 26.0, row_rect.center().y),
+                            vec2(40.0, 40.0),
+                        );
+                        controls::m3e_skeleton_rect(
+                            ui,
+                            thumb_r,
+                            CornerRadius::same(10),
+                            true,
+                            palette,
+                        );
+                        let dur_r = Rect::from_center_size(
+                            pos2(row_rect.right() - 28.0, row_rect.center().y),
+                            vec2(44.0, 12.0),
+                        );
+                        controls::m3e_skeleton_rect(ui, dur_r, CornerRadius::same(6), true, palette);
+                        let text_left = thumb_r.right() + 12.0;
+                        let title_w = (w * 0.42).clamp(90.0, 280.0);
+                        let sub_w = (w * 0.24).clamp(60.0, 170.0);
+                        controls::m3e_skeleton_rect(
+                            ui,
+                            Rect::from_min_size(
+                                pos2(text_left, row_rect.center().y - 14.0),
+                                vec2(title_w, 13.0),
+                            ),
+                            CornerRadius::same(6),
+                            true,
+                            palette,
+                        );
+                        controls::m3e_skeleton_rect(
+                            ui,
+                            Rect::from_min_size(
+                                pos2(text_left, row_rect.center().y + 4.0),
+                                vec2(sub_w, 10.0),
+                            ),
+                            CornerRadius::same(5),
+                            true,
+                            palette,
+                        );
+                    }
+                }
             }
         });
 
@@ -5492,7 +6009,7 @@ mod tests {
         assert!(!shell.needs_repaint());
         assert!(!out.shapes.iter().any(|cs| matches!(cs.shape, Shape::Callback(_))));
         let text = collect_rendered_text(&out.shapes);
-        assert!(text.contains("Đang phát"));
+        assert!(text.contains("Vibe"));
         assert!(text.contains("Trang chủ"));
         assert!(text.contains("Khám phá"));
         assert!(text.contains("Thư viện"));
@@ -5869,86 +6386,14 @@ mod tests {
         crate::ui::fonts::configure_vietnamese_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
 
-        // Locate "Mở Đĩa Morph" button rect via rendered text shape position, then click it.
-        let mut dock_btn_pos = None;
-        let out = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            },
-            |ctx| {
-                let _ = shell.render_frame(
-                    ctx,
-                    &mut classic,
-                    ClassicFrameInput {
-                        state: &state,
-                        audio_level: 0.0,
-                        account: &mut account,
-                        feed_state: &feed_state,
-                        liked_ids: &liked_ids,
-                        liked_tracks: &[],
-                        history: &[],
-                        home_feed: &home_feed,
-                        np_related_tracks: &[],
-                        np_artist_tracks: &[],
-                        np_related_loading: false,
-                        explore_state: &explore_state,
-                        search_state: &search_state,
-                        artist_page: None,
-                        playlist_page: Some(&playlist_page),
-                        is_searching: false,
-                        status_msg: "",
-                        error_msg: None,
-                        has_dismissable_error: false,
-                        ram: Default::default(),
-                        gpu_adapter_name: "Test GPU",
-                        window_maximized: false,
-                        window_fullscreen: false,
-                        window_visible: true,
-                        window_minimized: false,
-                        theme_preset: ThemePreset::M3eTonal,
-                        wallpaper_path: None,
-                        wallpaper_backdrop: &mut wp_backdrop,
-                        artwork: &mut artwork,
-                        row_drag: &mut row_drag,
-                        volume_wheel: &mut volume_wheel,
-                        seek_wheel: &mut seek_wheel,
-                        cache_storage: &mut cache_storage,
-                        data_dir: &data_dir,
-                        downloads: &mut downloads,
-                    },
-                );
-            },
-        );
-        fn find_text_pos(shape: &Shape, needle: &str) -> Option<Pos2> {
-            match shape {
-                Shape::Text(t) if t.galley.job.text == needle => Some(t.pos + t.galley.size() * 0.5),
-                Shape::Vec(v) => v.iter().find_map(|s| find_text_pos(s, needle)),
-                _ => None,
-            }
-        }
-        for cs in &out.shapes {
-            if let Some(p) = find_text_pos(&cs.shape, "Mở Đĩa Morph") {
-                dock_btn_pos = Some(p);
-                break;
-            }
-        }
-        let click_at = dock_btn_pos.expect("mini-dock Mở Đĩa Morph button must render");
-
-        let mut close_pl = false;
-        for pressed in [true, false] {
-            let _ = ctx.run(
+        // Warm up 1 frame so `install_m3e_fonts` takes effect, then locate "Vibe" top nav pill button.
+        let mut run_pl_frame = |events: Vec<egui::Event>| {
+            let mut close_out = false;
+            let mut nav_rect = Rect::NOTHING;
+            let full = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
-                    events: vec![
-                        egui::Event::PointerMoved(click_at),
-                        egui::Event::PointerButton {
-                            pos: click_at,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: egui::Modifiers::NONE,
-                        },
-                    ],
+                    events,
                     ..Default::default()
                 },
                 |ctx| {
@@ -5993,11 +6438,48 @@ mod tests {
                             downloads: &mut downloads,
                         },
                     );
-                    close_pl |= fout.view_actions.close_playlist_page;
+                    close_out = fout.view_actions.close_playlist_page;
+                    nav_rect = shell.last_nav_pill_rect();
                 },
             );
+            (full, close_out, nav_rect)
+        };
+
+        let _ = run_pl_frame(Vec::new());
+        let (out, _, nav_rect) = run_pl_frame(Vec::new());
+        fn find_text_pos(shape: &Shape, needle: &str) -> Option<Pos2> {
+            match shape {
+                Shape::Text(t) if t.galley.job.text == needle => Some(t.pos + t.galley.size() * 0.5),
+                Shape::Vec(v) => v.iter().find_map(|s| find_text_pos(s, needle)),
+                _ => None,
+            }
         }
-        assert!(close_pl, "mini-dock Mở Đĩa Morph must close open playlist detail page");
+        let mut vibe_btn_pos = None;
+        for cs in &out.shapes {
+            if let Some(p) = find_text_pos(&cs.shape, "Vibe") {
+                if nav_rect.contains(p) {
+                    vibe_btn_pos = Some(p);
+                    break;
+                }
+            }
+        }
+        let click_at = vibe_btn_pos.expect("top nav pill Vibe button must render");
+
+        let mut close_pl = false;
+        let _ = run_pl_frame(vec![egui::Event::PointerMoved(click_at)]);
+        for pressed in [true, false] {
+            let (_, closed, _) = run_pl_frame(vec![
+                egui::Event::PointerMoved(click_at),
+                egui::Event::PointerButton {
+                    pos: click_at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            close_pl |= closed;
+        }
+        assert!(close_pl, "clicking Vibe nav tab must close open playlist detail page");
         assert_eq!(shell.destination, M3eDestination::Bento);
     }
 
@@ -6291,11 +6773,11 @@ mod tests {
         assert!(dock_rect.bottom() <= screen.bottom() + 0.5);
 
         let text = collect_rendered_text(&full.shapes);
-        assert!(text.contains("Mở Đĩa Morph"));
+        assert!(!text.contains("Mở Đĩa Morph"));
         assert!(text.contains("00:45"));
         assert!(text.contains("03:00"));
 
-        // Hover center of mini-dock seekbar -> SeekWheel activates and seeks +5s.
+        // Hover center of shared bar seekbar -> SeekWheel activates and seeks +5s.
         let seek_hover_pos = pos2(dock_rect.center().x, dock_rect.bottom() - 26.0);
         let _ = h.step(
             &ctx,
@@ -6306,7 +6788,7 @@ mod tests {
         );
         assert!(
             h.seek_wheel.is_over(),
-            "hovering mini-dock seekbar must arm SeekWheel"
+            "hovering shared bar seekbar must arm SeekWheel"
         );
         let mut w_events = vec![egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Line,
@@ -6324,28 +6806,14 @@ mod tests {
         ));
         assert_eq!(h.seek_wheel.target(), Some(50.0));
 
-        // Click Queue toggle button in mini-dock right zone (just left of Focus + Mở Đĩa Morph).
-        fn find_morph_rect(shape: &Shape) -> Option<Rect> {
-            match shape {
-                Shape::Text(t) if t.galley.job.text == "Mở Đĩa Morph" => Some(Rect::from_min_size(
-                    pos2(t.pos.x - 13.0, t.pos.y - 8.0),
-                    vec2(t.galley.size().x + 26.0, 34.0),
-                )),
-                Shape::Vec(v) => v.iter().find_map(find_morph_rect),
-                _ => None,
-            }
-        }
-        let morph_rect = full
-            .shapes
-            .iter()
-            .find_map(|cs| find_morph_rect(&cs.shape))
-            .expect("Mở Đĩa Morph pill rect");
-        let queue_btn_pos = pos2(morph_rect.left() - 6.0 - 34.0 - 6.0 - 17.0, dock_rect.center().y);
+        // Click Queue toggle button in shared bar right zone (just left of Focus chevron).
+        // Panel right margin 22 + Frame inner margin 10 + Focus btn 34 + gap 6 + half Queue btn 17 = 89 px from right.
+        let queue_btn_pos = pos2(dock_rect.right() - 89.0, dock_rect.center().y - 3.0);
         assert!(dock_rect.contains(queue_btn_pos));
         let _ = h.click(&ctx, screen, queue_btn_pos, 0.08);
         assert!(
             h.shell.is_queue_open(),
-            "clicking mini-dock Queue toggle must open Global Queue Drawer"
+            "clicking shared bar Queue toggle must open Global Queue Drawer"
         );
     }
 
@@ -6728,6 +7196,372 @@ mod tests {
         assert!(
             started_signin,
             "clicking SoundCloud Sign In button in M3E account popover must emit start_signin_webview"
+        );
+    }
+
+    #[test]
+    fn shared_player_bar_is_identical_across_normal_and_focus_and_toggles_two_way_without_intercept()
+    {
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        h.state.active_track = Some(sample_track(42, "Shared Bar Song"));
+        h.state.duration_ms = 200_000;
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+
+        let (norm_out, _) = h.step(&ctx, screen, 0.016, Vec::new(), false);
+        let norm_rect = h
+            .shell
+            .last_mini_dock_rect()
+            .expect("shared bar must render in Normal mode");
+        assert!((norm_rect.height() - SHARED_PLAYER_BAR_H).abs() < 1.0);
+        let norm_txt = collect_rendered_text(&norm_out.shapes);
+        assert!(!norm_txt.contains("Mở Đĩa Morph"));
+        assert!(!norm_txt.contains("AutoDJ"));
+
+        // Click title/artwork area in Normal mode -> toggles Focus View OPEN.
+        let toggle_pos = pos2(norm_rect.left() + 140.0, norm_rect.center().y - 3.0);
+        let _ = h.click(&ctx, screen, toggle_pos, 0.04);
+        assert!(h.shell.is_focus_open());
+
+        let (focus_out, _) = h.step(&ctx, screen, 0.08, Vec::new(), false);
+        let focus_rect = h
+            .shell
+            .last_mini_dock_rect()
+            .expect("shared bar must render in Focus View");
+        assert_eq!(focus_rect, norm_rect);
+        let focus_txt = collect_rendered_text(&focus_out.shapes);
+        assert!(!focus_txt.contains("Mở Đĩa Morph"));
+        assert!(!focus_txt.contains("AutoDJ"));
+
+        // Clicking center Play/Pause button must NOT toggle Focus View closed.
+        fn find_play_btn_pos(shapes: &[egui::epaint::ClippedShape], bounds: Rect) -> Option<Pos2> {
+            fn collect(shape: &Shape, bounds: Rect, out: &mut Vec<Rect>) {
+                match shape {
+                    Shape::Rect(rs)
+                        if bounds.contains(rs.rect.center())
+                            && (rs.rect.width() - 40.0).abs() < 4.0
+                            && (rs.rect.height() - 32.0).abs() < 4.0 =>
+                    {
+                        out.push(rs.rect);
+                    }
+                    Shape::Vec(v) => {
+                        for s in v {
+                            collect(s, bounds, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut btns = Vec::new();
+            for cs in shapes {
+                collect(&cs.shape, bounds, &mut btns);
+            }
+            btns.sort_by(|a, b| a.center().x.total_cmp(&b.center().x));
+            btns.get(1).map(|r| r.center())
+        }
+        let play_pos = find_play_btn_pos(&focus_out.shapes, focus_rect)
+            .unwrap_or_else(|| pos2(focus_rect.center().x + 9.0, focus_rect.top() + 30.0));
+        let mut paused_clicked = false;
+        for (i, pressed) in [true, false].into_iter().enumerate() {
+            let (_, fout) = h.step(
+                &ctx,
+                screen,
+                0.10 + i as f64 * 0.016,
+                vec![
+                    egui::Event::PointerMoved(play_pos),
+                    egui::Event::PointerButton {
+                        pos: play_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                false,
+            );
+            paused_clicked |= fout.player_actions.toggle_pause;
+        }
+        assert!(paused_clicked, "center Play/Pause must remain interactive");
+        assert!(
+            h.shell.is_focus_open(),
+            "clicking Play/Pause must not toggle Focus View closed"
+        );
+
+        // Clicking title/info area while in Focus View -> toggles Focus View CLOSED (2-way toggle).
+        let _ = h.click(&ctx, screen, toggle_pos, 0.16);
+        assert!(
+            !h.shell.is_focus_open(),
+            "clicking shared bar info/background in Focus View must toggle Focus View closed"
+        );
+    }
+
+    #[test]
+    fn all_shell_springs_settle_to_zero_idle_repaint() {
+        let mut h = TestShellHarness::new(M3eDestination::Bento);
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut t = 0.016;
+        let _ = h.step(&ctx, screen, t, Vec::new(), false);
+
+        let settle = |h: &mut TestShellHarness, t: &mut f64| -> bool {
+            for _ in 0..140 {
+                *t += 0.016;
+                let _ = h.step(&ctx, screen, *t, Vec::new(), false);
+                if !h.shell.needs_repaint() {
+                    return true;
+                }
+            }
+            false
+        };
+
+        // 1) Nav indicator across tabs
+        for dest in [
+            M3eDestination::Home,
+            M3eDestination::Explore,
+            M3eDestination::Search,
+            M3eDestination::Library,
+        ] {
+            h.shell.destination = dest;
+            assert!(settle(&mut h, &mut t), "nav_indicator did not settle for {dest:?}");
+        }
+
+        // 2) Queue drawer open & close
+        h.shell.toggle_queue_drawer();
+        assert!(settle(&mut h, &mut t), "queue_drawer open did not settle");
+        h.shell.toggle_queue_drawer();
+        assert!(settle(&mut h, &mut t), "queue_drawer close did not settle");
+
+        // 3) Settings drawer open & close
+        h.shell.toggle_settings();
+        assert!(settle(&mut h, &mut t), "settings_drawer open did not settle");
+        h.shell.toggle_settings();
+        assert!(settle(&mut h, &mut t), "settings_drawer close did not settle");
+
+        // 4) Focus View open & close
+        h.shell.toggle_focus();
+        assert!(settle(&mut h, &mut t), "focus_spring open did not settle");
+        h.shell.toggle_focus();
+        assert!(settle(&mut h, &mut t), "focus_spring close did not settle");
+    }
+
+    #[test]
+    fn queue_lists_reserve_scrollbar_right_gutter_from_timestamps_and_remove_buttons() {
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        let mut tracks = Vec::new();
+        for i in 0..16 {
+            let mut tr = sample_track(700 + i, &format!("Long Track {i}"));
+            tr.duration_ms = 3_119_000; // 51:59
+            tracks.push(tr);
+        }
+        h.state.active_track = Some(tracks[0].clone());
+        h.state.queue = tracks.into();
+        h.state.queue_index = Some(0);
+
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut t = 0.0;
+
+        fn collect_text_rects(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Vec<Rect> {
+            fn walk(shape: &Shape, needle: &str, out: &mut Vec<Rect>) {
+                match shape {
+                    Shape::Text(ts) if ts.galley.job.text == needle => {
+                        out.push(Rect::from_min_size(ts.pos, ts.galley.size()));
+                    }
+                    Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, needle, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, needle, &mut out);
+            }
+            out
+        }
+
+        // 1) Global Queue Sheet right gutter
+        h.shell.toggle_queue_drawer();
+        let mut full = Default::default();
+        for _ in 0..80 {
+            t += 0.016;
+            full = h.step(&ctx, screen, t, Vec::new(), false).0;
+        }
+        let drawer_rect = h
+            .shell
+            .last_queue_drawer_rect()
+            .expect("queue drawer rect must exist");
+        let dur_rects = collect_text_rects(&full.shapes, "51:59");
+        assert!(!dur_rects.is_empty());
+        for dr in dur_rects {
+            // Queue sheet body right is drawer_rect.right() - 14.0; gutter adds another 14.0 px.
+            assert!(
+                dr.right() <= drawer_rect.right() - 14.0 - super::super::focus::QUEUE_SCROLLBAR_GUTTER_PX + 1.0,
+                "Queue Sheet timestamp overlapped scrollbar gutter: dr={dr:?}, drawer={drawer_rect:?}"
+            );
+        }
+
+        // 2) Focus View Up Next right gutter
+        h.shell.toggle_focus();
+        for _ in 0..80 {
+            t += 0.016;
+            full = h.step(&ctx, screen, t, Vec::new(), false).0;
+        }
+        let dur_rects_focus = collect_text_rects(&full.shapes, "51:59");
+        assert!(!dur_rects_focus.is_empty());
+        // Focus right card inner right is screen.right() - 28.0 (stage margin) - 14.0 (card padding).
+        let focus_body_right = screen.right() - 28.0 - 14.0;
+        for dr in dur_rects_focus {
+            assert!(
+                dr.right() <= focus_body_right - super::super::focus::QUEUE_SCROLLBAR_GUTTER_PX + 1.0,
+                "Focus Up Next timestamp overlapped scrollbar gutter: dr={dr:?}, body_right={focus_body_right}"
+            );
+        }
+    }
+
+    #[test]
+    fn per_view_skeleton_loader_emits_four_distinct_layout_geometries() {
+        assert_eq!(
+            skeleton_kind_for(M3eDestination::Home, ChartKind::Top),
+            M3eSkeletonKind::Home
+        );
+        assert_eq!(
+            skeleton_kind_for(M3eDestination::Explore, ChartKind::Trending),
+            M3eSkeletonKind::Explore
+        );
+        assert_eq!(
+            skeleton_kind_for(M3eDestination::Explore, ChartKind::Top),
+            M3eSkeletonKind::Charts
+        );
+        assert_eq!(
+            skeleton_kind_for(M3eDestination::Library, ChartKind::Top),
+            M3eSkeletonKind::Library
+        );
+
+        let palette = palette_for_preset(
+            M3eColorPreset::Indigo,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 760.0));
+        let card_r = CornerRadius::same(28);
+
+        fn collect_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<[i32; 4]> {
+            fn walk(shape: &Shape, out: &mut Vec<[i32; 4]>) {
+                match shape {
+                    Shape::Rect(rs) => out.push([
+                        rs.rect.min.x.round() as i32,
+                        rs.rect.min.y.round() as i32,
+                        rs.rect.max.x.round() as i32,
+                        rs.rect.max.y.round() as i32,
+                    ]),
+                    Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out
+        }
+
+        let kinds = [
+            M3eSkeletonKind::Home,
+            M3eSkeletonKind::Explore,
+            M3eSkeletonKind::Charts,
+            M3eSkeletonKind::Library,
+        ];
+        let mut geometries: Vec<Vec<[i32; 4]>> = Vec::new();
+        for kind in kinds {
+            let ctx = egui::Context::default();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(0.016),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_m3e_loading_skeleton(ui, kind, &palette, card_r);
+                    });
+                },
+            );
+            let rects = collect_rects(&out.shapes);
+            assert!(rects.len() >= 4, "skeleton {kind:?} must emit multiple rects");
+            geometries.push(rects);
+        }
+
+        for i in 0..geometries.len() {
+            for j in (i + 1)..geometries.len() {
+                assert_ne!(
+                    geometries[i], geometries[j],
+                    "skeletons {:?} and {:?} must have distinct geometries",
+                    kinds[i], kinds[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vibe_tab_label_renders_in_vi_and_en_top_nav_pill() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+
+        for lang in [AppLanguage::Vi, AppLanguage::En] {
+            let mut h = TestShellHarness::new(M3eDestination::Bento);
+            h.classic.appearance.language = lang;
+            let (full, _) = h.step(&ctx, screen, 0.016, Vec::new(), false);
+            let nav_rect = h.shell.last_nav_pill_rect();
+            let mut found_vibe = false;
+            fn walk_in_rect(shape: &Shape, bounds: Rect, needle: &str) -> bool {
+                match shape {
+                    Shape::Text(ts) if ts.galley.job.text == needle => {
+                        bounds.contains(ts.pos + ts.galley.size() * 0.5)
+                    }
+                    Shape::Vec(v) => v.iter().any(|c| walk_in_rect(c, bounds, needle)),
+                    _ => false,
+                }
+            }
+            for cs in &full.shapes {
+                if walk_in_rect(&cs.shape, nav_rect, "Vibe") {
+                    found_vibe = true;
+                    break;
+                }
+            }
+            assert!(found_vibe, "Vibe tab label must render inside Top Nav Pill for {lang:?}");
+        }
+    }
+
+    #[test]
+    fn top_nav_pill_and_search_pill_have_separate_non_overlapping_rects() {
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+
+        let _ = h.step(&ctx, screen, 0.016, Vec::new(), false);
+        let nav = h.shell.last_nav_pill_rect();
+        let search = h.shell.last_search_pill_rect();
+        assert!(nav.is_positive() && search.is_positive());
+        assert!(
+            nav.right() < search.left(),
+            "Top Nav Pill ({nav:?}) and Search Pill ({search:?}) must be separate and non-overlapping"
+        );
+        assert!(
+            search.left() - nav.right() >= 9.0,
+            "expected ~10 px gap between Nav Pill and Search Pill, got {}",
+            search.left() - nav.right()
         );
     }
 }
