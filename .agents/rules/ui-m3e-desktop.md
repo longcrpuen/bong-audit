@@ -14,8 +14,8 @@ Wave 1 ships a minimal functional `egui` verification harness (`src/app.rs`). Wa
 ## Desktop UX Guardrail (Wave UI-2a+)
 
 1. Window Chrome (`Minimize`, `Maximize`, `Close`) and titlebar drag zone MUST remain topmost and clickable at all times — no drawer, scrim, or sheet may cover `y < TOP_BAR_H`.
-2. Side drawers (`M3E Studio`, `Queue Drawer`) dock strictly between `TOP_BAR_H` and bottom `mini-dock` top, and are mutually exclusive.
-3. Every seekbar and volume control MUST wire `SeekWheel` (`±5s`) and `VolumeWheel` (`±5%`) on hover scroll.
-4. Global Queue Drawer MUST be reachable from every tab and inside Focus View.
-5. Fullscreen/expanded playback is a dedicated **Focus View** (focused album art + Up Next + Autoplay + full bottom player bar), never a stretched Bento grid.
-6. Home shelves MUST be single-row horizontal carousels (`SmoothShelfState`, hidden scrollbar), never wrapped multi-row grids; cards rely on M3E tonal elevation (no idle `1.0 px` borders, no forced-visible scrollbars).
+2. Canvas & Scrollbars: root `panel_fill` is `Color32::TRANSPARENT` so Top/Bottom panels never slice the baked backdrop; `ScrollStyle` keeps viewport-edge margins (`bar_inner_margin = 2.0`, `bar_outer_margin = 2.0`) and tab ScrollAreas flush to the central panel edge.
+3. Side sheets (`M3E Studio`, `Queue Sheet`) dock strictly between `TOP_BAR_H` and bottom `mini-dock` top, and are mutually exclusive. Queue is a non-modal docked `SidePanel::right` (zero modal scrim; main canvas remains scrollable/clickable and drag-to-queue stays active).
+4. Every seekbar and volume control MUST wire `SeekWheel` (`±5s`) and `VolumeWheel` (`±5%`) on hover scroll, with dynamic `H:MM:SS` width and concentric thumb radii (`concentric_radius(outer, padding)`).
+5. Global Queue Sheet is reachable from every non-Focus tab; inside **Focus View** (`Up Next` + `Autoplay` + bottom bar), toggling Queue toggles Focus View's built-in `Up Next` pane cleanly without spawning a duplicate Queue Sheet.
+6. Home shelves MUST be single-row horizontal carousels (`SmoothShelfState`, fixed `160×216` card slots, stacked 2-line Title/Subtitle, hidden scrollbar), never wrapped multi-row grids; cards rely on M3E tonal elevation (no idle `1.0 px` borders).

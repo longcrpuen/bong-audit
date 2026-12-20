@@ -32,8 +32,9 @@ use crate::ui::i18n::{
 use crate::ui::m3e::bento;
 use crate::ui::m3e::color::{M3ePalette, generate_palette, palette_for_preset};
 use crate::ui::m3e::controls::{
-    self, ExpressiveSwitchState, SegmentedControlState, m3e_corner_radius_chips,
-    m3e_expressive_switch, m3e_segmented_control, m3e_vertical_scroll,
+    self, ExpressiveSwitchState, SegmentedControlState, concentric_corner_radius,
+    concentric_radius, m3e_corner_radius_chips, m3e_expressive_switch, m3e_segmented_control,
+    m3e_vertical_scroll,
 };
 use crate::ui::m3e::motion::{FAST_SPATIAL, Spring1D, SpringSpec};
 
@@ -42,6 +43,19 @@ const CURATED_HEX_SWATCHES: [&str; 6] = [
 ];
 
 const INSPECTOR_WIDTH_PX: f32 = 310.0;
+const DRAWER_OUTER_RADIUS_PX: f32 = 30.0;
+const DRAWER_SCROLL_SIDE_PAD_PX: f32 = 8.0;
+const GROUP_PAD_PX: f32 = 10.0;
+
+#[inline]
+fn group_outer_radius_px() -> f32 {
+    concentric_radius(DRAWER_OUTER_RADIUS_PX, DRAWER_SCROLL_SIDE_PAD_PX)
+}
+
+#[inline]
+fn group_inner_corner_radius() -> CornerRadius {
+    concentric_corner_radius(group_outer_radius_px(), GROUP_PAD_PX)
+}
 
 /// Persistent UI state for the spring-animated `M3E Studio` Inspector panel.
 pub struct M3eSettingsDrawerState {
@@ -59,7 +73,6 @@ pub struct M3eSettingsDrawerState {
     wallpaper_switch: ExpressiveSwitchState,
     ui_family_seg: SegmentedControlState,
     contrast_seg: SegmentedControlState,
-    seed_source_seg: SegmentedControlState,
     motion_seg: SegmentedControlState,
     dash_mode_seg: SegmentedControlState,
 }
@@ -81,7 +94,6 @@ impl Default for M3eSettingsDrawerState {
             wallpaper_switch: ExpressiveSwitchState::default(),
             ui_family_seg: SegmentedControlState::default(),
             contrast_seg: SegmentedControlState::default(),
-            seed_source_seg: SegmentedControlState::default(),
             motion_seg: SegmentedControlState::default(),
             dash_mode_seg: SegmentedControlState::default(),
         }
@@ -323,11 +335,12 @@ pub fn render_m3e_settings_drawer(
         .default_size(sheet_rect.size())
         .show(ctx, |ui| {
             ui.set_clip_rect(sheet_rect.intersect(scrim_rect));
+            let outer_r = DRAWER_OUTER_RADIUS_PX.round() as u8;
             Frame::new()
                 .fill(input.palette.surface_container_low)
                 .corner_radius(CornerRadius {
-                    nw: 26,
-                    sw: 26,
+                    nw: outer_r,
+                    sw: outer_r,
                     ne: 0,
                     se: 0,
                 })
@@ -340,15 +353,16 @@ pub fn render_m3e_settings_drawer(
                     render_drawer_header(ui, input.palette, input.lang, &mut out);
 
                     m3e_vertical_scroll(ui, "bong_m3e_settings_scroll", false, |ui| {
+                        let side_pad = DRAWER_SCROLL_SIDE_PAD_PX.round() as i8;
                         Frame::new()
                             .inner_margin(Margin {
-                                left: 14,
-                                right: 14,
+                                left: side_pad,
+                                right: side_pad,
                                 top: 2,
                                 bottom: 20,
                             })
                             .show(ui, |ui| {
-                                ui.set_width((sheet_w - 28.0).max(200.0));
+                                ui.set_width((sheet_w - DRAWER_SCROLL_SIDE_PAD_PX * 2.0).max(200.0));
                                 ui.spacing_mut().item_spacing.y = 12.0;
 
                                 render_group_expressive_palette(
@@ -457,9 +471,12 @@ fn render_drawer_header(
 fn inspector_group(ui: &mut Ui, palette: &M3ePalette, add_contents: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(palette.surface_container)
-        .corner_radius(CornerRadius::same(22))
+        .corner_radius(concentric_corner_radius(
+            DRAWER_OUTER_RADIUS_PX,
+            DRAWER_SCROLL_SIDE_PAD_PX,
+        ))
         .stroke(Stroke::NONE)
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::same(GROUP_PAD_PX.round() as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 10.0;
@@ -530,14 +547,17 @@ fn render_group_expressive_palette(
     inspector_group(ui, p, |ui| {
         group_title(ui, p, m3e_text(lang, M3eTextKey::ExpressivePalette));
 
-        // 4 flagship V8 swatches first (`Indigo`, `OceanBlue`, `Emerald`, `Coral`) + remaining presets.
-        let cols = 4usize;
+        // 3-column grid prevents dot/label collisions (`Ocean Blue`) and mid-word breaks (`Monochrome`).
+        let cols = 3usize;
         let gap = 6.0;
         let avail = ui.available_width();
-        let tile_w = ((avail - gap * (cols - 1) as f32) / cols as f32).max(48.0);
-        let tile_h = 54.0;
+        let tile_w = ((avail - gap * (cols - 1) as f32) / cols as f32)
+            .floor()
+            .max(64.0);
+        let tile_h = 62.0;
         let total = M3eColorPreset::ALL.len();
         let rows = total.div_ceil(cols);
+        let rounding = group_inner_corner_radius();
 
         for row in 0..rows {
             ui.horizontal(|ui| {
@@ -550,7 +570,6 @@ fn render_group_expressive_palette(
                         let (rect, resp) =
                             ui.allocate_exact_size(vec2(tile_w, tile_h), Sense::click());
                         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                        let rounding = CornerRadius::same(14);
                         let (bg, fg) = if active {
                             (p.primary_container, p.on_primary_container)
                         } else {
@@ -566,26 +585,27 @@ fn render_group_expressive_palette(
                         }
 
                         let [primary_col, seed_col] = preset_swatches[idx];
-                        let sc = pos2(rect.center().x, rect.top() + 17.0);
-                        ui.painter().circle_filled(sc, 10.0, seed_col);
-                        ui.painter().circle_filled(sc, 4.5, primary_col);
+                        let sc = pos2(rect.center().x, rect.top() + 19.0);
+                        ui.painter().circle_filled(sc, 9.5, seed_col);
+                        ui.painter().circle_filled(sc, 4.2, primary_col);
                         if active {
                             ui.painter().circle_stroke(
                                 sc,
-                                12.0,
+                                11.5,
                                 Stroke::new(1.8_f32, p.primary),
                             );
                         }
 
                         let label = m3e_color_preset_label(lang, preset);
+                        let text_clip = rect.shrink2(vec2(3.0, 2.0));
                         let galley = ui.painter().layout(
                             label.to_string(),
-                            font_medium(ui.ctx(), 10.0),
+                            font_medium(ui.ctx(), 10.5),
                             fg,
-                            (tile_w - 6.0).max(28.0),
+                            (tile_w - 6.0).max(48.0),
                         );
-                        ui.painter().galley(
-                            pos2(rect.center().x - galley.size().x * 0.5, rect.top() + 31.0),
+                        ui.painter().with_clip_rect(text_clip).galley(
+                            pos2(rect.center().x - galley.size().x * 0.5, rect.top() + 36.0),
                             galley,
                             fg,
                         );
@@ -847,37 +867,38 @@ fn render_group_seed_and_wallpaper(
     inspector_group(ui, p, |ui| {
         group_title(ui, p, m3e_text(lang, M3eTextKey::SeedSource));
         let opts = [
-            (
-                M3eSeedSource::Preset,
-                m3e_seed_source_label(lang, M3eSeedSource::Preset),
-            ),
-            (
-                M3eSeedSource::AlbumArt,
-                m3e_seed_source_label(lang, M3eSeedSource::AlbumArt),
-            ),
-            (
-                M3eSeedSource::Wallpaper,
-                m3e_seed_source_label(lang, M3eSeedSource::Wallpaper),
-            ),
-            (
-                M3eSeedSource::Custom,
-                m3e_seed_source_label(lang, M3eSeedSource::Custom),
-            ),
+            M3eSeedSource::Preset,
+            M3eSeedSource::AlbumArt,
+            M3eSeedSource::Wallpaper,
+            M3eSeedSource::Custom,
         ];
-        let (picked, seg_rep) = m3e_segmented_control(
-            ui,
-            &opts,
-            appearance.m3e.seed_source,
-            p,
-            motion,
-            &mut drawer_state.seed_source_seg,
-        );
-        out.needs_repaint |= seg_rep;
-        if let Some(chosen) = picked {
-            if appearance.m3e.seed_source != chosen {
-                appearance.m3e.seed_source = chosen;
-                out.config_changed = true;
-            }
+        let gap = 6.0;
+        let chip_w = ((ui.available_width() - gap) * 0.5).floor().max(80.0);
+        for row in 0..2 {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for col in 0..2 {
+                    let src = opts[row * 2 + col];
+                    let active = appearance.m3e.seed_source == src;
+                    let (bg, fg) = if active {
+                        (p.primary, p.on_primary)
+                    } else {
+                        (p.surface_container_high, p.on_surface)
+                    };
+                    if tonal_pill_button(
+                        ui,
+                        m3e_seed_source_label(lang, src),
+                        true,
+                        bg,
+                        fg,
+                        vec2(chip_w, 34.0),
+                    ) && !active
+                    {
+                        appearance.m3e.seed_source = src;
+                        out.config_changed = true;
+                    }
+                }
+            });
         }
 
         if appearance.m3e.seed_source == M3eSeedSource::Custom {
@@ -893,7 +914,7 @@ fn render_group_seed_and_wallpaper(
                     .circle_filled(sw_rect.center(), 12.0, preview_col);
                 Frame::new()
                     .fill(p.surface_container_high)
-                    .corner_radius(CornerRadius::same(10))
+                    .corner_radius(group_inner_corner_radius())
                     .inner_margin(Margin::symmetric(10, 5))
                     .show(ui, |ui| {
                         let edit = egui::TextEdit::singleline(&mut drawer_state.hex_input)
@@ -1012,7 +1033,7 @@ fn render_group_seed_and_wallpaper(
         if let Some(err) = input.wallpaper_error {
             Frame::new()
                 .fill(p.error_container)
-                .corner_radius(CornerRadius::same(10))
+                .corner_radius(group_inner_corner_radius())
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.label(
@@ -1085,7 +1106,7 @@ fn render_group_scheme_contrast_motion(
                         let (rect, resp) =
                             ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
                         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                        let rounding = CornerRadius::same(12);
+                        let rounding = group_inner_corner_radius();
                         let (bg, fg) = if active {
                             (p.secondary_container, p.on_secondary_container)
                         } else {
@@ -1269,7 +1290,7 @@ fn tonal_pill_button(
                 .rect_filled(rect, rounding, unorm_tint(fg, 0.08));
         }
     }
-    ui.painter().text(
+    ui.painter().with_clip_rect(rect.shrink2(vec2(6.0, 0.0))).text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         label,
@@ -1666,5 +1687,113 @@ mod tests {
             });
         }
         assert!(click_close_out.close_requested);
+    }
+
+    #[test]
+    fn settings_drawer_color_source_2x2_and_palette_swatches_do_not_overlap() {
+        let ctx = egui::Context::default();
+        fonts::configure_vietnamese_fonts(&ctx);
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let mut appearance = AppearanceConfig {
+            ui_family: UiFamily::M3eExpressive,
+            ..Default::default()
+        };
+        let mut drawer_state = M3eSettingsDrawerState::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut drawer_rect = Rect::NOTHING;
+        let mut last_shapes = Vec::new();
+        for i in 0..80 {
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(i as f64 * 0.016),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let out = render_m3e_settings_drawer(
+                        ctx,
+                        true,
+                        &mut appearance,
+                        &mut drawer_state,
+                        M3eSettingsInput {
+                            palette: &palette,
+                            seed: DEFAULT_M3E_SEED,
+                            lang: AppLanguage::En,
+                            is_dark: true,
+                            edit_mode: false,
+                            wallpaper_loading: false,
+                            wallpaper_error: None,
+                            top_inset: crate::ui::m3e::shell::TOP_BAR_H,
+                            bottom_inset: 100.0,
+                        },
+                    );
+                    if let Some(r) = out.drawer_rect {
+                        drawer_rect = r;
+                    }
+                },
+            );
+            last_shapes = frame.shapes;
+        }
+
+        fn find_text(shape: &Shape, needle: &str, out: &mut Vec<(Rect, usize)>) {
+            match shape {
+                Shape::Text(ts) if ts.galley.job.text == needle => {
+                    out.push((
+                        Rect::from_min_size(ts.pos, ts.galley.size()),
+                        ts.galley.rows.len(),
+                    ));
+                }
+                Shape::Vec(children) => {
+                    for c in children {
+                        find_text(c, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let locate = |needle: &str| -> (Rect, usize) {
+            let mut hits = Vec::new();
+            for cs in &last_shapes {
+                find_text(&cs.shape, needle, &mut hits);
+            }
+            hits.into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("expected label {needle:?} in settings drawer"))
+        };
+
+        let mut source_rects = Vec::new();
+        for label in ["Preset", "Album Art", "Wallpaper", "Custom Color"] {
+            let (r, rows) = locate(label);
+            assert_eq!(rows, 1, "{label} should fit on 1 line");
+            assert!(
+                r.left() >= drawer_rect.left() && r.right() <= drawer_rect.right(),
+                "{label} clipped outside drawer: {r:?} vs {drawer_rect:?}"
+            );
+            source_rects.push((label, r));
+        }
+        for i in 0..source_rects.len() {
+            for j in (i + 1)..source_rects.len() {
+                assert!(
+                    !source_rects[i].1.intersects(source_rects[j].1),
+                    "{} and {} overlapped",
+                    source_rects[i].0,
+                    source_rects[j].0
+                );
+            }
+        }
+
+        for swatch in ["Ocean Blue", "Monochrome"] {
+            let (r, rows) = locate(swatch);
+            assert_eq!(rows, 1, "swatch {swatch} must stay single-line");
+            assert!(
+                r.left() >= drawer_rect.left() && r.right() <= drawer_rect.right(),
+                "swatch {swatch} overflowed drawer: {r:?} vs {drawer_rect:?}"
+            );
+        }
     }
 }

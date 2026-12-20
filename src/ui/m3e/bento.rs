@@ -28,9 +28,10 @@ use crate::ui::i18n::{M3eTextKey, m3e_text};
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::controls::{
     SeekbarSpringState, SegmentedControlState, SquircleToggleState, TransportGroupState,
-    m3e_buffer_loader, m3e_codec_chip, m3e_expressive_seekbar, m3e_pill_action_button,
-    m3e_pill_volume_slider, m3e_segmented_control, m3e_squircle_icon_button,
-    m3e_transport_button_group, m3e_vertical_scroll,
+    concentric_corner_radius, concentric_radius, m3e_buffer_loader, m3e_codec_chip,
+    m3e_expressive_seekbar, m3e_pill_action_button, m3e_pill_volume_slider,
+    m3e_segmented_control, m3e_squircle_icon_button, m3e_transport_button_group,
+    m3e_vertical_scroll,
 };
 use crate::ui::m3e::motion::{FAST_EFFECTS, FAST_SPATIAL, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes::{
@@ -1728,8 +1729,8 @@ fn render_queue_card(
             ui.add_space(10.0);
 
             match bento.queue_tab {
-                QueueTab::UpNext => render_up_next_list(ui, input, out),
-                QueueTab::Liked => render_liked_list(ui, input, out),
+                QueueTab::UpNext => render_up_next_list(ui, input, card_r, out),
+                QueueTab::Liked => render_liked_list(ui, input, card_r, out),
             }
         },
     );
@@ -1738,6 +1739,7 @@ fn render_queue_card(
 fn render_up_next_list(
     ui: &mut Ui,
     input: &mut BentoRenderInput<'_>,
+    card_r: CornerRadius,
     out: &mut BentoRenderOutput,
 ) {
     let palette = input.palette;
@@ -1780,8 +1782,26 @@ fn render_up_next_list(
                 .interact(click_rect, ui.id().with(("bento_queue_row", idx)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
             if row_resp.clicked() {
-                out.view_actions.play_queue_index = Some(idx);
+                if is_active {
+                    out.player_actions.toggle_pause = true;
+                } else {
+                    out.view_actions.play_queue_index = Some(idx);
+                }
             }
+            let menu_id = ui.id().with(("bento_queue_ctx", idx, track.id));
+            let menu_active = super::shell::render_m3e_track_context_menu(
+                ui.ctx(),
+                menu_id,
+                &row_resp,
+                None,
+                track,
+                palette,
+                input.lang,
+                input.liked_ids,
+                input.downloads,
+                &mut out.view_actions,
+                &mut out.player_actions.open_external_url,
+            );
             let remove_resp = remove_rect.map(|rr| {
                 ui.interact(rr, ui.id().with(("bento_queue_rm", idx)), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand)
@@ -1795,7 +1815,8 @@ fn render_up_next_list(
                 row_rect,
                 track,
                 is_active,
-                row_resp.hovered(),
+                row_resp.hovered() || menu_active,
+                card_r,
                 remove_rect,
                 remove_resp.as_ref(),
                 input.artwork,
@@ -1810,6 +1831,7 @@ fn render_up_next_list(
 fn render_liked_list(
     ui: &mut Ui,
     input: &mut BentoRenderInput<'_>,
+    card_r: CornerRadius,
     out: &mut BentoRenderOutput,
 ) {
     let palette = input.palette;
@@ -1834,14 +1856,33 @@ fn render_liked_list(
                 ui.allocate_exact_size(vec2(row_w, 54.0), Sense::click());
             let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
             if row_resp.clicked() {
-                out.view_actions.set_queue_and_play = Some((liked_slice.clone(), idx));
+                if is_active {
+                    out.player_actions.toggle_pause = true;
+                } else {
+                    out.view_actions.set_queue_and_play = Some((liked_slice.clone(), idx));
+                }
             }
+            let menu_id = ui.id().with(("bento_liked_ctx", idx, track.id));
+            let menu_active = super::shell::render_m3e_track_context_menu(
+                ui.ctx(),
+                menu_id,
+                &row_resp,
+                None,
+                track,
+                palette,
+                input.lang,
+                input.liked_ids,
+                input.downloads,
+                &mut out.view_actions,
+                &mut out.player_actions.open_external_url,
+            );
             paint_queue_track_row(
                 ui,
                 row_rect,
                 track,
                 is_active,
-                row_resp.hovered(),
+                row_resp.hovered() || menu_active,
+                card_r,
                 None,
                 None,
                 input.artwork,
@@ -1860,6 +1901,7 @@ fn paint_queue_track_row(
     track: &Track,
     is_active: bool,
     hovered: bool,
+    card_r: CornerRadius,
     remove_rect: Option<Rect>,
     remove_resp: Option<&Response>,
     artwork: &mut ArtworkCache,
@@ -1869,7 +1911,9 @@ fn paint_queue_track_row(
     if !ui.is_rect_visible(row_rect) {
         return;
     }
-    let rounding = CornerRadius::same(14);
+    let outer_r = f32::from(card_r.nw);
+    let rounding = concentric_corner_radius(outer_r, 14.0);
+    let thumb_rounding = concentric_corner_radius(concentric_radius(outer_r, 14.0), 4.0);
     let row_bg = if is_active {
         palette.secondary_container
     } else if hovered {
@@ -1896,7 +1940,14 @@ fn paint_queue_track_row(
         pos2(row_rect.left() + 26.0, row_rect.center().y),
         vec2(40.0, 40.0),
     );
-    paint_track_thumb(ui, thumb_rect, track.artwork_url.as_deref(), artwork, palette);
+    paint_track_thumb(
+        ui,
+        thumb_rect,
+        thumb_rounding,
+        track.artwork_url.as_deref(),
+        artwork,
+        palette,
+    );
 
     let dur_str = format_duration_ms(track.duration_ms);
     let dur_galley = ui
@@ -1957,11 +2008,11 @@ fn paint_queue_track_row(
 fn paint_track_thumb(
     ui: &mut Ui,
     rect: Rect,
+    rounding: CornerRadius,
     url: Option<&str>,
     artwork: &mut ArtworkCache,
     palette: &M3ePalette,
 ) {
-    let rounding = CornerRadius::same(10);
     let visible = ui.is_rect_visible(rect);
     let tex_id = url.and_then(|u| {
         if visible {

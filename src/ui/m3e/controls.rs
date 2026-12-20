@@ -45,7 +45,7 @@ const SEEKBAR_HANDLE_DRAG_W: f32 = 2.5;
 const SEEKBAR_HIT_HEIGHT: f32 = 30.0;
 
 #[inline]
-fn corner_u8_val(radius: f32) -> u8 {
+pub fn corner_u8_val(radius: f32) -> u8 {
     if radius.is_finite() {
         radius.round().clamp(0.0, 255.0) as u8
     } else {
@@ -54,8 +54,23 @@ fn corner_u8_val(radius: f32) -> u8 {
 }
 
 #[inline]
-fn corner_u8(radius: f32) -> CornerRadius {
+pub fn corner_u8(radius: f32) -> CornerRadius {
     CornerRadius::same(corner_u8_val(radius))
+}
+
+/// Computes concentric inner corner radius `max(0.0, outer - padding)` for nested M3E surfaces.
+#[inline]
+pub fn concentric_radius(outer: f32, padding: f32) -> f32 {
+    if !outer.is_finite() || !padding.is_finite() {
+        return 0.0;
+    }
+    (outer - padding).max(0.0)
+}
+
+/// Computes concentric `CornerRadius` from an outer radius and inner padding.
+#[inline]
+pub fn concentric_corner_radius(outer: f32, padding: f32) -> CornerRadius {
+    corner_u8(concentric_radius(outer, padding))
 }
 
 #[inline]
@@ -1369,17 +1384,19 @@ pub fn m3e_nav_pill_tab(
     let dt = ui.input(|i| i.stable_dt);
     let needs_repaint = state.step(active, motion, dt);
 
+    let t = state.active_spring.value;
+    let t_col = t.clamp(0.0, 1.0);
+    let fg = mix_rgb(palette.on_surface_variant, palette.on_primary, t_col);
+
     let font = font_medium(ui.ctx(), 13.0);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font, palette.on_surface);
+        .layout_no_wrap(label.to_string(), font, fg);
     let size = vec2((galley.size().x + 28.0).max(64.0), 34.0);
     let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
     resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
     if ui.is_rect_visible(rect) {
-        let t = state.active_spring.value;
-        let t_col = t.clamp(0.0, 1.0);
         let pill_r = rect.height() * 0.5;
         let active_r = 14.0_f32.min(pill_r);
         let r = (pill_r + (active_r - pill_r) * t).clamp(10.0, pill_r);
@@ -1389,7 +1406,6 @@ pub fn m3e_nav_pill_tab(
         if t_col > 0.01 {
             painter.rect_filled(rect, rounding, unorm_tint(palette.primary, t_col));
         }
-        let fg = mix_rgb(palette.on_surface_variant, palette.on_primary, t_col);
         let state_alpha = if resp.is_pointer_button_down_on() {
             0.12
         } else if resp.hovered() {
@@ -1511,6 +1527,101 @@ pub fn m3e_vertical_scroll(
         sa = sa.vertical_scroll_offset(0.0);
     }
     sa.show(ui, add_contents)
+}
+
+/// Shared horizontal `[elapsed | expressive seekbar | total]` row that expands timestamp columns
+/// dynamically so `H:MM:SS` durations (`1:12:05`, `11:33:36`) never clip.
+#[allow(clippy::too_many_arguments)]
+pub fn m3e_seekbar_with_timestamps(
+    ui: &mut Ui,
+    pos_ms: u64,
+    dur_ms: u64,
+    is_playing: bool,
+    palette: &M3ePalette,
+    motion: M3eMotionPreset,
+    seekbar: &mut SeekbarSpringState,
+    seek_wheel: &mut crate::ui::seek_wheel::SeekWheel,
+    player_actions: &mut crate::ui::state::PlayerBarActions,
+) -> bool {
+    let progress = if dur_ms > 0 {
+        (pos_ms as f64 / dur_ms as f64) as f32
+    } else {
+        0.0
+    };
+    let dur_secs = (dur_ms as f64 / 1000.0) as f32;
+    let shown_ms = seekbar
+        .drag_progress
+        .map(|p| {
+            (f64::from(p.clamp(0.0, 1.0)) * dur_ms as f64)
+                .round()
+                .max(0.0) as u64
+        })
+        .unwrap_or(pos_ms);
+
+    let mono = FontId::monospace(11.0);
+    let shown_g = ui.painter().layout_no_wrap(
+        format_duration_ms(shown_ms),
+        mono.clone(),
+        palette.on_surface_variant,
+    );
+    let dur_g = ui.painter().layout_no_wrap(
+        format_duration_ms(dur_ms),
+        mono,
+        palette.on_surface_variant,
+    );
+    let time_w = shown_g.size().x.max(dur_g.size().x).ceil().max(42.0) + 6.0;
+
+    let mut needs_repaint = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (left_r, _) = ui.allocate_exact_size(vec2(time_w, 30.0), Sense::hover());
+        ui.painter().galley(
+            pos2(
+                left_r.right() - shown_g.size().x,
+                left_r.center().y - shown_g.size().y * 0.5,
+            ),
+            shown_g,
+            palette.on_surface_variant,
+        );
+
+        let slider_w = (ui.available_width() - time_w - 8.0).max(56.0);
+        ui.allocate_ui_with_layout(
+            vec2(slider_w, 30.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_width(slider_w);
+                let s_out = m3e_expressive_seekbar(
+                    ui,
+                    progress,
+                    dur_secs,
+                    is_playing,
+                    palette,
+                    motion,
+                    seekbar,
+                );
+                needs_repaint |= s_out.needs_repaint;
+                seek_wheel.hover(&s_out.response);
+                if let Some(p) = s_out.seek_to {
+                    let target_ms = (f64::from(p.clamp(0.0, 1.0)) * dur_ms as f64)
+                        .round()
+                        .max(0.0) as u64;
+                    if s_out.response.dragged() {
+                        player_actions.seek_preview_ms = Some(target_ms);
+                    } else {
+                        player_actions.seek_commit_ms = Some(target_ms);
+                    }
+                }
+            },
+        );
+
+        let (right_r, _) = ui.allocate_exact_size(vec2(time_w, 30.0), Sense::hover());
+        ui.painter().galley(
+            pos2(right_r.left(), right_r.center().y - dur_g.size().y * 0.5),
+            dur_g,
+            palette.on_surface_variant,
+        );
+    });
+    needs_repaint
 }
 
 /// Compact M3E pill volume slider with speaker toggle and monospace `%` readout.
@@ -2185,5 +2296,125 @@ mod tests {
         );
         assert!(consumed);
         assert!((delta - 0.05).abs() < 1e-4, "expected +0.05 volume delta, got {delta}");
+    }
+
+    #[test]
+    fn concentric_radius_subtracts_padding_and_clamps_to_zero() {
+        assert!((concentric_radius(30.0, 8.0) - 22.0).abs() < f32::EPSILON);
+        assert!((concentric_radius(22.0, 10.0) - 12.0).abs() < f32::EPSILON);
+        assert!((concentric_radius(8.0, 14.0) - 0.0).abs() < f32::EPSILON);
+        assert_eq!(concentric_corner_radius(24.0, 8.0), CornerRadius::same(16));
+    }
+
+    #[test]
+    fn nav_pill_tab_active_dark_emerald_uses_on_primary_not_white() {
+        use crate::ui::m3e::color::palette_for_preset;
+        use bong::config::{M3eColorPreset, M3eColorScheme, M3eContrast};
+
+        let ctx = egui::Context::default();
+        let palette = palette_for_preset(
+            M3eColorPreset::Emerald,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let mut pill = NavPillTabState::default();
+
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = m3e_nav_pill_tab(
+                    ui,
+                    "Khám phá",
+                    true,
+                    &palette,
+                    M3eMotionPreset::Expressive,
+                    &mut pill,
+                );
+            });
+        });
+
+        fn find_label_color(shape: &Shape, needle: &str) -> Option<Color32> {
+            match shape {
+                Shape::Text(ts) if ts.galley.job.text == needle => {
+                    ts.galley.job.sections.first().map(|s| s.format.color)
+                }
+                Shape::Vec(children) => children.iter().find_map(|c| find_label_color(c, needle)),
+                _ => None,
+            }
+        }
+        let ink = out
+            .shapes
+            .iter()
+            .find_map(|cs| find_label_color(&cs.shape, "Khám phá"))
+            .expect("nav pill label shape must render");
+        assert_eq!(ink, palette.on_primary);
+        assert_ne!(ink, palette.on_surface);
+        assert_ne!(ink, Color32::WHITE);
+    }
+
+    #[test]
+    fn seekbar_with_timestamps_reserves_unclipped_width_for_hmmss() {
+        let ctx = egui::Context::default();
+        let palette = test_palette();
+        let mut state = SeekbarSpringState::new();
+        let mut seek_wheel = crate::ui::seek_wheel::SeekWheel::default();
+        let mut player_actions = crate::ui::state::PlayerBarActions::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 120.0));
+        let mut host_rect = Rect::NOTHING;
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(460.0, 32.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            host_rect = ui.available_rect_before_wrap();
+                            let _ = m3e_seekbar_with_timestamps(
+                                ui,
+                                4_325_000,
+                                41_616_000,
+                                true,
+                                &palette,
+                                M3eMotionPreset::Expressive,
+                                &mut state,
+                                &mut seek_wheel,
+                                &mut player_actions,
+                            );
+                        },
+                    );
+                });
+            },
+        );
+
+        fn find_text_rect(shape: &Shape, needle: &str) -> Option<(Rect, usize)> {
+            match shape {
+                Shape::Text(ts) if ts.galley.job.text == needle => Some((
+                    Rect::from_min_size(ts.pos, ts.galley.size()),
+                    ts.galley.rows.len(),
+                )),
+                Shape::Vec(children) => children.iter().find_map(|c| find_text_rect(c, needle)),
+                _ => None,
+            }
+        }
+        let (pos_r, pos_rows) = out
+            .shapes
+            .iter()
+            .find_map(|cs| find_text_rect(&cs.shape, "1:12:05"))
+            .expect("1:12:05 timestamp must render");
+        let (dur_r, dur_rows) = out
+            .shapes
+            .iter()
+            .find_map(|cs| find_text_rect(&cs.shape, "11:33:36"))
+            .expect("11:33:36 timestamp must render");
+        assert_eq!(pos_rows, 1);
+        assert_eq!(dur_rows, 1);
+        assert!(pos_r.left() >= host_rect.left() - 1.0);
+        assert!(dur_r.right() <= host_rect.right() + 1.0);
+        assert!(pos_r.right() + 20.0 < dur_r.left());
     }
 }

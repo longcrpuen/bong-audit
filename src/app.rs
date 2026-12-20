@@ -4916,7 +4916,11 @@ impl BongApp {
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             if self.is_m3e_active() {
-                if self.m3e_shell.is_settings_open() {
+                if self.account.popover_open {
+                    self.account.popover_open = false;
+                    self.account.manual_token_open = false;
+                    self.account.manual_token_input.clear();
+                } else if self.m3e_shell.is_settings_open() {
                     self.m3e_shell.close_settings();
                 } else if self.m3e_shell.is_queue_open() {
                     self.m3e_shell.close_queue();
@@ -4991,7 +4995,7 @@ impl BongApp {
                 }
                 ShortcutAction::ToggleQueue => {
                     if self.is_m3e_active() {
-                        self.m3e_shell.toggle_queue_drawer();
+                        self.m3e_shell.toggle_queue_in_context(self.window_fullscreen);
                     } else {
                         let classic = self.shell.classic_mut();
                         if classic.now_playing_open {
