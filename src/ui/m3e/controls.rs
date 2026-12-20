@@ -1496,12 +1496,30 @@ pub fn m3e_corner_radius_chips(
     chosen
 }
 
+/// M3E vertical `ScrollArea` without Classic notch clamping or forced-visible scrollbars.
+pub fn m3e_vertical_scroll(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    reset_scroll: bool,
+    add_contents: impl FnOnce(&mut Ui),
+) -> egui::scroll_area::ScrollAreaOutput<()> {
+    let mut sa = egui::ScrollArea::vertical()
+        .id_salt(id_salt)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .auto_shrink([false, false]);
+    if reset_scroll {
+        sa = sa.vertical_scroll_offset(0.0);
+    }
+    sa.show(ui, add_contents)
+}
+
 /// Compact M3E pill volume slider with speaker toggle and monospace `%` readout.
 pub fn m3e_pill_volume_slider(
     ui: &mut Ui,
     volume: f32,
     palette: &M3ePalette,
     bar_w: f32,
+    volume_wheel: Option<&mut crate::ui::volume_wheel::VolumeWheel>,
 ) -> Option<f32> {
     let mut next_volume = None;
     let vol = if volume.is_finite() {
@@ -1562,11 +1580,15 @@ pub fn m3e_pill_volume_slider(
             );
         }
     }
-    ui.label(
+    let lbl_resp = ui.label(
         egui::RichText::new(format!("{:.0}%", vol * 100.0))
             .font(FontId::new(11.0, FontFamily::Monospace))
             .color(palette.on_surface_variant),
     );
+    if let Some(vw) = volume_wheel {
+        let full_rect = sp_rect.union(track_hit).union(lbl_resp.rect);
+        vw.rect_target(ui, full_rect);
+    }
     next_volume
 }
 
@@ -2045,5 +2067,123 @@ mod tests {
         });
         assert!(picked_radius.is_none());
         assert!((tab.active_spring.value - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn seekbar_and_volume_slider_register_wheel_targets() {
+        use std::collections::VecDeque;
+        use crate::ui::seek_wheel::SeekWheel;
+        use crate::ui::volume_wheel::{DEFAULT_STEP, VolumeWheel, per_px};
+
+        let ctx = egui::Context::default();
+        let palette = test_palette();
+        let mut seek_state = SeekbarSpringState::new();
+        let mut seek_wheel = SeekWheel::default();
+        let mut volume_wheel = VolumeWheel::default();
+        let mut seek_rect = Rect::NOTHING;
+        let mut vol_rect = Rect::NOTHING;
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 200.0));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let s_out = m3e_expressive_seekbar(
+                        ui,
+                        0.4,
+                        200.0,
+                        false,
+                        &palette,
+                        M3eMotionPreset::Expressive,
+                        &mut seek_state,
+                    );
+                    seek_rect = s_out.response.rect;
+                    ui.horizontal(|ui| {
+                        let start = ui.cursor().min;
+                        let _ = m3e_pill_volume_slider(
+                            ui,
+                            0.5,
+                            &palette,
+                            80.0,
+                            Some(&mut volume_wheel),
+                        );
+                        vol_rect = Rect::from_min_size(start, vec2(120.0, 26.0));
+                    });
+                });
+            },
+        );
+
+        // Hover seekbar -> SeekWheel dispatches +5s on 1 wheel notch.
+        let seek_pos = seek_rect.center();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(seek_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let s_out = m3e_expressive_seekbar(
+                        ui,
+                        0.4,
+                        200.0,
+                        false,
+                        &palette,
+                        M3eMotionPreset::Expressive,
+                        &mut seek_state,
+                    );
+                    seek_wheel.hover(&s_out.response);
+                });
+            },
+        );
+        assert!(seek_wheel.is_over());
+        let mut events = vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, 1.0),
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let mut phases = VecDeque::from([egui::TouchPhase::Move]);
+        assert!(seek_wheel.take(&mut events, &mut phases, 1.0, Some(seek_pos), 80.0, 200.0));
+        assert_eq!(seek_wheel.target(), Some(85.0));
+
+        // Hover volume slider -> VolumeWheel dispatches +5% on 1 wheel notch.
+        let vol_pos = vol_rect.center();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(vol_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = m3e_pill_volume_slider(
+                        ui,
+                        0.5,
+                        &palette,
+                        80.0,
+                        Some(&mut volume_wheel),
+                    );
+                });
+            },
+        );
+        let mut v_events = vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, 1.0),
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let mut v_phases = VecDeque::from([egui::TouchPhase::Move]);
+        let (delta, consumed) = volume_wheel.take(
+            &mut v_events,
+            &mut v_phases,
+            1.0,
+            Some(vol_pos),
+            &[],
+            per_px(DEFAULT_STEP),
+        );
+        assert!(consumed);
+        assert!((delta - 0.05).abs() < 1e-4, "expected +0.05 volume delta, got {delta}");
     }
 }

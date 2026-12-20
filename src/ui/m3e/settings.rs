@@ -22,7 +22,6 @@ use egui::{
 
 use crate::ui::classic::preset::{AppearanceConfig, ThemeMode};
 use crate::ui::classic::vector::{self, IconKey};
-use crate::ui::classic::widgets::show_vertical_scroll;
 use crate::ui::color::{unorm_black, unorm_tint};
 use crate::ui::fonts;
 use crate::ui::i18n::{
@@ -34,7 +33,7 @@ use crate::ui::m3e::bento;
 use crate::ui::m3e::color::{M3ePalette, generate_palette, palette_for_preset};
 use crate::ui::m3e::controls::{
     self, ExpressiveSwitchState, SegmentedControlState, m3e_corner_radius_chips,
-    m3e_expressive_switch, m3e_segmented_control,
+    m3e_expressive_switch, m3e_segmented_control, m3e_vertical_scroll,
 };
 use crate::ui::m3e::motion::{FAST_SPATIAL, Spring1D, SpringSpec};
 
@@ -148,6 +147,8 @@ pub struct M3eSettingsInput<'a> {
     pub edit_mode: bool,
     pub wallpaper_loading: bool,
     pub wallpaper_error: Option<&'a str>,
+    pub top_inset: f32,
+    pub bottom_inset: f32,
 }
 
 /// Actions emitted by the settings drawer during a frame.
@@ -160,6 +161,28 @@ pub struct M3eSettingsOutput {
     pub toggle_edit_mode: bool,
     pub switch_to_classic: bool,
     pub needs_repaint: bool,
+    pub drawer_rect: Option<Rect>,
+    pub scrim_rect: Option<Rect>,
+}
+
+/// Computes docked scrim & sheet bounds strictly between `top_inset` and `bottom_inset`
+/// so no drawer or scrim covers the top window chrome (`y < TOP_BAR_H`) or bottom dock.
+pub fn compute_drawer_bounds(
+    screen: Rect,
+    top_inset: f32,
+    bottom_inset: f32,
+    drawer_width: f32,
+    slide_t: f32,
+) -> (Rect, Rect) {
+    let top = (screen.top() + top_inset.max(0.0)).min(screen.bottom());
+    let bottom = (screen.bottom() - bottom_inset.max(0.0)).max(top);
+    let sheet_w = drawer_width
+        .min((screen.width() - 32.0).max(260.0))
+        .min(screen.width());
+    let sheet_left = screen.right() - sheet_w * slide_t.clamp(0.0, 1.0);
+    let scrim_rect = Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), bottom));
+    let sheet_rect = Rect::from_min_max(pos2(sheet_left, top), pos2(sheet_left + sheet_w, bottom));
+    (scrim_rect, sheet_rect)
 }
 
 #[inline]
@@ -251,29 +274,36 @@ pub fn render_m3e_settings_drawer(
         return out;
     }
 
-    let sheet_w = INSPECTOR_WIDTH_PX
-        .min((screen.width() - 32.0).max(260.0))
-        .min(screen.width());
-    let sheet_left = screen.right() - sheet_w * slide_t;
-    let sheet_rect = Rect::from_min_max(
-        pos2(sheet_left, screen.top()),
-        pos2(sheet_left + sheet_w, screen.bottom()),
+    let (scrim_rect, sheet_rect) = compute_drawer_bounds(
+        screen,
+        input.top_inset,
+        input.bottom_inset,
+        INSPECTOR_WIDTH_PX,
+        slide_t,
     );
+    if scrim_rect.height() <= 0.0 {
+        return out;
+    }
+    let sheet_w = sheet_rect.width();
 
-    // Tonal scrim on the left side of the Inspector; click outside to close.
+    // Tonal scrim bounded below top chrome and above bottom dock; click outside to close.
     egui::Area::new(Id::new("bong_m3e_settings_scrim"))
         .order(Order::Foreground)
         .movable(false)
         .constrain(false)
         .fade_in(false)
-        .fixed_pos(screen.min)
-        .default_size(screen.size())
+        .fixed_pos(scrim_rect.min)
+        .default_size(scrim_rect.size())
         .show(ctx, |ui| {
-            ui.painter()
-                .rect_filled(screen, CornerRadius::ZERO, unorm_black(0.32 * slide_t));
+            ui.set_clip_rect(scrim_rect);
+            ui.painter().rect_filled(
+                scrim_rect,
+                CornerRadius::ZERO,
+                unorm_black(0.32 * slide_t),
+            );
             let left_rect = Rect::from_min_max(
-                screen.min,
-                pos2(sheet_rect.left().max(screen.left()), screen.max.y),
+                scrim_rect.min,
+                pos2(sheet_rect.left().max(scrim_rect.left()), scrim_rect.bottom()),
             );
             if open
                 && left_rect.width() > 0.0
@@ -292,7 +322,7 @@ pub fn render_m3e_settings_drawer(
         .fixed_pos(sheet_rect.min)
         .default_size(sheet_rect.size())
         .show(ctx, |ui| {
-            ui.set_clip_rect(sheet_rect.intersect(screen));
+            ui.set_clip_rect(sheet_rect.intersect(scrim_rect));
             Frame::new()
                 .fill(input.palette.surface_container_low)
                 .corner_radius(CornerRadius {
@@ -309,7 +339,7 @@ pub fn render_m3e_settings_drawer(
 
                     render_drawer_header(ui, input.palette, input.lang, &mut out);
 
-                    show_vertical_scroll(ui, "bong_m3e_settings_scroll", false, |ui| {
+                    m3e_vertical_scroll(ui, "bong_m3e_settings_scroll", false, |ui| {
                         Frame::new()
                             .inner_margin(Margin {
                                 left: 14,
@@ -370,6 +400,8 @@ pub fn render_m3e_settings_drawer(
                 });
         });
 
+    out.drawer_rect = Some(sheet_rect);
+    out.scrim_rect = Some(scrim_rect);
     ctx.move_to_top(sheet_resp.response.layer_id);
     out
 }
@@ -1517,6 +1549,8 @@ mod tests {
                     edit_mode: false,
                     wallpaper_loading: false,
                     wallpaper_error: None,
+                    top_inset: crate::ui::m3e::shell::TOP_BAR_H,
+                    bottom_inset: 0.0,
                 },
             );
         });
@@ -1550,6 +1584,8 @@ mod tests {
                                 edit_mode: true,
                                 wallpaper_loading: false,
                                 wallpaper_error: Some("Sample wallpaper error"),
+                                top_inset: crate::ui::m3e::shell::TOP_BAR_H,
+                                bottom_inset: 100.0,
                             },
                         );
                     },
@@ -1560,6 +1596,11 @@ mod tests {
                 !open_out.needs_repaint,
                 "settled drawer must report needs_repaint == false for {lang:?}"
             );
+            let sr = open_out.scrim_rect.expect("scrim_rect must be reported");
+            let dr = open_out.drawer_rect.expect("drawer_rect must be reported");
+            assert!(sr.top() >= crate::ui::m3e::shell::TOP_BAR_H);
+            assert!(dr.top() >= crate::ui::m3e::shell::TOP_BAR_H);
+            assert!(dr.bottom() <= screen.bottom() - 100.0);
             let rendered = collect_rendered_text(&frame.shapes);
 
             assert!(rendered.contains(m3e_text(lang, M3eTextKey::ExpressivePalette)));
@@ -1618,6 +1659,8 @@ mod tests {
                         edit_mode: false,
                         wallpaper_loading: false,
                         wallpaper_error: None,
+                        top_inset: crate::ui::m3e::shell::TOP_BAR_H,
+                        bottom_inset: 100.0,
                     },
                 );
             });

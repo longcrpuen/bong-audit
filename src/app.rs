@@ -97,6 +97,9 @@ pub enum ShortcutAction {
     NextTrack,
     VolumeUp,
     VolumeDown,
+    ToggleMute,
+    ToggleQueue,
+    ToggleFocusView,
     FocusSearch,
     ToggleMiniPlayer,
     ToggleFullscreen,
@@ -382,6 +385,7 @@ pub struct BongApp {
     engine: AudioEngine,
     pub shell: UiShell,
     m3e_shell: crate::ui::m3e::M3eShellState,
+    last_non_zero_volume: f32,
     window_visible: bool,
     window_minimized: bool,
     window_fullscreen: bool,
@@ -602,6 +606,7 @@ impl BongApp {
         };
         let now = Instant::now();
         let explore_state = ExploreState::default();
+        let initial_vol = engine.snapshot().volume.clamp(0.05, 1.0);
 
         Self {
             rt,
@@ -610,6 +615,7 @@ impl BongApp {
             engine,
             shell,
             m3e_shell: crate::ui::m3e::M3eShellState::default(),
+            last_non_zero_volume: initial_vol,
             window_visible: true,
             window_minimized: false,
             window_fullscreen: false,
@@ -4906,14 +4912,20 @@ impl BongApp {
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, state: &AudioState) {
-        let is_m3e_fs_exit = self.is_m3e_active()
-            && self.window_fullscreen
-            && !self.m3e_shell.is_settings_open();
         if !ctx.wants_keyboard_input()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            if is_m3e_fs_exit {
-                self.pending_toggle_fullscreen = true;
+            if self.is_m3e_active() {
+                if self.m3e_shell.is_settings_open() {
+                    self.m3e_shell.close_settings();
+                } else if self.m3e_shell.is_queue_open() {
+                    self.m3e_shell.close_queue();
+                } else if self.m3e_shell.is_focus_open() || self.window_fullscreen {
+                    self.m3e_shell.close_focus();
+                    if self.window_fullscreen {
+                        self.pending_toggle_fullscreen = true;
+                    }
+                }
                 ctx.request_repaint();
             } else {
                 let classic = self.shell.classic_mut();
@@ -4966,6 +4978,47 @@ impl BongApp {
                 ShortcutAction::VolumeDown => {
                     let step = self.shell.classic().appearance.volume_step as f32 / 100.0;
                     self.engine.set_volume((state.volume - step).clamp(0.0, 1.0));
+                }
+                ShortcutAction::ToggleMute => {
+                    if state.volume > 0.01 {
+                        self.last_non_zero_volume = state.volume;
+                        self.engine.set_volume(0.0);
+                    } else {
+                        let restore = self.last_non_zero_volume.clamp(0.05, 1.0);
+                        self.engine.set_volume(restore);
+                    }
+                    ctx.request_repaint();
+                }
+                ShortcutAction::ToggleQueue => {
+                    if self.is_m3e_active() {
+                        self.m3e_shell.toggle_queue_drawer();
+                    } else {
+                        let classic = self.shell.classic_mut();
+                        if classic.now_playing_open {
+                            classic.np_tab = classic.np_tab.toggle(NpTab::UpNext);
+                        } else {
+                            classic.queue_drawer_open = !classic.queue_drawer_open;
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                ShortcutAction::ToggleFocusView => {
+                    if self.is_m3e_active() {
+                        if self.window_fullscreen {
+                            self.m3e_shell.close_focus();
+                            self.pending_toggle_fullscreen = true;
+                        } else {
+                            self.m3e_shell.toggle_focus();
+                        }
+                    } else {
+                        let classic = self.shell.classic_mut();
+                        classic.now_playing_open = !classic.now_playing_open;
+                        if classic.now_playing_open {
+                            classic.queue_drawer_open = false;
+                            classic.search_bar.suggestions_open = false;
+                        }
+                    }
+                    ctx.request_repaint();
                 }
                 ShortcutAction::ZoomIn => {
                     let theme_preset = self.theme_preset;
@@ -6033,6 +6086,15 @@ pub fn consume_shortcut_actions_with_repeat(ctx: &egui::Context) -> Vec<(Shortcu
         if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
             actions.push((ShortcutAction::VolumeDown, false));
         }
+        if i.consume_key(egui::Modifiers::NONE, egui::Key::M) {
+            actions.push((ShortcutAction::ToggleMute, false));
+        }
+        if i.consume_key(egui::Modifiers::NONE, egui::Key::Q) {
+            actions.push((ShortcutAction::ToggleQueue, false));
+        }
+        if i.consume_key(egui::Modifiers::NONE, egui::Key::F) {
+            actions.push((ShortcutAction::ToggleFocusView, false));
+        }
     });
     actions
 }
@@ -6412,6 +6474,62 @@ mod tests {
             captured_while_focused.is_empty(),
             "Space/Arrow shortcuts must stay suppressed while search TextEdit has focus"
         );
+
+        // Unfocused M / Q / F dispatch ToggleMute, ToggleQueue, ToggleFocusView,
+        // and stay suppressed when a TextEdit has focus.
+        let mqf_ctx = egui::Context::default();
+        let mqf_raw = egui::RawInput {
+            events: vec![
+                egui::Event::Key {
+                    key: egui::Key::M,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: egui::Key::Q,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: egui::Key::F,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut mqf_unfocused = Vec::new();
+        let _ = mqf_ctx.run(mqf_raw.clone(), |ctx| {
+            mqf_unfocused = consume_shortcut_actions(ctx);
+        });
+        assert_eq!(
+            mqf_unfocused,
+            vec![
+                ShortcutAction::ToggleMute,
+                ShortcutAction::ToggleQueue,
+                ShortcutAction::ToggleFocusView,
+            ]
+        );
+
+        let _ = mqf_ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.text_edit_singleline(&mut search_text).request_focus();
+            });
+        });
+        let mut mqf_focused = Vec::new();
+        let _ = mqf_ctx.run(mqf_raw, |ctx| {
+            mqf_focused = consume_shortcut_actions(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.text_edit_singleline(&mut search_text);
+            });
+        });
+        assert!(mqf_focused.is_empty());
     }
 
     #[test]

@@ -22,7 +22,6 @@ use egui::{
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::vector::{IconKey, paint_icon};
-use crate::ui::classic::widgets::show_vertical_scroll;
 use crate::ui::color::unorm_tint;
 use crate::ui::fonts::{bold, m3e_body, m3e_display, m3e_medium, m3e_semibold, medium, regular, semibold};
 use crate::ui::i18n::{M3eTextKey, m3e_text};
@@ -31,17 +30,19 @@ use crate::ui::m3e::controls::{
     SeekbarSpringState, SegmentedControlState, SquircleToggleState, TransportGroupState,
     m3e_buffer_loader, m3e_codec_chip, m3e_expressive_seekbar, m3e_pill_action_button,
     m3e_pill_volume_slider, m3e_segmented_control, m3e_squircle_icon_button,
-    m3e_transport_button_group,
+    m3e_transport_button_group, m3e_vertical_scroll,
 };
 use crate::ui::m3e::motion::{FAST_EFFECTS, FAST_SPATIAL, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes::{
     HoverMorphTileState, M3eShapeKind, PLAYING_DISC_MORPH_SHAPES, ShapePolygon, morph_shapes,
     paint_hover_morph_tile, paint_morphed_artwork, paint_shape_shadow,
 };
+use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{
     DownloadsUiState, HomeFeedState, PlayerBarActions, TrackDownloadStatus, ViewsActions,
     format_duration_ms,
 };
+use crate::ui::volume_wheel::VolumeWheel;
 
 pub const BENTO_COLS: u8 = 12;
 pub const BENTO_ROWS: u8 = M3E_GRID_ROWS;
@@ -491,6 +492,8 @@ pub struct BentoState {
     transport_group: TransportGroupState,
     like_btn: SquircleToggleState,
     shuffle_btn: SquircleToggleState,
+    queue_btn: SquircleToggleState,
+    focus_btn: SquircleToggleState,
     seekbar: SeekbarSpringState,
     recent_tiles: [HoverMorphTileState; 4],
     queue_tab: QueueTab,
@@ -515,6 +518,8 @@ impl Default for BentoState {
             transport_group: TransportGroupState::default(),
             like_btn: SquircleToggleState::default(),
             shuffle_btn: SquircleToggleState::default(),
+            queue_btn: SquircleToggleState::default(),
+            focus_btn: SquircleToggleState::default(),
             seekbar: SeekbarSpringState::default(),
             recent_tiles: [HoverMorphTileState::default(); 4],
             queue_tab: QueueTab::UpNext,
@@ -613,6 +618,10 @@ pub struct BentoRenderInput<'a> {
     pub home_feed: &'a HomeFeedState,
     pub downloads: &'a DownloadsUiState,
     pub artwork: &'a mut ArtworkCache,
+    pub seek_wheel: &'a mut SeekWheel,
+    pub volume_wheel: &'a mut VolumeWheel,
+    pub wheel_target_ms: Option<u64>,
+    pub queue_drawer_open: bool,
     pub palette: &'a M3ePalette,
     pub lang: AppLanguage,
     pub is_dark: bool,
@@ -786,7 +795,7 @@ pub fn render_bento_canvas(
                                     placement.h,
                                     config,
                                     bento,
-                                    &input,
+                                    &mut input,
                                     card_r,
                                     &mut out,
                                 ),
@@ -1017,6 +1026,9 @@ fn render_living_album_disc(
     let hover_t = bento.hero_hover_t().clamp(0.0, 1.0);
     let hover_scale = 1.0 + 0.03 * bento.hero_hover_t().clamp(-0.05, 1.05);
     let disc_rect = Rect::from_center_size(zone_rect.center(), Vec2::splat(disc_dim * hover_scale));
+    if !bento.edit_mode {
+        input.volume_wheel.cover(ui, disc_rect, false);
+    }
 
     if ui.is_rect_visible(disc_rect) {
         paint_shape_shadow(
@@ -1181,7 +1193,7 @@ fn render_player_card(
     row_span: u8,
     config: &M3eConfig,
     bento: &mut BentoState,
-    input: &BentoRenderInput<'_>,
+    input: &mut BentoRenderInput<'_>,
     card_r: CornerRadius,
     out: &mut BentoRenderOutput,
 ) {
@@ -1298,7 +1310,10 @@ fn render_player_card(
                 .audio
                 .duration_ms
                 .max(track.map_or(0, |t| t.duration_ms));
-            let pos_ms = input.audio.position_ms.min(dur_ms.max(input.audio.position_ms));
+            let pos_ms = input
+                .wheel_target_ms
+                .unwrap_or(input.audio.position_ms)
+                .min(dur_ms.max(input.audio.position_ms));
             let progress = if dur_ms > 0 {
                 (pos_ms as f64 / dur_ms as f64) as f32
             } else {
@@ -1316,6 +1331,7 @@ fn render_player_card(
                 &mut bento.seekbar,
             );
             out.needs_repaint |= seek_out.needs_repaint;
+            input.seek_wheel.hover(&seek_out.response);
             if input.audio.is_playing {
                 out.playing_motion_active = true;
             }
@@ -1422,18 +1438,59 @@ fn render_player_card(
                     out.player_actions.next = true;
                 }
 
-                if !compact && avail_w >= 420.0 {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    let (focus_resp, focus_rep) = m3e_squircle_icon_button(
+                        ui,
+                        false,
+                        vec2(side_btn_dim, side_btn_dim),
+                        palette,
+                        config.motion_preset,
+                        &mut bento.focus_btn,
+                        |painter, r, fg| {
+                            paint_icon(painter, IconKey::ChevronUp, r.center(), 15.0, fg);
+                        },
+                    );
+                    out.needs_repaint |= focus_rep;
+                    if focus_resp
+                        .on_hover_text(m3e_text(input.lang, M3eTextKey::FocusView))
+                        .clicked()
+                    {
+                        out.player_actions.toggle_now_playing = true;
+                    }
+
+                    let (q_resp, q_rep) = m3e_squircle_icon_button(
+                        ui,
+                        input.queue_drawer_open,
+                        vec2(side_btn_dim, side_btn_dim),
+                        palette,
+                        config.motion_preset,
+                        &mut bento.queue_btn,
+                        |painter, r, fg| {
+                            paint_icon(painter, IconKey::UpNext, r.center(), 15.0, fg);
+                        },
+                    );
+                    out.needs_repaint |= q_rep;
+                    if q_resp
+                        .on_hover_text(m3e_text(input.lang, M3eTextKey::QueueDrawer))
+                        .clicked()
+                    {
+                        out.player_actions.toggle_queue_drawer = true;
+                    }
+
+                    if !compact && avail_w >= 460.0 {
                         if let Some(next_vol) = m3e_pill_volume_slider(
                             ui,
                             input.audio.volume,
                             palette,
-                            (avail_w - 340.0).clamp(46.0, 88.0),
+                            (avail_w - 410.0).clamp(44.0, 84.0),
+                            Some(&mut *input.volume_wheel),
                         ) {
                             out.player_actions.set_volume = Some(next_vol);
                         }
-                    });
-                }
+                    }
+                });
             });
         },
     );
@@ -1695,7 +1752,7 @@ fn render_up_next_list(
         return;
     }
 
-    show_vertical_scroll(ui, "bento_up_next_scroll", false, |ui| {
+    m3e_vertical_scroll(ui, "bento_up_next_scroll", false, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
         for (idx, track) in input.audio.queue.iter().enumerate() {
             let is_active = input.audio.queue_index == Some(idx);
@@ -1767,7 +1824,7 @@ fn render_liked_list(
         return;
     }
 
-    show_vertical_scroll(ui, "bento_liked_scroll", false, |ui| {
+    m3e_vertical_scroll(ui, "bento_liked_scroll", false, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
         let liked_slice: Vec<Track> = input.liked_tracks.iter().take(120).cloned().collect();
         for (idx, track) in liked_slice.iter().enumerate() {
@@ -1998,17 +2055,14 @@ fn render_dot_grid_edit_overlays(
         let active_outline = body_resp.hovered()
             || resize_resp.hovered()
             || matches!(&bento.edit_drag, Some(EditDrag::Move { widget_idx, .. } | EditDrag::Resize { widget_idx, .. }) if *widget_idx == idx);
-        let hairline_col = if active_outline {
-            palette.primary
-        } else {
-            unorm_tint(palette.outline, 0.72)
-        };
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(radius.round() as u8),
-            Stroke::new(1.0_f32, hairline_col),
-            StrokeKind::Inside,
-        );
+        if active_outline {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(radius.round() as u8),
+                Stroke::new(1.0_f32, palette.primary),
+                StrokeKind::Inside,
+            );
+        }
 
         // Tiny top-right circular `×` hide pin on optional cards.
         if let (Some(hr), Some(hr_resp)) = (hide_rect, hide_resp) {
@@ -2393,6 +2447,8 @@ mod tests {
 
         let mut cfg = M3eConfig::default();
         let mut bento = BentoState::default();
+        let mut seek_wheel = SeekWheel::default();
+        let mut volume_wheel = VolumeWheel::default();
         let ctx = egui::Context::default();
         configure_vietnamese_fonts(&ctx);
 
@@ -2424,6 +2480,10 @@ mod tests {
                                 home_feed: &home_feed,
                                 downloads: &downloads,
                                 artwork: &mut artwork,
+                                seek_wheel: &mut seek_wheel,
+                                volume_wheel: &mut volume_wheel,
+                                wheel_target_ms: None,
+                                queue_drawer_open: false,
                                 palette: &palette,
                                 lang: AppLanguage::Vi,
                                 is_dark: true,
@@ -2470,6 +2530,8 @@ mod tests {
 
         let mut cfg = M3eConfig::default();
         let mut bento = BentoState::default();
+        let mut seek_wheel = SeekWheel::default();
+        let mut volume_wheel = VolumeWheel::default();
         let ctx = egui::Context::default();
         configure_vietnamese_fonts(&ctx);
 
@@ -2499,6 +2561,10 @@ mod tests {
                                 home_feed: &home_feed,
                                 downloads: &downloads,
                                 artwork: &mut artwork,
+                                seek_wheel: &mut seek_wheel,
+                                volume_wheel: &mut volume_wheel,
+                                wheel_target_ms: None,
+                                queue_drawer_open: false,
                                 palette: &palette,
                                 lang: AppLanguage::Vi,
                                 is_dark: true,
@@ -2542,6 +2608,10 @@ mod tests {
                                 home_feed: &home_feed,
                                 downloads: &downloads,
                                 artwork: &mut artwork,
+                                seek_wheel: &mut seek_wheel,
+                                volume_wheel: &mut volume_wheel,
+                                wheel_target_ms: None,
+                                queue_drawer_open: false,
                                 palette: &palette,
                                 lang: AppLanguage::Vi,
                                 is_dark: true,
@@ -2580,6 +2650,10 @@ mod tests {
                                 home_feed: &home_feed,
                                 downloads: &downloads,
                                 artwork: &mut artwork,
+                                seek_wheel: &mut seek_wheel,
+                                volume_wheel: &mut volume_wheel,
+                                wheel_target_ms: None,
+                                queue_drawer_open: false,
                                 palette: &palette,
                                 lang: AppLanguage::Vi,
                                 is_dark: true,

@@ -6,6 +6,7 @@
 pub mod bento;
 pub mod color;
 pub mod controls;
+pub mod focus;
 pub mod motion;
 pub mod settings;
 pub mod shapes;
@@ -39,15 +40,16 @@ pub use controls::{
     m3e_expressive_seekbar, m3e_expressive_switch, m3e_morph_play_button, m3e_nav_pill_tab,
     m3e_pill_action_button, m3e_pill_volume_slider, m3e_segmented_control, m3e_skeleton_rect,
     m3e_squircle_icon_button, m3e_transport_button_group, m3e_utility_button_group,
-    map_seekbar_x_to_progress, paint_nav_active_shape,
+    m3e_vertical_scroll, map_seekbar_x_to_progress, paint_nav_active_shape,
 };
+pub use focus::{FOCUS_BOTTOM_BAR_H, FocusViewOutput, FocusViewState, render_focus_view};
 pub use motion::{
     DEFAULT_EFFECTS, FAST_EFFECTS, FAST_SPATIAL, LOADING_MORPH, Spring1D, SpringSpec,
     eval_cubic_bezier,
 };
 pub use settings::{
-    M3eSettingsDrawerState, M3eSettingsInput, M3eSettingsOutput, format_win32_filter_utf16,
-    pick_wallpaper_file_native, render_m3e_settings_drawer,
+    M3eSettingsDrawerState, M3eSettingsInput, M3eSettingsOutput, compute_drawer_bounds,
+    format_win32_filter_utf16, pick_wallpaper_file_native, render_m3e_settings_drawer,
 };
 pub use shapes::{
     BACKDROP_MIN_GAP_PX, BackdropShapeInstance, DASH_EXACT_CONTOUR_SCALE, DASH_OUTER_HALO_SCALE,
@@ -58,8 +60,8 @@ pub use shapes::{
     paint_static_organic_blobs, polygon_centroid, rotate_polygon,
 };
 pub use shell::{
-    M3eDestination, M3eShellState, PaletteCacheKey, PaletteMemoCache, compute_responsive_grid,
-    split_two_column_row,
+    M3eDestination, M3eShellState, MINI_DOCK_H, PaletteCacheKey, PaletteMemoCache,
+    QUEUE_DRAWER_WIDTH_PX, TOP_BAR_H, compute_responsive_grid, split_two_column_row,
 };
 pub use wallpaper::{
     DEFAULT_MAX_WALLPAPER_DIM, LoadedWallpaper, MAX_WALLPAPER_BYTES, MAX_WALLPAPER_DIM,

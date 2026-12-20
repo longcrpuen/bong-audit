@@ -282,11 +282,18 @@ pub enum M3eTextKey {
     GlobalSearchHint,
     ExitFullscreen,
     Fullscreen,
+    FocusView,
+    CollapseFocus,
+    QueueDrawer,
+    ClearQueue,
+    AutoplaySimilar,
+    Repeat,
+    AutoDj,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl M3eTextKey {
-    pub const ALL: [Self; 72] = [
+    pub const ALL: [Self; 79] = [
         Self::UiFamily,
         Self::DarkMode,
         Self::LightMode,
@@ -359,6 +366,13 @@ impl M3eTextKey {
         Self::GlobalSearchHint,
         Self::ExitFullscreen,
         Self::Fullscreen,
+        Self::FocusView,
+        Self::CollapseFocus,
+        Self::QueueDrawer,
+        Self::ClearQueue,
+        Self::AutoplaySimilar,
+        Self::Repeat,
+        Self::AutoDj,
     ];
 }
 
@@ -455,6 +469,15 @@ pub fn m3e_text(lang: AppLanguage, key: M3eTextKey) -> &'static str {
         M3eTextKey::GlobalSearchHint => tr(lang, "Tìm nhanh...", "Search..."),
         M3eTextKey::ExitFullscreen => tr(lang, "Thoát toàn màn hình (Esc)", "Exit Fullscreen (Esc)"),
         M3eTextKey::Fullscreen => tr(lang, "Toàn màn hình", "Fullscreen"),
+        M3eTextKey::FocusView => tr(lang, "Chế độ tập trung", "Focus View"),
+        M3eTextKey::CollapseFocus => tr(lang, "Thu gọn", "Collapse"),
+        M3eTextKey::QueueDrawer => tr(lang, "Hàng đợi", "Queue"),
+        M3eTextKey::ClearQueue => tr(lang, "Xóa hàng đợi", "Clear queue"),
+        M3eTextKey::AutoplaySimilar => {
+            tr(lang, "Tự động phát bài tương tự", "Autoplay similar songs")
+        }
+        M3eTextKey::Repeat => tr(lang, "Lặp lại", "Repeat"),
+        M3eTextKey::AutoDj => "AutoDJ",
     }
 }
 

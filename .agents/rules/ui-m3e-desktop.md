@@ -10,3 +10,12 @@ Wave 1 ships a minimal functional `egui` verification harness (`src/app.rs`). Wa
   - Downscale list thumbnails to 128x128 with an LRU texture/image cache capped at 15 MB.
   - Pre-bake custom wallpaper once on load (max 1280x720 + blur/dim); never run per-frame full-screen blur shaders.
   - Stop the repaint loop when paused/idle or minimized to tray (`<= 80 MB` playing, `<= 30 MB` in tray).
+
+## Desktop UX Guardrail (Wave UI-2a+)
+
+1. Window Chrome (`Minimize`, `Maximize`, `Close`) and titlebar drag zone MUST remain topmost and clickable at all times — no drawer, scrim, or sheet may cover `y < TOP_BAR_H`.
+2. Side drawers (`M3E Studio`, `Queue Drawer`) dock strictly between `TOP_BAR_H` and bottom `mini-dock` top, and are mutually exclusive.
+3. Every seekbar and volume control MUST wire `SeekWheel` (`±5s`) and `VolumeWheel` (`±5%`) on hover scroll.
+4. Global Queue Drawer MUST be reachable from every tab and inside Focus View.
+5. Fullscreen/expanded playback is a dedicated **Focus View** (focused album art + Up Next + Autoplay + full bottom player bar), never a stretched Bento grid.
+6. Home shelves MUST be single-row horizontal carousels (`SmoothShelfState`, hidden scrollbar), never wrapped multi-row grids; cards rely on M3E tonal elevation (no idle `1.0 px` borders, no forced-visible scrollbars).

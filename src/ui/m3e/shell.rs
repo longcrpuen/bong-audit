@@ -25,8 +25,8 @@ use egui::{
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::preset::ThemeMode;
+use crate::ui::classic::shelf::{self, SmoothShelf};
 use crate::ui::classic::vector::{self, IconKey};
-use crate::ui::classic::widgets::show_vertical_scroll;
 use crate::ui::classic::{ClassicFrameInput, ClassicFrameOutput, ClassicShell};
 use crate::ui::color::{mix_rgb, unorm_black, unorm_tint};
 use crate::ui::fonts::{
@@ -39,13 +39,17 @@ use crate::ui::m3e::color::{
     generate_palette, palette_for_preset, parse_hex_rgb,
 };
 use crate::ui::m3e::controls::{
-    self, NavPillTabState, SeekbarSpringState, SquircleToggleState, TransportGroupState,
-    m3e_codec_chip, m3e_expressive_seekbar, m3e_nav_pill_tab, m3e_pill_action_button,
-    m3e_pill_volume_slider, m3e_squircle_icon_button, m3e_transport_button_group,
+    self, ExpressiveSwitchState, NavPillTabState, SeekbarSpringState, SquircleToggleState,
+    TransportGroupState, m3e_codec_chip, m3e_expressive_seekbar, m3e_nav_pill_tab,
+    m3e_pill_action_button, m3e_pill_volume_slider, m3e_squircle_icon_button,
+    m3e_transport_button_group, m3e_vertical_scroll,
 };
-use crate::ui::m3e::motion::{FAST_EFFECTS, FAST_SPATIAL, Spring1D, SpringSpec};
+use crate::ui::m3e::focus::{
+    FOCUS_BOTTOM_BAR_H, FocusViewState, render_focus_view, render_m3e_queue_panel_body,
+};
+use crate::ui::m3e::motion::{FAST_SPATIAL, Spring1D, SpringSpec};
 use crate::ui::m3e::settings::{
-    M3eSettingsDrawerState, M3eSettingsInput, pick_wallpaper_file_native,
+    M3eSettingsDrawerState, M3eSettingsInput, compute_drawer_bounds, pick_wallpaper_file_native,
     render_m3e_settings_drawer,
 };
 use crate::ui::m3e::shapes::{
@@ -60,8 +64,9 @@ use crate::ui::state::{
 };
 use crate::ui::window_frame::{handle_drag_response, handle_edge_resize_hit_targets};
 
-const TOP_BAR_H: f32 = 76.0;
-const MINI_DOCK_H: f32 = 88.0;
+pub const TOP_BAR_H: f32 = 76.0;
+pub const MINI_DOCK_H: f32 = 100.0;
+pub const QUEUE_DRAWER_WIDTH_PX: f32 = 360.0;
 const GLOBAL_SEARCH_DEBOUNCE_SECS: f32 = 0.28;
 
 /// Computes responsive grid column count and exact uniform card width (`2..=6` cols).
@@ -222,11 +227,18 @@ pub struct M3eShellState {
     last_needs_repaint: bool,
     mini_transport_group: TransportGroupState,
     mini_art_morph_spring: Spring1D,
-    fs_seekbar: SeekbarSpringState,
-    fs_transport_group: TransportGroupState,
-    fs_like_btn: SquircleToggleState,
-    fs_shuffle_btn: SquircleToggleState,
-    fs_exit_pill_spring: Spring1D,
+    mini_seekbar: SeekbarSpringState,
+    mini_queue_btn: SquircleToggleState,
+    mini_focus_btn: SquircleToggleState,
+    focus_view_open: bool,
+    focus_state: FocusViewState,
+    queue_drawer_open: bool,
+    queue_drawer_spring: Spring1D,
+    queue_auto_vibe_switch: ExpressiveSwitchState,
+    last_right_island_rect: Rect,
+    last_settings_drawer_rect: Option<Rect>,
+    last_queue_drawer_rect: Option<Rect>,
+    last_mini_dock_rect: Option<Rect>,
     global_search_debounce: Option<(Instant, String)>,
     arrive_armed: bool,
     last_dest: M3eDestination,
@@ -261,11 +273,18 @@ impl Default for M3eShellState {
             last_needs_repaint: false,
             mini_transport_group: TransportGroupState::default(),
             mini_art_morph_spring: Spring1D::new(0.0, FAST_SPATIAL),
-            fs_seekbar: SeekbarSpringState::default(),
-            fs_transport_group: TransportGroupState::default(),
-            fs_like_btn: SquircleToggleState::default(),
-            fs_shuffle_btn: SquircleToggleState::default(),
-            fs_exit_pill_spring: Spring1D::new(0.0, FAST_EFFECTS),
+            mini_seekbar: SeekbarSpringState::default(),
+            mini_queue_btn: SquircleToggleState::default(),
+            mini_focus_btn: SquircleToggleState::default(),
+            focus_view_open: false,
+            focus_state: FocusViewState::default(),
+            queue_drawer_open: false,
+            queue_drawer_spring: Spring1D::new(0.0, FAST_SPATIAL),
+            queue_auto_vibe_switch: ExpressiveSwitchState::default(),
+            last_right_island_rect: Rect::NOTHING,
+            last_settings_drawer_rect: None,
+            last_queue_drawer_rect: None,
+            last_mini_dock_rect: None,
             global_search_debounce: None,
             arrive_armed: false,
             last_dest: M3eDestination::Bento,
@@ -280,6 +299,77 @@ impl M3eShellState {
     #[inline]
     pub fn is_settings_open(&self) -> bool {
         self.settings_open
+    }
+
+    #[inline]
+    pub fn close_settings(&mut self) {
+        self.settings_open = false;
+    }
+
+    #[inline]
+    pub fn toggle_settings(&mut self) {
+        self.settings_open = !self.settings_open;
+        if self.settings_open {
+            self.queue_drawer_open = false;
+        }
+    }
+
+    #[inline]
+    pub fn is_queue_open(&self) -> bool {
+        self.queue_drawer_open
+    }
+
+    #[inline]
+    pub fn close_queue(&mut self) {
+        self.queue_drawer_open = false;
+    }
+
+    #[inline]
+    pub fn toggle_queue_drawer(&mut self) {
+        self.queue_drawer_open = !self.queue_drawer_open;
+        if self.queue_drawer_open {
+            self.settings_open = false;
+        }
+    }
+
+    #[inline]
+    pub fn is_focus_open(&self) -> bool {
+        self.focus_view_open
+    }
+
+    #[inline]
+    pub fn close_focus(&mut self) {
+        self.focus_view_open = false;
+    }
+
+    #[inline]
+    pub fn toggle_focus(&mut self) {
+        self.focus_view_open = !self.focus_view_open;
+    }
+
+    #[cfg(test)]
+    pub fn last_right_island_rect(&self) -> Rect {
+        self.last_right_island_rect
+    }
+
+    #[cfg(test)]
+    pub fn last_settings_drawer_rect(&self) -> Option<Rect> {
+        self.last_settings_drawer_rect
+    }
+
+    #[cfg(test)]
+    pub fn last_queue_drawer_rect(&self) -> Option<Rect> {
+        self.last_queue_drawer_rect
+    }
+
+    #[cfg(test)]
+    pub fn last_mini_dock_rect(&self) -> Option<Rect> {
+        self.last_mini_dock_rect
+    }
+
+    #[cfg(test)]
+    pub fn destination(&self) -> M3eDestination {
+        self.destination
     }
 
     pub fn release_wallpaper_buffers(&mut self) {
@@ -501,22 +591,141 @@ impl M3eShellState {
         let mut out = ClassicFrameOutput::default();
         let lang = classic.appearance.language;
 
-        if input.window_fullscreen {
-            let fs_repaint = self.render_zen_fullscreen(
+        if !ctx.wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            if self.settings_open {
+                self.settings_open = false;
+            } else if self.queue_drawer_open {
+                self.queue_drawer_open = false;
+            } else if self.focus_view_open {
+                self.focus_view_open = false;
+            } else if input.window_fullscreen {
+                out.win_actions.toggle_fullscreen = true;
+            }
+        }
+
+        let in_focus = self.focus_view_open || input.window_fullscreen;
+        if in_focus {
+            self.last_mini_dock_rect = None;
+            let focus_out = render_focus_view(
                 ctx,
                 &palette,
                 lang,
                 classic,
                 dt,
+                self.settings_open,
+                self.queue_drawer_open,
+                &mut self.focus_state,
                 &mut input,
                 &mut out,
             );
-            let mut fs_playing_motion = false;
-            if input.state.is_playing && input.window_visible && !input.window_minimized {
-                fs_playing_motion = true;
+            if focus_out.close_requested {
+                self.focus_view_open = false;
+                if input.window_fullscreen {
+                    out.win_actions.toggle_fullscreen = true;
+                }
             }
-            self.playing_motion_active = fs_playing_motion;
-            self.last_needs_repaint = fs_repaint || input.state.is_buffering;
+            if focus_out.toggle_settings {
+                self.toggle_settings();
+            }
+            if focus_out.toggle_queue_drawer {
+                self.toggle_queue_drawer();
+            }
+            if std::mem::take(&mut out.player_actions.toggle_queue_drawer) {
+                self.toggle_queue_drawer();
+            }
+            if std::mem::take(&mut out.player_actions.toggle_now_playing) {
+                self.focus_view_open = false;
+                if input.window_fullscreen {
+                    out.win_actions.toggle_fullscreen = true;
+                }
+            }
+
+            let wp_err_str = self.wallpaper_error.map(|k| i18n::m3e_text(lang, k));
+            let settings_out = render_m3e_settings_drawer(
+                ctx,
+                self.settings_open,
+                &mut classic.appearance,
+                &mut self.settings_drawer_state,
+                M3eSettingsInput {
+                    palette: &palette,
+                    seed,
+                    lang,
+                    is_dark,
+                    edit_mode: self.bento_state.edit_mode,
+                    wallpaper_loading: self.wallpaper_loading,
+                    wallpaper_error: wp_err_str,
+                    top_inset: TOP_BAR_H,
+                    bottom_inset: FOCUS_BOTTOM_BAR_H,
+                },
+            );
+            self.last_settings_drawer_rect = settings_out.drawer_rect;
+            config_changed |= settings_out.config_changed;
+            if settings_out.close_requested {
+                self.settings_open = false;
+            }
+            if settings_out.toggle_edit_mode {
+                self.bento_state.edit_mode = !self.bento_state.edit_mode;
+                self.focus_view_open = false;
+                self.destination = M3eDestination::Bento;
+                if input.window_fullscreen {
+                    out.win_actions.toggle_fullscreen = true;
+                }
+            }
+            if settings_out.pick_wallpaper {
+                self.spawn_wallpaper_picker(ctx, lang);
+            }
+            if settings_out.clear_wallpaper {
+                self.picker_gen = self.picker_gen.wrapping_add(1);
+                self.wallpaper_gen = self.wallpaper_gen.wrapping_add(1);
+                self.wallpaper_loading = false;
+                self.wallpaper_failed_path = None;
+                self.wallpaper_error = None;
+                self.wallpaper_state.clear();
+                classic.appearance.m3e.wallpaper_enabled = false;
+                classic.appearance.m3e.wallpaper_path = None;
+                classic.appearance.m3e.cached_wallpaper_seed = None;
+                config_changed = true;
+            }
+
+            let queue_repaint = self.render_global_queue_drawer(
+                ctx,
+                &palette,
+                lang,
+                classic,
+                dt,
+                TOP_BAR_H,
+                FOCUS_BOTTOM_BAR_H,
+                &mut input,
+                &mut out.view_actions,
+            );
+
+            let switched_to_classic =
+                settings_out.switch_to_classic || classic.appearance.ui_family == UiFamily::Classic;
+            if settings_out.switch_to_classic {
+                classic.appearance.ui_family = UiFamily::Classic;
+            }
+            if switched_to_classic {
+                self.release_wallpaper_buffers();
+                self.settings_open = false;
+                self.queue_drawer_open = false;
+                self.focus_view_open = false;
+                classic.sync_appearance(ctx, None, input.theme_preset, true);
+            } else if config_changed || out.view_actions.save_dsp_config {
+                classic.save_config();
+            }
+
+            handle_edge_resize_hit_targets(ctx, input.window_maximized, &mut out.win_actions);
+            self.playing_motion_active =
+                input.state.is_playing && input.window_visible && !input.window_minimized;
+            classic.arrive_active = crate::ui::arrive::is_active(ctx);
+            classic.shelf_scroll_active = crate::ui::classic::shelf::is_active(ctx);
+            classic.row_drag_active = crate::ui::row_drag::is_dragging(input.row_drag);
+            self.last_needs_repaint = focus_out.needs_repaint
+                || settings_out.needs_repaint
+                || queue_repaint
+                || input.state.is_buffering;
             if self.last_needs_repaint {
                 ctx.request_repaint();
             }
@@ -587,7 +796,7 @@ impl M3eShellState {
             && !out.view_actions.close_playlist_page
             && !out.view_actions.close_artist_page;
         if !show_bento_post_nav {
-            egui::TopBottomPanel::bottom("m3e_mini_dock")
+            let dock_resp = egui::TopBottomPanel::bottom("m3e_mini_dock")
                 .exact_height(MINI_DOCK_H)
                 .show_separator_line(false)
                 .frame(
@@ -598,7 +807,7 @@ impl M3eShellState {
                             left: 22,
                             right: 22,
                             top: 4,
-                            bottom: 12,
+                            bottom: 10,
                         }),
                 )
                 .show(ctx, |ui| {
@@ -613,6 +822,9 @@ impl M3eShellState {
                         &mut out.view_actions,
                     );
                 });
+            self.last_mini_dock_rect = Some(dock_resp.response.rect);
+        } else {
+            self.last_mini_dock_rect = None;
         }
 
         let detail_open = (input.playlist_page.is_some(), input.artist_page.is_some());
@@ -643,6 +855,10 @@ impl M3eShellState {
                             home_feed: input.home_feed,
                             downloads: input.downloads,
                             artwork: input.artwork,
+                            seek_wheel: input.seek_wheel,
+                            volume_wheel: input.volume_wheel,
+                            wheel_target_ms: classic.seek_latch.wheel_target_ms,
+                            queue_drawer_open: self.queue_drawer_open,
                             palette: &palette,
                             lang,
                             is_dark,
@@ -710,7 +926,19 @@ impl M3eShellState {
             classic.nav = NavDestination::Search;
         }
 
-        // 7) Right Slide-In `M3E Studio` Inspector.
+        if std::mem::take(&mut out.player_actions.toggle_queue_drawer) {
+            self.toggle_queue_drawer();
+        }
+        if std::mem::take(&mut out.player_actions.toggle_now_playing) {
+            self.toggle_focus();
+        }
+
+        // 7) Right Slide-In `M3E Studio` Inspector & Global `Queue Drawer` (mutually exclusive).
+        let drawer_bottom_inset = if !show_bento_post_nav {
+            MINI_DOCK_H
+        } else {
+            0.0
+        };
         let wp_err_str = self.wallpaper_error.map(|k| i18n::m3e_text(lang, k));
         let settings_out = render_m3e_settings_drawer(
             ctx,
@@ -725,7 +953,22 @@ impl M3eShellState {
                 edit_mode: self.bento_state.edit_mode,
                 wallpaper_loading: self.wallpaper_loading,
                 wallpaper_error: wp_err_str,
+                top_inset: TOP_BAR_H,
+                bottom_inset: drawer_bottom_inset,
             },
+        );
+        self.last_settings_drawer_rect = settings_out.drawer_rect;
+
+        let queue_drawer_repaint = self.render_global_queue_drawer(
+            ctx,
+            &palette,
+            lang,
+            classic,
+            dt,
+            TOP_BAR_H,
+            drawer_bottom_inset,
+            &mut input,
+            &mut out.view_actions,
         );
 
         config_changed |= settings_out.config_changed;
@@ -766,6 +1009,8 @@ impl M3eShellState {
         if switched_to_classic {
             self.release_wallpaper_buffers();
             self.settings_open = false;
+            self.queue_drawer_open = false;
+            self.focus_view_open = false;
             classic.sync_appearance(ctx, None, input.theme_preset, true);
         } else if config_changed || out.view_actions.save_dsp_config {
             classic.save_config();
@@ -791,6 +1036,7 @@ impl M3eShellState {
             || mini_dock_repaint
             || page_hover_repaint
             || settings_out.needs_repaint
+            || queue_drawer_repaint
             || input.state.is_buffering
             || classic.arrive_active;
         if self.last_needs_repaint {
@@ -917,329 +1163,204 @@ impl M3eShellState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_zen_fullscreen(
+    fn render_global_queue_drawer(
         &mut self,
         ctx: &egui::Context,
         palette: &M3ePalette,
         lang: AppLanguage,
-        classic: &mut ClassicShell,
+        classic: &ClassicShell,
         dt: f32,
+        top_inset: f32,
+        bottom_inset: f32,
         input: &mut ClassicFrameInput<'_>,
-        out: &mut ClassicFrameOutput,
+        actions: &mut ViewsActions,
     ) -> bool {
-        let mut needs_repaint = false;
-        let screen = ctx.screen_rect();
-        let track = input
-            .state
-            .active_track
-            .as_ref()
-            .or(input.state.loading_track.as_ref());
-        let is_liked = track.is_some_and(|t| input.liked_ids.contains(&t.id));
+        self.queue_drawer_spring
+            .set_spec(SpringSpec::from_preset(classic.appearance.m3e.motion_preset));
+        self.queue_drawer_spring
+            .set_target(if self.queue_drawer_open { 1.0 } else { 0.0 });
+        let mut needs_repaint = self.queue_drawer_spring.step(dt);
 
-        egui::CentralPanel::default()
-            .frame(Frame::NONE)
-            .show(ctx, |ui| {
-                let avail = ui.available_rect_before_wrap();
-                let w = avail.width().max(320.0);
-                let h = avail.height().max(320.0);
-                let art_dim = (w * 0.42).min(h * 0.46).clamp(180.0, 420.0);
-                let seek_w = (w * 0.56).clamp(280.0, 660.0);
-
-                ui.vertical_centered(|ui| {
-                    let content_h = art_dim + 210.0;
-                    let top_pad = ((h - content_h) * 0.46).max(28.0);
-                    ui.add_space(top_pad);
-
-                    let (art_rect_base, art_resp) =
-                        ui.allocate_exact_size(Vec2::splat(art_dim), Sense::click());
-                    let art_resp = art_resp.on_hover_cursor(CursorIcon::PointingHand);
-                    if art_resp.clicked() {
-                        out.player_actions.toggle_pause = true;
-                    }
-
-                    let (poly, _, art_moving) = self.bento_state.step_upright_art_morph(
-                        input.state.is_playing,
-                        track.map(|t| t.id),
-                        art_resp.hovered(),
-                        classic.appearance.m3e.motion_preset,
-                        dt,
-                    );
-                    needs_repaint |= art_moving;
-
-                    let hover_t = self.bento_state.hero_hover_t().clamp(0.0, 1.0);
-                    let scale = 1.0 + 0.03 * self.bento_state.hero_hover_t().clamp(-0.05, 1.05);
-                    let art_rect = Rect::from_center_size(
-                        art_rect_base.center(),
-                        Vec2::splat(art_dim * scale),
-                    );
-                    let tex_id = track
-                        .and_then(|t| t.artwork_url.as_deref())
-                        .and_then(|u| input.artwork.get_or_request(ui.ctx(), u));
-
-                    shapes::paint_shape_shadow(
-                        ui.painter(),
-                        art_rect,
-                        &poly,
-                        vec2(0.0, 14.0),
-                        unorm_tint(Color32::BLACK, 0.30),
-                    );
-                    shapes::paint_morphed_artwork(
-                        ui.painter(),
-                        art_rect,
-                        &poly,
-                        tex_id,
-                        palette.primary_container,
-                        Color32::WHITE,
-                    );
-                    if tex_id.is_none() {
-                        vector::paint_icon(
-                            ui.painter(),
-                            IconKey::MusicNote,
-                            art_rect.center(),
-                            (art_dim * 0.25).clamp(28.0, 72.0),
-                            palette.on_primary_container,
-                        );
-                    }
-                    if hover_t > 0.04 {
-                        let r = (art_dim * 0.12).clamp(20.0, 34.0);
-                        ui.painter().circle_filled(
-                            art_rect.center(),
-                            r,
-                            unorm_tint(palette.scrim, 0.56 * hover_t),
-                        );
-                        vector::paint_icon(
-                            ui.painter(),
-                            if input.state.is_playing {
-                                IconKey::Pause
-                            } else {
-                                IconKey::Play
-                            },
-                            art_rect.center(),
-                            r * 0.85,
-                            unorm_tint(Color32::WHITE, hover_t),
-                        );
-                    }
-
-                    ui.add_space(18.0);
-                    let title_text = track
-                        .map(|t| t.title.as_str())
-                        .unwrap_or_else(|| i18n::m3e_text(lang, M3eTextKey::NoTrackPlaying));
-                    let artist_text = track.map(|t| t.artist.as_str()).unwrap_or("");
-                    let (title_box, _) =
-                        ui.allocate_exact_size(vec2(seek_w, 52.0), Sense::hover());
-                    ui.scope_builder(
-                        UiBuilder::new()
-                            .id_salt("m3e_fs_title")
-                            .max_rect(title_box),
-                        |ui| {
-                            ui.set_clip_rect(title_box.intersect(ui.clip_rect()));
-                            ui.vertical_centered(|ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(title_text)
-                                            .font(font_display(ui.ctx(), 28.0))
-                                            .color(palette.on_surface),
-                                    )
-                                    .truncate(),
-                                );
-                            });
-                        },
-                    );
-                    if !artist_text.is_empty() {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(artist_text)
-                                    .font(font_medium(ui.ctx(), 15.5))
-                                    .color(palette.on_surface_variant),
-                            )
-                            .truncate(),
-                        );
-                    }
-                    ui.add_space(10.0);
-
-                    let dur_ms = input
-                        .state
-                        .duration_ms
-                        .max(track.map_or(0, |t| t.duration_ms));
-                    let pos_ms = input
-                        .state
-                        .position_ms
-                        .min(dur_ms.max(input.state.position_ms));
-                    let progress = if dur_ms > 0 {
-                        (pos_ms as f64 / dur_ms as f64) as f32
-                    } else {
-                        0.0
-                    };
-                    let dur_secs = (dur_ms as f64 / 1000.0) as f32;
-
-                    ui.allocate_ui_with_layout(
-                        vec2(seek_w, 54.0),
-                        Layout::top_down(Align::Center),
-                        |ui| {
-                            ui.set_width(seek_w);
-                            let s_out = m3e_expressive_seekbar(
-                                ui,
-                                progress,
-                                dur_secs,
-                                input.state.is_playing,
-                                palette,
-                                classic.appearance.m3e.motion_preset,
-                                &mut self.fs_seekbar,
-                            );
-                            needs_repaint |= s_out.needs_repaint;
-                            let shown_ms = if let Some(p) = s_out.seek_to {
-                                let target_ms = (f64::from(p.clamp(0.0, 1.0)) * dur_ms as f64)
-                                    .round()
-                                    .max(0.0) as u64;
-                                if s_out.response.dragged() {
-                                    out.player_actions.seek_preview_ms = Some(target_ms);
-                                } else {
-                                    out.player_actions.seek_commit_ms = Some(target_ms);
-                                }
-                                target_ms
-                            } else {
-                                pos_ms
-                            };
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format_duration_ms(shown_ms))
-                                        .font(FontId::monospace(12.0))
-                                        .color(palette.on_surface_variant),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(format_duration_ms(dur_ms))
-                                            .font(FontId::monospace(12.0))
-                                            .color(palette.on_surface_variant),
-                                    );
-                                });
-                            });
-                        },
-                    );
-
-                    ui.add_space(10.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(seek_w.min(440.0), 54.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            let (like_r, like_rep) = m3e_squircle_icon_button(
-                                ui,
-                                is_liked,
-                                vec2(40.0, 40.0),
-                                palette,
-                                classic.appearance.m3e.motion_preset,
-                                &mut self.fs_like_btn,
-                                |painter, r, fg| {
-                                    vector::paint_icon(
-                                        painter,
-                                        if is_liked {
-                                            IconKey::HeartFilled
-                                        } else {
-                                            IconKey::HeartOutline
-                                        },
-                                        r.center(),
-                                        17.0,
-                                        fg,
-                                    );
-                                },
-                            );
-                            needs_repaint |= like_rep;
-                            if like_r.clicked() {
-                                if let Some(t) = track {
-                                    out.player_actions.toggle_like_track = Some(t.clone());
-                                }
-                            }
-
-                            let (shuf_r, shuf_rep) = m3e_squircle_icon_button(
-                                ui,
-                                input.state.shuffle_enabled,
-                                vec2(40.0, 40.0),
-                                palette,
-                                classic.appearance.m3e.motion_preset,
-                                &mut self.fs_shuffle_btn,
-                                |painter, r, fg| {
-                                    vector::paint_icon(
-                                        painter,
-                                        IconKey::Shuffle,
-                                        r.center(),
-                                        17.0,
-                                        fg,
-                                    );
-                                },
-                            );
-                            needs_repaint |= shuf_rep;
-                            if shuf_r.clicked() {
-                                out.player_actions.toggle_shuffle = true;
-                            }
-
-                            let t_out = m3e_transport_button_group(
-                                ui,
-                                input.state.is_playing,
-                                52.0,
-                                palette,
-                                classic.appearance.m3e.motion_preset,
-                                &mut self.fs_transport_group,
-                            );
-                            needs_repaint |= t_out.needs_repaint;
-                            if t_out.prev {
-                                out.player_actions.prev = true;
-                            }
-                            if t_out.toggle_pause {
-                                out.player_actions.toggle_pause = true;
-                            }
-                            if t_out.next {
-                                out.player_actions.next = true;
-                            }
-
-                            if let Some(next_vol) = m3e_pill_volume_slider(
-                                ui,
-                                input.state.volume,
-                                palette,
-                                74.0,
-                            ) {
-                                out.player_actions.set_volume = Some(next_vol);
-                            }
-                        },
-                    );
-                });
-            });
-
-        // Subtle Exit Fullscreen pill revealed on hover near top bar.
-        let pointer_near_top = ctx.input(|i| {
-            i.pointer
-                .hover_pos()
-                .is_some_and(|p| p.y <= screen.top() + 96.0)
-        });
-        self.fs_exit_pill_spring
-            .set_target(if pointer_near_top { 1.0 } else { 0.0 });
-        needs_repaint |= self.fs_exit_pill_spring.step(dt);
-        let pill_alpha = self.fs_exit_pill_spring.value.clamp(0.0, 1.0);
-        if pill_alpha > 0.03 {
-            let label = i18n::m3e_text(lang, M3eTextKey::ExitFullscreen);
-            let est_w = (label.len() as f32 * 7.2 + 34.0).clamp(140.0, 250.0);
-            let pill_pos = pos2(screen.right() - est_w - 20.0, screen.top() + 18.0);
-            egui::Area::new(Id::new("m3e_fs_exit_pill"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(pill_pos)
-                .show(ctx, |ui| {
-                    if m3e_pill_action_button(
-                        ui,
-                        label,
-                        false,
-                        palette.surface_container_high,
-                        palette.on_surface,
-                        unorm_tint(palette.surface_container_high, 0.90 * pill_alpha),
-                        unorm_tint(palette.on_surface, pill_alpha),
-                        34.0,
-                    )
-                    .clicked()
-                    {
-                        out.win_actions.toggle_fullscreen = true;
-                    }
-                });
+        let slide_t = self.queue_drawer_spring.value.clamp(0.0, 1.0);
+        if !self.queue_drawer_open && slide_t <= 0.01 && self.queue_drawer_spring.is_settled() {
+            self.last_queue_drawer_rect = None;
+            return needs_repaint;
         }
 
+        let screen = ctx.screen_rect();
+        if screen.width() <= 0.0 || screen.height() <= 0.0 {
+            self.last_queue_drawer_rect = None;
+            return needs_repaint;
+        }
+
+        let (scrim_rect, sheet_rect) = compute_drawer_bounds(
+            screen,
+            top_inset,
+            bottom_inset,
+            QUEUE_DRAWER_WIDTH_PX,
+            slide_t,
+        );
+        if scrim_rect.height() <= 0.0 {
+            self.last_queue_drawer_rect = None;
+            return needs_repaint;
+        }
+
+        egui::Area::new(Id::new("bong_m3e_queue_scrim"))
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .constrain(false)
+            .fade_in(false)
+            .fixed_pos(scrim_rect.min)
+            .default_size(scrim_rect.size())
+            .show(ctx, |ui| {
+                ui.set_clip_rect(scrim_rect);
+                ui.painter().rect_filled(
+                    scrim_rect,
+                    CornerRadius::ZERO,
+                    unorm_black(0.32 * slide_t),
+                );
+                let left_rect = Rect::from_min_max(
+                    scrim_rect.min,
+                    pos2(sheet_rect.left().max(scrim_rect.left()), scrim_rect.bottom()),
+                );
+                if self.queue_drawer_open
+                    && left_rect.width() > 0.0
+                    && left_rect.height() > 0.0
+                    && ui.allocate_rect(left_rect, Sense::click()).clicked()
+                {
+                    self.queue_drawer_open = false;
+                }
+            });
+
+        let sheet_resp = egui::Area::new(Id::new("bong_m3e_queue_sheet"))
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .constrain(false)
+            .fade_in(false)
+            .fixed_pos(sheet_rect.min)
+            .default_size(sheet_rect.size())
+            .show(ctx, |ui| {
+                ui.set_clip_rect(sheet_rect.intersect(scrim_rect));
+                Frame::new()
+                    .fill(palette.surface_container_low)
+                    .corner_radius(CornerRadius {
+                        nw: 26,
+                        sw: 26,
+                        ne: 0,
+                        se: 0,
+                    })
+                    .stroke(Stroke::NONE)
+                    .inner_margin(Margin::ZERO)
+                    .show(ui, |ui| {
+                        ui.set_min_size(sheet_rect.size());
+                        ui.set_max_size(sheet_rect.size());
+
+                        Frame::new()
+                            .inner_margin(Margin {
+                                left: 18,
+                                right: 14,
+                                top: 16,
+                                bottom: 10,
+                            })
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} ({})",
+                                            i18n::m3e_text(lang, M3eTextKey::QueueDrawer),
+                                            input.state.queue.len()
+                                        ))
+                                        .font(font_semibold(ui.ctx(), 18.0))
+                                        .color(palette.on_surface),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let (close_r, close_resp) = ui.allocate_exact_size(
+                                            vec2(32.0, 32.0),
+                                            Sense::click(),
+                                        );
+                                        let close_resp =
+                                            close_resp.on_hover_cursor(CursorIcon::PointingHand);
+                                        ui.painter().circle_filled(
+                                            close_r.center(),
+                                            16.0,
+                                            if close_resp.hovered() {
+                                                palette.surface_container_highest
+                                            } else {
+                                                palette.surface_container_high
+                                            },
+                                        );
+                                        vector::paint_icon(
+                                            ui.painter(),
+                                            IconKey::Close,
+                                            close_r.center(),
+                                            14.0,
+                                            palette.on_surface,
+                                        );
+                                        if close_resp.clicked() {
+                                            self.queue_drawer_open = false;
+                                        }
+
+                                        if !input.state.queue.is_empty() {
+                                            let (clr_r, clr_resp) = ui.allocate_exact_size(
+                                                vec2(32.0, 32.0),
+                                                Sense::click(),
+                                            );
+                                            let clr_resp = clr_resp
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .on_hover_text(i18n::m3e_text(
+                                                    lang,
+                                                    M3eTextKey::ClearQueue,
+                                                ));
+                                            if clr_resp.hovered() {
+                                                ui.painter().circle_filled(
+                                                    clr_r.center(),
+                                                    16.0,
+                                                    palette.surface_container_high,
+                                                );
+                                            }
+                                            vector::paint_icon(
+                                                ui.painter(),
+                                                IconKey::Trash,
+                                                clr_r.center(),
+                                                15.0,
+                                                palette.on_surface_variant,
+                                            );
+                                            if clr_resp.clicked() {
+                                                actions.clear_queue = true;
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+
+                        Frame::new()
+                            .inner_margin(Margin {
+                                left: 14,
+                                right: 14,
+                                top: 2,
+                                bottom: 14,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width((sheet_rect.width() - 28.0).max(200.0));
+                                needs_repaint |= render_m3e_queue_panel_body(
+                                    ui,
+                                    Id::new("m3e_global_queue_list"),
+                                    "m3e_global_queue_scroll",
+                                    palette,
+                                    lang,
+                                    classic.appearance.m3e.motion_preset,
+                                    classic,
+                                    input,
+                                    &mut self.queue_auto_vibe_switch,
+                                    actions,
+                                );
+                            });
+                    });
+            });
+
+        self.last_queue_drawer_rect = Some(sheet_rect);
+        ctx.move_to_top(sheet_resp.response.layer_id);
         needs_repaint
     }
 
@@ -1486,118 +1607,135 @@ impl M3eShellState {
                 });
 
             // 3) Right Action Island flush-right + draggable spacer before it.
-            // Outer `right_to_left` aligns ONLY the single island Frame to the right edge;
+            // Outer `right_to_left` aligns ONLY the constrained island Frame to the right edge;
             // inner `left_to_right` renders `[Edit & Pin] [M3E Studio] | [Fullscreen] [Minimize] [Maximize] [Close]`
-            // strictly left-to-right so Close is always rightmost.
+            // tightly hugging its content width with zero trailing stretch when maximized.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
 
-                Frame::new()
-                    .fill(island_fill)
-                    .corner_radius(pill_r)
-                    .inner_margin(Margin {
-                        left: 10,
-                        right: 10,
-                        top: 5,
-                        bottom: 5,
-                    })
-                    .show(ui, |ui| {
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                ui.allocate_ui_with_layout(
+                    vec2(right_island_w, 42.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_width(right_island_w);
+                        ui.set_max_width(right_island_w);
 
-                            if bg_loading {
-                                let (lr, _) =
-                                    ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-                                controls::m3e_buffer_loader(
-                                    ui.painter(),
-                                    lr.center(),
-                                    24.0,
-                                    true,
-                                    ui.input(|i| i.time),
-                                    palette,
-                                );
-                            }
+                        let island_resp = Frame::new()
+                            .fill(island_fill)
+                            .corner_radius(pill_r)
+                            .inner_margin(Margin {
+                                left: 10,
+                                right: 10,
+                                top: 5,
+                                bottom: 5,
+                            })
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
 
-                            if m3e_pill_action_button(
-                                ui,
-                                i18n::m3e_text(lang, M3eTextKey::EditAndPin),
-                                self.bento_state.edit_mode,
-                                palette.tertiary,
-                                palette.on_tertiary,
-                                palette.surface_container_high,
-                                palette.on_surface,
-                                32.0,
-                            )
-                            .clicked()
-                            {
-                                self.bento_state.edit_mode = !self.bento_state.edit_mode;
-                                if self.bento_state.edit_mode {
-                                    self.navigate_to(M3eDestination::Bento, classic, input, out);
-                                }
-                                ui.ctx().request_repaint();
-                            }
+                                    if bg_loading {
+                                        let (lr, _) = ui.allocate_exact_size(
+                                            vec2(24.0, 24.0),
+                                            Sense::hover(),
+                                        );
+                                        controls::m3e_buffer_loader(
+                                            ui.painter(),
+                                            lr.center(),
+                                            24.0,
+                                            true,
+                                            ui.input(|i| i.time),
+                                            palette,
+                                        );
+                                    }
 
-                            if m3e_pill_action_button(
-                                ui,
-                                i18n::m3e_text(lang, M3eTextKey::M3eSettings),
-                                self.settings_open,
-                                palette.primary_container,
-                                palette.on_primary_container,
-                                palette.surface_container_high,
-                                palette.on_surface,
-                                32.0,
-                            )
-                            .clicked()
-                            {
-                                self.settings_open = !self.settings_open;
-                                ui.ctx().request_repaint();
-                            }
+                                    if m3e_pill_action_button(
+                                        ui,
+                                        i18n::m3e_text(lang, M3eTextKey::EditAndPin),
+                                        self.bento_state.edit_mode,
+                                        palette.tertiary,
+                                        palette.on_tertiary,
+                                        palette.surface_container_high,
+                                        palette.on_surface,
+                                        32.0,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.bento_state.edit_mode = !self.bento_state.edit_mode;
+                                        if self.bento_state.edit_mode {
+                                            self.navigate_to(
+                                                M3eDestination::Bento,
+                                                classic,
+                                                input,
+                                                out,
+                                            );
+                                        }
+                                        ui.ctx().request_repaint();
+                                    }
 
-                            // Hairline vertical divider before Windows chrome controls.
-                            let (div_r, _) =
-                                ui.allocate_exact_size(vec2(2.0, 20.0), Sense::hover());
-                            ui.painter().line_segment(
-                                [
-                                    pos2(div_r.center().x, div_r.top() + 2.0),
-                                    pos2(div_r.center().x, div_r.bottom() - 2.0),
-                                ],
-                                Stroke::new(1.0_f32, unorm_tint(palette.outline, 0.45)),
-                            );
+                                    if m3e_pill_action_button(
+                                        ui,
+                                        i18n::m3e_text(lang, M3eTextKey::M3eSettings),
+                                        self.settings_open,
+                                        palette.primary_container,
+                                        palette.on_primary_container,
+                                        palette.surface_container_high,
+                                        palette.on_surface,
+                                        32.0,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.toggle_settings();
+                                        ui.ctx().request_repaint();
+                                    }
 
-                            render_window_ctrl_button(
-                                ui,
-                                palette,
-                                WindowCtrlKind::Fullscreen,
-                                input.window_maximized,
-                                input.window_fullscreen,
-                                &mut out.win_actions,
-                            );
-                            render_window_ctrl_button(
-                                ui,
-                                palette,
-                                WindowCtrlKind::Minimize,
-                                input.window_maximized,
-                                input.window_fullscreen,
-                                &mut out.win_actions,
-                            );
-                            render_window_ctrl_button(
-                                ui,
-                                palette,
-                                WindowCtrlKind::Maximize,
-                                input.window_maximized,
-                                input.window_fullscreen,
-                                &mut out.win_actions,
-                            );
-                            render_window_ctrl_button(
-                                ui,
-                                palette,
-                                WindowCtrlKind::Close,
-                                input.window_maximized,
-                                input.window_fullscreen,
-                                &mut out.win_actions,
-                            );
-                        });
-                    });
+                                    // Hairline vertical divider before Windows chrome controls.
+                                    let (div_r, _) =
+                                        ui.allocate_exact_size(vec2(2.0, 20.0), Sense::hover());
+                                    ui.painter().line_segment(
+                                        [
+                                            pos2(div_r.center().x, div_r.top() + 2.0),
+                                            pos2(div_r.center().x, div_r.bottom() - 2.0),
+                                        ],
+                                        Stroke::new(1.0_f32, unorm_tint(palette.outline, 0.45)),
+                                    );
+
+                                    render_window_ctrl_button(
+                                        ui,
+                                        palette,
+                                        WindowCtrlKind::Fullscreen,
+                                        input.window_maximized,
+                                        input.window_fullscreen,
+                                        &mut out.win_actions,
+                                    );
+                                    render_window_ctrl_button(
+                                        ui,
+                                        palette,
+                                        WindowCtrlKind::Minimize,
+                                        input.window_maximized,
+                                        input.window_fullscreen,
+                                        &mut out.win_actions,
+                                    );
+                                    render_window_ctrl_button(
+                                        ui,
+                                        palette,
+                                        WindowCtrlKind::Maximize,
+                                        input.window_maximized,
+                                        input.window_fullscreen,
+                                        &mut out.win_actions,
+                                    );
+                                    render_window_ctrl_button(
+                                        ui,
+                                        palette,
+                                        WindowCtrlKind::Close,
+                                        input.window_maximized,
+                                        input.window_fullscreen,
+                                        &mut out.win_actions,
+                                    );
+                                });
+                            });
+                        self.last_right_island_rect = island_resp.response.rect;
+                    },
+                );
 
                 let avail = ui.available_rect_before_wrap();
                 if avail.width() > 6.0 {
@@ -1656,7 +1794,8 @@ impl M3eShellState {
             .state
             .active_track
             .as_ref()
-            .or(input.state.loading_track.as_ref());
+            .or(input.state.loading_track.as_ref())
+            .cloned();
 
         self.mini_art_morph_spring
             .set_spec(SpringSpec::from_preset(classic.appearance.m3e.motion_preset));
@@ -1664,169 +1803,347 @@ impl M3eShellState {
             .set_target(if input.state.is_playing { 1.0 } else { 0.0 });
         needs_repaint |= self.mini_art_morph_spring.step(dt);
 
+        let motion = classic.appearance.m3e.motion_preset;
+        let morph_lbl = i18n::m3e_text(lang, M3eTextKey::OpenMorphDisc);
+        let morph_g = ui.painter().layout_no_wrap(
+            morph_lbl.to_string(),
+            font_medium(ui.ctx(), 12.5),
+            palette.on_primary,
+        );
+        let morph_btn_w = morph_g.size().x + 26.0;
+
         Frame::new()
             .fill(unorm_tint(palette.surface_container_high, 0.94))
-            .corner_radius(CornerRadius::same(28))
+            .corner_radius(CornerRadius::same(26))
             .stroke(Stroke::NONE)
-            .inner_margin(Margin::symmetric(16, 10))
+            .inner_margin(Margin::symmetric(16, 8))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
+                let total_w = ui.available_width().max(320.0);
+                let show_vol = total_w >= 920.0;
+                let left_w = (total_w * 0.24).clamp(150.0, 250.0);
+                let right_w = morph_btn_w + 80.0 + if show_vol { 132.0 } else { 0.0 };
+                let dock_h = 66.0;
+                let (row_rect, _) = ui.allocate_exact_size(vec2(total_w, dock_h), Sense::hover());
 
-                    let thumb_rect = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::click());
-                    let tex_id = track
-                        .and_then(|t| t.artwork_url.as_deref())
-                        .and_then(|u| input.artwork.get_or_request(ui.ctx(), u));
-                    let target_shape = PLAYING_DISC_MORPH_SHAPES[0];
-                    let morphed = shapes::morph_shapes(
-                        M3eShapeKind::Squircle.polygon(),
-                        target_shape.polygon(),
-                        self.mini_art_morph_spring.value,
-                    );
-                    shapes::paint_morphed_artwork(
-                        ui.painter(),
-                        thumb_rect.0,
-                        &morphed,
-                        tex_id,
-                        palette.secondary_container,
-                        Color32::WHITE,
-                    );
-                    if tex_id.is_none() {
-                        vector::paint_icon(
-                            ui.painter(),
-                            IconKey::MusicNote,
-                            thumb_rect.0.center(),
-                            18.0,
-                            palette.on_secondary_container,
-                        );
-                    }
-                    if input.state.is_buffering {
-                        controls::m3e_buffer_loader(
-                            ui.painter(),
-                            thumb_rect.0.center(),
-                            24.0,
-                            true,
-                            ui.input(|i| i.time),
-                            palette,
-                        );
-                    }
-                        if thumb_rect.1.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                        self.destination = M3eDestination::Bento;
-                        if input.playlist_page.is_some() {
-                            view_actions.close_playlist_page = true;
-                        }
-                        if input.artist_page.is_some() {
-                            view_actions.close_artist_page = true;
-                        }
-                        ui.ctx().request_repaint();
-                    }
+                let left_rect = Rect::from_min_size(row_rect.min, vec2(left_w, dock_h));
+                let right_rect = Rect::from_min_size(
+                    pos2(
+                        (row_rect.right() - right_w).max(left_rect.right() + 8.0),
+                        row_rect.top(),
+                    ),
+                    vec2(right_w, dock_h),
+                );
+                let center_left = (left_rect.right() + 12.0).min(right_rect.left());
+                let center_right = (right_rect.left() - 12.0).max(center_left);
+                let center_rect = Rect::from_min_max(
+                    pos2(center_left, row_rect.top()),
+                    pos2(center_right, row_rect.bottom()),
+                );
 
-                    let total_w = ui.available_width();
-                    let right_reserve = 390.0_f32.min(total_w * 0.62);
-                    let text_w = (total_w - right_reserve - 16.0).max(60.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(text_w, 42.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_max_width(text_w);
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            let title_text = track
-                                .map(|t| t.title.as_str())
-                                .unwrap_or_else(|| {
-                                    i18n::m3e_text(lang, M3eTextKey::NoTrackPlaying)
-                                });
-                            let artist_text = track.map(|t| t.artist.as_str()).unwrap_or("");
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(title_text)
-                                        .font(font_semibold(ui.ctx(), 13.5))
-                                        .color(palette.on_surface),
-                                )
-                                .truncate()
-                                .selectable(false),
+                // Left zone: morphing thumb + title & artist.
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .id_salt("m3e_mini_dock_left")
+                        .max_rect(left_rect),
+                    |ui| {
+                        ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let thumb_rect =
+                                ui.allocate_exact_size(vec2(46.0, 46.0), Sense::click());
+                            let tex_id = track
+                                .as_ref()
+                                .and_then(|t| t.artwork_url.as_deref())
+                                .and_then(|u| input.artwork.get_or_request(ui.ctx(), u));
+                            let target_shape = PLAYING_DISC_MORPH_SHAPES[0];
+                            let morphed = shapes::morph_shapes(
+                                M3eShapeKind::Squircle.polygon(),
+                                target_shape.polygon(),
+                                self.mini_art_morph_spring.value,
                             );
-                            if !artist_text.is_empty() {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(artist_text)
-                                            .font(font_body(ui.ctx(), 12.0))
-                                            .color(palette.on_surface_variant),
-                                    )
-                                    .truncate()
-                                    .selectable(false),
+                            shapes::paint_morphed_artwork(
+                                ui.painter(),
+                                thumb_rect.0,
+                                &morphed,
+                                tex_id,
+                                palette.secondary_container,
+                                Color32::WHITE,
+                            );
+                            if tex_id.is_none() {
+                                vector::paint_icon(
+                                    ui.painter(),
+                                    IconKey::MusicNote,
+                                    thumb_rect.0.center(),
+                                    18.0,
+                                    palette.on_secondary_container,
                                 );
                             }
-                        },
-                    );
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-
-                        if m3e_pill_action_button(
-                            ui,
-                            i18n::m3e_text(lang, M3eTextKey::OpenMorphDisc),
-                            true,
-                            palette.primary,
-                            palette.on_primary,
-                            palette.primary,
-                            palette.on_primary,
-                            36.0,
-                        )
-                        .clicked()
-                        {
-                            self.destination = M3eDestination::Bento;
-                            if input.playlist_page.is_some() {
-                                view_actions.close_playlist_page = true;
+                            if input.state.is_buffering {
+                                controls::m3e_buffer_loader(
+                                    ui.painter(),
+                                    thumb_rect.0.center(),
+                                    24.0,
+                                    true,
+                                    ui.input(|i| i.time),
+                                    palette,
+                                );
                             }
-                            if input.artist_page.is_some() {
-                                view_actions.close_artist_page = true;
+                            if thumb_rect.1.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                self.destination = M3eDestination::Bento;
+                                if input.playlist_page.is_some() {
+                                    view_actions.close_playlist_page = true;
+                                }
+                                if input.artist_page.is_some() {
+                                    view_actions.close_artist_page = true;
+                                }
+                                ui.ctx().request_repaint();
                             }
-                            ui.ctx().request_repaint();
-                        }
 
-                        let pos_ms = input
-                            .state
-                            .position_ms
-                            .min(input.state.duration_ms.max(input.state.position_ms));
-                        let time_label = format!(
-                            "{} / {}",
-                            format_duration_ms(pos_ms),
-                            format_duration_ms(input.state.duration_ms),
-                        );
-                        Frame::new()
-                            .fill(palette.surface_container)
-                            .corner_radius(CornerRadius::same(14))
-                            .stroke(Stroke::NONE)
-                            .inner_margin(Margin::symmetric(10, 5))
-                            .show(ui, |ui| {
+                            let text_w = (left_w - 58.0).max(50.0);
+                            ui.allocate_ui_with_layout(
+                                vec2(text_w, 46.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_max_width(text_w);
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    let title_text = track
+                                        .as_ref()
+                                        .map(|t| t.title.as_str())
+                                        .unwrap_or_else(|| {
+                                            i18n::m3e_text(lang, M3eTextKey::NoTrackPlaying)
+                                        });
+                                    let artist_text =
+                                        track.as_ref().map(|t| t.artist.as_str()).unwrap_or("");
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(title_text)
+                                                .font(font_semibold(ui.ctx(), 13.0))
+                                                .color(palette.on_surface),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    );
+                                    if !artist_text.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(artist_text)
+                                                    .font(font_body(ui.ctx(), 11.5))
+                                                    .color(palette.on_surface_variant),
+                                            )
+                                            .truncate()
+                                            .selectable(false),
+                                        );
+                                    }
+                                },
+                            );
+                        });
+                    },
+                );
+
+                // Center zone: transport buttons above expressive seekbar + timestamps.
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .id_salt("m3e_mini_dock_center")
+                        .max_rect(center_rect),
+                    |ui| {
+                        ui.set_clip_rect(center_rect.intersect(ui.clip_rect()));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            let ctrl_w = 156.0_f32.min(center_rect.width());
+                            let side_pad = ((center_rect.width() - ctrl_w) * 0.5).max(0.0);
+                            ui.horizontal(|ui| {
+                                if side_pad > 0.0 {
+                                    ui.add_space(side_pad);
+                                }
+                                let transport_out = m3e_transport_button_group(
+                                    ui,
+                                    input.state.is_playing,
+                                    34.0,
+                                    palette,
+                                    motion,
+                                    &mut self.mini_transport_group,
+                                );
+                                needs_repaint |= transport_out.needs_repaint;
+                                if transport_out.prev {
+                                    player_actions.prev = true;
+                                }
+                                if transport_out.toggle_pause {
+                                    player_actions.toggle_pause = true;
+                                }
+                                if transport_out.next {
+                                    player_actions.next = true;
+                                }
+                            });
+
+                            let dur_ms = input
+                                .state
+                                .duration_ms
+                                .max(track.as_ref().map_or(0, |t| t.duration_ms));
+                            let pos_ms = classic
+                                .seek_latch
+                                .wheel_target_ms
+                                .unwrap_or(input.state.position_ms)
+                                .min(dur_ms.max(input.state.position_ms));
+                            let progress = if dur_ms > 0 {
+                                (pos_ms as f64 / dur_ms as f64) as f32
+                            } else {
+                                0.0
+                            };
+                            let dur_secs = (dur_ms as f64 / 1000.0) as f32;
+                            let shown_ms = self
+                                .mini_seekbar
+                                .drag_progress
+                                .map(|p| {
+                                    (f64::from(p.clamp(0.0, 1.0)) * dur_ms as f64)
+                                        .round()
+                                        .max(0.0) as u64
+                                })
+                                .unwrap_or(pos_ms);
+
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
                                 ui.label(
-                                    RichText::new(time_label)
-                                        .font(FontId::new(11.5, FontFamily::Monospace))
+                                    RichText::new(format_duration_ms(shown_ms))
+                                        .font(FontId::monospace(11.0))
+                                        .color(palette.on_surface_variant),
+                                );
+                                let slider_w = (ui.available_width() - 48.0).max(56.0);
+                                ui.allocate_ui_with_layout(
+                                    vec2(slider_w, 30.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.set_width(slider_w);
+                                        let s_out = m3e_expressive_seekbar(
+                                            ui,
+                                            progress,
+                                            dur_secs,
+                                            input.state.is_playing,
+                                            palette,
+                                            motion,
+                                            &mut self.mini_seekbar,
+                                        );
+                                        needs_repaint |= s_out.needs_repaint;
+                                        input.seek_wheel.hover(&s_out.response);
+                                        if let Some(p) = s_out.seek_to {
+                                            let target_ms = (f64::from(p.clamp(0.0, 1.0))
+                                                * dur_ms as f64)
+                                                .round()
+                                                .max(0.0)
+                                                as u64;
+                                            if s_out.response.dragged() {
+                                                player_actions.seek_preview_ms = Some(target_ms);
+                                            } else {
+                                                player_actions.seek_commit_ms = Some(target_ms);
+                                            }
+                                        }
+                                    },
+                                );
+                                ui.label(
+                                    RichText::new(format_duration_ms(dur_ms))
+                                        .font(FontId::monospace(11.0))
                                         .color(palette.on_surface_variant),
                                 );
                             });
+                        });
+                    },
+                );
 
-                        let transport_out = m3e_transport_button_group(
-                            ui,
-                            input.state.is_playing,
-                            38.0,
-                            palette,
-                            classic.appearance.m3e.motion_preset,
-                            &mut self.mini_transport_group,
-                        );
-                        needs_repaint |= transport_out.needs_repaint;
-                        if transport_out.prev {
-                            player_actions.prev = true;
-                        }
-                        if transport_out.toggle_pause {
-                            player_actions.toggle_pause = true;
-                        }
-                        if transport_out.next {
-                            player_actions.next = true;
-                        }
-                    });
-                });
+                // Right zone: Volume (with VolumeWheel) + Queue Drawer + Focus View + Mở Đĩa Morph.
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .id_salt("m3e_mini_dock_right")
+                        .max_rect(right_rect),
+                    |ui| {
+                        ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+
+                            if m3e_pill_action_button(
+                                ui,
+                                morph_lbl,
+                                true,
+                                palette.primary,
+                                palette.on_primary,
+                                palette.primary,
+                                palette.on_primary,
+                                34.0,
+                            )
+                            .clicked()
+                            {
+                                self.destination = M3eDestination::Bento;
+                                if input.playlist_page.is_some() {
+                                    view_actions.close_playlist_page = true;
+                                }
+                                if input.artist_page.is_some() {
+                                    view_actions.close_artist_page = true;
+                                }
+                                ui.ctx().request_repaint();
+                            }
+
+                            let (focus_r, focus_rep) = m3e_squircle_icon_button(
+                                ui,
+                                self.focus_view_open,
+                                vec2(34.0, 34.0),
+                                palette,
+                                motion,
+                                &mut self.mini_focus_btn,
+                                |painter, r, fg| {
+                                    vector::paint_icon(
+                                        painter,
+                                        IconKey::ChevronUp,
+                                        r.center(),
+                                        15.0,
+                                        fg,
+                                    );
+                                },
+                            );
+                            needs_repaint |= focus_rep;
+                            if focus_r
+                                .on_hover_text(i18n::m3e_text(lang, M3eTextKey::FocusView))
+                                .clicked()
+                            {
+                                player_actions.toggle_now_playing = true;
+                            }
+
+                            let (q_r, q_rep) = m3e_squircle_icon_button(
+                                ui,
+                                self.queue_drawer_open,
+                                vec2(34.0, 34.0),
+                                palette,
+                                motion,
+                                &mut self.mini_queue_btn,
+                                |painter, r, fg| {
+                                    vector::paint_icon(
+                                        painter,
+                                        IconKey::UpNext,
+                                        r.center(),
+                                        15.0,
+                                        fg,
+                                    );
+                                },
+                            );
+                            needs_repaint |= q_rep;
+                            if q_r
+                                .on_hover_text(i18n::m3e_text(lang, M3eTextKey::QueueDrawer))
+                                .clicked()
+                            {
+                                player_actions.toggle_queue_drawer = true;
+                            }
+
+                            if show_vol {
+                                if let Some(next_vol) = m3e_pill_volume_slider(
+                                    ui,
+                                    input.state.volume,
+                                    palette,
+                                    60.0,
+                                    Some(input.volume_wheel),
+                                ) {
+                                    player_actions.set_volume = Some(next_vol);
+                                }
+                            }
+                        });
+                    },
+                );
             });
 
         needs_repaint
@@ -1886,6 +2203,7 @@ impl M3eShellState {
                     card_r,
                     motion,
                     dt,
+                    classic,
                     reset_scroll,
                     &mut self.home_hover_tiles,
                     input,
@@ -1933,6 +2251,7 @@ fn render_home_tab(
     card_r: CornerRadius,
     motion: bong::config::M3eMotionPreset,
     dt: f32,
+    classic: &ClassicShell,
     reset_scroll: bool,
     hover_tiles: &mut HashMap<u64, HoverMorphTileState>,
     input: &mut ClassicFrameInput<'_>,
@@ -1940,7 +2259,7 @@ fn render_home_tab(
 ) -> bool {
     let mut hover_repaint = false;
     let since = crate::ui::arrive::group(ui, "m3e_home_group");
-    show_vertical_scroll(ui, "m3e_home_scroll", reset_scroll, |ui| {
+    m3e_vertical_scroll(ui, "m3e_home_scroll", reset_scroll, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 16.0;
 
@@ -2000,7 +2319,7 @@ fn render_home_tab(
                 });
         });
 
-        // Quick Picks 5-column hover-morphing grid.
+        // Quick Picks single-row horizontal carousel (`SmoothShelfState`).
         if !input.home_feed.quick_picks.is_empty() {
             crate::ui::arrive::item(ui, since, 1, crate::ui::arrive::RISE, |ui| {
                 Frame::new()
@@ -2009,18 +2328,24 @@ fn render_home_tab(
                     .inner_margin(Margin::same(18))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(i18n::tr(lang, "Gợi ý nhanh", "Quick Picks"))
-                                .font(font_semibold(ui.ctx(), 17.0))
-                                .color(palette.on_surface),
+                        let shelf_id = "m3e_home_quick_picks";
+                        render_m3e_shelf_header(
+                            ui,
+                            palette,
+                            &classic.theme,
+                            i18n::tr(lang, "Gợi ý nhanh", "Quick Picks"),
+                            shelf_id,
                         );
                         ui.add_space(10.0);
-                        hover_repaint |= render_responsive_track_grid(
+                        hover_repaint |= render_m3e_track_shelf(
                             ui,
+                            shelf_id,
+                            &classic.theme,
                             &input.home_feed.quick_picks,
                             palette,
                             motion,
                             dt,
+                            reset_scroll,
                             hover_tiles,
                             input.artwork,
                             actions,
@@ -2029,7 +2354,7 @@ fn render_home_tab(
             });
         }
 
-        // Mixed Selections shelf cards with responsive vertical-only grids.
+        // Mixed Selections single-row horizontal carousels (`SmoothShelfState`).
         for (s_idx, shelf) in input.home_feed.mixed_selections.iter().enumerate() {
             if shelf.playlists.is_empty() {
                 continue;
@@ -2042,18 +2367,24 @@ fn render_home_tab(
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         let title = i18n::localize_soundcloud_shelf_title(&shelf.title, lang);
-                        ui.label(
-                            RichText::new(title)
-                                .font(font_semibold(ui.ctx(), 17.0))
-                                .color(palette.on_surface),
+                        let shelf_id = format!("m3e_home_mix_{s_idx}");
+                        render_m3e_shelf_header(
+                            ui,
+                            palette,
+                            &classic.theme,
+                            &title,
+                            &shelf_id,
                         );
                         ui.add_space(10.0);
-                        hover_repaint |= render_responsive_playlist_grid(
+                        hover_repaint |= render_m3e_playlist_shelf(
                             ui,
+                            &shelf_id,
+                            &classic.theme,
                             &shelf.playlists,
                             palette,
                             motion,
                             dt,
+                            reset_scroll,
                             hover_tiles,
                             input.artwork,
                             actions,
@@ -2081,221 +2412,233 @@ fn render_home_tab(
     hover_repaint
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_responsive_track_grid(
+fn render_m3e_shelf_header(
     ui: &mut egui::Ui,
+    palette: &M3ePalette,
+    theme: &crate::ui::classic::theme::BongTheme,
+    title: &str,
+    shelf_id: &str,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(title)
+                .font(font_semibold(ui.ctx(), 17.0))
+                .color(palette.on_surface),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            shelf::render_shelf_steppers(ui, theme, shelf_id);
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_m3e_shelf_card(
+    ui: &mut egui::Ui,
+    salt_tag: &str,
+    item_id: u64,
+    idx: usize,
+    tile_key: u64,
+    artwork_url: Option<&str>,
+    fallback_icon: IconKey,
+    title: &str,
+    subtitle: &str,
+    card_w: f32,
+    row_h: f32,
+    palette: &M3ePalette,
+    motion: bong::config::M3eMotionPreset,
+    dt: f32,
+    hover_tiles: &mut HashMap<u64, HoverMorphTileState>,
+    artwork: &mut ArtworkCache,
+) -> (bool, bool) {
+    let mut needs_repaint = false;
+    let mut clicked = false;
+    let (cell_rect, _) = ui.allocate_exact_size(vec2(card_w, row_h), Sense::hover());
+    if !ui.is_rect_visible(cell_rect) {
+        return (false, false);
+    }
+    ui.scope_builder(
+        UiBuilder::new()
+            .id_salt((salt_tag, item_id, idx))
+            .max_rect(cell_rect),
+        |ui| {
+            ui.set_clip_rect(cell_rect.intersect(ui.clip_rect()));
+            let resp = ui
+                .interact(
+                    cell_rect,
+                    ui.id().with((salt_tag, "click", item_id, idx)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let st = hover_tiles.entry(tile_key).or_default();
+            needs_repaint |= st.step(resp.hovered(), motion, dt);
+
+            let art_dim = (card_w - 8.0).max(40.0);
+            let art_rect = Rect::from_min_size(
+                pos2(cell_rect.left() + 4.0, cell_rect.top() + 4.0),
+                Vec2::splat(art_dim),
+            );
+            let tex_id = artwork_url.and_then(|u| artwork.get_or_request(ui.ctx(), u));
+            paint_hover_morph_tile(
+                ui.painter(),
+                art_rect,
+                M3eShapeKind::Squircle,
+                M3eShapeKind::Circle,
+                st.hover_spring.value,
+                tex_id,
+                palette.secondary_container,
+                palette,
+            );
+            if tex_id.is_none() && st.hover_spring.value < 0.2 {
+                vector::paint_icon(
+                    ui.painter(),
+                    fallback_icon,
+                    art_rect.center(),
+                    22.0,
+                    palette.on_secondary_container,
+                );
+            }
+            if resp.clicked() {
+                clicked = true;
+            }
+
+            let text_rect = Rect::from_min_max(
+                pos2(cell_rect.left() + 2.0, art_rect.bottom() + 6.0),
+                pos2(cell_rect.right() - 2.0, cell_rect.bottom()),
+            );
+            ui.scope_builder(
+                UiBuilder::new()
+                    .id_salt((salt_tag, "cap", item_id, idx))
+                    .max_rect(text_rect),
+                |ui| {
+                    ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title)
+                                .font(font_semibold(ui.ctx(), 12.5))
+                                .color(palette.on_surface),
+                        )
+                        .truncate(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(subtitle)
+                                .font(font_body(ui.ctx(), 11.5))
+                                .color(palette.on_surface_variant),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+        },
+    );
+    (needs_repaint, clicked)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_m3e_track_shelf(
+    ui: &mut egui::Ui,
+    shelf_id: &str,
+    theme: &crate::ui::classic::theme::BongTheme,
     tracks: &[Track],
     palette: &M3ePalette,
     motion: bong::config::M3eMotionPreset,
     dt: f32,
+    reset_scroll: bool,
     hover_tiles: &mut HashMap<u64, HoverMorphTileState>,
     artwork: &mut ArtworkCache,
     actions: &mut ViewsActions,
 ) -> bool {
     let mut needs_repaint = false;
-    let shown = tracks.len().min(12);
+    let card_w = 164.0;
     let gap = 14.0;
-    let avail_w = ui.available_width().max(120.0);
-    let (cols, card_w) = compute_responsive_grid(avail_w, 168.0, gap, 2, 6);
-    let row_h = card_w + 46.0;
+    let row_h = card_w + 48.0;
 
-    for chunk_start in (0..shown).step_by(cols) {
-        let chunk_end = (chunk_start + cols).min(shown);
-        let (row_rect, _) = ui.allocate_exact_size(vec2(avail_w, row_h), Sense::hover());
-        for (col_idx, track) in tracks[chunk_start..chunk_end].iter().enumerate() {
-            let idx = chunk_start + col_idx;
-            let x = row_rect.left() + col_idx as f32 * (card_w + gap);
-            let cell_rect = Rect::from_min_size(pos2(x, row_rect.top()), vec2(card_w, row_h));
-            ui.scope_builder(
-                UiBuilder::new()
-                    .id_salt(("m3e_home_track_cell", track.id, idx))
-                    .max_rect(cell_rect),
-                |ui| {
-                    ui.set_clip_rect(cell_rect.intersect(ui.clip_rect()));
-                    let resp = ui
-                        .interact(
-                            cell_rect,
-                            ui.id().with(("m3e_home_track_click", idx)),
-                            Sense::click(),
-                        )
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    let st = hover_tiles.entry(track.id ^ 0xA5A5).or_default();
-                    needs_repaint |= st.step(resp.hovered(), motion, dt);
-
-                    let art_dim = (card_w - 8.0).max(40.0);
-                    let art_rect = Rect::from_min_size(
-                        pos2(cell_rect.left() + 4.0, cell_rect.top() + 4.0),
-                        Vec2::splat(art_dim),
-                    );
-                    let tex_id = track
-                        .artwork_url
-                        .as_deref()
-                        .and_then(|u| artwork.get_or_request(ui.ctx(), u));
-                    paint_hover_morph_tile(
-                        ui.painter(),
-                        art_rect,
-                        M3eShapeKind::Squircle,
-                        M3eShapeKind::Circle,
-                        st.hover_spring.value,
-                        tex_id,
-                        palette.secondary_container,
+    SmoothShelf::new(shelf_id, theme)
+        .card_stride(card_w + gap)
+        .reset(reset_scroll)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (idx, track) in tracks.iter().take(24).enumerate() {
+                    let (rep, clicked) = render_m3e_shelf_card(
+                        ui,
+                        "m3e_home_track",
+                        track.id,
+                        idx,
+                        track.id ^ 0xA5A5,
+                        track.artwork_url.as_deref(),
+                        IconKey::MusicNote,
+                        &track.title,
+                        &track.artist,
+                        card_w,
+                        row_h,
                         palette,
+                        motion,
+                        dt,
+                        hover_tiles,
+                        artwork,
                     );
-                    if tex_id.is_none() && st.hover_spring.value < 0.2 {
-                        vector::paint_icon(
-                            ui.painter(),
-                            IconKey::MusicNote,
-                            art_rect.center(),
-                            22.0,
-                            palette.on_secondary_container,
-                        );
-                    }
-                    if resp.clicked() {
+                    needs_repaint |= rep;
+                    if clicked {
                         actions.set_queue_and_play = Some((tracks.to_vec(), idx));
                     }
-
-                    let text_rect = Rect::from_min_max(
-                        pos2(cell_rect.left() + 2.0, art_rect.bottom() + 6.0),
-                        pos2(cell_rect.right() - 2.0, cell_rect.bottom()),
-                    );
-                    ui.scope_builder(
-                        UiBuilder::new()
-                            .id_salt(("m3e_home_track_cap", idx))
-                            .max_rect(text_rect),
-                        |ui| {
-                            ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&track.title)
-                                        .font(font_semibold(ui.ctx(), 12.5))
-                                        .color(palette.on_surface),
-                                )
-                                .truncate(),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&track.artist)
-                                        .font(font_body(ui.ctx(), 11.5))
-                                        .color(palette.on_surface_variant),
-                                )
-                                .truncate(),
-                            );
-                        },
-                    );
-                },
-            );
-        }
-        ui.add_space(10.0);
-    }
+                }
+            });
+        });
     needs_repaint
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_responsive_playlist_grid(
+fn render_m3e_playlist_shelf(
     ui: &mut egui::Ui,
+    shelf_id: &str,
+    theme: &crate::ui::classic::theme::BongTheme,
     playlists: &[PlaylistSummary],
     palette: &M3ePalette,
     motion: bong::config::M3eMotionPreset,
     dt: f32,
+    reset_scroll: bool,
     hover_tiles: &mut HashMap<u64, HoverMorphTileState>,
     artwork: &mut ArtworkCache,
     actions: &mut ViewsActions,
 ) -> bool {
     let mut needs_repaint = false;
-    let shown = playlists.len().min(12);
+    let card_w = 164.0;
     let gap = 14.0;
-    let avail_w = ui.available_width().max(120.0);
-    let (cols, card_w) = compute_responsive_grid(avail_w, 168.0, gap, 2, 6);
-    let row_h = card_w + 46.0;
+    let row_h = card_w + 48.0;
 
-    for chunk_start in (0..shown).step_by(cols) {
-        let chunk_end = (chunk_start + cols).min(shown);
-        let (row_rect, _) = ui.allocate_exact_size(vec2(avail_w, row_h), Sense::hover());
-        for (col_idx, pl) in playlists[chunk_start..chunk_end].iter().enumerate() {
-            let idx = chunk_start + col_idx;
-            let x = row_rect.left() + col_idx as f32 * (card_w + gap);
-            let cell_rect = Rect::from_min_size(pos2(x, row_rect.top()), vec2(card_w, row_h));
-            ui.scope_builder(
-                UiBuilder::new()
-                    .id_salt(("m3e_home_pl_cell", pl.id, idx))
-                    .max_rect(cell_rect),
-                |ui| {
-                    ui.set_clip_rect(cell_rect.intersect(ui.clip_rect()));
-                    let resp = ui
-                        .interact(
-                            cell_rect,
-                            ui.id().with(("m3e_home_pl_click", pl.id, idx)),
-                            Sense::click(),
-                        )
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    let st = hover_tiles.entry(pl.id ^ 0x5A5A).or_default();
-                    needs_repaint |= st.step(resp.hovered(), motion, dt);
-
-                    let art_dim = (card_w - 8.0).max(40.0);
-                    let art_rect = Rect::from_min_size(
-                        pos2(cell_rect.left() + 4.0, cell_rect.top() + 4.0),
-                        Vec2::splat(art_dim),
-                    );
-                    let tex_id = pl
-                        .artwork_url
-                        .as_deref()
-                        .and_then(|u| artwork.get_or_request(ui.ctx(), u));
-                    paint_hover_morph_tile(
-                        ui.painter(),
-                        art_rect,
-                        M3eShapeKind::Squircle,
-                        M3eShapeKind::Circle,
-                        st.hover_spring.value,
-                        tex_id,
-                        palette.secondary_container,
+    SmoothShelf::new(shelf_id, theme)
+        .card_stride(card_w + gap)
+        .reset(reset_scroll)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (idx, pl) in playlists.iter().take(24).enumerate() {
+                    let (rep, clicked) = render_m3e_shelf_card(
+                        ui,
+                        "m3e_home_pl",
+                        pl.id,
+                        idx,
+                        pl.id ^ 0x5A5A,
+                        pl.artwork_url.as_deref(),
+                        IconKey::Library,
+                        &pl.title,
+                        &pl.creator,
+                        card_w,
+                        row_h,
                         palette,
+                        motion,
+                        dt,
+                        hover_tiles,
+                        artwork,
                     );
-                    if tex_id.is_none() && st.hover_spring.value < 0.2 {
-                        vector::paint_icon(
-                            ui.painter(),
-                            IconKey::Library,
-                            art_rect.center(),
-                            22.0,
-                            palette.on_secondary_container,
-                        );
-                    }
-                    if resp.clicked() {
+                    needs_repaint |= rep;
+                    if clicked {
                         actions.open_playlist_detail = Some(pl.clone());
                     }
-
-                    let text_rect = Rect::from_min_max(
-                        pos2(cell_rect.left() + 2.0, art_rect.bottom() + 6.0),
-                        pos2(cell_rect.right() - 2.0, cell_rect.bottom()),
-                    );
-                    ui.scope_builder(
-                        UiBuilder::new()
-                            .id_salt(("m3e_home_pl_cap", pl.id, idx))
-                            .max_rect(text_rect),
-                        |ui| {
-                            ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&pl.title)
-                                        .font(font_semibold(ui.ctx(), 12.5))
-                                        .color(palette.on_surface),
-                                )
-                                .truncate(),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&pl.creator)
-                                        .font(font_body(ui.ctx(), 11.5))
-                                        .color(palette.on_surface_variant),
-                                )
-                                .truncate(),
-                            );
-                        },
-                    );
-                },
-            );
-        }
-        ui.add_space(10.0);
-    }
+                }
+            });
+        });
     needs_repaint
 }
 
@@ -2309,7 +2652,7 @@ fn render_explore_tab(
     actions: &mut ViewsActions,
 ) {
     let since = crate::ui::arrive::group(ui, "m3e_explore_group");
-    show_vertical_scroll(ui, "m3e_explore_scroll", reset_scroll, |ui| {
+    m3e_vertical_scroll(ui, "m3e_explore_scroll", reset_scroll, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -2551,7 +2894,7 @@ fn render_search_tab(
     let mut submit_query = None;
     let since = crate::ui::arrive::group(ui, "m3e_search_group");
 
-    show_vertical_scroll(ui, "m3e_search_scroll", reset_scroll, |ui| {
+    m3e_vertical_scroll(ui, "m3e_search_scroll", reset_scroll, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -2806,7 +3149,7 @@ fn render_library_tab(
     actions: &mut ViewsActions,
 ) {
     let since = crate::ui::arrive::group(ui, "m3e_library_group");
-    show_vertical_scroll(ui, "m3e_library_scroll", reset_scroll, |ui| {
+    m3e_vertical_scroll(ui, "m3e_library_scroll", reset_scroll, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -2975,7 +3318,7 @@ fn render_playlist_detail_view(
     actions: &mut ViewsActions,
 ) {
     let since = crate::ui::arrive::group(ui, ("m3e_pl_detail", page.playlist.id));
-    show_vertical_scroll(ui, "m3e_pl_detail_scroll", reset_scroll, |ui| {
+    m3e_vertical_scroll(ui, "m3e_pl_detail_scroll", reset_scroll, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -3074,7 +3417,7 @@ fn render_artist_detail_view(
     actions: &mut ViewsActions,
 ) {
     let since = crate::ui::arrive::group(ui, ("m3e_art_detail", page.artist.id));
-    show_vertical_scroll(ui, "m3e_art_detail_scroll", reset_scroll, |ui| {
+    m3e_vertical_scroll(ui, "m3e_art_detail_scroll", reset_scroll, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -3422,7 +3765,7 @@ fn short_track_codec(track: &Track) -> &'static str {
     }
 }
 
-fn card_corner_radius(config: &bong::config::M3eConfig) -> CornerRadius {
+pub(super) fn card_corner_radius(config: &bong::config::M3eConfig) -> CornerRadius {
     let r = if config.card_radius_px.is_finite() {
         config
             .card_radius_px
@@ -3561,14 +3904,14 @@ fn render_m3e_loading_skeleton(ui: &mut egui::Ui, palette: &M3ePalette, card_r: 
 }
 
 #[derive(Clone, Copy)]
-enum WindowCtrlKind {
+pub(super) enum WindowCtrlKind {
     Fullscreen,
     Minimize,
     Maximize,
     Close,
 }
 
-fn render_window_ctrl_button(
+pub(super) fn render_window_ctrl_button(
     ui: &mut egui::Ui,
     palette: &M3ePalette,
     kind: WindowCtrlKind,
@@ -3707,7 +4050,7 @@ fn has_custom_fonts(ctx: &egui::Context) -> bool {
     })
 }
 
-fn font_display(ctx: &egui::Context, size: f32) -> FontId {
+pub(super) fn font_display(ctx: &egui::Context, size: f32) -> FontId {
     if has_m3e_fonts(ctx) {
         m3e_display(size)
     } else if has_custom_fonts(ctx) {
@@ -3717,7 +4060,7 @@ fn font_display(ctx: &egui::Context, size: f32) -> FontId {
     }
 }
 
-fn font_semibold(ctx: &egui::Context, size: f32) -> FontId {
+pub(super) fn font_semibold(ctx: &egui::Context, size: f32) -> FontId {
     if has_m3e_fonts(ctx) {
         m3e_semibold(size)
     } else if has_custom_fonts(ctx) {
@@ -3727,7 +4070,7 @@ fn font_semibold(ctx: &egui::Context, size: f32) -> FontId {
     }
 }
 
-fn font_medium(ctx: &egui::Context, size: f32) -> FontId {
+pub(super) fn font_medium(ctx: &egui::Context, size: f32) -> FontId {
     if has_m3e_fonts(ctx) {
         m3e_medium(size)
     } else if has_custom_fonts(ctx) {
@@ -3737,7 +4080,7 @@ fn font_medium(ctx: &egui::Context, size: f32) -> FontId {
     }
 }
 
-fn font_body(ctx: &egui::Context, size: f32) -> FontId {
+pub(super) fn font_body(ctx: &egui::Context, size: f32) -> FontId {
     if has_m3e_fonts(ctx) {
         m3e_body(size)
     } else if has_custom_fonts(ctx) {
@@ -4664,6 +5007,424 @@ mod tests {
         assert_eq!(
             shell.resolve_seed(&classic, None, None, &artwork),
             M3eColorPreset::Rose.seed_rgb()
+        );
+    }
+
+    fn sample_track(id: u64, title: &str) -> bong::models::Track {
+        bong::models::Track {
+            id,
+            title: title.to_string(),
+            artist: format!("Artist {id}"),
+            duration_ms: 180_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: format!("https://soundcloud.com/test/track-{id}"),
+            transcodings: Vec::new(),
+        }
+    }
+
+    struct TestShellHarness {
+        _rt: tokio::runtime::Runtime,
+        artwork: ArtworkCache,
+        shell: M3eShellState,
+        classic: ClassicShell,
+        state: AudioState,
+        account: AccountUiState,
+        feed_state: FeedState,
+        liked_ids: HashSet<u64>,
+        home_feed: HomeFeedState,
+        explore_state: ExploreState,
+        search_state: SearchState,
+        wp_backdrop: WallpaperBackdrop,
+        row_drag: Option<crate::ui::row_drag::RowDrag>,
+        volume_wheel: VolumeWheel,
+        seek_wheel: SeekWheel,
+        cache_storage: cache::Storage,
+        data_dir: PathBuf,
+        downloads: DownloadsUiState,
+    }
+
+    impl TestShellHarness {
+        fn new(dest: M3eDestination) -> Self {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio rt");
+            let artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+            let shell = M3eShellState {
+                destination: dest,
+                ..Default::default()
+            };
+            let mut classic = ClassicShell::new(None);
+            classic.appearance.ui_family = UiFamily::M3eExpressive;
+            Self {
+                _rt: rt,
+                artwork,
+                shell,
+                classic,
+                state: sample_audio_state(),
+                account: AccountUiState::default(),
+                feed_state: FeedState::default(),
+                liked_ids: HashSet::new(),
+                home_feed: HomeFeedState::default(),
+                explore_state: ExploreState::default(),
+                search_state: SearchState::default(),
+                wp_backdrop: WallpaperBackdrop::default(),
+                row_drag: None,
+                volume_wheel: VolumeWheel::default(),
+                seek_wheel: SeekWheel::default(),
+                cache_storage: cache::Storage::default(),
+                data_dir: PathBuf::from("."),
+                downloads: DownloadsUiState::default(),
+            }
+        }
+
+        fn step(
+            &mut self,
+            ctx: &egui::Context,
+            screen: Rect,
+            time: f64,
+            events: Vec<egui::Event>,
+            window_maximized: bool,
+        ) -> (egui::FullOutput, ClassicFrameOutput) {
+            let mut frame_out = ClassicFrameOutput::default();
+            let full = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    frame_out = self.shell.render_frame(
+                        ctx,
+                        &mut self.classic,
+                        ClassicFrameInput {
+                            state: &self.state,
+                            audio_level: 0.0,
+                            account: &mut self.account,
+                            feed_state: &self.feed_state,
+                            liked_ids: &self.liked_ids,
+                            liked_tracks: &[],
+                            history: &[],
+                            home_feed: &self.home_feed,
+                            np_related_tracks: &[],
+                            np_artist_tracks: &[],
+                            np_related_loading: false,
+                            explore_state: &self.explore_state,
+                            search_state: &self.search_state,
+                            artist_page: None,
+                            playlist_page: None,
+                            is_searching: false,
+                            status_msg: "",
+                            error_msg: None,
+                            has_dismissable_error: false,
+                            ram: Default::default(),
+                            gpu_adapter_name: "Test GPU",
+                            window_maximized,
+                            window_fullscreen: false,
+                            window_visible: true,
+                            window_minimized: false,
+                            theme_preset: ThemePreset::M3eTonal,
+                            wallpaper_path: None,
+                            wallpaper_backdrop: &mut self.wp_backdrop,
+                            artwork: &mut self.artwork,
+                            row_drag: &mut self.row_drag,
+                            volume_wheel: &mut self.volume_wheel,
+                            seek_wheel: &mut self.seek_wheel,
+                            cache_storage: &mut self.cache_storage,
+                            data_dir: &self.data_dir,
+                            downloads: &mut self.downloads,
+                        },
+                    );
+                },
+            );
+            (full, frame_out)
+        }
+
+        fn click(
+            &mut self,
+            ctx: &egui::Context,
+            screen: Rect,
+            pos: Pos2,
+            time_base: f64,
+        ) -> WindowActions {
+            let mut acc = WindowActions::default();
+            for (idx, pressed) in [true, false].into_iter().enumerate() {
+                let (_, fout) = self.step(
+                    ctx,
+                    screen,
+                    time_base + idx as f64 * 0.016,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    false,
+                );
+                acc.close |= fout.win_actions.close;
+                acc.minimize |= fout.win_actions.minimize;
+                acc.toggle_maximize |= fout.win_actions.toggle_maximize;
+                acc.toggle_fullscreen |= fout.win_actions.toggle_fullscreen;
+            }
+            acc
+        }
+    }
+
+    #[test]
+    fn drawers_do_not_overlap_top_chrome_or_mini_dock_and_are_mutually_exclusive() {
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+
+        // Open M3E Studio -> Queue must stay closed; drawer bounded between TOP_BAR_H & mini-dock.
+        h.shell.toggle_settings();
+        assert!(h.shell.is_settings_open() && !h.shell.is_queue_open());
+        let mut t = 0.0;
+        for _ in 0..80 {
+            t += 0.016;
+            let _ = h.step(&ctx, screen, t, Vec::new(), false);
+        }
+        let settings_rect = h
+            .shell
+            .last_settings_drawer_rect()
+            .expect("settings drawer rect must be recorded");
+        assert!(settings_rect.top() >= TOP_BAR_H - 0.5);
+        assert!(settings_rect.bottom() <= screen.bottom() - MINI_DOCK_H + 0.5);
+
+        // Close & Minimize buttons in Top Bar remain 100% clickable while M3E Studio is open.
+        let close_pos = pos2(screen.right() - 46.0, 38.0);
+        let win_close = h.click(&ctx, screen, close_pos, t + 0.05);
+        assert!(win_close.close, "Close must remain clickable over M3E Studio scrim");
+
+        // Opening Queue Drawer closes M3E Studio (mutual exclusivity) and obeys same bounds.
+        h.shell.toggle_queue_drawer();
+        assert!(h.shell.is_queue_open() && !h.shell.is_settings_open());
+        t += 0.1;
+        for _ in 0..80 {
+            t += 0.016;
+            let _ = h.step(&ctx, screen, t, Vec::new(), false);
+        }
+        let queue_rect = h
+            .shell
+            .last_queue_drawer_rect()
+            .expect("queue drawer rect must be recorded");
+        assert!(queue_rect.top() >= TOP_BAR_H - 0.5);
+        assert!(queue_rect.bottom() <= screen.bottom() - MINI_DOCK_H + 0.5);
+
+        let min_pos = pos2(screen.right() - 46.0 - 68.0, 38.0);
+        let win_min = h.click(&ctx, screen, min_pos, t + 0.05);
+        assert!(win_min.minimize, "Minimize must remain clickable while Queue Drawer is open");
+    }
+
+    #[test]
+    fn right_action_island_does_not_stretch_when_maximized() {
+        let mut h = TestShellHarness::new(M3eDestination::Bento);
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+
+        let s_1280 = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        // Warm up 1 frame so `install_m3e_fonts` takes effect before comparing widths.
+        let _ = h.step(&ctx, s_1280, 0.016, Vec::new(), false);
+        let _ = h.step(&ctx, s_1280, 0.032, Vec::new(), false);
+        let w_1280 = h.shell.last_right_island_rect().width();
+
+        let s_1920 = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let _ = h.step(&ctx, s_1920, 0.048, Vec::new(), true);
+        let w_1920 = h.shell.last_right_island_rect().width();
+
+        assert!(w_1280 > 180.0 && w_1920 < 480.0, "w_1280={w_1280}, w_1920={w_1920}");
+        assert!(
+            (w_1920 - w_1280).abs() < 2.0,
+            "right island stretched on maximize: 1280={w_1280} vs 1920={w_1920}"
+        );
+    }
+
+    #[test]
+    fn mini_dock_renders_seekbar_and_queue_toggle_within_bounds() {
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        h.state.active_track = Some(sample_track(10, "Dock Track"));
+        h.state.position_ms = 45_000;
+        h.state.duration_ms = 180_000;
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+
+        let (full, _) = h.step(&ctx, screen, 0.016, Vec::new(), false);
+        let dock_rect = h
+            .shell
+            .last_mini_dock_rect()
+            .expect("mini-dock must render on Home tab");
+        assert!(dock_rect.height() >= MINI_DOCK_H - 1.0);
+        assert!(dock_rect.bottom() <= screen.bottom() + 0.5);
+
+        let text = collect_rendered_text(&full.shapes);
+        assert!(text.contains("Mở Đĩa Morph"));
+        assert!(text.contains("00:45"));
+        assert!(text.contains("03:00"));
+
+        // Hover center of mini-dock seekbar -> SeekWheel activates and seeks +5s.
+        let seek_hover_pos = pos2(dock_rect.center().x, dock_rect.bottom() - 26.0);
+        let _ = h.step(
+            &ctx,
+            screen,
+            0.032,
+            vec![egui::Event::PointerMoved(seek_hover_pos)],
+            false,
+        );
+        assert!(
+            h.seek_wheel.is_over(),
+            "hovering mini-dock seekbar must arm SeekWheel"
+        );
+        let mut w_events = vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, 1.0),
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let mut w_phases = std::collections::VecDeque::from([egui::TouchPhase::Move]);
+        assert!(h.seek_wheel.take(
+            &mut w_events,
+            &mut w_phases,
+            1.0,
+            Some(seek_hover_pos),
+            45.0,
+            180.0
+        ));
+        assert_eq!(h.seek_wheel.target(), Some(50.0));
+
+        // Click Queue toggle button in mini-dock right zone (just left of Focus + Mở Đĩa Morph).
+        fn find_morph_rect(shape: &Shape) -> Option<Rect> {
+            match shape {
+                Shape::Text(t) if t.galley.job.text == "Mở Đĩa Morph" => Some(Rect::from_min_size(
+                    pos2(t.pos.x - 13.0, t.pos.y - 8.0),
+                    vec2(t.galley.size().x + 26.0, 34.0),
+                )),
+                Shape::Vec(v) => v.iter().find_map(find_morph_rect),
+                _ => None,
+            }
+        }
+        let morph_rect = full
+            .shapes
+            .iter()
+            .find_map(|cs| find_morph_rect(&cs.shape))
+            .expect("Mở Đĩa Morph pill rect");
+        let queue_btn_pos = pos2(morph_rect.left() - 6.0 - 34.0 - 6.0 - 17.0, dock_rect.center().y);
+        assert!(dock_rect.contains(queue_btn_pos));
+        let _ = h.click(&ctx, screen, queue_btn_pos, 0.08);
+        assert!(
+            h.shell.is_queue_open(),
+            "clicking mini-dock Queue toggle must open Global Queue Drawer"
+        );
+    }
+
+    #[test]
+    fn focus_view_toggle_preserves_tab_and_renders_up_next_autoplay_and_chrome() {
+        let mut h = TestShellHarness::new(M3eDestination::Explore);
+        let t1 = sample_track(1, "Focus Song");
+        let t2 = sample_track(2, "Next Song");
+        h.state.active_track = Some(t1.clone());
+        h.state.queue = vec![t1, t2].into();
+        h.state.queue_index = Some(0);
+
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+
+        h.shell.toggle_focus();
+        assert!(h.shell.is_focus_open());
+        let (full, _) = h.step(&ctx, screen, 0.016, Vec::new(), false);
+        let text = collect_rendered_text(&full.shapes);
+        assert!(text.contains("Focus Song"));
+        assert!(text.contains("Next Song"));
+        assert!(text.contains("Tự động phát bài tương tự"));
+
+        // Window chrome remains clickable in Focus View.
+        let win_close = h.click(&ctx, screen, pos2(screen.right() - 46.0, 38.0), 0.05);
+        assert!(win_close.close, "Focus View Close chrome must remain clickable");
+
+        // Esc closes Focus View and preserves active tab without resetting maximize.
+        let (_, esc_out) = h.step(
+            &ctx,
+            screen,
+            0.12,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            true,
+        );
+        assert!(!h.shell.is_focus_open());
+        assert_eq!(h.shell.destination(), M3eDestination::Explore);
+        assert!(!esc_out.win_actions.toggle_maximize);
+    }
+
+    #[test]
+    fn home_shelves_render_single_row_horizontal_carousels() {
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        h.home_feed.quick_picks = (0..12)
+            .map(|i| sample_track(100 + i, &format!("QuickTrack {i}")))
+            .collect();
+        h.home_feed.mixed_selections = vec![bong::models::MixedSelection {
+            id: "mix_0".to_string(),
+            title: "Mixed Vibes".to_string(),
+            description: None,
+            playlists: (0..12)
+                .map(|i| PlaylistSummary {
+                    id: 200 + i,
+                    system_urn: None,
+                    title: format!("Mix {i}"),
+                    creator: "DJ".to_string(),
+                    artwork_url: None,
+                    permalink_url: String::new(),
+                    track_count: 10,
+                    is_album: false,
+                })
+                .collect(),
+        }];
+
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+
+        let _ = h.step(&ctx, screen, 0.016, Vec::new(), false);
+        let (full, _) = h.step(&ctx, screen, 2.0, Vec::new(), false);
+
+        assert!(
+            crate::ui::classic::shelf::shelf_is_overflowing(&ctx, "m3e_home_quick_picks"),
+            "Quick Picks shelf must overflow horizontally in single-row SmoothShelf"
+        );
+
+        let mut title_ys = Vec::new();
+        fn collect_title_ys(shape: &Shape, ys: &mut Vec<f32>) {
+            match shape {
+                Shape::Text(t) if t.galley.job.text.starts_with("QuickTrack ") => {
+                    ys.push(t.pos.y);
+                }
+                Shape::Vec(v) => {
+                    for s in v {
+                        collect_title_ys(s, ys);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &full.shapes {
+            collect_title_ys(&cs.shape, &mut title_ys);
+        }
+        assert!(title_ys.len() >= 4, "expected visible horizontal cards, got {}", title_ys.len());
+        let min_y = title_ys.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_y = title_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (max_y - min_y).abs() < 2.0,
+            "Home Quick Picks wrapped to multiple rows: min_y={min_y}, max_y={max_y}"
         );
     }
 }
