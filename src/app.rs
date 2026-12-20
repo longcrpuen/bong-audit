@@ -99,6 +99,7 @@ pub enum ShortcutAction {
     VolumeDown,
     FocusSearch,
     ToggleMiniPlayer,
+    ToggleFullscreen,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -384,6 +385,7 @@ pub struct BongApp {
     window_visible: bool,
     window_minimized: bool,
     window_fullscreen: bool,
+    pending_toggle_fullscreen: bool,
     theme_preset: ThemePreset,
     wallpaper_path: Option<String>,
     wallpaper_backdrop: WallpaperBackdrop,
@@ -611,6 +613,7 @@ impl BongApp {
             window_visible: true,
             window_minimized: false,
             window_fullscreen: false,
+            pending_toggle_fullscreen: false,
             theme_preset,
             wallpaper_path,
             wallpaper_backdrop: WallpaperBackdrop::default(),
@@ -4903,16 +4906,24 @@ impl BongApp {
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, state: &AudioState) {
+        let is_m3e_fs_exit = self.is_m3e_active()
+            && self.window_fullscreen
+            && !self.m3e_shell.is_settings_open();
         if !ctx.wants_keyboard_input()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            let classic = self.shell.classic_mut();
-            if classic.queue_drawer_open && !classic.now_playing_open {
-                classic.queue_drawer_open = false;
+            if is_m3e_fs_exit {
+                self.pending_toggle_fullscreen = true;
                 ctx.request_repaint();
-            } else if classic.now_playing_open {
-                classic.now_playing_open = false;
-                ctx.request_repaint();
+            } else {
+                let classic = self.shell.classic_mut();
+                if classic.queue_drawer_open && !classic.now_playing_open {
+                    classic.queue_drawer_open = false;
+                    ctx.request_repaint();
+                } else if classic.now_playing_open {
+                    classic.now_playing_open = false;
+                    ctx.request_repaint();
+                }
             }
         }
 
@@ -4926,6 +4937,10 @@ impl BongApp {
                 }
                 ShortcutAction::ToggleMiniPlayer => {
                     self.pending_toggle_mini_player = true;
+                }
+                ShortcutAction::ToggleFullscreen => {
+                    self.pending_toggle_fullscreen = true;
+                    ctx.request_repaint();
                 }
                 ShortcutAction::TogglePause => {
                     self.was_playing_last_frame = false;
@@ -5417,6 +5432,7 @@ impl BongApp {
 
         let mut win_actions = frame_out.win_actions;
         win_actions.toggle_mini_player |= std::mem::take(&mut self.pending_toggle_mini_player);
+        win_actions.toggle_fullscreen |= std::mem::take(&mut self.pending_toggle_fullscreen);
         (win_actions, next_repaint)
     }
 
@@ -5973,6 +5989,9 @@ pub fn consume_shortcut_actions_with_repeat(ctx: &egui::Context) -> Vec<(Shortcu
             )
         });
 
+        if i.consume_key(egui::Modifiers::NONE, egui::Key::F11) {
+            actions.push((ShortcutAction::ToggleFullscreen, false));
+        }
         if i.consume_key(egui::Modifiers::CTRL, egui::Key::K) {
             actions.push((ShortcutAction::FocusSearch, false));
         }

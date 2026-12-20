@@ -735,21 +735,21 @@ fn build_collage_tokens(
 
     if is_dark {
         (
-            oklch_to_color(0.34, 0.085, (spec.primary_h + 18.0).rem_euclid(360.0)),
-            oklch_to_color(0.27, 0.115, spec.secondary_h),
-            oklch_to_color(0.24, 0.095, surf_h),
-            oklch_to_color(0.56, 0.110, spec.primary_h),
-            oklch_to_color(0.38, 0.095, spec.tertiary_h),
-            oklch_to_color(0.54, 0.115, spec.tertiary_h),
+            oklch_to_color(0.30, 0.082, (spec.primary_h + 18.0).rem_euclid(360.0)),
+            oklch_to_color(0.25, 0.105, spec.secondary_h),
+            oklch_to_color(0.22, 0.088, surf_h),
+            oklch_to_color(0.60, 0.115, spec.primary_h),
+            oklch_to_color(0.34, 0.092, spec.tertiary_h),
+            oklch_to_color(0.46, 0.108, spec.tertiary_h),
         )
     } else {
         (
-            oklch_to_color(0.87, 0.068, (spec.primary_h + 14.0).rem_euclid(360.0)),
-            oklch_to_color(0.83, 0.085, spec.secondary_h),
-            oklch_to_color(0.89, 0.058, surf_h),
-            oklch_to_color(0.64, 0.115, spec.primary_h),
-            oklch_to_color(0.88, 0.085, spec.tertiary_h),
-            oklch_to_color(0.81, 0.125, spec.tertiary_h),
+            oklch_to_color(0.86, 0.068, (spec.primary_h + 14.0).rem_euclid(360.0)),
+            oklch_to_color(0.82, 0.082, spec.secondary_h),
+            oklch_to_color(0.88, 0.056, surf_h),
+            oklch_to_color(0.58, 0.118, spec.primary_h),
+            oklch_to_color(0.87, 0.082, spec.tertiary_h),
+            oklch_to_color(0.80, 0.115, spec.tertiary_h),
         )
     }
 }
@@ -1299,6 +1299,34 @@ mod tests {
                     pc <= cap,
                     "Expressive primary chroma {pc:.4} exceeded {cap} for seed={seed:?} dark={is_dark}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn all_presets_produce_distinct_backdrop_tokens_from_bg_base() {
+        for preset in M3eColorPreset::ALL {
+            for is_dark in [true, false] {
+                let p = palette_for_preset(
+                    preset,
+                    M3eColorScheme::Expressive,
+                    M3eContrast::Standard,
+                    is_dark,
+                );
+                for tok in [
+                    p.bg_pastel,
+                    p.bg_lobe,
+                    p.bg_scallop,
+                    p.bg_dash,
+                    p.bg_doodle,
+                    p.bg_doodle_2,
+                ] {
+                    assert_eq!(tok.a(), 255);
+                    assert_ne!(
+                        tok, p.bg_base,
+                        "backdrop token must separate cleanly from bg_base for {preset:?} dark={is_dark}"
+                    );
+                }
             }
         }
     }

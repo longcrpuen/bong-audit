@@ -11,8 +11,9 @@
 use std::path::{Path, PathBuf};
 
 use bong::config::{
-    AppLanguage, M3E_SCRIM_DEFAULT, M3E_SCRIM_MAX, M3E_SCRIM_MIN, M3eColorPreset, M3eColorScheme,
-    M3eContrast, M3eMotionPreset, M3eSeedSource, UiFamily, format_hex_rgb, parse_hex_rgb,
+    AppLanguage, M3E_SCRIM_DEFAULT, M3E_SCRIM_MAX, M3E_SCRIM_MIN, M3eBackdropDashMode,
+    M3eBackdropPreset, M3eColorPreset, M3eColorScheme, M3eContrast, M3eFontPairing,
+    M3eMotionPreset, M3eSeedSource, UiFamily, format_hex_rgb, parse_hex_rgb,
 };
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id, Layout, Margin, Order,
@@ -25,9 +26,11 @@ use crate::ui::classic::widgets::show_vertical_scroll;
 use crate::ui::color::{unorm_black, unorm_tint};
 use crate::ui::fonts;
 use crate::ui::i18n::{
-    M3eTextKey, m3e_color_preset_label, m3e_contrast_label, m3e_motion_preset_label,
-    m3e_scheme_label, m3e_seed_source_label, m3e_text, m3e_ui_family_label, tr,
+    M3eTextKey, m3e_backdrop_dash_mode_label, m3e_backdrop_preset_label, m3e_color_preset_label,
+    m3e_contrast_label, m3e_font_pairing_label, m3e_motion_preset_label, m3e_scheme_label,
+    m3e_seed_source_label, m3e_text, m3e_ui_family_label, tr,
 };
+use crate::ui::m3e::bento;
 use crate::ui::m3e::color::{M3ePalette, generate_palette, palette_for_preset};
 use crate::ui::m3e::controls::{
     self, ExpressiveSwitchState, SegmentedControlState, m3e_corner_radius_chips,
@@ -59,6 +62,7 @@ pub struct M3eSettingsDrawerState {
     contrast_seg: SegmentedControlState,
     seed_source_seg: SegmentedControlState,
     motion_seg: SegmentedControlState,
+    dash_mode_seg: SegmentedControlState,
 }
 
 impl Default for M3eSettingsDrawerState {
@@ -80,6 +84,7 @@ impl Default for M3eSettingsDrawerState {
             contrast_seg: SegmentedControlState::default(),
             seed_source_seg: SegmentedControlState::default(),
             motion_seg: SegmentedControlState::default(),
+            dash_mode_seg: SegmentedControlState::default(),
         }
     }
 }
@@ -323,6 +328,14 @@ pub fn render_m3e_settings_drawer(
                                     &input,
                                     &mut out,
                                 );
+                                render_group_backdrop_composition(
+                                    ui,
+                                    appearance,
+                                    drawer_state,
+                                    &input,
+                                    &mut out,
+                                );
+                                render_group_font_pairing(ui, appearance, &input, &mut out);
                                 render_group_canvas_widgets(
                                     ui,
                                     appearance,
@@ -577,6 +590,132 @@ fn render_group_expressive_palette(
     });
 }
 
+fn render_group_backdrop_composition(
+    ui: &mut Ui,
+    appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
+    input: &M3eSettingsInput<'_>,
+    out: &mut M3eSettingsOutput,
+) {
+    let p = input.palette;
+    let lang = input.lang;
+    let motion = appearance.m3e.motion_preset;
+
+    inspector_group(ui, p, |ui| {
+        group_title(ui, p, m3e_text(lang, M3eTextKey::BackdropComposition));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for preset in M3eBackdropPreset::ALL {
+                let active = appearance.m3e.backdrop_preset == preset;
+                let (bg, fg) = if active {
+                    (p.primary, p.on_primary)
+                } else {
+                    (p.surface_container_high, p.on_surface)
+                };
+                if tonal_pill_button(
+                    ui,
+                    m3e_backdrop_preset_label(lang, preset),
+                    true,
+                    bg,
+                    fg,
+                    vec2(80.0, 30.0),
+                ) && !active
+                {
+                    appearance.m3e.backdrop_preset = preset;
+                    out.config_changed = true;
+                }
+            }
+        });
+
+        if appearance.m3e.backdrop_preset != M3eBackdropPreset::Clean {
+            ui.label(
+                RichText::new(m3e_text(lang, M3eTextKey::DashedStrokeMode))
+                    .font(font_medium(ui.ctx(), 12.0))
+                    .color(p.on_surface_variant),
+            );
+            let dash_opts = [
+                (
+                    M3eBackdropDashMode::OuterHalo,
+                    m3e_backdrop_dash_mode_label(lang, M3eBackdropDashMode::OuterHalo),
+                ),
+                (
+                    M3eBackdropDashMode::ExactContour,
+                    m3e_backdrop_dash_mode_label(lang, M3eBackdropDashMode::ExactContour),
+                ),
+            ];
+            let (d_pick, d_rep) = m3e_segmented_control(
+                ui,
+                &dash_opts,
+                appearance.m3e.backdrop_dash_mode,
+                p,
+                motion,
+                &mut drawer_state.dash_mode_seg,
+            );
+            out.needs_repaint |= d_rep;
+            if let Some(chosen) = d_pick {
+                if appearance.m3e.backdrop_dash_mode != chosen {
+                    appearance.m3e.backdrop_dash_mode = chosen;
+                    out.config_changed = true;
+                }
+            }
+
+            if tonal_pill_button(
+                ui,
+                m3e_text(lang, M3eTextKey::ShuffleSeed),
+                true,
+                p.secondary_container,
+                p.on_secondary_container,
+                vec2(ui.available_width().max(120.0), 32.0),
+            ) {
+                appearance.m3e.backdrop_seed = appearance.m3e.backdrop_seed.wrapping_add(1);
+                out.config_changed = true;
+            }
+        }
+    });
+}
+
+fn render_group_font_pairing(
+    ui: &mut Ui,
+    appearance: &mut AppearanceConfig,
+    input: &M3eSettingsInput<'_>,
+    out: &mut M3eSettingsOutput,
+) {
+    let p = input.palette;
+    let lang = input.lang;
+    inspector_group(ui, p, |ui| {
+        group_title(ui, p, m3e_text(lang, M3eTextKey::FontPairing));
+        let gap = 6.0;
+        let chip_w = ((ui.available_width() - gap) * 0.5).max(80.0);
+        for row in 0..2 {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for col in 0..2 {
+                    if let Some(&pairing) = M3eFontPairing::ALL.get(row * 2 + col) {
+                        let active = appearance.m3e.font_pairing == pairing;
+                        let (bg, fg) = if active {
+                            (p.primary, p.on_primary)
+                        } else {
+                            (p.surface_container_high, p.on_surface)
+                        };
+                        if tonal_pill_button(
+                            ui,
+                            m3e_font_pairing_label(lang, pairing),
+                            true,
+                            bg,
+                            fg,
+                            vec2(chip_w, 32.0),
+                        ) && !active
+                        {
+                            appearance.m3e.font_pairing = pairing;
+                            out.config_changed = true;
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
 fn render_group_canvas_widgets(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
@@ -601,6 +740,7 @@ fn render_group_canvas_widgets(
             &mut out.needs_repaint,
         ) {
             appearance.m3e.show_recent_widget = !appearance.m3e.show_recent_widget;
+            bento::ensure_valid_widgets(&mut appearance.m3e);
             out.config_changed = true;
         }
 
@@ -614,6 +754,7 @@ fn render_group_canvas_widgets(
             &mut out.needs_repaint,
         ) {
             appearance.m3e.show_queue_widget = !appearance.m3e.show_queue_widget;
+            bento::ensure_valid_widgets(&mut appearance.m3e);
             out.config_changed = true;
         }
 
@@ -627,6 +768,18 @@ fn render_group_canvas_widgets(
             &mut out.needs_repaint,
         ) {
             out.toggle_edit_mode = true;
+        }
+
+        if tonal_pill_button(
+            ui,
+            m3e_text(lang, M3eTextKey::ResetLayout),
+            true,
+            p.surface_container_high,
+            p.on_surface,
+            vec2(ui.available_width().max(120.0), 32.0),
+        ) {
+            bento::reset_layout_to_preset(&mut appearance.m3e, "center_stage");
+            out.config_changed = true;
         }
     });
 }
@@ -1410,11 +1563,22 @@ mod tests {
             let rendered = collect_rendered_text(&frame.shapes);
 
             assert!(rendered.contains(m3e_text(lang, M3eTextKey::ExpressivePalette)));
+            assert!(rendered.contains(m3e_text(lang, M3eTextKey::BackdropComposition)));
+            assert!(rendered.contains(m3e_text(lang, M3eTextKey::DashedStrokeMode)));
+            assert!(rendered.contains(m3e_text(lang, M3eTextKey::ShuffleSeed)));
+            assert!(rendered.contains(m3e_text(lang, M3eTextKey::FontPairing)));
             assert!(rendered.contains(m3e_text(lang, M3eTextKey::CanvasWidgets)));
+            assert!(rendered.contains(m3e_text(lang, M3eTextKey::ResetLayout)));
             assert!(rendered.contains(m3e_text(lang, M3eTextKey::CardCornerRadius)));
             assert!(rendered.contains("18px"));
             assert!(rendered.contains("28px"));
             assert!(rendered.contains("36px"));
+            for bp in M3eBackdropPreset::ALL {
+                assert!(rendered.contains(m3e_backdrop_preset_label(lang, bp)));
+            }
+            for fp in M3eFontPairing::ALL {
+                assert!(rendered.contains(m3e_font_pairing_label(lang, fp)));
+            }
             for preset in M3eColorPreset::ALL {
                 let label = m3e_color_preset_label(lang, preset);
                 assert!(rendered.contains(label), "missing preset {label:?}");

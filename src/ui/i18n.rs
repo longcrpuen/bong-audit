@@ -1,8 +1,9 @@
 //! Lightweight app-wide Vietnamese (default) / English localization helpers.
 
 pub use bong::config::{
-    AppLanguage, CloseAction, M3eColorPreset, M3eColorScheme, M3eContrast, M3eMotionPreset,
-    M3eSeedSource, UiFamily, localize_soundcloud_shelf_title,
+    AppLanguage, CloseAction, M3eBackdropDashMode, M3eBackdropPreset, M3eColorPreset,
+    M3eColorScheme, M3eContrast, M3eFontPairing, M3eMotionPreset, M3eSeedSource, UiFamily,
+    localize_soundcloud_shelf_title,
 };
 
 use bong::models::{ChartKind, ExploreGenre};
@@ -176,6 +177,35 @@ pub fn m3e_ui_family_label(_lang: AppLanguage, family: UiFamily) -> &'static str
     family.display_name()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_backdrop_preset_label(_lang: AppLanguage, preset: M3eBackdropPreset) -> &'static str {
+    match preset {
+        M3eBackdropPreset::Editorial => "Editorial",
+        M3eBackdropPreset::Tension => "Tension",
+        M3eBackdropPreset::Gallery => "Gallery",
+        M3eBackdropPreset::Minimal => "Minimal",
+        M3eBackdropPreset::Clean => "Clean",
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_backdrop_dash_mode_label(lang: AppLanguage, mode: M3eBackdropDashMode) -> &'static str {
+    match mode {
+        M3eBackdropDashMode::OuterHalo => tr(lang, "Vòng ngoài 1.07×", "Outer Halo 1.07×"),
+        M3eBackdropDashMode::ExactContour => tr(lang, "Viền sát 1.0×", "Exact Contour 1.0×"),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_font_pairing_label(_lang: AppLanguage, pairing: M3eFontPairing) -> &'static str {
+    match pairing {
+        M3eFontPairing::Rounded => "Rounded",
+        M3eFontPairing::Geometric => "Geometric",
+        M3eFontPairing::Editorial => "Editorial",
+        M3eFontPairing::Mono => "Mono",
+    }
+}
+
 /// Localization keys for M3E wallpaper, color, motion, and Bento layout controls.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,11 +275,18 @@ pub enum M3eTextKey {
     WidgetMorphDisc,
     WidgetPlayer,
     TopResult,
+    BackdropComposition,
+    DashedStrokeMode,
+    ShuffleSeed,
+    FontPairing,
+    GlobalSearchHint,
+    ExitFullscreen,
+    Fullscreen,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl M3eTextKey {
-    pub const ALL: [Self; 65] = [
+    pub const ALL: [Self; 72] = [
         Self::UiFamily,
         Self::DarkMode,
         Self::LightMode,
@@ -315,6 +352,13 @@ impl M3eTextKey {
         Self::WidgetMorphDisc,
         Self::WidgetPlayer,
         Self::TopResult,
+        Self::BackdropComposition,
+        Self::DashedStrokeMode,
+        Self::ShuffleSeed,
+        Self::FontPairing,
+        Self::GlobalSearchHint,
+        Self::ExitFullscreen,
+        Self::Fullscreen,
     ];
 }
 
@@ -404,6 +448,13 @@ pub fn m3e_text(lang: AppLanguage, key: M3eTextKey) -> &'static str {
         M3eTextKey::WidgetMorphDisc => tr(lang, "Đĩa Morph", "Morph Disc"),
         M3eTextKey::WidgetPlayer => tr(lang, "Trình phát", "Player"),
         M3eTextKey::TopResult => tr(lang, "Kết quả hàng đầu", "Top Result"),
+        M3eTextKey::BackdropComposition => tr(lang, "Bố cục nền M3E", "Backdrop Composition"),
+        M3eTextKey::DashedStrokeMode => tr(lang, "Kiểu nét đứt", "Dashed Stroke"),
+        M3eTextKey::ShuffleSeed => tr(lang, "Đổi bố cục", "Shuffle Seed"),
+        M3eTextKey::FontPairing => tr(lang, "Phối chữ", "Font Pairing"),
+        M3eTextKey::GlobalSearchHint => tr(lang, "Tìm nhanh...", "Search..."),
+        M3eTextKey::ExitFullscreen => tr(lang, "Thoát toàn màn hình (Esc)", "Exit Fullscreen (Esc)"),
+        M3eTextKey::Fullscreen => tr(lang, "Toàn màn hình", "Fullscreen"),
     }
 }
 
@@ -632,6 +683,21 @@ mod tests {
                 let s = m3e_motion_preset_label(lang, motion);
                 assert!(!s.trim().is_empty(), "{lang:?} {motion:?} empty");
                 assert!(!contains_emoji(s), "{lang:?} {motion:?} contains emoji: {s:?}");
+            }
+            for preset in M3eBackdropPreset::ALL {
+                let s = m3e_backdrop_preset_label(lang, preset);
+                assert!(!s.trim().is_empty(), "{lang:?} {preset:?} empty");
+                assert!(!contains_emoji(s), "{lang:?} {preset:?} contains emoji: {s:?}");
+            }
+            for mode in M3eBackdropDashMode::ALL {
+                let s = m3e_backdrop_dash_mode_label(lang, mode);
+                assert!(!s.trim().is_empty(), "{lang:?} {mode:?} empty");
+                assert!(!contains_emoji(s), "{lang:?} {mode:?} contains emoji: {s:?}");
+            }
+            for pairing in M3eFontPairing::ALL {
+                let s = m3e_font_pairing_label(lang, pairing);
+                assert!(!s.trim().is_empty(), "{lang:?} {pairing:?} empty");
+                assert!(!contains_emoji(s), "{lang:?} {pairing:?} contains emoji: {s:?}");
             }
             for key in M3eTextKey::ALL {
                 let s = m3e_text(lang, key);

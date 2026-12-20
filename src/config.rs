@@ -174,6 +174,7 @@ pub const M3E_SCRIM_MIN: f32 = 0.20;
 pub const M3E_SCRIM_MAX: f32 = 0.85;
 pub const M3E_SCRIM_DEFAULT: f32 = 0.55;
 pub const M3E_GRID_COLS: u8 = 12;
+pub const M3E_GRID_ROWS: u8 = 8;
 pub const M3E_GRID_MAX_H: u8 = 12;
 pub const DEFAULT_M3E_ALBUM_SHAPE: &str = "cookie_9";
 pub const DEFAULT_M3E_BENTO_PRESET: &str = "center_stage";
@@ -322,8 +323,58 @@ impl M3eMotionPreset {
     pub const ALL: [Self; 3] = [Self::Expressive, Self::Standard, Self::Fluid];
 }
 
-/// Grid placement of a single widget in the 12-column M3E Bento layout.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Curated Zero-Overlap M3E backdrop composition preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum M3eBackdropPreset {
+    #[default]
+    Editorial,
+    Tension,
+    Gallery,
+    Minimal,
+    Clean,
+}
+
+impl M3eBackdropPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Editorial,
+        Self::Tension,
+        Self::Gallery,
+        Self::Minimal,
+        Self::Clean,
+    ];
+}
+
+/// Dashed contour scaling mode for backdrop silhouettes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum M3eBackdropDashMode {
+    #[default]
+    OuterHalo,
+    ExactContour,
+}
+
+impl M3eBackdropDashMode {
+    pub const ALL: [Self; 2] = [Self::OuterHalo, Self::ExactContour];
+}
+
+/// Curated Vietnamese-safe M3E font pairing presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum M3eFontPairing {
+    #[default]
+    Rounded,
+    Geometric,
+    Editorial,
+    Mono,
+}
+
+impl M3eFontPairing {
+    pub const ALL: [Self; 4] = [Self::Rounded, Self::Geometric, Self::Editorial, Self::Mono];
+}
+
+/// Grid placement of a single widget in the 12x8 M3E Bento layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct M3eWidgetPlacement {
     pub id: String,
@@ -331,6 +382,21 @@ pub struct M3eWidgetPlacement {
     pub row: u8,
     pub w: u8,
     pub h: u8,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+}
+
+impl Default for M3eWidgetPlacement {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            col: 0,
+            row: 0,
+            w: 1,
+            h: 1,
+            visible: true,
+        }
+    }
 }
 
 const fn default_m3e_card_radius() -> f32 {
@@ -369,6 +435,14 @@ pub struct M3eConfig {
     pub swap_columns: bool,
     #[serde(default)]
     pub right_column_reversed: bool,
+    #[serde(default)]
+    pub backdrop_preset: M3eBackdropPreset,
+    #[serde(default)]
+    pub backdrop_dash_mode: M3eBackdropDashMode,
+    #[serde(default)]
+    pub backdrop_seed: u64,
+    #[serde(default)]
+    pub font_pairing: M3eFontPairing,
 }
 
 impl Default for M3eConfig {
@@ -392,6 +466,10 @@ impl Default for M3eConfig {
             show_queue_widget: true,
             swap_columns: false,
             right_column_reversed: false,
+            backdrop_preset: M3eBackdropPreset::Editorial,
+            backdrop_dash_mode: M3eBackdropDashMode::OuterHalo,
+            backdrop_seed: 0,
+            font_pairing: M3eFontPairing::Rounded,
         }
     }
 }
@@ -611,6 +689,22 @@ mod tests {
         assert!(cfg.show_queue_widget);
         assert!(!cfg.swap_columns);
         assert!(!cfg.right_column_reversed);
+        assert_eq!(cfg.backdrop_preset, M3eBackdropPreset::Editorial);
+        assert_eq!(cfg.backdrop_dash_mode, M3eBackdropDashMode::OuterHalo);
+        assert_eq!(cfg.backdrop_seed, 0);
+        assert_eq!(cfg.font_pairing, M3eFontPairing::Rounded);
+
+        let wave1e_json = r#"{
+            "color_scheme": "vibrant",
+            "bento_widgets": [{"id": "hero_art", "col": 0, "row": 0, "w": 6, "h": 4}]
+        }"#;
+        let parsed_1e: M3eConfig = serde_json::from_str(wave1e_json).expect("wave1e json");
+        assert_eq!(parsed_1e.color_scheme, M3eColorScheme::Vibrant);
+        assert_eq!(parsed_1e.backdrop_preset, M3eBackdropPreset::Editorial);
+        assert_eq!(parsed_1e.backdrop_dash_mode, M3eBackdropDashMode::OuterHalo);
+        assert_eq!(parsed_1e.backdrop_seed, 0);
+        assert_eq!(parsed_1e.font_pairing, M3eFontPairing::Rounded);
+        assert!(parsed_1e.bento_widgets[0].visible);
     }
 
     #[test]
@@ -628,6 +722,7 @@ mod tests {
                     row: 1,
                     w: 0,
                     h: 50,
+                    visible: true,
                 },
                 M3eWidgetPlacement {
                     id: "queue".to_string(),
@@ -635,6 +730,7 @@ mod tests {
                     row: 2,
                     w: 9,
                     h: 0,
+                    visible: true,
                 },
             ],
             ..M3eConfig::default()
@@ -702,12 +798,17 @@ mod tests {
                 row: 0,
                 w: 6,
                 h: 4,
+                visible: false,
             }],
             card_radius_px: 36.0,
             show_recent_widget: false,
             show_queue_widget: true,
             swap_columns: true,
             right_column_reversed: true,
+            backdrop_preset: M3eBackdropPreset::Tension,
+            backdrop_dash_mode: M3eBackdropDashMode::ExactContour,
+            backdrop_seed: 42,
+            font_pairing: M3eFontPairing::Editorial,
         };
         let json = serde_json::to_string(&cfg).expect("serialize m3e");
         assert!(json.contains("\"fruit-salad\""));

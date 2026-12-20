@@ -1785,6 +1785,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                         Some(winit::window::Fullscreen::Borderless(None))
                     };
                     rt.window.set_fullscreen(next_fs);
+                    rt.window.request_redraw();
                 }
                 if win_actions.toggle_maximize && !self.mini_player {
                     rt.window.set_maximized(!is_maximized);

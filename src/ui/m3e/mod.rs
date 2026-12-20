@@ -13,16 +13,19 @@ pub mod shell;
 pub mod wallpaper;
 
 pub use bento::{
-    ALL_WIDGET_IDS, BENTO_COLS, BENTO_GUTTER, BentoRenderInput, BentoRenderOutput, BentoState,
-    WIDGET_HERO_ART, WIDGET_PLAYER_CONTROLS, WIDGET_QUICK_PICKS, WIDGET_UP_NEXT, WidgetBounds,
-    add_widget_from_catalog, clamp_placement, ensure_valid_widgets, move_widget_clamped,
-    preset_widgets, remove_widget, render_bento_canvas, reset_layout_to_preset,
-    resize_widget_clamped, widget_bounds,
+    ALL_WIDGET_IDS, BENTO_COLS, BENTO_GUTTER, BENTO_ROWS, BentoRenderInput, BentoRenderOutput,
+    BentoState, HERO_ART_ROTATION_DEG, WIDGET_HERO_ART, WIDGET_PLAYER_CONTROLS,
+    WIDGET_QUICK_PICKS, WIDGET_UP_NEXT, WidgetBounds, add_widget_from_catalog, clamp_placement,
+    compute_disc_diameter, ensure_valid_widgets, grid_cell_rect, is_compact_player,
+    move_widget_clamped, overlaps_other, preset_widgets, remove_widget, render_bento_canvas,
+    reset_layout_to_preset, resize_widget_clamped, try_move_widget, try_resize_widget,
+    widget_bounds,
 };
 pub use bong::config::{
     DEFAULT_M3E_SEED, DEFAULT_M3E_SEED_HEX, M3E_CARD_RADIUS_DEFAULT, M3E_CARD_RADIUS_MAX,
-    M3E_CARD_RADIUS_MIN, M3eColorPreset, M3eColorScheme, M3eConfig, M3eContrast,
-    M3eMotionPreset, M3eSeedSource, M3eWidgetPlacement, UiFamily, format_hex_rgb, parse_hex_rgb,
+    M3E_CARD_RADIUS_MIN, M3eBackdropDashMode, M3eBackdropPreset, M3eColorPreset, M3eColorScheme,
+    M3eConfig, M3eContrast, M3eFontPairing, M3eMotionPreset, M3eSeedSource, M3eWidgetPlacement,
+    UiFamily, format_hex_rgb, parse_hex_rgb,
 };
 pub use color::{
     M3ePalette, contrast_floor, contrast_ratio, extract_dominant_seed, generate_palette,
@@ -47,12 +50,17 @@ pub use settings::{
     pick_wallpaper_file_native, render_m3e_settings_drawer,
 };
 pub use shapes::{
+    BACKDROP_MIN_GAP_PX, BackdropShapeInstance, DASH_EXACT_CONTOUR_SCALE, DASH_OUTER_HALO_SCALE,
     HoverMorphTileState, M3eShapeKind, PLAYING_DISC_MORPH_SHAPES, SHAPE_POINTS, ShapePolygon,
-    morph_shapes, paint_dashed_polygon_stroke, paint_dashed_rect_stroke, paint_hover_morph_tile,
+    dashed_contour_vertices, generate_backdrop_composition, morph_shapes, paint_dashed_polygon_stroke,
+    paint_dashed_rect_stroke, paint_hover_morph_tile, paint_m3e_backdrop,
     paint_m3e_collage_backdrop, paint_morphed_artwork, paint_shape_shadow,
     paint_static_organic_blobs, polygon_centroid, rotate_polygon,
 };
-pub use shell::{M3eDestination, M3eShellState, PaletteCacheKey, PaletteMemoCache};
+pub use shell::{
+    M3eDestination, M3eShellState, PaletteCacheKey, PaletteMemoCache, compute_responsive_grid,
+    split_two_column_row,
+};
 pub use wallpaper::{
     DEFAULT_MAX_WALLPAPER_DIM, LoadedWallpaper, MAX_WALLPAPER_BYTES, MAX_WALLPAPER_DIM,
     MIN_WALLPAPER_DIM, WallpaperError, WallpaperState, load_wallpaper,

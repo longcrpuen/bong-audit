@@ -9,7 +9,7 @@
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::OnceLock;
 
-use bong::config::M3eMotionPreset;
+use bong::config::{M3eBackdropDashMode, M3eBackdropPreset, M3eMotionPreset};
 use egui::epaint::{Vertex, WHITE_UV};
 use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureId, Vec2, pos2, vec2};
 
@@ -19,12 +19,15 @@ use crate::ui::m3e::motion::{Spring1D, SpringSpec};
 
 /// Fixed vertex count for every resampled M3E polygon.
 pub const SHAPE_POINTS: usize = 160;
+pub const BACKDROP_MIN_GAP_PX: f32 = 28.0;
+pub const DASH_OUTER_HALO_SCALE: f32 = 1.075;
+pub const DASH_EXACT_CONTOUR_SCALE: f32 = 1.0;
 
 const DENSE_SAMPLES: usize = 1024;
-const SHAPE_COUNT: usize = 16;
+const SHAPE_COUNT: usize = 22;
 const FEATHER_PX: f32 = 1.25;
 
-/// Curated set of 16 smooth Android 16 Material 3 Expressive shapes.
+/// Curated set of 22 smooth Android 16 Material 3 Expressive shapes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(usize)]
 pub enum M3eShapeKind {
@@ -45,10 +48,16 @@ pub enum M3eShapeKind {
     Oval = 13,
     Arch = 14,
     Flower = 15,
+    ClamShell = 16,
+    Slanted = 17,
+    Gem = 18,
+    Diamond = 19,
+    Puffy = 20,
+    VerySunny = 21,
 }
 
 impl M3eShapeKind {
-    /// All 16 supported M3E shapes in discriminant order.
+    /// All 22 supported M3E shapes in discriminant order.
     pub const ALL: &'static [Self] = &[
         Self::Circle,
         Self::Squircle,
@@ -66,6 +75,12 @@ impl M3eShapeKind {
         Self::Oval,
         Self::Arch,
         Self::Flower,
+        Self::ClamShell,
+        Self::Slanted,
+        Self::Gem,
+        Self::Diamond,
+        Self::Puffy,
+        Self::VerySunny,
     ];
 
     /// Curated album art shape subset shown in Settings.
@@ -100,6 +115,12 @@ impl M3eShapeKind {
             Self::Oval => "OVAL",
             Self::Arch => "ARCH",
             Self::Flower => "FLOWER",
+            Self::ClamShell => "CLAM SHELL",
+            Self::Slanted => "SLANTED",
+            Self::Gem => "GEM",
+            Self::Diamond => "DIAMOND",
+            Self::Puffy => "PUFFY",
+            Self::VerySunny => "VERY SUNNY",
         }
     }
 
@@ -123,6 +144,12 @@ impl M3eShapeKind {
             Self::Oval => "oval",
             Self::Arch => "arch",
             Self::Flower => "flower",
+            Self::ClamShell => "clam_shell",
+            Self::Slanted => "slanted",
+            Self::Gem => "gem",
+            Self::Diamond => "diamond",
+            Self::Puffy => "puffy",
+            Self::VerySunny => "very_sunny",
         }
     }
 
@@ -145,6 +172,12 @@ impl M3eShapeKind {
             "oval" => Self::Oval,
             "arch" => Self::Arch,
             "flower" => Self::Flower,
+            "clam_shell" => Self::ClamShell,
+            "slanted" => Self::Slanted,
+            "gem" => Self::Gem,
+            "diamond" => Self::Diamond,
+            "puffy" => Self::Puffy,
+            "very_sunny" => Self::VerySunny,
             _ => Self::Cookie9,
         }
     }
@@ -199,9 +232,11 @@ pub fn morph_shapes(a: &ShapePolygon, b: &ShapePolygon, t: f32) -> ShapePolygon 
     ShapePolygon { points }
 }
 
-/// Continuous morph cycle used by the Living Album Disc while playing.
-pub const PLAYING_DISC_MORPH_SHAPES: [M3eShapeKind; 5] = [
+/// Event-driven M3E morph cycle used for upright album art while playing.
+pub const PLAYING_DISC_MORPH_SHAPES: [M3eShapeKind; 7] = [
     M3eShapeKind::Cookie9,
+    M3eShapeKind::ClamShell,
+    M3eShapeKind::Puffy,
     M3eShapeKind::Flower,
     M3eShapeKind::Clover8,
     M3eShapeKind::SoftBurst,
@@ -319,6 +354,7 @@ fn paint_dashed_closed_loop(
 }
 
 /// Paints a dashed perimeter stroke around any 160-point `ShapePolygon` inside `rect`.
+#[allow(dead_code)]
 pub fn paint_dashed_polygon_stroke(
     painter: &Painter,
     rect: Rect,
@@ -342,6 +378,7 @@ pub fn paint_dashed_polygon_stroke(
 }
 
 /// Paints a dashed rounded-rectangle outline (used for `Sửa & Ghim` Edit Mode).
+#[allow(dead_code)]
 pub fn paint_dashed_rect_stroke(
     painter: &Painter,
     rect: Rect,
@@ -369,179 +406,276 @@ pub fn paint_dashed_rect_stroke(
     paint_dashed_closed_loop(painter, &pts, dash_px, gap_px, stroke);
 }
 
-struct CollageBackdropShapes {
-    pebble: ShapePolygon,
-    peanut: ShapePolygon,
-    sparkle: ShapePolygon,
+/// A single deterministic shape placed in the Zero-Overlap M3E backdrop composition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackdropShapeInstance {
+    pub kind: M3eShapeKind,
+    pub center: Pos2,
+    pub radius: f32,
+    pub rotation_rad: f32,
+    pub tone_slot: u8,
+    pub dashed: bool,
 }
 
-fn collage_shapes() -> &'static CollageBackdropShapes {
-    static CACHE: OnceLock<CollageBackdropShapes> = OnceLock::new();
-    CACHE.get_or_init(|| CollageBackdropShapes {
-        pebble: resample_uniform(&sample_polar(|phi| {
-            0.86 + 0.11 * (3.0 * phi + 0.4).cos() + 0.05 * (2.0 * phi).sin()
-        })),
-        peanut: resample_uniform(&sample_polar(|phi| {
-            0.78 + 0.18 * (2.0 * phi).cos() + 0.07 * (phi - 0.5).sin()
-        })),
-        sparkle: resample_uniform(&sample_polar(|phi| {
-            0.58 + 0.38 * (4.0 * phi).cos() + 0.06 * (8.0 * phi).cos()
-        })),
+#[derive(Clone, Copy)]
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self(seed ^ 0x9E37_79B9_7F4A_7C15)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+
+    fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.next_f32()
+    }
+}
+
+const BACKDROP_ORGANIC_SHAPES: [M3eShapeKind; 11] = [
+    M3eShapeKind::Arch,
+    M3eShapeKind::ClamShell,
+    M3eShapeKind::Puffy,
+    M3eShapeKind::Cookie7,
+    M3eShapeKind::Cookie9,
+    M3eShapeKind::Cookie12,
+    M3eShapeKind::Clover4,
+    M3eShapeKind::Clover8,
+    M3eShapeKind::Flower,
+    M3eShapeKind::Squircle,
+    M3eShapeKind::Circle,
+];
+
+const BACKDROP_TENSION_SHAPES: [M3eShapeKind; 7] = [
+    M3eShapeKind::Slanted,
+    M3eShapeKind::Gem,
+    M3eShapeKind::Pentagon,
+    M3eShapeKind::Diamond,
+    M3eShapeKind::Pill,
+    M3eShapeKind::SoftBurst,
+    M3eShapeKind::VerySunny,
+];
+
+/// Computes the exact world-space dashed polyline vertices for a backdrop shape from the
+/// exact same 160-point polygon vertices at either `1.0×` or `1.075×` scale.
+pub fn dashed_contour_vertices(
+    center: Pos2,
+    radius: f32,
+    poly: &ShapePolygon,
+    dash_mode: M3eBackdropDashMode,
+) -> [Pos2; SHAPE_POINTS] {
+    let scale = match dash_mode {
+        M3eBackdropDashMode::OuterHalo => DASH_OUTER_HALO_SCALE,
+        M3eBackdropDashMode::ExactContour => DASH_EXACT_CONTOUR_SCALE,
+    };
+    let r = radius.max(0.0) * scale;
+    let mut out = [Pos2::ZERO; SHAPE_POINTS];
+    for (i, &[px, py]) in poly.points.iter().enumerate() {
+        out[i] = pos2(center.x + px * r, center.y + py * r);
+    }
+    out
+}
+
+fn can_place_backdrop_shape(
+    placed: &[BackdropShapeInstance],
+    center: Pos2,
+    radius: f32,
+    dashed: bool,
+) -> bool {
+    let eff_r = if dashed {
+        radius * DASH_OUTER_HALO_SCALE
+    } else {
+        radius
+    };
+    placed.iter().all(|other| {
+        let other_eff = if other.dashed {
+            other.radius * DASH_OUTER_HALO_SCALE
+        } else {
+            other.radius
+        };
+        let min_dist = eff_r + other_eff + BACKDROP_MIN_GAP_PX + 0.5;
+        center.distance(other.center) >= min_dist
     })
 }
 
-/// Paints the playful, 100% static M3E Expressive Collage Backdrop:
-/// solid `bg_base`, 3 large organic anchor masses (top-left pebble, top-right peanut lobe,
-/// bottom-right dashed-outlined scalloped cookie-cloud), plus negative-space doodle accents.
-///
-/// Zero animation, zero timers, zero blur, strictly UNORM-safe.
-pub fn paint_m3e_collage_backdrop(painter: &Painter, viewport_rect: Rect, palette: &M3ePalette) {
+/// Deterministically generates non-overlapping perimeter M3E backdrop shapes while keeping
+/// the central UI stage quiet (`Center Quiet Zone`).
+pub fn generate_backdrop_composition(
+    viewport_rect: Rect,
+    preset: M3eBackdropPreset,
+    seed: u64,
+) -> Vec<BackdropShapeInstance> {
+    if preset == M3eBackdropPreset::Clean
+        || viewport_rect.width() <= 1.0
+        || viewport_rect.height() <= 1.0
+    {
+        return Vec::new();
+    }
+
+    let w = viewport_rect.width();
+    let h = viewport_rect.height();
+    let min_dim = w.min(h);
+
+    let preset_salt: u64 = match preset {
+        M3eBackdropPreset::Editorial => 0x1111_2222_3333_4444,
+        M3eBackdropPreset::Tension => 0x5555_6666_7777_8888,
+        M3eBackdropPreset::Gallery => 0x9999_AAAA_BBBB_CCCC,
+        M3eBackdropPreset::Minimal => 0xDDDD_EEEE_FFFF_0000,
+        M3eBackdropPreset::Clean => 0,
+    };
+    let mut rng = SplitMix64::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ preset_salt);
+
+    // Perimeter anchor zones surrounding the calm Center Quiet Zone.
+    let anchor_specs: &[(f32, f32, f32, bool, u8)] = match preset {
+        M3eBackdropPreset::Editorial => &[
+            (0.08, 0.16, 0.24, false, 0),
+            (0.92, 0.18, 0.22, false, 1),
+            (0.91, 0.88, 0.27, true, 2),
+            (0.09, 0.85, 0.16, false, 1),
+            (0.42, 0.12, 0.055, false, 4),
+            (0.64, 0.12, 0.062, true, 3),
+            (0.05, 0.50, 0.075, false, 3),
+            (0.50, 0.91, 0.068, false, 0),
+            (0.75, 0.60, 0.045, false, 4),
+        ],
+        M3eBackdropPreset::Tension => &[
+            (0.09, 0.16, 0.22, true, 1),
+            (0.91, 0.17, 0.21, false, 0),
+            (0.90, 0.86, 0.25, true, 2),
+            (0.10, 0.84, 0.18, false, 3),
+            (0.35, 0.11, 0.065, false, 4),
+            (0.66, 0.13, 0.060, true, 1),
+            (0.95, 0.51, 0.070, false, 4),
+            (0.05, 0.49, 0.068, true, 2),
+            (0.48, 0.90, 0.064, false, 3),
+        ],
+        M3eBackdropPreset::Gallery => &[
+            (0.07, 0.14, 0.20, false, 0),
+            (0.93, 0.15, 0.20, true, 1),
+            (0.92, 0.86, 0.22, false, 2),
+            (0.08, 0.86, 0.19, true, 0),
+            (0.30, 0.10, 0.055, false, 3),
+            (0.52, 0.09, 0.050, false, 4),
+            (0.72, 0.10, 0.055, true, 2),
+            (0.95, 0.50, 0.070, false, 3),
+            (0.05, 0.50, 0.070, false, 4),
+            (0.34, 0.91, 0.056, true, 1),
+            (0.64, 0.91, 0.056, false, 3),
+        ],
+        M3eBackdropPreset::Minimal => &[
+            (0.09, 0.18, 0.22, false, 0),
+            (0.91, 0.84, 0.24, true, 2),
+            (0.90, 0.16, 0.12, false, 1),
+            (0.11, 0.84, 0.11, false, 4),
+        ],
+        M3eBackdropPreset::Clean => &[],
+    };
+
+    let mut placed = Vec::with_capacity(anchor_specs.len());
+    for (slot_idx, &(nx, ny, r_frac, dashed, tone_slot)) in anchor_specs.iter().enumerate() {
+        let pick_tension = match preset {
+            M3eBackdropPreset::Tension => slot_idx % 2 == 0,
+            M3eBackdropPreset::Gallery => slot_idx % 3 == 1,
+            _ => slot_idx >= 4 && slot_idx % 2 == 0,
+        };
+        let kind = if pick_tension {
+            BACKDROP_TENSION_SHAPES[(rng.next_u64() as usize) % BACKDROP_TENSION_SHAPES.len()]
+        } else {
+            BACKDROP_ORGANIC_SHAPES[(rng.next_u64() as usize) % BACKDROP_ORGANIC_SHAPES.len()]
+        };
+
+        let base_r = (min_dim * r_frac).clamp(20.0, min_dim * 0.36);
+        let rot = rng.range(-0.55, 0.55);
+
+        for attempt in 0..8usize {
+            let jitter_scale = if attempt == 0 { 0.02 } else { 0.045 };
+            let jx = rng.range(-jitter_scale, jitter_scale) * w;
+            let jy = rng.range(-jitter_scale, jitter_scale) * h;
+            let r_scale = 1.0 - (attempt as f32) * 0.07;
+            let r = (base_r * r_scale).max(16.0);
+            let center = pos2(
+                viewport_rect.left() + (nx * w + jx).clamp(0.0, w),
+                viewport_rect.top() + (ny * h + jy).clamp(0.0, h),
+            );
+            if can_place_backdrop_shape(&placed, center, r, dashed) {
+                placed.push(BackdropShapeInstance {
+                    kind,
+                    center,
+                    radius: r,
+                    rotation_rad: rot,
+                    tone_slot,
+                    dashed,
+                });
+                break;
+            }
+        }
+    }
+
+    placed
+}
+
+/// Paints the deterministic Zero-Overlap M3E Expressive Backdrop across all 5 presets
+/// (`Editorial`, `Tension`, `Gallery`, `Minimal`, `Clean`) with exact `1.0×` or `1.075×`
+/// dashed contours derived directly from each shape's 160-point vertices.
+pub fn paint_m3e_backdrop(
+    painter: &Painter,
+    viewport_rect: Rect,
+    palette: &M3ePalette,
+    preset: M3eBackdropPreset,
+    dash_mode: M3eBackdropDashMode,
+    seed: u64,
+) {
     if viewport_rect.width() <= 1.0 || viewport_rect.height() <= 1.0 {
         return;
     }
     let clipped = painter.with_clip_rect(viewport_rect);
     clipped.rect_filled(viewport_rect, egui::CornerRadius::ZERO, palette.bg_base);
 
-    let w = viewport_rect.width();
-    let h = viewport_rect.height();
-    let min_dim = w.min(h);
-    let extra = collage_shapes();
+    let instances = generate_backdrop_composition(viewport_rect, preset, seed);
+    for inst in instances {
+        let poly = rotate_polygon(inst.kind.polygon(), inst.rotation_rad);
+        let rect = Rect::from_center_size(inst.center, Vec2::splat(inst.radius * 2.0));
+        let fill = match inst.tone_slot {
+            0 => unorm_tint(palette.bg_pastel, 0.88),
+            1 => unorm_tint(palette.bg_lobe, 0.90),
+            2 => unorm_tint(palette.bg_scallop, 0.92),
+            3 => unorm_tint(palette.bg_doodle, 0.78),
+            _ => unorm_tint(palette.bg_doodle_2, 0.82),
+        };
+        paint_morphed_artwork(&clipped, rect, &poly, None, fill, Color32::WHITE);
+        if inst.dashed {
+            let pts = dashed_contour_vertices(inst.center, inst.radius, &poly, dash_mode);
+            let dash_px = (inst.radius * 0.085).clamp(6.0, 10.0);
+            paint_dashed_closed_loop(
+                &clipped,
+                &pts,
+                dash_px,
+                dash_px,
+                Stroke::new(2.0_f32, unorm_tint(palette.bg_dash, 0.72)),
+            );
+        }
+    }
+}
 
-    // 1) Top-left luminous pastel organic pebble
-    let pebble_poly = rotate_polygon(&extra.pebble, -0.32);
-    let pebble_rect = Rect::from_center_size(
-        pos2(viewport_rect.left() + w * 0.09, viewport_rect.top() + h * 0.16),
-        vec2(min_dim * 0.72, min_dim * 0.58),
-    );
-    paint_morphed_artwork(
-        &clipped,
-        pebble_rect,
-        &pebble_poly,
-        None,
-        unorm_tint(palette.bg_pastel, 0.88),
-        Color32::WHITE,
-    );
-
-    // 2) Top-right saturated organic peanut / kidney lobe
-    let peanut_poly = rotate_polygon(&extra.peanut, 0.58);
-    let peanut_rect = Rect::from_center_size(
-        pos2(viewport_rect.right() - w * 0.08, viewport_rect.top() + h * 0.18),
-        vec2(min_dim * 0.68, min_dim * 0.56),
-    );
-    paint_morphed_artwork(
-        &clipped,
-        peanut_rect,
-        &peanut_poly,
-        None,
-        unorm_tint(palette.bg_lobe, 0.90),
-        Color32::WHITE,
-    );
-
-    // 3) Bottom-right giant wavy scalloped M3E cookie-cloud with crisp 8px dashed stroke
-    let scallop_poly = rotate_polygon(M3eShapeKind::Cookie12.polygon(), 0.16);
-    let scallop_rect = Rect::from_center_size(
-        pos2(viewport_rect.right() - w * 0.08, viewport_rect.bottom() - h * 0.10),
-        Vec2::splat(min_dim * 0.84),
-    );
-    paint_morphed_artwork(
-        &clipped,
-        scallop_rect,
-        &scallop_poly,
-        None,
-        unorm_tint(palette.bg_scallop, 0.92),
-        Color32::WHITE,
-    );
-    paint_dashed_polygon_stroke(
-        &clipped,
-        scallop_rect.shrink(6.0),
-        &scallop_poly,
-        8.0,
-        8.0,
-        Stroke::new(2.5_f32, unorm_tint(palette.bg_dash, 0.65)),
-    );
-
-    // 4) Negative-space playful M3E collage accents:
-    // 4a. 4-petal Clover bottom-left
-    let clover_poly = rotate_polygon(M3eShapeKind::Clover4.polygon(), -0.34);
-    let clover_rect = Rect::from_center_size(
-        pos2(viewport_rect.left() + w * 0.09, viewport_rect.bottom() - h * 0.14),
-        Vec2::splat(min_dim * 0.34),
-    );
-    paint_morphed_artwork(
-        &clipped,
-        clover_rect,
-        &clover_poly,
-        None,
-        unorm_tint(palette.bg_lobe, 0.72),
-        Color32::WHITE,
-    );
-
-    // 4b. 4-point Sparkle Star upper-center + smaller accent sparkle near right scallop
-    let sparkle_big = rotate_polygon(&extra.sparkle, 0.08);
-    paint_morphed_artwork(
-        &clipped,
-        Rect::from_center_size(
-            pos2(viewport_rect.left() + w * 0.44, viewport_rect.top() + h * 0.15),
-            Vec2::splat((min_dim * 0.075).clamp(28.0, 56.0)),
-        ),
-        &sparkle_big,
-        None,
-        unorm_tint(palette.bg_doodle_2, 0.85),
-        Color32::WHITE,
-    );
-    paint_morphed_artwork(
-        &clipped,
-        Rect::from_center_size(
-            pos2(viewport_rect.right() - w * 0.25, viewport_rect.bottom() - h * 0.36),
-            Vec2::splat((min_dim * 0.048).clamp(18.0, 38.0)),
-        ),
-        &extra.sparkle,
-        None,
-        unorm_tint(palette.bg_pastel, 0.82),
-        Color32::WHITE,
-    );
-
-    // 4c. Tilted Pill Capsule mid-left (-28 deg)
-    let pill_poly = rotate_polygon(M3eShapeKind::Pill.polygon(), (-28.0_f32).to_radians());
-    paint_morphed_artwork(
-        &clipped,
-        Rect::from_center_size(
-            pos2(viewport_rect.left() + w * 0.055, viewport_rect.top() + h * 0.49),
-            Vec2::splat((min_dim * 0.14).clamp(48.0, 108.0)),
-        ),
-        &pill_poly,
-        None,
-        unorm_tint(palette.bg_doodle, 0.65),
-        Color32::WHITE,
-    );
-
-    // 4d. Dashed-outlined rotated Squircle/Diamond mid-top (+22 deg)
-    let squircle_poly = rotate_polygon(M3eShapeKind::Squircle.polygon(), 22.0_f32.to_radians());
-    let squircle_rect = Rect::from_center_size(
-        pos2(viewport_rect.left() + w * 0.63, viewport_rect.top() + h * 0.13),
-        Vec2::splat((min_dim * 0.095).clamp(38.0, 74.0)),
-    );
-    paint_dashed_polygon_stroke(
-        &clipped,
-        squircle_rect,
-        &squircle_poly,
-        6.0,
-        6.0,
-        Stroke::new(2.0_f32, unorm_tint(palette.bg_dash, 0.72)),
-    );
-
-    // 4e. Mini 6-petal SoftBurst / Flower bottom-center
-    let mini_burst = rotate_polygon(M3eShapeKind::Flower.polygon(), 0.25);
-    paint_morphed_artwork(
-        &clipped,
-        Rect::from_center_size(
-            pos2(viewport_rect.left() + w * 0.48, viewport_rect.bottom() - h * 0.09),
-            Vec2::splat((min_dim * 0.11).clamp(40.0, 84.0)),
-        ),
-        &mini_burst,
-        None,
-        unorm_tint(palette.bg_pastel, 0.70),
-        Color32::WHITE,
+/// Compatibility wrapper painting the default `Editorial` + `OuterHalo` M3E backdrop.
+pub fn paint_m3e_collage_backdrop(painter: &Painter, viewport_rect: Rect, palette: &M3ePalette) {
+    paint_m3e_backdrop(
+        painter,
+        viewport_rect,
+        palette,
+        M3eBackdropPreset::Editorial,
+        M3eBackdropDashMode::OuterHalo,
+        0,
     );
 }
 
@@ -772,7 +906,50 @@ fn build_shape_polygon(kind: M3eShapeKind) -> ShapePolygon {
         M3eShapeKind::Flower => resample_uniform(&sample_polar(|phi| {
             0.80 + 0.19 * (6.0 * phi).cos() - 0.02 * (12.0 * phi).cos()
         })),
+        M3eShapeKind::ClamShell => resample_uniform(&sample_polar(|phi| {
+            0.80 - 0.14 * (2.0 * phi).cos() + 0.06 * (4.0 * phi).cos() + 0.03 * (6.0 * phi).cos()
+        })),
+        M3eShapeKind::Slanted => resample_uniform(&sample_slanted_rect()),
+        M3eShapeKind::Gem => resample_uniform(&scale_xy(&sample_rounded_ngon(6, 0.14), 0.86, 1.0)),
+        M3eShapeKind::Diamond => {
+            resample_uniform(&scale_xy(&sample_rounded_ngon(4, 0.18), 0.82, 1.0))
+        }
+        M3eShapeKind::Puffy => resample_uniform(&sample_polar(|phi| {
+            0.84 - 0.13 * (4.0 * phi).cos() + 0.035 * (2.0 * phi).cos()
+        })),
+        M3eShapeKind::VerySunny => resample_uniform(&sample_polar(|phi| {
+            0.82 + 0.165 * (12.0 * phi).cos() + 0.035 * (24.0 * phi).cos()
+        })),
     }
+}
+
+fn scale_xy(pts: &[[f32; 2]], sx: f32, sy: f32) -> Vec<[f32; 2]> {
+    pts.iter().map(|&[x, y]| [x * sx, y * sy]).collect()
+}
+
+/// Samples a sheared rounded rectangle point-symmetric about `(0, 0)`, rotated to keep
+/// vertex 0 strictly on the 12 o'clock `-Y` axis.
+fn sample_slanted_rect() -> Vec<[f32; 2]> {
+    let base = sample_rounded_ngon(4, 0.22);
+    let mut sheared: Vec<[f32; 2]> = base
+        .iter()
+        .map(|&[x, y]| {
+            let rx = (x - y) * 0.707_106_77;
+            let ry = (x + y) * 0.707_106_77;
+            [rx * 1.05 - ry * 0.26, ry * 0.84]
+        })
+        .collect();
+    // Re-index to the exact ray intersection with the -Y axis (x ~ 0, y < 0).
+    let start_idx = sheared
+        .iter()
+        .enumerate()
+        .filter(|(_, [_, y])| *y < 0.0)
+        .min_by(|(_, [ax, _]), (_, [bx, _])| ax.abs().total_cmp(&bx.abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    sheared.rotate_left(start_idx);
+    sheared[0][0] = 0.0;
+    sheared
 }
 
 /// Samples a smooth clockwise polar curve with `phi = 0` at 12 o'clock (`-PI / 2`).
@@ -979,9 +1156,9 @@ mod tests {
     use crate::ui::m3e::color::{DEFAULT_M3E_SEED, M3eColorScheme, M3eContrast, generate_palette};
 
     #[test]
-    fn all_16_shapes_have_160_finite_points_unit_radius_cw_winding_and_top_phase() {
+    fn all_22_shapes_have_160_finite_points_unit_radius_cw_winding_and_top_phase() {
         assert_eq!(SHAPE_POINTS, 160);
-        assert_eq!(M3eShapeKind::ALL.len(), 16);
+        assert_eq!(M3eShapeKind::ALL.len(), 22);
 
         for &kind in M3eShapeKind::ALL {
             let poly = kind.polygon();
@@ -1207,8 +1384,8 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(mesh_count >= 7, "expected >= 7 collage meshes, got {mesh_count}");
-        assert!(dash_lines >= 4, "expected dashed stroke segments, got {dash_lines}");
+        assert!(mesh_count >= 4, "expected >= 4 backdrop meshes, got {mesh_count}");
+        assert!(dash_lines >= 2, "expected dashed stroke segments, got {dash_lines}");
 
         let mut tile = HoverMorphTileState::default();
         assert!(!tile.step(false, M3eMotionPreset::Expressive, 0.016));
@@ -1223,5 +1400,72 @@ mod tests {
         }
         assert!(!tile.step(false, M3eMotionPreset::Expressive, 0.016));
         assert!(tile.hover_spring.value.abs() < 1e-3);
+    }
+
+    #[test]
+    fn backdrop_composition_enforces_zero_overlap_and_exact_dashed_contours() {
+        let viewports = [
+            Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 640.0)),
+            Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0)),
+            Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0)),
+        ];
+
+        for &vp in &viewports {
+            for preset in M3eBackdropPreset::ALL {
+                for seed in 0..10u64 {
+                    let placed = generate_backdrop_composition(vp, preset, seed);
+                    if preset == M3eBackdropPreset::Clean {
+                        assert!(placed.is_empty(), "Clean preset must emit 0 shapes");
+                        continue;
+                    }
+                    assert!(
+                        !placed.is_empty(),
+                        "Non-Clean preset {preset:?} seed={seed} must emit shapes"
+                    );
+                    for i in 0..placed.len() {
+                        assert!(placed[i].radius.is_finite() && placed[i].radius > 0.0);
+                        for j in (i + 1)..placed.len() {
+                            let dist = placed[i].center.distance(placed[j].center);
+                            let min_req =
+                                placed[i].radius + placed[j].radius + BACKDROP_MIN_GAP_PX;
+                            assert!(
+                                dist >= min_req,
+                                "Overlap in {preset:?} seed={seed} vp={:?}: shape {i} & {j} dist={dist:.2} < min_req={min_req:.2}",
+                                vp.size()
+                            );
+                        }
+
+                        let poly = rotate_polygon(
+                            placed[i].kind.polygon(),
+                            placed[i].rotation_rad,
+                        );
+                        for (mode, expected_scale) in [
+                            (M3eBackdropDashMode::ExactContour, DASH_EXACT_CONTOUR_SCALE),
+                            (M3eBackdropDashMode::OuterHalo, DASH_OUTER_HALO_SCALE),
+                        ] {
+                            let pts = dashed_contour_vertices(
+                                placed[i].center,
+                                placed[i].radius,
+                                &poly,
+                                mode,
+                            );
+                            for (k, pt) in pts.iter().enumerate() {
+                                assert!(pt.x.is_finite() && pt.y.is_finite());
+                                let expected = pos2(
+                                    placed[i].center.x
+                                        + poly.points[k][0] * placed[i].radius * expected_scale,
+                                    placed[i].center.y
+                                        + poly.points[k][1] * placed[i].radius * expected_scale,
+                                );
+                                assert!(
+                                    pt.distance(expected) < 1e-3,
+                                    "dashed contour vertex {k} drifted for {mode:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
