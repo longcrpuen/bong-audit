@@ -9,11 +9,13 @@
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::OnceLock;
 
+use bong::config::M3eMotionPreset;
 use egui::epaint::{Vertex, WHITE_UV};
-use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, TextureId, Vec2, pos2, vec2};
+use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureId, Vec2, pos2, vec2};
 
 use crate::ui::color::unorm_tint;
 use crate::ui::m3e::color::M3ePalette;
+use crate::ui::m3e::motion::{Spring1D, SpringSpec};
 
 /// Fixed vertex count for every resampled M3E polygon.
 pub const SHAPE_POINTS: usize = 160;
@@ -77,6 +79,29 @@ impl M3eShapeKind {
         Self::Flower,
         Self::Arch,
     ];
+
+    /// Display badge name used in the Living Album Disc status pill.
+    #[inline]
+    pub const fn badge_name(self) -> &'static str {
+        match self {
+            Self::Circle => "CIRCLE",
+            Self::Squircle => "SQUIRCLE",
+            Self::Cookie4 => "COOKIE 4",
+            Self::Cookie7 => "COOKIE 7",
+            Self::Cookie9 => "COOKIE 9",
+            Self::Cookie12 => "COOKIE 12",
+            Self::Clover4 => "CLOVER 4",
+            Self::Clover8 => "CLOVER 8",
+            Self::SoftBurst => "SOFT BURST",
+            Self::Sunny => "SUNNY",
+            Self::Pentagon => "PENTAGON",
+            Self::Hexagon => "HEXAGON",
+            Self::Pill => "PILL",
+            Self::Oval => "OVAL",
+            Self::Arch => "ARCH",
+            Self::Flower => "FLOWER",
+        }
+    }
 
     /// Canonical snake_case identifier persisted in `M3eConfig::album_shape`.
     #[inline]
@@ -174,6 +199,27 @@ pub fn morph_shapes(a: &ShapePolygon, b: &ShapePolygon, t: f32) -> ShapePolygon 
     ShapePolygon { points }
 }
 
+/// Continuous morph cycle used by the Living Album Disc while playing.
+pub const PLAYING_DISC_MORPH_SHAPES: [M3eShapeKind; 5] = [
+    M3eShapeKind::Cookie9,
+    M3eShapeKind::Flower,
+    M3eShapeKind::Clover8,
+    M3eShapeKind::SoftBurst,
+    M3eShapeKind::Cookie12,
+];
+
+/// Returns the arithmetic vertex centroid of a 160-point polygon.
+pub fn polygon_centroid(poly: &ShapePolygon) -> [f32; 2] {
+    let mut sx = 0.0_f32;
+    let mut sy = 0.0_f32;
+    for &[x, y] in &poly.points {
+        sx += x;
+        sy += y;
+    }
+    let inv = 1.0 / SHAPE_POINTS as f32;
+    [sx * inv, sy * inv]
+}
+
 /// Rotates a `ShapePolygon` clockwise around `(0.0, 0.0)` by `angle_rad` without heap allocation.
 pub fn rotate_polygon(poly: &ShapePolygon, angle_rad: f32) -> ShapePolygon {
     if !angle_rad.is_finite() || angle_rad == 0.0 {
@@ -187,6 +233,390 @@ pub fn rotate_polygon(poly: &ShapePolygon, angle_rad: f32) -> ShapePolygon {
         dst[1] = x * sin_a + y * cos_a;
     }
     ShapePolygon { points }
+}
+
+/// Paints a soft UNORM-safe silhouette shadow offset behind a morphed shape.
+pub fn paint_shape_shadow(
+    painter: &Painter,
+    rect: Rect,
+    poly: &ShapePolygon,
+    offset: Vec2,
+    color: Color32,
+) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    paint_morphed_artwork(
+        painter,
+        rect.translate(offset),
+        poly,
+        None,
+        color,
+        Color32::WHITE,
+    );
+}
+
+/// Walks a closed world-space polyline and paints crisp dashed segments.
+fn paint_dashed_closed_loop(
+    painter: &Painter,
+    pts: &[Pos2],
+    dash_px: f32,
+    gap_px: f32,
+    stroke: Stroke,
+) {
+    let n = pts.len();
+    if n < 2 || dash_px <= 0.5 || gap_px <= 0.0 || stroke.width <= 0.0 {
+        return;
+    }
+    let period = dash_px + gap_px;
+    let mut dist = 0.0_f32;
+    let mut active_seg: Vec<Pos2> = Vec::with_capacity(16);
+
+    for i in 0..n {
+        let p0 = pts[i];
+        let p1 = pts[(i + 1) % n];
+        let edge = p1 - p0;
+        let len = edge.length();
+        if !len.is_finite() || len <= 1e-4 {
+            continue;
+        }
+        let mut s = 0.0_f32;
+        while s < len - 1e-4 {
+            let phase = (dist + s).rem_euclid(period);
+            if phase < dash_px {
+                let rem_dash = dash_px - phase;
+                let step = rem_dash.min(len - s);
+                let a = p0 + edge * (s / len);
+                let b = p0 + edge * ((s + step) / len);
+                if active_seg.is_empty() {
+                    active_seg.push(a);
+                }
+                active_seg.push(b);
+                s += step;
+                if (dist + s).rem_euclid(period) >= dash_px - 1e-3 {
+                    if active_seg.len() >= 2 {
+                        painter.add(Shape::line(std::mem::take(&mut active_seg), stroke));
+                    } else {
+                        active_seg.clear();
+                    }
+                }
+            } else {
+                if active_seg.len() >= 2 {
+                    painter.add(Shape::line(std::mem::take(&mut active_seg), stroke));
+                } else {
+                    active_seg.clear();
+                }
+                let rem_gap = period - phase;
+                let step = rem_gap.min(len - s);
+                s += step;
+            }
+        }
+        dist += len;
+    }
+    if active_seg.len() >= 2 {
+        painter.add(Shape::line(active_seg, stroke));
+    }
+}
+
+/// Paints a dashed perimeter stroke around any 160-point `ShapePolygon` inside `rect`.
+pub fn paint_dashed_polygon_stroke(
+    painter: &Painter,
+    rect: Rect,
+    poly: &ShapePolygon,
+    dash_px: f32,
+    gap_px: f32,
+    stroke: Stroke,
+) {
+    if rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return;
+    }
+    let c = rect.center();
+    let hw = rect.width() * 0.5;
+    let hh = rect.height() * 0.5;
+    let world: Vec<Pos2> = poly
+        .points
+        .iter()
+        .map(|&[x, y]| pos2(c.x + x * hw, c.y + y * hh))
+        .collect();
+    paint_dashed_closed_loop(painter, &world, dash_px, gap_px, stroke);
+}
+
+/// Paints a dashed rounded-rectangle outline (used for `Sửa & Ghim` Edit Mode).
+pub fn paint_dashed_rect_stroke(
+    painter: &Painter,
+    rect: Rect,
+    radius: f32,
+    dash_px: f32,
+    gap_px: f32,
+    stroke: Stroke,
+) {
+    if rect.width() <= 2.0 || rect.height() <= 2.0 {
+        return;
+    }
+    let r = radius.clamp(0.0, rect.width().min(rect.height()) * 0.5);
+    let mut pts = Vec::with_capacity(64);
+    let corner_steps = 8usize;
+    let push_corner = |pts: &mut Vec<Pos2>, center: Pos2, a0: f32, a1: f32| {
+        for s in 0..=corner_steps {
+            let a = a0 + (a1 - a0) * (s as f32 / corner_steps as f32);
+            pts.push(pos2(center.x + r * a.cos(), center.y + r * a.sin()));
+        }
+    };
+    push_corner(&mut pts, pos2(rect.right() - r, rect.top() + r), -FRAC_PI_2, 0.0);
+    push_corner(&mut pts, pos2(rect.right() - r, rect.bottom() - r), 0.0, FRAC_PI_2);
+    push_corner(&mut pts, pos2(rect.left() + r, rect.bottom() - r), FRAC_PI_2, PI);
+    push_corner(&mut pts, pos2(rect.left() + r, rect.top() + r), PI, PI + FRAC_PI_2);
+    paint_dashed_closed_loop(painter, &pts, dash_px, gap_px, stroke);
+}
+
+struct CollageBackdropShapes {
+    pebble: ShapePolygon,
+    peanut: ShapePolygon,
+    sparkle: ShapePolygon,
+}
+
+fn collage_shapes() -> &'static CollageBackdropShapes {
+    static CACHE: OnceLock<CollageBackdropShapes> = OnceLock::new();
+    CACHE.get_or_init(|| CollageBackdropShapes {
+        pebble: resample_uniform(&sample_polar(|phi| {
+            0.86 + 0.11 * (3.0 * phi + 0.4).cos() + 0.05 * (2.0 * phi).sin()
+        })),
+        peanut: resample_uniform(&sample_polar(|phi| {
+            0.78 + 0.18 * (2.0 * phi).cos() + 0.07 * (phi - 0.5).sin()
+        })),
+        sparkle: resample_uniform(&sample_polar(|phi| {
+            0.58 + 0.38 * (4.0 * phi).cos() + 0.06 * (8.0 * phi).cos()
+        })),
+    })
+}
+
+/// Paints the playful, 100% static M3E Expressive Collage Backdrop:
+/// solid `bg_base`, 3 large organic anchor masses (top-left pebble, top-right peanut lobe,
+/// bottom-right dashed-outlined scalloped cookie-cloud), plus negative-space doodle accents.
+///
+/// Zero animation, zero timers, zero blur, strictly UNORM-safe.
+pub fn paint_m3e_collage_backdrop(painter: &Painter, viewport_rect: Rect, palette: &M3ePalette) {
+    if viewport_rect.width() <= 1.0 || viewport_rect.height() <= 1.0 {
+        return;
+    }
+    let clipped = painter.with_clip_rect(viewport_rect);
+    clipped.rect_filled(viewport_rect, egui::CornerRadius::ZERO, palette.bg_base);
+
+    let w = viewport_rect.width();
+    let h = viewport_rect.height();
+    let min_dim = w.min(h);
+    let extra = collage_shapes();
+
+    // 1) Top-left luminous pastel organic pebble
+    let pebble_poly = rotate_polygon(&extra.pebble, -0.32);
+    let pebble_rect = Rect::from_center_size(
+        pos2(viewport_rect.left() + w * 0.09, viewport_rect.top() + h * 0.16),
+        vec2(min_dim * 0.72, min_dim * 0.58),
+    );
+    paint_morphed_artwork(
+        &clipped,
+        pebble_rect,
+        &pebble_poly,
+        None,
+        unorm_tint(palette.bg_pastel, 0.88),
+        Color32::WHITE,
+    );
+
+    // 2) Top-right saturated organic peanut / kidney lobe
+    let peanut_poly = rotate_polygon(&extra.peanut, 0.58);
+    let peanut_rect = Rect::from_center_size(
+        pos2(viewport_rect.right() - w * 0.08, viewport_rect.top() + h * 0.18),
+        vec2(min_dim * 0.68, min_dim * 0.56),
+    );
+    paint_morphed_artwork(
+        &clipped,
+        peanut_rect,
+        &peanut_poly,
+        None,
+        unorm_tint(palette.bg_lobe, 0.90),
+        Color32::WHITE,
+    );
+
+    // 3) Bottom-right giant wavy scalloped M3E cookie-cloud with crisp 8px dashed stroke
+    let scallop_poly = rotate_polygon(M3eShapeKind::Cookie12.polygon(), 0.16);
+    let scallop_rect = Rect::from_center_size(
+        pos2(viewport_rect.right() - w * 0.08, viewport_rect.bottom() - h * 0.10),
+        Vec2::splat(min_dim * 0.84),
+    );
+    paint_morphed_artwork(
+        &clipped,
+        scallop_rect,
+        &scallop_poly,
+        None,
+        unorm_tint(palette.bg_scallop, 0.92),
+        Color32::WHITE,
+    );
+    paint_dashed_polygon_stroke(
+        &clipped,
+        scallop_rect.shrink(6.0),
+        &scallop_poly,
+        8.0,
+        8.0,
+        Stroke::new(2.5_f32, unorm_tint(palette.bg_dash, 0.65)),
+    );
+
+    // 4) Negative-space playful M3E collage accents:
+    // 4a. 4-petal Clover bottom-left
+    let clover_poly = rotate_polygon(M3eShapeKind::Clover4.polygon(), -0.34);
+    let clover_rect = Rect::from_center_size(
+        pos2(viewport_rect.left() + w * 0.09, viewport_rect.bottom() - h * 0.14),
+        Vec2::splat(min_dim * 0.34),
+    );
+    paint_morphed_artwork(
+        &clipped,
+        clover_rect,
+        &clover_poly,
+        None,
+        unorm_tint(palette.bg_lobe, 0.72),
+        Color32::WHITE,
+    );
+
+    // 4b. 4-point Sparkle Star upper-center + smaller accent sparkle near right scallop
+    let sparkle_big = rotate_polygon(&extra.sparkle, 0.08);
+    paint_morphed_artwork(
+        &clipped,
+        Rect::from_center_size(
+            pos2(viewport_rect.left() + w * 0.44, viewport_rect.top() + h * 0.15),
+            Vec2::splat((min_dim * 0.075).clamp(28.0, 56.0)),
+        ),
+        &sparkle_big,
+        None,
+        unorm_tint(palette.bg_doodle_2, 0.85),
+        Color32::WHITE,
+    );
+    paint_morphed_artwork(
+        &clipped,
+        Rect::from_center_size(
+            pos2(viewport_rect.right() - w * 0.25, viewport_rect.bottom() - h * 0.36),
+            Vec2::splat((min_dim * 0.048).clamp(18.0, 38.0)),
+        ),
+        &extra.sparkle,
+        None,
+        unorm_tint(palette.bg_pastel, 0.82),
+        Color32::WHITE,
+    );
+
+    // 4c. Tilted Pill Capsule mid-left (-28 deg)
+    let pill_poly = rotate_polygon(M3eShapeKind::Pill.polygon(), (-28.0_f32).to_radians());
+    paint_morphed_artwork(
+        &clipped,
+        Rect::from_center_size(
+            pos2(viewport_rect.left() + w * 0.055, viewport_rect.top() + h * 0.49),
+            Vec2::splat((min_dim * 0.14).clamp(48.0, 108.0)),
+        ),
+        &pill_poly,
+        None,
+        unorm_tint(palette.bg_doodle, 0.65),
+        Color32::WHITE,
+    );
+
+    // 4d. Dashed-outlined rotated Squircle/Diamond mid-top (+22 deg)
+    let squircle_poly = rotate_polygon(M3eShapeKind::Squircle.polygon(), 22.0_f32.to_radians());
+    let squircle_rect = Rect::from_center_size(
+        pos2(viewport_rect.left() + w * 0.63, viewport_rect.top() + h * 0.13),
+        Vec2::splat((min_dim * 0.095).clamp(38.0, 74.0)),
+    );
+    paint_dashed_polygon_stroke(
+        &clipped,
+        squircle_rect,
+        &squircle_poly,
+        6.0,
+        6.0,
+        Stroke::new(2.0_f32, unorm_tint(palette.bg_dash, 0.72)),
+    );
+
+    // 4e. Mini 6-petal SoftBurst / Flower bottom-center
+    let mini_burst = rotate_polygon(M3eShapeKind::Flower.polygon(), 0.25);
+    paint_morphed_artwork(
+        &clipped,
+        Rect::from_center_size(
+            pos2(viewport_rect.left() + w * 0.48, viewport_rect.bottom() - h * 0.09),
+            Vec2::splat((min_dim * 0.11).clamp(40.0, 84.0)),
+        ),
+        &mini_burst,
+        None,
+        unorm_tint(palette.bg_pastel, 0.70),
+        Color32::WHITE,
+    );
+}
+
+/// Persistent spring state for a hover-morphing tile (`Squircle` at rest -> `target` on hover).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoverMorphTileState {
+    pub hover_spring: Spring1D,
+}
+
+impl Default for HoverMorphTileState {
+    fn default() -> Self {
+        Self {
+            hover_spring: Spring1D::new(0.0, SpringSpec::default()),
+        }
+    }
+}
+
+impl HoverMorphTileState {
+    pub fn step(&mut self, hovered: bool, motion: M3eMotionPreset, dt_secs: f32) -> bool {
+        self.hover_spring.set_spec(SpringSpec::from_preset(motion));
+        self.hover_spring.set_target(if hovered { 1.0 } else { 0.0 });
+        self.hover_spring.step(dt_secs)
+    }
+}
+
+/// Paints a square cover tile that rests in `Squircle` and spring-morphs into `target_shape`
+/// on hover with subtle scale-up and a centered `tertiary` circular play badge pop-in.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_hover_morph_tile(
+    painter: &Painter,
+    rect: Rect,
+    rest_shape: M3eShapeKind,
+    target_shape: M3eShapeKind,
+    t: f32,
+    tex_id: Option<TextureId>,
+    fallback_fill: Color32,
+    palette: &M3ePalette,
+) {
+    if rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return;
+    }
+    let t_clamped = t.clamp(0.0, 1.0);
+    let scale = 1.0 + 0.055 * t.clamp(-0.08, 1.12);
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+    let poly = morph_shapes(rest_shape.polygon(), target_shape.polygon(), t);
+
+    paint_morphed_artwork(
+        painter,
+        draw_rect,
+        &poly,
+        tex_id,
+        fallback_fill,
+        Color32::WHITE,
+    );
+
+    if t_clamped > 0.04 {
+        let dim = draw_rect.width().min(draw_rect.height());
+        let badge_r = (dim * 0.21).clamp(11.0, 22.0) * (0.65 + 0.35 * t_clamped);
+        let badge_bg = unorm_tint(palette.tertiary, 0.94 * t_clamped);
+        let badge_fg = unorm_tint(palette.on_tertiary, t_clamped);
+        painter.circle_filled(draw_rect.center(), badge_r, badge_bg);
+
+        let tri_r = badge_r * 0.44;
+        let ox = tri_r * 0.14;
+        let c = draw_rect.center();
+        painter.add(Shape::convex_polygon(
+            vec![
+                pos2(c.x - tri_r * 0.72 + ox, c.y - tri_r),
+                pos2(c.x + tri_r + ox, c.y),
+                pos2(c.x - tri_r * 0.72 + ox, c.y + tri_r),
+            ],
+            badge_fg,
+            Stroke::NONE,
+        ));
+    }
 }
 
 /// Paints a morphed M3E shape as a triangle-fan `egui::Mesh` with a `1.25 px` anti-aliased
@@ -286,44 +716,7 @@ pub fn paint_morphed_artwork(
 ///
 /// Zero animation, zero timers, and zero repaint requests.
 pub fn paint_static_organic_blobs(painter: &Painter, bounds: Rect, palette: &M3ePalette) {
-    if bounds.width() <= 1.0 || bounds.height() <= 1.0 {
-        return;
-    }
-
-    let clipped = painter.with_clip_rect(bounds);
-    let w = bounds.width();
-    let h = bounds.height();
-    let min_dim = w.min(h);
-
-    let specs = [
-        (
-            M3eShapeKind::Cookie9,
-            0.22_f32,
-            pos2(bounds.right() - w * 0.14, bounds.top() + h * 0.18),
-            min_dim * 0.88,
-            unorm_tint(palette.primary_container, 0.22),
-        ),
-        (
-            M3eShapeKind::Clover4,
-            -0.35_f32,
-            pos2(bounds.left() + w * 0.15, bounds.bottom() - h * 0.16),
-            min_dim * 0.74,
-            unorm_tint(palette.tertiary_container, 0.18),
-        ),
-        (
-            M3eShapeKind::Flower,
-            0.48_f32,
-            pos2(bounds.left() + w * 0.54, bounds.bottom() - h * 0.22),
-            min_dim * 0.56,
-            unorm_tint(palette.secondary_container, 0.14),
-        ),
-    ];
-
-    for (kind, angle, center, diameter, fill) in specs {
-        let poly = rotate_polygon(kind.polygon(), angle);
-        let blob_rect = Rect::from_center_size(center, Vec2::splat(diameter));
-        paint_morphed_artwork(&clipped, blob_rect, &poly, None, fill, Color32::WHITE);
-    }
+    paint_m3e_collage_backdrop(painter, bounds, palette);
 }
 
 fn cached_polygons() -> &'static [ShapePolygon; SHAPE_COUNT] {
@@ -531,9 +924,10 @@ fn resample_uniform(raw: &[[f32; 2]]) -> ShapePolygon {
         cum.push(total);
     }
 
-    let inv_r = if max_r > 1e-6 { 1.0 / max_r } else { 1.0 };
     let mut points = [[0.0_f32; 2]; SHAPE_POINTS];
     let mut seg = 0usize;
+    let mut sum_x = 0.0_f32;
+    let mut sum_y = 0.0_f32;
     for (k, dst) in points.iter_mut().enumerate() {
         let target_s = (k as f32 / SHAPE_POINTS as f32) * total;
         while seg + 1 < n && cum[seg + 1] < target_s {
@@ -548,9 +942,33 @@ fn resample_uniform(raw: &[[f32; 2]]) -> ShapePolygon {
         };
         let a = raw[seg];
         let b = raw[(seg + 1) % n];
-        dst[0] = (a[0] + (b[0] - a[0]) * frac) * inv_r;
-        dst[1] = (a[1] + (b[1] - a[1]) * frac) * inv_r;
+        let px = a[0] + (b[0] - a[0]) * frac;
+        let py = a[1] + (b[1] - a[1]) * frac;
+        dst[0] = px;
+        dst[1] = py;
+        sum_x += px;
+        sum_y += py;
     }
+
+    // Center-lock centroid strictly at (0.0, 0.0) so rotation never wobbles, then normalize to unit radius.
+    let cx = sum_x / SHAPE_POINTS as f32;
+    let cy = sum_y / SHAPE_POINTS as f32;
+    let mut centered_max_r = 0.0_f32;
+    for p in &mut points {
+        p[0] -= cx;
+        p[1] -= cy;
+        centered_max_r = centered_max_r.max(p[0].hypot(p[1]));
+    }
+    let inv_r = if centered_max_r > 1e-6 {
+        1.0 / centered_max_r
+    } else {
+        1.0
+    };
+    for p in &mut points {
+        p[0] *= inv_r;
+        p[1] *= inv_r;
+    }
+    let _ = max_r;
 
     ShapePolygon { points }
 }
@@ -712,6 +1130,98 @@ mod tests {
             }
         }
         assert!(textured_found, "expected UV-mapped textured album mesh");
-        assert!(mesh_count >= 5, "expected textured + fallback + 3 blob meshes, got {mesh_count}");
+        assert!(mesh_count >= 5, "expected textured + fallback + collage meshes, got {mesh_count}");
+    }
+
+    #[test]
+    fn center_locked_rotation_has_zero_centroid_drift_across_all_angles_and_morphs() {
+        let center = pos2(320.0, 240.0);
+        let rect = Rect::from_center_size(center, Vec2::splat(280.0));
+        let half_w = rect.width() * 0.5;
+        let half_h = rect.height() * 0.5;
+
+        let mut test_shapes = vec![M3eShapeKind::Circle, M3eShapeKind::Squircle];
+        test_shapes.extend_from_slice(&PLAYING_DISC_MORPH_SHAPES);
+
+        for idx in 0..test_shapes.len() {
+            let a = test_shapes[idx].polygon();
+            let b = test_shapes[(idx + 1) % test_shapes.len()].polygon();
+            for &t in &[0.0_f32, 0.35, 0.72, 1.0] {
+                let morphed = morph_shapes(a, b, t);
+                let [lcx, lcy] = polygon_centroid(&morphed);
+                assert!(
+                    lcx.abs() < 1e-4 && lcy.abs() < 1e-4,
+                    "morphed local centroid drifted: ({lcx}, {lcy})"
+                );
+                for deg in (0..360).step_by(15) {
+                    let rotated = rotate_polygon(&morphed, (deg as f32).to_radians());
+                    let mut wx = 0.0_f32;
+                    let mut wy = 0.0_f32;
+                    for &[px, py] in &rotated.points {
+                        wx += center.x + px * half_w;
+                        wy += center.y + py * half_h;
+                    }
+                    let inv = 1.0 / SHAPE_POINTS as f32;
+                    let drift = pos2(wx * inv, wy * inv).distance(center);
+                    assert!(
+                        drift < 1e-3,
+                        "center-locked rotation drifted by {drift} px at deg={deg}, t={t}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn collage_backdrop_emits_finite_shapes_and_hover_tile_settles() {
+        let ctx = egui::Context::default();
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint_m3e_collage_backdrop(ui.painter(), viewport, &palette);
+            });
+        });
+
+        let mut mesh_count = 0usize;
+        let mut dash_lines = 0usize;
+        for clipped in &out.shapes {
+            match &clipped.shape {
+                Shape::Mesh(m) => {
+                    mesh_count += 1;
+                    for v in &m.vertices {
+                        assert!(v.pos.x.is_finite() && v.pos.y.is_finite());
+                    }
+                }
+                Shape::Path(p) => {
+                    dash_lines += 1;
+                    for pt in &p.points {
+                        assert!(pt.x.is_finite() && pt.y.is_finite());
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(mesh_count >= 7, "expected >= 7 collage meshes, got {mesh_count}");
+        assert!(dash_lines >= 4, "expected dashed stroke segments, got {dash_lines}");
+
+        let mut tile = HoverMorphTileState::default();
+        assert!(!tile.step(false, M3eMotionPreset::Expressive, 0.016));
+        assert!((tile.hover_spring.value - 0.0).abs() < 1e-5);
+        for _ in 0..90 {
+            let _ = tile.step(true, M3eMotionPreset::Expressive, 0.016);
+        }
+        assert!(!tile.step(true, M3eMotionPreset::Expressive, 0.016));
+        assert!((tile.hover_spring.value - 1.0).abs() < 1e-3);
+        for _ in 0..90 {
+            let _ = tile.step(false, M3eMotionPreset::Expressive, 0.016);
+        }
+        assert!(!tile.step(false, M3eMotionPreset::Expressive, 0.016));
+        assert!(tile.hover_spring.value.abs() < 1e-3);
     }
 }

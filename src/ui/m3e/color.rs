@@ -65,6 +65,15 @@ pub struct M3ePalette {
     pub inverse_on_surface: Color32,
     pub inverse_primary: Color32,
     pub scrim: Color32,
+
+    // Static M3E Expressive Collage Backdrop tokens
+    pub bg_base: Color32,
+    pub bg_pastel: Color32,
+    pub bg_lobe: Color32,
+    pub bg_scallop: Color32,
+    pub bg_dash: Color32,
+    pub bg_doodle: Color32,
+    pub bg_doodle_2: Color32,
 }
 
 impl M3ePalette {
@@ -442,10 +451,41 @@ pub fn generate_palette(
         M3eContrast::High => (0.030, 0.105, 0.105),
     };
 
-    let surface_c = spec.neutral_c.min(if is_dark { 0.014 } else { 0.012 });
-    let tone_neutral = |l: f32| oklch_to_color(l.clamp(0.0, 1.0), surface_c, spec.neutral_h);
+    let (base_surf_c, surf_h) = match scheme {
+        M3eColorScheme::Monochrome => (0.0_f32, 0.0_f32),
+        M3eColorScheme::Neutral => (spec.neutral_c.max(0.018), spec.neutral_h),
+        _ => {
+            // Attenuate muddy yellow-olive hues in dark mode while keeping surfaces richly chromatic.
+            let is_olive = is_dark && (58.0..=118.0).contains(&spec.neutral_h);
+            let h = if is_olive {
+                (spec.neutral_h - 18.0).rem_euclid(360.0)
+            } else {
+                spec.neutral_h
+            };
+            let c = if is_dark {
+                if is_olive { 0.048 } else { 0.088 }
+            } else {
+                0.030
+            };
+            (c, h)
+        }
+    };
+
+    let tone_surf = |l: f32, c_mul: f32| {
+        oklch_to_color(l.clamp(0.0, 1.0), (base_surf_c * c_mul).clamp(0.0, 0.16), surf_h)
+    };
+    let dark_surf_headroom = |l: f32, c_mul: f32| {
+        make_bg_with_headroom(
+            l,
+            (base_surf_c * c_mul).clamp(0.0, 0.16),
+            surf_h,
+            true,
+            min_ratio,
+        )
+    };
 
     let (
+        bg_base,
         surface_dim,
         surface,
         surface_container_lowest,
@@ -456,25 +496,27 @@ pub fn generate_palette(
         surface_bright,
     ) = if is_dark {
         (
-            tone_neutral(0.150 - surf_shift * 0.5),
-            tone_neutral(0.165 - surf_shift * 0.5),
-            tone_neutral(0.135 - surf_shift * 0.5),
-            tone_neutral(0.195 - surf_shift * 0.3),
-            tone_neutral(0.225 - surf_shift * 0.2),
-            tone_neutral(0.255),
-            tone_neutral(0.290 + surf_shift * 0.3),
-            tone_neutral(0.335 + surf_shift * 0.4),
+            tone_surf(0.175 - surf_shift * 0.6, 0.72),
+            tone_surf(0.155 - surf_shift * 0.6, 0.68),
+            tone_surf(0.258 - surf_shift * 0.4, 1.05),
+            tone_surf(0.145 - surf_shift * 0.6, 0.65),
+            tone_surf(0.205 - surf_shift * 0.45, 0.85),
+            tone_surf(0.258 - surf_shift * 0.4, 1.05),
+            dark_surf_headroom((0.365 - surf_shift * 0.8).max(0.22), 1.38),
+            dark_surf_headroom((0.435 - surf_shift * 1.1).max(0.25), 1.55),
+            dark_surf_headroom((0.470 - surf_shift * 1.2).max(0.27), 1.58),
         )
     } else {
         (
-            tone_neutral(0.900),
-            tone_neutral(0.980 + surf_shift * 0.2),
-            tone_neutral((0.992 + surf_shift * 0.2).min(1.0)),
-            tone_neutral(0.962 + surf_shift * 0.25),
-            tone_neutral(0.942 + surf_shift * 0.3),
-            tone_neutral(0.922 + surf_shift * 0.35),
-            tone_neutral(0.900 + surf_shift * 0.4),
-            tone_neutral((0.985 + surf_shift * 0.2).min(1.0)),
+            tone_surf(0.935, 1.25),
+            tone_surf(0.895, 1.10),
+            tone_surf((0.992 + surf_shift * 0.15).min(1.0), 0.12),
+            Color32::WHITE,
+            tone_surf((0.992 + surf_shift * 0.15).min(1.0), 0.15),
+            tone_surf((0.985 + surf_shift * 0.2).min(1.0), 0.25),
+            tone_surf(0.948 + surf_shift * 0.25, 0.70),
+            tone_surf(0.918 + surf_shift * 0.30, 0.92),
+            Color32::WHITE,
         )
     };
 
@@ -490,28 +532,28 @@ pub fn generate_palette(
     ];
 
     let on_surface_base_l = if is_dark {
-        0.92 + surf_shift * 2.0
+        0.96 + surf_shift * 0.8
     } else {
-        0.19 - surf_shift * 3.0
+        0.19 - surf_shift * 2.5
     };
     let on_surface = ensure_contrast_against(
         on_surface_base_l,
-        surface_c * 0.5,
-        spec.neutral_h,
+        (base_surf_c * 0.35).min(0.03),
+        surf_h,
         &all_surfaces,
         min_ratio,
         is_dark,
     );
 
     let on_surface_var_base_l = if is_dark {
-        0.78 + surf_shift * 4.5
+        0.83 + surf_shift * 2.8
     } else {
-        0.36 - surf_shift * 5.0
+        0.35 - surf_shift * 4.5
     };
     let on_surface_variant = ensure_contrast_against(
         on_surface_var_base_l,
-        spec.neutral_var_c,
-        spec.neutral_h,
+        spec.neutral_var_c.max(base_surf_c * 0.55),
+        surf_h,
         &all_surfaces,
         min_ratio,
         is_dark,
@@ -579,32 +621,32 @@ pub fn generate_palette(
 
     let outline = oklch_to_color(
         if is_dark {
-            (0.62 + accent_shift * 1.4).min(0.84)
+            (0.64 + accent_shift * 1.4).min(0.86)
         } else {
             (0.50 - accent_shift * 1.6).max(0.24)
         },
-        spec.neutral_var_c,
-        spec.neutral_h,
+        spec.neutral_var_c.max(base_surf_c * 0.5),
+        surf_h,
     );
     let outline_variant = oklch_to_color(
         if is_dark {
-            (0.36 + accent_shift * 1.2).min(0.58)
+            (0.38 + accent_shift * 1.2).min(0.60)
         } else {
             (0.78 - accent_shift * 1.8).max(0.48)
         },
-        spec.neutral_var_c,
-        spec.neutral_h,
+        spec.neutral_var_c.max(base_surf_c * 0.5),
+        surf_h,
     );
 
     let inverse_surface = if is_dark {
-        oklch_to_color(0.91 + surf_shift, surface_c, spec.neutral_h)
+        oklch_to_color(0.92 + surf_shift, base_surf_c * 0.3, surf_h)
     } else {
-        oklch_to_color(0.24 - surf_shift, surface_c, spec.neutral_h)
+        oklch_to_color(0.24 - surf_shift, base_surf_c * 0.5, surf_h)
     };
     let inverse_on_surface = ensure_contrast_against(
-        if is_dark { 0.22 } else { 0.94 },
-        surface_c * 0.5,
-        spec.neutral_h,
+        if is_dark { 0.20 } else { 0.94 },
+        base_surf_c * 0.25,
+        surf_h,
         &[inverse_surface],
         min_ratio,
         !is_dark,
@@ -617,6 +659,9 @@ pub fn generate_palette(
         min_ratio,
         !is_dark,
     );
+
+    let (bg_pastel, bg_lobe, bg_scallop, bg_dash, bg_doodle, bg_doodle_2) =
+        build_collage_tokens(&spec, surf_h, is_dark);
 
     M3ePalette {
         surface_dim,
@@ -651,6 +696,61 @@ pub fn generate_palette(
         inverse_on_surface,
         inverse_primary,
         scrim: Color32::BLACK,
+        bg_base,
+        bg_pastel,
+        bg_lobe,
+        bg_scallop,
+        bg_dash,
+        bg_doodle,
+        bg_doodle_2,
+    }
+}
+
+fn build_collage_tokens(
+    spec: &SchemeSpec,
+    surf_h: f32,
+    is_dark: bool,
+) -> (Color32, Color32, Color32, Color32, Color32, Color32) {
+    if spec.primary_c <= 0.001 {
+        return if is_dark {
+            (
+                oklch_to_color(0.28, 0.0, 0.0),
+                oklch_to_color(0.24, 0.0, 0.0),
+                oklch_to_color(0.22, 0.0, 0.0),
+                oklch_to_color(0.45, 0.0, 0.0),
+                oklch_to_color(0.32, 0.0, 0.0),
+                oklch_to_color(0.40, 0.0, 0.0),
+            )
+        } else {
+            (
+                oklch_to_color(0.86, 0.0, 0.0),
+                oklch_to_color(0.82, 0.0, 0.0),
+                oklch_to_color(0.88, 0.0, 0.0),
+                oklch_to_color(0.66, 0.0, 0.0),
+                oklch_to_color(0.84, 0.0, 0.0),
+                oklch_to_color(0.76, 0.0, 0.0),
+            )
+        };
+    }
+
+    if is_dark {
+        (
+            oklch_to_color(0.34, 0.085, (spec.primary_h + 18.0).rem_euclid(360.0)),
+            oklch_to_color(0.27, 0.115, spec.secondary_h),
+            oklch_to_color(0.24, 0.095, surf_h),
+            oklch_to_color(0.56, 0.110, spec.primary_h),
+            oklch_to_color(0.38, 0.095, spec.tertiary_h),
+            oklch_to_color(0.54, 0.115, spec.tertiary_h),
+        )
+    } else {
+        (
+            oklch_to_color(0.87, 0.068, (spec.primary_h + 14.0).rem_euclid(360.0)),
+            oklch_to_color(0.83, 0.085, spec.secondary_h),
+            oklch_to_color(0.89, 0.058, surf_h),
+            oklch_to_color(0.64, 0.115, spec.primary_h),
+            oklch_to_color(0.88, 0.085, spec.tertiary_h),
+            oklch_to_color(0.81, 0.125, spec.tertiary_h),
+        )
     }
 }
 
@@ -666,7 +766,168 @@ pub fn palette_for_preset(
         M3eColorPreset::Monochrome => M3eColorScheme::Monochrome,
         _ => scheme,
     };
-    generate_palette(preset.seed_rgb(), effective_scheme, contrast, is_dark)
+    let mut p = generate_palette(preset.seed_rgb(), effective_scheme, contrast, is_dark);
+
+    if effective_scheme == M3eColorScheme::Expressive && contrast == M3eContrast::Standard {
+        apply_curated_preset_anchors(preset, is_dark, &mut p);
+        enforce_palette_contrast(is_dark, contrast_floor(contrast), &mut p);
+    }
+    p
+}
+
+fn apply_curated_preset_anchors(preset: M3eColorPreset, is_dark: bool, p: &mut M3ePalette) {
+    match (preset, is_dark) {
+        (M3eColorPreset::Indigo, true) => {
+            p.bg_base = Color32::from_rgb(0x11, 0x0E, 0x24);
+            p.surface_dim = Color32::from_rgb(0x0E, 0x0B, 0x1E);
+            p.surface_container_lowest = Color32::from_rgb(0x0D, 0x0A, 0x1C);
+            p.surface_container_low = Color32::from_rgb(0x18, 0x13, 0x36);
+            p.surface = Color32::from_rgb(0x26, 0x1E, 0x54);
+            p.surface_container = Color32::from_rgb(0x26, 0x1E, 0x54);
+            p.surface_container_high = Color32::from_rgb(0x42, 0x36, 0x8E);
+            p.surface_container_highest = Color32::from_rgb(0x56, 0x47, 0xB0);
+            p.surface_bright = Color32::from_rgb(0x5E, 0x4E, 0xBC);
+            p.primary = Color32::from_rgb(0xC8, 0xB8, 0xFF);
+            p.on_primary = Color32::from_rgb(0x1E, 0x10, 0x4D);
+            p.primary_container = Color32::from_rgb(0x58, 0x43, 0xBE);
+            p.on_primary_container = Color32::from_rgb(0xF4, 0xF0, 0xFF);
+            p.secondary_container = Color32::from_rgb(0x3D, 0x33, 0x7A);
+            p.on_secondary_container = Color32::from_rgb(0xE6, 0xDF, 0xFF);
+            p.tertiary = Color32::from_rgb(0xFF, 0xD8, 0x59);
+            p.on_tertiary = Color32::from_rgb(0x2C, 0x20, 0x00);
+            p.on_surface = Color32::from_rgb(0xF8, 0xF5, 0xFF);
+            p.on_surface_variant = Color32::from_rgb(0xC5, 0xBB, 0xE8);
+            p.bg_pastel = Color32::from_rgb(0x36, 0x29, 0x74);
+            p.bg_lobe = Color32::from_rgb(0x2B, 0x20, 0x62);
+            p.bg_scallop = Color32::from_rgb(0x20, 0x18, 0x4A);
+            p.bg_dash = Color32::from_rgb(0x7B, 0x67, 0xE8);
+            p.bg_doodle = Color32::from_rgb(0x4E, 0x3E, 0x9C);
+            p.bg_doodle_2 = Color32::from_rgb(0x88, 0x74, 0x32);
+        }
+        (M3eColorPreset::Indigo, false) => {
+            p.bg_base = Color32::from_rgb(0xEC, 0xE6, 0xFF);
+            p.surface_dim = Color32::from_rgb(0xDF, 0xD5, 0xFF);
+            p.surface_container_lowest = Color32::WHITE;
+            p.surface_container_low = Color32::WHITE;
+            p.surface = Color32::WHITE;
+            p.surface_container = Color32::WHITE;
+            p.surface_container_high = Color32::from_rgb(0xF4, 0xF0, 0xFF);
+            p.surface_container_highest = Color32::from_rgb(0xE8, 0xE0, 0xFF);
+            p.surface_bright = Color32::WHITE;
+            p.primary = Color32::from_rgb(0x57, 0x3C, 0xC4);
+            p.on_primary = Color32::WHITE;
+            p.primary_container = Color32::from_rgb(0xDF, 0xD5, 0xFF);
+            p.on_primary_container = Color32::from_rgb(0x1A, 0x14, 0x33);
+            p.secondary_container = Color32::from_rgb(0xEB, 0xE4, 0xFF);
+            p.on_secondary_container = Color32::from_rgb(0x24, 0x19, 0x4D);
+            p.tertiary = Color32::from_rgb(0xFF, 0xB7, 0x03);
+            p.on_tertiary = Color32::from_rgb(0x2C, 0x1D, 0x00);
+            p.on_surface = Color32::from_rgb(0x1A, 0x14, 0x33);
+            p.on_surface_variant = Color32::from_rgb(0x4E, 0x43, 0x7A);
+            p.bg_pastel = Color32::from_rgb(0xDF, 0xD4, 0xFF);
+            p.bg_lobe = Color32::from_rgb(0xCF, 0xBF, 0xFF);
+            p.bg_scallop = Color32::from_rgb(0xE4, 0xDB, 0xFF);
+            p.bg_dash = Color32::from_rgb(0x7B, 0x61, 0xE8);
+            p.bg_doodle = Color32::from_rgb(0xFF, 0xE2, 0x99);
+            p.bg_doodle_2 = Color32::from_rgb(0xFF, 0xC9, 0x4D);
+        }
+        (M3eColorPreset::OceanBlue, true) => {
+            p.bg_base = Color32::from_rgb(0x08, 0x13, 0x26);
+            p.surface_dim = Color32::from_rgb(0x06, 0x0F, 0x1F);
+            p.surface_container_lowest = Color32::from_rgb(0x06, 0x0E, 0x1C);
+            p.surface_container_low = Color32::from_rgb(0x0F, 0x20, 0x3B);
+            p.surface = Color32::from_rgb(0x16, 0x2D, 0x4F);
+            p.surface_container = Color32::from_rgb(0x16, 0x2D, 0x4F);
+            p.surface_container_high = Color32::from_rgb(0x20, 0x41, 0x6F);
+            p.surface_container_highest = Color32::from_rgb(0x2B, 0x52, 0x8A);
+            p.surface_bright = Color32::from_rgb(0x32, 0x5C, 0x99);
+            p.primary = Color32::from_rgb(0x99, 0xD0, 0xFF);
+            p.on_primary = Color32::from_rgb(0x06, 0x21, 0x3D);
+            p.primary_container = Color32::from_rgb(0x1F, 0x5E, 0xB0);
+            p.on_primary_container = Color32::from_rgb(0xEC, 0xF5, 0xFF);
+            p.tertiary = Color32::from_rgb(0x7A, 0xF2, 0xC8);
+            p.on_tertiary = Color32::from_rgb(0x03, 0x2B, 0x1E);
+            p.bg_pastel = Color32::from_rgb(0x17, 0x34, 0x5C);
+            p.bg_lobe = Color32::from_rgb(0x13, 0x2B, 0x4D);
+            p.bg_scallop = Color32::from_rgb(0x0E, 0x20, 0x3B);
+            p.bg_dash = Color32::from_rgb(0x46, 0x92, 0xEC);
+            p.bg_doodle = Color32::from_rgb(0x1D, 0x49, 0x61);
+            p.bg_doodle_2 = Color32::from_rgb(0x36, 0x7A, 0x6A);
+        }
+        (M3eColorPreset::Emerald, true) => {
+            p.bg_base = Color32::from_rgb(0x07, 0x19, 0x14);
+            p.surface_dim = Color32::from_rgb(0x05, 0x14, 0x10);
+            p.surface_container_lowest = Color32::from_rgb(0x05, 0x12, 0x0E);
+            p.surface_container_low = Color32::from_rgb(0x0C, 0x26, 0x1F);
+            p.surface = Color32::from_rgb(0x12, 0x33, 0x2A);
+            p.surface_container = Color32::from_rgb(0x12, 0x33, 0x2A);
+            p.surface_container_high = Color32::from_rgb(0x1A, 0x47, 0x3B);
+            p.surface_container_highest = Color32::from_rgb(0x23, 0x5C, 0x4D);
+            p.surface_bright = Color32::from_rgb(0x2A, 0x68, 0x57);
+            p.primary = Color32::from_rgb(0x86, 0xF0, 0xC5);
+            p.on_primary = Color32::from_rgb(0x03, 0x2B, 0x1C);
+            p.primary_container = Color32::from_rgb(0x1C, 0x6E, 0x54);
+            p.on_primary_container = Color32::from_rgb(0xEA, 0xFF, 0xF5);
+            p.tertiary = Color32::from_rgb(0xFF, 0xD8, 0x70);
+            p.on_tertiary = Color32::from_rgb(0x2C, 0x20, 0x00);
+            p.bg_pastel = Color32::from_rgb(0x14, 0x3D, 0x31);
+            p.bg_lobe = Color32::from_rgb(0x0F, 0x31, 0x27);
+            p.bg_scallop = Color32::from_rgb(0x0B, 0x24, 0x1D);
+            p.bg_dash = Color32::from_rgb(0x3B, 0xB8, 0x8A);
+            p.bg_doodle = Color32::from_rgb(0x2D, 0x4B, 0x30);
+            p.bg_doodle_2 = Color32::from_rgb(0x78, 0x6A, 0x2E);
+        }
+        (M3eColorPreset::Coral, true) => {
+            p.bg_base = Color32::from_rgb(0x19, 0x09, 0x10);
+            p.surface_dim = Color32::from_rgb(0x14, 0x07, 0x0D);
+            p.surface_container_lowest = Color32::from_rgb(0x12, 0x06, 0x0B);
+            p.surface_container_low = Color32::from_rgb(0x29, 0x10, 0x1B);
+            p.surface = Color32::from_rgb(0x3B, 0x17, 0x27);
+            p.surface_container = Color32::from_rgb(0x3B, 0x17, 0x27);
+            p.surface_container_high = Color32::from_rgb(0x52, 0x21, 0x36);
+            p.surface_container_highest = Color32::from_rgb(0x69, 0x2B, 0x46);
+            p.surface_bright = Color32::from_rgb(0x75, 0x32, 0x4F);
+            p.primary = Color32::from_rgb(0xFF, 0xAB, 0xC0);
+            p.on_primary = Color32::from_rgb(0x3D, 0x08, 0x1B);
+            p.primary_container = Color32::from_rgb(0x94, 0x2F, 0x52);
+            p.on_primary_container = Color32::from_rgb(0xFF, 0xF0, 0xF4);
+            p.tertiary = Color32::from_rgb(0xFF, 0xCE, 0x78);
+            p.on_tertiary = Color32::from_rgb(0x2C, 0x1D, 0x00);
+            p.bg_pastel = Color32::from_rgb(0x4D, 0x1E, 0x32);
+            p.bg_lobe = Color32::from_rgb(0x3F, 0x17, 0x28);
+            p.bg_scallop = Color32::from_rgb(0x2B, 0x10, 0x1C);
+            p.bg_dash = Color32::from_rgb(0xD8, 0x58, 0x82);
+            p.bg_doodle = Color32::from_rgb(0x57, 0x31, 0x26);
+            p.bg_doodle_2 = Color32::from_rgb(0x88, 0x6B, 0x34);
+        }
+        _ => {}
+    }
+}
+
+fn enforce_palette_contrast(is_dark: bool, min_ratio: f32, p: &mut M3ePalette) {
+    let all_surfaces = [
+        p.surface_dim,
+        p.surface,
+        p.surface_container_lowest,
+        p.surface_container_low,
+        p.surface_container,
+        p.surface_container_high,
+        p.surface_container_highest,
+        p.surface_bright,
+    ];
+    let ensure_pair = |fg: &mut Color32, bgs: &[Color32], prefer_lighter: bool| {
+        if bgs.iter().all(|&bg| contrast_ratio(*fg, bg) >= min_ratio) {
+            return;
+        }
+        let (l, c, h) = rgb_to_oklch(fg.r(), fg.g(), fg.b());
+        *fg = ensure_contrast_against(l, c, h, bgs, min_ratio, prefer_lighter);
+    };
+    ensure_pair(&mut p.on_surface, &all_surfaces, is_dark);
+    ensure_pair(&mut p.on_surface_variant, &all_surfaces, is_dark);
+    ensure_pair(&mut p.on_primary, &[p.primary], !is_dark);
+    ensure_pair(&mut p.on_primary_container, &[p.primary_container], is_dark);
+    ensure_pair(&mut p.on_secondary_container, &[p.secondary_container], is_dark);
+    ensure_pair(&mut p.on_tertiary, &[p.tertiary], !is_dark);
 }
 
 #[cfg(test)]
@@ -899,12 +1160,13 @@ mod tests {
     }
 
     #[test]
-    fn presets_produce_9_distinct_palettes_with_clean_neutral_surfaces() {
+    fn presets_produce_11_distinct_palettes_with_chromatic_surfaces_and_collage_tokens() {
         for scheme in M3eColorScheme::ALL {
             if scheme == M3eColorScheme::Monochrome {
                 continue;
             }
             for contrast in M3eContrast::ALL {
+                let floor = contrast_floor(contrast);
                 for is_dark in [true, false] {
                     let mut signatures = HashSet::new();
                     for preset in M3eColorPreset::ALL {
@@ -920,15 +1182,31 @@ mod tests {
                             p.surface_bright,
                         ];
                         for s in surfaces {
-                            let (_l, c, _h) = rgb_to_oklch(s.r(), s.g(), s.b());
-                            assert!(
-                                c <= 0.02,
-                                "surface chroma {c:.4} > 0.02 for preset={preset:?} scheme={scheme:?} contrast={contrast:?} dark={is_dark}"
-                            );
+                            assert_eq!(s.a(), 255);
+                            assert!(contrast_ratio(p.on_surface, s) >= floor);
+                            assert!(contrast_ratio(p.on_surface_variant, s) >= floor);
                         }
+                        for c in [
+                            p.bg_base,
+                            p.bg_pastel,
+                            p.bg_lobe,
+                            p.bg_scallop,
+                            p.bg_dash,
+                            p.bg_doodle,
+                            p.bg_doodle_2,
+                        ] {
+                            assert_eq!(c.a(), 255, "collage token must be opaque");
+                        }
+                        let (_l, sc, _h) = rgb_to_oklch(p.surface.r(), p.surface.g(), p.surface.b());
                         if preset == M3eColorPreset::Monochrome {
                             let (_l, pc, _h) = rgb_to_oklch(p.primary.r(), p.primary.g(), p.primary.b());
                             assert!(pc < 0.01, "Monochrome preset primary should be zero chroma, got {pc:.4}");
+                            assert!(sc < 0.01, "Monochrome preset surface should be zero chroma, got {sc:.4}");
+                        } else if is_dark && scheme != M3eColorScheme::Neutral {
+                            assert!(
+                                sc >= 0.030,
+                                "dark chromatic surface chroma {sc:.4} < 0.030 for preset={preset:?} scheme={scheme:?} contrast={contrast:?}"
+                            );
                         }
                         let sig = (
                             p.primary.to_array(),
@@ -940,9 +1218,60 @@ mod tests {
                             "preset {preset:?} collided under scheme={scheme:?} contrast={contrast:?} dark={is_dark}"
                         );
                     }
-                    assert_eq!(signatures.len(), 9);
+                    assert_eq!(signatures.len(), M3eColorPreset::ALL.len());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn curated_expressive_presets_match_rich_dark_and_light_collage_anchors() {
+        let indigo_dark = palette_for_preset(
+            M3eColorPreset::Indigo,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        assert_eq!(indigo_dark.bg_base, Color32::from_rgb(0x11, 0x0E, 0x24));
+        assert_eq!(indigo_dark.surface, Color32::from_rgb(0x26, 0x1E, 0x54));
+        assert_eq!(indigo_dark.primary, Color32::from_rgb(0xC8, 0xB8, 0xFF));
+        assert_eq!(indigo_dark.tertiary, Color32::from_rgb(0xFF, 0xD8, 0x59));
+
+        let indigo_light = palette_for_preset(
+            M3eColorPreset::Indigo,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            false,
+        );
+        assert_eq!(indigo_light.bg_base, Color32::from_rgb(0xEC, 0xE6, 0xFF));
+        assert_eq!(indigo_light.surface, Color32::WHITE);
+        assert_eq!(indigo_light.primary, Color32::from_rgb(0x57, 0x3C, 0xC4));
+
+        for (preset, expected_bg, expected_surface) in [
+            (
+                M3eColorPreset::OceanBlue,
+                Color32::from_rgb(0x08, 0x13, 0x26),
+                Color32::from_rgb(0x16, 0x2D, 0x4F),
+            ),
+            (
+                M3eColorPreset::Emerald,
+                Color32::from_rgb(0x07, 0x19, 0x14),
+                Color32::from_rgb(0x12, 0x33, 0x2A),
+            ),
+            (
+                M3eColorPreset::Coral,
+                Color32::from_rgb(0x19, 0x09, 0x10),
+                Color32::from_rgb(0x3B, 0x17, 0x27),
+            ),
+        ] {
+            let pal = palette_for_preset(
+                preset,
+                M3eColorScheme::Expressive,
+                M3eContrast::Standard,
+                true,
+            );
+            assert_eq!(pal.bg_base, expected_bg);
+            assert_eq!(pal.surface, expected_surface);
         }
     }
 

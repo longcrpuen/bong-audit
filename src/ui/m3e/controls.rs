@@ -13,7 +13,7 @@ use egui::{
 
 use crate::ui::classic::vector::{IconKey, paint_icon};
 use crate::ui::color::{mix_rgb, unorm_tint};
-use crate::ui::fonts::medium;
+use crate::ui::fonts::{m3e_medium, medium};
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::motion::{
     DEFAULT_EFFECTS, FAST_EFFECTS, FAST_SPATIAL, LOADING_MORPH, Spring1D, SpringSpec,
@@ -60,6 +60,14 @@ fn corner_u8(radius: f32) -> CornerRadius {
 
 #[inline]
 fn font_medium(ctx: &egui::Context, size: f32) -> FontId {
+    let has_m3e = ctx.fonts(|f| {
+        f.families()
+            .iter()
+            .any(|fam| *fam == FontFamily::Name("m3e_medium".into()))
+    });
+    if has_m3e {
+        return m3e_medium(size);
+    }
     let has_custom = ctx.fonts(|f| {
         f.families()
             .iter()
@@ -888,6 +896,7 @@ pub fn m3e_transport_button_group(
 
 pub type UtilityGroupState = ButtonGroupState<4>;
 
+#[allow(dead_code)]
 pub struct UtilityGroupOutput {
     pub toggle_like: bool,
     pub toggle_shuffle: bool,
@@ -1294,6 +1303,271 @@ pub fn paint_nav_active_shape(
             Color32::WHITE,
         );
     }
+}
+
+/// Compact monospace codec/stream pill chip (`primary_container` / `on_primary_container`).
+pub fn m3e_codec_chip(ui: &mut Ui, text: &str, palette: &M3ePalette) {
+    let font = FontId::new(11.0, FontFamily::Monospace);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, palette.on_primary_container);
+    let size = galley.size() + vec2(18.0, 9.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let r = corner_u8(rect.height() * 0.5);
+        ui.painter()
+            .rect_filled(rect, r, palette.primary_container);
+        ui.painter().galley(
+            rect.center() - galley.size() * 0.5,
+            galley,
+            palette.on_primary_container,
+        );
+    }
+}
+
+/// Persistent spring state for floating top-bar pill navigation tabs (`pill -> 14 px` rounded rect).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NavPillTabState {
+    pub active_spring: Spring1D,
+    synced: bool,
+}
+
+impl Default for NavPillTabState {
+    fn default() -> Self {
+        Self {
+            active_spring: Spring1D::new(0.0, FAST_SPATIAL),
+            synced: false,
+        }
+    }
+}
+
+impl NavPillTabState {
+    pub fn step(&mut self, active: bool, motion: M3eMotionPreset, dt_secs: f32) -> bool {
+        let spec = SpringSpec::from_preset(motion);
+        self.active_spring.set_spec(spec);
+        let target = if active { 1.0 } else { 0.0 };
+        if !self.synced {
+            self.active_spring.snap(target);
+            self.synced = true;
+            return false;
+        }
+        self.active_spring.set_target(target);
+        self.active_spring.step(dt_secs)
+    }
+}
+
+/// Floating pill navigation tab that spring-morphs from full pill into a `14 px` rounded
+/// rectangle with `primary` fill / `on_primary` text when active.
+pub fn m3e_nav_pill_tab(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    palette: &M3ePalette,
+    motion: M3eMotionPreset,
+    state: &mut NavPillTabState,
+) -> (Response, bool) {
+    let dt = ui.input(|i| i.stable_dt);
+    let needs_repaint = state.step(active, motion, dt);
+
+    let font = font_medium(ui.ctx(), 13.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, palette.on_surface);
+    let size = vec2((galley.size().x + 28.0).max(64.0), 34.0);
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
+    resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+
+    if ui.is_rect_visible(rect) {
+        let t = state.active_spring.value;
+        let t_col = t.clamp(0.0, 1.0);
+        let pill_r = rect.height() * 0.5;
+        let active_r = 14.0_f32.min(pill_r);
+        let r = (pill_r + (active_r - pill_r) * t).clamp(10.0, pill_r);
+        let rounding = corner_u8(r);
+
+        let painter = ui.painter();
+        if t_col > 0.01 {
+            painter.rect_filled(rect, rounding, unorm_tint(palette.primary, t_col));
+        }
+        let fg = mix_rgb(palette.on_surface_variant, palette.on_primary, t_col);
+        let state_alpha = if resp.is_pointer_button_down_on() {
+            0.12
+        } else if resp.hovered() {
+            0.08
+        } else {
+            0.0
+        };
+        if state_alpha > 0.0 {
+            painter.rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
+        }
+        painter.galley(rect.center() - galley.size() * 0.5, galley, fg);
+    }
+
+    (resp, needs_repaint)
+}
+
+/// Compact pill action button (`Sửa & Ghim`, `M3E Studio`, CTAs) with UNORM-safe state layer.
+#[allow(clippy::too_many_arguments)]
+pub fn m3e_pill_action_button(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    active_bg: Color32,
+    active_fg: Color32,
+    inactive_bg: Color32,
+    inactive_fg: Color32,
+    height: f32,
+) -> Response {
+    let fg = if active { active_fg } else { inactive_fg };
+    let bg = if active { active_bg } else { inactive_bg };
+    let font = font_medium(ui.ctx(), 12.5);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let h = height.clamp(24.0, 48.0);
+    let size = vec2(galley.size().x + 26.0, h);
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
+    resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+
+    if ui.is_rect_visible(rect) {
+        let rounding = corner_u8(h * 0.5);
+        let painter = ui.painter();
+        painter.rect_filled(rect, rounding, bg);
+        let state_alpha = if resp.is_pointer_button_down_on() {
+            0.12
+        } else if resp.hovered() {
+            0.08
+        } else {
+            0.0
+        };
+        if state_alpha > 0.0 {
+            painter.rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
+        }
+        painter.galley(rect.center() - galley.size() * 0.5, galley, fg);
+    }
+    resp
+}
+
+/// `18px / 28px / 36px` Corner Radius M3E selector chips bound to `M3eConfig::card_radius_px`.
+pub fn m3e_corner_radius_chips(
+    ui: &mut Ui,
+    current_px: f32,
+    palette: &M3ePalette,
+) -> Option<f32> {
+    const OPTIONS: [(f32, &str); 3] = [(18.0, "18px"), (28.0, "28px"), (36.0, "36px")];
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let chip_w = ((ui.available_width() - 16.0) / 3.0).max(52.0);
+        for (val, label) in OPTIONS {
+            let selected = (current_px - val).abs() < 1.5;
+            let (bg, fg) = if selected {
+                (palette.primary, palette.on_primary)
+            } else {
+                (palette.surface_container_high, palette.on_surface)
+            };
+            let (rect, mut resp) = ui.allocate_exact_size(vec2(chip_w, 34.0), Sense::click());
+            resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            if ui.is_rect_visible(rect) {
+                let r = corner_u8(if selected { 14.0 } else { 17.0 });
+                ui.painter().rect_filled(rect, r, bg);
+                let state_alpha = if resp.is_pointer_button_down_on() {
+                    0.12
+                } else if resp.hovered() {
+                    0.08
+                } else {
+                    0.0
+                };
+                if state_alpha > 0.0 {
+                    ui.painter()
+                        .rect_filled(rect, r, unorm_tint(fg, state_alpha));
+                }
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::new(12.0, FontFamily::Monospace),
+                    fg,
+                );
+            }
+            if resp.clicked() && !selected {
+                chosen = Some(val);
+            }
+        }
+    });
+    chosen
+}
+
+/// Compact M3E pill volume slider with speaker toggle and monospace `%` readout.
+pub fn m3e_pill_volume_slider(
+    ui: &mut Ui,
+    volume: f32,
+    palette: &M3ePalette,
+    bar_w: f32,
+) -> Option<f32> {
+    let mut next_volume = None;
+    let vol = if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let speaker_key = if vol <= 0.01 {
+        IconKey::SpeakerMuted
+    } else if vol < 0.5 {
+        IconKey::SpeakerLow
+    } else {
+        IconKey::SpeakerHigh
+    };
+    let (sp_rect, mut sp_resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+    sp_resp = sp_resp.on_hover_cursor(CursorIcon::PointingHand);
+    if ui.is_rect_visible(sp_rect) {
+        if sp_resp.hovered() {
+            ui.painter().circle_filled(
+                sp_rect.center(),
+                13.0,
+                unorm_tint(palette.on_surface, 0.08),
+            );
+        }
+        paint_icon(
+            ui.painter(),
+            speaker_key,
+            sp_rect.center(),
+            14.0,
+            palette.on_surface_variant,
+        );
+    }
+    if sp_resp.clicked() {
+        next_volume = Some(if vol <= 0.01 { 0.8 } else { 0.0 });
+    }
+
+    let (track_hit, mut track_resp) =
+        ui.allocate_exact_size(vec2(bar_w.max(40.0), 22.0), Sense::click_and_drag());
+    track_resp = track_resp.on_hover_cursor(CursorIcon::PointingHand);
+    if (track_resp.dragged() || track_resp.clicked()) && track_hit.width() > 1.0 {
+        if let Some(pos) = track_resp.interact_pointer_pos() {
+            next_volume = Some(((pos.x - track_hit.left()) / track_hit.width()).clamp(0.0, 1.0));
+        }
+    }
+    if ui.is_rect_visible(track_hit) {
+        let bar_rect = Rect::from_center_size(track_hit.center(), vec2(track_hit.width(), 7.0));
+        ui.painter().rect_filled(
+            bar_rect,
+            CornerRadius::same(4),
+            palette.surface_container_highest,
+        );
+        let fill_w = (bar_rect.width() * vol).max(0.0);
+        if fill_w > 0.5 {
+            ui.painter().rect_filled(
+                Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_rect.height())),
+                CornerRadius::same(4),
+                palette.primary,
+            );
+        }
+    }
+    ui.label(
+        egui::RichText::new(format!("{:.0}%", vol * 100.0))
+            .font(FontId::new(11.0, FontFamily::Monospace))
+            .color(palette.on_surface_variant),
+    );
+    next_volume
 }
 
 #[cfg(test)]
@@ -1746,5 +2020,30 @@ mod tests {
             );
         });
         assert!(out.shapes.len() >= 2);
+    }
+
+    #[test]
+    fn nav_pill_tab_and_corner_radius_chips_settle_cleanly() {
+        let ctx = egui::Context::default();
+        let palette = test_palette();
+        let mut tab = NavPillTabState::default();
+        let mut picked_radius = None;
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (_r, rep) = m3e_nav_pill_tab(
+                    ui,
+                    "Đang phát",
+                    true,
+                    &palette,
+                    M3eMotionPreset::Expressive,
+                    &mut tab,
+                );
+                assert!(!rep, "first synced frame must be settled");
+                picked_radius = m3e_corner_radius_chips(ui, 28.0, &palette);
+            });
+        });
+        assert!(picked_radius.is_none());
+        assert!((tab.active_spring.value - 1.0).abs() < 1e-4);
     }
 }

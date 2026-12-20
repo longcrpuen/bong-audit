@@ -148,8 +148,10 @@ pub fn m3e_seed_source_label(lang: AppLanguage, source: M3eSeedSource) -> &'stat
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn m3e_color_preset_label(lang: AppLanguage, preset: M3eColorPreset) -> &'static str {
     match preset {
-        M3eColorPreset::OceanBlue => tr(lang, "Xanh dương", "Ocean Blue"),
         M3eColorPreset::Indigo => tr(lang, "Chàm", "Indigo"),
+        M3eColorPreset::OceanBlue => tr(lang, "Xanh dương", "Ocean Blue"),
+        M3eColorPreset::Emerald => tr(lang, "Ngọc lục bảo", "Emerald"),
+        M3eColorPreset::Coral => tr(lang, "San hô", "Coral"),
         M3eColorPreset::Sage => tr(lang, "Xanh xô thơm", "Sage"),
         M3eColorPreset::Teal => tr(lang, "Xanh ngọc", "Teal"),
         M3eColorPreset::Rose => tr(lang, "Hồng phấn", "Rose"),
@@ -225,11 +227,29 @@ pub enum M3eTextKey {
     OnlineBadge,
     ExpandNav,
     CollapseNav,
+    NowPlaying,
+    EditAndPin,
+    RecentAndRecommended,
+    HoverToMorph,
+    LikedTab,
+    OpenMorphDisc,
+    PlayShuffleNow,
+    PlayAll,
+    ExpressivePalette,
+    LightModeSwitch,
+    CanvasWidgets,
+    WidgetRecentMorph,
+    WidgetUpNextQueue,
+    ToggleEditPinFrame,
+    CardCornerRadius,
+    WidgetMorphDisc,
+    WidgetPlayer,
+    TopResult,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl M3eTextKey {
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 65] = [
         Self::UiFamily,
         Self::DarkMode,
         Self::LightMode,
@@ -277,6 +297,24 @@ impl M3eTextKey {
         Self::OnlineBadge,
         Self::ExpandNav,
         Self::CollapseNav,
+        Self::NowPlaying,
+        Self::EditAndPin,
+        Self::RecentAndRecommended,
+        Self::HoverToMorph,
+        Self::LikedTab,
+        Self::OpenMorphDisc,
+        Self::PlayShuffleNow,
+        Self::PlayAll,
+        Self::ExpressivePalette,
+        Self::LightModeSwitch,
+        Self::CanvasWidgets,
+        Self::WidgetRecentMorph,
+        Self::WidgetUpNextQueue,
+        Self::ToggleEditPinFrame,
+        Self::CardCornerRadius,
+        Self::WidgetMorphDisc,
+        Self::WidgetPlayer,
+        Self::TopResult,
     ];
 }
 
@@ -330,7 +368,7 @@ pub fn m3e_text(lang: AppLanguage, key: M3eTextKey) -> &'static str {
         M3eTextKey::BentoEditorialSplit => "Editorial Split",
         M3eTextKey::BentoMinimalZen => "Minimal Zen",
         M3eTextKey::BentoStudio => "Bento Studio",
-        M3eTextKey::M3eSettings => tr(lang, "Tùy chỉnh M3E", "M3E Studio"),
+        M3eTextKey::M3eSettings => "M3E Studio",
         M3eTextKey::WidgetCatalog => tr(lang, "Thêm thẻ", "Add widgets"),
         M3eTextKey::WidgetHeroArt => tr(lang, "Bìa nhạc", "Album Art"),
         M3eTextKey::WidgetPlayerControls => tr(lang, "Điều khiển phát", "Player Controls"),
@@ -348,6 +386,24 @@ pub fn m3e_text(lang: AppLanguage, key: M3eTextKey) -> &'static str {
         M3eTextKey::OnlineBadge => tr(lang, "Trực tuyến", "Online"),
         M3eTextKey::ExpandNav => tr(lang, "Mở rộng menu", "Expand rail"),
         M3eTextKey::CollapseNav => tr(lang, "Thu gọn menu", "Collapse rail"),
+        M3eTextKey::NowPlaying => tr(lang, "Đang phát", "Now Playing"),
+        M3eTextKey::EditAndPin => tr(lang, "Sửa & Ghim", "Edit & Pin"),
+        M3eTextKey::RecentAndRecommended => tr(lang, "Gần đây & Gợi ý", "Recent & Recommended"),
+        M3eTextKey::HoverToMorph => tr(lang, "Rê chuột để Morph", "Hover to Morph"),
+        M3eTextKey::LikedTab => tr(lang, "Đã thích", "Liked"),
+        M3eTextKey::OpenMorphDisc => tr(lang, "Mở Đĩa Morph", "Open Morph Disc"),
+        M3eTextKey::PlayShuffleNow => tr(lang, "Phát trộn ngay", "Shuffle Play"),
+        M3eTextKey::PlayAll => tr(lang, "Phát tất cả", "Play All"),
+        M3eTextKey::ExpressivePalette => tr(lang, "Bảng màu Expressive", "Expressive Palette"),
+        M3eTextKey::LightModeSwitch => tr(lang, "Chế độ sáng (Light)", "Light Mode"),
+        M3eTextKey::CanvasWidgets => tr(lang, "Widget trên Canvas (Ghim / Ẩn)", "Canvas Widgets (Pin / Hide)"),
+        M3eTextKey::WidgetRecentMorph => tr(lang, "Gần đây & Gợi ý (Morph)", "Recent & Recommended (Morph)"),
+        M3eTextKey::WidgetUpNextQueue => tr(lang, "Hàng đợi Tiếp theo", "Up Next Queue"),
+        M3eTextKey::ToggleEditPinFrame => tr(lang, "Bật khung Sửa & Ghim", "Enable Edit & Pin Mode"),
+        M3eTextKey::CardCornerRadius => tr(lang, "Bo góc thẻ (Corner Radius)", "Card Corner Radius"),
+        M3eTextKey::WidgetMorphDisc => tr(lang, "Đĩa Morph", "Morph Disc"),
+        M3eTextKey::WidgetPlayer => tr(lang, "Trình phát", "Player"),
+        M3eTextKey::TopResult => tr(lang, "Kết quả hàng đầu", "Top Result"),
     }
 }
 

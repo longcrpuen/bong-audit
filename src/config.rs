@@ -177,6 +177,9 @@ pub const M3E_GRID_COLS: u8 = 12;
 pub const M3E_GRID_MAX_H: u8 = 12;
 pub const DEFAULT_M3E_ALBUM_SHAPE: &str = "cookie_9";
 pub const DEFAULT_M3E_BENTO_PRESET: &str = "center_stage";
+pub const M3E_CARD_RADIUS_DEFAULT: f32 = 28.0;
+pub const M3E_CARD_RADIUS_MIN: f32 = 18.0;
+pub const M3E_CARD_RADIUS_MAX: f32 = 36.0;
 
 /// Material 3 Expressive dynamic color schemes (9 variants).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -237,13 +240,15 @@ impl M3eSeedSource {
     pub const ALL: [Self; 4] = [Self::AlbumArt, Self::Preset, Self::Wallpaper, Self::Custom];
 }
 
-/// Curated Material 3 Expressive color presets (9 distinct palettes).
+/// Curated Material 3 Expressive color presets (11 distinct palettes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum M3eColorPreset {
     #[default]
-    OceanBlue,
     Indigo,
+    OceanBlue,
+    Emerald,
+    Coral,
     Sage,
     Teal,
     Rose,
@@ -254,9 +259,11 @@ pub enum M3eColorPreset {
 }
 
 impl M3eColorPreset {
-    pub const ALL: [Self; 9] = [
-        Self::OceanBlue,
+    pub const ALL: [Self; 11] = [
         Self::Indigo,
+        Self::OceanBlue,
+        Self::Emerald,
+        Self::Coral,
         Self::Sage,
         Self::Teal,
         Self::Rose,
@@ -269,8 +276,10 @@ impl M3eColorPreset {
     #[inline]
     pub const fn seed_rgb(self) -> [u8; 3] {
         match self {
-            Self::OceanBlue => [0x4A, 0x8C, 0xFF],
             Self::Indigo => [0x7B, 0x68, 0xEE],
+            Self::OceanBlue => [0x4A, 0x8C, 0xFF],
+            Self::Emerald => [0x26, 0xB8, 0x8A],
+            Self::Coral => [0xF2, 0x64, 0x70],
             Self::Sage => [0x6F, 0xA3, 0x6B],
             Self::Teal => [0x26, 0xA6, 0x9A],
             Self::Rose => [0xE0, 0x6C, 0x88],
@@ -284,8 +293,10 @@ impl M3eColorPreset {
     #[inline]
     pub const fn hex(self) -> &'static str {
         match self {
-            Self::OceanBlue => "#4A8CFF",
             Self::Indigo => "#7B68EE",
+            Self::OceanBlue => "#4A8CFF",
+            Self::Emerald => "#26B88A",
+            Self::Coral => "#F26470",
             Self::Sage => "#6FA36B",
             Self::Teal => "#26A69A",
             Self::Rose => "#E06C88",
@@ -322,6 +333,14 @@ pub struct M3eWidgetPlacement {
     pub h: u8,
 }
 
+const fn default_m3e_card_radius() -> f32 {
+    M3E_CARD_RADIUS_DEFAULT
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 /// Persisted Material 3 Expressive shell preferences stored under `"m3e"` in `config.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -340,6 +359,16 @@ pub struct M3eConfig {
     pub album_shape: String,
     pub bento_preset: String,
     pub bento_widgets: Vec<M3eWidgetPlacement>,
+    #[serde(default = "default_m3e_card_radius")]
+    pub card_radius_px: f32,
+    #[serde(default = "default_true")]
+    pub show_recent_widget: bool,
+    #[serde(default = "default_true")]
+    pub show_queue_widget: bool,
+    #[serde(default)]
+    pub swap_columns: bool,
+    #[serde(default)]
+    pub right_column_reversed: bool,
 }
 
 impl Default for M3eConfig {
@@ -348,7 +377,7 @@ impl Default for M3eConfig {
             color_scheme: M3eColorScheme::Expressive,
             contrast: M3eContrast::Standard,
             seed_source: M3eSeedSource::AlbumArt,
-            color_preset: M3eColorPreset::OceanBlue,
+            color_preset: M3eColorPreset::Indigo,
             custom_seed_hex: DEFAULT_M3E_SEED_HEX.to_string(),
             wallpaper_enabled: false,
             wallpaper_path: None,
@@ -358,6 +387,11 @@ impl Default for M3eConfig {
             album_shape: DEFAULT_M3E_ALBUM_SHAPE.to_string(),
             bento_preset: DEFAULT_M3E_BENTO_PRESET.to_string(),
             bento_widgets: Vec::new(),
+            card_radius_px: M3E_CARD_RADIUS_DEFAULT,
+            show_recent_widget: true,
+            show_queue_widget: true,
+            swap_columns: false,
+            right_column_reversed: false,
         }
     }
 }
@@ -407,6 +441,13 @@ impl M3eConfig {
             self.wallpaper_scrim = M3E_SCRIM_DEFAULT;
         }
         self.wallpaper_scrim = self.wallpaper_scrim.clamp(M3E_SCRIM_MIN, M3E_SCRIM_MAX);
+
+        if !self.card_radius_px.is_finite() {
+            self.card_radius_px = M3E_CARD_RADIUS_DEFAULT;
+        }
+        self.card_radius_px = self
+            .card_radius_px
+            .clamp(M3E_CARD_RADIUS_MIN, M3E_CARD_RADIUS_MAX);
 
         self.custom_seed_hex = parse_hex_rgb(&self.custom_seed_hex)
             .map(format_hex_rgb)
@@ -555,7 +596,7 @@ mod tests {
         assert_eq!(cfg.color_scheme, M3eColorScheme::Expressive);
         assert_eq!(cfg.contrast, M3eContrast::Standard);
         assert_eq!(cfg.seed_source, M3eSeedSource::AlbumArt);
-        assert_eq!(cfg.color_preset, M3eColorPreset::OceanBlue);
+        assert_eq!(cfg.color_preset, M3eColorPreset::Indigo);
         assert_eq!(cfg.custom_seed_hex, "#B9D89C");
         assert!(!cfg.wallpaper_enabled);
         assert_eq!(cfg.wallpaper_path, None);
@@ -565,6 +606,11 @@ mod tests {
         assert_eq!(cfg.album_shape, "cookie_9");
         assert_eq!(cfg.bento_preset, "center_stage");
         assert!(cfg.bento_widgets.is_empty());
+        assert_eq!(cfg.card_radius_px, 28.0);
+        assert!(cfg.show_recent_widget);
+        assert!(cfg.show_queue_widget);
+        assert!(!cfg.swap_columns);
+        assert!(!cfg.right_column_reversed);
     }
 
     #[test]
@@ -618,12 +664,21 @@ mod tests {
 
         cfg.wallpaper_scrim = 0.01;
         cfg.wallpaper_path = Some(r"C:\Wallpapers\forest.PNG".to_string());
+        cfg.card_radius_px = 999.0;
         cfg.sanitize();
         assert_eq!(cfg.wallpaper_scrim, M3E_SCRIM_MIN);
+        assert_eq!(cfg.card_radius_px, M3E_CARD_RADIUS_MAX);
         assert_eq!(
             cfg.wallpaper_path.as_deref(),
             Some(r"C:\Wallpapers\forest.PNG")
         );
+
+        cfg.card_radius_px = f32::NAN;
+        cfg.sanitize();
+        assert_eq!(cfg.card_radius_px, M3E_CARD_RADIUS_DEFAULT);
+        cfg.card_radius_px = 4.0;
+        cfg.sanitize();
+        assert_eq!(cfg.card_radius_px, M3E_CARD_RADIUS_MIN);
     }
 
     #[test]
@@ -648,6 +703,11 @@ mod tests {
                 w: 6,
                 h: 4,
             }],
+            card_radius_px: 36.0,
+            show_recent_widget: false,
+            show_queue_widget: true,
+            swap_columns: true,
+            right_column_reversed: true,
         };
         let json = serde_json::to_string(&cfg).expect("serialize m3e");
         assert!(json.contains("\"fruit-salad\""));
@@ -670,10 +730,13 @@ mod tests {
             assert_eq!(back, preset);
         }
 
-        // Legacy JSON missing color_preset defaults cleanly to OceanBlue.
+        // Legacy JSON missing color_preset defaults cleanly to Indigo.
         let legacy: M3eConfig = serde_json::from_str(r#"{"seed_source":"preset"}"#).expect("legacy");
         assert_eq!(legacy.seed_source, M3eSeedSource::Preset);
-        assert_eq!(legacy.color_preset, M3eColorPreset::OceanBlue);
+        assert_eq!(legacy.color_preset, M3eColorPreset::Indigo);
+        assert_eq!(legacy.card_radius_px, 28.0);
+        assert!(legacy.show_recent_widget);
+        assert!(legacy.show_queue_widget);
     }
 
     #[test]

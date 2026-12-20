@@ -1,4 +1,4 @@
-//! Material 3 Expressive (M3E) shell foundation & runtime (Waves UI-1a / UI-1b / UI-1c / UI-1d).
+//! Material 3 Expressive (M3E) shell foundation & runtime (Waves UI-1a..UI-1e).
 
 #![allow(unused_imports)]
 #![cfg_attr(not(test), allow(dead_code))]
@@ -14,13 +14,14 @@ pub mod wallpaper;
 
 pub use bento::{
     ALL_WIDGET_IDS, BENTO_COLS, BENTO_GUTTER, BentoRenderInput, BentoRenderOutput, BentoState,
-    WIDGET_AUDIO_STATS, WIDGET_HERO_ART, WIDGET_PLAYER_CONTROLS, WIDGET_QUICK_PICKS,
-    WIDGET_UP_NEXT, WidgetBounds, add_widget_from_catalog, clamp_placement, ensure_valid_widgets,
-    move_widget_clamped, preset_widgets, remove_widget, render_bento_canvas,
-    reset_layout_to_preset, resize_widget_clamped, widget_bounds,
+    WIDGET_HERO_ART, WIDGET_PLAYER_CONTROLS, WIDGET_QUICK_PICKS, WIDGET_UP_NEXT, WidgetBounds,
+    add_widget_from_catalog, clamp_placement, ensure_valid_widgets, move_widget_clamped,
+    preset_widgets, remove_widget, render_bento_canvas, reset_layout_to_preset,
+    resize_widget_clamped, widget_bounds,
 };
 pub use bong::config::{
-    DEFAULT_M3E_SEED, DEFAULT_M3E_SEED_HEX, M3eColorPreset, M3eColorScheme, M3eConfig, M3eContrast,
+    DEFAULT_M3E_SEED, DEFAULT_M3E_SEED_HEX, M3E_CARD_RADIUS_DEFAULT, M3E_CARD_RADIUS_MAX,
+    M3E_CARD_RADIUS_MIN, M3eColorPreset, M3eColorScheme, M3eConfig, M3eContrast,
     M3eMotionPreset, M3eSeedSource, M3eWidgetPlacement, UiFamily, format_hex_rgb, parse_hex_rgb,
 };
 pub use color::{
@@ -28,12 +29,14 @@ pub use color::{
     palette_for_preset,
 };
 pub use controls::{
-    ButtonGroupState, ExpressiveSwitchState, LOADER_SHAPES, MorphPlayState, SeekbarOutput,
-    SeekbarSpringState, SegmentedControlState, SquircleToggleState, TransportGroupOutput,
-    TransportGroupState, UtilityGroupOutput, UtilityGroupState, format_seekbar_time,
-    m3e_buffer_loader, m3e_expressive_seekbar, m3e_expressive_switch, m3e_morph_play_button,
-    m3e_segmented_control, m3e_skeleton_rect, m3e_squircle_icon_button, m3e_transport_button_group,
-    m3e_utility_button_group, map_seekbar_x_to_progress, paint_nav_active_shape,
+    ButtonGroupState, ExpressiveSwitchState, LOADER_SHAPES, MorphPlayState, NavPillTabState,
+    SeekbarOutput, SeekbarSpringState, SegmentedControlState, SquircleToggleState,
+    TransportGroupOutput, TransportGroupState, UtilityGroupOutput, UtilityGroupState,
+    format_seekbar_time, m3e_buffer_loader, m3e_codec_chip, m3e_corner_radius_chips,
+    m3e_expressive_seekbar, m3e_expressive_switch, m3e_morph_play_button, m3e_nav_pill_tab,
+    m3e_pill_action_button, m3e_pill_volume_slider, m3e_segmented_control, m3e_skeleton_rect,
+    m3e_squircle_icon_button, m3e_transport_button_group, m3e_utility_button_group,
+    map_seekbar_x_to_progress, paint_nav_active_shape,
 };
 pub use motion::{
     DEFAULT_EFFECTS, FAST_EFFECTS, FAST_SPATIAL, LOADING_MORPH, Spring1D, SpringSpec,
@@ -44,8 +47,10 @@ pub use settings::{
     pick_wallpaper_file_native, render_m3e_settings_drawer,
 };
 pub use shapes::{
-    M3eShapeKind, SHAPE_POINTS, ShapePolygon, morph_shapes, paint_morphed_artwork,
-    paint_static_organic_blobs, rotate_polygon,
+    HoverMorphTileState, M3eShapeKind, PLAYING_DISC_MORPH_SHAPES, SHAPE_POINTS, ShapePolygon,
+    morph_shapes, paint_dashed_polygon_stroke, paint_dashed_rect_stroke, paint_hover_morph_tile,
+    paint_m3e_collage_backdrop, paint_morphed_artwork, paint_shape_shadow,
+    paint_static_organic_blobs, polygon_centroid, rotate_polygon,
 };
 pub use shell::{M3eDestination, M3eShellState, PaletteCacheKey, PaletteMemoCache};
 pub use wallpaper::{

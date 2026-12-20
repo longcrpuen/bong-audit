@@ -47,6 +47,10 @@ static INTER_REGULAR: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.t
 static INTER_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/Inter-Medium.ttf");
 static INTER_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-SemiBold.ttf");
 static INTER_EXTRABOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-ExtraBold.ttf");
+static PJS_REGULAR: &[u8] = include_bytes!("../../assets/fonts/PlusJakartaSans-Regular.ttf");
+static PJS_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/PlusJakartaSans-Medium.ttf");
+static PJS_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/PlusJakartaSans-SemiBold.ttf");
+static PJS_BOLD: &[u8] = include_bytes!("../../assets/fonts/PlusJakartaSans-Bold.ttf");
 static LUCIDE: &[u8] = include_bytes!("../../assets/fonts/lucide.ttf");
 static JETBRAINS_MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
 
@@ -79,6 +83,26 @@ pub fn display_font_id(size: f32) -> FontId {
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn icon_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("icons".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_body(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_body".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_medium(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_medium".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_semibold".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_display(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_display".into()))
 }
 
 #[cfg(windows)]
@@ -329,7 +353,7 @@ pub fn build_font_definitions(family: UiFontFamily, all_bold: bool) -> FontDefin
             .insert(FontFamily::Name("extrabold".into()), display_chain);
         fonts
             .families
-            .insert(FontFamily::Monospace, vec![mono_key, inter_regular]);
+            .insert(FontFamily::Monospace, vec![mono_key, inter_regular.clone()]);
     } else {
         fonts
             .families
@@ -357,7 +381,7 @@ pub fn build_font_definitions(family: UiFontFamily, all_bold: bool) -> FontDefin
             .insert(FontFamily::Name("extrabold".into()), display_chain);
         fonts
             .families
-            .insert(FontFamily::Monospace, vec![mono_key, inter_regular]);
+            .insert(FontFamily::Monospace, vec![mono_key, inter_regular.clone()]);
     }
 
     // Append Windows system Unicode/symbol/emoji/CJK fallbacks strictly at the END of every
@@ -389,6 +413,74 @@ pub fn build_font_definitions(family: UiFontFamily, all_bold: bool) -> FontDefin
     fonts
 }
 
+/// Builds `FontDefinitions` for M3E Expressive including bundled Plus Jakarta Sans
+/// rounded Display/Body faces (`"m3e_body"`, `"m3e_medium"`, `"m3e_semibold"`, `"m3e_display"`).
+pub fn build_m3e_font_definitions(all_bold: bool) -> FontDefinitions {
+    let mut fonts = build_font_definitions(UiFontFamily::Inter, all_bold);
+    let pjs_regular = "pjs_regular".to_owned();
+    let pjs_medium = "pjs_medium".to_owned();
+    let pjs_semibold = "pjs_semibold".to_owned();
+    let pjs_bold = "pjs_bold".to_owned();
+
+    fonts
+        .font_data
+        .insert(pjs_regular.clone(), Arc::new(FontData::from_static(PJS_REGULAR)));
+    fonts
+        .font_data
+        .insert(pjs_medium.clone(), Arc::new(FontData::from_static(PJS_MEDIUM)));
+    fonts
+        .font_data
+        .insert(pjs_semibold.clone(), Arc::new(FontData::from_static(PJS_SEMIBOLD)));
+    fonts
+        .font_data
+        .insert(pjs_bold.clone(), Arc::new(FontData::from_static(PJS_BOLD)));
+
+    let fallback_keys: Vec<String> = load_windows_fallback_fonts()
+        .iter()
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    let mut add_m3e_fam = |name: &str, mut chain: Vec<String>| {
+        chain.extend(fallback_keys.iter().cloned());
+        fonts
+            .families
+            .insert(FontFamily::Name(name.into()), chain);
+    };
+    add_m3e_fam("m3e_body", vec![pjs_regular, "inter_regular".to_owned()]);
+    add_m3e_fam(
+        "m3e_medium",
+        vec![pjs_medium, "inter_medium".to_owned(), "inter_regular".to_owned()],
+    );
+    add_m3e_fam(
+        "m3e_semibold",
+        vec![pjs_semibold, "inter_semibold".to_owned(), "inter_regular".to_owned()],
+    );
+    add_m3e_fam(
+        "m3e_display",
+        vec![pjs_bold, "inter_extrabold".to_owned(), "inter_regular".to_owned()],
+    );
+    fonts
+}
+
+/// Generation-gated M3E font installer adding rounded Display/Body faces on top of Inter.
+pub fn install_m3e_fonts(ctx: &egui::Context, all_bold: bool) -> bool {
+    let cache_id = egui::Id::new("bong_installed_font_family");
+    let m3e_id = egui::Id::new("bong_installed_m3e_fonts");
+    let already = ctx.data(|d| {
+        d.get_temp::<(UiFontFamily, bool)>(cache_id) == Some((UiFontFamily::Inter, all_bold))
+            && d.get_temp::<bool>(m3e_id) == Some(true)
+    });
+    if already {
+        return false;
+    }
+    ctx.set_fonts(build_m3e_font_definitions(all_bold));
+    ctx.data_mut(|d| {
+        d.insert_temp(cache_id, (UiFontFamily::Inter, all_bold));
+        d.insert_temp(m3e_id, true);
+    });
+    true
+}
+
 /// Generation-gated font installer: calls `ctx.set_fonts(...)` ONLY when `(family, all_bold)` changes.
 pub fn install_fonts(ctx: &egui::Context, family: UiFontFamily, all_bold: bool) -> bool {
     let cache_id = egui::Id::new("bong_installed_font_family");
@@ -412,7 +504,11 @@ pub fn install_fonts(ctx: &egui::Context, family: UiFontFamily, all_bold: bool) 
 /// re-emit its full font atlas texture (used after D3D11 device-lost recovery).
 pub fn reset_font_cache(ctx: &egui::Context) {
     let cache_id = egui::Id::new("bong_installed_font_family");
-    ctx.data_mut(|d| d.remove_temp::<(UiFontFamily, bool)>(cache_id));
+    let m3e_id = egui::Id::new("bong_installed_m3e_fonts");
+    ctx.data_mut(|d| {
+        d.remove_temp::<(UiFontFamily, bool)>(cache_id);
+        d.remove_temp::<bool>(m3e_id);
+    });
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -583,5 +679,34 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn m3e_rounded_display_and_body_fonts_cover_vietnamese_and_stay_zero_copy() {
+        let ctx = egui::Context::default();
+        assert!(install_m3e_fonts(&ctx, false));
+        assert!(!install_m3e_fonts(&ctx, false));
+        let defs = build_m3e_font_definitions(false);
+        for (k, d) in &defs.font_data {
+            assert!(
+                matches!(d.font, std::borrow::Cow::Borrowed(_)),
+                "m3e font {k} must stay zero-copy Cow::Borrowed"
+            );
+        }
+        let sample = "Đang phát Gần đây & Gợi ý Sửa & Ghim Mở Đĩa Morph";
+        let _ = ctx.run(Default::default(), |ctx| {
+            ctx.fonts(|f| {
+                for ch in sample.chars().filter(|c| !c.is_whitespace()) {
+                    assert!(
+                        f.has_glyph(&m3e_display(22.0), ch),
+                        "m3e_display missing glyph '{ch}'"
+                    );
+                    assert!(
+                        f.has_glyph(&m3e_body(14.0), ch),
+                        "m3e_body missing glyph '{ch}'"
+                    );
+                }
+            });
+        });
     }
 }
