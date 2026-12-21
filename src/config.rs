@@ -443,6 +443,18 @@ pub struct M3eConfig {
     pub backdrop_seed: u64,
     #[serde(default)]
     pub font_pairing: M3eFontPairing,
+    #[serde(default)]
+    pub guest_display_name: String,
+    #[serde(default)]
+    pub custom_note_text: String,
+    #[serde(default)]
+    pub show_heatmap_widget: bool,
+    #[serde(default)]
+    pub show_stats_widget: bool,
+    #[serde(default)]
+    pub show_clock_widget: bool,
+    #[serde(default)]
+    pub show_note_widget: bool,
 }
 
 impl Default for M3eConfig {
@@ -470,6 +482,12 @@ impl Default for M3eConfig {
             backdrop_dash_mode: M3eBackdropDashMode::OuterHalo,
             backdrop_seed: 0,
             font_pairing: M3eFontPairing::Rounded,
+            guest_display_name: String::new(),
+            custom_note_text: String::new(),
+            show_heatmap_widget: false,
+            show_stats_widget: false,
+            show_clock_widget: false,
+            show_note_widget: false,
         }
     }
 }
@@ -552,6 +570,38 @@ impl M3eConfig {
             let max_w = M3E_GRID_COLS - widget.col;
             widget.w = widget.w.clamp(1, max_w);
             widget.h = widget.h.clamp(1, M3E_GRID_MAX_H);
+        }
+
+        let cleaned_name: String = self
+            .guest_display_name
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        self.guest_display_name = cleaned_name
+            .trim()
+            .chars()
+            .take(40)
+            .collect::<String>()
+            .trim_end()
+            .to_string();
+
+        self.custom_note_text = self
+            .custom_note_text
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .take(280)
+            .collect();
+    }
+
+    pub fn resolved_guest_display_name(&self, lang: AppLanguage) -> &str {
+        let trimmed = self.guest_display_name.trim();
+        if trimmed.is_empty() {
+            match lang {
+                AppLanguage::Vi => "Bạn",
+                AppLanguage::En => "Friend",
+            }
+        } else {
+            trimmed
         }
     }
 }
@@ -809,6 +859,12 @@ mod tests {
             backdrop_dash_mode: M3eBackdropDashMode::ExactContour,
             backdrop_seed: 42,
             font_pairing: M3eFontPairing::Editorial,
+            guest_display_name: "Linh".to_string(),
+            custom_note_text: "Focus session\nLo-fi".to_string(),
+            show_heatmap_widget: true,
+            show_stats_widget: true,
+            show_clock_widget: false,
+            show_note_widget: true,
         };
         let json = serde_json::to_string(&cfg).expect("serialize m3e");
         assert!(json.contains("\"fruit-salad\""));
@@ -888,5 +944,38 @@ mod tests {
         assert!(!has_allowed_wallpaper_ext(Path::new("wall.WEBP")));
         assert!(!has_allowed_wallpaper_ext(Path::new("wall.gif")));
         assert!(!has_allowed_wallpaper_ext(Path::new("wall")));
+    }
+
+    #[test]
+    fn m3e_config_personalization_defaults_sanitize_and_guest_name_resolution() {
+        let legacy: M3eConfig = serde_json::from_str("{}").expect("legacy json");
+        assert!(legacy.guest_display_name.is_empty());
+        assert!(legacy.custom_note_text.is_empty());
+        assert!(!legacy.show_heatmap_widget);
+        assert!(!legacy.show_stats_widget);
+        assert!(!legacy.show_clock_widget);
+        assert!(!legacy.show_note_widget);
+        assert_eq!(legacy.resolved_guest_display_name(AppLanguage::Vi), "Bạn");
+        assert_eq!(legacy.resolved_guest_display_name(AppLanguage::En), "Friend");
+
+        let mut cfg = M3eConfig {
+            guest_display_name: format!("  \x07{}\n ", "a".repeat(60)),
+            custom_note_text: format!("Line1\nLine2\r\t\x00{}", "b".repeat(300)),
+            ..M3eConfig::default()
+        };
+        cfg.sanitize();
+
+        assert_eq!(cfg.guest_display_name.chars().count(), 40);
+        assert!(!cfg.guest_display_name.chars().any(|c| c.is_control()));
+        assert_eq!(cfg.custom_note_text.chars().count(), 280);
+        assert!(cfg.custom_note_text.starts_with("Line1\nLine2"));
+        assert!(!cfg
+            .custom_note_text
+            .chars()
+            .any(|c| c.is_control() && c != '\n'));
+
+        cfg.guest_display_name = "  Minh Anh  ".to_string();
+        assert_eq!(cfg.resolved_guest_display_name(AppLanguage::Vi), "Minh Anh");
+        assert_eq!(cfg.resolved_guest_display_name(AppLanguage::En), "Minh Anh");
     }
 }

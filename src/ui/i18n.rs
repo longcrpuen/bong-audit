@@ -289,11 +289,31 @@ pub enum M3eTextKey {
     AutoplaySimilar,
     Repeat,
     AutoDj,
+    DropToRemove,
+    RemovedFromQueue,
+    GuestDisplayName,
+    GuestNamePlaceholder,
+    CustomNote,
+    CustomNotePlaceholder,
+    WidgetHeatmap,
+    WidgetListeningStats,
+    WidgetClock,
+    WidgetNote,
+    StatToday,
+    StatLast7Days,
+    StatStreak,
+    StatTotalTracks,
+    HomeSingles,
+    GoodMorning,
+    GoodAfternoon,
+    GoodEvening,
+    GoodNight,
+    Personalization,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl M3eTextKey {
-    pub const ALL: [Self; 79] = [
+    pub const ALL: [Self; 99] = [
         Self::UiFamily,
         Self::DarkMode,
         Self::LightMode,
@@ -373,6 +393,26 @@ impl M3eTextKey {
         Self::AutoplaySimilar,
         Self::Repeat,
         Self::AutoDj,
+        Self::DropToRemove,
+        Self::RemovedFromQueue,
+        Self::GuestDisplayName,
+        Self::GuestNamePlaceholder,
+        Self::CustomNote,
+        Self::CustomNotePlaceholder,
+        Self::WidgetHeatmap,
+        Self::WidgetListeningStats,
+        Self::WidgetClock,
+        Self::WidgetNote,
+        Self::StatToday,
+        Self::StatLast7Days,
+        Self::StatStreak,
+        Self::StatTotalTracks,
+        Self::HomeSingles,
+        Self::GoodMorning,
+        Self::GoodAfternoon,
+        Self::GoodEvening,
+        Self::GoodNight,
+        Self::Personalization,
     ];
 }
 
@@ -478,6 +518,28 @@ pub fn m3e_text(lang: AppLanguage, key: M3eTextKey) -> &'static str {
         }
         M3eTextKey::Repeat => tr(lang, "Lặp lại", "Repeat"),
         M3eTextKey::AutoDj => "AutoDJ",
+        M3eTextKey::DropToRemove => tr(lang, "Thả để xóa khỏi hàng đợi", "Drop to remove from queue"),
+        M3eTextKey::RemovedFromQueue => tr(lang, "Đã xóa khỏi hàng đợi", "Removed from queue"),
+        M3eTextKey::GuestDisplayName => tr(lang, "Tên hiển thị (Chế độ khách)", "Display Name (Guest)"),
+        M3eTextKey::GuestNamePlaceholder => tr(lang, "Nhập tên của bạn...", "Enter your name..."),
+        M3eTextKey::CustomNote => tr(lang, "Ghi chú cá nhân", "Personal Note"),
+        M3eTextKey::CustomNotePlaceholder => {
+            tr(lang, "Viết ghi chú hoặc lời nhắc...", "Write a note or reminder...")
+        }
+        M3eTextKey::WidgetHeatmap => tr(lang, "Biểu đồ hoạt động", "Activity Heatmap"),
+        M3eTextKey::WidgetListeningStats => tr(lang, "Thống kê nghe nhạc", "Listening Stats"),
+        M3eTextKey::WidgetClock => tr(lang, "Đồng hồ & Lời chào", "Clock & Greeting"),
+        M3eTextKey::WidgetNote => tr(lang, "Ghi chú", "Note"),
+        M3eTextKey::StatToday => tr(lang, "Hôm nay", "Today"),
+        M3eTextKey::StatLast7Days => tr(lang, "7 ngày qua", "Last 7 days"),
+        M3eTextKey::StatStreak => tr(lang, "Chuỗi ngày", "Streak"),
+        M3eTextKey::StatTotalTracks => tr(lang, "Tổng số bài", "Total tracks"),
+        M3eTextKey::HomeSingles => tr(lang, "Bài hát nổi bật", "Singles"),
+        M3eTextKey::GoodMorning => tr(lang, "Chào buổi sáng", "Good morning"),
+        M3eTextKey::GoodAfternoon => tr(lang, "Chào buổi chiều", "Good afternoon"),
+        M3eTextKey::GoodEvening => tr(lang, "Chào buổi tối", "Good evening"),
+        M3eTextKey::GoodNight => tr(lang, "Chúc ngủ ngon", "Good night"),
+        M3eTextKey::Personalization => tr(lang, "Cá nhân hóa", "Personalization"),
     }
 }
 

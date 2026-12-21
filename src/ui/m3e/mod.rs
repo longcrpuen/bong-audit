@@ -15,12 +15,12 @@ pub mod wallpaper;
 
 pub use bento::{
     ALL_WIDGET_IDS, BENTO_COLS, BENTO_GUTTER, BENTO_ROWS, BentoRenderInput, BentoRenderOutput,
-    BentoState, HERO_ART_ROTATION_DEG, WIDGET_HERO_ART, WIDGET_PLAYER_CONTROLS,
-    WIDGET_QUICK_PICKS, WIDGET_UP_NEXT, WidgetBounds, add_widget_from_catalog, clamp_placement,
-    compute_disc_diameter, ensure_valid_widgets, grid_cell_rect, is_compact_player,
-    move_widget_clamped, overlaps_other, preset_widgets, remove_widget, render_bento_canvas,
-    reset_layout_to_preset, resize_widget_clamped, try_move_widget, try_resize_widget,
-    widget_bounds,
+    BentoState, HERO_ART_ROTATION_DEG, WIDGET_CLOCK, WIDGET_HEATMAP, WIDGET_HERO_ART, WIDGET_NOTE,
+    WIDGET_PLAYER_CONTROLS, WIDGET_QUICK_PICKS, WIDGET_STATS, WIDGET_UP_NEXT, WidgetBounds,
+    add_widget_from_catalog, clamp_placement, compute_disc_diameter, ensure_valid_widgets,
+    grid_cell_rect, is_compact_player, move_widget_clamped, overlaps_other, preset_widgets,
+    remove_widget, render_bento_canvas, reset_layout_to_preset, resize_widget_clamped,
+    resolve_layout_with_reflow, try_move_widget, try_resize_widget, widget_bounds,
 };
 pub use bong::config::{
     DEFAULT_M3E_SEED, DEFAULT_M3E_SEED_HEX, M3E_CARD_RADIUS_DEFAULT, M3E_CARD_RADIUS_MAX,
@@ -34,16 +34,18 @@ pub use color::{
     tone_to_oklch_l,
 };
 pub use controls::{
-    ButtonGroupState, ExpressiveSwitchState, LOADER_SHAPES, MorphPlayState, NavIndicatorSpring,
-    NavPillTabState, SeekbarOutput, SeekbarSpringState, SegmentedControlState,
-    SquircleToggleState, TransportGroupOutput, TransportGroupState, UtilityGroupOutput,
-    UtilityGroupState, concentric_corner_radius, concentric_radius, format_seekbar_time,
-    m3e_buffer_loader, m3e_codec_chip, m3e_corner_radius_chips, m3e_expressive_seekbar,
+    ButtonGroupState, CONNECTED_BUTTON_GROUP_GAP, DynamicButtonGroupState, ExpressiveSwitchState,
+    LOADER_SHAPES, MorphPlayState, NavIndicatorSpring, NavPillTabState, STANDARD_BUTTON_GROUP_GAP,
+    SeekbarOutput, SeekbarSpringState, SegmentedControlState, SquircleToggleState,
+    TransportGroupOutput, TransportGroupState, UtilityGroupOutput, UtilityGroupState,
+    concentric_corner_radius, concentric_radius, format_seekbar_time, m3e_buffer_loader,
+    m3e_codec_chip, m3e_connected_button_group, m3e_corner_radius_chips, m3e_expressive_seekbar,
     m3e_expressive_switch, m3e_morph_play_button, m3e_nav_pill_tab, m3e_nav_pill_tab_label,
     m3e_pill_action_button, m3e_pill_volume_slider, m3e_seekbar_with_timestamps,
     m3e_segmented_control, m3e_skeleton_rect, m3e_squircle_icon_button,
-    m3e_transport_button_group, m3e_utility_button_group, m3e_vertical_scroll,
-    map_seekbar_x_to_progress, paint_nav_active_shape,
+    m3e_standard_button_group, m3e_transport_button_group, m3e_utility_button_group,
+    m3e_vertical_scroll, map_seekbar_x_to_progress, paint_nav_active_shape,
+    standard_button_group_widths,
 };
 pub use focus::{
     FOCUS_BOTTOM_BAR_H, FocusViewOutput, FocusViewState, QUEUE_SCROLLBAR_GUTTER_PX,

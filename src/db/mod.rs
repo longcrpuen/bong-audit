@@ -94,6 +94,12 @@ CREATE TABLE IF NOT EXISTS downloads (
 );
 
 CREATE INDEX IF NOT EXISTS idx_downloads_downloaded_at ON downloads(downloaded_at DESC);
+
+CREATE TABLE IF NOT EXISTS daily_listening_stats (
+    date_ymd TEXT PRIMARY KEY,
+    play_seconds INTEGER NOT NULL DEFAULT 0,
+    tracks_played INTEGER NOT NULL DEFAULT 0
+);
 "#;
 
 #[derive(Debug, thiserror::Error)]
@@ -158,6 +164,163 @@ fn now_unix_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalDateTime {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub weekday: u8, // 0=Sun..6=Sat
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+}
+
+/// Converts a Gregorian civil date `(year, month, day)` to days since `1970-01-01`
+/// using Howard Hinnant's civil-from-days / days-from-civil algorithm.
+pub fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let y = year as i64 - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month as i64;
+    let d = day as i64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Converts days since `1970-01-01` to Gregorian `(year, month, day)`.
+pub fn civil_from_days(z: i64) -> (i32, u8, u8) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year as i32, m as u8, d as u8)
+}
+
+pub fn format_ymd(year: i32, month: u8, day: u8) -> String {
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+pub fn parse_ymd(s: &str) -> Option<(i32, u8, u8)> {
+    let trimmed = s.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i32 = trimmed[0..4].parse().ok()?;
+    let month: u8 = trimmed[5..7].parse().ok()?;
+    let day: u8 = trimmed[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if civil_from_days(days) != (year, month, day) {
+        return None;
+    }
+    Some((year, month, day))
+}
+
+pub fn offset_ymd(ymd: &str, delta_days: i64) -> Option<String> {
+    let (year, month, day) = parse_ymd(ymd)?;
+    let shifted = days_from_civil(year, month, day).checked_add(delta_days)?;
+    let (ny, nm, nd) = civil_from_days(shifted);
+    Some(format_ymd(ny, nm, nd))
+}
+
+#[cfg(windows)]
+pub fn local_now() -> LocalDateTime {
+    #[repr(C)]
+    struct SystemTimeWin {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+    }
+
+    let mut st = SystemTimeWin {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    // SAFETY: `st` is a valid, stack-allocated Win32 `SYSTEMTIME` out-struct.
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    LocalDateTime {
+        year: st.year as i32,
+        month: st.month as u8,
+        day: st.day as u8,
+        weekday: (st.day_of_week % 7) as u8,
+        hour: st.hour as u8,
+        minute: st.minute as u8,
+        second: st.second as u8,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn local_now() -> LocalDateTime {
+    let secs = now_unix_secs().max(0);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    // 1970-01-01 was Thursday (4 in 0=Sun..6=Sat).
+    let weekday = (days + 4).rem_euclid(7) as u8;
+    LocalDateTime {
+        year,
+        month,
+        day,
+        weekday,
+        hour: (rem / 3600) as u8,
+        minute: ((rem % 3600) / 60) as u8,
+        second: (rem % 60) as u8,
+    }
+}
+
+pub fn today_ymd() -> String {
+    let now = local_now();
+    format_ymd(now.year, now.month, now.day)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailyListeningStat {
+    pub date_ymd: String,
+    pub play_seconds: u64,
+    pub tracks_played: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListeningStatsSnapshot {
+    pub today_ymd: String,
+    pub days: Vec<DailyListeningStat>,
+    pub today_seconds: u64,
+    pub today_tracks: u64,
+    pub last_7d_seconds: u64,
+    pub last_7d_tracks: u64,
+    pub active_streak_days: u32,
+    pub total_tracks: u64,
+    pub total_seconds: u64,
 }
 
 impl Db {
@@ -869,6 +1032,173 @@ impl Db {
         )?;
         Ok(total.max(0) as u64)
     }
+
+    pub fn increment_daily_listening_stats(
+        &self,
+        date_ymd: &str,
+        add_seconds: u64,
+        add_tracks: u64,
+    ) -> Result<(), DbError> {
+        let date_ymd = date_ymd.trim();
+        if date_ymd.is_empty() || (add_seconds == 0 && add_tracks == 0) {
+            return Ok(());
+        }
+        let secs = i64::try_from(add_seconds).unwrap_or(i64::MAX);
+        let tracks = i64::try_from(add_tracks).unwrap_or(i64::MAX);
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO daily_listening_stats (date_ymd, play_seconds, tracks_played)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(date_ymd) DO UPDATE SET
+                 play_seconds = play_seconds + excluded.play_seconds,
+                 tracks_played = tracks_played + excluded.tracks_played",
+            params![date_ymd, secs, tracks],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_daily_listening_stats(
+        &self,
+        since_ymd: &str,
+    ) -> Result<Vec<DailyListeningStat>, DbError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT date_ymd, play_seconds, tracks_played
+             FROM daily_listening_stats
+             WHERE date_ymd >= ?1
+             ORDER BY date_ymd ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![since_ymd], |row| {
+                let play_seconds: i64 = row.get(1)?;
+                let tracks_played: i64 = row.get(2)?;
+                Ok(DailyListeningStat {
+                    date_ymd: row.get(0)?,
+                    play_seconds: play_seconds.max(0) as u64,
+                    tracks_played: tracks_played.max(0) as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_listening_stats_snapshot(
+        &self,
+        today_ymd: &str,
+        lookback_days: u32,
+    ) -> Result<ListeningStatsSnapshot, DbError> {
+        let since_ymd =
+            offset_ymd(today_ymd, -(lookback_days as i64)).unwrap_or_else(|| today_ymd.to_string());
+        let seven_days_ago =
+            offset_ymd(today_ymd, -6).unwrap_or_else(|| today_ymd.to_string());
+
+        let conn = self.lock()?;
+
+        let days = {
+            let mut stmt = conn.prepare(
+                "SELECT date_ymd, play_seconds, tracks_played
+                 FROM daily_listening_stats
+                 WHERE date_ymd >= ?1
+                 ORDER BY date_ymd ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![since_ymd], |row| {
+                    let play_seconds: i64 = row.get(1)?;
+                    let tracks_played: i64 = row.get(2)?;
+                    Ok(DailyListeningStat {
+                        date_ymd: row.get(0)?,
+                        play_seconds: play_seconds.max(0) as u64,
+                        tracks_played: tracks_played.max(0) as u64,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        let (today_seconds, today_tracks) = days
+            .iter()
+            .find(|d| d.date_ymd == today_ymd)
+            .map(|d| (d.play_seconds, d.tracks_played))
+            .unwrap_or((0, 0));
+
+        let (last_7d_seconds, last_7d_tracks): (u64, u64) = conn.query_row(
+            "SELECT COALESCE(SUM(MAX(play_seconds, 0)), 0),
+                    COALESCE(SUM(MAX(tracks_played, 0)), 0)
+             FROM daily_listening_stats
+             WHERE date_ymd >= ?1 AND date_ymd <= ?2",
+            params![seven_days_ago, today_ymd],
+            |row| {
+                let s: i64 = row.get(0)?;
+                let t: i64 = row.get(1)?;
+                Ok((s.max(0) as u64, t.max(0) as u64))
+            },
+        )?;
+
+        let (total_seconds, total_tracks): (u64, u64) = conn.query_row(
+            "SELECT COALESCE(SUM(MAX(play_seconds, 0)), 0),
+                    COALESCE(SUM(MAX(tracks_played, 0)), 0)
+             FROM daily_listening_stats",
+            [],
+            |row| {
+                let s: i64 = row.get(0)?;
+                let t: i64 = row.get(1)?;
+                Ok((s.max(0) as u64, t.max(0) as u64))
+            },
+        )?;
+
+        let active_streak_days = if let Some((ty, tm, td)) = parse_ymd(today_ymd) {
+            let today_days = days_from_civil(ty, tm, td);
+            let mut stmt = conn.prepare(
+                "SELECT date_ymd
+                 FROM daily_listening_stats
+                 WHERE date_ymd <= ?1 AND (play_seconds > 0 OR tracks_played > 0)
+                 ORDER BY date_ymd DESC",
+            )?;
+            let mut rows = stmt.query(params![today_ymd])?;
+            let mut streak = 0u32;
+            let mut expected_days: Option<i64> = None;
+            while let Some(row) = rows.next()? {
+                let date_str: String = row.get(0)?;
+                let Some((y, m, d)) = parse_ymd(&date_str) else {
+                    continue;
+                };
+                let day_num = days_from_civil(y, m, d);
+                match expected_days {
+                    None => {
+                        if day_num == today_days || day_num == today_days - 1 {
+                            streak = 1;
+                            expected_days = Some(day_num - 1);
+                        } else {
+                            break;
+                        }
+                    }
+                    Some(exp) => {
+                        if day_num == exp {
+                            streak = streak.saturating_add(1);
+                            expected_days = Some(exp - 1);
+                        } else if day_num < exp {
+                            break;
+                        }
+                    }
+                }
+            }
+            streak
+        } else {
+            0
+        };
+
+        Ok(ListeningStatsSnapshot {
+            today_ymd: today_ymd.to_string(),
+            days,
+            today_seconds,
+            today_tracks,
+            last_7d_seconds,
+            last_7d_tracks,
+            active_streak_days,
+            total_tracks,
+            total_seconds,
+        })
+    }
 }
 
 fn map_downloaded_track_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadedTrack> {
@@ -1506,5 +1836,87 @@ mod tests {
         let updated_10 = merged.iter().find(|t| t.id == 10).unwrap();
         assert_eq!(updated_10.title, "Local Track (HQ)");
         assert!(updated_10.artwork_url.is_some());
+    }
+
+    #[test]
+    fn date_helpers_roundtrip_leap_years_and_offsets() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(
+            civil_from_days(days_from_civil(2024, 2, 29) + 1),
+            (2024, 3, 1)
+        );
+        assert_eq!(offset_ymd("2025-03-01", -1), Some("2025-02-28".to_string()));
+        assert_eq!(offset_ymd("2024-03-01", -1), Some("2024-02-29".to_string()));
+        assert_eq!(offset_ymd("2025-01-01", -1), Some("2024-12-31".to_string()));
+        assert_eq!(parse_ymd("2025-02-29"), None);
+        assert_eq!(parse_ymd("not-a-date"), None);
+        assert!(parse_ymd(&today_ymd()).is_some());
+    }
+
+    #[test]
+    fn daily_listening_stats_schema_increment_and_snapshot_work() {
+        let db = Db::open_in_memory().unwrap();
+        db.init_schema().unwrap();
+
+        // No-op on empty date or zero increments.
+        db.increment_daily_listening_stats("", 30, 1).unwrap();
+        db.increment_daily_listening_stats("2025-03-03", 0, 0).unwrap();
+        assert!(db.list_daily_listening_stats("2020-01-01").unwrap().is_empty());
+
+        // Accumulate across month boundary: Feb 27, Feb 28, Mar 1, Mar 2, with today = Mar 3 (0 activity).
+        db.increment_daily_listening_stats("2025-02-10", 600, 3).unwrap();
+        db.increment_daily_listening_stats("2025-02-27", 120, 1).unwrap();
+        db.increment_daily_listening_stats("2025-02-28", 180, 2).unwrap();
+        db.increment_daily_listening_stats("2025-03-01", 240, 2).unwrap();
+        db.increment_daily_listening_stats("2025-03-01", 60, 1).unwrap();
+        db.increment_daily_listening_stats("2025-03-02", 90, 1).unwrap();
+
+        let listed = db.list_daily_listening_stats("2025-02-28").unwrap();
+        assert_eq!(
+            listed,
+            vec![
+                DailyListeningStat {
+                    date_ymd: "2025-02-28".to_string(),
+                    play_seconds: 180,
+                    tracks_played: 2,
+                },
+                DailyListeningStat {
+                    date_ymd: "2025-03-01".to_string(),
+                    play_seconds: 300,
+                    tracks_played: 3,
+                },
+                DailyListeningStat {
+                    date_ymd: "2025-03-02".to_string(),
+                    play_seconds: 90,
+                    tracks_played: 1,
+                },
+            ]
+        );
+
+        // Today (2025-03-03) has 0, so streak counts consecutive days ending yesterday (Feb 27..Mar 2 = 4 days).
+        let snap_yesterday_streak = db.get_listening_stats_snapshot("2025-03-03", 6).unwrap();
+        assert_eq!(snap_yesterday_streak.today_ymd, "2025-03-03");
+        assert_eq!(snap_yesterday_streak.today_seconds, 0);
+        assert_eq!(snap_yesterday_streak.today_tracks, 0);
+        assert_eq!(snap_yesterday_streak.last_7d_seconds, 120 + 180 + 300 + 90);
+        assert_eq!(snap_yesterday_streak.last_7d_tracks, 1 + 2 + 3 + 1);
+        assert_eq!(snap_yesterday_streak.active_streak_days, 4);
+        assert_eq!(snap_yesterday_streak.total_seconds, 600 + 120 + 180 + 300 + 90);
+        assert_eq!(snap_yesterday_streak.total_tracks, 3 + 1 + 2 + 3 + 1);
+        // Lookback of 6 days from 2025-03-03 starts at 2025-02-25, excluding 2025-02-10.
+        assert_eq!(snap_yesterday_streak.days.len(), 4);
+
+        // Adding activity today extends streak to 5.
+        db.increment_daily_listening_stats("2025-03-03", 45, 1).unwrap();
+        let snap_today = db.get_listening_stats_snapshot("2025-03-03", 30).unwrap();
+        assert_eq!(snap_today.today_seconds, 45);
+        assert_eq!(snap_today.today_tracks, 1);
+        assert_eq!(snap_today.active_streak_days, 5);
+        assert_eq!(snap_today.last_7d_seconds, 120 + 180 + 300 + 90 + 45);
+        assert_eq!(snap_today.last_7d_tracks, 8);
+        // Lookback of 30 days from 2025-03-03 includes 2025-02-10 plus Feb 27..Mar 3.
+        assert_eq!(snap_today.days.len(), 6);
+        assert_eq!(snap_today.days[0].date_ymd, "2025-02-10");
     }
 }

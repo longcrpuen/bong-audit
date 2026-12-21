@@ -33,9 +33,9 @@ use crate::ui::i18n::{
 use crate::ui::m3e::bento;
 use crate::ui::m3e::color::{M3ePalette, generate_palette, palette_for_preset};
 use crate::ui::m3e::controls::{
-    self, ExpressiveSwitchState, SegmentedControlState, concentric_corner_radius,
-    concentric_radius, m3e_corner_radius_chips, m3e_expressive_switch, m3e_segmented_control,
-    m3e_vertical_scroll,
+    self, DynamicButtonGroupState, ExpressiveSwitchState, concentric_corner_radius,
+    concentric_radius, m3e_connected_button_group, m3e_corner_radius_chips, m3e_expressive_switch,
+    m3e_standard_button_group, m3e_vertical_scroll,
 };
 use crate::ui::m3e::motion::{FAST_SPATIAL, Spring1D, SpringSpec};
 
@@ -73,12 +73,17 @@ pub struct M3eSettingsDrawerState {
     light_mode_switch: ExpressiveSwitchState,
     recent_widget_switch: ExpressiveSwitchState,
     queue_widget_switch: ExpressiveSwitchState,
+    heatmap_widget_switch: ExpressiveSwitchState,
+    stats_widget_switch: ExpressiveSwitchState,
+    clock_widget_switch: ExpressiveSwitchState,
+    note_widget_switch: ExpressiveSwitchState,
     edit_mode_switch: ExpressiveSwitchState,
     wallpaper_switch: ExpressiveSwitchState,
-    ui_family_seg: SegmentedControlState,
-    contrast_seg: SegmentedControlState,
-    motion_seg: SegmentedControlState,
-    dash_mode_seg: SegmentedControlState,
+    ui_family_group: DynamicButtonGroupState,
+    contrast_group: DynamicButtonGroupState,
+    motion_group: DynamicButtonGroupState,
+    dash_mode_group: DynamicButtonGroupState,
+    backdrop_preset_group: DynamicButtonGroupState,
 }
 
 impl Default for M3eSettingsDrawerState {
@@ -97,12 +102,17 @@ impl Default for M3eSettingsDrawerState {
             light_mode_switch: ExpressiveSwitchState::default(),
             recent_widget_switch: ExpressiveSwitchState::default(),
             queue_widget_switch: ExpressiveSwitchState::default(),
+            heatmap_widget_switch: ExpressiveSwitchState::default(),
+            stats_widget_switch: ExpressiveSwitchState::default(),
+            clock_widget_switch: ExpressiveSwitchState::default(),
+            note_widget_switch: ExpressiveSwitchState::default(),
             edit_mode_switch: ExpressiveSwitchState::default(),
             wallpaper_switch: ExpressiveSwitchState::default(),
-            ui_family_seg: SegmentedControlState::default(),
-            contrast_seg: SegmentedControlState::default(),
-            motion_seg: SegmentedControlState::default(),
-            dash_mode_seg: SegmentedControlState::default(),
+            ui_family_group: DynamicButtonGroupState::default(),
+            contrast_group: DynamicButtonGroupState::default(),
+            motion_group: DynamicButtonGroupState::default(),
+            dash_mode_group: DynamicButtonGroupState::default(),
+            backdrop_preset_group: DynamicButtonGroupState::default(),
         }
     }
 }
@@ -522,6 +532,7 @@ pub fn render_m3e_settings_drawer(
                                     &mut out,
                                 );
                                 render_group_font_pairing(ui, appearance, &input, &mut out);
+                                render_group_personalization(ui, appearance, &input, &mut out);
                                 render_group_canvas_widgets(
                                     ui,
                                     appearance,
@@ -797,29 +808,25 @@ fn render_group_backdrop_composition(
 
     inspector_group(ui, p, |ui| {
         group_title(ui, p, m3e_text(lang, M3eTextKey::BackdropComposition));
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            for preset in M3eBackdropPreset::ALL {
-                let active = appearance.m3e.backdrop_preset == preset;
-                let (bg, fg) = if active {
-                    (p.primary, p.on_primary)
-                } else {
-                    (p.surface_container_high, p.on_surface)
-                };
-                if tonal_pill_button(
-                    ui,
-                    m3e_backdrop_preset_label(lang, preset),
-                    true,
-                    bg,
-                    fg,
-                    vec2(80.0, 30.0),
-                ) && !active
-                {
-                    appearance.m3e.backdrop_preset = preset;
-                    out.config_changed = true;
-                }
+        let preset_opts: [(M3eBackdropPreset, &str); 5] =
+            M3eBackdropPreset::ALL.map(|preset| (preset, m3e_backdrop_preset_label(lang, preset)));
+        let (bp_pick, bp_rep) = m3e_standard_button_group(
+            ui,
+            "m3e_settings_backdrop_preset",
+            &preset_opts,
+            appearance.m3e.backdrop_preset,
+            30.0,
+            p,
+            motion,
+            &mut drawer_state.backdrop_preset_group,
+        );
+        out.needs_repaint |= bp_rep;
+        if let Some(chosen) = bp_pick {
+            if appearance.m3e.backdrop_preset != chosen {
+                appearance.m3e.backdrop_preset = chosen;
+                out.config_changed = true;
             }
-        });
+        }
 
         if appearance.m3e.backdrop_preset != M3eBackdropPreset::Clean {
             ui.label(
@@ -837,13 +844,15 @@ fn render_group_backdrop_composition(
                     m3e_backdrop_dash_mode_label(lang, M3eBackdropDashMode::ExactContour),
                 ),
             ];
-            let (d_pick, d_rep) = m3e_segmented_control(
+            let (d_pick, d_rep) = m3e_connected_button_group(
                 ui,
+                "m3e_settings_dash_mode",
                 &dash_opts,
                 appearance.m3e.backdrop_dash_mode,
+                34.0,
                 p,
                 motion,
-                &mut drawer_state.dash_mode_seg,
+                &mut drawer_state.dash_mode_group,
             );
             out.needs_repaint |= d_rep;
             if let Some(chosen) = d_pick {
@@ -955,6 +964,62 @@ fn render_group_canvas_widgets(
         if switch_row(
             ui,
             p,
+            m3e_text(lang, M3eTextKey::WidgetHeatmap),
+            appearance.m3e.show_heatmap_widget,
+            motion,
+            &mut drawer_state.heatmap_widget_switch,
+            &mut out.needs_repaint,
+        ) {
+            appearance.m3e.show_heatmap_widget = !appearance.m3e.show_heatmap_widget;
+            bento::ensure_valid_widgets(&mut appearance.m3e);
+            out.config_changed = true;
+        }
+
+        if switch_row(
+            ui,
+            p,
+            m3e_text(lang, M3eTextKey::WidgetListeningStats),
+            appearance.m3e.show_stats_widget,
+            motion,
+            &mut drawer_state.stats_widget_switch,
+            &mut out.needs_repaint,
+        ) {
+            appearance.m3e.show_stats_widget = !appearance.m3e.show_stats_widget;
+            bento::ensure_valid_widgets(&mut appearance.m3e);
+            out.config_changed = true;
+        }
+
+        if switch_row(
+            ui,
+            p,
+            m3e_text(lang, M3eTextKey::WidgetClock),
+            appearance.m3e.show_clock_widget,
+            motion,
+            &mut drawer_state.clock_widget_switch,
+            &mut out.needs_repaint,
+        ) {
+            appearance.m3e.show_clock_widget = !appearance.m3e.show_clock_widget;
+            bento::ensure_valid_widgets(&mut appearance.m3e);
+            out.config_changed = true;
+        }
+
+        if switch_row(
+            ui,
+            p,
+            m3e_text(lang, M3eTextKey::WidgetNote),
+            appearance.m3e.show_note_widget,
+            motion,
+            &mut drawer_state.note_widget_switch,
+            &mut out.needs_repaint,
+        ) {
+            appearance.m3e.show_note_widget = !appearance.m3e.show_note_widget;
+            bento::ensure_valid_widgets(&mut appearance.m3e);
+            out.config_changed = true;
+        }
+
+        if switch_row(
+            ui,
+            p,
             m3e_text(lang, M3eTextKey::ToggleEditPinFrame),
             input.edit_mode,
             motion,
@@ -975,6 +1040,92 @@ fn render_group_canvas_widgets(
             bento::reset_layout_to_preset(&mut appearance.m3e, "center_stage");
             out.config_changed = true;
         }
+    });
+}
+
+fn render_group_personalization(
+    ui: &mut Ui,
+    appearance: &mut AppearanceConfig,
+    input: &M3eSettingsInput<'_>,
+    out: &mut M3eSettingsOutput,
+) {
+    let p = input.palette;
+    let lang = input.lang;
+    inspector_group(ui, p, |ui| {
+        group_title(ui, p, m3e_text(lang, M3eTextKey::Personalization));
+
+        ui.label(
+            RichText::new(m3e_text(lang, M3eTextKey::GuestDisplayName))
+                .font(font_medium(ui.ctx(), 12.0))
+                .color(p.on_surface_variant),
+        );
+        Frame::new()
+            .fill(p.surface_container_high)
+            .corner_radius(group_inner_corner_radius())
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut appearance.m3e.guest_display_name)
+                        .id(Id::new("bong_m3e_guest_name_input"))
+                        .hint_text(m3e_text(lang, M3eTextKey::GuestNamePlaceholder))
+                        .font(font_body(ui.ctx(), 12.5))
+                        .text_color(p.on_surface)
+                        .frame(false)
+                        .desired_width(ui.available_width().max(120.0)),
+                );
+                if resp.changed() {
+                    appearance.m3e.guest_display_name = appearance
+                        .m3e
+                        .guest_display_name
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(40)
+                        .collect();
+                    out.config_changed = true;
+                }
+                if resp.lost_focus() {
+                    appearance.m3e.sanitize();
+                    out.config_changed = true;
+                }
+            });
+
+        ui.label(
+            RichText::new(m3e_text(lang, M3eTextKey::CustomNote))
+                .font(font_medium(ui.ctx(), 12.0))
+                .color(p.on_surface_variant),
+        );
+        Frame::new()
+            .fill(p.surface_container_high)
+            .corner_radius(group_inner_corner_radius())
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let resp = ui.add(
+                    egui::TextEdit::multiline(&mut appearance.m3e.custom_note_text)
+                        .id(Id::new("bong_m3e_custom_note_input"))
+                        .hint_text(m3e_text(lang, M3eTextKey::CustomNotePlaceholder))
+                        .font(font_body(ui.ctx(), 12.0))
+                        .text_color(p.on_surface)
+                        .desired_rows(2)
+                        .frame(false)
+                        .desired_width(ui.available_width().max(120.0)),
+                );
+                if resp.changed() {
+                    appearance.m3e.custom_note_text = appearance
+                        .m3e
+                        .custom_note_text
+                        .chars()
+                        .filter(|c| !c.is_control() || *c == '\n')
+                        .take(280)
+                        .collect();
+                    out.config_changed = true;
+                }
+                if resp.lost_focus() {
+                    appearance.m3e.sanitize();
+                    out.config_changed = true;
+                }
+            });
     });
 }
 
@@ -1386,13 +1537,15 @@ fn render_group_scheme_contrast_motion(
             ),
             (M3eContrast::High, m3e_contrast_label(lang, M3eContrast::High)),
         ];
-        let (c_pick, c_rep) = m3e_segmented_control(
+        let (c_pick, c_rep) = m3e_connected_button_group(
             ui,
+            "m3e_settings_contrast",
             &c_opts,
             appearance.m3e.contrast,
+            34.0,
             p,
             motion,
-            &mut drawer_state.contrast_seg,
+            &mut drawer_state.contrast_group,
         );
         out.needs_repaint |= c_rep;
         if let Some(chosen) = c_pick {
@@ -1417,13 +1570,15 @@ fn render_group_scheme_contrast_motion(
                 m3e_motion_preset_label(lang, M3eMotionPreset::Fluid),
             ),
         ];
-        let (m_pick, m_rep) = m3e_segmented_control(
+        let (m_pick, m_rep) = m3e_connected_button_group(
             ui,
+            "m3e_settings_motion",
             &m_opts,
             appearance.m3e.motion_preset,
+            34.0,
             p,
             motion,
-            &mut drawer_state.motion_seg,
+            &mut drawer_state.motion_group,
         );
         out.needs_repaint |= m_rep;
         if let Some(chosen) = m_pick {
@@ -1457,13 +1612,15 @@ fn render_group_ui_family(
                 m3e_ui_family_label(lang, UiFamily::M3eExpressive),
             ),
         ];
-        let (picked, seg_rep) = m3e_segmented_control(
+        let (picked, seg_rep) = m3e_connected_button_group(
             ui,
+            "m3e_settings_ui_family",
             &opts,
             appearance.ui_family,
+            34.0,
             p,
             motion,
-            &mut drawer_state.ui_family_seg,
+            &mut drawer_state.ui_family_group,
         );
         out.needs_repaint |= seg_rep;
         if let Some(chosen) = picked {
@@ -1808,7 +1965,7 @@ mod tests {
         assert!(!closed_out.close_requested);
         assert!(!closed_out.needs_repaint);
 
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 2000.0));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 2600.0));
         for lang in [AppLanguage::Vi, AppLanguage::En] {
             let mut open_out = M3eSettingsOutput::default();
             let mut frame = egui::FullOutput::default();
@@ -2043,7 +2200,7 @@ mod tests {
         appearance.m3e.custom_seed_hex = "#7B68EE".to_string();
         let initial_hex = appearance.m3e.custom_seed_hex.clone();
         let mut drawer_state = M3eSettingsDrawerState::default();
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 2000.0));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 2600.0));
 
         let mut last_shapes = Vec::new();
         for step in 0..80 {

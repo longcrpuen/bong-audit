@@ -714,6 +714,7 @@ pub struct PlayerBarActions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToastUndoAction {
     RestoreLike { track: Track, was_liked: bool },
+    RestoreQueueTrack { index: usize, track: Track },
 }
 
 #[derive(Debug, Default)]

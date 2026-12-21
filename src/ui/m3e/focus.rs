@@ -42,6 +42,7 @@ const QUEUE_ROW_GAP: f32 = 4.0;
 pub struct FocusViewState {
     auto_vibe_switch: ExpressiveSwitchState,
     art_hover_spring: Spring1D,
+    pub up_next_spring: Spring1D,
     pub up_next_open: bool,
 }
 
@@ -50,6 +51,7 @@ impl Default for FocusViewState {
         Self {
             auto_vibe_switch: ExpressiveSwitchState::default(),
             art_hover_spring: Spring1D::new(0.0, FAST_SPATIAL),
+            up_next_spring: Spring1D::new(1.0, SpringSpec::default()),
             up_next_open: true,
         }
     }
@@ -58,6 +60,7 @@ impl Default for FocusViewState {
 impl FocusViewState {
     pub(super) fn set_up_next_open_snapped(&mut self, open: bool) {
         self.up_next_open = open;
+        self.up_next_spring.snap(if open { 1.0 } else { 0.0 });
     }
 }
 
@@ -87,6 +90,7 @@ pub struct FocusViewOutput {
     pub close_requested: bool,
     pub toggle_settings: bool,
     pub needs_repaint: bool,
+    pub drag_remove_queue: Option<(usize, u64)>,
 }
 
 /// Builds an elevated M3E tonal `BongTheme` for `row_drag::ghost` so drag previews match M3E
@@ -126,6 +130,7 @@ pub(super) fn render_m3e_queue_panel_body(
     ui: &mut Ui,
     list_id: Id,
     scroll_id: &str,
+    panel_rect: Rect,
     palette: &M3ePalette,
     lang: AppLanguage,
     is_dark: bool,
@@ -136,6 +141,7 @@ pub(super) fn render_m3e_queue_panel_body(
     input: &mut ClassicFrameInput<'_>,
     auto_vibe_switch: &mut ExpressiveSwitchState,
     actions: &mut ViewsActions,
+    drag_remove_queue: &mut Option<(usize, u64)>,
     open_external_url: &mut Option<String>,
 ) -> bool {
     let mut needs_repaint = false;
@@ -327,16 +333,24 @@ pub(super) fn render_m3e_queue_panel_body(
                         accent: palette.primary,
                         spaced: None,
                     };
-                    if let Some(dropped) = row_drag::feedback(
+                    match row_drag::feedback_with_remove(
                         ui,
                         input.row_drag,
                         list_id,
                         rows,
+                        panel_rect,
+                        i18n::m3e_text(lang, M3eTextKey::DropToRemove),
                         &drag_theme,
                         input.artwork,
                     ) {
-                        actions.reorder_queue =
-                            Some((dropped.from, dropped.gap, dropped.track_id));
+                        Some(row_drag::QueueDragOutcome::Reordered(dropped)) => {
+                            actions.reorder_queue =
+                                Some((dropped.from, dropped.gap, dropped.track_id));
+                        }
+                        Some(row_drag::QueueDragOutcome::RemoveOutside { index, track_id }) => {
+                            *drag_remove_queue = Some((index, track_id));
+                        }
+                        None => {}
                     }
                     if let Some((gap, track)) = row_drag::receive(ui, input.row_drag, list_id, rows)
                     {
@@ -568,7 +582,6 @@ pub fn render_focus_view(
     out: &mut ClassicFrameOutput,
 ) -> FocusViewOutput {
     let mut focus_out = FocusViewOutput::default();
-    let vis_t = focus_t.clamp(0.06, 1.0);
     let motion = classic.appearance.m3e.motion_preset;
     let card_r = card_corner_radius(&classic.appearance.m3e);
     let track = input
@@ -811,9 +824,10 @@ pub fn render_focus_view(
             }
         });
 
-    // 2) Main Split Stage inside CentralPanel (shared bottom player bar is already docked by shell.rs).
+    // 2) Main Split Stage inside CentralPanel with 100% opaque surface fill
+    //    (shared bottom player bar is already docked by shell.rs).
     egui::CentralPanel::default()
-        .frame(Frame::NONE)
+        .frame(Frame::new().fill(palette.surface))
         .show(ctx, |ui| {
             render_focus_stage(
                 ui,
@@ -822,7 +836,7 @@ pub fn render_focus_view(
                 is_dark,
                 classic,
                 dt,
-                vis_t,
+                1.0,
                 true,
                 motion,
                 card_r,
@@ -837,9 +851,11 @@ pub fn render_focus_view(
     focus_out
 }
 
-/// Non-blocking fade/slide-out overlay while Focus View animates closed (`focus_t > 0.005`).
+/// 100% opaque vertical slide-up / slide-down sheet overlay while Focus View animates
+/// between `[TOP_BAR_H, screen.bottom() - bottom_inset]` so Top Bar chrome and Bottom Player Bar
+/// remain topmost and clickable.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_focus_closing_overlay(
+pub(super) fn render_focus_sheet_overlay(
     ctx: &egui::Context,
     palette: &M3ePalette,
     lang: AppLanguage,
@@ -851,18 +867,23 @@ pub(super) fn render_focus_closing_overlay(
     focus_state: &mut FocusViewState,
     input: &mut ClassicFrameInput<'_>,
     out: &mut ClassicFrameOutput,
-) {
+) -> FocusViewOutput {
     let t = focus_t.clamp(0.0, 1.0);
     if t <= 0.005 {
-        return;
+        return FocusViewOutput::default();
     }
     let screen = ctx.screen_rect();
     let top = (screen.top() + TOP_BAR_H).min(screen.bottom());
     let bottom = (screen.bottom() - bottom_inset.max(0.0)).max(top);
     let bounds = Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), bottom));
     if !bounds.is_positive() {
-        return;
+        return FocusViewOutput::default();
     }
+    let avail_h = bounds.height();
+    let slide_offset = avail_h * (1.0 - t);
+    let sheet_rect = bounds.translate(vec2(0.0, slide_offset));
+    let visible_sheet = sheet_rect.intersect(bounds);
+
     let track = input
         .state
         .active_track
@@ -871,28 +892,38 @@ pub(super) fn render_focus_closing_overlay(
         .cloned();
     let motion = classic.appearance.m3e.motion_preset;
     let card_r = card_corner_radius(&classic.appearance.m3e);
-    let mut dummy_out = FocusViewOutput::default();
+    let mut focus_out = FocusViewOutput::default();
 
-    egui::Area::new(Id::new("m3e_focus_closing_overlay"))
+    egui::Area::new(Id::new("m3e_focus_sheet_overlay"))
         .order(egui::Order::Middle)
         .interactable(false)
         .movable(false)
-        .constrain(false)
+        .constrain_to(bounds)
         .fade_in(false)
         .fixed_pos(bounds.min)
         .default_size(bounds.size())
         .show(ctx, |ui| {
+            ui.set_min_size(bounds.size());
+            ui.set_max_size(bounds.size());
             ui.set_clip_rect(bounds);
-            ui.painter()
-                .rect_filled(bounds, CornerRadius::ZERO, unorm_tint(palette.bg_base, 0.88 * t));
+            if visible_sheet.is_positive() {
+                ui.painter()
+                    .rect_filled(visible_sheet, CornerRadius::ZERO, palette.surface);
+            }
+            let mut stage_ui = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("m3e_focus_sheet_stage")
+                    .max_rect(sheet_rect),
+            );
+            stage_ui.set_clip_rect(bounds.intersect(stage_ui.clip_rect()));
             render_focus_stage(
-                ui,
+                &mut stage_ui,
                 palette,
                 lang,
                 is_dark,
                 classic,
                 dt,
-                t,
+                1.0,
                 false,
                 motion,
                 card_r,
@@ -900,9 +931,11 @@ pub(super) fn render_focus_closing_overlay(
                 focus_state,
                 input,
                 out,
-                &mut dummy_out,
+                &mut focus_out,
             );
         });
+
+    focus_out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -932,17 +965,26 @@ fn render_focus_stage(
             let w = stage.width().max(320.0);
             let h = stage.height().max(220.0);
             let gap = 24.0;
-            let (left_w, left_rect, right_rect) = if focus_state.up_next_open {
-                let lw = ((w - gap) * 0.47).floor().max(180.0);
-                let lr = Rect::from_min_size(stage.min, vec2(lw, h));
-                let rr = Rect::from_min_max(
-                    pos2((lr.right() + gap).min(stage.right()), stage.top()),
-                    stage.max,
-                );
-                (lw, lr, Some(rr))
-            } else {
-                (w, stage, None)
-            };
+
+            focus_state
+                .up_next_spring
+                .set_spec(SpringSpec::from_preset(motion));
+            focus_state
+                .up_next_spring
+                .set_target(if focus_state.up_next_open { 1.0 } else { 0.0 });
+            focus_out.needs_repaint |= focus_state.up_next_spring.step(dt);
+            let p = focus_state.up_next_spring.value.clamp(0.0, 1.0);
+
+            let open_left_w = ((w - gap) * 0.47).floor().max(180.0);
+            let left_w = w + (open_left_w - w) * p;
+            let left_rect = Rect::from_min_size(stage.min, vec2(left_w, h));
+            let panel_vis =
+                crate::ui::classic::now_playing::np_panel_visibility(p, focus_state.up_next_open);
+            let right_rect = (panel_vis > 0.01).then(|| {
+                let right_left = stage.left() + left_w + gap;
+                let right_w = (stage.right() - right_left).max(180.0);
+                Rect::from_min_size(pos2(right_left, stage.top()), vec2(right_w, h))
+            });
 
             // Left stage: large centered artwork + title + artist.
             ui.scope_builder(
@@ -1060,18 +1102,25 @@ fn render_focus_stage(
                             },
                         );
                         if let Some(t) = track {
-                            let art_lbl = ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(&t.artist)
-                                            .font(font_medium(ui.ctx(), 15.0))
-                                            .color(unorm_tint(palette.on_surface_variant, vis_t)),
-                                    )
-                                    .truncate()
-                                    .sense(Sense::click()),
+                            let art_lbl = ui.add(
+                                egui::Label::new(
+                                    RichText::new(&t.artist)
+                                        .font(font_medium(ui.ctx(), 15.0))
+                                        .color(unorm_tint(palette.on_surface_variant, vis_t)),
                                 )
-                                .on_hover_cursor(CursorIcon::PointingHand);
-                            if art_lbl.clicked() {
+                                .truncate()
+                                .sense(if interactive {
+                                    Sense::click()
+                                } else {
+                                    Sense::hover()
+                                }),
+                            );
+                            let art_lbl = if interactive {
+                                art_lbl.on_hover_cursor(CursorIcon::PointingHand)
+                            } else {
+                                art_lbl
+                            };
+                            if interactive && art_lbl.clicked() {
                                 focus_out.close_requested = true;
                                 out.player_actions.open_artist =
                                     Some((t.artist.clone(), t.permalink_url.clone()));
@@ -1089,9 +1138,9 @@ fn render_focus_stage(
                         .id_salt("m3e_focus_stage_right")
                         .max_rect(right_rect),
                     |ui| {
-                        ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
+                        ui.set_clip_rect(right_rect.intersect(stage).intersect(ui.clip_rect()));
                         Frame::new()
-                            .fill(unorm_tint(palette.surface_container_low, 0.90 * vis_t))
+                            .fill(palette.surface_container_low)
                             .corner_radius(card_r)
                             .stroke(Stroke::NONE)
                             .inner_margin(Margin::same(14))
@@ -1137,6 +1186,7 @@ fn render_focus_stage(
                                     ui,
                                     Id::new("m3e_focus_up_next_list"),
                                     "m3e_focus_up_next_scroll",
+                                    right_rect,
                                     palette,
                                     lang,
                                     is_dark,
@@ -1147,6 +1197,7 @@ fn render_focus_stage(
                                     input,
                                     &mut focus_state.auto_vibe_switch,
                                     &mut out.view_actions,
+                                    &mut focus_out.drag_remove_queue,
                                     &mut out.player_actions.open_external_url,
                                 );
                                 if out.view_actions.open_artist_by_name.is_some() {
@@ -1157,4 +1208,22 @@ fn render_focus_stage(
                 );
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_view_state_up_next_spring_defaults_and_snaps() {
+        let mut state = FocusViewState::default();
+        assert!(state.up_next_open);
+        assert!((state.up_next_spring.value - 1.0).abs() < 1e-6);
+        assert!(!state.up_next_spring.step(1.0 / 60.0));
+
+        state.set_up_next_open_snapped(false);
+        assert!(!state.up_next_open);
+        assert!((state.up_next_spring.value - 0.0).abs() < 1e-6);
+        assert!(!state.up_next_spring.step(1.0 / 60.0));
+    }
 }

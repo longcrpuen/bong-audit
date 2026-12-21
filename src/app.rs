@@ -254,6 +254,7 @@ type DbUiJob = Box<dyn FnOnce(&Db) + Send>;
 enum BgOutcome {
     LikedLoaded(Result<Vec<Track>, String>),
     HistoryLoaded(Result<Vec<PlayHistoryEntry>, String>),
+    ListeningStatsLoaded(bong::db::ListeningStatsSnapshot),
     LikeToggleFailed(String),
     RamSampled(ProcessMemoryMb),
 }
@@ -469,6 +470,14 @@ pub struct BongApp {
     ram: ProcessMemoryMb,
     last_ram_sample: Instant,
     last_history_gen: u64,
+    listening_stats_last_tick: Option<Instant>,
+    listening_stats_accum_secs: f64,
+    listening_stats_track_play_secs: f64,
+    listening_stats_last_track_id: Option<u64>,
+    listening_stats_counted_track_id: Option<u64>,
+    listening_stats_pending_secs: u64,
+    listening_stats_pending_tracks: u64,
+    listening_stats_last_flush: Instant,
     gpu_adapter_name: String,
     smtc_tx: Option<mpsc::Sender<SmtcCmd>>,
     smtc_worker: Option<std::thread::JoinHandle<()>>,
@@ -486,6 +495,17 @@ pub struct BongApp {
 
 impl Drop for BongApp {
     fn drop(&mut self) {
+        if self.listening_stats_pending_secs > 0 || self.listening_stats_pending_tracks > 0 {
+            let secs = self.listening_stats_pending_secs;
+            let tracks = self.listening_stats_pending_tracks;
+            self.listening_stats_pending_secs = 0;
+            self.listening_stats_pending_tracks = 0;
+            let _ = self.db.increment_daily_listening_stats(
+                &bong::db::today_ymd(),
+                secs,
+                tracks,
+            );
+        }
         // Break any closure-held `AudioEngine` / `DownloadManager` references before runtime shutdown.
         self.engine.clear_ui_wakeup();
         self.download_mgr.clear_ui_wakeup();
@@ -607,6 +627,11 @@ impl BongApp {
         let now = Instant::now();
         let explore_state = ExploreState::default();
         let initial_vol = engine.snapshot().volume.clamp(0.05, 1.0);
+        let initial_stats = db
+            .get_listening_stats_snapshot(&bong::db::today_ymd(), 112)
+            .unwrap_or_default();
+        let mut m3e_shell = crate::ui::m3e::M3eShellState::default();
+        m3e_shell.set_listening_stats(initial_stats);
 
         Self {
             rt,
@@ -614,7 +639,7 @@ impl BongApp {
             sc,
             engine,
             shell,
-            m3e_shell: crate::ui::m3e::M3eShellState::default(),
+            m3e_shell,
             last_non_zero_volume: initial_vol,
             window_visible: true,
             window_minimized: false,
@@ -699,6 +724,14 @@ impl BongApp {
             ram: read_process_memory_mb(),
             last_ram_sample: now,
             last_history_gen: 0,
+            listening_stats_last_tick: None,
+            listening_stats_accum_secs: 0.0,
+            listening_stats_track_play_secs: 0.0,
+            listening_stats_last_track_id: None,
+            listening_stats_counted_track_id: None,
+            listening_stats_pending_secs: 0,
+            listening_stats_pending_tracks: 0,
+            listening_stats_last_flush: now,
             gpu_adapter_name,
             smtc_tx,
             smtc_worker,
@@ -1034,6 +1067,80 @@ impl BongApp {
 
     pub fn take_tab_changed(&mut self) -> bool {
         self.shell.take_tab_changed()
+    }
+
+    fn tick_listening_stats(&mut self, ctx: Option<&egui::Context>, state: &AudioState, now: Instant) {
+        let cur_track_id = state.active_track.as_ref().map(|t| t.id);
+        if cur_track_id != self.listening_stats_last_track_id {
+            self.listening_stats_last_track_id = cur_track_id;
+            self.listening_stats_track_play_secs = 0.0;
+            self.listening_stats_counted_track_id = None;
+        }
+
+        let actively_playing =
+            state.is_playing && !state.is_buffering && cur_track_id.is_some();
+        if actively_playing {
+            if let Some(prev) = self.listening_stats_last_tick {
+                let dt = now.saturating_duration_since(prev).as_secs_f64().min(2.0);
+                if dt > 0.0 {
+                    self.listening_stats_accum_secs += dt;
+                    self.listening_stats_track_play_secs += dt;
+                    let whole_secs = self.listening_stats_accum_secs.floor() as u64;
+                    if whole_secs > 0 {
+                        self.listening_stats_accum_secs -= whole_secs as f64;
+                        self.listening_stats_pending_secs =
+                            self.listening_stats_pending_secs.saturating_add(whole_secs);
+                    }
+                    if let Some(tid) = cur_track_id {
+                        if self.listening_stats_counted_track_id != Some(tid)
+                            && self.listening_stats_track_play_secs >= 3.0
+                        {
+                            self.listening_stats_counted_track_id = Some(tid);
+                            self.listening_stats_pending_tracks =
+                                self.listening_stats_pending_tracks.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            self.listening_stats_last_tick = Some(now);
+        } else {
+            self.listening_stats_last_tick = None;
+        }
+
+        let due = self.listening_stats_pending_tracks > 0
+            || self.listening_stats_pending_secs >= 15
+            || (!actively_playing && self.listening_stats_pending_secs > 0);
+        if due && now.saturating_duration_since(self.listening_stats_last_flush) >= Duration::from_secs(2)
+        {
+            self.flush_listening_stats_async(ctx, now);
+        }
+    }
+
+    fn flush_listening_stats_async(&mut self, ctx: Option<&egui::Context>, now: Instant) {
+        let add_secs = self.listening_stats_pending_secs;
+        let add_tracks = self.listening_stats_pending_tracks;
+        if add_secs == 0 && add_tracks == 0 {
+            return;
+        }
+        self.listening_stats_pending_secs = 0;
+        self.listening_stats_pending_tracks = 0;
+        self.listening_stats_last_flush = now;
+        let bg_tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.cloned();
+        let _ = self.db_ui_tx.send(Box::new(move |db| {
+            let today = bong::db::today_ymd();
+            if db
+                .increment_daily_listening_stats(&today, add_secs, add_tracks)
+                .is_ok()
+            {
+                if let Ok(snap) = db.get_listening_stats_snapshot(&today, 112) {
+                    let _ = bg_tx.send(BgOutcome::ListeningStatsLoaded(snap));
+                    if let Some(ctx) = repaint_ctx {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }));
     }
 
     fn refresh_liked(&self, ctx: &egui::Context) {
@@ -3582,6 +3689,9 @@ impl BongApp {
                         crate::ui::i18n::tr(lang, "Không tải được lịch sử", "Failed to load history")
                     ));
                 }
+                BgOutcome::ListeningStatsLoaded(snap) => {
+                    self.m3e_shell.set_listening_stats(snap);
+                }
                 BgOutcome::LikeToggleFailed(err) => {
                     self.error_msg = Some(format!(
                         "{}: {err}",
@@ -5138,6 +5248,7 @@ impl BongApp {
         if state.is_playing {
             self.last_playing_track_id = state.active_track.as_ref().map(|t| t.id);
         }
+        self.tick_listening_stats(Some(ctx), &state, Instant::now());
         self.sync_smtc(&state);
     }
 
@@ -5228,6 +5339,7 @@ impl BongApp {
         if state.is_playing {
             self.last_playing_track_id = state.active_track.as_ref().map(|t| t.id);
         }
+        self.tick_listening_stats(Some(ctx), &state, now);
         self.sync_smtc(&state);
 
         if state.generation_id != self.last_history_gen
@@ -5385,15 +5497,56 @@ impl BongApp {
 
         self.apply_player_actions(ctx, &state, frame_out.player_actions);
         self.apply_views_actions(ctx, &state, frame_out.view_actions);
+        if let Some((idx, expected_id)) = self.m3e_shell.take_pending_drag_remove() {
+            let cur_state = self.engine.snapshot();
+            if let Some(removed_track) = cur_state
+                .queue
+                .get(idx)
+                .filter(|t| t.id == expected_id)
+                .cloned()
+            {
+                self.engine.remove_from_queue(idx);
+                self.auto_vibe_last_triggered = None;
+                let post = self.engine.snapshot();
+                self.maybe_trigger_auto_vibe(ctx, &post);
+                let msg = format!(
+                    "{}: \"{}\"",
+                    crate::ui::i18n::m3e_text(
+                        self.lang(),
+                        crate::ui::i18n::M3eTextKey::RemovedFromQueue
+                    ),
+                    removed_track.title,
+                );
+                self.shell.classic_mut().toast.show(
+                    msg,
+                    Some(ToastUndoAction::RestoreQueueTrack {
+                        index: idx,
+                        track: removed_track,
+                    }),
+                    Instant::now(),
+                );
+            }
+        }
         if let Some(q) = frame_out.submit_search_query {
             self.submit_query(ctx, &q, false);
         }
 
-        if let Some(ToastUndoAction::RestoreLike { track, was_liked }) = frame_out.toast_undo {
-            if self.liked_ids.contains(&track.id) != was_liked {
-                self.toggle_like_track_with_toast(ctx, &track, false);
+        match frame_out.toast_undo {
+            Some(ToastUndoAction::RestoreLike { track, was_liked }) => {
+                if self.liked_ids.contains(&track.id) != was_liked {
+                    self.toggle_like_track_with_toast(ctx, &track, false);
+                }
+                ctx.request_repaint();
             }
-            ctx.request_repaint();
+            Some(ToastUndoAction::RestoreQueueTrack { index, track }) => {
+                let cur_len = self.engine.snapshot().queue.len();
+                self.engine.insert_in_queue(index.min(cur_len), track);
+                self.auto_vibe_last_triggered = None;
+                let post = self.engine.snapshot();
+                self.maybe_trigger_auto_vibe(ctx, &post);
+                ctx.request_repaint();
+            }
+            None => {}
         }
 
         let now_time = ctx.input(|i| i.time);

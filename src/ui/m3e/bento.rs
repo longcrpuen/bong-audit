@@ -7,13 +7,15 @@
 //!   7-shape expressive cycle on play/track-change, zero continuous spin, zero crop)
 //! - Adaptive Compact Player Card (`row_span == 3` / compact window) preventing clipping
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use bong::audio::AudioState;
 use bong::config::{
     AppLanguage, AudioDspConfig, DEFAULT_M3E_BENTO_PRESET, M3E_CARD_RADIUS_MAX,
     M3E_CARD_RADIUS_MIN, M3E_GRID_ROWS, M3eConfig, M3eWidgetPlacement,
 };
+use bong::db::{DailyListeningStat, ListeningStatsSnapshot, format_ymd, local_now, offset_ymd};
 use bong::models::{CrossfadeStyle, PlayHistoryEntry, RepeatMode, StreamProtocol, Track};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Layout, Margin, Pos2, Rect,
@@ -22,21 +24,21 @@ use egui::{
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::vector::{IconKey, paint_icon};
-use crate::ui::color::unorm_tint;
+use crate::ui::color::{mix_rgb, unorm_tint};
 use crate::ui::fonts::{bold, m3e_body, m3e_display, m3e_medium, m3e_semibold, medium, regular, semibold};
 use crate::ui::i18n::{M3eTextKey, m3e_text};
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::controls::{
-    SeekbarSpringState, SegmentedControlState, SquircleToggleState, TransportGroupState,
-    concentric_corner_radius, concentric_radius, m3e_buffer_loader, m3e_codec_chip,
-    m3e_expressive_seekbar, m3e_pill_action_button, m3e_pill_volume_slider,
-    m3e_segmented_control, m3e_squircle_icon_button, m3e_transport_button_group,
+    DynamicButtonGroupState, SeekbarSpringState, SquircleToggleState, TransportGroupState,
+    concentric_corner_radius, concentric_radius, font_mono_bold, m3e_buffer_loader, m3e_codec_chip,
+    m3e_connected_button_group, m3e_expressive_seekbar, m3e_pill_action_button,
+    m3e_pill_volume_slider, m3e_squircle_icon_button, m3e_transport_button_group,
     m3e_vertical_scroll,
 };
 use crate::ui::m3e::motion::{FAST_EFFECTS, FAST_SPATIAL, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes::{
     HoverMorphTileState, M3eShapeKind, PLAYING_DISC_MORPH_SHAPES, ShapePolygon, morph_shapes,
-    paint_hover_morph_tile, paint_morphed_artwork, paint_shape_shadow,
+    paint_hover_morph_tile, paint_morphed_artwork, paint_shape_shadow, rotate_polygon,
 };
 use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{
@@ -54,11 +56,27 @@ pub const WIDGET_HERO_ART: &str = "hero_art";
 pub const WIDGET_PLAYER_CONTROLS: &str = "player_controls";
 pub const WIDGET_UP_NEXT: &str = "up_next";
 pub const WIDGET_QUICK_PICKS: &str = "quick_picks";
-pub const ALL_WIDGET_IDS: [&str; 4] = [
+pub const WIDGET_HEATMAP: &str = "listening_heatmap";
+pub const WIDGET_STATS: &str = "listening_stats";
+pub const WIDGET_CLOCK: &str = "clock";
+pub const WIDGET_NOTE: &str = "custom_note";
+pub const ALL_WIDGET_IDS: [&str; 8] = [
     WIDGET_HERO_ART,
     WIDGET_PLAYER_CONTROLS,
     WIDGET_QUICK_PICKS,
     WIDGET_UP_NEXT,
+    WIDGET_HEATMAP,
+    WIDGET_STATS,
+    WIDGET_CLOCK,
+    WIDGET_NOTE,
+];
+const OPTIONAL_WIDGET_IDS: [&str; 6] = [
+    WIDGET_QUICK_PICKS,
+    WIDGET_UP_NEXT,
+    WIDGET_HEATMAP,
+    WIDGET_STATS,
+    WIDGET_CLOCK,
+    WIDGET_NOTE,
 ];
 
 const QUICK_PICKS_LIMIT: usize = 8;
@@ -103,12 +121,91 @@ pub fn widget_bounds(id: &str) -> WidgetBounds {
             max_w: BENTO_COLS,
             max_h: BENTO_ROWS,
         },
+        WIDGET_HEATMAP => WidgetBounds {
+            min_w: 4,
+            min_h: 2,
+            max_w: BENTO_COLS,
+            max_h: BENTO_ROWS,
+        },
+        WIDGET_STATS => WidgetBounds {
+            min_w: 3,
+            min_h: 2,
+            max_w: BENTO_COLS,
+            max_h: BENTO_ROWS,
+        },
+        WIDGET_CLOCK => WidgetBounds {
+            min_w: 2,
+            min_h: 2,
+            max_w: BENTO_COLS,
+            max_h: BENTO_ROWS,
+        },
+        WIDGET_NOTE => WidgetBounds {
+            min_w: 3,
+            min_h: 2,
+            max_w: BENTO_COLS,
+            max_h: BENTO_ROWS,
+        },
         _ => WidgetBounds {
             min_w: 2,
             min_h: 2,
             max_w: BENTO_COLS,
             max_h: BENTO_ROWS,
         },
+    }
+}
+
+#[inline]
+fn is_optional_widget_id(id: &str) -> bool {
+    !matches!(id, WIDGET_HERO_ART | WIDGET_PLAYER_CONTROLS)
+}
+
+fn default_widget_size(id: &str) -> (u8, u8) {
+    match id {
+        WIDGET_HERO_ART => (6, 4),
+        WIDGET_PLAYER_CONTROLS => (6, 4),
+        WIDGET_QUICK_PICKS => (6, 3),
+        WIDGET_UP_NEXT => (6, 5),
+        WIDGET_HEATMAP => (6, 2),
+        WIDGET_STATS => (4, 2),
+        WIDGET_CLOCK => (3, 2),
+        WIDGET_NOTE => (4, 2),
+        _ => (3, 2),
+    }
+}
+
+fn config_show_widget_mut<'a>(config: &'a mut M3eConfig, id: &str) -> Option<&'a mut bool> {
+    match id {
+        WIDGET_QUICK_PICKS => Some(&mut config.show_recent_widget),
+        WIDGET_UP_NEXT => Some(&mut config.show_queue_widget),
+        WIDGET_HEATMAP => Some(&mut config.show_heatmap_widget),
+        WIDGET_STATS => Some(&mut config.show_stats_widget),
+        WIDGET_CLOCK => Some(&mut config.show_clock_widget),
+        WIDGET_NOTE => Some(&mut config.show_note_widget),
+        _ => None,
+    }
+}
+
+fn config_show_widget(config: &M3eConfig, id: &str) -> bool {
+    match id {
+        WIDGET_QUICK_PICKS => config.show_recent_widget,
+        WIDGET_UP_NEXT => config.show_queue_widget,
+        WIDGET_HEATMAP => config.show_heatmap_widget,
+        WIDGET_STATS => config.show_stats_widget,
+        WIDGET_CLOCK => config.show_clock_widget,
+        WIDGET_NOTE => config.show_note_widget,
+        _ => true,
+    }
+}
+
+fn widget_label_key(id: &str) -> M3eTextKey {
+    match id {
+        WIDGET_QUICK_PICKS => M3eTextKey::RecentAndRecommended,
+        WIDGET_UP_NEXT => M3eTextKey::WidgetUpNext,
+        WIDGET_HEATMAP => M3eTextKey::WidgetHeatmap,
+        WIDGET_STATS => M3eTextKey::WidgetListeningStats,
+        WIDGET_CLOCK => M3eTextKey::WidgetClock,
+        WIDGET_NOTE => M3eTextKey::WidgetNote,
+        _ => M3eTextKey::NowPlaying,
     }
 }
 
@@ -193,6 +290,37 @@ pub fn overlaps_other(
         .any(|(i, other)| i != idx && other.visible && placements_overlap(candidate, other))
 }
 
+fn find_slot_for_dims(
+    widgets: &[M3eWidgetPlacement],
+    exclude_idx: Option<usize>,
+    w: u8,
+    h: u8,
+) -> Option<(u8, u8)> {
+    let w = w.clamp(1, BENTO_COLS);
+    let h = h.clamp(1, BENTO_ROWS);
+    let max_col = BENTO_COLS.saturating_sub(w);
+    let max_row = BENTO_ROWS.saturating_sub(h);
+    for row in 0..=max_row {
+        for col in 0..=max_col {
+            let cand = M3eWidgetPlacement {
+                id: String::new(),
+                col,
+                row,
+                w,
+                h,
+                visible: true,
+            };
+            let overlaps = widgets.iter().enumerate().any(|(i, other)| {
+                Some(i) != exclude_idx && other.visible && placements_overlap(&cand, other)
+            });
+            if !overlaps {
+                return Some((col, row));
+            }
+        }
+    }
+    None
+}
+
 fn find_free_slot(
     widgets: &[M3eWidgetPlacement],
     exclude_idx: Option<usize>,
@@ -210,17 +338,162 @@ fn find_free_slot(
     }
     let bounds = widget_bounds(id);
     for (w, h) in [(base.w, base.h), (bounds.min_w, bounds.min_h)] {
-        let max_col = BENTO_COLS.saturating_sub(w);
-        let max_row = BENTO_ROWS.saturating_sub(h);
-        for row in 0..=max_row {
+        if let Some((col, row)) = find_slot_for_dims(widgets, exclude_idx, w, h) {
+            return Some(clamp_placement(&placement(id, col, row, w, h)));
+        }
+    }
+    None
+}
+
+fn try_pack_widgets_order(
+    trial: &mut [M3eWidgetPlacement],
+    exclude_idx: Option<usize>,
+    order: &[usize],
+) -> bool {
+    let mut placed = vec![false; trial.len()];
+    let mut next = trial.to_vec();
+    for &idx in order {
+        let cand_w = next[idx].w;
+        let cand_h = next[idx].h;
+        let mut chosen = None;
+        let max_col = BENTO_COLS.saturating_sub(cand_w);
+        let max_row = BENTO_ROWS.saturating_sub(cand_h);
+        'scan: for row in 0..=max_row {
             for col in 0..=max_col {
-                let cand = clamp_placement(&placement(id, col, row, w, h));
-                if !overlaps(&cand) {
-                    return Some(cand);
+                let probe = M3eWidgetPlacement {
+                    id: next[idx].id.clone(),
+                    col,
+                    row,
+                    w: cand_w,
+                    h: cand_h,
+                    visible: true,
+                };
+                let hits = next.iter().enumerate().any(|(j, other)| {
+                    Some(j) != exclude_idx && placed[j] && other.visible && placements_overlap(&probe, other)
+                });
+                if !hits {
+                    chosen = Some(probe);
+                    break 'scan;
                 }
             }
         }
+        let Some(p) = chosen else {
+            return false;
+        };
+        next[idx] = p;
+        placed[idx] = true;
     }
+    trial.clone_from_slice(&next);
+    true
+}
+
+fn try_pack_and_find_slot(
+    trial: &[M3eWidgetPlacement],
+    exclude_idx: Option<usize>,
+    needed_w: u8,
+    needed_h: u8,
+) -> Option<(Vec<M3eWidgetPlacement>, (u8, u8))> {
+    let visible_indices: Vec<usize> = trial
+        .iter()
+        .enumerate()
+        .filter(|(i, w)| Some(*i) != exclude_idx && w.visible)
+        .map(|(i, _)| i)
+        .collect();
+
+    let mut row_major = visible_indices.clone();
+    row_major.sort_by_key(|&i| (trial[i].row, trial[i].col, i));
+
+    let mut area_desc = visible_indices;
+    area_desc.sort_by_key(|&i| {
+        let w = &trial[i];
+        (
+            std::cmp::Reverse(u16::from(w.w) * u16::from(w.h)),
+            std::cmp::Reverse(w.h),
+            std::cmp::Reverse(w.w),
+            i,
+        )
+    });
+
+    for order in [row_major, area_desc] {
+        let mut packed = trial.to_vec();
+        if try_pack_widgets_order(&mut packed, exclude_idx, &order) {
+            if let Some(pos) = find_slot_for_dims(&packed, exclude_idx, needed_w, needed_h) {
+                return Some((packed, pos));
+            }
+        }
+    }
+    None
+}
+
+/// Shrinks oversized widgets (optional/largest first) and packs when needed to free a `(needed_w × needed_h)` slot.
+pub fn make_room_for_widget(
+    widgets: &mut [M3eWidgetPlacement],
+    exclude_idx: Option<usize>,
+    needed_w: u8,
+    needed_h: u8,
+) -> Option<(u8, u8)> {
+    let needed_w = needed_w.clamp(1, BENTO_COLS);
+    let needed_h = needed_h.clamp(1, BENTO_ROWS);
+    if let Some(pos) = find_slot_for_dims(widgets, exclude_idx, needed_w, needed_h) {
+        return Some(pos);
+    }
+
+    let mut trial = widgets.to_vec();
+    if let Some((packed, pos)) = try_pack_and_find_slot(&trial, exclude_idx, needed_w, needed_h) {
+        widgets.clone_from_slice(&packed);
+        return Some(pos);
+    }
+
+    for _ in 0..96 {
+        let best = trial
+            .iter()
+            .enumerate()
+            .filter(|(i, w)| Some(*i) != exclude_idx && w.visible)
+            .filter_map(|(i, w)| {
+                let b = widget_bounds(&w.id);
+                let min_w = b.min_w.clamp(1, BENTO_COLS);
+                let min_h = b.min_h.clamp(1, BENTO_ROWS);
+                let dw = w.w.saturating_sub(min_w);
+                let dh = w.h.saturating_sub(min_h);
+                if dw == 0 && dh == 0 {
+                    return None;
+                }
+                let area = u16::from(w.w) * u16::from(w.h);
+                let min_area = u16::from(min_w) * u16::from(min_h);
+                Some((
+                    is_optional_widget_id(&w.id),
+                    area.saturating_sub(min_area),
+                    area,
+                    dw,
+                    dh,
+                    i,
+                ))
+            })
+            .max_by_key(|k| (k.0, k.1, k.2, std::cmp::Reverse(k.5)));
+
+        let Some((_, _, _, dw, dh, idx)) = best else {
+            break;
+        };
+
+        if dh > dw || (dh == dw && trial[idx].h > trial[idx].w) {
+            trial[idx].h = trial[idx].h.saturating_sub(1);
+        } else {
+            trial[idx].w = trial[idx].w.saturating_sub(1);
+        }
+        trial[idx] = clamp_placement(&trial[idx]);
+
+        if let Some(pos) = find_slot_for_dims(&trial, exclude_idx, needed_w, needed_h) {
+            widgets.clone_from_slice(&trial);
+            return Some(pos);
+        }
+        if let Some((packed, pos)) =
+            try_pack_and_find_slot(&trial, exclude_idx, needed_w, needed_h)
+        {
+            widgets.clone_from_slice(&packed);
+            return Some(pos);
+        }
+    }
+
     None
 }
 
@@ -263,37 +536,61 @@ pub fn ensure_valid_widgets(config: &mut M3eConfig) {
         }
     }
 
-    // Sync optional widgets with config booleans (`show_recent_widget` / `show_queue_widget`).
-    let sync_optional = |valid: &mut Vec<M3eWidgetPlacement>, id: &str, want_visible: bool| {
-        if let Some(idx) = valid.iter().position(|w| w.id == id) {
+    // Sync all 6 optional widgets with config booleans, shrinking oversized widgets if needed.
+    for opt_id in OPTIONAL_WIDGET_IDS {
+        let want_visible = config_show_widget(config, opt_id);
+        let bounds = widget_bounds(opt_id);
+        let (def_w, def_h) = default_widget_size(opt_id);
+        if let Some(idx) = valid.iter().position(|w| w.id == opt_id) {
             if want_visible && !valid[idx].visible {
                 let current = valid[idx].clone();
-                if let Some(slot) = find_free_slot(valid, Some(idx), id, &current) {
+                if let Some(slot) = find_free_slot(&valid, Some(idx), opt_id, &current) {
                     valid[idx] = slot;
+                    valid[idx].visible = true;
+                } else if let Some((col, row)) =
+                    make_room_for_widget(&mut valid, Some(idx), current.w, current.h)
+                {
+                    valid[idx] = clamp_placement(&placement(opt_id, col, row, current.w, current.h));
+                    valid[idx].visible = true;
+                } else if let Some((col, row)) =
+                    make_room_for_widget(&mut valid, Some(idx), bounds.min_w, bounds.min_h)
+                {
+                    valid[idx] =
+                        clamp_placement(&placement(opt_id, col, row, bounds.min_w, bounds.min_h));
                     valid[idx].visible = true;
                 }
             } else {
                 valid[idx].visible = want_visible;
             }
         } else if want_visible {
-            if let Some(def) = defaults.iter().find(|w| w.id == id) {
-                if let Some(slot) = find_free_slot(valid, None, id, def) {
-                    valid.push(slot);
-                }
+            let pref = clamp_placement(&placement(opt_id, 0, 0, def_w, def_h));
+            if let Some(slot) = find_free_slot(&valid, None, opt_id, &pref) {
+                valid.push(slot);
+            } else if let Some((col, row)) = make_room_for_widget(&mut valid, None, pref.w, pref.h) {
+                valid.push(clamp_placement(&placement(opt_id, col, row, pref.w, pref.h)));
+            } else if let Some((col, row)) =
+                make_room_for_widget(&mut valid, None, bounds.min_w, bounds.min_h)
+            {
+                valid.push(clamp_placement(&placement(
+                    opt_id,
+                    col,
+                    row,
+                    bounds.min_w,
+                    bounds.min_h,
+                )));
             }
         }
-    };
-    sync_optional(&mut valid, WIDGET_QUICK_PICKS, config.show_recent_widget);
-    sync_optional(&mut valid, WIDGET_UP_NEXT, config.show_queue_widget);
+    }
 
-    config.show_recent_widget = valid
-        .iter()
-        .find(|w| w.id == WIDGET_QUICK_PICKS)
-        .is_some_and(|w| w.visible);
-    config.show_queue_widget = valid
-        .iter()
-        .find(|w| w.id == WIDGET_UP_NEXT)
-        .is_some_and(|w| w.visible);
+    for opt_id in OPTIONAL_WIDGET_IDS {
+        let vis = valid
+            .iter()
+            .find(|w| w.id == opt_id)
+            .is_some_and(|w| w.visible);
+        if let Some(flag) = config_show_widget_mut(config, opt_id) {
+            *flag = vis;
+        }
+    }
     config.bento_widgets = valid;
 }
 
@@ -344,8 +641,288 @@ pub fn resize_widget_clamped(p: &M3eWidgetPlacement, d_w: i32, d_h: i32) -> M3eW
     }
 }
 
-/// Attempts to move widget `idx` to `(target_col, target_row)` in the `12×8` grid.
-/// Rejects and returns `false` if the target placement collides with any other visible widget.
+fn layout_invariant_ok(before: &[M3eWidgetPlacement], after: &[M3eWidgetPlacement]) -> bool {
+    if before.len() != after.len() {
+        return false;
+    }
+    for (b, a) in before.iter().zip(after.iter()) {
+        if b.visible && !a.visible {
+            return false;
+        }
+        if clamp_placement(a) != *a {
+            return false;
+        }
+    }
+    for (i, a) in after.iter().enumerate() {
+        if !a.visible {
+            continue;
+        }
+        for b in &after[i + 1..] {
+            if b.visible && placements_overlap(a, b) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn overlaps_placed(
+    placed: &[bool],
+    widgets: &[M3eWidgetPlacement],
+    idx: usize,
+    cand: &M3eWidgetPlacement,
+) -> bool {
+    widgets.iter().enumerate().any(|(j, other)| {
+        j != idx && placed[j] && other.visible && placements_overlap(cand, other)
+    })
+}
+
+fn manhattan_dist(c1: u8, r1: u8, c2: u8, r2: u8) -> u16 {
+    (i16::from(c1) - i16::from(c2)).unsigned_abs()
+        + (i16::from(r1) - i16::from(r2)).unsigned_abs()
+}
+
+fn find_relocated_slot(
+    placed: &[bool],
+    widgets: &[M3eWidgetPlacement],
+    idx: usize,
+    orig: &M3eWidgetPlacement,
+    cand: &M3eWidgetPlacement,
+    old_active: &M3eWidgetPlacement,
+) -> Option<M3eWidgetPlacement> {
+    let bounds = widget_bounds(&orig.id);
+    let min_w = bounds.min_w.clamp(1, BENTO_COLS);
+    let min_h = bounds.min_h.clamp(1, BENTO_ROWS);
+
+    // 1. Directional push away from `cand` at current `(orig.w, orig.h)`.
+    let cand_cx = i16::from(cand.col) * 2 + i16::from(cand.w);
+    let cand_cy = i16::from(cand.row) * 2 + i16::from(cand.h);
+    let orig_cx = i16::from(orig.col) * 2 + i16::from(orig.w);
+    let orig_cy = i16::from(orig.row) * 2 + i16::from(orig.h);
+    let vx = orig_cx - cand_cx + (i16::from(cand.col) - i16::from(old_active.col));
+    let vy = orig_cy - cand_cy + (i16::from(cand.row) - i16::from(old_active.row));
+    let mut dirs = [(1_i32, 0_i32), (-1, 0), (0, 1), (0, -1)];
+    dirs.sort_by_key(|&(dx, dy)| {
+        std::cmp::Reverse(i32::from(vx) * dx + i32::from(vy) * dy)
+    });
+    for step in 1..=12_i32 {
+        for &(dx, dy) in &dirs {
+            let nc = i32::from(orig.col) + dx * step;
+            let nr = i32::from(orig.row) + dy * step;
+            if nc < 0
+                || nr < 0
+                || nc + i32::from(orig.w) > i32::from(BENTO_COLS)
+                || nr + i32::from(orig.h) > i32::from(BENTO_ROWS)
+            {
+                continue;
+            }
+            let probe = M3eWidgetPlacement {
+                id: orig.id.clone(),
+                col: nc as u8,
+                row: nr as u8,
+                w: orig.w,
+                h: orig.h,
+                visible: orig.visible,
+            };
+            if !overlaps_placed(placed, widgets, idx, &probe) {
+                return Some(probe);
+            }
+        }
+    }
+
+    // 2. Manhattan-nearest free slot across 12x8 at current `(orig.w, orig.h)`.
+    let mut best_same: Option<((u16, u16, u8, u8), M3eWidgetPlacement)> = None;
+    for row in 0..=BENTO_ROWS.saturating_sub(orig.h) {
+        for col in 0..=BENTO_COLS.saturating_sub(orig.w) {
+            let probe = M3eWidgetPlacement {
+                id: orig.id.clone(),
+                col,
+                row,
+                w: orig.w,
+                h: orig.h,
+                visible: orig.visible,
+            };
+            if !overlaps_placed(placed, widgets, idx, &probe) {
+                let score = (
+                    manhattan_dist(col, row, orig.col, orig.row),
+                    manhattan_dist(col, row, old_active.col, old_active.row),
+                    row,
+                    col,
+                );
+                if best_same.as_ref().is_none_or(|(bs, _)| score < *bs) {
+                    best_same = Some((score, probe));
+                }
+            }
+        }
+    }
+    if let Some((_, p)) = best_same {
+        return Some(p);
+    }
+
+    // 3. Shrink displaced widget toward `(min_w, min_h)` at Manhattan-nearest free slot.
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct ShrunkScore(u16, u16, u16, u8, u8);
+
+    let orig_area = u16::from(orig.w) * u16::from(orig.h);
+    let mut best_shrunk: Option<(ShrunkScore, M3eWidgetPlacement)> = None;
+    for w in min_w..=orig.w {
+        for h in min_h..=orig.h {
+            if w == orig.w && h == orig.h {
+                continue;
+            }
+            let area_loss = orig_area.saturating_sub(u16::from(w) * u16::from(h));
+            for row in 0..=BENTO_ROWS.saturating_sub(h) {
+                for col in 0..=BENTO_COLS.saturating_sub(w) {
+                    let probe = M3eWidgetPlacement {
+                        id: orig.id.clone(),
+                        col,
+                        row,
+                        w,
+                        h,
+                        visible: orig.visible,
+                    };
+                    if !overlaps_placed(placed, widgets, idx, &probe) {
+                        let score = ShrunkScore(
+                            area_loss,
+                            manhattan_dist(col, row, orig.col, orig.row),
+                            manhattan_dist(col, row, old_active.col, old_active.row),
+                            row,
+                            col,
+                        );
+                        if best_shrunk.as_ref().is_none_or(|(bs, _)| score < *bs) {
+                            best_shrunk = Some((score, probe));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best_shrunk.map(|(_, p)| p)
+}
+
+/// Resolves drag/resize collisions via swap (same-size 1-target move) or push-aside/shrink reflow.
+pub fn resolve_layout_with_reflow(
+    widgets: &[M3eWidgetPlacement],
+    active_idx: usize,
+    candidate: M3eWidgetPlacement,
+) -> Option<Vec<M3eWidgetPlacement>> {
+    let old_active = widgets.get(active_idx)?.clone();
+    let cand = clamp_placement(&candidate);
+    let mut next = widgets.to_vec();
+
+    if !cand.visible {
+        next[active_idx] = cand;
+        return layout_invariant_ok(widgets, &next).then_some(next);
+    }
+
+    if !overlaps_other(&next, active_idx, &cand) {
+        next[active_idx] = cand;
+        return layout_invariant_ok(widgets, &next).then_some(next);
+    }
+
+    let mut colliding: Vec<usize> = next
+        .iter()
+        .enumerate()
+        .filter(|(i, other)| *i != active_idx && other.visible && placements_overlap(&cand, other))
+        .map(|(i, _)| i)
+        .collect();
+
+    // Same-size move onto a single occupied widget -> clean swap if it fits.
+    if colliding.len() == 1
+        && old_active.visible
+        && cand.w == old_active.w
+        && cand.h == old_active.h
+    {
+        let other_idx = colliding[0];
+        let mut swapped = next[other_idx].clone();
+        swapped.col = old_active.col;
+        swapped.row = old_active.row;
+        let swapped = clamp_placement(&swapped);
+        let hits_other = next.iter().enumerate().any(|(i, w)| {
+            i != active_idx && i != other_idx && w.visible && placements_overlap(&swapped, w)
+        });
+        if !placements_overlap(&cand, &swapped) && !hits_other {
+            next[active_idx] = cand.clone();
+            next[other_idx] = swapped;
+            if layout_invariant_ok(widgets, &next) {
+                return Some(next);
+            }
+            next = widgets.to_vec();
+        }
+    }
+
+    let cand_cx = i16::from(cand.col) * 2 + i16::from(cand.w);
+    let cand_cy = i16::from(cand.row) * 2 + i16::from(cand.h);
+    colliding.sort_by_key(|&i| {
+        let w = &next[i];
+        let area = u16::from(w.w) * u16::from(w.h);
+        let wx = i16::from(w.col) * 2 + i16::from(w.w);
+        let wy = i16::from(w.row) * 2 + i16::from(w.h);
+        let dist = (wx - cand_cx).unsigned_abs() + (wy - cand_cy).unsigned_abs();
+        (std::cmp::Reverse(area), dist, i)
+    });
+
+    let mut placed = vec![true; next.len()];
+    for &ci in &colliding {
+        placed[ci] = false;
+    }
+    next[active_idx] = cand.clone();
+
+    for ci in colliding {
+        let orig = next[ci].clone();
+        if let Some(reloc) = find_relocated_slot(&placed, &next, ci, &orig, &cand, &old_active) {
+            next[ci] = reloc;
+            placed[ci] = true;
+            continue;
+        }
+        // Fallback: shrink already-placed non-active widgets toward min bounds if grid is packed tight.
+        let mut recovered = None;
+        for _ in 0..48 {
+            let best_shrink = next
+                .iter()
+                .enumerate()
+                .filter(|(j, w)| *j != active_idx && placed[*j] && w.visible)
+                .filter_map(|(j, w)| {
+                    let b = widget_bounds(&w.id);
+                    let dw = w.w.saturating_sub(b.min_w.clamp(1, BENTO_COLS));
+                    let dh = w.h.saturating_sub(b.min_h.clamp(1, BENTO_ROWS));
+                    if dw == 0 && dh == 0 {
+                        return None;
+                    }
+                    Some((
+                        is_optional_widget_id(&w.id),
+                        u16::from(dw) + u16::from(dh),
+                        dw,
+                        dh,
+                        j,
+                    ))
+                })
+                .max_by_key(|k| (k.0, k.1, std::cmp::Reverse(k.4)));
+            let Some((_, _, dw, dh, j)) = best_shrink else {
+                break;
+            };
+            if dh >= dw && dh > 0 {
+                next[j].h = next[j].h.saturating_sub(1);
+            } else {
+                next[j].w = next[j].w.saturating_sub(1);
+            }
+            next[j] = clamp_placement(&next[j]);
+            if let Some(reloc) = find_relocated_slot(&placed, &next, ci, &orig, &cand, &old_active)
+            {
+                recovered = Some(reloc);
+                break;
+            }
+        }
+        let reloc = recovered?;
+        next[ci] = reloc;
+        placed[ci] = true;
+    }
+
+    layout_invariant_ok(widgets, &next).then_some(next)
+}
+
+/// Attempts to move widget `idx` to `(target_col, target_row)` in the `12×8` grid,
+/// automatically resolving collisions via swap / push-aside reflow.
 pub fn try_move_widget(
     widgets: &mut [M3eWidgetPlacement],
     idx: usize,
@@ -358,14 +935,14 @@ pub fn try_move_widget(
     let d_col = i32::from(target_col) - i32::from(curr.col);
     let d_row = i32::from(target_row) - i32::from(curr.row);
     let cand = move_widget_clamped(curr, d_col, d_row);
-    if overlaps_other(widgets, idx, &cand) {
+    let Some(next) = resolve_layout_with_reflow(widgets, idx, cand) else {
         return false;
-    }
-    widgets[idx] = cand;
+    };
+    widgets.clone_from_slice(&next);
     true
 }
 
-/// Attempts to resize widget `idx` to `(target_w, target_h)` enforcing hard min spans and zero overlap.
+/// Attempts to resize widget `idx` to `(target_w, target_h)`, resolving collisions via auto-reflow.
 pub fn try_resize_widget(
     widgets: &mut [M3eWidgetPlacement],
     idx: usize,
@@ -378,10 +955,10 @@ pub fn try_resize_widget(
     let d_w = i32::from(target_w) - i32::from(curr.w);
     let d_h = i32::from(target_h) - i32::from(curr.h);
     let cand = resize_widget_clamped(curr, d_w, d_h);
-    if overlaps_other(widgets, idx, &cand) {
+    let Some(next) = resolve_layout_with_reflow(widgets, idx, cand) else {
         return false;
-    }
-    widgets[idx] = cand;
+    };
+    widgets.clone_from_slice(&next);
     true
 }
 
@@ -395,27 +972,59 @@ pub fn add_widget_from_catalog(widgets: &mut Vec<M3eWidgetPlacement>, id: &str) 
     if !ALL_WIDGET_IDS.contains(&id) {
         return false;
     }
+    let bounds = widget_bounds(id);
     if let Some(idx) = widgets.iter().position(|w| w.id == id) {
         if widgets[idx].visible {
             return false;
         }
-        let pref = widgets[idx].clone();
+        let pref = clamp_placement(&widgets[idx]);
         if let Some(slot) = find_free_slot(widgets, Some(idx), id, &pref) {
             widgets[idx] = slot;
+            widgets[idx].visible = true;
+            return true;
+        }
+        if let Some((col, row)) = make_room_for_widget(widgets, Some(idx), pref.w, pref.h) {
+            widgets[idx] = clamp_placement(&placement(id, col, row, pref.w, pref.h));
+            widgets[idx].visible = true;
+            return true;
+        }
+        if let Some((col, row)) =
+            make_room_for_widget(widgets, Some(idx), bounds.min_w, bounds.min_h)
+        {
+            widgets[idx] = clamp_placement(&placement(id, col, row, bounds.min_w, bounds.min_h));
             widgets[idx].visible = true;
             return true;
         }
         return false;
     }
 
-    let default_slot = preset_widgets("center_stage")
-        .into_iter()
-        .find(|w| w.id == id)
-        .map(|w| clamp_placement(&w))
-        .unwrap_or_else(|| clamp_placement(&placement(id, 0, 0, 3, 2)));
+    let (def_w, def_h) = default_widget_size(id);
+    let default_slot = clamp_placement(&placement(id, 0, 0, def_w, def_h));
 
     if let Some(slot) = find_free_slot(widgets, None, id, &default_slot) {
         widgets.push(slot);
+        return true;
+    }
+    if let Some((col, row)) =
+        make_room_for_widget(widgets, None, default_slot.w, default_slot.h)
+    {
+        widgets.push(clamp_placement(&placement(
+            id,
+            col,
+            row,
+            default_slot.w,
+            default_slot.h,
+        )));
+        return true;
+    }
+    if let Some((col, row)) = make_room_for_widget(widgets, None, bounds.min_w, bounds.min_h) {
+        widgets.push(clamp_placement(&placement(
+            id,
+            col,
+            row,
+            bounds.min_w,
+            bounds.min_h,
+        )));
         return true;
     }
     false
@@ -427,13 +1036,29 @@ pub fn reset_layout_to_preset(config: &mut M3eConfig, preset_id: &str) {
     config.bento_widgets = preset_widgets(canonical);
     config.show_recent_widget = canonical == "center_stage";
     config.show_queue_widget = canonical != "minimal_zen";
+    config.show_heatmap_widget = false;
+    config.show_stats_widget = false;
+    config.show_clock_widget = false;
+    config.show_note_widget = false;
     config.swap_columns = false;
     config.right_column_reversed = false;
 }
 
+/// Responsive bento grid gutter across compact (`< 960`), default, and ultra-wide (`>= 1680`) canvases.
+#[inline]
+pub fn responsive_gutter(canvas_w: f32) -> f32 {
+    if canvas_w < 960.0 {
+        10.0
+    } else if canvas_w >= 1680.0 {
+        16.0
+    } else {
+        BENTO_GUTTER
+    }
+}
+
 /// Computes the pixel `Rect` for a `12×8` grid placement inside `canvas_rect`.
 pub fn grid_cell_rect(canvas_rect: Rect, p: &M3eWidgetPlacement) -> Rect {
-    let gutter = BENTO_GUTTER;
+    let gutter = responsive_gutter(canvas_rect.width());
     let total_w = (canvas_rect.width() - gutter * f32::from(BENTO_COLS - 1)).max(120.0);
     let total_h = (canvas_rect.height() - gutter * f32::from(BENTO_ROWS - 1)).max(120.0);
     let cell_w = total_w / f32::from(BENTO_COLS);
@@ -471,12 +1096,12 @@ enum EditDrag {
         widget_idx: usize,
         grab_offset_cells: Vec2,
         preview: M3eWidgetPlacement,
-        valid: bool,
+        reflow_preview: Option<Vec<M3eWidgetPlacement>>,
     },
     Resize {
         widget_idx: usize,
         preview: M3eWidgetPlacement,
-        valid: bool,
+        reflow_preview: Option<Vec<M3eWidgetPlacement>>,
     },
 }
 
@@ -490,15 +1115,17 @@ pub struct BentoState {
     pub hero_target_kind: Option<M3eShapeKind>,
     hero_last_track_id: Option<u64>,
     disc_cycle_index: usize,
+    pub hero_rotation_rad: f32,
+    hero_morph_cycle_secs: f32,
     transport_group: TransportGroupState,
     like_btn: SquircleToggleState,
     shuffle_btn: SquircleToggleState,
     queue_btn: SquircleToggleState,
     focus_btn: SquircleToggleState,
     seekbar: SeekbarSpringState,
-    recent_tiles: [HoverMorphTileState; 4],
+    recent_tiles: [HoverMorphTileState; QUICK_PICKS_LIMIT],
     queue_tab: QueueTab,
-    queue_seg: SegmentedControlState,
+    pub queue_group: DynamicButtonGroupState,
     up_next_flash: Spring1D,
     edit_drag: Option<EditDrag>,
 }
@@ -516,15 +1143,17 @@ impl Default for BentoState {
             hero_target_kind: None,
             hero_last_track_id: None,
             disc_cycle_index: 0,
+            hero_rotation_rad: 0.0,
+            hero_morph_cycle_secs: 0.0,
             transport_group: TransportGroupState::default(),
             like_btn: SquircleToggleState::default(),
             shuffle_btn: SquircleToggleState::default(),
             queue_btn: SquircleToggleState::default(),
             focus_btn: SquircleToggleState::default(),
             seekbar: SeekbarSpringState::default(),
-            recent_tiles: [HoverMorphTileState::default(); 4],
+            recent_tiles: [HoverMorphTileState::default(); QUICK_PICKS_LIMIT],
             queue_tab: QueueTab::UpNext,
-            queue_seg: SegmentedControlState::default(),
+            queue_group: DynamicButtonGroupState::default(),
             up_next_flash: Spring1D::new(0.0, FAST_EFFECTS),
             edit_drag: None,
         }
@@ -627,6 +1256,8 @@ pub struct BentoRenderInput<'a> {
     pub lang: AppLanguage,
     pub is_dark: bool,
     pub arrive_active: bool,
+    pub listening_stats: &'a ListeningStatsSnapshot,
+    pub window_visible_unminimized: bool,
 }
 
 #[derive(Default)]
@@ -636,6 +1267,7 @@ pub struct BentoRenderOutput {
     pub config_changed: bool,
     pub needs_repaint: bool,
     pub playing_motion_active: bool,
+    pub coarse_repaint_after: Option<Duration>,
 }
 
 #[inline]
@@ -770,7 +1402,11 @@ pub fn render_bento_canvas(
                     WIDGET_HERO_ART => 0,
                     WIDGET_PLAYER_CONTROLS => 1,
                     WIDGET_QUICK_PICKS => 2,
-                    _ => 3,
+                    WIDGET_UP_NEXT => 3,
+                    WIDGET_HEATMAP => 4,
+                    WIDGET_STATS => 5,
+                    WIDGET_CLOCK => 6,
+                    _ => 7,
                 };
 
                 let mut draw_widget = |ui: &mut Ui| {
@@ -818,6 +1454,34 @@ pub fn render_bento_canvas(
                                     card_r,
                                     &mut out,
                                 ),
+                                WIDGET_HEATMAP => render_heatmap_widget(
+                                    ui,
+                                    cell_rect,
+                                    &input,
+                                    card_r,
+                                ),
+                                WIDGET_STATS => render_stats_widget(
+                                    ui,
+                                    cell_rect,
+                                    &input,
+                                    card_r,
+                                ),
+                                WIDGET_CLOCK => render_clock_widget(
+                                    ui,
+                                    cell_rect,
+                                    &input,
+                                    card_r,
+                                    &mut out,
+                                ),
+                                WIDGET_NOTE => render_note_widget(
+                                    ui,
+                                    cell_rect,
+                                    config,
+                                    bento,
+                                    &input,
+                                    card_r,
+                                    &mut out,
+                                ),
                                 _ => {}
                             }
                         },
@@ -849,8 +1513,9 @@ pub fn render_bento_canvas(
 
 fn paint_dot_grid_matrix(painter: &egui::Painter, canvas_rect: Rect, palette: &M3ePalette) {
     let dot_col = unorm_tint(palette.on_surface_variant, 0.28);
-    let total_w = (canvas_rect.width() - BENTO_GUTTER * f32::from(BENTO_COLS - 1)).max(120.0);
-    let total_h = (canvas_rect.height() - BENTO_GUTTER * f32::from(BENTO_ROWS - 1)).max(120.0);
+    let gutter = responsive_gutter(canvas_rect.width());
+    let total_w = (canvas_rect.width() - gutter * f32::from(BENTO_COLS - 1)).max(120.0);
+    let total_h = (canvas_rect.height() - gutter * f32::from(BENTO_ROWS - 1)).max(120.0);
     let cell_w = total_w / f32::from(BENTO_COLS);
     let cell_h = total_h / f32::from(BENTO_ROWS);
 
@@ -858,14 +1523,14 @@ fn paint_dot_grid_matrix(painter: &egui::Painter, canvas_rect: Rect, palette: &M
         let y = if row == BENTO_ROWS {
             canvas_rect.bottom()
         } else {
-            canvas_rect.top() + f32::from(row) * (cell_h + BENTO_GUTTER) - BENTO_GUTTER * 0.5
+            canvas_rect.top() + f32::from(row) * (cell_h + gutter) - gutter * 0.5
         }
         .clamp(canvas_rect.top() + 2.0, canvas_rect.bottom() - 2.0);
         for col in 0..=BENTO_COLS {
             let x = if col == BENTO_COLS {
                 canvas_rect.right()
             } else {
-                canvas_rect.left() + f32::from(col) * (cell_w + BENTO_GUTTER) - BENTO_GUTTER * 0.5
+                canvas_rect.left() + f32::from(col) * (cell_w + gutter) - gutter * 0.5
             }
             .clamp(canvas_rect.left() + 2.0, canvas_rect.right() - 2.0);
             painter.circle_filled(pos2(x, y), 1.6, dot_col);
@@ -894,44 +1559,33 @@ fn render_edit_banner(
                         .font(font_semibold(ui.ctx(), 13.0))
                         .color(palette.primary),
                 );
-                if !config.show_recent_widget {
-                    let lbl = format!("+ {}", m3e_text(lang, M3eTextKey::RecentAndRecommended));
-                    if m3e_pill_action_button(
-                        ui,
-                        &lbl,
-                        false,
-                        palette.primary,
-                        palette.on_primary,
-                        palette.primary_container,
-                        palette.on_primary_container,
-                        30.0,
-                    )
-                    .clicked()
-                    {
-                        config.show_recent_widget = true;
-                        let _ = add_widget_from_catalog(&mut config.bento_widgets, WIDGET_QUICK_PICKS);
-                        ensure_valid_widgets(config);
-                        out.config_changed = true;
-                    }
-                }
-                if !config.show_queue_widget {
-                    let lbl = format!("+ {}", m3e_text(lang, M3eTextKey::WidgetUpNext));
-                    if m3e_pill_action_button(
-                        ui,
-                        &lbl,
-                        false,
-                        palette.primary,
-                        palette.on_primary,
-                        palette.secondary_container,
-                        palette.on_secondary_container,
-                        30.0,
-                    )
-                    .clicked()
-                    {
-                        config.show_queue_widget = true;
-                        let _ = add_widget_from_catalog(&mut config.bento_widgets, WIDGET_UP_NEXT);
-                        ensure_valid_widgets(config);
-                        out.config_changed = true;
+                for opt_id in OPTIONAL_WIDGET_IDS {
+                    if !config_show_widget(config, opt_id) {
+                        let lbl = format!("+ {}", m3e_text(lang, widget_label_key(opt_id)));
+                        let (fill, on_fill) = if opt_id == WIDGET_QUICK_PICKS {
+                            (palette.primary_container, palette.on_primary_container)
+                        } else {
+                            (palette.secondary_container, palette.on_secondary_container)
+                        };
+                        if m3e_pill_action_button(
+                            ui,
+                            &lbl,
+                            false,
+                            palette.primary,
+                            palette.on_primary,
+                            fill,
+                            on_fill,
+                            30.0,
+                        )
+                        .clicked()
+                        {
+                            if let Some(flag) = config_show_widget_mut(config, opt_id) {
+                                *flag = true;
+                            }
+                            let _ = add_widget_from_catalog(&mut config.bento_widgets, opt_id);
+                            ensure_valid_widgets(config);
+                            out.config_changed = true;
+                        }
                     }
                 }
 
@@ -1010,17 +1664,31 @@ fn render_living_album_disc(
     }
 
     let hovered = !bento.edit_mode && disc_resp.hovered();
-    let (poly, target_kind, art_moving) = bento.step_upright_art_morph(
+    let playing_live = is_playing && !bento.edit_mode;
+    if playing_live {
+        let clamped_dt = dt.clamp(0.0, 0.05);
+        bento.hero_rotation_rad =
+            (bento.hero_rotation_rad + clamped_dt * 0.22) % std::f32::consts::TAU;
+        bento.hero_morph_cycle_secs += clamped_dt;
+        if bento.hero_morph_cycle_secs >= 14.0 {
+            bento.hero_morph_cycle_secs -= 14.0;
+            bento.disc_cycle_index =
+                (bento.disc_cycle_index + 1) % PLAYING_DISC_MORPH_SHAPES.len();
+        }
+    }
+
+    let (raw_poly, target_kind, art_moving) = bento.step_upright_art_morph(
         is_playing,
         track_id,
         hovered,
         config.motion_preset,
         dt,
     );
-    if art_moving {
+    let poly = rotate_polygon(&raw_poly, bento.hero_rotation_rad);
+    if art_moving || playing_live {
         out.needs_repaint = true;
     }
-    if is_playing {
+    if playing_live {
         out.playing_motion_active = true;
     }
 
@@ -1097,7 +1765,7 @@ fn render_living_album_disc(
         if show_badge {
             let (badge_text, badge_bg, badge_fg) = if is_playing {
                 (
-                    format!("{} · UPRIGHT", target_kind.badge_name()),
+                    format!("{} · LIVE", target_kind.badge_name()),
                     input.palette.tertiary,
                     input.palette.on_tertiary,
                 )
@@ -1233,8 +1901,12 @@ fn render_player_card(
     let mut child_interacted = false;
 
     let compact = is_compact_player(row_span, card_rect.height());
-    let inner = card_rect.shrink2(if compact {
-        vec2(14.0, 10.0)
+    let narrow = card_rect.width() < 380.0;
+    let roomy = !compact && card_rect.width() >= 620.0 && card_rect.height() >= 280.0;
+    let inner = card_rect.shrink2(if compact || narrow {
+        vec2(12.0, 10.0)
+    } else if roomy {
+        vec2(22.0, 18.0)
     } else {
         vec2(18.0, 14.0)
     });
@@ -1243,14 +1915,14 @@ fn render_player_card(
         UiBuilder::new().id_salt("m3e_v8_player_inner").max_rect(inner),
         |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
-            ui.spacing_mut().item_spacing.y = if compact { 2.0 } else { 4.0 };
+            ui.spacing_mut().item_spacing.y = if compact { 2.0 } else if roomy { 6.0 } else { 4.0 };
 
             // 1. Header: Display track title + artist on left; compact codec-chip on top-right.
             let chip_label = codec_chip_label(track, input.audio, input.downloads);
-            let show_chip = !compact || inner.width() >= 280.0;
-            let header_h = if compact { 50.0 } else { 82.0 };
-            let title_h = if compact { 26.0 } else { 52.0 };
-            let title_size = if compact { 17.5 } else { 21.0 };
+            let show_chip = (!compact || inner.width() >= 280.0) && inner.width() >= 220.0;
+            let header_h = if compact { 50.0 } else if roomy { 92.0 } else { 82.0 };
+            let title_h = if compact { 26.0 } else if roomy { 58.0 } else { 52.0 };
+            let title_size = if compact { 17.5 } else if roomy { 23.0 } else { 21.0 };
 
             ui.horizontal(|ui| {
                 let chip_reserve = if show_chip {
@@ -1391,15 +2063,30 @@ fn render_player_card(
                 });
             });
 
-            ui.add_space(if compact { 2.0 } else { 6.0 });
+            ui.add_space(if compact { 2.0 } else if roomy { 10.0 } else { 6.0 });
 
             // 3. Controls row: Left [Like, Shuffle] | Center [Prev | Play/Pause | Next] | Right [Volume, Queue, Focus]
             let avail_w = ui.available_width();
-            let inline_vol = !compact && avail_w >= 400.0;
-            let side_btn_dim = if compact { 32.0 } else { 36.0 };
-            let transport_h = if compact { 38.0 } else { 48.0 };
+            let side_btn_dim = if narrow {
+                30.0
+            } else if compact {
+                32.0
+            } else if roomy {
+                40.0
+            } else {
+                36.0
+            };
+            let transport_h = if compact {
+                38.0
+            } else if roomy {
+                52.0
+            } else {
+                48.0
+            };
+            let inline_vol = !compact && avail_w >= (if roomy { 450.0 } else { 400.0 });
+            let row_gap = if avail_w < 330.0 { 4.0 } else { 6.0 };
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = row_gap;
 
                 let (like_resp, like_rep) = m3e_squircle_icon_button(
                     ui,
@@ -1472,7 +2159,7 @@ fn render_player_card(
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = row_gap;
 
                     let (focus_resp, focus_rep) = m3e_squircle_icon_button(
                         ui,
@@ -1515,11 +2202,12 @@ fn render_player_card(
                     }
 
                     if inline_vol {
+                        let vol_w = (avail_w - 350.0).clamp(44.0, if roomy { 104.0 } else { 84.0 });
                         if let Some(next_vol) = m3e_pill_volume_slider(
                             ui,
                             input.audio.volume,
                             palette,
-                            (avail_w - 350.0).clamp(44.0, 84.0),
+                            vol_w,
                             Some(&mut *input.volume_wheel),
                         ) {
                             child_interacted = true;
@@ -1661,83 +2349,104 @@ fn render_recent_recommended_card(
                 return;
             }
 
-            let shown_count = picks.len().min(4);
-            let tile_gap = 12.0;
+            let tile_gap = if inner.width() < 340.0 { 8.0 } else { 12.0 };
             let avail_w = ui.available_width();
-            let avail_h = (ui.available_height() - 20.0).max(48.0);
-            let tile_dim = ((avail_w - tile_gap * 3.0) / 4.0)
-                .min(avail_h)
-                .clamp(48.0, 128.0);
+            let cols = ((avail_w + tile_gap) / 108.0).floor().clamp(2.0, 6.0) as usize;
+            let tile_w =
+                ((avail_w - tile_gap * (cols.saturating_sub(1) as f32)) / cols as f32)
+                    .clamp(48.0, 136.0);
+            let caption_h = 18.0;
+            let row_gap = 8.0;
+            let avail_h = ui.available_height().max(48.0 + caption_h);
+            let max_rows = ((avail_h + row_gap) / (tile_w + caption_h + row_gap))
+                .floor()
+                .clamp(1.0, 3.0) as usize;
+            let row_budget =
+                (avail_h - row_gap * (max_rows.saturating_sub(1) as f32)) / max_rows as f32;
+            let tile_dim = tile_w.min((row_budget - caption_h).max(44.0)).clamp(44.0, 136.0);
+            let shown_count = picks.len().min(cols * max_rows).min(QUICK_PICKS_LIMIT);
 
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = tile_gap;
-                for i in 0..4 {
-                    if i >= shown_count {
-                        let _ = bento.recent_tiles[i].step(false, config.motion_preset, dt);
-                        continue;
-                    }
-                    let track = &picks[i];
-                    let (col_rect, resp) = ui.allocate_exact_size(
-                        vec2(tile_dim, tile_dim + 18.0),
-                        Sense::click(),
-                    );
-                    let resp = resp
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(format!("{} — {}", track.title, track.artist));
-                    let hovered = resp.hovered();
-                    if bento.recent_tiles[i].step(hovered, config.motion_preset, dt) {
-                        out.needs_repaint = true;
-                    }
-                    if resp.clicked() {
-                        out.view_actions.set_queue_and_play = Some((picks.clone(), i));
-                    }
+            for r in 0..max_rows {
+                let row_start = r * cols;
+                if row_start >= shown_count {
+                    break;
+                }
+                if r > 0 {
+                    ui.add_space(row_gap);
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = tile_gap;
+                    for c in 0..cols {
+                        let i = row_start + c;
+                        if i >= shown_count {
+                            break;
+                        }
+                        let track = &picks[i];
+                        let (col_rect, resp) = ui.allocate_exact_size(
+                            vec2(tile_dim, tile_dim + caption_h),
+                            Sense::click(),
+                        );
+                        let resp = resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(format!("{} — {}", track.title, track.artist));
+                        let hovered = resp.hovered();
+                        if bento.recent_tiles[i].step(hovered, config.motion_preset, dt) {
+                            out.needs_repaint = true;
+                        }
+                        if resp.clicked() {
+                            out.view_actions.set_queue_and_play = Some((picks.clone(), i));
+                        }
 
-                    let art_rect = Rect::from_min_size(col_rect.min, Vec2::splat(tile_dim));
-                    let tex_id = track
-                        .artwork_url
-                        .as_deref()
-                        .and_then(|u| input.artwork.get_or_request(ui.ctx(), u));
-                    paint_hover_morph_tile(
-                        ui.painter(),
-                        art_rect,
-                        M3eShapeKind::Squircle,
-                        RECENT_HOVER_SHAPES[i],
-                        bento.recent_tiles[i].hover_spring.value,
-                        tex_id,
-                        palette.secondary_container,
-                        palette,
-                    );
-                    if tex_id.is_none() && bento.recent_tiles[i].hover_spring.value < 0.25 {
-                        paint_icon(
+                        let art_rect = Rect::from_min_size(col_rect.min, Vec2::splat(tile_dim));
+                        let tex_id = track
+                            .artwork_url
+                            .as_deref()
+                            .and_then(|u| input.artwork.get_or_request(ui.ctx(), u));
+                        paint_hover_morph_tile(
                             ui.painter(),
-                            IconKey::MusicNote,
-                            art_rect.center(),
-                            18.0,
-                            palette.on_secondary_container,
+                            art_rect,
+                            M3eShapeKind::Squircle,
+                            RECENT_HOVER_SHAPES[i % RECENT_HOVER_SHAPES.len()],
+                            bento.recent_tiles[i].hover_spring.value,
+                            tex_id,
+                            palette.secondary_container,
+                            palette,
+                        );
+                        if tex_id.is_none() && bento.recent_tiles[i].hover_spring.value < 0.25 {
+                            paint_icon(
+                                ui.painter(),
+                                IconKey::MusicNote,
+                                art_rect.center(),
+                                18.0,
+                                palette.on_secondary_container,
+                            );
+                        }
+
+                        let cap_rect = Rect::from_min_max(
+                            pos2(col_rect.left(), art_rect.bottom() + 2.0),
+                            col_rect.max,
+                        );
+                        ui.scope_builder(
+                            UiBuilder::new()
+                                .id_salt(("m3e_recent_cap", i))
+                                .max_rect(cap_rect),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&track.title)
+                                            .font(font_medium(ui.ctx(), 11.5))
+                                            .color(palette.on_primary_container),
+                                    )
+                                    .truncate(),
+                                );
+                            },
                         );
                     }
-
-                    let cap_rect = Rect::from_min_max(
-                        pos2(col_rect.left(), art_rect.bottom() + 2.0),
-                        col_rect.max,
-                    );
-                    ui.scope_builder(
-                        UiBuilder::new()
-                            .id_salt(("m3e_recent_cap", i))
-                            .max_rect(cap_rect),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&track.title)
-                                        .font(font_medium(ui.ctx(), 11.5))
-                                        .color(palette.on_primary_container),
-                                )
-                                .truncate(),
-                            );
-                        },
-                    );
-                }
-            });
+                });
+            }
+            for tile in bento.recent_tiles.iter_mut().skip(shown_count) {
+                let _ = tile.step(false, config.motion_preset, dt);
+            }
         },
     );
 }
@@ -1783,15 +2492,17 @@ fn render_queue_card(
                 (QueueTab::UpNext, up_next_label.as_str()),
                 (QueueTab::Liked, liked_label.as_str()),
             ];
-            let (picked, seg_rep) = m3e_segmented_control(
+            let (picked, grp_rep) = m3e_connected_button_group(
                 ui,
+                "bento_queue_tabs",
                 &opts,
                 bento.queue_tab,
+                36.0,
                 palette,
                 config.motion_preset,
-                &mut bento.queue_seg,
+                &mut bento.queue_group,
             );
-            out.needs_repaint |= seg_rep;
+            out.needs_repaint |= grp_rep;
             if let Some(tab) = picked {
                 bento.queue_tab = tab;
             }
@@ -2125,6 +2836,445 @@ fn paint_track_thumb(
     }
 }
 
+fn format_stat_duration(secs: u64, lang: AppLanguage) -> String {
+    let mins = secs / 60;
+    if mins < 60 {
+        return if secs > 0 && mins == 0 {
+            match lang {
+                AppLanguage::Vi => "<1 phút".to_string(),
+                AppLanguage::En => "<1m".to_string(),
+            }
+        } else {
+            match lang {
+                AppLanguage::Vi => format!("{mins} phút"),
+                AppLanguage::En => format!("{mins}m"),
+            }
+        };
+    }
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    if rem_mins == 0 {
+        match lang {
+            AppLanguage::Vi => format!("{hours} giờ"),
+            AppLanguage::En => format!("{hours}h"),
+        }
+    } else {
+        match lang {
+            AppLanguage::Vi => format!("{hours}g {rem_mins}p"),
+            AppLanguage::En => format!("{hours}h {rem_mins}m"),
+        }
+    }
+}
+
+fn render_heatmap_widget(
+    ui: &mut Ui,
+    card_rect: Rect,
+    input: &BentoRenderInput<'_>,
+    card_r: CornerRadius,
+) {
+    let palette = input.palette;
+    ui.painter()
+        .rect_filled(card_rect, card_r, unorm_tint(palette.surface_container, 0.94));
+    let inner = card_rect.shrink2(vec2(16.0, 12.0));
+
+    ui.scope_builder(
+        UiBuilder::new().id_salt("m3e_v8_heatmap_inner").max_rect(inner),
+        |ui| {
+            ui.set_clip_rect(inner.intersect(ui.clip_rect()));
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(m3e_text(input.lang, M3eTextKey::WidgetHeatmap))
+                        .font(font_semibold(ui.ctx(), 14.5))
+                        .color(palette.on_surface),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let badge = match input.lang {
+                        AppLanguage::Vi => format!("{} ngày liên tiếp", input.listening_stats.active_streak_days),
+                        AppLanguage::En => format!("{}d streak", input.listening_stats.active_streak_days),
+                    };
+                    ui.label(
+                        RichText::new(badge)
+                            .font(font_mono_bold(ui.ctx(), 11.0))
+                            .color(palette.primary),
+                    );
+                });
+            });
+
+            ui.add_space(6.0);
+
+            let avail_w = ui.available_width().max(64.0);
+            let avail_h = ui.available_height().max(48.0);
+            let cell_gap = 3.0_f32;
+            let max_cell_h = ((avail_h - cell_gap * 6.0) / 7.0).clamp(5.0, 18.0);
+            let weeks = (((avail_w + cell_gap) / (max_cell_h + cell_gap)).floor() as usize)
+                .clamp(8, 20);
+            let cell_sz = ((avail_w - cell_gap * (weeks as f32 - 1.0)) / weeks as f32)
+                .min(max_cell_h)
+                .max(4.5);
+            let grid_w = weeks as f32 * cell_sz + (weeks as f32 - 1.0) * cell_gap;
+            let grid_h = 7.0 * cell_sz + 6.0 * cell_gap;
+            let (grid_rect, _) = ui.allocate_exact_size(vec2(grid_w, grid_h), Sense::hover());
+
+            let stats_by_date: HashMap<&str, &DailyListeningStat> = input
+                .listening_stats
+                .days
+                .iter()
+                .map(|d| (d.date_ymd.as_str(), d))
+                .collect();
+            let max_secs = input
+                .listening_stats
+                .days
+                .iter()
+                .map(|d| d.play_seconds)
+                .max()
+                .unwrap_or(0)
+                .max(1800);
+
+            let now = local_now();
+            let today_str = if input.listening_stats.today_ymd.is_empty() {
+                format_ymd(now.year, now.month, now.day)
+            } else {
+                input.listening_stats.today_ymd.clone()
+            };
+            let today_row = usize::from(now.weekday.min(6));
+            let today_idx = (weeks - 1) * 7 + today_row;
+            let cell_r = CornerRadius::same((cell_sz * 0.25).round().clamp(2.0, 5.0) as u8);
+
+            for w in 0..weeks {
+                for d in 0..7_usize {
+                    let day_idx = w * 7 + d;
+                    if day_idx > today_idx {
+                        continue;
+                    }
+                    let delta = -((today_idx - day_idx) as i64);
+                    let ymd = offset_ymd(&today_str, delta).unwrap_or_else(|| today_str.clone());
+                    let stat = stats_by_date.get(ymd.as_str()).copied();
+                    let secs = stat.map_or(0, |s| s.play_seconds);
+                    let tracks = stat.map_or(0, |s| s.tracks_played);
+
+                    let level = if secs == 0 {
+                        0.0
+                    } else {
+                        let ratio = (secs as f32) / (max_secs as f32);
+                        if ratio <= 0.25 {
+                            0.30
+                        } else if ratio <= 0.55 {
+                            0.55
+                        } else if ratio <= 0.80 {
+                            0.78
+                        } else {
+                            1.0
+                        }
+                    };
+                    let fill = if level <= 0.0 {
+                        palette.surface_container_high
+                    } else {
+                        mix_rgb(palette.surface_container_high, palette.primary, level)
+                    };
+
+                    let cell_rect = Rect::from_min_size(
+                        pos2(
+                            grid_rect.left() + w as f32 * (cell_sz + cell_gap),
+                            grid_rect.top() + d as f32 * (cell_sz + cell_gap),
+                        ),
+                        Vec2::splat(cell_sz),
+                    );
+                    let resp = ui.interact(
+                        cell_rect,
+                        ui.id().with(("bento_heatmap_cell", w, d)),
+                        Sense::hover(),
+                    );
+                    if ui.is_rect_visible(cell_rect) {
+                        ui.painter().rect_filled(cell_rect, cell_r, fill);
+                        if resp.hovered() {
+                            ui.painter().rect_stroke(
+                                cell_rect,
+                                cell_r,
+                                Stroke::new(1.0_f32, palette.on_surface),
+                                StrokeKind::Inside,
+                            );
+                        }
+                    }
+                    let mins = secs / 60;
+                    let tip = match input.lang {
+                        AppLanguage::Vi => format!("{ymd} · {mins} phút · {tracks} bài"),
+                        AppLanguage::En => format!("{ymd} · {mins} min · {tracks} tracks"),
+                    };
+                    resp.on_hover_text(tip);
+                }
+            }
+        },
+    );
+}
+
+fn render_stats_widget(
+    ui: &mut Ui,
+    card_rect: Rect,
+    input: &BentoRenderInput<'_>,
+    card_r: CornerRadius,
+) {
+    let palette = input.palette;
+    ui.painter()
+        .rect_filled(card_rect, card_r, unorm_tint(palette.surface_container, 0.94));
+    let inner = card_rect.shrink2(vec2(16.0, 12.0));
+    let tile_r = concentric_corner_radius(f32::from(card_r.nw), 10.0);
+
+    ui.scope_builder(
+        UiBuilder::new().id_salt("m3e_v8_stats_inner").max_rect(inner),
+        |ui| {
+            ui.set_clip_rect(inner.intersect(ui.clip_rect()));
+            ui.label(
+                RichText::new(m3e_text(input.lang, M3eTextKey::WidgetListeningStats))
+                    .font(font_semibold(ui.ctx(), 14.5))
+                    .color(palette.on_surface),
+            );
+            ui.add_space(6.0);
+
+            let stats = input.listening_stats;
+            let streak_val = match input.lang {
+                AppLanguage::Vi => format!("{} ngày", stats.active_streak_days),
+                AppLanguage::En => format!("{}d", stats.active_streak_days),
+            };
+            let items = [
+                (
+                    m3e_text(input.lang, M3eTextKey::StatToday),
+                    format_stat_duration(stats.today_seconds, input.lang),
+                ),
+                (
+                    m3e_text(input.lang, M3eTextKey::StatLast7Days),
+                    format_stat_duration(stats.last_7d_seconds, input.lang),
+                ),
+                (m3e_text(input.lang, M3eTextKey::StatStreak), streak_val),
+                (
+                    m3e_text(input.lang, M3eTextKey::StatTotalTracks),
+                    stats.total_tracks.to_string(),
+                ),
+            ];
+
+            let avail_w = ui.available_width().max(80.0);
+            let avail_h = ui.available_height().max(56.0);
+            let cols = if avail_w >= 440.0 && avail_h < 165.0 { 4 } else { 2 };
+            let rows = 4 / cols;
+            let gap = 8.0_f32;
+            let tile_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(48.0);
+            let tile_h = ((avail_h - gap * (rows as f32 - 1.0)) / rows as f32).max(36.0);
+            let val_size = if tile_h >= 64.0 && tile_w >= 120.0 { 18.5 } else { 15.0 };
+
+            for r in 0..rows {
+                if r > 0 {
+                    ui.add_space(gap);
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for c in 0..cols {
+                        let (label, value) = &items[r * cols + c];
+                        let (tile_rect, _) =
+                            ui.allocate_exact_size(vec2(tile_w, tile_h), Sense::hover());
+                        if ui.is_rect_visible(tile_rect) {
+                            ui.painter().rect_filled(
+                                tile_rect,
+                                tile_r,
+                                palette.surface_container_high,
+                            );
+                        }
+                        let text_rect = tile_rect.shrink2(vec2(10.0, 6.0));
+                        ui.scope_builder(
+                            UiBuilder::new()
+                                .id_salt(("bento_stat_tile", r, c))
+                                .max_rect(text_rect),
+                            |ui| {
+                                ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
+                                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(*label)
+                                                .font(font_medium(ui.ctx(), 11.0))
+                                                .color(palette.on_surface_variant),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(value)
+                                                .font(font_mono_bold(ui.ctx(), val_size))
+                                                .color(palette.primary),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    );
+                                });
+                            },
+                        );
+                    }
+                });
+            }
+        },
+    );
+}
+
+fn render_clock_widget(
+    ui: &mut Ui,
+    card_rect: Rect,
+    input: &BentoRenderInput<'_>,
+    card_r: CornerRadius,
+    out: &mut BentoRenderOutput,
+) {
+    let palette = input.palette;
+    ui.painter()
+        .rect_filled(card_rect, card_r, palette.secondary_container);
+
+    let now = local_now();
+    if input.window_visible_unminimized {
+        let secs_left = (60_u8.saturating_sub(now.second.min(59))).max(1);
+        out.coarse_repaint_after = Some(Duration::from_secs(u64::from(secs_left)));
+    }
+
+    let inner = card_rect.shrink2(vec2(16.0, 12.0));
+    let time_str = format!("{:02}:{:02}", now.hour, now.minute);
+    let date_str = match input.lang {
+        AppLanguage::Vi => {
+            const WD: [&str; 7] = [
+                "Chủ nhật",
+                "Thứ hai",
+                "Thứ ba",
+                "Thứ tư",
+                "Thứ năm",
+                "Thứ sáu",
+                "Thứ bảy",
+            ];
+            let wd = WD[usize::from(now.weekday.min(6))];
+            format!("{wd}, {:02}/{:02}/{:04}", now.day, now.month, now.year)
+        }
+        AppLanguage::En => {
+            const WD: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+            const MON: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            let wd = WD[usize::from(now.weekday.min(6))];
+            let mon = MON[usize::from(now.month.saturating_sub(1).min(11))];
+            format!("{wd}, {mon} {}, {:04}", now.day, now.year)
+        }
+    };
+
+    ui.scope_builder(
+        UiBuilder::new().id_salt("m3e_v8_clock_inner").max_rect(inner),
+        |ui| {
+            ui.set_clip_rect(inner.intersect(ui.clip_rect()));
+            if inner.height() >= 92.0 {
+                ui.label(
+                    RichText::new(m3e_text(input.lang, M3eTextKey::WidgetClock))
+                        .font(font_medium(ui.ctx(), 11.5))
+                        .color(palette.on_secondary_container),
+                );
+            }
+            let time_size = (inner.height() * 0.42)
+                .min(inner.width() * 0.28)
+                .clamp(22.0, 52.0);
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.add_space(((inner.height() - time_size - 38.0) * 0.35).max(2.0));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(time_str)
+                            .font(font_mono_bold(ui.ctx(), time_size))
+                            .color(palette.on_secondary_container),
+                    )
+                    .selectable(false),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(date_str)
+                            .font(font_medium(ui.ctx(), 12.5))
+                            .color(unorm_tint(palette.on_secondary_container, 0.85)),
+                    )
+                    .truncate()
+                    .selectable(false),
+                );
+            });
+        },
+    );
+}
+
+fn render_note_widget(
+    ui: &mut Ui,
+    card_rect: Rect,
+    config: &mut M3eConfig,
+    bento: &BentoState,
+    input: &BentoRenderInput<'_>,
+    card_r: CornerRadius,
+    out: &mut BentoRenderOutput,
+) {
+    let palette = input.palette;
+    ui.painter()
+        .rect_filled(card_rect, card_r, unorm_tint(palette.surface_container, 0.94));
+    let inner = card_rect.shrink2(vec2(16.0, 12.0));
+    let note_bg_r = concentric_corner_radius(f32::from(card_r.nw), 10.0);
+
+    ui.scope_builder(
+        UiBuilder::new().id_salt("m3e_v8_note_inner").max_rect(inner),
+        |ui| {
+            ui.set_clip_rect(inner.intersect(ui.clip_rect()));
+            ui.label(
+                RichText::new(m3e_text(input.lang, M3eTextKey::CustomNote))
+                    .font(font_semibold(ui.ctx(), 14.5))
+                    .color(palette.on_surface),
+            );
+            ui.add_space(6.0);
+
+            let body_rect = ui.available_rect_before_wrap();
+            if ui.is_rect_visible(body_rect) {
+                ui.painter().rect_filled(
+                    body_rect,
+                    note_bg_r,
+                    unorm_tint(palette.surface_container_low, 0.78),
+                );
+            }
+            let text_inner = body_rect.shrink2(vec2(10.0, 8.0));
+            ui.scope_builder(
+                UiBuilder::new().id_salt("m3e_v8_note_body").max_rect(text_inner),
+                |ui| {
+                    ui.set_clip_rect(text_inner.intersect(ui.clip_rect()));
+                    if bento.edit_mode {
+                        let preview_txt = if config.custom_note_text.trim().is_empty() {
+                            m3e_text(input.lang, M3eTextKey::CustomNotePlaceholder)
+                        } else {
+                            config.custom_note_text.as_str()
+                        };
+                        let col = if config.custom_note_text.trim().is_empty() {
+                            palette.on_surface_variant
+                        } else {
+                            palette.on_surface
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(preview_txt)
+                                    .font(font_regular(ui.ctx(), 13.0))
+                                    .color(col),
+                            )
+                            .wrap()
+                            .selectable(false),
+                        );
+                    } else {
+                        let resp = ui.add_sized(
+                            vec2(text_inner.width().max(24.0), text_inner.height().max(24.0)),
+                            egui::TextEdit::multiline(&mut config.custom_note_text)
+                                .id_salt("bento_custom_note_edit")
+                                .frame(false)
+                                .font(font_regular(ui.ctx(), 13.0))
+                                .text_color(palette.on_surface)
+                                .hint_text(m3e_text(input.lang, M3eTextKey::CustomNotePlaceholder)),
+                        );
+                        if resp.changed() {
+                            out.config_changed = true;
+                        }
+                    }
+                },
+            );
+        },
+    );
+}
+
 fn render_dot_grid_edit_overlays(
     ui: &mut Ui,
     canvas_rect: Rect,
@@ -2134,12 +3284,13 @@ fn render_dot_grid_edit_overlays(
     palette: &M3ePalette,
     out: &mut BentoRenderOutput,
 ) {
-    let total_w = (canvas_rect.width() - BENTO_GUTTER * f32::from(BENTO_COLS - 1)).max(120.0);
-    let total_h = (canvas_rect.height() - BENTO_GUTTER * f32::from(BENTO_ROWS - 1)).max(120.0);
+    let gutter = responsive_gutter(canvas_rect.width());
+    let total_w = (canvas_rect.width() - gutter * f32::from(BENTO_COLS - 1)).max(120.0);
+    let total_h = (canvas_rect.height() - gutter * f32::from(BENTO_ROWS - 1)).max(120.0);
     let cell_w = total_w / f32::from(BENTO_COLS);
     let cell_h = total_h / f32::from(BENTO_ROWS);
-    let stride_x = (cell_w + BENTO_GUTTER).max(1.0);
-    let stride_y = (cell_h + BENTO_GUTTER).max(1.0);
+    let stride_x = (cell_w + gutter).max(1.0);
+    let stride_y = (cell_h + gutter).max(1.0);
 
     let radius = f32::from(card_r.nw);
     let mut hide_target: Option<String> = None;
@@ -2151,7 +3302,7 @@ fn render_dot_grid_edit_overlays(
             continue;
         }
         let rect = grid_cell_rect(canvas_rect, &p);
-        let can_hide = p.id == WIDGET_QUICK_PICKS || p.id == WIDGET_UP_NEXT;
+        let can_hide = is_optional_widget_id(&p.id);
 
         let hide_rect = if can_hide {
             Some(Rect::from_center_size(
@@ -2202,7 +3353,7 @@ fn render_dot_grid_edit_overlays(
             );
         }
 
-        // Tiny top-right circular `×` hide pin on optional cards.
+        // Tiny top-right circular `×` hide pin on all 6 optional cards.
         if let (Some(hr), Some(hr_resp)) = (hide_rect, hide_resp) {
             let bg = if hr_resp.hovered() {
                 palette.error_container
@@ -2249,15 +3400,15 @@ fn render_dot_grid_edit_overlays(
             bento.edit_drag = Some(EditDrag::Resize {
                 widget_idx: idx,
                 preview: p.clone(),
-                valid: true,
+                reflow_preview: Some(config.bento_widgets.clone()),
             });
         }
         if resize_resp.dragged() {
             if let Some(pos) = resize_resp.interact_pointer_pos() {
-                let raw_w = ((pos.x - rect.left() + BENTO_GUTTER * 0.5) / stride_x)
+                let raw_w = ((pos.x - rect.left() + gutter * 0.5) / stride_x)
                     .round()
                     .clamp(1.0, f32::from(BENTO_COLS)) as i32;
-                let raw_h = ((pos.y - rect.top() + BENTO_GUTTER * 0.5) / stride_y)
+                let raw_h = ((pos.y - rect.top() + gutter * 0.5) / stride_y)
                     .round()
                     .clamp(1.0, f32::from(BENTO_ROWS)) as i32;
                 let cand = resize_widget_clamped(
@@ -2265,22 +3416,23 @@ fn render_dot_grid_edit_overlays(
                     raw_w - i32::from(p.w),
                     raw_h - i32::from(p.h),
                 );
-                let valid = !overlaps_other(&config.bento_widgets, idx, &cand);
+                let reflow_preview =
+                    resolve_layout_with_reflow(&config.bento_widgets, idx, cand.clone());
                 bento.edit_drag = Some(EditDrag::Resize {
                     widget_idx: idx,
                     preview: cand,
-                    valid,
+                    reflow_preview,
                 });
             }
         } else if resize_resp.drag_stopped() {
             if let Some(EditDrag::Resize {
                 widget_idx,
                 preview,
-                valid,
+                reflow_preview,
             }) = bento.edit_drag.take()
             {
                 if widget_idx == idx
-                    && valid
+                    && reflow_preview.is_some()
                     && try_resize_widget(&mut config.bento_widgets, idx, preview.w, preview.h)
                 {
                     out.config_changed = true;
@@ -2304,7 +3456,7 @@ fn render_dot_grid_edit_overlays(
                     widget_idx: idx,
                     grab_offset_cells: grab_cells,
                     preview: p.clone(),
-                    valid: true,
+                    reflow_preview: Some(config.bento_widgets.clone()),
                 });
             }
         }
@@ -2330,12 +3482,13 @@ fn render_dot_grid_edit_overlays(
                             target_col - i32::from(p.col),
                             target_row - i32::from(p.row),
                         );
-                        let valid = !overlaps_other(&config.bento_widgets, idx, &cand);
+                        let reflow_preview =
+                            resolve_layout_with_reflow(&config.bento_widgets, idx, cand.clone());
                         bento.edit_drag = Some(EditDrag::Move {
                             widget_idx: idx,
                             grab_offset_cells,
                             preview: cand,
-                            valid,
+                            reflow_preview,
                         });
                     }
                 }
@@ -2344,12 +3497,12 @@ fn render_dot_grid_edit_overlays(
             if let Some(EditDrag::Move {
                 widget_idx,
                 preview,
-                valid,
+                reflow_preview,
                 ..
             }) = bento.edit_drag.take()
             {
                 if widget_idx == idx
-                    && valid
+                    && reflow_preview.is_some()
                     && try_move_widget(&mut config.bento_widgets, idx, preview.col, preview.row)
                 {
                     out.config_changed = true;
@@ -2359,11 +3512,48 @@ fn render_dot_grid_edit_overlays(
     }
 
     if let Some(ref drag) = bento.edit_drag {
-        let (preview, valid) = match drag {
-            EditDrag::Move { preview, valid, .. } | EditDrag::Resize { preview, valid, .. } => {
-                (preview, *valid)
+        let (widget_idx, preview, reflow_preview) = match drag {
+            EditDrag::Move {
+                widget_idx,
+                preview,
+                reflow_preview,
+                ..
             }
+            | EditDrag::Resize {
+                widget_idx,
+                preview,
+                reflow_preview,
+                ..
+            } => (*widget_idx, preview, reflow_preview),
         };
+        let valid = reflow_preview.is_some();
+        let ghost_r = CornerRadius::same(radius.round() as u8);
+        if let Some(next_layout) = reflow_preview {
+            for (i, next_w) in next_layout.iter().enumerate() {
+                if i == widget_idx || !next_w.visible {
+                    continue;
+                }
+                let cur_w = &config.bento_widgets[i];
+                if next_w.col != cur_w.col
+                    || next_w.row != cur_w.row
+                    || next_w.w != cur_w.w
+                    || next_w.h != cur_w.h
+                {
+                    let disp_rect = grid_cell_rect(canvas_rect, next_w);
+                    ui.painter().rect_filled(
+                        disp_rect,
+                        ghost_r,
+                        unorm_tint(palette.secondary, 0.10),
+                    );
+                    ui.painter().rect_stroke(
+                        disp_rect,
+                        ghost_r,
+                        Stroke::new(1.0_f32, unorm_tint(palette.secondary, 0.65)),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+        }
         let ghost_rect = grid_cell_rect(canvas_rect, preview);
         let fill = if valid {
             unorm_tint(palette.primary, 0.16)
@@ -2371,7 +3561,6 @@ fn render_dot_grid_edit_overlays(
             unorm_tint(palette.error, 0.18)
         };
         let stroke_col = if valid { palette.primary } else { palette.error };
-        let ghost_r = CornerRadius::same(radius.round() as u8);
         ui.painter().rect_filled(ghost_rect, ghost_r, fill);
         ui.painter().rect_stroke(
             ghost_rect,
@@ -2385,10 +3574,8 @@ fn render_dot_grid_edit_overlays(
         if let Some(w) = config.bento_widgets.iter_mut().find(|w| w.id == id) {
             w.visible = false;
         }
-        if id == WIDGET_QUICK_PICKS {
-            config.show_recent_widget = false;
-        } else if id == WIDGET_UP_NEXT {
-            config.show_queue_widget = false;
+        if let Some(flag) = config_show_widget_mut(config, &id) {
+            *flag = false;
         }
         out.config_changed = true;
     }
@@ -2507,7 +3694,7 @@ mod tests {
     }
 
     #[test]
-    fn grid_12x8_move_and_resize_reject_collisions_and_enforce_min_spans() {
+    fn grid_12x8_move_and_resize_reflow_collisions_and_enforce_min_spans() {
         let mut widgets = preset_widgets("center_stage");
         assert_eq!(widgets[0].id, WIDGET_HERO_ART);
         assert_eq!(
@@ -2527,19 +3714,32 @@ mod tests {
             (6, 3, 6, 5)
         );
 
-        // Moving disc into recent's occupied slot (6, 0) must be rejected.
-        assert!(!try_move_widget(&mut widgets, 0, 6, 0));
-        assert_eq!(widgets[0].col, 0);
+        // Moving disc into occupied right column resolves via auto-reflow without losing widgets or overlapping.
+        assert!(try_move_widget(&mut widgets, 0, 6, 0));
+        assert_eq!((widgets[0].col, widgets[0].row), (6, 0));
+        assert!(widgets.iter().all(|w| w.visible));
+        for (i, a) in widgets.iter().enumerate() {
+            for b in &widgets[i + 1..] {
+                assert!(!placements_overlap(a, b));
+            }
+        }
 
-        // Resizing disc across recent's column (w = 8) must be rejected.
-        assert!(!try_resize_widget(&mut widgets, 0, 8, 4));
-        assert_eq!(widgets[0].w, 6);
+        // Resizing disc wider resolves via auto-reflow with zero overlap.
+        let mut widgets = preset_widgets("center_stage");
+        assert!(try_resize_widget(&mut widgets, 0, 8, 4));
+        assert_eq!(widgets[0].w, 8);
+        assert!(widgets.iter().all(|w| w.visible));
+        for (i, a) in widgets.iter().enumerate() {
+            for b in &widgets[i + 1..] {
+                assert!(!placements_overlap(a, b));
+            }
+        }
 
         // Shrinking disc below 2x2 clamps to 2x2 without error.
         assert!(try_resize_widget(&mut widgets, 0, 1, 1));
         assert_eq!((widgets[0].w, widgets[0].h), (2, 2));
 
-        // Now disc can move inside its free 6x4 region (col=2, row=1).
+        // Moving disc inside its free region succeeds.
         assert!(try_move_widget(&mut widgets, 0, 2, 1));
         assert_eq!((widgets[0].col, widgets[0].row), (2, 1));
     }
@@ -2582,6 +3782,7 @@ mod tests {
         let liked_ids = HashSet::new();
         let home_feed = HomeFeedState::default();
         let downloads = DownloadsUiState::default();
+        let stats = ListeningStatsSnapshot::default();
 
         let mut cfg = M3eConfig::default();
         let mut bento = BentoState::default();
@@ -2626,6 +3827,8 @@ mod tests {
                                 lang: AppLanguage::Vi,
                                 is_dark: true,
                                 arrive_active: false,
+                                listening_stats: &stats,
+                                window_visible_unminimized: true,
                             },
                         );
                         if frame == 0 {
@@ -2665,6 +3868,7 @@ mod tests {
         let liked_ids = HashSet::new();
         let home_feed = HomeFeedState::default();
         let downloads = DownloadsUiState::default();
+        let stats = ListeningStatsSnapshot::default();
 
         let mut cfg = M3eConfig::default();
         let mut bento = BentoState::default();
@@ -2707,6 +3911,8 @@ mod tests {
                                 lang: AppLanguage::Vi,
                                 is_dark: true,
                                 arrive_active: false,
+                                listening_stats: &stats,
+                                window_visible_unminimized: true,
                             },
                         );
                         last_motion = out.playing_motion_active;
@@ -2716,8 +3922,9 @@ mod tests {
         }
         assert!(last_motion);
         assert!(bento.hero_morph_spring.is_settled());
+        assert!(bento.hero_rotation_rad > 0.0);
         assert_eq!(bento.hero_target_kind, Some(M3eShapeKind::Cookie9));
-        assert!(collect_text(&last_shapes_out.shapes).contains("COOKIE 9 · UPRIGHT"));
+        assert!(collect_text(&last_shapes_out.shapes).contains("COOKIE 9 · LIVE"));
 
         // Track change deterministically triggers morph to ClamShell and settles cleanly.
         if let Some(ref mut trk) = audio.active_track {
@@ -2754,6 +3961,8 @@ mod tests {
                                 lang: AppLanguage::Vi,
                                 is_dark: true,
                                 arrive_active: false,
+                                listening_stats: &stats,
+                                window_visible_unminimized: true,
                             },
                         );
                     });
@@ -2764,6 +3973,7 @@ mod tests {
         assert!(bento.hero_morph_spring.is_settled());
 
         audio.is_playing = false;
+        let rot_at_pause = bento.hero_rotation_rad;
         let mut last_repaint = true;
         for _ in 0..90 {
             time_secs += 0.016;
@@ -2796,6 +4006,8 @@ mod tests {
                                 lang: AppLanguage::Vi,
                                 is_dark: true,
                                 arrive_active: false,
+                                listening_stats: &stats,
+                                window_visible_unminimized: true,
                             },
                         );
                         last_motion = out.playing_motion_active;
@@ -2806,6 +4018,7 @@ mod tests {
         }
         assert!(!last_motion);
         assert!(!last_repaint);
+        assert_eq!(bento.hero_rotation_rad, rot_at_pause);
         assert_eq!(bento.hero_target_kind, Some(M3eShapeKind::Squircle));
     }
 
@@ -2827,6 +4040,7 @@ mod tests {
         let liked_ids = HashSet::new();
         let home_feed = HomeFeedState::default();
         let downloads = DownloadsUiState::default();
+        let stats = ListeningStatsSnapshot::default();
 
         fn find_pct_pos(shapes: &[egui::epaint::ClippedShape]) -> Option<Pos2> {
             fn walk(shape: &egui::Shape) -> Option<Pos2> {
@@ -2890,6 +4104,8 @@ mod tests {
                                 lang: AppLanguage::Vi,
                                 is_dark: true,
                                 arrive_active: false,
+                                listening_stats: &stats,
+                                window_visible_unminimized: true,
                             },
                         );
                     });
@@ -2928,6 +4144,8 @@ mod tests {
                                 lang: AppLanguage::Vi,
                                 is_dark: true,
                                 arrive_active: false,
+                                listening_stats: &stats,
+                                window_visible_unminimized: true,
                             },
                         );
                     });
@@ -2970,6 +4188,7 @@ mod tests {
         let liked_ids = HashSet::new();
         let home_feed = HomeFeedState::default();
         let downloads = DownloadsUiState::default();
+        let stats = ListeningStatsSnapshot::default();
         let mut cfg = M3eConfig::default();
         ensure_valid_widgets(&mut cfg);
         let mut bento = BentoState::default();
@@ -3034,6 +4253,8 @@ mod tests {
                                 lang: AppLanguage::Vi,
                                 is_dark: true,
                                 arrive_active: false,
+                                listening_stats: &stats,
+                                window_visible_unminimized: true,
                             },
                         );
                     });
@@ -3197,6 +4418,7 @@ mod tests {
         let liked_ids = HashSet::new();
         let home_feed = HomeFeedState::default();
         let downloads = DownloadsUiState::default();
+        let stats = ListeningStatsSnapshot::default();
         let mut cfg = M3eConfig::default();
         ensure_valid_widgets(&mut cfg);
         let mut bento = BentoState::default();
@@ -3247,6 +4469,8 @@ mod tests {
                                 lang: AppLanguage::Vi,
                                 is_dark: true,
                                 arrive_active: false,
+                                listening_stats: &stats,
+                                window_visible_unminimized: true,
                             },
                         );
                     });
@@ -3325,6 +4549,175 @@ mod tests {
             durs_hov.len(),
             3,
             "hovered non-active row must hide timestamp in favor of hover-only ×"
+        );
+    }
+
+    #[test]
+    fn resolve_layout_with_reflow_handles_swap_push_aside_and_resize_cascade() {
+        // 1. Same-size 1-target move performs clean swap.
+        let base = preset_widgets("center_stage");
+        let mut cand_swap = base[0].clone(); // hero 6x4 at (0,0) -> move onto player (0,4)
+        cand_swap.row = 4;
+        let swapped = resolve_layout_with_reflow(&base, 0, cand_swap).expect("swap reflow");
+        assert_eq!((swapped[0].col, swapped[0].row), (0, 4));
+        assert_eq!((swapped[1].col, swapped[1].row), (0, 0));
+        assert!(layout_invariant_ok(&base, &swapped));
+
+        // 2. Multi-target move triggers push-aside / shrink cascade without dropping widgets.
+        let mut cand_push = base[0].clone();
+        cand_push.col = 6;
+        cand_push.row = 0;
+        let pushed = resolve_layout_with_reflow(&base, 0, cand_push).expect("push reflow");
+        assert_eq!((pushed[0].col, pushed[0].row), (6, 0));
+        assert!(layout_invariant_ok(&base, &pushed));
+
+        // 3. Resize into occupied neighbor shrinks/relocates displaced widgets cleanly.
+        let mut cand_resize = base[0].clone();
+        cand_resize.w = 9;
+        cand_resize.h = 4;
+        let resized = resolve_layout_with_reflow(&base, 0, cand_resize).expect("resize reflow");
+        assert_eq!(resized[0].w, 9);
+        assert!(layout_invariant_ok(&base, &resized));
+    }
+
+    #[test]
+    fn make_room_and_catalog_add_succeed_for_all_four_new_widgets_on_full_center_stage() {
+        let new_ids = [WIDGET_HEATMAP, WIDGET_STATS, WIDGET_CLOCK, WIDGET_NOTE];
+
+        // Individual add on full center_stage succeeds for each new widget.
+        for id in new_ids {
+            let mut widgets = preset_widgets("center_stage");
+            assert!(
+                add_widget_from_catalog(&mut widgets, id),
+                "add_widget_from_catalog must make room for {id}"
+            );
+            assert_eq!(widgets.len(), 5);
+            for (i, a) in widgets.iter().enumerate() {
+                assert!(a.visible);
+                assert_eq!(clamp_placement(a), *a);
+                for b in &widgets[i + 1..] {
+                    assert!(!placements_overlap(a, b), "overlap after adding {id}");
+                }
+            }
+        }
+
+        // Sequential add of all 4 new widgets onto full center_stage yields 8 valid non-overlapping widgets.
+        let mut all_eight = preset_widgets("center_stage");
+        for id in new_ids {
+            assert!(
+                add_widget_from_catalog(&mut all_eight, id),
+                "sequential add failed at {id}"
+            );
+        }
+        assert_eq!(all_eight.len(), 8);
+        for (i, a) in all_eight.iter().enumerate() {
+            assert!(a.visible);
+            assert_eq!(clamp_placement(a), *a);
+            for b in &all_eight[i + 1..] {
+                assert!(!placements_overlap(a, b), "overlap in 8-widget layout");
+            }
+        }
+    }
+
+    #[test]
+    fn clock_widget_sets_coarse_repaint_only_when_visible_and_never_requests_60fps_repaint() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let audio = sample_audio(false, false);
+        let dsp = AudioDspConfig::default();
+        let liked_ids = HashSet::new();
+        let home_feed = HomeFeedState::default();
+        let downloads = DownloadsUiState::default();
+        let stats = ListeningStatsSnapshot {
+            today_ymd: "2026-12-21".to_string(),
+            days: vec![DailyListeningStat {
+                date_ymd: "2026-12-21".to_string(),
+                play_seconds: 1200,
+                tracks_played: 5,
+            }],
+            today_seconds: 1200,
+            today_tracks: 5,
+            last_7d_seconds: 3600,
+            last_7d_tracks: 15,
+            active_streak_days: 3,
+            total_tracks: 42,
+            total_seconds: 12_000,
+        };
+
+        let mut cfg = M3eConfig {
+            show_heatmap_widget: true,
+            show_stats_widget: true,
+            show_clock_widget: true,
+            show_note_widget: true,
+            custom_note_text: "Focus session".to_string(),
+            ..M3eConfig::default()
+        };
+        ensure_valid_widgets(&mut cfg);
+        let mut bento = BentoState::default();
+        let mut seek_wheel = SeekWheel::default();
+        let mut volume_wheel = VolumeWheel::default();
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+
+        let mut run_clock = |visible: bool| -> BentoRenderOutput {
+            let mut out = BentoRenderOutput::default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 820.0))),
+                    time: Some(0.032),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        out = render_bento_canvas(
+                            ui,
+                            &mut cfg,
+                            &mut bento,
+                            BentoRenderInput {
+                                audio: &audio,
+                                dsp: &dsp,
+                                liked_ids: &liked_ids,
+                                liked_tracks: &[],
+                                history: &[],
+                                home_feed: &home_feed,
+                                downloads: &downloads,
+                                artwork: &mut artwork,
+                                seek_wheel: &mut seek_wheel,
+                                volume_wheel: &mut volume_wheel,
+                                wheel_target_ms: None,
+                                queue_drawer_open: false,
+                                palette: &palette,
+                                lang: AppLanguage::En,
+                                is_dark: true,
+                                arrive_active: false,
+                                listening_stats: &stats,
+                                window_visible_unminimized: visible,
+                            },
+                        );
+                    });
+                },
+            );
+            out
+        };
+
+        let vis_out = run_clock(true);
+        assert!(!vis_out.needs_repaint, "paused clock must not trigger 60fps repaint");
+        let coarse = vis_out
+            .coarse_repaint_after
+            .expect("visible unminimized clock must set coarse_repaint_after");
+        assert!(coarse >= Duration::from_secs(1) && coarse <= Duration::from_secs(60));
+
+        let hidden_out = run_clock(false);
+        assert!(!hidden_out.needs_repaint);
+        assert!(
+            hidden_out.coarse_repaint_after.is_none(),
+            "minimized/hidden window must clear coarse_repaint_after"
         );
     }
 }

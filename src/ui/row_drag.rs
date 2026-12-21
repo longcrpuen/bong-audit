@@ -22,6 +22,14 @@ const SCROLL_EDGE: f32 = 56.0;
 const SCROLL_SPEED: f32 = 900.0;
 /// Horizontal tolerance outside the list bounds where a within-list drop still counts.
 const SIDE_MARGIN: f32 = 40.0;
+/// Horizontal distance outside a queue panel's bounds where releasing removes the dragged track.
+pub const REMOVE_OUTSIDE_MARGIN: f32 = 24.0;
+
+/// Returns `true` when `pointer_x` is more than `REMOVE_OUTSIDE_MARGIN` beyond `panel_rect`.
+pub fn is_outside_panel_bounds(pointer_x: f32, panel_rect: Rect) -> bool {
+    pointer_x < panel_rect.left() - REMOVE_OUTSIDE_MARGIN
+        || pointer_x > panel_rect.right() + REMOVE_OUTSIDE_MARGIN
+}
 
 /// Active row drag tracked across frames while rows may scroll off-screen.
 pub struct RowDrag {
@@ -37,6 +45,13 @@ pub struct Dropped {
     pub from: usize,
     pub gap: usize,
     pub track_id: u64,
+}
+
+/// Outcome of a queue drag gesture: either reordered inside the list or dragged outside to remove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueDragOutcome {
+    Reordered(Dropped),
+    RemoveOutside { index: usize, track_id: u64 },
 }
 
 /// Geometry and bounds of a virtualized track list for drop-gap hit testing and line placement.
@@ -208,6 +223,44 @@ pub fn feedback(
     theme: &BongTheme,
     artwork: &mut ArtworkCache,
 ) -> Option<Dropped> {
+    match feedback_inner(ui, drag, list, rows, None, theme, artwork) {
+        Some(QueueDragOutcome::Reordered(dropped)) => Some(dropped),
+        _ => None,
+    }
+}
+
+/// Renders queue drag feedback with drag-outside-panel-to-remove support.
+#[allow(clippy::too_many_arguments)]
+pub fn feedback_with_remove(
+    ui: &mut Ui,
+    drag: &mut Option<RowDrag>,
+    list: Id,
+    rows: Rows,
+    panel_rect: Rect,
+    remove_label: &str,
+    theme: &BongTheme,
+    artwork: &mut ArtworkCache,
+) -> Option<QueueDragOutcome> {
+    feedback_inner(
+        ui,
+        drag,
+        list,
+        rows,
+        Some((panel_rect, remove_label)),
+        theme,
+        artwork,
+    )
+}
+
+fn feedback_inner(
+    ui: &mut Ui,
+    drag: &mut Option<RowDrag>,
+    list: Id,
+    rows: Rows,
+    remove: Option<(Rect, &str)>,
+    theme: &BongTheme,
+    artwork: &mut ArtworkCache,
+) -> Option<QueueDragOutcome> {
     let (from, track_id) = keep(ui, drag, list)?;
     let (pos, down, dt) = ui.input(|i| {
         (
@@ -218,29 +271,46 @@ pub fn feedback(
     });
     let clip = ui.clip_rect();
     let width = ui.max_rect().x_range();
-    let over = pos.filter(|p| p.x >= width.min - SIDE_MARGIN && p.x <= width.max + SIDE_MARGIN);
+    let outside_remove = remove
+        .zip(pos)
+        .is_some_and(|((panel_rect, _), p)| is_outside_panel_bounds(p.x, panel_rect));
+    let over = (!outside_remove)
+        .then_some(pos)
+        .flatten()
+        .filter(|p| p.x >= width.min - SIDE_MARGIN && p.x <= width.max + SIDE_MARGIN);
     let gap = over.map(|p| rows.gap_at(p.y));
     let moves = gap.filter(|&g| g != from && g != from + 1);
 
     if !down {
         drag.take();
-        return moves.map(|gap| Dropped {
-            from,
-            gap,
-            track_id,
+        if outside_remove {
+            return Some(QueueDragOutcome::RemoveOutside {
+                index: from,
+                track_id,
+            });
+        }
+        return moves.map(|gap| {
+            QueueDragOutcome::Reordered(Dropped {
+                from,
+                gap,
+                track_id,
+            })
         });
     }
 
-    if let Some(g) = moves {
-        line(ui, rows.gap_y(g), width, rows.accent);
-    }
-    if let Some(p) = over {
-        let speed = edge_speed(p.y, clip.top(), clip.bottom());
-        if speed != 0.0 {
-            ui.scroll_with_delta(vec2(0.0, speed * dt));
+    if !outside_remove {
+        if let Some(g) = moves {
+            line(ui, rows.gap_y(g), width, rows.accent);
+        }
+        if let Some(p) = over {
+            let speed = edge_speed(p.y, clip.top(), clip.bottom());
+            if speed != 0.0 {
+                ui.scroll_with_delta(vec2(0.0, speed * dt));
+            }
         }
     }
-    follow(ui, drag, pos, width.span(), theme, artwork);
+    let cue = outside_remove.then(|| remove.map(|(_, lbl)| lbl)).flatten();
+    follow_with_cue(ui, drag, pos, width.span(), cue, theme, artwork);
     None
 }
 
@@ -288,7 +358,7 @@ pub fn carry(
         *drag = None;
         return;
     }
-    follow(ui, drag, pos, ui.max_rect().width(), theme, artwork);
+    follow_with_cue(ui, drag, pos, ui.max_rect().width(), None, theme, artwork);
 }
 
 fn line(ui: &Ui, y: f32, width: Rangef, accent: Color32) {
@@ -317,16 +387,17 @@ fn keep(ui: &Ui, drag: &mut Option<RowDrag>, list: Id) -> Option<(usize, u64)> {
     Some((d.from, d.track.id))
 }
 
-fn follow(
+fn follow_with_cue(
     ui: &Ui,
     drag: &Option<RowDrag>,
     pos: Option<Pos2>,
     width: f32,
+    remove_cue: Option<&str>,
     theme: &BongTheme,
     artwork: &mut ArtworkCache,
 ) {
     if let (Some(p), Some(d)) = (pos, drag) {
-        ghost(ui, d, p, width.min(320.0), theme, artwork);
+        ghost_with_cue(ui, d, p, width.min(320.0), remove_cue, theme, artwork);
     }
     ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
     ui.ctx().request_repaint();
@@ -351,22 +422,24 @@ fn paint_singleline(
     ui.painter().galley(pos, galley, color);
 }
 
-fn ghost(
+fn ghost_with_cue(
     ui: &Ui,
     d: &RowDrag,
     pointer: Pos2,
     width: f32,
+    remove_cue: Option<&str>,
     theme: &BongTheme,
     artwork: &mut ArtworkCache,
 ) {
     let w = width.min(320.0);
+    let h = if remove_cue.is_some() { 72.0 } else { 56.0 };
     egui::Area::new(Id::new("row-drag-ghost"))
         .order(Order::Tooltip)
         .interactable(false)
         .fade_in(false)
         .fixed_pos(pointer + vec2(-28.0, -28.0))
         .show(ui.ctx(), |ui| {
-            let (rect, _) = ui.allocate_exact_size(vec2(w, 56.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
             let rounding = CornerRadius::same(theme.classic.panel_radius.min(12));
             ui.painter().add(
                 egui::epaint::Shadow {
@@ -377,13 +450,16 @@ fn ghost(
                 }
                 .as_shape(rect, rounding),
             );
-            ui.painter().rect(
-                rect,
-                rounding,
-                theme.menu_fill(),
-                Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.12)),
-                StrokeKind::Inside,
-            );
+            let (fill, border) = if remove_cue.is_some() {
+                (theme.error_container, Stroke::new(1.5_f32, theme.error))
+            } else {
+                (
+                    theme.menu_fill(),
+                    Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.12)),
+                )
+            };
+            ui.painter()
+                .rect(rect, rounding, fill, border, StrokeKind::Inside);
             let img = Rect::from_min_size(rect.min + vec2(8.0, 8.0), egui::Vec2::splat(40.0));
             paint_artwork_thumb_at(
                 ui,
@@ -399,7 +475,7 @@ fn ghost(
             let max_w = (rect.right() - x - 10.0).max(16.0);
             paint_singleline(
                 ui,
-                pos2(x, rect.top() + 10.0),
+                pos2(x, rect.top() + if remove_cue.is_some() { 9.0 } else { 10.0 }),
                 &d.track.title,
                 theme.semibold(13.5),
                 theme.on_surface,
@@ -407,12 +483,22 @@ fn ghost(
             );
             paint_singleline(
                 ui,
-                pos2(x, rect.top() + 30.0),
+                pos2(x, rect.top() + if remove_cue.is_some() { 27.0 } else { 30.0 }),
                 &d.track.artist,
                 theme.body_font(12.0),
                 theme.on_surface_variant,
                 max_w,
             );
+            if let Some(label) = remove_cue {
+                paint_singleline(
+                    ui,
+                    pos2(rect.left() + 10.0, rect.top() + 50.0),
+                    label,
+                    theme.semibold(12.0),
+                    theme.error,
+                    (rect.width() - 20.0).max(16.0),
+                );
+            }
         });
 }
 
@@ -430,8 +516,9 @@ pub fn edge_speed(y: f32, top: f32, bottom: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Dropped, RowDrag, Rows, SCROLL_EDGE, SCROLL_SPEED, carry, edge_speed, feedback, grip,
-        is_dragging, note_pointer, receive,
+        Dropped, QueueDragOutcome, REMOVE_OUTSIDE_MARGIN, RowDrag, Rows, SCROLL_EDGE,
+        SCROLL_SPEED, carry, edge_speed, feedback, feedback_with_remove, grip, is_dragging,
+        is_outside_panel_bounds, note_pointer, receive,
     };
     use crate::ui::artwork::ArtworkCache;
     use crate::ui::classic::theme::{BongTheme, ThemePreset};
@@ -1041,5 +1128,157 @@ mod tests {
         l.pick_up(row, 300.0);
         l.glide_to(l.on_row(row + 3, 300.0));
         assert!(is_dragging(&l.drag));
+    }
+
+    #[test]
+    fn is_outside_panel_bounds_respects_margin_threshold() {
+        let panel = Rect::from_min_max(pos2(100.0, 0.0), pos2(400.0, 500.0));
+        assert!(!is_outside_panel_bounds(250.0, panel));
+        assert!(!is_outside_panel_bounds(100.0, panel));
+        assert!(!is_outside_panel_bounds(400.0, panel));
+        assert!(!is_outside_panel_bounds(100.0 - REMOVE_OUTSIDE_MARGIN, panel));
+        assert!(!is_outside_panel_bounds(400.0 + REMOVE_OUTSIDE_MARGIN, panel));
+        assert!(is_outside_panel_bounds(
+            100.0 - REMOVE_OUTSIDE_MARGIN - 0.1,
+            panel
+        ));
+        assert!(is_outside_panel_bounds(
+            400.0 + REMOVE_OUTSIDE_MARGIN + 0.1,
+            panel
+        ));
+    }
+
+    #[test]
+    fn feedback_with_remove_removes_outside_and_reorders_inside() {
+        let panel_rect = Rect::from_min_max(pos2(200.0, 0.0), pos2(550.0, HEIGHT));
+        let run_drag = |release_pos: Pos2| -> Option<QueueDragOutcome> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio rt");
+            let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+            let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+            let row_h = theme.classic.row_look.height;
+            let stride = row_h + TRACK_ROW_GAP;
+            let songs: Vec<Track> = (0..10).map(song).collect();
+            let mut drag: Option<RowDrag> = None;
+            let ctx = egui::Context::default();
+            configure_vietnamese_fonts(&ctx);
+            let id = Id::new("queue-remove-list");
+            let mut time = 0.0;
+            let mut last_outcome = None;
+
+            let mut step = |events: Vec<Event>| -> f32 {
+                let raw = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(WIDTH, HEIGHT))),
+                    time: Some(time),
+                    predicted_dt: 1.0 / 60.0,
+                    events,
+                    ..Default::default()
+                };
+                time += 1.0 / 60.0;
+                note_pointer(&ctx, &raw.events);
+                let mut frame_top = 0.0;
+                let mut out = ctx.run(raw, |ctx| {
+                    crate::ui::classic::shelf::begin_frame(ctx);
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(panel_rect), |ui| {
+                                ui.set_clip_rect(panel_rect);
+                                ui.spacing_mut().item_spacing.y = TRACK_ROW_GAP;
+                                let origin_y = ui.cursor().top();
+                                frame_top = origin_y;
+                                for (i, t) in songs.iter().enumerate() {
+                                    grip(ui, &mut drag, id, i, t, row_h);
+                                    let _ = render_clickable_track_row(
+                                        ui,
+                                        &theme,
+                                        &mut artwork,
+                                        ("qr", i, t.id),
+                                        &t.title,
+                                        &t.artist,
+                                        t.duration_ms,
+                                        t.artwork_url.as_deref(),
+                                        false,
+                                        false,
+                                        false,
+                                    );
+                                }
+                                let rows = Rows {
+                                    top: origin_y,
+                                    first: 0,
+                                    lowest: 0,
+                                    end: songs.len(),
+                                    row_stride: stride,
+                                    item_spacing_y: TRACK_ROW_GAP,
+                                    accent: Color32::RED,
+                                    spaced: None,
+                                };
+                                if let Some(outcome) = feedback_with_remove(
+                                    ui,
+                                    &mut drag,
+                                    id,
+                                    rows,
+                                    panel_rect,
+                                    "Drop to remove",
+                                    &theme,
+                                    &mut artwork,
+                                ) {
+                                    last_outcome = Some(outcome);
+                                }
+                            });
+                        });
+                });
+                out.textures_delta.clear();
+                frame_top
+            };
+
+            let _ = step(Vec::new());
+            let top = step(Vec::new());
+            let start = pos2(300.0, top + 1.0 * stride + row_h * 0.5);
+            step(vec![Event::PointerMoved(start)]);
+            step(vec![Event::PointerButton {
+                pos: start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }]);
+            for s in 1..=8 {
+                let p = start + (release_pos - start) * (s as f32 / 8.0);
+                step(vec![Event::PointerMoved(p)]);
+            }
+            step(vec![Event::PointerButton {
+                pos: release_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }]);
+            step(Vec::new());
+            last_outcome
+        };
+
+        // Dragging outside left panel bound - margin triggers removal.
+        let outside = run_drag(pos2(200.0 - REMOVE_OUTSIDE_MARGIN - 20.0, 120.0));
+        assert_eq!(
+            outside,
+            Some(QueueDragOutcome::RemoveOutside {
+                index: 1,
+                track_id: 101,
+            })
+        );
+
+        // Dragging inside panel reorders instead of removing.
+        let stride = BongTheme::from_preset(ThemePreset::BongWarm).classic.row_look.height + TRACK_ROW_GAP;
+        let row4_y = 24.0 + 4.6 * stride;
+        let inside = run_drag(pos2(300.0, row4_y));
+        assert_eq!(
+            inside,
+            Some(QueueDragOutcome::Reordered(Dropped {
+                from: 1,
+                gap: 5,
+                track_id: 101,
+            }))
+        );
     }
 }
