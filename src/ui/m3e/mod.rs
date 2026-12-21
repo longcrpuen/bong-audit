@@ -68,7 +68,7 @@ pub use shapes::{
 };
 pub use shell::{
     M3eDestination, M3eShellState, M3eSkeletonKind, MINI_DOCK_H, PaletteCacheKey, PaletteMemoCache,
-    QUEUE_DRAWER_WIDTH_PX, SHARED_PLAYER_BAR_H, TOP_BAR_H, compute_responsive_grid,
+    SHARED_PLAYER_BAR_H, TOP_BAR_H, compute_responsive_grid,
     render_m3e_loading_skeleton, skeleton_kind_for, split_two_column_row,
 };
 pub use wallpaper::{

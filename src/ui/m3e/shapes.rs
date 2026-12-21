@@ -1,6 +1,6 @@
-//! Curated Android 16 Material 3 Expressive (M3E) 160-point resampled shape engine (Wave UI-1d).
+//! Curated Android 16 Material 3 Expressive (M3E) 64-point resampled shape engine (Wave UI-1d).
 //!
-//! Every shape is precomputed once into a static 160-point unit polygon with:
+//! Every shape is precomputed once into a static 64-point unit polygon with:
 //! - Zero sharp corners
 //! - Consistent clockwise screen-space winding (`signed_area > 0`)
 //! - Aligned 12 o'clock starting phase (`index 0` at `-PI / 2`)
@@ -18,7 +18,7 @@ use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::motion::{Spring1D, SpringSpec};
 
 /// Fixed vertex count for every resampled M3E polygon.
-pub const SHAPE_POINTS: usize = 160;
+pub const SHAPE_POINTS: usize = 64;
 pub const BACKDROP_MIN_GAP_PX: f32 = 28.0;
 pub const DASH_OUTER_HALO_SCALE: f32 = 1.075;
 pub const DASH_EXACT_CONTOUR_SCALE: f32 = 1.0;
@@ -558,14 +558,14 @@ impl M3eShapeKind {
         }
     }
 
-    /// Returns the precomputed, arc-length-uniform 160-point unit polygon for this shape.
+    /// Returns the precomputed, arc-length-uniform 64-point unit polygon for this shape.
     #[inline]
     pub fn polygon(self) -> &'static ShapePolygon {
         &cached_polygons()[self as usize]
     }
 }
 
-/// 160-point unit polygon centered at `(0.0, 0.0)` with radius `<= 1.0`.
+/// 64-point unit polygon centered at `(0.0, 0.0)` with radius `<= 1.0`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShapePolygon {
     pub points: [[f32; 2]; SHAPE_POINTS],
@@ -584,7 +584,7 @@ impl ShapePolygon {
     }
 }
 
-/// Smoothly morphs between two phase-aligned 160-point polygons with zero heap allocations.
+/// Smoothly morphs between two phase-aligned 64-point polygons with zero heap allocations.
 /// Supports spring overshoot (`t` safely clamped to `-0.15..=1.15`).
 pub fn morph_shapes(a: &ShapePolygon, b: &ShapePolygon, t: f32) -> ShapePolygon {
     if !t.is_finite() {
@@ -619,7 +619,7 @@ pub const PLAYING_DISC_MORPH_SHAPES: [M3eShapeKind; 7] = [
     M3eShapeKind::Cookie12,
 ];
 
-/// Returns the arithmetic vertex centroid of a 160-point polygon.
+/// Returns the arithmetic vertex centroid of a 64-point polygon.
 pub fn polygon_centroid(poly: &ShapePolygon) -> [f32; 2] {
     let mut sx = 0.0_f32;
     let mut sy = 0.0_f32;
@@ -729,7 +729,7 @@ fn paint_dashed_closed_loop(
     }
 }
 
-/// Paints a dashed perimeter stroke around any 160-point `ShapePolygon` inside `rect`.
+/// Paints a dashed perimeter stroke around any 64-point `ShapePolygon` inside `rect`.
 #[allow(dead_code)]
 pub fn paint_dashed_polygon_stroke(
     painter: &Painter,
@@ -843,7 +843,7 @@ const BACKDROP_TENSION_SHAPES: [M3eShapeKind; 7] = [
 ];
 
 /// Computes the exact world-space dashed polyline vertices for a backdrop shape from the
-/// exact same 160-point polygon vertices at either `1.0×` or `1.075×` scale.
+/// exact same 64-point polygon vertices at either `1.0×` or `1.075×` scale.
 pub fn dashed_contour_vertices(
     center: Pos2,
     radius: f32,
@@ -1002,7 +1002,7 @@ pub fn generate_backdrop_composition(
 
 /// Paints the deterministic Zero-Overlap M3E Expressive Backdrop across all 5 presets
 /// (`Editorial`, `Tension`, `Gallery`, `Minimal`, `Clean`) with exact `1.0×` or `1.075×`
-/// dashed contours derived directly from each shape's 160-point vertices.
+/// dashed contours derived directly from each shape's 64-point vertices.
 pub fn paint_m3e_backdrop(
     painter: &Painter,
     viewport_rect: Rect,
@@ -1104,6 +1104,33 @@ impl HoverMorphTileState {
     }
 }
 
+/// Paints a lightweight UNORM-safe rounded rectangle or textured artwork rect using native
+/// `RectShape`, avoiding per-card polygon tessellation when resting or rounding to a circle.
+pub fn paint_rounded_artwork(
+    painter: &Painter,
+    rect: Rect,
+    rounding: egui::CornerRadius,
+    texture_id: Option<TextureId>,
+    fallback_fill: Color32,
+    tint: Color32,
+) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    match texture_id {
+        Some(tex) => {
+            let rs = egui::epaint::RectShape::filled(rect, rounding, tint).with_texture(
+                tex,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            );
+            painter.add(Shape::Rect(rs));
+        }
+        None => {
+            painter.rect_filled(rect, rounding, fallback_fill);
+        }
+    }
+}
+
 /// Paints a square cover tile that rests in `Squircle` and spring-morphs into `target_shape`
 /// on hover with subtle scale-up and a centered `tertiary` circular play badge pop-in.
 #[allow(clippy::too_many_arguments)]
@@ -1123,16 +1150,39 @@ pub fn paint_hover_morph_tile(
     let t_clamped = t.clamp(0.0, 1.0);
     let scale = 1.0 + 0.055 * t.clamp(-0.08, 1.12);
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
-    let poly = morph_shapes(rest_shape.polygon(), target_shape.polygon(), t);
 
-    paint_morphed_artwork(
-        painter,
-        draw_rect,
-        &poly,
-        tex_id,
-        fallback_fill,
-        Color32::WHITE,
-    );
+    if rest_shape == M3eShapeKind::Squircle
+        && (t_clamped <= 0.01
+            || target_shape == M3eShapeKind::Circle
+            || target_shape == M3eShapeKind::Squircle)
+    {
+        let dim = draw_rect.width().min(draw_rect.height());
+        let r_frac = if target_shape == M3eShapeKind::Circle {
+            0.22 + 0.28 * t_clamped
+        } else {
+            0.22
+        };
+        let rounding =
+            egui::CornerRadius::same((dim * r_frac).round().clamp(4.0, dim * 0.5) as u8);
+        paint_rounded_artwork(
+            painter,
+            draw_rect,
+            rounding,
+            tex_id,
+            fallback_fill,
+            Color32::WHITE,
+        );
+    } else {
+        let poly = morph_shapes(rest_shape.polygon(), target_shape.polygon(), t);
+        paint_morphed_artwork(
+            painter,
+            draw_rect,
+            &poly,
+            tex_id,
+            fallback_fill,
+            Color32::WHITE,
+        );
+    }
 
     if t_clamped > 0.04 {
         let dim = draw_rect.width().min(draw_rect.height());
@@ -1554,8 +1604,9 @@ mod tests {
     use crate::ui::m3e::color::{DEFAULT_M3E_SEED, M3eColorScheme, M3eContrast, generate_palette};
 
     #[test]
-    fn all_22_shapes_have_160_finite_points_unit_radius_cw_winding_and_top_phase() {
-        assert_eq!(SHAPE_POINTS, 160);
+    fn all_22_shapes_have_64_finite_points_unit_radius_cw_winding_and_top_phase() {
+        assert!((48..=64).contains(&SHAPE_POINTS));
+        assert_eq!(SHAPE_POINTS, 64);
         assert_eq!(M3eShapeKind::ALL.len(), 22);
 
         for &kind in M3eShapeKind::ALL {
@@ -1588,7 +1639,7 @@ mod tests {
                 "{kind:?} start point ({x0}, {y0}) angle {start_angle} drifted from -PI/2 by {phase_err}"
             );
 
-            // Verify arc-length uniformity across the 160 segments.
+            // Verify arc-length uniformity across the 64 segments.
             let mut min_seg = f32::INFINITY;
             let mut max_seg = 0.0_f32;
             for i in 0..SHAPE_POINTS {
@@ -1912,6 +1963,121 @@ mod tests {
         assert!(
             max_turn_cos > 0.90,
             "expected smooth CornerRounding curvature, min step cos={max_turn_cos:.4}"
+        );
+    }
+
+    #[test]
+    fn hover_morph_tile_uses_rect_shape_at_rest_and_squircle_to_circle_without_meshes() {
+        let ctx = egui::Context::default();
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let rect = Rect::from_min_size(pos2(16.0, 16.0), Vec2::splat(128.0));
+        let tex_rest = TextureId::Managed(11);
+        let tex_mid = TextureId::Managed(22);
+        let tex_circle = TextureId::Managed(33);
+        let fallback = palette.surface_container_high;
+
+        let out_fast = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint_hover_morph_tile(
+                    ui.painter(),
+                    rect,
+                    M3eShapeKind::Squircle,
+                    M3eShapeKind::Cookie9,
+                    0.0,
+                    Some(tex_rest),
+                    fallback,
+                    &palette,
+                );
+                paint_hover_morph_tile(
+                    ui.painter(),
+                    rect,
+                    M3eShapeKind::Squircle,
+                    M3eShapeKind::Arch,
+                    0.0,
+                    None,
+                    fallback,
+                    &palette,
+                );
+                paint_hover_morph_tile(
+                    ui.painter(),
+                    rect,
+                    M3eShapeKind::Squircle,
+                    M3eShapeKind::Circle,
+                    0.5,
+                    Some(tex_mid),
+                    fallback,
+                    &palette,
+                );
+                paint_hover_morph_tile(
+                    ui.painter(),
+                    rect,
+                    M3eShapeKind::Squircle,
+                    M3eShapeKind::Circle,
+                    1.0,
+                    Some(tex_circle),
+                    fallback,
+                    &palette,
+                );
+            });
+        });
+
+        let mut mesh_count = 0usize;
+        let mut rest_r = None;
+        let mut circle_r = None;
+        let mut mid_found = false;
+        let mut fallback_found = false;
+        let expected_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        for clipped in &out_fast.shapes {
+            match &clipped.shape {
+                Shape::Mesh(_) => mesh_count += 1,
+                Shape::Rect(rs) => {
+                    if let Some(brush) = &rs.brush {
+                        assert_eq!(brush.uv, expected_uv);
+                        if brush.fill_texture_id == tex_rest {
+                            rest_r = Some(rs.corner_radius.nw);
+                        } else if brush.fill_texture_id == tex_mid {
+                            mid_found = true;
+                        } else if brush.fill_texture_id == tex_circle {
+                            circle_r = Some(rs.corner_radius.nw);
+                        }
+                    } else if rs.fill == fallback {
+                        fallback_found = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(mesh_count, 0, "resting and Squircle->Circle tiles must emit zero Shape::Mesh");
+        assert!(mid_found && fallback_found);
+        assert!(circle_r.unwrap() > rest_r.unwrap());
+
+        // Expressive target morph (t > 0.01) still uses the M3E morphed polygon mesh.
+        let tex_expr = TextureId::Managed(44);
+        let out_expr = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint_hover_morph_tile(
+                    ui.painter(),
+                    rect,
+                    M3eShapeKind::Squircle,
+                    M3eShapeKind::Cookie9,
+                    0.5,
+                    Some(tex_expr),
+                    fallback,
+                    &palette,
+                );
+            });
+        });
+        assert!(
+            out_expr
+                .shapes
+                .iter()
+                .any(|c| matches!(&c.shape, Shape::Mesh(m) if m.texture_id == tex_expr)),
+            "active morph into expressive shape must still emit Shape::Mesh"
         );
     }
 }

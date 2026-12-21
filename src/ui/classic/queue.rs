@@ -27,7 +27,7 @@ use crate::ui::state::{DownloadMenuAction, ViewsActions, WindowActions, format_d
 use crate::ui::window_frame::handle_drag_response;
 
 const QUEUE_DRAWER_DOCK_MIN_W: f32 = 1000.0;
-const QUEUE_DRAWER_ANIM_SECS: f32 = 0.30;
+pub(crate) const QUEUE_DRAWER_ANIM_SECS: f32 = 0.30;
 pub(crate) const QUEUE_DISSOLVE_H: f32 = 40.0;
 
 pub(crate) fn queue_uses_bottom_fade(theme: &BongTheme) -> bool {
@@ -243,7 +243,7 @@ fn paint_queue_left_shadow(ctx: &egui::Context, theme: &BongTheme, rect: Rect) {
     .add(Shape::mesh(mesh));
 }
 
-fn handle_queue_left_edge_resize(
+pub(crate) fn handle_queue_left_edge_resize(
     ctx: &egui::Context,
     theme: &BongTheme,
     panel_rect: Rect,
@@ -783,7 +783,7 @@ pub(crate) fn apply_queue_row_outcome(
     }
 }
 
-fn child_no_advance(ui: &mut Ui, builder: UiBuilder, f: impl FnOnce(&mut Ui)) {
+pub(crate) fn child_no_advance(ui: &mut Ui, builder: UiBuilder, f: impl FnOnce(&mut Ui)) {
     let mut child = ui.new_child(builder);
     f(&mut child);
 }

@@ -1218,6 +1218,20 @@ fn render_player_card(
     ui.painter()
         .rect_filled(card_rect, card_r, unorm_tint(palette.surface_container, 0.94));
 
+    let bg_focus_resp = if !bento.edit_mode {
+        Some(
+            ui.interact(
+                card_rect,
+                ui.id().with("m3e_v8_player_bg_focus"),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand),
+        )
+    } else {
+        None
+    };
+    let mut child_interacted = false;
+
     let compact = is_compact_player(row_span, card_rect.height());
     let inner = card_rect.shrink2(if compact {
         vec2(14.0, 10.0)
@@ -1264,7 +1278,8 @@ fn render_player_card(
                                         RichText::new(&t.title)
                                             .font(font_display(ui.ctx(), title_size))
                                             .color(palette.on_surface),
-                                    );
+                                    )
+                                    .selectable(false);
                                     ui.add(if compact { lbl.truncate() } else { lbl.wrap() });
                                 },
                             );
@@ -1283,6 +1298,7 @@ fn render_player_card(
                                 )
                                 .on_hover_cursor(CursorIcon::PointingHand);
                             if artist_resp.clicked() {
+                                child_interacted = true;
                                 out.player_actions.open_artist =
                                     Some((t.artist.clone(), t.permalink_url.clone()));
                             }
@@ -1293,7 +1309,8 @@ fn render_player_card(
                                         .font(font_display(ui.ctx(), title_size))
                                         .color(palette.on_surface_variant),
                                 )
-                                .truncate(),
+                                .truncate()
+                                .selectable(false),
                             );
                         }
                     },
@@ -1323,6 +1340,7 @@ fn render_player_card(
             };
             let duration_secs = (dur_ms as f64 / 1000.0) as f32;
 
+            bento.seekbar.bubble_below = true;
             let seek_out = m3e_expressive_seekbar(
                 ui,
                 progress,
@@ -1334,6 +1352,13 @@ fn render_player_card(
             );
             out.needs_repaint |= seek_out.needs_repaint;
             input.seek_wheel.hover(&seek_out.response);
+            if seek_out.response.clicked()
+                || seek_out.response.dragged()
+                || seek_out.response.drag_stopped()
+                || seek_out.seek_to.is_some()
+            {
+                child_interacted = true;
+            }
             if input.audio.is_playing {
                 out.playing_motion_active = true;
             }
@@ -1399,6 +1424,7 @@ fn render_player_card(
                 );
                 out.needs_repaint |= like_rep;
                 if like_resp.clicked() {
+                    child_interacted = true;
                     if let Some(t) = track {
                         out.player_actions.toggle_like_track = Some(t.clone());
                     }
@@ -1417,6 +1443,7 @@ fn render_player_card(
                 );
                 out.needs_repaint |= shuf_rep;
                 if shuf_resp.clicked() {
+                    child_interacted = true;
                     out.player_actions.toggle_shuffle = true;
                 }
 
@@ -1432,12 +1459,15 @@ fn render_player_card(
                 );
                 out.needs_repaint |= t_out.needs_repaint;
                 if t_out.prev {
+                    child_interacted = true;
                     out.player_actions.prev = true;
                 }
                 if t_out.toggle_pause {
+                    child_interacted = true;
                     out.player_actions.toggle_pause = true;
                 }
                 if t_out.next {
+                    child_interacted = true;
                     out.player_actions.next = true;
                 }
 
@@ -1460,6 +1490,7 @@ fn render_player_card(
                         .on_hover_text(m3e_text(input.lang, M3eTextKey::FocusView))
                         .clicked()
                     {
+                        child_interacted = true;
                         out.player_actions.toggle_now_playing = true;
                     }
 
@@ -1479,6 +1510,7 @@ fn render_player_card(
                         .on_hover_text(m3e_text(input.lang, M3eTextKey::QueueDrawer))
                         .clicked()
                     {
+                        child_interacted = true;
                         out.player_actions.toggle_queue_drawer = true;
                     }
 
@@ -1490,6 +1522,7 @@ fn render_player_card(
                             (avail_w - 350.0).clamp(44.0, 84.0),
                             Some(&mut *input.volume_wheel),
                         ) {
+                            child_interacted = true;
                             out.player_actions.set_volume = Some(next_vol);
                         }
                     }
@@ -1507,12 +1540,31 @@ fn render_player_card(
                         vol_bar_w,
                         Some(&mut *input.volume_wheel),
                     ) {
+                        child_interacted = true;
                         out.player_actions.set_volume = Some(next_vol);
                     }
                 });
             }
         },
     );
+
+    if !bento.edit_mode
+        && bg_focus_resp.as_ref().is_some_and(Response::clicked)
+        && !child_interacted
+        && !out.player_actions.toggle_pause
+        && !out.player_actions.prev
+        && !out.player_actions.next
+        && !out.player_actions.toggle_shuffle
+        && !out.player_actions.toggle_queue_drawer
+        && !out.player_actions.toggle_now_playing
+        && out.player_actions.toggle_like_track.is_none()
+        && out.player_actions.seek_commit_ms.is_none()
+        && out.player_actions.seek_preview_ms.is_none()
+        && out.player_actions.set_volume.is_none()
+        && out.player_actions.open_artist.is_none()
+    {
+        out.player_actions.toggle_now_playing = true;
+    }
 }
 
 fn collect_recent_and_recommended(
@@ -1782,7 +1834,7 @@ fn render_up_next_list(
 
             let remove_rect = if !is_active {
                 Some(Rect::from_center_size(
-                    pos2(row_rect.right() - 16.0, row_rect.center().y),
+                    pos2(row_rect.right() - 18.0, row_rect.center().y),
                     vec2(24.0, 24.0),
                 ))
             } else {
@@ -1828,12 +1880,15 @@ fn render_up_next_list(
                 out.view_actions.remove_queue_index = Some(idx);
             }
 
+            let row_hovered = row_resp.hovered()
+                || menu_active
+                || remove_resp.as_ref().is_some_and(Response::hovered);
             paint_queue_track_row(
                 ui,
                 row_rect,
                 track,
                 is_active,
-                row_resp.hovered() || menu_active,
+                row_hovered,
                 card_r,
                 remove_rect,
                 remove_resp.as_ref(),
@@ -1967,26 +2022,51 @@ fn paint_queue_track_row(
         palette,
     );
 
-    let dur_str = format_duration_ms(track.duration_ms);
-    let dur_galley = ui
-        .painter()
-        .layout_no_wrap(dur_str, FontId::monospace(11.5), sub_fg);
-    let right_pad = if remove_rect.is_some() { 34.0 } else { 10.0 };
-    let dur_x = (row_rect.right() - right_pad - dur_galley.size().x).max(thumb_rect.right() + 40.0);
-    ui.painter().galley(
-        pos2(dur_x, row_rect.center().y - dur_galley.size().y * 0.5),
-        dur_galley,
-        sub_fg,
-    );
+    let show_remove = hovered && remove_rect.is_some() && !is_active;
+    let dur_right = row_rect.right() - 12.0;
+    let right_slot_left = if show_remove {
+        if let (Some(rr), Some(r_resp)) = (remove_rect, remove_resp) {
+            if r_resp.hovered() {
+                ui.painter()
+                    .circle_filled(rr.center(), 11.0, unorm_tint(palette.on_surface, 0.10));
+            }
+            paint_icon(
+                ui.painter(),
+                IconKey::Close,
+                rr.center(),
+                10.5,
+                palette.on_surface_variant,
+            );
+            rr.left() - 6.0
+        } else {
+            dur_right - 28.0
+        }
+    } else {
+        let dur_str = format_duration_ms(track.duration_ms);
+        let dur_galley = ui
+            .painter()
+            .layout_no_wrap(dur_str, FontId::monospace(11.5), sub_fg);
+        let dur_x = (dur_right - dur_galley.size().x).max(thumb_rect.right() + 40.0);
+        ui.painter().galley(
+            pos2(dur_x, row_rect.center().y - dur_galley.size().y * 0.5),
+            dur_galley,
+            sub_fg,
+        );
+        dur_x - 10.0
+    };
 
     let text_left = thumb_rect.right() + 12.0;
-    let text_right = (dur_x - 10.0).max(text_left + 16.0);
+    let text_right = right_slot_left.max(text_left + 16.0);
     let text_rect = Rect::from_min_max(
         pos2(text_left, row_rect.top() + 5.0),
         pos2(text_right, row_rect.bottom() - 5.0),
     );
-    ui.scope_builder(
-        UiBuilder::new().id_salt(id_salt).max_rect(text_rect),
+    crate::ui::classic::queue::child_no_advance(
+        ui,
+        UiBuilder::new()
+            .id_salt(id_salt)
+            .max_rect(text_rect)
+            .layout(Layout::top_down(Align::LEFT)),
         |ui| {
             ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
             ui.spacing_mut().item_spacing.y = 1.0;
@@ -1996,7 +2076,8 @@ fn paint_queue_track_row(
                         .font(font_semibold(ui.ctx(), 13.0))
                         .color(title_fg),
                 )
-                .truncate(),
+                .truncate()
+                .selectable(false),
             );
             ui.add(
                 egui::Label::new(
@@ -2004,24 +2085,11 @@ fn paint_queue_track_row(
                         .font(font_regular(ui.ctx(), 11.5))
                         .color(sub_fg),
                 )
-                .truncate(),
+                .truncate()
+                .selectable(false),
             );
         },
     );
-
-    if let (Some(rr), Some(r_resp)) = (remove_rect, remove_resp) {
-        if r_resp.hovered() {
-            ui.painter()
-                .circle_filled(rr.center(), 11.0, unorm_tint(palette.on_surface, 0.10));
-        }
-        paint_icon(
-            ui.painter(),
-            IconKey::Close,
-            rr.center(),
-            10.5,
-            palette.on_surface_variant,
-        );
-    }
 }
 
 fn paint_track_thumb(
@@ -2885,5 +2953,378 @@ mod tests {
                 "VolumeWheel must register in player card at {size:?} row_span={row_span} (consumed={consumed}, delta={delta})"
             );
         }
+    }
+
+    #[test]
+    fn vibe_player_card_click_opens_focus_controls_do_not_and_seekbar_tooltip_stays_below_artist() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let audio = sample_audio(false, false);
+        let dsp = AudioDspConfig::default();
+        let liked_ids = HashSet::new();
+        let home_feed = HomeFeedState::default();
+        let downloads = DownloadsUiState::default();
+        let mut cfg = M3eConfig::default();
+        ensure_valid_widgets(&mut cfg);
+        let mut bento = BentoState::default();
+        let mut seek_wheel = SeekWheel::default();
+        let mut volume_wheel = VolumeWheel::default();
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 760.0));
+
+        fn find_text_rect(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<Rect> {
+            fn walk(shape: &egui::Shape, needle: &str) -> Option<Rect> {
+                match shape {
+                    egui::Shape::Text(ts) if ts.galley.job.text == needle => {
+                        Some(Rect::from_min_size(ts.pos, ts.galley.size()))
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        }
+
+        let player_placement = cfg
+            .bento_widgets
+            .iter()
+            .find(|w| w.id == WIDGET_PLAYER_CONTROLS)
+            .cloned()
+            .expect("player placement");
+        let mut run_once = |bento: &mut BentoState,
+                            seek_wheel: &mut SeekWheel,
+                            volume_wheel: &mut VolumeWheel,
+                            t: f64,
+                            events: Vec<egui::Event>| {
+            let mut res = BentoRenderOutput::default();
+            let full = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        res = render_bento_canvas(
+                            ui,
+                            &mut cfg,
+                            bento,
+                            BentoRenderInput {
+                                audio: &audio,
+                                dsp: &dsp,
+                                liked_ids: &liked_ids,
+                                liked_tracks: &[],
+                                history: &[],
+                                home_feed: &home_feed,
+                                downloads: &downloads,
+                                artwork: &mut artwork,
+                                seek_wheel,
+                                volume_wheel,
+                                wheel_target_ms: None,
+                                queue_drawer_open: false,
+                                palette: &palette,
+                                lang: AppLanguage::Vi,
+                                is_dark: true,
+                                arrive_active: false,
+                            },
+                        );
+                    });
+                },
+            );
+            (full, res)
+        };
+
+        let (warm, _) = run_once(&mut bento, &mut seek_wheel, &mut volume_wheel, 0.016, Vec::new());
+        let title_rect =
+            find_text_rect(&warm.shapes, "Bento Night").expect("title must render in player card");
+        let artist_rect =
+            find_text_rect(&warm.shapes, "Bong Artist").expect("artist must render in player card");
+        let elapsed_rect =
+            find_text_rect(&warm.shapes, "00:42").expect("elapsed timestamp must render");
+
+        // 1) Clicking player card title opens Focus View.
+        let mut focus_opened = false;
+        for (i, pressed) in [true, false].into_iter().enumerate() {
+            let (_, out) = run_once(
+                &mut bento,
+                &mut seek_wheel,
+                &mut volume_wheel,
+                0.032 + i as f64 * 0.016,
+                vec![
+                    egui::Event::PointerMoved(title_rect.center()),
+                    egui::Event::PointerButton {
+                        pos: title_rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            focus_opened |= out.player_actions.toggle_now_playing;
+        }
+        assert!(focus_opened, "clicking player card title/background must open Focus View");
+
+        // 2) Clicking Play/Pause control does NOT open Focus View.
+        let card_rect = grid_cell_rect(
+            screen.shrink2(vec2(28.0, 18.0)),
+            &player_placement,
+        );
+        fn find_primary_play_btn(shapes: &[egui::epaint::ClippedShape], bounds: Rect, primary: Color32) -> Option<Pos2> {
+            fn walk(shape: &egui::Shape, bounds: Rect, primary: Color32) -> Option<Pos2> {
+                match shape {
+                    egui::Shape::Rect(rs)
+                        if rs.fill == primary
+                            && bounds.contains(rs.rect.center())
+                            && rs.rect.height() >= 34.0
+                            && rs.rect.width() >= 34.0 =>
+                    {
+                        Some(rs.rect.center())
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, bounds, primary)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, bounds, primary))
+        }
+        let play_pos = find_primary_play_btn(&warm.shapes, card_rect, palette.primary)
+            .expect("primary Play/Pause button must render in player card");
+        let mut paused_hit = false;
+        let mut focus_from_btn = false;
+        for (i, pressed) in [true, false].into_iter().enumerate() {
+            let (_, out) = run_once(
+                &mut bento,
+                &mut seek_wheel,
+                &mut volume_wheel,
+                0.08 + i as f64 * 0.016,
+                vec![
+                    egui::Event::PointerMoved(play_pos),
+                    egui::Event::PointerButton {
+                        pos: play_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            paused_hit |= out.player_actions.toggle_pause;
+            focus_from_btn |= out.player_actions.toggle_now_playing;
+        }
+        assert!(paused_hit, "transport play button must still be hit");
+        assert!(!focus_from_btn, "clicking transport control must not open Focus View");
+
+        // 3) Hovering seekbar renders MM:SS tooltip BELOW handle (never overlapping artist name).
+        let seek_hover = pos2(card_rect.center().x, elapsed_rect.top() - 16.0);
+        let mut full_hover = egui::FullOutput::default();
+        for step in 0..12 {
+            full_hover = run_once(
+                &mut bento,
+                &mut seek_wheel,
+                &mut volume_wheel,
+                0.15 + step as f64 * 0.016,
+                vec![egui::Event::PointerMoved(seek_hover)],
+            )
+            .0;
+        }
+        let mut tip_rects = Vec::new();
+        fn collect_mmss(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(ts) => {
+                    let txt = &ts.galley.job.text;
+                    if txt.len() == 5
+                        && txt.as_bytes()[2] == b':'
+                        && txt != "00:42"
+                        && txt != "03:00"
+                    {
+                        out.push((txt.clone(), Rect::from_min_size(ts.pos, ts.galley.size())));
+                    }
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_mmss(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &full_hover.shapes {
+            collect_mmss(&cs.shape, &mut tip_rects);
+        }
+        let (_, tip_rect) = tip_rects
+            .first()
+            .expect("seekbar hover tooltip pill must render");
+        assert!(
+            tip_rect.top() >= artist_rect.bottom() + 2.0,
+            "seekbar tooltip ({tip_rect:?}) overlapped artist name ({artist_rect:?})"
+        );
+    }
+
+    #[test]
+    fn vibe_up_next_rows_have_hover_only_remove_straight_timestamps_and_zero_overlap() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let mut audio = sample_audio(false, false);
+        let tracks: Vec<Track> = (0..4)
+            .map(|i| Track {
+                id: 100 + i,
+                title: format!("QueueTrack {i}"),
+                artist: format!("QueueArtist {i}"),
+                duration_ms: 180_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: format!("https://soundcloud.com/test/q-{i}"),
+                transcodings: Vec::new(),
+            })
+            .collect();
+        audio.active_track = Some(tracks[0].clone());
+        audio.queue = tracks.into();
+        audio.queue_index = Some(0);
+
+        let dsp = AudioDspConfig::default();
+        let liked_ids = HashSet::new();
+        let home_feed = HomeFeedState::default();
+        let downloads = DownloadsUiState::default();
+        let mut cfg = M3eConfig::default();
+        ensure_valid_widgets(&mut cfg);
+        let mut bento = BentoState::default();
+        let mut seek_wheel = SeekWheel::default();
+        let mut volume_wheel = VolumeWheel::default();
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 760.0));
+
+        let up_next_placement = cfg
+            .bento_widgets
+            .iter()
+            .find(|w| w.id == WIDGET_UP_NEXT)
+            .cloned()
+            .expect("up_next placement");
+        let mut run_frame = |bento: &mut BentoState,
+                             seek_wheel: &mut SeekWheel,
+                             volume_wheel: &mut VolumeWheel,
+                             t: f64,
+                             events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = render_bento_canvas(
+                            ui,
+                            &mut cfg,
+                            bento,
+                            BentoRenderInput {
+                                audio: &audio,
+                                dsp: &dsp,
+                                liked_ids: &liked_ids,
+                                liked_tracks: &[],
+                                history: &[],
+                                home_feed: &home_feed,
+                                downloads: &downloads,
+                                artwork: &mut artwork,
+                                seek_wheel,
+                                volume_wheel,
+                                wheel_target_ms: None,
+                                queue_drawer_open: false,
+                                palette: &palette,
+                                lang: AppLanguage::Vi,
+                                is_dark: true,
+                                arrive_active: false,
+                            },
+                        );
+                    });
+                },
+            )
+        };
+
+        let out_idle = run_frame(&mut bento, &mut seek_wheel, &mut volume_wheel, 0.016, Vec::new());
+
+        fn collect_text_rects(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Vec<Rect> {
+            fn walk(shape: &egui::Shape, needle: &str, out: &mut Vec<Rect>) {
+                match shape {
+                    egui::Shape::Text(ts) if ts.galley.job.text == needle => {
+                        out.push(Rect::from_min_size(ts.pos, ts.galley.size()));
+                    }
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, needle, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, needle, &mut out);
+            }
+            out
+        }
+
+        // Non-hovered: 4 Queue rows + 1 Player card total duration ("03:00"). Filter inside Up Next card.
+        let up_next_rect = grid_cell_rect(screen.shrink2(vec2(28.0, 18.0)), &up_next_placement);
+        let durs: Vec<Rect> = collect_text_rects(&out_idle.shapes, "03:00")
+            .into_iter()
+            .filter(|r| up_next_rect.contains(r.center()))
+            .collect();
+        assert_eq!(durs.len(), 4, "all 4 rows must show timestamps when not hovered");
+        for pair in durs.windows(2) {
+            assert!(
+                (pair[0].right() - pair[1].right()).abs() < 0.5,
+                "active & non-active timestamps must share exact right X: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        // Zero vertical overlap between consecutive title rects.
+        let titles: Vec<Rect> = (0..4)
+            .flat_map(|i| collect_text_rects(&out_idle.shapes, &format!("QueueTrack {i}")))
+            .filter(|r| up_next_rect.contains(r.center()))
+            .collect();
+        assert_eq!(titles.len(), 4);
+        for pair in titles.windows(2) {
+            assert!(
+                pair[0].bottom() < pair[1].top(),
+                "consecutive queue rows overlapped vertically: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        // Hover row 1 (non-active) -> its timestamp disappears (only 3 left) and × renders.
+        let row1_pos = titles[1].center();
+        let out_hov = run_frame(
+            &mut bento,
+            &mut seek_wheel,
+            &mut volume_wheel,
+            0.032,
+            vec![egui::Event::PointerMoved(row1_pos)],
+        );
+        let durs_hov: Vec<Rect> = collect_text_rects(&out_hov.shapes, "03:00")
+            .into_iter()
+            .filter(|r| up_next_rect.contains(r.center()))
+            .collect();
+        assert_eq!(
+            durs_hov.len(),
+            3,
+            "hovered non-active row must hide timestamp in favor of hover-only ×"
+        );
     }
 }

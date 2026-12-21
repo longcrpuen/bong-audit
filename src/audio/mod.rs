@@ -45,6 +45,7 @@ const SHORT_TRACK_MAX_CROSSFADE_PCT: u64 = 40;
 const AUDIO_HOST_STACK_BYTES: usize = 256 * 1024;
 const PREFETCH_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const RAPID_SKIP_WINDOW: Duration = Duration::from_millis(800);
+const DUPLICATE_CLICK_DEDUP_WINDOW: Duration = Duration::from_millis(500);
 /// Deck B ignores the active-fill yield guard once this close (plus crossfade) to the end.
 const PREFETCH_URGENT_LEAD_MS: u64 = 30_000;
 const OUTRO_SILENCE_HOLD: Duration = Duration::from_millis(400);
@@ -450,6 +451,7 @@ fn next_queued_track_id(st: &EngineMutableState) -> Option<u64> {
 
 struct PendingLoad {
     generation_id: u64,
+    track_id: u64,
     cancel: CancellationToken,
 }
 
@@ -572,6 +574,37 @@ impl EngineMutableState {
             .is_some_and(|t| now.saturating_duration_since(t) < RAPID_SKIP_WINDOW);
         self.last_switch_at = Some(now);
         within_window || had_pending_load
+    }
+
+    /// Returns `true` when a manual play request repeats the same `track_id` that is already
+    /// pending load or started within `DUPLICATE_CLICK_DEDUP_WINDOW` (< 500 ms).
+    fn is_duplicate_manual_play(
+        &self,
+        track_id: u64,
+        telemetry: &MixerTelemetry,
+        now: Instant,
+    ) -> bool {
+        if self.desired_paused {
+            return false;
+        }
+        if self
+            .pending_load
+            .as_ref()
+            .is_some_and(|p| p.track_id == track_id)
+        {
+            return true;
+        }
+        self.snapshot
+            .active_track
+            .as_ref()
+            .is_some_and(|t| t.id == track_id)
+            && self.idle_restored_track().is_none()
+            && self.recoverable_silent_track(telemetry).is_none()
+            && (self.active_load.as_ref().is_some_and(|l| {
+                now.saturating_duration_since(l.committed_at) < DUPLICATE_CLICK_DEDUP_WINDOW
+            }) || self.last_switch_at.is_some_and(|t| {
+                now.saturating_duration_since(t) < DUPLICATE_CLICK_DEDUP_WINDOW
+            }))
     }
 
     /// `Some(track)` while the Player Bar shows a startup-restored track that never started playback
@@ -1062,6 +1095,10 @@ impl AudioEngine {
     /// Replaces the queue with `track` and transitions smoothly into it once ready.
     pub fn play_track_now(&self, track: Track) {
         if let Ok(mut st) = self.inner.state.lock() {
+            let _ = sync_state_from_telemetry(&self.inner, &mut st);
+            if st.is_duplicate_manual_play(track.id, &self.inner.telemetry, Instant::now()) {
+                return;
+            }
             st.snapshot.queue = Arc::from([track.clone()]);
             st.snapshot.queue_index = Some(0);
             st.pending_queue_index = None;
@@ -1076,6 +1113,18 @@ impl AudioEngine {
 
     /// Plays the track at `index` in the current queue; promotes armed or in-flight arming Deck B without restarting.
     pub fn play_queue_index(&self, index: usize) {
+        {
+            let Ok(mut st) = self.inner.state.lock() else {
+                return;
+            };
+            let _ = sync_state_from_telemetry(&self.inner, &mut st);
+            let target_id = st.snapshot.queue.get(index).map(|t| t.id);
+            if target_id.is_some_and(|id| {
+                st.is_duplicate_manual_play(id, &self.inner.telemetry, Instant::now())
+            }) {
+                return;
+            }
+        }
         if try_trigger_prefetched_transition(&self.inner, index, false, None) {
             return;
         }
@@ -1224,6 +1273,7 @@ impl AudioEngine {
         let cancel = CancellationToken::new();
         st.pending_load = Some(PendingLoad {
             generation_id: new_gen,
+            track_id: target_track.id,
             cancel: cancel.clone(),
         });
         let has_outgoing_deck = st.active_load.is_some() && st.snapshot.active_track.is_some();
@@ -2078,6 +2128,7 @@ impl AudioEngine {
             let cancel = CancellationToken::new();
             st.pending_load = Some(PendingLoad {
                 generation_id: new_gen,
+                track_id: track.id,
                 cancel: cancel.clone(),
             });
 
@@ -8335,5 +8386,311 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_manual_play_within_dedup_window_is_ignored_while_pending_and_after_commit() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind test server");
+            let addr = listener.local_addr().expect("local addr");
+            let wav = Arc::new(make_test_wav_48k(0, 48_000 * 2, 440.0));
+            let gate_open = Arc::new(AtomicBool::new(false));
+            let gate_notify = Arc::new(tokio::sync::Notify::new());
+            let srv_cancel = CancellationToken::new();
+            let srv_cancel_bg = srv_cancel.clone();
+            let wav_c = Arc::clone(&wav);
+            let gate_open_c = Arc::clone(&gate_open);
+            let gate_notify_c = Arc::clone(&gate_notify);
+
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    let wav_c = Arc::clone(&wav_c);
+                    let gate_open_c = Arc::clone(&gate_open_c);
+                    let gate_notify_c = Arc::clone(&gate_notify_c);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if path.starts_with("/api/track_1") {
+                                while !gate_open_c.load(Ordering::Acquire) {
+                                    gate_notify_c.notified().await;
+                                }
+                                let body = format!(r#"{{"url":"http://{addr}/media/1.wav"}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if path.starts_with("/media/1.wav") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                                    wav_c.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&wav_c).await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("in-memory db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed client_id");
+            let sc = ScClient::new(db.clone()).expect("sc");
+            let engine = AudioEngine::new_headless_for_test(sc, db, rt.handle().clone(), 48_000);
+
+            let track1 = Track {
+                id: 1,
+                title: "Dedup Track".into(),
+                artist: "Bông".into(),
+                duration_ms: 2_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: "https://soundcloud.com/bong/1".into(),
+                transcodings: vec![Transcoding {
+                    url: format!("http://{addr}/api/track_1"),
+                    protocol: StreamProtocol::Progressive,
+                    mime_type: "audio/wav".into(),
+                    quality: "sq".into(),
+                    snipped: false,
+                    preset: None,
+                }],
+            };
+
+            engine.play_track_now(track1.clone());
+            let (pending_cancel, switch_t0) = {
+                let st = engine.inner.state.lock().expect("state lock");
+                let pending = st.pending_load.as_ref().expect("track 1 pending");
+                assert_eq!((pending.generation_id, pending.track_id), (1, 1));
+                (pending.cancel.clone(), st.last_switch_at.expect("switch_at"))
+            };
+
+            // Duplicate play_track_now & play_queue_index while pending must be ignored cleanly.
+            engine.play_track_now(track1.clone());
+            engine.play_queue_index(0);
+            {
+                let st = engine.inner.state.lock().expect("state lock");
+                assert_eq!(st.next_generation, 1);
+                assert_eq!(st.snapshot.generation_id, 1);
+                assert!(!pending_cancel.is_cancelled());
+                assert_eq!(st.last_switch_at, Some(switch_t0));
+            }
+
+            // Commit Track 1 and verify duplicate click right after commit is also ignored.
+            gate_open.store(true, Ordering::Release);
+            gate_notify.notify_waiters();
+            let mut committed = false;
+            for _ in 0..80 {
+                let snap = engine.snapshot();
+                if !snap.is_buffering && snap.confirmed_generation_id == 1 && snap.active_voices == 1 {
+                    committed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(committed, "track 1 failed to commit");
+
+            let switch_t1 = Instant::now();
+            {
+                let mut st = engine.inner.state.lock().expect("state lock");
+                if let Some(load) = st.active_load.as_mut() {
+                    load.committed_at = switch_t1;
+                }
+                st.last_switch_at = Some(switch_t1);
+            }
+
+            engine.play_track_now(track1.clone());
+            engine.play_queue_index(0);
+            {
+                let st = engine.inner.state.lock().expect("state lock");
+                assert_eq!(st.next_generation, 1);
+                assert!(st.pending_load.is_none());
+                assert_eq!(st.last_switch_at, Some(switch_t1));
+            }
+
+            // Failed / silent track retry must NEVER be blocked by duplicate-click dedup.
+            send_mixer_cmd(&engine.inner.cmd_tx, MixerCmd::StopAll { fade_out_ms: 0 });
+            for _ in 0..40 {
+                if engine.snapshot().active_voices == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            {
+                let mut st = engine.inner.state.lock().expect("state lock");
+                st.snapshot.last_error = Some("stream failed".into());
+            }
+            engine.play_track_now(track1);
+            assert_eq!(engine.inner.state.lock().expect("state lock").next_generation, 2);
+
+            srv_cancel.cancel();
+        });
+    }
+
+    #[test]
+    fn rapid_skip_across_different_tracks_still_advances_generation_and_marks_rapid_skip() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind test server");
+            let addr = listener.local_addr().expect("local addr");
+            let wav3 = Arc::new(make_test_wav_48k(0, 48_000 * 2, 520.0));
+            let srv_cancel = CancellationToken::new();
+            let srv_cancel_bg = srv_cancel.clone();
+            let wav3_c = Arc::clone(&wav3);
+
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    let wav3_c = Arc::clone(&wav3_c);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if path.starts_with("/api/track_1") || path.starts_with("/api/track_2") {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                break;
+                            } else if path.starts_with("/api/track_3") {
+                                let body = format!(r#"{{"url":"http://{addr}/media/3.wav"}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if path.starts_with("/media/3.wav") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                                    wav3_c.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&wav3_c).await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("in-memory db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed client_id");
+            let sc = ScClient::new(db.clone()).expect("sc");
+            let engine = AudioEngine::new_headless_for_test(sc, db, rt.handle().clone(), 48_000);
+
+            let make_track = |id: u64| Track {
+                id,
+                title: format!("Track {id}"),
+                artist: "Bông".into(),
+                duration_ms: 2_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: format!("https://soundcloud.com/bong/{id}"),
+                transcodings: vec![Transcoding {
+                    url: format!("http://{addr}/api/track_{id}"),
+                    protocol: StreamProtocol::Progressive,
+                    mime_type: "audio/wav".into(),
+                    quality: "sq".into(),
+                    snipped: false,
+                    preset: None,
+                }],
+            };
+
+            let t1 = make_track(1);
+            let t2 = make_track(2);
+            let t3 = make_track(3);
+
+            engine.play_track_now(t1.clone());
+            let cancel1 = engine
+                .inner
+                .state
+                .lock()
+                .expect("state lock")
+                .pending_load
+                .as_ref()
+                .expect("t1 pending")
+                .cancel
+                .clone();
+
+            // Rapid skip to a different track via play_track_now (< 800 ms) must advance gen & cancel t1.
+            engine.play_track_now(t2);
+            assert!(cancel1.is_cancelled());
+            let cancel2 = {
+                let st = engine.inner.state.lock().expect("state lock");
+                assert_eq!(st.next_generation, 2);
+                let p = st.pending_load.as_ref().expect("t2 pending");
+                assert_eq!((p.generation_id, p.track_id), (2, 2));
+                p.cancel.clone()
+            };
+
+            // Rapid skip via play_queue_index across different track_ids must advance gen & mark rapid_skip.
+            engine.enqueue(t1);
+            engine.enqueue(t3);
+            engine.play_queue_index(1);
+            assert!(cancel2.is_cancelled());
+            {
+                let mut st = engine.inner.state.lock().expect("state lock");
+                assert_eq!(st.next_generation, 3);
+                assert!(st.detect_and_mark_manual_switch(false));
+            }
+            engine.play_queue_index(2);
+
+            let mut played_3 = false;
+            for _ in 0..80 {
+                let snap = engine.snapshot();
+                if snap.active_track.as_ref().map(|t| t.id) == Some(3) && !snap.is_buffering {
+                    played_3 = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(played_3, "rapid-skip to track 3 did not finish loading");
+
+            srv_cancel.cancel();
+        });
     }
 }

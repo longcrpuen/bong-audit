@@ -325,6 +325,7 @@ pub struct SeekbarSpringState {
     pub wave_amp_spring: Spring1D,
     pub wave_phase: f32,
     pub drag_progress: Option<f32>,
+    pub bubble_below: bool,
     last_bubble_progress: f32,
 }
 
@@ -336,6 +337,7 @@ impl SeekbarSpringState {
             wave_amp_spring: Spring1D::new(0.0, DEFAULT_EFFECTS),
             wave_phase: 0.0,
             drag_progress: None,
+            bubble_below: false,
             last_bubble_progress: 0.0,
         }
     }
@@ -565,10 +567,12 @@ pub fn m3e_expressive_seekbar(
                 (rect.right() - half_pw).max(rect.center().x),
             );
             let lift = 2.0 * (1.0 - bubble_alpha);
-            let pill_center = pos2(
-                clamped_cx,
-                center_y - SEEKBAR_HANDLE_HEIGHT * 0.5 - pill_size.y * 0.5 - 6.0 + lift,
-            );
+            let pill_y = if state.bubble_below {
+                center_y + SEEKBAR_HANDLE_HEIGHT * 0.5 + pill_size.y * 0.5 + 4.0 - lift
+            } else {
+                center_y - SEEKBAR_HANDLE_HEIGHT * 0.5 - pill_size.y * 0.5 - 6.0 + lift
+            };
+            let pill_center = pos2(clamped_cx, pill_y);
             let pill_rect = Rect::from_center_size(pill_center, pill_size);
             tip_painter.rect_filled(pill_rect, corner_u8(pill_size.y * 0.5), bg);
             tip_painter.galley(pill_rect.center() - galley.size() * 0.5, galley, fg);
