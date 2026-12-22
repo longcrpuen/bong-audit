@@ -21,7 +21,7 @@ use crate::ui::i18n::{self, M3eTextKey};
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::controls::{
     ExpressiveSwitchState, concentric_corner_radius, concentric_radius, m3e_expressive_switch,
-    m3e_pill_action_button,
+    m3e_pill_action_button, m3e_state_layer_alpha, m3e_vertical_scroll,
 };
 use crate::ui::m3e::motion::{FAST_SPATIAL, PANEL_SLIDE, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes;
@@ -208,7 +208,10 @@ pub(super) fn render_m3e_queue_panel_body(
     }
 
     let avail_rect = ui.available_rect_before_wrap();
-    let scroll_h = avail_rect.height().max(40.0);
+    // Keep scroll viewport and edge fades strictly above the rounded bottom card corners.
+    let bottom_corner_inset =
+        (outer_radius - outer_pad).max(0.0).min((avail_rect.height() - 40.0).max(0.0));
+    let scroll_h = (avail_rect.height() - bottom_corner_inset).max(40.0);
     let scroll_w = avail_rect.width().max(60.0);
     let scroll_bounds = Rect::from_min_size(avail_rect.min, vec2(scroll_w, scroll_h));
     let drag_theme = m3e_drag_theme(&classic.theme, palette, is_dark);
@@ -218,19 +221,13 @@ pub(super) fn render_m3e_queue_panel_body(
         Layout::top_down(Align::LEFT),
         |ui| {
             ui.set_clip_rect(scroll_bounds.intersect(ui.clip_rect()));
-            let scroll_out = egui::ScrollArea::vertical()
-                .id_salt(scroll_id)
-                .max_height(scroll_h)
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = QUEUE_ROW_GAP;
-                    let row_w = (ui.available_width() - QUEUE_SCROLLBAR_GUTTER_PX).max(60.0);
-                    let list_top = ui.cursor().min.y;
-                    let queue_len = input.state.queue.len();
-                    let queue_tracks: Vec<Track> = input.state.queue.iter().cloned().collect();
+            let scroll_out = m3e_vertical_scroll(ui, scroll_id, false, |ui| {
+                ui.spacing_mut().item_spacing.y = QUEUE_ROW_GAP;
+                let row_w = (ui.available_width() - QUEUE_SCROLLBAR_GUTTER_PX).max(60.0);
+                let list_top = ui.cursor().min.y;
+                let queue_len = input.state.queue.len();
 
-                    for (idx, track) in queue_tracks.iter().enumerate() {
+                for (idx, track) in input.state.queue.iter().enumerate() {
                         let is_active = input.state.queue_index == Some(idx);
                         ui.scope(|ui| {
                             row_drag::grip(ui, input.row_drag, list_id, idx, track, QUEUE_ROW_H);
@@ -359,18 +356,20 @@ pub(super) fn render_m3e_queue_panel_body(
                     ui.add_space(16.0);
                 });
 
-            let fade_painter = ui.painter().with_clip_rect(scroll_bounds.intersect(ui.clip_rect()));
+            let fade_w = (scroll_bounds.width() - QUEUE_SCROLLBAR_GUTTER_PX).max(40.0);
+            let fade_bounds = Rect::from_min_size(scroll_bounds.min, vec2(fade_w, scroll_bounds.height()));
+            let fade_painter = ui.painter().with_clip_rect(fade_bounds.intersect(ui.clip_rect()));
             if scroll_out.state.offset.y > 1.0 {
-                let top_h = 20.0_f32.min(scroll_bounds.height());
-                let top_fade = Rect::from_min_size(scroll_bounds.min, vec2(scroll_bounds.width(), top_h));
+                let top_h = 18.0_f32.min(fade_bounds.height());
+                let top_fade = Rect::from_min_size(fade_bounds.min, vec2(fade_bounds.width(), top_h));
                 paint_vertical_edge_fade(&fade_painter, top_fade, palette.surface_container_low, true);
             }
             if scroll_out.state.offset.y + scroll_bounds.height() < scroll_out.content_size.y - 1.0
             {
-                let bot_h = 24.0_f32.min(scroll_bounds.height());
+                let bot_h = 22.0_f32.min(fade_bounds.height());
                 let bot_fade = Rect::from_min_size(
-                    pos2(scroll_bounds.left(), scroll_bounds.bottom() - bot_h),
-                    vec2(scroll_bounds.width(), bot_h),
+                    pos2(fade_bounds.left(), fade_bounds.bottom() - bot_h),
+                    vec2(fade_bounds.width(), bot_h),
                 );
                 paint_vertical_edge_fade(
                     &fade_painter,
@@ -411,7 +410,7 @@ fn paint_m3e_queue_row(
     let row_bg = if is_active {
         unorm_tint(palette.secondary_container, row_alpha)
     } else if row_hovered {
-        unorm_tint(palette.on_surface, 0.06 * row_alpha)
+        unorm_tint(palette.on_surface, 0.08 * row_alpha)
     } else {
         Color32::TRANSPARENT
     };
@@ -619,9 +618,9 @@ fn render_focus_top_bar_strip(
     );
     let ctrl_alpha = crate::ui::classic::now_playing::np_ctrl_alpha(focus_t);
     let island_fill = unorm_tint(palette.surface_container_low, 0.88);
-    let pill_r = CornerRadius::same(21);
+    let pill_r = CornerRadius::same(23);
     let side_pad = 14.0_f32;
-    let island_h = 42.0_f32;
+    let island_h = 46.0_f32;
     let island_top = top_bar_rect.center().y - island_h * 0.5;
 
     // Top-left collapse pill button (`v` chevron, 2-phase fade).
@@ -675,7 +674,7 @@ fn render_focus_top_bar_strip(
     );
 
     // Top-right action island: `[⋯?] [Studio] | [Min] [Max] [Close]`.
-    let right_island_w = if track.is_some() { 192.0 } else { 158.0 };
+    let right_island_w = if track.is_some() { 208.0 } else { 166.0 };
     let right_rect = Rect::from_min_size(
         pos2(
             (top_bar_rect.right() - side_pad - right_island_w).max(collapse_rect.right() + 10.0),
@@ -696,14 +695,14 @@ fn render_focus_top_bar_strip(
                 .inner_margin(Margin::symmetric(10, 5))
                 .show(ui, |ui| {
                     ui.allocate_ui_with_layout(
-                        vec2((right_rect.width() - 20.0).max(20.0), 32.0),
+                        vec2((right_rect.width() - 20.0).max(20.0), 36.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
 
                             if let Some(active_track) = track {
                                 let (more_r, more_resp) = ui.allocate_exact_size(
-                                    vec2(28.0, 28.0),
+                                    vec2(36.0, 36.0),
                                     if ctrl_alpha > 0.05 {
                                         Sense::click()
                                     } else {
@@ -722,18 +721,19 @@ fn render_focus_top_bar_strip(
                                     more_resp
                                 };
                                 if ctrl_alpha > 0.01 {
-                                    if more_resp.hovered() && ctrl_alpha > 0.05 {
+                                    let more_state = m3e_state_layer_alpha(&more_resp);
+                                    if more_state > 0.0 && ctrl_alpha > 0.05 {
                                         ui.painter().circle_filled(
                                             more_r.center(),
-                                            14.0,
-                                            unorm_tint(palette.on_surface, 0.08 * ctrl_alpha),
+                                            18.0,
+                                            unorm_tint(palette.on_surface, more_state * ctrl_alpha),
                                         );
                                     }
                                     vector::paint_icon(
                                         ui.painter(),
                                         IconKey::MoreHoriz,
                                         more_r.center(),
-                                        15.0,
+                                        18.0,
                                         unorm_tint(palette.on_surface_variant, ctrl_alpha),
                                     );
                                 }
@@ -764,23 +764,35 @@ fn render_focus_top_bar_strip(
                             }
 
                             let (st_r, st_resp) =
-                                ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                                ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
                             let st_resp = st_resp
                                 .on_hover_cursor(CursorIcon::PointingHand)
                                 .on_hover_text(i18n::m3e_text(lang, M3eTextKey::M3eSettings));
-                            if settings_open || st_resp.hovered() {
-                                let fill = if settings_open {
-                                    palette.primary_container
+                            let st_state = m3e_state_layer_alpha(&st_resp);
+                            if settings_open {
+                                ui.painter().circle_filled(
+                                    st_r.center(),
+                                    18.0,
+                                    palette.primary_container,
+                                );
+                            }
+                            if st_state > 0.0 {
+                                let ink = if settings_open {
+                                    palette.on_primary_container
                                 } else {
-                                    unorm_tint(palette.on_surface, 0.08)
+                                    palette.on_surface
                                 };
-                                ui.painter().circle_filled(st_r.center(), 14.0, fill);
+                                ui.painter().circle_filled(
+                                    st_r.center(),
+                                    18.0,
+                                    unorm_tint(ink, st_state),
+                                );
                             }
                             vector::paint_icon(
                                 ui.painter(),
                                 IconKey::Gear,
                                 st_r.center(),
-                                14.0,
+                                16.0,
                                 if settings_open {
                                     palette.on_primary_container
                                 } else {
@@ -797,7 +809,7 @@ fn render_focus_top_bar_strip(
                                     pos2(div_r.center().x, div_r.top() + 2.0),
                                     pos2(div_r.center().x, div_r.bottom() - 2.0),
                                 ],
-                                Stroke::new(1.0_f32, unorm_tint(palette.outline, 0.45)),
+                                Stroke::new(1.0_f32, unorm_tint(palette.outline_variant, 0.45)),
                             );
 
                             render_window_ctrl_button(
@@ -903,81 +915,85 @@ pub(super) fn render_focus_sheet_overlay(
     let mut focus_out = FocusViewOutput::default();
     let interactive = t > 0.05;
 
-    let sheet_layer = egui::LayerId::new(egui::Order::Middle, Id::new("m3e_focus_sheet_overlay"));
-    let mut sheet_ui = Ui::new(
-        ctx.clone(),
-        sheet_layer.id,
-        UiBuilder::new().layer_id(sheet_layer).max_rect(visible_sheet),
-    );
-    {
-        let ui = &mut sheet_ui;
-        ui.set_clip_rect(visible_sheet);
-        ui.painter()
-            .rect_filled(visible_sheet, CornerRadius::ZERO, palette.surface);
-        // Block pointer clicks only over the visible portion above the bottom player bar.
-        let _ = ui.interact(
-            visible_sheet,
-            ui.id().with("m3e_focus_sheet_bg_block"),
-            Sense::click(),
-        );
+    // Register Focus Sheet as a proper `egui::Area` on `Order::Middle` so `layer_id_at`
+    // resolves to this layer and child `ScrollArea`s receive mouse-wheel scroll deltas.
+    egui::Area::new(Id::new("m3e_focus_sheet_overlay"))
+        .order(egui::Order::Middle)
+        .movable(false)
+        .fade_in(false)
+        .fixed_pos(visible_sheet.min)
+        .default_size(visible_sheet.size())
+        .constrain_to(visible_sheet)
+        .show(ctx, |ui| {
+            ui.set_min_size(visible_sheet.size());
+            ui.set_max_size(visible_sheet.size());
+            ui.set_clip_rect(visible_sheet);
+            ui.painter()
+                .rect_filled(visible_sheet, CornerRadius::ZERO, palette.surface);
+            // Block pointer clicks only over the visible portion above the bottom player bar.
+            let _ = ui.interact(
+                visible_sheet,
+                ui.id().with("m3e_focus_sheet_bg_block"),
+                Sense::click(),
+            );
 
-        let top_bar_rect =
-            Rect::from_min_size(sheet_rect.min, vec2(sheet_rect.width(), TOP_BAR_H));
-        crate::ui::classic::queue::child_no_advance(
-            ui,
-            UiBuilder::new()
-                .id_salt("m3e_focus_top_bar")
-                .max_rect(top_bar_rect),
-            |ui| {
-                ui.set_clip_rect(visible_sheet.intersect(ui.clip_rect()));
-                render_focus_top_bar_strip(
-                    ui,
-                    top_bar_rect,
-                    palette,
-                    lang,
-                    t,
-                    settings_open,
-                    track.as_ref(),
-                    input,
-                    out,
-                    &mut focus_out,
-                );
-            },
-        );
-
-        let stage_rect = Rect::from_min_max(
-            pos2(sheet_rect.left(), top_bar_rect.bottom()),
-            sheet_rect.max,
-        );
-        if stage_rect.is_positive() {
+            let top_bar_rect =
+                Rect::from_min_size(sheet_rect.min, vec2(sheet_rect.width(), TOP_BAR_H));
             crate::ui::classic::queue::child_no_advance(
                 ui,
                 UiBuilder::new()
-                    .id_salt("m3e_focus_sheet_stage")
-                    .max_rect(stage_rect),
+                    .id_salt("m3e_focus_top_bar")
+                    .max_rect(top_bar_rect),
                 |ui| {
                     ui.set_clip_rect(visible_sheet.intersect(ui.clip_rect()));
-                    render_focus_stage(
+                    render_focus_top_bar_strip(
                         ui,
+                        top_bar_rect,
                         palette,
                         lang,
-                        is_dark,
-                        classic,
-                        dt,
-                        1.0,
-                        interactive,
-                        motion,
-                        card_r,
+                        t,
+                        settings_open,
                         track.as_ref(),
-                        focus_state,
                         input,
                         out,
                         &mut focus_out,
                     );
                 },
             );
-        }
-    }
+
+            let stage_rect = Rect::from_min_max(
+                pos2(sheet_rect.left(), top_bar_rect.bottom()),
+                sheet_rect.max,
+            );
+            if stage_rect.is_positive() {
+                crate::ui::classic::queue::child_no_advance(
+                    ui,
+                    UiBuilder::new()
+                        .id_salt("m3e_focus_sheet_stage")
+                        .max_rect(stage_rect),
+                    |ui| {
+                        ui.set_clip_rect(visible_sheet.intersect(ui.clip_rect()));
+                        render_focus_stage(
+                            ui,
+                            palette,
+                            lang,
+                            is_dark,
+                            classic,
+                            dt,
+                            1.0,
+                            interactive,
+                            motion,
+                            card_r,
+                            track.as_ref(),
+                            focus_state,
+                            input,
+                            out,
+                            &mut focus_out,
+                        );
+                    },
+                );
+            }
+        });
 
     focus_out
 }

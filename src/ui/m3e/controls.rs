@@ -105,7 +105,21 @@ pub(super) fn font_mono_bold(ctx: &egui::Context, size: f32) -> FontId {
     if has_bold {
         m3e_mono_bold(size)
     } else {
-        FontId::monospace(size)
+        FontId::new(size, FontFamily::Proportional)
+    }
+}
+
+/// M3E v4.0 state-layer opacity (`16%` dragged, `10%` pressed or focused, `8%` hovered).
+#[inline]
+pub(super) fn m3e_state_layer_alpha(resp: &Response) -> f32 {
+    if resp.dragged() {
+        0.16
+    } else if resp.is_pointer_button_down_on() || resp.has_focus() {
+        0.10
+    } else if resp.hovered() {
+        0.08
+    } else {
+        0.0
     }
 }
 
@@ -179,13 +193,7 @@ pub fn m3e_morph_play_button(
         let painter = ui.painter();
         painter.rect_filled(draw_rect, rounding, palette.primary);
 
-        let state_alpha = if is_pressed {
-            0.12
-        } else if response.hovered() {
-            0.08
-        } else {
-            0.0
-        };
+        let state_alpha = m3e_state_layer_alpha(&response);
         if state_alpha > 0.0 {
             painter.rect_filled(draw_rect, rounding, unorm_tint(palette.on_primary, state_alpha));
         }
@@ -300,13 +308,7 @@ pub fn m3e_squircle_icon_button(
         let painter = ui.painter();
         painter.rect_filled(rect, rounding, bg);
 
-        let state_alpha = if response.is_pointer_button_down_on() {
-            0.12
-        } else if response.hovered() {
-            0.08
-        } else {
-            0.0
-        };
+        let state_alpha = m3e_state_layer_alpha(&response);
         if state_alpha > 0.0 {
             painter.rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
         }
@@ -584,7 +586,7 @@ fn m3e_expressive_seekbar_with_height(
             } else {
                 unorm_tint(palette.inverse_surface, bubble_alpha)
             };
-            let galley = tip_painter.layout_no_wrap(label, FontId::monospace(11.5), fg);
+            let galley = tip_painter.layout_no_wrap(label, font_mono_bold(ui.ctx(), 11.5), fg);
             let pill_size = galley.size() + vec2(14.0, 6.0);
             let half_pw = pill_size.x * 0.5;
             let clamped_cx = bubble_x.clamp(
@@ -919,13 +921,7 @@ pub fn m3e_transport_button_group(
             };
             painter.rect_filled(draw_rect, rounding, bg);
 
-            let state_alpha = if responses[i].is_pointer_button_down_on() {
-                0.12
-            } else if responses[i].hovered() {
-                0.08
-            } else {
-                0.0
-            };
+            let state_alpha = m3e_state_layer_alpha(&responses[i]);
             if state_alpha > 0.0 {
                 painter.rect_filled(draw_rect, rounding, unorm_tint(fg, state_alpha));
             }
@@ -1030,13 +1026,7 @@ pub fn m3e_utility_button_group(
 
             painter.rect_filled(draw_rect, rounding, bg);
 
-            let state_alpha = if responses[i].is_pointer_button_down_on() {
-                0.12
-            } else if responses[i].hovered() {
-                0.08
-            } else {
-                0.0
-            };
+            let state_alpha = m3e_state_layer_alpha(&responses[i]);
             if state_alpha > 0.0 {
                 painter.rect_filled(draw_rect, rounding, unorm_tint(fg, state_alpha));
             }
@@ -1056,6 +1046,8 @@ pub fn m3e_utility_button_group(
 
 /// Horizontal gap between pills in `m3e_standard_button_group`.
 pub const STANDARD_BUTTON_GROUP_GAP: f32 = 12.0;
+/// Vertical gap between wrapped rows in `m3e_standard_button_group`.
+pub const STANDARD_BUTTON_GROUP_ROW_GAP: f32 = 8.0;
 /// Horizontal gap between segments in `m3e_connected_button_group`.
 pub const CONNECTED_BUTTON_GROUP_GAP: f32 = 2.0;
 
@@ -1126,6 +1118,7 @@ fn paint_button_group_item(
     t_sel: f32,
     resp: &Response,
     label: &str,
+    pre_galley: Option<std::sync::Arc<egui::Galley>>,
     font: &FontId,
     palette: &M3ePalette,
 ) {
@@ -1133,20 +1126,23 @@ fn paint_button_group_item(
     let fg = mix_rgb(palette.on_surface, palette.on_primary, t_sel);
     painter.rect_filled(draw_rect, rounding, bg);
 
-    let state_alpha = if resp.is_pointer_button_down_on() {
-        0.12
-    } else if resp.hovered() {
-        0.08
-    } else {
-        0.0
-    };
+    let state_alpha = m3e_state_layer_alpha(resp);
     if state_alpha > 0.0 {
         painter.rect_filled(draw_rect, rounding, unorm_tint(fg, state_alpha));
     }
 
     let pad_x = 8.0_f32.min(draw_rect.width() * 0.14);
     let max_text_w = (draw_rect.width() - pad_x * 2.0).max(8.0);
-    let mut job = egui::text::LayoutJob::simple(label.to_string(), font.clone(), fg, max_text_w);
+    let clipped = painter.with_clip_rect(
+        draw_rect
+            .shrink2(vec2(pad_x * 0.5, 0.0))
+            .intersect(painter.clip_rect()),
+    );
+    if let Some(galley) = pre_galley.filter(|g| g.size().x <= max_text_w + 0.5) {
+        clipped.galley(draw_rect.center() - galley.size() * 0.5, galley, fg);
+        return;
+    }
+    let mut job = egui::text::LayoutJob::simple(label.to_owned(), font.clone(), fg, max_text_w);
     job.wrap = egui::text::TextWrapping {
         max_width: max_text_w,
         max_rows: 1,
@@ -1154,16 +1150,73 @@ fn paint_button_group_item(
         overflow_character: Some('…'),
     };
     let text_galley = painter.layout_job(job);
-    let clipped = painter.with_clip_rect(
-        draw_rect
-            .shrink2(vec2(pad_x * 0.5, 0.0))
-            .intersect(painter.clip_rect()),
-    );
     clipped.galley(
         draw_rect.center() - text_galley.size() * 0.5,
         text_galley,
         fg,
     );
+}
+
+/// Partitions `base_widths` into 1 row when everything fits, 2 balanced rows when a 2-row
+/// split fits within `avail_w`, or greedy wrapped rows for narrow multi-item lists.
+pub fn standard_button_group_rows(
+    base_widths: &[f32],
+    avail_w: f32,
+    gap: f32,
+) -> Vec<std::ops::Range<usize>> {
+    let n = base_widths.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let row_width = |range: std::ops::Range<usize>| -> f32 {
+        let count = range.end.saturating_sub(range.start);
+        base_widths[range].iter().sum::<f32>() + gap * (count.saturating_sub(1) as f32)
+    };
+    if n == 1 || row_width(0..n) <= avail_w + 0.5 {
+        return std::iter::once(0..n).collect();
+    }
+
+    let mut best_two: Option<(usize, f32, f32)> = None;
+    for split in 1..n {
+        let w0 = row_width(0..split);
+        let w1 = row_width(split..n);
+        let max_w = w0.max(w1);
+        let diff = (w0 - w1).abs();
+        if max_w <= avail_w + 0.5 {
+            let better = match best_two {
+                None => true,
+                Some((_, best_max, best_diff)) => {
+                    diff < best_diff - 0.5
+                        || ((diff - best_diff).abs() <= 0.5 && max_w < best_max)
+                }
+            };
+            if better {
+                best_two = Some((split, max_w, diff));
+            }
+        }
+    }
+    if let Some((split, _, _)) = best_two {
+        return vec![0..split, split..n];
+    }
+
+    let mut rows = Vec::new();
+    let mut start = 0;
+    while start < n {
+        let mut end = start + 1;
+        let mut acc = base_widths[start];
+        while end < n {
+            let next_w = acc + gap + base_widths[end];
+            if next_w <= avail_w + 0.5 {
+                acc = next_w;
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        rows.push(start..end);
+        start = end;
+    }
+    rows
 }
 
 /// Computes row item widths by expanding each active item `i` up to `+15%` and squishing
@@ -1230,7 +1283,7 @@ pub fn standard_button_group_widths(base_widths: &[f32], active_factors: &[f32])
     widths
 }
 
-/// M3E Standard Button Group in a single row (`12 px` horizontal gaps, horizontal scroll if
+/// M3E Standard Button Group (`12 px` horizontal gaps, clean balanced multi-row wrap when
 /// narrower than total pills), `+15%` active/pressed width expansion with neighbor squish,
 /// same-frame hit/draw parity, and pill-to-squircle corner morph.
 #[allow(clippy::too_many_arguments)]
@@ -1251,15 +1304,15 @@ pub fn m3e_standard_button_group<T: Copy + PartialEq>(
 
     let h = height.clamp(24.0, 72.0);
     let font = font_medium(ui.ctx(), 12.5);
-    let base_widths: Vec<f32> = options
-        .iter()
-        .map(|(_, label)| {
-            let g = ui
-                .painter()
-                .layout_no_wrap((*label).to_string(), font.clone(), palette.on_surface);
-            (g.size().x + 26.0).max(h)
-        })
-        .collect();
+    let mut galleys: Vec<Option<std::sync::Arc<egui::Galley>>> = Vec::with_capacity(n);
+    let mut base_widths = Vec::with_capacity(n);
+    for (_, label) in options {
+        let g = ui
+            .painter()
+            .layout_no_wrap((*label).to_owned(), font.clone(), Color32::PLACEHOLDER);
+        base_widths.push((g.size().x + 26.0).max(h));
+        galleys.push(Some(g));
+    }
 
     let selected: Vec<bool> = options.iter().map(|(v, _)| *v == active).collect();
     state.ensure_synced(&selected, motion);
@@ -1268,10 +1321,8 @@ pub fn m3e_standard_button_group<T: Copy + PartialEq>(
     let mut needs_repaint = state.step(&prev_pressed, &selected, motion, dt);
 
     let factors = state.factors();
-    let widths = standard_button_group_widths(&base_widths, &factors);
-    let total_row_w = base_widths.iter().sum::<f32>()
-        + STANDARD_BUTTON_GROUP_GAP * (n.saturating_sub(1) as f32);
     let avail_w = ui.available_width().max(48.0);
+    let rows = standard_button_group_rows(&base_widths, avail_w, STANDARD_BUTTON_GROUP_GAP);
     let base_id = ui.id().with(id_salt);
     let pill_r = h * 0.5;
     let squircle_r = (h * 0.28).clamp(8.0, 12.0).min(pill_r);
@@ -1279,50 +1330,56 @@ pub fn m3e_standard_button_group<T: Copy + PartialEq>(
     let mut chosen = None;
     let mut now_pressed = vec![false; n];
 
-    let mut render_row = |ui: &mut Ui| {
-        let (row_rect, _) = ui.allocate_exact_size(vec2(total_row_w, h), Sense::hover());
-        let visible = ui.is_rect_visible(row_rect);
-        let painter = ui.painter().clone();
-        let mut x = row_rect.left();
-        for (i, ((val, label), &w)) in options.iter().zip(widths.iter()).enumerate() {
-            let rect = Rect::from_min_size(pos2(x, row_rect.top()), vec2(w, h));
-            x += w + STANDARD_BUTTON_GROUP_GAP;
-
-            let resp = ui
-                .interact(rect, base_id.with(i), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            now_pressed[i] = resp.is_pointer_button_down_on();
-            if resp.clicked() && *val != active {
-                chosen = Some(*val);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = STANDARD_BUTTON_GROUP_ROW_GAP;
+        for row_range in rows {
+            let row_len = row_range.end - row_range.start;
+            let mut widths =
+                standard_button_group_widths(&base_widths[row_range.clone()], &factors[row_range.clone()]);
+            if row_len == 1 {
+                widths[0] = widths[0].min(avail_w);
             }
+            let total_row_w = widths.iter().sum::<f32>()
+                + STANDARD_BUTTON_GROUP_GAP * (row_len.saturating_sub(1) as f32);
 
-            if visible {
-                let t_morph = factors[i];
-                let t_col = state.select_springs[i].value.clamp(0.0, 1.0);
-                let radius =
-                    (pill_r + (squircle_r - pill_r) * t_morph).clamp(squircle_r * 0.8, pill_r);
-                paint_button_group_item(
-                    &painter,
-                    rect,
-                    corner_u8(radius),
-                    t_col,
-                    &resp,
-                    label,
-                    &font,
-                    palette,
-                );
+            let (row_rect, _) = ui.allocate_exact_size(vec2(total_row_w, h), Sense::hover());
+            let visible = ui.is_rect_visible(row_rect);
+            let painter = ui.painter().clone();
+            let mut x = row_rect.left();
+            for (local_i, w) in widths.iter().copied().enumerate() {
+                let i = row_range.start + local_i;
+                let (val, label) = &options[i];
+                let rect = Rect::from_min_size(pos2(x, row_rect.top()), vec2(w, h));
+                x += w + STANDARD_BUTTON_GROUP_GAP;
+
+                let resp = ui
+                    .interact(rect, base_id.with(i), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                now_pressed[i] = resp.is_pointer_button_down_on();
+                if resp.clicked() && *val != active {
+                    chosen = Some(*val);
+                }
+
+                if visible {
+                    let t_morph = factors[i];
+                    let t_col = state.select_springs[i].value.clamp(0.0, 1.0);
+                    let radius =
+                        (pill_r + (squircle_r - pill_r) * t_morph).clamp(squircle_r * 0.8, pill_r);
+                    paint_button_group_item(
+                        &painter,
+                        rect,
+                        corner_u8(radius),
+                        t_col,
+                        &resp,
+                        label,
+                        galleys[i].take(),
+                        &font,
+                        palette,
+                    );
+                }
             }
         }
-    };
-
-    if total_row_w > avail_w + 0.5 {
-        egui::ScrollArea::horizontal()
-            .id_salt((id_salt, "single_row_hscroll"))
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, render_row);
-    } else {
-        render_row(ui);
-    }
+    });
 
     if now_pressed != state.last_pressed {
         state.last_pressed = now_pressed;
@@ -1407,6 +1464,7 @@ pub fn m3e_connected_button_group<T: Copy + PartialEq>(
                 t_sel,
                 &resp,
                 label,
+                None,
                 &font,
                 palette,
             );
@@ -1512,13 +1570,7 @@ pub fn m3e_expressive_switch(
         let thumb_x = (rect.left() + 16.0) + (rect.width() - 32.0) * t_pos;
         let thumb_center = pos2(thumb_x, rect.center().y);
 
-        let state_alpha = if is_pressed {
-            0.12
-        } else if response.hovered() {
-            0.08
-        } else {
-            0.0
-        };
+        let state_alpha = m3e_state_layer_alpha(&response);
         if state_alpha > 0.0 {
             let halo_base = mix_rgb(palette.on_surface, palette.primary, t);
             painter.circle_filled(thumb_center, 18.0, unorm_tint(halo_base, state_alpha));
@@ -1651,13 +1703,7 @@ pub fn m3e_segmented_control<T: Copy + PartialEq>(
                 palette.on_surface_variant,
                 dist,
             );
-            let state_alpha = if resp.is_pointer_button_down_on() {
-                0.12
-            } else if resp.hovered() {
-                0.08
-            } else {
-                0.0
-            };
+            let state_alpha = m3e_state_layer_alpha(&resp);
             if state_alpha > 0.0 {
                 painter.rect_filled(seg_rect, pill_r, unorm_tint(fg, state_alpha));
             }
@@ -1892,13 +1938,7 @@ pub fn m3e_nav_pill_tab(
         if t_col > 0.01 {
             painter.rect_filled(rect, rounding, unorm_tint(palette.primary, t_col));
         }
-        let state_alpha = if resp.is_pointer_button_down_on() {
-            0.12
-        } else if resp.hovered() {
-            0.08
-        } else {
-            0.0
-        };
+        let state_alpha = m3e_state_layer_alpha(&resp);
         if state_alpha > 0.0 {
             painter.rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
         }
@@ -1930,13 +1970,7 @@ pub fn m3e_nav_pill_tab_label(
     if ui.is_rect_visible(rect) {
         let rounding = CornerRadius::same(17);
         let painter = ui.painter();
-        let state_alpha = if resp.is_pointer_button_down_on() {
-            0.12
-        } else if resp.hovered() {
-            0.08
-        } else {
-            0.0
-        };
+        let state_alpha = m3e_state_layer_alpha(&resp);
         if state_alpha > 0.0 {
             painter.rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
         }
@@ -1971,13 +2005,7 @@ pub fn m3e_pill_action_button(
         let rounding = corner_u8(h * 0.5);
         let painter = ui.painter();
         painter.rect_filled(rect, rounding, bg);
-        let state_alpha = if resp.is_pointer_button_down_on() {
-            0.12
-        } else if resp.hovered() {
-            0.08
-        } else {
-            0.0
-        };
+        let state_alpha = m3e_state_layer_alpha(&resp);
         if state_alpha > 0.0 {
             painter.rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
         }
@@ -2009,13 +2037,7 @@ pub fn m3e_corner_radius_chips(
             if ui.is_rect_visible(rect) {
                 let r = corner_u8(if selected { 14.0 } else { 17.0 });
                 ui.painter().rect_filled(rect, r, bg);
-                let state_alpha = if resp.is_pointer_button_down_on() {
-                    0.12
-                } else if resp.hovered() {
-                    0.08
-                } else {
-                    0.0
-                };
+                let state_alpha = m3e_state_layer_alpha(&resp);
                 if state_alpha > 0.0 {
                     ui.painter()
                         .rect_filled(rect, r, unorm_tint(fg, state_alpha));
@@ -2024,7 +2046,7 @@ pub fn m3e_corner_radius_chips(
                     rect.center(),
                     Align2::CENTER_CENTER,
                     label,
-                    FontId::new(12.0, FontFamily::Monospace),
+                    font_mono_bold(ui.ctx(), 12.0),
                     fg,
                 );
             }
@@ -2165,7 +2187,7 @@ pub fn m3e_pill_volume_slider(
         0.0
     };
     let bar_w = bar_w.max(40.0);
-    let pct_font = FontId::new(11.0, FontFamily::Monospace);
+    let pct_font = font_mono_bold(ui.ctx(), 11.0);
     let pct_text = format!("{:.0}%", vol * 100.0);
     let pct_galley =
         ui.painter()
@@ -2178,11 +2200,11 @@ pub fn m3e_pill_volume_slider(
         .max(pct_galley.size().x)
         .ceil();
     let gap = 6.0;
-    let total_w = 26.0 + gap + bar_w + gap + max_pct_w;
+    let total_w = 36.0 + gap + bar_w + gap + max_pct_w;
     let mut full_rect = Rect::NOTHING;
 
     let inner = ui.allocate_ui_with_layout(
-        vec2(total_w, 26.0),
+        vec2(total_w, 36.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -2194,21 +2216,22 @@ pub fn m3e_pill_volume_slider(
             } else {
                 IconKey::SpeakerHigh
             };
-            let (sp_rect, mut sp_resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+            let (sp_rect, mut sp_resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
             sp_resp = sp_resp.on_hover_cursor(CursorIcon::PointingHand);
             if ui.is_rect_visible(sp_rect) {
-                if sp_resp.hovered() {
+                let sp_alpha = m3e_state_layer_alpha(&sp_resp);
+                if sp_alpha > 0.0 {
                     ui.painter().circle_filled(
                         sp_rect.center(),
-                        13.0,
-                        unorm_tint(palette.on_surface, 0.08),
+                        18.0,
+                        unorm_tint(palette.on_surface, sp_alpha),
                     );
                 }
                 paint_icon(
                     ui.painter(),
                     speaker_key,
                     sp_rect.center(),
-                    14.0,
+                    16.0,
                     palette.on_surface_variant,
                 );
             }
@@ -3311,18 +3334,20 @@ mod tests {
     }
 
     #[test]
-    fn standard_button_group_stays_single_row_in_narrow_width_and_has_hit_draw_parity() {
+    fn standard_button_group_wraps_into_two_balanced_rows_at_narrow_drawer_width_with_parity() {
         let ctx = egui::Context::default();
+        crate::ui::fonts::install_m3e_fonts(&ctx, false, bong::config::M3eFontPairing::Rounded);
         let palette = test_palette();
         let options = [
-            (0_u8, "All"),
-            (1_u8, "Electronic"),
-            (2_u8, "Hip-Hop"),
-            (3_u8, "Ambient"),
-            (4_u8, "Lo-Fi Beats"),
+            (0_u8, "Editorial"),
+            (1_u8, "Tension"),
+            (2_u8, "Gallery"),
+            (3_u8, "Minimal"),
+            (4_u8, "Clean"),
         ];
         let mut state = DynamicButtonGroupState::default();
-        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(180.0, 140.0));
+        // Matches 310 px M3E Studio inner group width (~260 px).
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(276.0, 160.0));
 
         let out = ctx.run(
             egui::RawInput {
@@ -3333,10 +3358,10 @@ mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let _ = m3e_standard_button_group(
                         ui,
-                        "std_single_row",
+                        "std_two_rows",
                         &options,
                         0_u8,
-                        32.0,
+                        30.0,
                         &palette,
                         M3eMotionPreset::Expressive,
                         &mut state,
@@ -3349,7 +3374,7 @@ mod tests {
             .iter()
             .filter_map(|cs| match &cs.shape {
                 Shape::Rect(r)
-                    if (r.rect.height() - 32.0).abs() < 0.5
+                    if (r.rect.height() - 30.0).abs() < 0.5
                         && (r.fill == palette.primary || r.fill == palette.surface_container_high) =>
                 {
                     Some(r.rect)
@@ -3358,15 +3383,21 @@ mod tests {
             })
             .collect();
         assert_eq!(pill_rects.len(), 5);
-        for r in &pill_rects[1..] {
+        let mut row_tops: Vec<f32> = Vec::new();
+        for r in &pill_rects {
             assert!(
-                (r.top() - pill_rects[0].top()).abs() < 0.5
-                    && (r.bottom() - pill_rects[0].bottom()).abs() < 0.5,
-                "standard button group wrapped to 2 lines: {:?} vs {:?}",
-                pill_rects[0],
-                r
+                r.left() >= narrow.left() && r.right() <= narrow.right() + 0.5,
+                "wrapped pill {r:?} overflowed narrow drawer {narrow:?}"
             );
+            if !row_tops.iter().any(|&y| (y - r.top()).abs() < 0.5) {
+                row_tops.push(r.top());
+            }
         }
+        assert_eq!(
+            row_tops.len(),
+            2,
+            "expected 5 Backdrop Composition pills to wrap cleanly into 2 balanced rows, got {row_tops:?}"
+        );
 
         // Same-frame hit/draw parity on click:
         let wide = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 120.0));

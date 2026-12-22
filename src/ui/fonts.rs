@@ -120,6 +120,11 @@ pub fn m3e_display_round(size: f32) -> FontId {
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_italic(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_italic".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn m3e_mono_bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("m3e_mono_bold".into()))
 }
@@ -501,6 +506,14 @@ pub fn build_m3e_font_definitions(all_bold: bool, pairing: M3eFontPairing) -> Fo
             "inter_regular".to_owned(),
         ],
     );
+    add_m3e_fam(
+        "m3e_italic",
+        vec![
+            gsf_italic.clone(),
+            gsf_body.clone(),
+            "inter_regular".to_owned(),
+        ],
+    );
 
     match pairing {
         M3eFontPairing::Rounded => {
@@ -571,7 +584,6 @@ pub fn build_m3e_font_definitions(all_bold: bool, pairing: M3eFontPairing) -> Fo
             add_m3e_fam(
                 "m3e_medium",
                 vec![
-                    gsf_italic,
                     gsf_medium.clone(),
                     "inter_medium".to_owned(),
                     "inter_regular".to_owned(),
@@ -919,6 +931,19 @@ mod tests {
             display_heads.len() >= 3,
             "expected distinct M3E display chains across pairings, got {display_heads:?}"
         );
+    }
+
+    #[test]
+    fn editorial_preset_keeps_m3e_medium_non_italic_and_exposes_dedicated_italic() {
+        let defs = build_m3e_font_definitions(false, M3eFontPairing::Editorial);
+        let medium_head = &defs.families[&FontFamily::Name("m3e_medium".into())][0];
+        let display_head = &defs.families[&FontFamily::Name("m3e_display".into())][0];
+        let italic_head = &defs.families[&FontFamily::Name("m3e_italic".into())][0];
+        assert_eq!(medium_head, "gsf_medium");
+        assert_ne!(medium_head, "gsf_italic");
+        assert_eq!(display_head, "gsf_display_slant");
+        assert_eq!(italic_head, "gsf_italic");
+        assert_eq!(m3e_italic(14.0), FontId::new(14.0, FontFamily::Name("m3e_italic".into())));
     }
 
     fn sfnt_has_table(bytes: &[u8], tag: &[u8; 4]) -> bool {

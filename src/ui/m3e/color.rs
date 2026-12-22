@@ -1031,9 +1031,9 @@ fn apply_curated_preset_anchors(preset: M3eColorPreset, is_dark: bool, p: &mut M
             p.bg_base = Color32::from_rgb(0xEC, 0xE6, 0xFF);
             p.surface_dim = Color32::from_rgb(0xDF, 0xD5, 0xFF);
             p.surface_container_lowest = Color32::WHITE;
-            p.surface_container_low = Color32::WHITE;
-            p.surface = Color32::WHITE;
-            p.surface_container = Color32::WHITE;
+            p.surface_container_low = Color32::from_rgb(0xFC, 0xFA, 0xFF);
+            p.surface = Color32::from_rgb(0xF9, 0xF7, 0xFF);
+            p.surface_container = Color32::from_rgb(0xF6, 0xF3, 0xFF);
             p.surface_container_high = Color32::from_rgb(0xF4, 0xF0, 0xFF);
             p.surface_container_highest = Color32::from_rgb(0xE8, 0xE0, 0xFF);
             p.surface_bright = Color32::WHITE;
@@ -1477,8 +1477,28 @@ mod tests {
             false,
         );
         assert_eq!(indigo_light.bg_base, Color32::from_rgb(0xEC, 0xE6, 0xFF));
-        assert_eq!(indigo_light.surface, Color32::WHITE);
+        assert_eq!(indigo_light.surface, Color32::from_rgb(0xF9, 0xF7, 0xFF));
         assert_eq!(indigo_light.primary, Color32::from_rgb(0x57, 0x3C, 0xC4));
+
+        // Verify distinct monotonic tonal surface steps for Light Indigo (R7.4).
+        let tiers = [
+            indigo_light.surface_container_lowest,
+            indigo_light.surface_container_low,
+            indigo_light.surface,
+            indigo_light.surface_container,
+            indigo_light.surface_container_high,
+            indigo_light.surface_container_highest,
+        ];
+        for pair in tiers.windows(2) {
+            assert_ne!(
+                pair[0], pair[1],
+                "Light Indigo surface tiers must be distinct: {tiers:?}"
+            );
+            assert!(
+                relative_luminance(pair[0]) > relative_luminance(pair[1]),
+                "Light Indigo surface tiers must decrease monotonically in luminance: {tiers:?}"
+            );
+        }
 
         for (preset, expected_bg, expected_surface) in [
             (

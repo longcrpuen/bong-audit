@@ -26,18 +26,18 @@ use crate::ui::classic::vector::{self, IconKey};
 use crate::ui::color::{unorm_black, unorm_tint};
 use crate::ui::fonts;
 use crate::ui::i18n::{
-    M3eTextKey, m3e_backdrop_dash_mode_label, m3e_backdrop_preset_label, m3e_color_preset_label,
-    m3e_contrast_label, m3e_font_pairing_label, m3e_motion_preset_label, m3e_scheme_label,
-    m3e_seed_source_label, m3e_text, m3e_ui_family_label, tr,
+    M3eTextKey, m3e_backdrop_preset_label, m3e_color_preset_label, m3e_contrast_label,
+    m3e_font_pairing_label, m3e_motion_preset_label, m3e_scheme_label, m3e_seed_source_label,
+    m3e_text, m3e_ui_family_label, tr,
 };
 use crate::ui::m3e::bento;
 use crate::ui::m3e::color::{M3ePalette, generate_palette, palette_for_preset};
 use crate::ui::m3e::controls::{
     self, DynamicButtonGroupState, ExpressiveSwitchState, concentric_corner_radius,
-    concentric_radius, m3e_connected_button_group, m3e_corner_radius_chips, m3e_expressive_switch,
-    m3e_standard_button_group, m3e_vertical_scroll,
+    concentric_radius, font_mono_bold, m3e_connected_button_group, m3e_corner_radius_chips,
+    m3e_expressive_switch, m3e_standard_button_group, m3e_state_layer_alpha, m3e_vertical_scroll,
 };
-use crate::ui::m3e::motion::{FAST_SPATIAL, Spring1D, SpringSpec};
+use crate::ui::m3e::motion::{PANEL_SLIDE, Spring1D};
 
 const CURATED_HEX_SWATCHES: [&str; 6] = [
     "#7B68EE", "#4A8CFF", "#26B88A", "#E85B83", "#DFA63B", "#B9D89C",
@@ -46,6 +46,7 @@ const CURATED_HEX_SWATCHES: [&str; 6] = [
 const INSPECTOR_WIDTH_PX: f32 = 310.0;
 const DRAWER_OUTER_RADIUS_PX: f32 = 30.0;
 const DRAWER_SCROLL_SIDE_PAD_PX: f32 = 8.0;
+const DRAWER_SCROLLBAR_GUTTER_PX: f32 = 14.0;
 const GROUP_PAD_PX: f32 = 10.0;
 
 #[inline]
@@ -89,7 +90,7 @@ pub struct M3eSettingsDrawerState {
 impl Default for M3eSettingsDrawerState {
     fn default() -> Self {
         Self {
-            open_spring: Spring1D::new(0.0, FAST_SPATIAL),
+            open_spring: Spring1D::new(0.0, PANEL_SLIDE),
             swatch_cache_key: None,
             scheme_swatches: [[Color32::TRANSPARENT; 3]; 9],
             preset_swatch_cache_key: None,
@@ -350,8 +351,8 @@ pub fn compute_drawer_bounds(
 }
 
 #[inline]
-fn mono_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Monospace)
+fn mono_font(ctx: &egui::Context, size: f32) -> FontId {
+    font_mono_bold(ctx, size)
 }
 
 #[inline]
@@ -415,9 +416,7 @@ pub fn render_m3e_settings_drawer(
     let mut out = M3eSettingsOutput::default();
 
     let dt = ctx.input(|i| i.stable_dt);
-    drawer_state
-        .open_spring
-        .set_spec(SpringSpec::from_preset(appearance.m3e.motion_preset));
+    drawer_state.open_spring.set_spec(PANEL_SLIDE);
     drawer_state
         .open_spring
         .set_target(if open { 1.0 } else { 0.0 });
@@ -481,11 +480,13 @@ pub fn render_m3e_settings_drawer(
     let sheet_resp = egui::Area::new(Id::new("bong_m3e_settings_sheet"))
         .order(Order::Foreground)
         .movable(false)
-        .constrain(false)
         .fade_in(false)
         .fixed_pos(sheet_rect.min)
         .default_size(sheet_rect.size())
+        .constrain_to(sheet_rect)
         .show(ctx, |ui| {
+            ui.set_min_size(sheet_rect.size());
+            ui.set_max_size(sheet_rect.size());
             ui.set_clip_rect(sheet_rect.intersect(scrim_rect));
             let outer_r = DRAWER_OUTER_RADIUS_PX.round() as u8;
             Frame::new()
@@ -506,15 +507,22 @@ pub fn render_m3e_settings_drawer(
 
                     m3e_vertical_scroll(ui, "bong_m3e_settings_scroll", false, |ui| {
                         let side_pad = DRAWER_SCROLL_SIDE_PAD_PX.round() as i8;
+                        let right_pad =
+                            (DRAWER_SCROLL_SIDE_PAD_PX + DRAWER_SCROLLBAR_GUTTER_PX).round() as i8;
                         Frame::new()
                             .inner_margin(Margin {
                                 left: side_pad,
-                                right: side_pad,
+                                right: right_pad,
                                 top: 2,
                                 bottom: 20,
                             })
                             .show(ui, |ui| {
-                                ui.set_width((sheet_w - DRAWER_SCROLL_SIDE_PAD_PX * 2.0).max(200.0));
+                                ui.set_width(
+                                    (sheet_w
+                                        - DRAWER_SCROLL_SIDE_PAD_PX * 2.0
+                                        - DRAWER_SCROLLBAR_GUTTER_PX)
+                                        .max(180.0),
+                                );
                                 ui.spacing_mut().item_spacing.y = 12.0;
 
                                 render_group_expressive_palette(
@@ -594,23 +602,24 @@ fn render_drawer_header(
                         .color(palette.on_surface),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
                     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                    let rounding = CornerRadius::same(16);
+                    let rounding = CornerRadius::same(18);
                     ui.painter()
                         .rect_filled(rect, rounding, palette.surface_container_high);
-                    if resp.is_pointer_button_down_on() {
-                        ui.painter()
-                            .rect_filled(rect, rounding, unorm_tint(palette.on_surface, 0.12));
-                    } else if resp.hovered() {
-                        ui.painter()
-                            .rect_filled(rect, rounding, unorm_tint(palette.on_surface, 0.08));
+                    let state_alpha = m3e_state_layer_alpha(&resp);
+                    if state_alpha > 0.0 {
+                        ui.painter().rect_filled(
+                            rect,
+                            rounding,
+                            unorm_tint(palette.on_surface, state_alpha),
+                        );
                     }
                     vector::paint_icon(
                         ui.painter(),
                         IconKey::Close,
                         rect.center(),
-                        14.0,
+                        15.0,
                         palette.on_surface,
                     );
                     if resp.clicked() {
@@ -729,12 +738,10 @@ fn render_group_expressive_palette(
                             (p.surface_container_high, p.on_surface)
                         };
                         ui.painter().rect_filled(rect, rounding, bg);
-                        if resp.is_pointer_button_down_on() {
+                        let state_alpha = m3e_state_layer_alpha(&resp);
+                        if state_alpha > 0.0 {
                             ui.painter()
-                                .rect_filled(rect, rounding, unorm_tint(fg, 0.12));
-                        } else if resp.hovered() {
-                            ui.painter()
-                                .rect_filled(rect, rounding, unorm_tint(fg, 0.08));
+                                .rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
                         }
 
                         let [primary_col, seed_col] = preset_swatches[idx];
@@ -837,11 +844,11 @@ fn render_group_backdrop_composition(
             let dash_opts = [
                 (
                     M3eBackdropDashMode::OuterHalo,
-                    m3e_backdrop_dash_mode_label(lang, M3eBackdropDashMode::OuterHalo),
+                    tr(lang, "Vòng ngoài", "Outer Ring"),
                 ),
                 (
                     M3eBackdropDashMode::ExactContour,
-                    m3e_backdrop_dash_mode_label(lang, M3eBackdropDashMode::ExactContour),
+                    tr(lang, "Viền sát", "Tight Outline"),
                 ),
             ];
             let (d_pick, d_rep) = m3e_connected_button_group(
@@ -864,7 +871,7 @@ fn render_group_backdrop_composition(
 
             if tonal_pill_button(
                 ui,
-                m3e_text(lang, M3eTextKey::ShuffleSeed),
+                tr(lang, "Đổi bố cục", "Randomize Layout"),
                 true,
                 p.secondary_container,
                 p.on_secondary_container,
@@ -1212,7 +1219,7 @@ fn render_group_seed_and_wallpaper(
             ui.painter().rect_stroke(
                 sv_rect,
                 CornerRadius::ZERO,
-                Stroke::new(1.0_f32, p.outline_variant),
+                Stroke::new(1.0_f32, p.outline),
                 egui::StrokeKind::Inside,
             );
             let sel_pos = pos2(
@@ -1290,7 +1297,7 @@ fn render_group_seed_and_wallpaper(
                     .show(ui, |ui| {
                         let edit = egui::TextEdit::singleline(&mut drawer_state.hex_input)
                             .id(Id::new("bong_m3e_custom_hex_input"))
-                            .font(mono_font(12.0))
+                            .font(mono_font(ui.ctx(), 12.0))
                             .frame(false)
                             .text_color(if parsed_input.is_some() {
                                 p.on_surface
@@ -1319,7 +1326,7 @@ fn render_group_seed_and_wallpaper(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("H {ok_h:.0}° · C {ok_c:.2} · L {ok_l:.2}"))
-                            .font(mono_font(10.5))
+                            .font(mono_font(ui.ctx(), 10.5))
                             .color(p.on_surface_variant),
                     );
                 });
@@ -1440,7 +1447,7 @@ fn render_group_seed_and_wallpaper(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("{:.0}%", scrim * 100.0))
-                            .font(mono_font(11.5))
+                            .font(mono_font(ui.ctx(), 11.5))
                             .color(p.on_surface),
                     );
                 });
@@ -1667,12 +1674,10 @@ fn tonal_pill_button(
     let text_col = if enabled { fg } else { unorm_tint(fg, 0.50) };
     ui.painter().rect_filled(rect, rounding, bg);
     if enabled {
-        if resp.is_pointer_button_down_on() {
+        let state_alpha = m3e_state_layer_alpha(&resp);
+        if state_alpha > 0.0 {
             ui.painter()
-                .rect_filled(rect, rounding, unorm_tint(fg, 0.12));
-        } else if resp.hovered() {
-            ui.painter()
-                .rect_filled(rect, rounding, unorm_tint(fg, 0.08));
+                .rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
         }
     }
     ui.painter().with_clip_rect(rect.shrink2(vec2(6.0, 0.0))).text(
@@ -2012,7 +2017,9 @@ mod tests {
             assert!(rendered.contains(m3e_text(lang, M3eTextKey::ExpressivePalette)));
             assert!(rendered.contains(m3e_text(lang, M3eTextKey::BackdropComposition)));
             assert!(rendered.contains(m3e_text(lang, M3eTextKey::DashedStrokeMode)));
-            assert!(rendered.contains(m3e_text(lang, M3eTextKey::ShuffleSeed)));
+            assert!(rendered.contains(tr(lang, "Vòng ngoài", "Outer Ring")));
+            assert!(rendered.contains(tr(lang, "Viền sát", "Tight Outline")));
+            assert!(rendered.contains(tr(lang, "Đổi bố cục", "Randomize Layout")));
             assert!(rendered.contains(m3e_text(lang, M3eTextKey::FontPairing)));
             assert!(rendered.contains(m3e_text(lang, M3eTextKey::CanvasWidgets)));
             assert!(rendered.contains(m3e_text(lang, M3eTextKey::ResetLayout)));

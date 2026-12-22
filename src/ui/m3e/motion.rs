@@ -33,7 +33,7 @@ impl SpringSpec {
         match preset {
             M3eMotionPreset::Expressive => Self::new(380.0, 0.80),
             M3eMotionPreset::Standard => Self::new(700.0, 0.90),
-            M3eMotionPreset::Fluid => Self::new(200.0, 0.82),
+            M3eMotionPreset::Fluid => Self::new(200.0, 0.80),
         }
     }
 
@@ -460,5 +460,12 @@ mod tests {
             );
             assert!(!fs.step(dt), "settled focus_sheet must not request repaint");
         }
+    }
+
+    #[test]
+    fn fluid_motion_preset_uses_exact_m3e_v4_damping_ratio() {
+        let spec = SpringSpec::from_preset(M3eMotionPreset::Fluid);
+        assert_eq!(spec, SpringSpec::new(200.0, 0.80));
+        assert!((spec.damping_ratio - 0.80).abs() < 1e-6);
     }
 }

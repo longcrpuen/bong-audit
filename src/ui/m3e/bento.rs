@@ -1869,7 +1869,7 @@ fn render_living_album_disc(
                             }
                             let galley = ui.painter().layout_no_wrap(
                                 badge_text,
-                                FontId::new(10.5, FontFamily::Monospace),
+                                font_mono_bold(ui.ctx(), 10.5),
                                 badge_fg,
                             );
                             let pill_size = galley.size() + vec2(18.0, 10.0);
@@ -1894,7 +1894,7 @@ fn render_living_album_disc(
             if show_badge {
                 let galley = ui.painter().layout_no_wrap(
                     badge_text,
-                    FontId::new(10.5, FontFamily::Monospace),
+                    font_mono_bold(ui.ctx(), 10.5),
                     badge_fg,
                 );
                 let pill_size = galley.size() + vec2(18.0, 10.0);
@@ -2178,7 +2178,7 @@ fn render_player_card(
                         let chip_reserve = if show_chip && !centered {
                             let g = ui.painter().layout_no_wrap(
                                 chip_label.clone(),
-                                FontId::new(11.0, FontFamily::Monospace),
+                                font_mono_bold(ui.ctx(), 11.0),
                                 palette.on_surface_variant,
                             );
                             g.size().x + 24.0
@@ -2552,14 +2552,14 @@ fn render_player_card(
                     .painter()
                     .layout_no_wrap(
                         "100%".to_string(),
-                        FontId::new(11.0, FontFamily::Monospace),
+                        font_mono_bold(ui.ctx(), 11.0),
                         palette.on_surface_variant,
                     )
                     .size()
                     .x
                     .ceil();
                 // Stretch pill slider across 100% of remaining width (zero 120 px cap).
-                let bar_w = (vol_rect.width() - 26.0 - 6.0 - 6.0 - max_pct_w).max(40.0);
+                let bar_w = (vol_rect.width() - 36.0 - 6.0 - 6.0 - max_pct_w).max(40.0);
                 ui.scope_builder(
                     UiBuilder::new()
                         .id_salt("m3e_v8_player_vol_full")
@@ -2599,7 +2599,7 @@ fn render_player_card(
                         44.0
                     };
                     let seek_band_h = 44.0_f32;
-                    let vol_h = 26.0_f32;
+                    let vol_h = 36.0_f32;
                     let title_size = if tight_h {
                         17.0
                     } else if roomy_h && inner.width() >= 540.0 {
@@ -2831,7 +2831,7 @@ fn render_player_card(
                                 &mut child_interacted,
                             );
                             let vol_bar_w =
-                                (right_zone.width() - side_btn_dim * 2.0 - 80.0).clamp(60.0, 160.0);
+                                (right_zone.width() - side_btn_dim * 2.0 - 90.0).clamp(60.0, 160.0);
                             if right_zone.width() >= 180.0 {
                                 if let Some(next_vol) = m3e_pill_volume_slider(
                                     ui,
@@ -2852,7 +2852,7 @@ fn render_player_card(
                     let transport_h = 38.0_f32;
                     let seek_band_h = 44.0_f32;
                     let util_h = 32.0_f32;
-                    let vol_h = 26.0_f32;
+                    let vol_h = 36.0_f32;
                     let hdr_h = (inner.height() - seek_band_h - transport_h - util_h - vol_h - 16.0)
                         .clamp(38.0, 68.0);
                     let rem_y = (inner.height()
@@ -3276,7 +3276,14 @@ fn render_queue_card(
             .rect_filled(card_rect, card_r, unorm_tint(palette.primary, flash_alpha));
     }
 
-    let inner = card_rect.shrink2(vec2(18.0, 14.0));
+    let bottom_pad = f32::from(card_r.sw).max(14.0);
+    let inner = Rect::from_min_max(
+        pos2(card_rect.left() + 18.0, card_rect.top() + 14.0),
+        pos2(
+            (card_rect.right() - 18.0).max(card_rect.left() + 60.0),
+            (card_rect.bottom() - bottom_pad).max(card_rect.top() + 80.0),
+        ),
+    );
     ui.scope_builder(
         UiBuilder::new().id_salt("m3e_v8_queue_inner").max_rect(inner),
         |ui| {
@@ -3360,9 +3367,9 @@ fn render_up_next_list(
 
     m3e_vertical_scroll(ui, "bento_up_next_scroll", false, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
+        let row_w = ui.available_width().max(40.0);
         for (idx, track) in input.audio.queue.iter().enumerate() {
             let is_active = input.audio.queue_index == Some(idx);
-            let row_w = ui.available_width().max(40.0);
             let row_h = 54.0;
             let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
 
@@ -3455,10 +3462,10 @@ fn render_liked_list(
 
     m3e_vertical_scroll(ui, "bento_liked_scroll", false, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
-        let liked_slice: Vec<Track> = input.liked_tracks.iter().take(120).cloned().collect();
+        let row_w = ui.available_width().max(40.0);
+        let liked_slice = &input.liked_tracks[..input.liked_tracks.len().min(120)];
         for (idx, track) in liked_slice.iter().enumerate() {
             let is_active = input.audio.active_track.as_ref().is_some_and(|t| t.id == track.id);
-            let row_w = ui.available_width().max(40.0);
             let (row_rect, row_resp) =
                 ui.allocate_exact_size(vec2(row_w, 54.0), Sense::click());
             let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -3466,7 +3473,7 @@ fn render_liked_list(
                 if is_active {
                     out.player_actions.toggle_pause = true;
                 } else {
-                    out.view_actions.set_queue_and_play = Some((liked_slice.clone(), idx));
+                    out.view_actions.set_queue_and_play = Some((liked_slice.to_vec(), idx));
                 }
             }
             let menu_id = ui.id().with(("bento_liked_ctx", idx, track.id));
@@ -3524,7 +3531,7 @@ fn paint_queue_track_row(
     let row_bg = if is_active {
         palette.secondary_container
     } else if hovered {
-        unorm_tint(palette.on_surface, 0.06)
+        unorm_tint(palette.on_surface, 0.08)
     } else {
         Color32::TRANSPARENT
     };
@@ -3558,7 +3565,13 @@ fn paint_queue_track_row(
 
     let show_remove = hovered && remove_rect.is_some() && !is_active;
     let dur_right = row_rect.right() - 12.0;
-    let right_slot_left = if show_remove {
+    let dur_str = format_duration_ms(track.duration_ms);
+    let dur_galley = ui
+        .painter()
+        .layout_no_wrap(dur_str, font_mono_bold(ui.ctx(), 11.5), sub_fg);
+    let right_col_w = dur_galley.size().x.max(28.0);
+    let right_slot_left = (dur_right - right_col_w - 10.0).max(thumb_rect.right() + 30.0);
+    if show_remove {
         if let (Some(rr), Some(r_resp)) = (remove_rect, remove_resp) {
             if r_resp.hovered() {
                 ui.painter()
@@ -3571,23 +3584,15 @@ fn paint_queue_track_row(
                 10.5,
                 palette.on_surface_variant,
             );
-            rr.left() - 6.0
-        } else {
-            dur_right - 28.0
         }
     } else {
-        let dur_str = format_duration_ms(track.duration_ms);
-        let dur_galley = ui
-            .painter()
-            .layout_no_wrap(dur_str, FontId::monospace(11.5), sub_fg);
         let dur_x = (dur_right - dur_galley.size().x).max(thumb_rect.right() + 40.0);
         ui.painter().galley(
             pos2(dur_x, row_rect.center().y - dur_galley.size().y * 0.5),
             dur_galley,
             sub_fg,
         );
-        dur_x - 10.0
-    };
+    }
 
     let text_left = thumb_rect.right() + 12.0;
     let text_right = right_slot_left.max(text_left + 16.0);
