@@ -39,11 +39,19 @@ pub const QUEUE_SCROLLBAR_GUTTER_PX: f32 = 14.0;
 const QUEUE_ROW_H: f32 = 52.0;
 const QUEUE_ROW_GAP: f32 = 4.0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusPanelTab {
+    #[default]
+    UpNext,
+    Related,
+}
+
 pub struct FocusViewState {
     auto_vibe_switch: ExpressiveSwitchState,
     art_hover_spring: Spring1D,
     pub up_next_spring: Spring1D,
     pub up_next_open: bool,
+    pub panel_tab: FocusPanelTab,
 }
 
 impl Default for FocusViewState {
@@ -53,7 +61,63 @@ impl Default for FocusViewState {
             art_hover_spring: Spring1D::new(0.0, FAST_SPATIAL),
             up_next_spring: Spring1D::new(1.0, PANEL_SLIDE),
             up_next_open: true,
+            panel_tab: FocusPanelTab::UpNext,
         }
+    }
+}
+
+/// Smooth monotonic opacity for the Focus right panel so closing fades cleanly to zero as `p -> 0`
+/// without snapping out mid-spring.
+#[inline]
+pub(super) fn focus_panel_alpha(p: f32, open: bool) -> f32 {
+    let p = p.clamp(0.0, 1.0);
+    let t = if open {
+        ((p - 0.12) / 0.88).clamp(0.0, 1.0)
+    } else {
+        ((p - 0.02) / 0.94).clamp(0.0, 1.0)
+    };
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn tinted_panel_palette(p: &M3ePalette, alpha: f32) -> M3ePalette {
+    let a = alpha.clamp(0.0, 1.0);
+    if a >= 0.995 {
+        return *p;
+    }
+    M3ePalette {
+        surface_dim: unorm_tint(p.surface_dim, a),
+        surface: unorm_tint(p.surface, a),
+        surface_container_lowest: unorm_tint(p.surface_container_lowest, a),
+        surface_container_low: unorm_tint(p.surface_container_low, a),
+        surface_container: unorm_tint(p.surface_container, a),
+        surface_container_high: unorm_tint(p.surface_container_high, a),
+        surface_container_highest: unorm_tint(p.surface_container_highest, a),
+        surface_bright: unorm_tint(p.surface_bright, a),
+        primary: unorm_tint(p.primary, a),
+        on_primary: unorm_tint(p.on_primary, a),
+        primary_container: unorm_tint(p.primary_container, a),
+        on_primary_container: unorm_tint(p.on_primary_container, a),
+        secondary: unorm_tint(p.secondary, a),
+        on_secondary: unorm_tint(p.on_secondary, a),
+        secondary_container: unorm_tint(p.secondary_container, a),
+        on_secondary_container: unorm_tint(p.on_secondary_container, a),
+        tertiary: unorm_tint(p.tertiary, a),
+        on_tertiary: unorm_tint(p.on_tertiary, a),
+        tertiary_container: unorm_tint(p.tertiary_container, a),
+        on_tertiary_container: unorm_tint(p.on_tertiary_container, a),
+        error: unorm_tint(p.error, a),
+        on_error: unorm_tint(p.on_error, a),
+        error_container: unorm_tint(p.error_container, a),
+        on_error_container: unorm_tint(p.on_error_container, a),
+        on_surface: unorm_tint(p.on_surface, a),
+        on_surface_variant: unorm_tint(p.on_surface_variant, a),
+        outline: unorm_tint(p.outline, a),
+        outline_variant: unorm_tint(p.outline_variant, a),
+        inverse_surface: unorm_tint(p.inverse_surface, a),
+        inverse_on_surface: unorm_tint(p.inverse_on_surface, a),
+        inverse_primary: unorm_tint(p.inverse_primary, a),
+        scrim: unorm_tint(p.scrim, a),
+        ..*p
     }
 }
 
@@ -137,6 +201,7 @@ pub(super) fn render_m3e_queue_panel_body(
     motion: M3eMotionPreset,
     outer_radius: f32,
     outer_pad: f32,
+    panel_alpha: f32,
     classic: &ClassicShell,
     input: &mut ClassicFrameInput<'_>,
     auto_vibe_switch: &mut ExpressiveSwitchState,
@@ -145,6 +210,9 @@ pub(super) fn render_m3e_queue_panel_body(
     open_external_url: &mut Option<String>,
 ) -> bool {
     let mut needs_repaint = false;
+    let panel_alpha = panel_alpha.clamp(0.0, 1.0);
+    let interactive = panel_alpha > 0.25;
+    let pal = tinted_panel_palette(palette, panel_alpha);
     let inner_r = concentric_corner_radius(outer_radius, outer_pad);
     let inner_radius_px = concentric_radius(outer_radius, outer_pad);
 
@@ -158,13 +226,13 @@ pub(super) fn render_m3e_queue_panel_body(
             ui.label(
                 RichText::new(i18n::m3e_text(lang, M3eTextKey::AutoplaySimilar))
                     .font(font_medium(ui.ctx(), 12.5))
-                    .color(palette.on_surface_variant),
+                    .color(pal.on_surface_variant),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (sw_resp, sw_rep) =
-                    m3e_expressive_switch(ui, auto_on, palette, motion, auto_vibe_switch);
+                    m3e_expressive_switch(ui, auto_on, &pal, motion, auto_vibe_switch);
                 needs_repaint |= sw_rep;
-                if sw_resp.clicked() {
+                if interactive && sw_resp.clicked() {
                     actions.set_auto_radio_enabled = Some(!auto_on);
                 }
             });
@@ -176,7 +244,7 @@ pub(super) fn render_m3e_queue_panel_body(
     // 2) Bounded scrollable Up Next list strictly clipped inside remaining vertical space.
     if input.state.queue.is_empty() {
         let box_rect = Frame::new()
-            .fill(unorm_tint(palette.surface_container, 0.65))
+            .fill(unorm_tint(palette.surface_container, 0.65 * panel_alpha))
             .corner_radius(inner_r)
             .stroke(Stroke::NONE)
             .inner_margin(Margin::same(16))
@@ -185,7 +253,7 @@ pub(super) fn render_m3e_queue_panel_body(
                 ui.label(
                     RichText::new(i18n::m3e_text(lang, M3eTextKey::EmptyQueue))
                         .font(font_body(ui.ctx(), 13.0))
-                        .color(palette.on_surface_variant),
+                        .color(pal.on_surface_variant),
                 );
             })
             .response
@@ -254,28 +322,40 @@ pub(super) fn render_m3e_queue_panel_body(
                                 None => row_rect,
                             };
 
-                            let row_resp = ui
-                                .interact(
-                                    click_rect,
-                                    ui.id().with((list_id, "row", idx)),
-                                    Sense::click(),
-                                )
-                                .on_hover_cursor(CursorIcon::PointingHand);
+                            let row_resp = ui.interact(
+                                click_rect,
+                                ui.id().with((list_id, "row", idx)),
+                                if interactive { Sense::click() } else { Sense::hover() },
+                            );
+                            let row_resp = if interactive {
+                                row_resp.on_hover_cursor(CursorIcon::PointingHand)
+                            } else {
+                                row_resp
+                            };
                             let remove_resp = remove_rect.map(|rr| {
-                                ui.interact(rr, ui.id().with((list_id, "rm", idx)), Sense::click())
-                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                let resp = ui.interact(
+                                    rr,
+                                    ui.id().with((list_id, "rm", idx)),
+                                    if interactive { Sense::click() } else { Sense::hover() },
+                                );
+                                if interactive {
+                                    resp.on_hover_cursor(CursorIcon::PointingHand)
+                                } else {
+                                    resp
+                                }
                             });
-                            if remove_resp.as_ref().is_some_and(Response::clicked) {
+                            if interactive && remove_resp.as_ref().is_some_and(Response::clicked) {
                                 actions.remove_queue_index = Some(idx);
                             }
 
-                            let row_hovered = row_resp.hovered()
-                                || remove_resp.as_ref().is_some_and(Response::hovered);
+                            let row_hovered = interactive
+                                && (row_resp.hovered()
+                                    || remove_resp.as_ref().is_some_and(Response::hovered));
                             let row_alpha = crate::ui::classic::queue::queue_row_dissolve_alpha(
                                 row_rect.top(),
                                 QUEUE_ROW_H,
                                 scroll_bounds.bottom(),
-                            );
+                            ) * panel_alpha;
 
                             let artist_clicked = paint_m3e_queue_row(
                                 ui,
@@ -294,23 +374,27 @@ pub(super) fn render_m3e_queue_panel_body(
                                 palette,
                             );
 
-                            let menu_active = render_m3e_track_context_menu(
-                                ui.ctx(),
-                                ui.id().with((list_id, "menu", idx, track.id)),
-                                &row_resp,
-                                None,
-                                track,
-                                palette,
-                                lang,
-                                input.liked_ids,
-                                input.downloads,
-                                actions,
-                                open_external_url,
-                            );
-                            if artist_clicked {
+                            let menu_active = if interactive {
+                                render_m3e_track_context_menu(
+                                    ui.ctx(),
+                                    ui.id().with((list_id, "menu", idx, track.id)),
+                                    &row_resp,
+                                    None,
+                                    track,
+                                    palette,
+                                    lang,
+                                    input.liked_ids,
+                                    input.downloads,
+                                    actions,
+                                    open_external_url,
+                                )
+                            } else {
+                                false
+                            };
+                            if interactive && artist_clicked {
                                 actions.open_artist_by_name =
                                     Some((track.artist.clone(), track.permalink_url.clone()));
-                            } else if row_resp.clicked() && !menu_active {
+                            } else if interactive && row_resp.clicked() && !menu_active {
                                 if is_active {
                                     actions.toggle_pause = true;
                                 } else {
@@ -362,7 +446,12 @@ pub(super) fn render_m3e_queue_panel_body(
             if scroll_out.state.offset.y > 1.0 {
                 let top_h = 18.0_f32.min(fade_bounds.height());
                 let top_fade = Rect::from_min_size(fade_bounds.min, vec2(fade_bounds.width(), top_h));
-                paint_vertical_edge_fade(&fade_painter, top_fade, palette.surface_container_low, true);
+                paint_vertical_edge_fade(
+                    &fade_painter,
+                    top_fade,
+                    unorm_tint(palette.surface_container_low, panel_alpha),
+                    true,
+                );
             }
             if scroll_out.state.offset.y + scroll_bounds.height() < scroll_out.content_size.y - 1.0
             {
@@ -374,7 +463,7 @@ pub(super) fn render_m3e_queue_panel_body(
                 paint_vertical_edge_fade(
                     &fade_painter,
                     bot_fade,
-                    palette.surface_container_low,
+                    unorm_tint(palette.surface_container_low, panel_alpha),
                     false,
                 );
             }
@@ -382,6 +471,245 @@ pub(super) fn render_m3e_queue_panel_body(
     );
 
     needs_repaint
+}
+
+fn dedup_focus_related(related: &[Track], queue: &[Track]) -> Vec<Track> {
+    let queued: std::collections::HashSet<u64> = queue.iter().map(|t| t.id).collect();
+    related
+        .iter()
+        .filter(|t| !queued.contains(&t.id))
+        .cloned()
+        .collect()
+}
+
+/// Renders the Focus View `Related` (`Liên quan`) right panel body with loading skeleton,
+/// empty state, related suggestions, and optional `"More from <artist>"` section.
+#[allow(clippy::too_many_arguments)]
+fn render_m3e_related_panel_body(
+    ui: &mut Ui,
+    palette: &M3ePalette,
+    lang: AppLanguage,
+    outer_radius: f32,
+    outer_pad: f32,
+    panel_alpha: f32,
+    active_track: Option<&Track>,
+    input: &mut ClassicFrameInput<'_>,
+    actions: &mut ViewsActions,
+    open_external_url: &mut Option<String>,
+) {
+    let panel_alpha = panel_alpha.clamp(0.0, 1.0);
+    let interactive = panel_alpha > 0.25;
+    let pal = tinted_panel_palette(palette, panel_alpha);
+    let inner_r = concentric_corner_radius(outer_radius, outer_pad);
+    let inner_radius_px = concentric_radius(outer_radius, outer_pad);
+
+    let related_tracks = dedup_focus_related(input.np_related_tracks, &input.state.queue);
+    let artist_tracks = input.np_artist_tracks;
+    let active_id = active_track.map(|t| t.id);
+
+    if input.np_related_loading && related_tracks.is_empty() && artist_tracks.is_empty() {
+        let w = (ui.available_width() - QUEUE_SCROLLBAR_GUTTER_PX).max(100.0);
+        ui.spacing_mut().item_spacing.y = QUEUE_ROW_GAP;
+        for _ in 0..5 {
+            let (row_rect, _) = ui.allocate_exact_size(vec2(w, QUEUE_ROW_H), Sense::empty());
+            let thumb_r = Rect::from_center_size(
+                pos2(row_rect.left() + 26.0, row_rect.center().y),
+                vec2(40.0, 40.0),
+            );
+            super::controls::m3e_skeleton_rect(
+                ui,
+                thumb_r,
+                concentric_corner_radius(inner_radius_px, 6.0),
+                true,
+                &pal,
+            );
+            let tl = thumb_r.right() + 12.0;
+            let tw = (row_rect.width() - 96.0).max(48.0);
+            super::controls::m3e_skeleton_rect(
+                ui,
+                Rect::from_min_size(pos2(tl, row_rect.center().y - 12.0), vec2(tw * 0.62, 12.0)),
+                CornerRadius::same(6),
+                true,
+                &pal,
+            );
+            super::controls::m3e_skeleton_rect(
+                ui,
+                Rect::from_min_size(pos2(tl, row_rect.center().y + 4.0), vec2(tw * 0.38, 10.0)),
+                CornerRadius::same(5),
+                true,
+                &pal,
+            );
+        }
+        return;
+    }
+
+    if related_tracks.is_empty() && artist_tracks.is_empty() {
+        Frame::new()
+            .fill(unorm_tint(palette.surface_container, 0.65 * panel_alpha))
+            .corner_radius(inner_r)
+            .stroke(Stroke::NONE)
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(if active_track.is_some() {
+                        i18n::tr(
+                            lang,
+                            "Chưa tìm thấy bài hát liên quan.",
+                            "No related tracks found.",
+                        )
+                    } else {
+                        i18n::tr(
+                            lang,
+                            "Phát một bài hát để xem gợi ý liên quan.",
+                            "Play a track to see related suggestions.",
+                        )
+                    })
+                    .font(font_body(ui.ctx(), 13.0))
+                    .color(pal.on_surface_variant),
+                );
+            });
+        return;
+    }
+
+    let avail_rect = ui.available_rect_before_wrap();
+    let bottom_corner_inset =
+        (outer_radius - outer_pad).max(0.0).min((avail_rect.height() - 40.0).max(0.0));
+    let scroll_h = (avail_rect.height() - bottom_corner_inset).max(40.0);
+    let scroll_w = avail_rect.width().max(60.0);
+    let scroll_bounds = Rect::from_min_size(avail_rect.min, vec2(scroll_w, scroll_h));
+
+    ui.allocate_ui_with_layout(
+        scroll_bounds.size(),
+        Layout::top_down(Align::LEFT),
+        |ui| {
+            ui.set_clip_rect(scroll_bounds.intersect(ui.clip_rect()));
+            let scroll_out = m3e_vertical_scroll(ui, "m3e_focus_related_scroll", false, |ui| {
+                ui.spacing_mut().item_spacing.y = QUEUE_ROW_GAP;
+                let row_w = (ui.available_width() - QUEUE_SCROLLBAR_GUTTER_PX).max(60.0);
+                let mut render_rows = |ui: &mut Ui, list_salt: &str, tracks: &[Track]| {
+                    let list_id = Id::new(list_salt);
+                    for (idx, track) in tracks.iter().enumerate() {
+                        let is_active = active_id == Some(track.id);
+                        ui.scope(|ui| {
+                            let (row_rect, _) =
+                                ui.allocate_exact_size(vec2(row_w, QUEUE_ROW_H), Sense::hover());
+                            let row_resp = ui.interact(
+                                row_rect,
+                                ui.id().with((list_id, "row", idx)),
+                                if interactive { Sense::click() } else { Sense::hover() },
+                            );
+                            let row_resp = if interactive {
+                                row_resp.on_hover_cursor(CursorIcon::PointingHand)
+                            } else {
+                                row_resp
+                            };
+                            let row_hovered = interactive && row_resp.hovered();
+                            let row_alpha = crate::ui::classic::queue::queue_row_dissolve_alpha(
+                                row_rect.top(),
+                                QUEUE_ROW_H,
+                                scroll_bounds.bottom(),
+                            ) * panel_alpha;
+                            let artist_clicked = paint_m3e_queue_row(
+                                ui,
+                                list_id,
+                                idx,
+                                row_rect,
+                                inner_radius_px,
+                                row_alpha,
+                                track,
+                                is_active,
+                                input.state.is_playing,
+                                row_hovered,
+                                None,
+                                None,
+                                input.artwork,
+                                palette,
+                            );
+                            let menu_active = if interactive {
+                                render_m3e_track_context_menu(
+                                    ui.ctx(),
+                                    ui.id().with((list_id, "menu", idx, track.id)),
+                                    &row_resp,
+                                    None,
+                                    track,
+                                    palette,
+                                    lang,
+                                    input.liked_ids,
+                                    input.downloads,
+                                    actions,
+                                    open_external_url,
+                                )
+                            } else {
+                                false
+                            };
+                            if interactive && artist_clicked {
+                                actions.open_artist_by_name =
+                                    Some((track.artist.clone(), track.permalink_url.clone()));
+                            } else if interactive && row_resp.clicked() && !menu_active {
+                                if is_active {
+                                    actions.toggle_pause = true;
+                                } else {
+                                    actions.set_queue_and_play = Some((tracks.to_vec(), idx));
+                                }
+                            }
+                        });
+                    }
+                };
+
+                if !related_tracks.is_empty() {
+                    render_rows(ui, "m3e_focus_related_list", &related_tracks);
+                }
+                if !artist_tracks.is_empty() {
+                    if let Some(active) = active_track {
+                        if !related_tracks.is_empty() {
+                            ui.add_space(10.0);
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {}",
+                                i18n::tr(lang, "Thêm từ", "More from"),
+                                active.artist
+                            ))
+                            .font(font_semibold(ui.ctx(), 13.5))
+                            .color(pal.on_surface_variant),
+                        );
+                        ui.add_space(4.0);
+                        render_rows(ui, "m3e_focus_artist_related_list", artist_tracks);
+                    }
+                }
+                ui.add_space(16.0);
+            });
+
+            let fade_w = (scroll_bounds.width() - QUEUE_SCROLLBAR_GUTTER_PX).max(40.0);
+            let fade_bounds = Rect::from_min_size(scroll_bounds.min, vec2(fade_w, scroll_bounds.height()));
+            let fade_painter = ui.painter().with_clip_rect(fade_bounds.intersect(ui.clip_rect()));
+            if scroll_out.state.offset.y > 1.0 {
+                let top_h = 18.0_f32.min(fade_bounds.height());
+                let top_fade = Rect::from_min_size(fade_bounds.min, vec2(fade_bounds.width(), top_h));
+                paint_vertical_edge_fade(
+                    &fade_painter,
+                    top_fade,
+                    unorm_tint(palette.surface_container_low, panel_alpha),
+                    true,
+                );
+            }
+            if scroll_out.state.offset.y + scroll_bounds.height() < scroll_out.content_size.y - 1.0
+            {
+                let bot_h = 22.0_f32.min(fade_bounds.height());
+                let bot_fade = Rect::from_min_size(
+                    pos2(fade_bounds.left(), fade_bounds.bottom() - bot_h),
+                    vec2(fade_bounds.width(), bot_h),
+                );
+                paint_vertical_edge_fade(
+                    &fade_painter,
+                    bot_fade,
+                    unorm_tint(palette.surface_container_low, panel_alpha),
+                    false,
+                );
+            }
+        },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -606,7 +934,7 @@ fn render_focus_top_bar_strip(
     lang: AppLanguage,
     focus_t: f32,
     settings_open: bool,
-    track: Option<&Track>,
+    focus_state: &mut FocusViewState,
     input: &mut ClassicFrameInput<'_>,
     out: &mut ClassicFrameOutput,
     focus_out: &mut FocusViewOutput,
@@ -673,8 +1001,30 @@ fn render_focus_top_bar_strip(
         },
     );
 
-    // Top-right action island: `[⋯?] [Studio] | [Min] [Max] [Close]`.
-    let right_island_w = if track.is_some() { 208.0 } else { 166.0 };
+    // Top-right action island: `[Up Next | Related] [Studio] | [Min] [Max] [Close]`.
+    let tab_font = font_medium(ui.ctx(), 12.5);
+    let up_label = i18n::tr(lang, "Tiếp theo", "Up Next");
+    let rel_label = i18n::tr(lang, "Liên quan", "Related");
+    let up_galley = ui
+        .painter()
+        .layout_no_wrap(up_label.to_owned(), tab_font.clone(), Color32::PLACEHOLDER);
+    let rel_galley = ui
+        .painter()
+        .layout_no_wrap(rel_label.to_owned(), tab_font, Color32::PLACEHOLDER);
+    let chip_h = 30.0_f32;
+    let chip_pad_x = 11.0_f32;
+    let up_w = (up_galley.size().x.ceil() + chip_pad_x * 2.0).max(66.0);
+    let rel_w = (rel_galley.size().x.ceil() + chip_pad_x * 2.0).max(66.0);
+    let switcher_gap = 4.0_f32;
+    let switcher_pad = 3.0_f32;
+    let switcher_w = up_w + switcher_gap + rel_w + switcher_pad * 2.0;
+    let base_right_w = 166.0_f32;
+    let show_switcher = top_bar_rect.width() >= (side_pad * 2.0 + 38.0 + 14.0 + base_right_w + switcher_w + 6.0);
+    let right_island_w = if show_switcher {
+        base_right_w + switcher_w + 6.0
+    } else {
+        base_right_w
+    };
     let right_rect = Rect::from_min_size(
         pos2(
             (top_bar_rect.right() - side_pad - right_island_w).max(collapse_rect.right() + 10.0),
@@ -700,66 +1050,84 @@ fn render_focus_top_bar_strip(
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
 
-                            if let Some(active_track) = track {
-                                let (more_r, more_resp) = ui.allocate_exact_size(
-                                    vec2(36.0, 36.0),
-                                    if ctrl_alpha > 0.05 {
-                                        Sense::click()
-                                    } else {
-                                        Sense::hover()
-                                    },
+                            if show_switcher {
+                                let (sw_rect, _) = ui.allocate_exact_size(
+                                    vec2(switcher_w, 36.0),
+                                    Sense::hover(),
                                 );
-                                let more_resp = if ctrl_alpha > 0.05 {
-                                    more_resp
-                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                        .on_hover_text(i18n::tr(
-                                            lang,
-                                            "Tùy chọn bài hát",
-                                            "Track actions",
-                                        ))
-                                } else {
-                                    more_resp
-                                };
                                 if ctrl_alpha > 0.01 {
-                                    let more_state = m3e_state_layer_alpha(&more_resp);
-                                    if more_state > 0.0 && ctrl_alpha > 0.05 {
-                                        ui.painter().circle_filled(
-                                            more_r.center(),
-                                            18.0,
-                                            unorm_tint(palette.on_surface, more_state * ctrl_alpha),
-                                        );
-                                    }
-                                    vector::paint_icon(
-                                        ui.painter(),
-                                        IconKey::MoreHoriz,
-                                        more_r.center(),
-                                        18.0,
-                                        unorm_tint(palette.on_surface_variant, ctrl_alpha),
+                                    ui.painter().rect_filled(
+                                        sw_rect,
+                                        CornerRadius::same(18),
+                                        unorm_tint(palette.surface_container_high, 0.85 * ctrl_alpha),
                                     );
                                 }
-                                let toggle_pos = if ctrl_alpha > 0.05 && more_resp.clicked() {
-                                    Some(pos2(
-                                        (more_r.right() - 216.0).max(8.0),
-                                        more_r.bottom() + 6.0,
-                                    ))
-                                } else {
-                                    None
-                                };
-                                let _ = render_m3e_track_context_menu(
-                                    ui.ctx(),
-                                    ui.id().with(("m3e_focus_top_track_menu", active_track.id)),
-                                    &more_resp,
-                                    toggle_pos,
-                                    active_track,
-                                    palette,
-                                    lang,
-                                    input.liked_ids,
-                                    input.downloads,
-                                    &mut out.view_actions,
-                                    &mut out.player_actions.open_external_url,
+                                let chip_top = sw_rect.center().y - chip_h * 0.5;
+                                let up_rect = Rect::from_min_size(
+                                    pos2(sw_rect.left() + switcher_pad, chip_top),
+                                    vec2(up_w, chip_h),
                                 );
-                                if out.view_actions.open_artist_by_name.is_some() {
-                                    focus_out.close_requested = true;
+                                let rel_rect = Rect::from_min_size(
+                                    pos2(up_rect.right() + switcher_gap, chip_top),
+                                    vec2(rel_w, chip_h),
+                                );
+                                let chips = [
+                                    (FocusPanelTab::UpNext, up_rect, up_galley, "up_next"),
+                                    (FocusPanelTab::Related, rel_rect, rel_galley, "related"),
+                                ];
+                                for (target, chip_rect, galley, salt) in chips {
+                                    let selected =
+                                        focus_state.up_next_open && focus_state.panel_tab == target;
+                                    let resp = ui.interact(
+                                        chip_rect,
+                                        ui.id().with(("m3e_focus_mode_chip", salt)),
+                                        if ctrl_alpha > 0.05 {
+                                            Sense::click()
+                                        } else {
+                                            Sense::hover()
+                                        },
+                                    );
+                                    let resp = if ctrl_alpha > 0.05 {
+                                        resp.on_hover_cursor(CursorIcon::PointingHand)
+                                    } else {
+                                        resp
+                                    };
+                                    if ctrl_alpha > 0.01 {
+                                        let bg = if selected {
+                                            unorm_tint(palette.secondary_container, ctrl_alpha)
+                                        } else if resp.hovered() && ctrl_alpha > 0.05 {
+                                            unorm_tint(palette.on_surface, 0.08 * ctrl_alpha)
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        if bg != Color32::TRANSPARENT {
+                                            ui.painter().rect_filled(
+                                                chip_rect,
+                                                CornerRadius::same(15),
+                                                bg,
+                                            );
+                                        }
+                                        let fg = unorm_tint(
+                                            if selected {
+                                                palette.on_secondary_container
+                                            } else if resp.hovered() && ctrl_alpha > 0.05 {
+                                                palette.on_surface
+                                            } else {
+                                                palette.on_surface_variant
+                                            },
+                                            ctrl_alpha,
+                                        );
+                                        let g_pos = pos2(
+                                            chip_rect.center().x - galley.size().x * 0.5,
+                                            chip_rect.center().y - galley.size().y * 0.5,
+                                        );
+                                        ui.painter().galley(g_pos, galley, fg);
+                                    }
+                                    if ctrl_alpha > 0.05 && resp.clicked() {
+                                        focus_state.panel_tab = target;
+                                        focus_state.up_next_open = true;
+                                        focus_out.needs_repaint = true;
+                                    }
                                 }
                             }
 
@@ -953,7 +1321,7 @@ pub(super) fn render_focus_sheet_overlay(
                         lang,
                         t,
                         settings_open,
-                        track.as_ref(),
+                        focus_state,
                         input,
                         out,
                         &mut focus_out,
@@ -1034,14 +1402,13 @@ fn render_focus_stage(
             let p = focus_state.up_next_spring.value.clamp(0.0, 1.0);
 
             let open_left_w = ((w - gap) * 0.47).floor().max(180.0);
+            let open_right_w = (w - open_left_w - gap).max(180.0);
             let left_w = w + (open_left_w - w) * p;
             let left_rect = Rect::from_min_size(stage.min, vec2(left_w, h));
-            let panel_vis =
-                crate::ui::classic::now_playing::np_panel_visibility(p, focus_state.up_next_open);
-            let right_rect = (panel_vis > 0.01).then(|| {
+            let panel_alpha = focus_panel_alpha(p, focus_state.up_next_open) * vis_t;
+            let right_rect = (p > 0.005 && panel_alpha > 0.005).then(|| {
                 let right_left = stage.left() + left_w + gap;
-                let right_w = (stage.right() - right_left).max(180.0);
-                Rect::from_min_size(pos2(right_left, stage.top()), vec2(right_w, h))
+                Rect::from_min_size(pos2(right_left, stage.top()), vec2(open_right_w, h))
             });
 
             // Left stage: large centered artwork + title + artist.
@@ -1051,16 +1418,26 @@ fn render_focus_stage(
                     .max_rect(left_rect),
                 |ui| {
                     ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
-                    let stage_layout =
+                    let open_layout =
                         crate::ui::classic::now_playing::compute_now_playing_stage_layout(
-                            left_w,
+                            open_left_w,
                             h,
                             &classic.theme.classic,
                             false,
                         );
-                    let art_dim = stage_layout.art_dim;
-                    let top_pad = stage_layout.top_pad;
-                    let gap_after_art = stage_layout.gap_after_art;
+                    let closed_layout =
+                        crate::ui::classic::now_playing::compute_now_playing_stage_layout(
+                            w,
+                            h,
+                            &classic.theme.classic,
+                            false,
+                        );
+                    let art_dim =
+                        closed_layout.art_dim + (open_layout.art_dim - closed_layout.art_dim) * p;
+                    let top_pad =
+                        closed_layout.top_pad + (open_layout.top_pad - closed_layout.top_pad) * p;
+                    let gap_after_art = closed_layout.gap_after_art
+                        + (open_layout.gap_after_art - closed_layout.gap_after_art) * p;
                     ui.vertical_centered(|ui| {
                         ui.add_space(top_pad);
                         let (art_base, art_resp) = ui.allocate_exact_size(
@@ -1207,9 +1584,10 @@ fn render_focus_stage(
                 },
             );
 
-            // Right stage: tonal Up Next card with Autoplay similar + scrollable queue.
+            // Right stage: tonal Up Next / Related card smoothly faded by `panel_alpha`.
             if let Some(right_rect) = right_rect {
                 let outer_r_px = f32::from(card_r.nw);
+                let panel_interactive = interactive && panel_alpha > 0.25;
                 ui.scope_builder(
                     UiBuilder::new()
                         .id_salt("m3e_focus_stage_right")
@@ -1217,7 +1595,7 @@ fn render_focus_stage(
                     |ui| {
                         ui.set_clip_rect(right_rect.intersect(stage).intersect(ui.clip_rect()));
                         Frame::new()
-                            .fill(palette.surface_container_low)
+                            .fill(unorm_tint(palette.surface_container_low, panel_alpha))
                             .corner_radius(card_r)
                             .stroke(Stroke::NONE)
                             .inner_margin(Margin::same(14))
@@ -1226,57 +1604,116 @@ fn render_focus_stage(
                                 let card_inner_h = (right_rect.height() - 28.0).max(120.0);
                                 ui.set_min_size(vec2(card_inner_w, card_inner_h));
                                 ui.set_max_size(vec2(card_inner_w, card_inner_h));
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} ({})",
-                                            i18n::m3e_text(lang, M3eTextKey::WidgetUpNext),
-                                            input.state.queue.len()
-                                        ))
-                                        .font(font_semibold(ui.ctx(), 15.5))
-                                        .color(unorm_tint(palette.on_surface, vis_t)),
-                                    );
-                                    if !input.state.queue.is_empty() {
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if m3e_pill_action_button(
-                                                    ui,
-                                                    i18n::m3e_text(lang, M3eTextKey::ClearQueue),
-                                                    false,
-                                                    palette.secondary_container,
-                                                    palette.on_secondary_container,
-                                                    palette.surface_container_high,
-                                                    palette.on_surface_variant,
-                                                    26.0,
-                                                )
-                                                .clicked()
-                                                {
-                                                    out.view_actions.clear_queue = true;
-                                                }
-                                            },
+                                match focus_state.panel_tab {
+                                    FocusPanelTab::UpNext => {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} ({})",
+                                                    i18n::m3e_text(lang, M3eTextKey::WidgetUpNext),
+                                                    input.state.queue.len()
+                                                ))
+                                                .font(font_semibold(ui.ctx(), 15.5))
+                                                .color(unorm_tint(palette.on_surface, panel_alpha)),
+                                            );
+                                            if !input.state.queue.is_empty() {
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if m3e_pill_action_button(
+                                                            ui,
+                                                            i18n::m3e_text(
+                                                                lang,
+                                                                M3eTextKey::ClearQueue,
+                                                            ),
+                                                            false,
+                                                            unorm_tint(
+                                                                palette.secondary_container,
+                                                                panel_alpha,
+                                                            ),
+                                                            unorm_tint(
+                                                                palette.on_secondary_container,
+                                                                panel_alpha,
+                                                            ),
+                                                            unorm_tint(
+                                                                palette.surface_container_high,
+                                                                panel_alpha,
+                                                            ),
+                                                            unorm_tint(
+                                                                palette.on_surface_variant,
+                                                                panel_alpha,
+                                                            ),
+                                                            26.0,
+                                                        )
+                                                        .clicked()
+                                                            && panel_interactive
+                                                        {
+                                                            out.view_actions.clear_queue = true;
+                                                        }
+                                                    },
+                                                );
+                                            }
+                                        });
+                                        ui.add_space(6.0);
+                                        focus_out.needs_repaint |= render_m3e_queue_panel_body(
+                                            ui,
+                                            Id::new("m3e_focus_up_next_list"),
+                                            "m3e_focus_up_next_scroll",
+                                            right_rect,
+                                            palette,
+                                            lang,
+                                            is_dark,
+                                            motion,
+                                            outer_r_px,
+                                            14.0,
+                                            panel_alpha,
+                                            classic,
+                                            input,
+                                            &mut focus_state.auto_vibe_switch,
+                                            &mut out.view_actions,
+                                            &mut focus_out.drag_remove_queue,
+                                            &mut out.player_actions.open_external_url,
                                         );
                                     }
-                                });
-                                ui.add_space(6.0);
-                                focus_out.needs_repaint |= render_m3e_queue_panel_body(
-                                    ui,
-                                    Id::new("m3e_focus_up_next_list"),
-                                    "m3e_focus_up_next_scroll",
-                                    right_rect,
-                                    palette,
-                                    lang,
-                                    is_dark,
-                                    motion,
-                                    outer_r_px,
-                                    14.0,
-                                    classic,
-                                    input,
-                                    &mut focus_state.auto_vibe_switch,
-                                    &mut out.view_actions,
-                                    &mut focus_out.drag_remove_queue,
-                                    &mut out.player_actions.open_external_url,
-                                );
+                                    FocusPanelTab::Related => {
+                                        let rel_count = dedup_focus_related(
+                                            input.np_related_tracks,
+                                            &input.state.queue,
+                                        )
+                                        .len();
+                                        let header_title = if rel_count > 0 {
+                                            format!(
+                                                "{} ({rel_count})",
+                                                i18n::tr(lang, "Liên quan", "Related")
+                                            )
+                                        } else {
+                                            i18n::tr(lang, "Liên quan", "Related").to_owned()
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(header_title)
+                                                    .font(font_semibold(ui.ctx(), 15.5))
+                                                    .color(unorm_tint(
+                                                        palette.on_surface,
+                                                        panel_alpha,
+                                                    )),
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                        render_m3e_related_panel_body(
+                                            ui,
+                                            palette,
+                                            lang,
+                                            outer_r_px,
+                                            14.0,
+                                            panel_alpha,
+                                            track,
+                                            input,
+                                            &mut out.view_actions,
+                                            &mut out.player_actions.open_external_url,
+                                        );
+                                    }
+                                }
                                 if out.view_actions.open_artist_by_name.is_some() {
                                     focus_out.close_requested = true;
                                 }
@@ -1303,5 +1740,16 @@ mod tests {
         assert!(!state.up_next_open);
         assert!((state.up_next_spring.value - 0.0).abs() < 1e-6);
         assert!(!state.up_next_spring.step(1.0 / 60.0));
+        assert_eq!(state.panel_tab, FocusPanelTab::UpNext);
+    }
+
+    #[test]
+    fn focus_panel_alpha_decays_smoothly_to_zero_without_mid_spring_snap() {
+        assert!((focus_panel_alpha(1.0, false) - 1.0).abs() < 1e-5);
+        let mid = focus_panel_alpha(0.5, false);
+        assert!(mid > 0.35 && mid < 0.7, "expected smooth mid-close alpha, got {mid}");
+        let near_end = focus_panel_alpha(0.15, false);
+        assert!(near_end > 0.01 && near_end < mid, "expected gradual tail decay, got {near_end}");
+        assert!(focus_panel_alpha(0.01, false) <= 1e-5);
     }
 }
