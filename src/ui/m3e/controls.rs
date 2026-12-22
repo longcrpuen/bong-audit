@@ -190,7 +190,7 @@ pub fn m3e_morph_play_button(
             painter.rect_filled(draw_rect, rounding, unorm_tint(palette.on_primary, state_alpha));
         }
 
-        let icon_dim = draw_rect.height().min(draw_rect.width()) * 0.38;
+        let icon_dim = (draw_rect.height().min(draw_rect.width()) * 0.455).clamp(14.0, 28.0);
         paint_play_pause_glyph(painter, draw_rect.center(), icon_dim, is_playing, palette.on_primary);
     }
 
@@ -421,9 +421,34 @@ pub fn m3e_expressive_seekbar(
     motion: M3eMotionPreset,
     state: &mut SeekbarSpringState,
 ) -> SeekbarOutput {
+    m3e_expressive_seekbar_with_height(
+        ui,
+        progress,
+        duration_secs,
+        is_playing,
+        palette,
+        motion,
+        SEEKBAR_HIT_HEIGHT,
+        state,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn m3e_expressive_seekbar_with_height(
+    ui: &mut Ui,
+    progress: f32,
+    duration_secs: f32,
+    is_playing: bool,
+    palette: &M3ePalette,
+    motion: M3eMotionPreset,
+    hit_height: f32,
+    state: &mut SeekbarSpringState,
+) -> SeekbarOutput {
+    let hit_h = hit_height.clamp(18.0, 40.0);
+    let handle_h = SEEKBAR_HANDLE_HEIGHT.min((hit_h - 2.0).max(16.0));
     let width = ui.available_width().max(48.0);
     let (rect, mut response) =
-        ui.allocate_exact_size(vec2(width, SEEKBAR_HIT_HEIGHT), Sense::click_and_drag());
+        ui.allocate_exact_size(vec2(width, hit_h), Sense::click_and_drag());
     response = response.on_hover_cursor(CursorIcon::PointingHand);
 
     let track_left = rect.left() + SEEKBAR_HANDLE_REST_W;
@@ -532,7 +557,7 @@ pub fn m3e_expressive_seekbar(
 
         let handle_rect = Rect::from_center_size(
             pos2(handle_x, center_y),
-            vec2(handle_w, SEEKBAR_HANDLE_HEIGHT),
+            vec2(handle_w, handle_h),
         );
         painter.rect_filled(handle_rect, corner_u8(handle_w * 0.5), palette.primary);
 
@@ -568,9 +593,9 @@ pub fn m3e_expressive_seekbar(
             );
             let lift = 2.0 * (1.0 - bubble_alpha);
             let pill_y = if state.bubble_below {
-                center_y + SEEKBAR_HANDLE_HEIGHT * 0.5 + pill_size.y * 0.5 + 4.0 - lift
+                center_y + handle_h * 0.5 + pill_size.y * 0.5 + 4.0 - lift
             } else {
-                center_y - SEEKBAR_HANDLE_HEIGHT * 0.5 - pill_size.y * 0.5 - 6.0 + lift
+                center_y - handle_h * 0.5 - pill_size.y * 0.5 - 6.0 + lift
             };
             let pill_center = pos2(clamped_cx, pill_y);
             let pill_rect = Rect::from_center_size(pill_center, pill_size);
@@ -1119,8 +1144,21 @@ fn paint_button_group_item(
         painter.rect_filled(draw_rect, rounding, unorm_tint(fg, state_alpha));
     }
 
-    let text_galley = painter.layout_no_wrap(label.to_string(), font.clone(), fg);
-    let clipped = painter.with_clip_rect(draw_rect);
+    let pad_x = 8.0_f32.min(draw_rect.width() * 0.14);
+    let max_text_w = (draw_rect.width() - pad_x * 2.0).max(8.0);
+    let mut job = egui::text::LayoutJob::simple(label.to_string(), font.clone(), fg, max_text_w);
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_text_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let text_galley = painter.layout_job(job);
+    let clipped = painter.with_clip_rect(
+        draw_rect
+            .shrink2(vec2(pad_x * 0.5, 0.0))
+            .intersect(painter.clip_rect()),
+    );
     clipped.galley(
         draw_rect.center() - text_galley.size() * 0.5,
         text_galley,
@@ -1315,7 +1353,7 @@ pub fn m3e_connected_button_group<T: Copy + PartialEq>(
 
     let h = height.clamp(24.0, 72.0);
     let total_gap = CONNECTED_BUTTON_GROUP_GAP * (n.saturating_sub(1) as f32);
-    let min_w = (n as f32 * 40.0 + total_gap).max(40.0);
+    let min_w = (n as f32 * 24.0 + total_gap).max(24.0);
     let total_w = ui.available_width().max(min_w);
     let (outer_rect, outer_resp) = ui.allocate_exact_size(vec2(total_w, h), Sense::hover());
 
@@ -2044,7 +2082,7 @@ pub fn m3e_seekbar_with_timestamps(
         })
         .unwrap_or(pos_ms);
 
-    let mono = font_mono_bold(ui.ctx(), 11.0);
+    let mono = font_mono_bold(ui.ctx(), 11.5);
     let shown_g = ui.painter().layout_no_wrap(
         format_duration_ms(shown_ms),
         mono.clone(),
@@ -2055,12 +2093,13 @@ pub fn m3e_seekbar_with_timestamps(
         mono,
         palette.on_surface_variant,
     );
-    let time_w = shown_g.size().x.max(dur_g.size().x).ceil().max(42.0) + 6.0;
+    let time_w = shown_g.size().x.max(dur_g.size().x).ceil().max(42.0) + 4.0;
+    const ROW_H: f32 = 22.0;
 
     let mut needs_repaint = false;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let (left_r, _) = ui.allocate_exact_size(vec2(time_w, 30.0), Sense::hover());
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let (left_r, _) = ui.allocate_exact_size(vec2(time_w, ROW_H), Sense::hover());
         ui.painter().galley(
             pos2(
                 left_r.right() - shown_g.size().x,
@@ -2070,19 +2109,20 @@ pub fn m3e_seekbar_with_timestamps(
             palette.on_surface_variant,
         );
 
-        let slider_w = (ui.available_width() - time_w - 8.0).max(56.0);
+        let slider_w = (ui.available_width() - time_w - 10.0).max(56.0);
         ui.allocate_ui_with_layout(
-            vec2(slider_w, 30.0),
+            vec2(slider_w, ROW_H),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.set_width(slider_w);
-                let s_out = m3e_expressive_seekbar(
+                let s_out = m3e_expressive_seekbar_with_height(
                     ui,
                     progress,
                     dur_secs,
                     is_playing,
                     palette,
                     motion,
+                    ROW_H,
                     seekbar,
                 );
                 needs_repaint |= s_out.needs_repaint;
@@ -2100,7 +2140,7 @@ pub fn m3e_seekbar_with_timestamps(
             },
         );
 
-        let (right_r, _) = ui.allocate_exact_size(vec2(time_w, 30.0), Sense::hover());
+        let (right_r, _) = ui.allocate_exact_size(vec2(time_w, ROW_H), Sense::hover());
         ui.painter().galley(
             pos2(right_r.left(), right_r.center().y - dur_g.size().y * 0.5),
             dur_g,
@@ -3398,5 +3438,64 @@ mod tests {
             },
         );
         assert_eq!(picked_click, Some(1_u8));
+    }
+
+    #[test]
+    fn connected_button_group_clips_and_truncates_narrow_labels_inside_bounds() {
+        let ctx = egui::Context::default();
+        let palette = test_palette();
+        let mut state = DynamicButtonGroupState::default();
+        let tight = Rect::from_min_size(Pos2::ZERO, vec2(146.0, 80.0));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(tight),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.set_max_width(130.0);
+                        let _ = m3e_connected_button_group(
+                            ui,
+                            "conn_tight",
+                            &[(0_u8, "Up Next (999)"), (1_u8, "Liked (999)")],
+                            0_u8,
+                            36.0,
+                            &palette,
+                            M3eMotionPreset::Expressive,
+                            &mut state,
+                        );
+                    });
+            },
+        );
+
+        let mut seg_rects = Vec::new();
+        let mut text_rects = Vec::new();
+        fn collect(shape: &Shape, segs: &mut Vec<Rect>, texts: &mut Vec<Rect>) {
+            match shape {
+                Shape::Rect(r) if (r.rect.height() - 36.0).abs() < 0.5 => segs.push(r.rect),
+                Shape::Text(t) => texts.push(Rect::from_min_size(t.pos, t.galley.size())),
+                Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, segs, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            collect(&cs.shape, &mut seg_rects, &mut text_rects);
+        }
+        seg_rects.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        text_rects.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        assert_eq!(seg_rects.len(), 2);
+        assert_eq!(text_rects.len(), 2);
+        for (seg, txt) in seg_rects.iter().zip(text_rects.iter()) {
+            assert!(
+                txt.left() >= seg.left() - 0.5 && txt.right() <= seg.right() + 0.5,
+                "connected button group text {txt:?} overflowed segment {seg:?}"
+            );
+        }
     }
 }

@@ -1247,6 +1247,72 @@ pub fn paint_morphed_artwork(
     painter.add(Shape::mesh(mesh));
 }
 
+/// Paints a filled M3E shape inside `rect` with `1.25 px` anti-aliased feathering.
+pub fn paint_filled_shape(painter: &Painter, rect: Rect, kind: M3eShapeKind, fill: Color32) {
+    paint_morphed_artwork(painter, rect, kind.polygon(), None, fill, Color32::WHITE);
+}
+
+/// Paints an M3E expressive time-of-day badge (`Cookie12` + vector sun for 06:00..=17:59,
+/// `SoftBurst` + crescent moon & star for evening/night) using strictly UNORM-safe opaque colors.
+pub fn paint_time_of_day_emblem(
+    painter: &Painter,
+    center: Pos2,
+    radius: f32,
+    hour: u8,
+    badge_fill: Color32,
+    icon_color: Color32,
+) {
+    let r = radius.max(8.0);
+    let badge_rect = Rect::from_center_size(center, Vec2::splat(r * 2.0));
+    let is_day = (6..=17).contains(&hour);
+    let kind = if is_day {
+        M3eShapeKind::Cookie12
+    } else {
+        M3eShapeKind::SoftBurst
+    };
+    paint_filled_shape(painter, badge_rect, kind, badge_fill);
+
+    if is_day {
+        painter.circle_filled(center, r * 0.24, icon_color);
+        let ray_stroke = Stroke::new((r * 0.09).clamp(1.4, 2.4), icon_color);
+        let inner = r * 0.36;
+        let outer = r * 0.54;
+        for i in 0..8 {
+            let ang = (i as f32) * (TAU / 8.0);
+            let (s, c) = ang.sin_cos();
+            painter.line_segment(
+                [
+                    pos2(center.x + c * inner, center.y + s * inner),
+                    pos2(center.x + c * outer, center.y + s * outer),
+                ],
+                ray_stroke,
+            );
+        }
+    } else {
+        let moon_c = pos2(center.x - r * 0.04, center.y + r * 0.02);
+        painter.circle_filled(moon_c, r * 0.36, icon_color);
+        painter.circle_filled(
+            pos2(moon_c.x + r * 0.18, moon_c.y - r * 0.14),
+            r * 0.31,
+            badge_fill,
+        );
+        let star_c = pos2(center.x + r * 0.34, center.y - r * 0.28);
+        let sr = (r * 0.15).max(2.0);
+        let si = sr * 0.36;
+        let star_pts = vec![
+            pos2(star_c.x, star_c.y - sr),
+            pos2(star_c.x + si, star_c.y - si),
+            pos2(star_c.x + sr, star_c.y),
+            pos2(star_c.x + si, star_c.y + si),
+            pos2(star_c.x, star_c.y + sr),
+            pos2(star_c.x - si, star_c.y + si),
+            pos2(star_c.x - sr, star_c.y),
+            pos2(star_c.x - si, star_c.y - si),
+        ];
+        painter.add(Shape::convex_polygon(star_pts, icon_color, Stroke::NONE));
+    }
+}
+
 /// Paints 3 purely static organic M3E background blobs (`Cookie9`, `Clover4`, `Flower`)
 /// using low-alpha `unorm_tint` tonal washes when custom wallpaper is off.
 ///

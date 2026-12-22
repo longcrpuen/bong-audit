@@ -41,7 +41,8 @@ use crate::ui::m3e::controls::{
 use crate::ui::m3e::motion::{FAST_EFFECTS, FAST_SPATIAL, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes::{
     HoverMorphTileState, M3eShapeKind, PLAYING_DISC_MORPH_SHAPES, ShapePolygon, morph_shapes,
-    paint_hover_morph_tile, paint_morphed_artwork, paint_shape_shadow, rotate_polygon,
+    paint_filled_shape, paint_hover_morph_tile, paint_morphed_artwork, paint_shape_shadow,
+    paint_time_of_day_emblem, rotate_polygon,
 };
 use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{
@@ -1087,7 +1088,7 @@ pub fn is_compact_player(row_span: u8, card_height: f32) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum QueueTab {
+pub(super) enum QueueTab {
     #[default]
     UpNext,
     Liked,
@@ -1164,6 +1165,22 @@ impl Default for BentoState {
 }
 
 impl BentoState {
+    pub(super) fn focus_up_next_card(&mut self) {
+        self.queue_tab = QueueTab::UpNext;
+        self.up_next_flash.snap(1.0);
+        self.up_next_flash.set_target(0.0);
+    }
+
+    #[cfg(test)]
+    pub(super) fn queue_tab(&self) -> QueueTab {
+        self.queue_tab
+    }
+
+    #[cfg(test)]
+    pub(super) fn up_next_flash_value(&self) -> f32 {
+        self.up_next_flash.value
+    }
+
     /// Steps the upright (`0.0 deg`) event-driven morph album art state machine.
     /// Paused rests at `Squircle`; playing morphs to `PLAYING_DISC_MORPH_SHAPES[disc_cycle_index]`
     /// and settles cleanly (`needs_repaint == false` once spring completes); track changes
@@ -2009,6 +2026,62 @@ fn codec_chip_label(
     format!("{codec} · {mode}")
 }
 
+fn layout_clamped_title_galley(
+    painter: &egui::Painter,
+    title: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+    max_lines: usize,
+) -> std::sync::Arc<egui::Galley> {
+    let w = max_width.max(24.0);
+    let cap_lines = max_lines.max(1);
+    let full = painter.layout(title.to_string(), font.clone(), color, w);
+    if full.rows.len() <= cap_lines {
+        return full;
+    }
+
+    let char_offsets: Vec<usize> = title.char_indices().map(|(i, _)| i).collect();
+    if char_offsets.is_empty() {
+        return full;
+    }
+    let approx_chars: usize = full
+        .rows
+        .iter()
+        .take(cap_lines)
+        .map(|r| r.glyphs.len())
+        .sum::<usize>()
+        .min(char_offsets.len());
+
+    let mut lo = 0usize;
+    let mut hi = approx_chars;
+    let mut best = painter.layout("...".to_string(), font.clone(), color, w);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let end_byte = if mid >= char_offsets.len() {
+            title.len()
+        } else {
+            char_offsets[mid]
+        };
+        let prefix = title[..end_byte].trim_end();
+        let cand = if prefix.is_empty() {
+            "...".to_string()
+        } else {
+            format!("{prefix}...")
+        };
+        let g = painter.layout(cand, font.clone(), color, w);
+        if g.rows.len() <= cap_lines {
+            best = g;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_player_card(
     ui: &mut Ui,
@@ -2136,35 +2209,40 @@ fn render_player_card(
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 if let Some(t) = track {
                                     let artist_h = (artist_size + 5.0).ceil();
-                                    let title_h = (band_rect.height() - artist_h - 2.0).max(20.0);
+                                    let title_font = font_display(ui.ctx(), title_size);
+                                    let line_h = ui.painter().fonts(|f| f.row_height(&title_font));
+                                    let avail_title_h =
+                                        (band_rect.height() - artist_h - 2.0).max(line_h);
+                                    let max_lines = if single_line_title || avail_title_h < line_h * 1.75 {
+                                        1
+                                    } else {
+                                        2
+                                    };
+                                    let title_galley = layout_clamped_title_galley(
+                                        ui.painter(),
+                                        &t.title,
+                                        title_font,
+                                        palette.on_surface,
+                                        text_w,
+                                        max_lines,
+                                    );
+                                    let title_h = title_galley.size().y.min(avail_title_h);
+                                    let title_x = if centered {
+                                        text_rect.left() + ((text_w - title_galley.size().x) * 0.5).max(0.0)
+                                    } else {
+                                        text_rect.left()
+                                    };
                                     let title_rect = Rect::from_min_size(
                                         text_rect.min,
                                         vec2(text_w, title_h),
                                     );
-                                    ui.scope_builder(
-                                        UiBuilder::new()
-                                            .id_salt("m3e_v8_player_title")
-                                            .max_rect(title_rect)
-                                            .layout(if centered {
-                                                Layout::top_down(Align::Center)
-                                            } else {
-                                                Layout::top_down(Align::Min)
-                                            }),
-                                        |ui| {
-                                            ui.set_clip_rect(title_rect.intersect(ui.clip_rect()));
-                                            let lbl = egui::Label::new(
-                                                RichText::new(&t.title)
-                                                    .font(font_display(ui.ctx(), title_size))
-                                                    .color(palette.on_surface),
-                                            )
-                                            .selectable(false);
-                                            ui.add(if single_line_title {
-                                                lbl.truncate()
-                                            } else {
-                                                lbl.wrap()
-                                            });
-                                        },
-                                    );
+                                    ui.painter()
+                                        .with_clip_rect(title_rect.intersect(ui.clip_rect()))
+                                        .galley(
+                                            pos2(title_x, title_rect.top()),
+                                            title_galley,
+                                            palette.on_surface,
+                                        );
                                     ui.advance_cursor_after_rect(title_rect);
                                     let artist_resp = ui
                                         .add(
@@ -2342,16 +2420,26 @@ fn render_player_card(
                 }
             };
 
+            let up_next_visible = config
+                .bento_widgets
+                .iter()
+                .any(|w| w.id == WIDGET_UP_NEXT && w.visible);
             let render_queue_btn = |ui: &mut Ui,
                                     btn_dim: f32,
                                     bento: &mut BentoState,
                                     queue_open: bool,
+                                    up_next_visible: bool,
                                     lang: AppLanguage,
                                     out: &mut BentoRenderOutput,
                                     child_interacted: &mut bool| {
+                let selected = if up_next_visible {
+                    bento.queue_tab == QueueTab::UpNext && bento.up_next_flash.value > 0.05
+                } else {
+                    queue_open
+                };
                 let (q_resp, q_rep) = m3e_squircle_icon_button(
                     ui,
-                    queue_open,
+                    selected,
                     vec2(btn_dim, btn_dim),
                     palette,
                     config.motion_preset,
@@ -2362,11 +2450,23 @@ fn render_player_card(
                 );
                 out.needs_repaint |= q_rep;
                 if q_resp
-                    .on_hover_text(m3e_text(lang, M3eTextKey::QueueDrawer))
+                    .on_hover_text(m3e_text(
+                        lang,
+                        if up_next_visible {
+                            M3eTextKey::WidgetUpNext
+                        } else {
+                            M3eTextKey::QueueDrawer
+                        },
+                    ))
                     .clicked()
                 {
                     *child_interacted = true;
-                    out.player_actions.toggle_queue_drawer = true;
+                    if up_next_visible {
+                        bento.focus_up_next_card();
+                        out.needs_repaint = true;
+                    } else {
+                        out.player_actions.toggle_queue_drawer = true;
+                    }
                 }
             };
 
@@ -2596,6 +2696,7 @@ fn render_player_card(
                                 side_btn_dim,
                                 bento,
                                 input.queue_drawer_open,
+                                up_next_visible,
                                 input.lang,
                                 out,
                                 &mut child_interacted,
@@ -2724,6 +2825,7 @@ fn render_player_card(
                                 side_btn_dim,
                                 bento,
                                 input.queue_drawer_open,
+                                up_next_visible,
                                 input.lang,
                                 out,
                                 &mut child_interacted,
@@ -2814,6 +2916,7 @@ fn render_player_card(
                                 side_btn_dim,
                                 bento,
                                 input.queue_drawer_open,
+                                up_next_visible,
                                 input.lang,
                                 out,
                                 &mut child_interacted,
@@ -2890,6 +2993,53 @@ fn collect_recent_and_recommended(
         }
     }
     out
+}
+
+fn compute_recent_grid_layout(
+    avail_w: f32,
+    avail_h: f32,
+    base_gap: f32,
+    row_gap: f32,
+    caption_h: f32,
+    item_count: usize,
+) -> (usize, usize, f32, f32) {
+    let min_tile = 44.0_f32;
+    let max_tile = 196.0_f32;
+    let max_cols_for_w = (((avail_w + base_gap) / (min_tile + base_gap)).floor() as usize)
+        .clamp(2, 6);
+    let mut best_score = -1.0_f32;
+    let mut best = (2usize, 1usize, min_tile, base_gap);
+
+    for rows in 1..=3usize {
+        let row_budget =
+            (avail_h - row_gap * (rows.saturating_sub(1) as f32)) / rows as f32;
+        let h_cap = row_budget - caption_h;
+        if rows > 1 && h_cap < 52.0 {
+            continue;
+        }
+        let h_tile_cap = h_cap.clamp(min_tile, max_tile);
+        let ideal_cols = ((avail_w + base_gap) / (h_tile_cap + base_gap))
+            .floor()
+            .clamp(2.0, max_cols_for_w as f32) as usize;
+        for cols in [ideal_cols, (ideal_cols + 1).min(max_cols_for_w)] {
+            let w_tile = ((avail_w - base_gap * (cols.saturating_sub(1) as f32)) / cols as f32)
+                .clamp(min_tile, max_tile);
+            let tile_dim = w_tile.min(h_tile_cap).clamp(min_tile, max_tile);
+            let shown = item_count.min(cols * rows).clamp(1, QUICK_PICKS_LIMIT) as f32;
+            let fill_ratio = (tile_dim / h_tile_cap.max(1.0)).min(1.0);
+            let score = shown * tile_dim * tile_dim * (0.65 + 0.35 * fill_ratio);
+            if score > best_score {
+                best_score = score;
+                let tile_gap = if cols > 1 {
+                    ((avail_w - cols as f32 * tile_dim) / (cols - 1) as f32).max(base_gap)
+                } else {
+                    0.0
+                };
+                best = (cols, rows, tile_dim, tile_gap);
+            }
+        }
+    }
+    best
 }
 
 fn render_recent_recommended_card(
@@ -2988,28 +3138,25 @@ fn render_recent_recommended_card(
 
             let base_gap = if inner.width() < 340.0 { 8.0 } else { 12.0 };
             let avail_w = ui.available_width().max(64.0);
-            let cols = ((avail_w + base_gap) / 108.0).floor().clamp(2.0, 6.0) as usize;
-            let raw_tile_w =
-                ((avail_w - base_gap * (cols.saturating_sub(1) as f32)) / cols as f32)
-                    .clamp(48.0, 136.0);
             let caption_h = 18.0;
             let row_gap = 8.0;
             let avail_h = ui.available_height().max(48.0 + caption_h);
-            let max_rows = ((avail_h + row_gap) / (raw_tile_w + caption_h + row_gap))
-                .floor()
-                .clamp(1.0, 3.0) as usize;
-            let row_budget =
-                (avail_h - row_gap * (max_rows.saturating_sub(1) as f32)) / max_rows as f32;
-            let tile_dim = raw_tile_w
-                .min((row_budget - caption_h).max(44.0))
-                .clamp(44.0, 136.0);
-            // Justify tile grid across 100% of available width so edges align flush left/right.
-            let tile_gap = if cols > 1 {
-                ((avail_w - cols as f32 * tile_dim) / (cols - 1) as f32).max(base_gap)
-            } else {
-                0.0
-            };
+            let (cols, max_rows, tile_dim, tile_gap) = compute_recent_grid_layout(
+                avail_w,
+                avail_h,
+                base_gap,
+                row_gap,
+                caption_h,
+                picks.len(),
+            );
             let shown_count = picks.len().min(cols * max_rows).min(QUICK_PICKS_LIMIT);
+            let actual_rows = shown_count.div_ceil(cols).max(1);
+            let grid_h = actual_rows as f32 * (tile_dim + caption_h)
+                + actual_rows.saturating_sub(1) as f32 * row_gap;
+            let top_pad = ((avail_h - grid_h) * 0.5).max(0.0);
+            if top_pad > 2.0 {
+                ui.add_space(top_pad);
+            }
 
             for r in 0..max_rows {
                 let row_start = r * cols;
@@ -3135,16 +3282,35 @@ fn render_queue_card(
         |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
 
-            let up_next_label = format!(
-                "{} ({})",
-                m3e_text(input.lang, M3eTextKey::WidgetUpNext),
-                input.audio.queue.len()
-            );
-            let liked_label = format!(
-                "{} ({})",
-                m3e_text(input.lang, M3eTextKey::LikedTab),
-                input.liked_tracks.len()
-            );
+            let up_next_base = m3e_text(input.lang, M3eTextKey::WidgetUpNext);
+            let liked_base = m3e_text(input.lang, M3eTextKey::LikedTab);
+            let up_next_full = format!("{up_next_base} ({})", input.audio.queue.len());
+            let liked_full = format!("{liked_base} ({})", input.liked_tracks.len());
+            let seg_w = ((inner.width() - 2.0) * 0.5).max(32.0);
+            let seg_text_budget = (seg_w - 18.0).max(16.0);
+            let tab_font = font_medium(ui.ctx(), 12.5);
+            let fits_counts = ui
+                .painter()
+                .layout_no_wrap(up_next_full.clone(), tab_font.clone(), palette.on_surface)
+                .size()
+                .x
+                <= seg_text_budget
+                && ui
+                    .painter()
+                    .layout_no_wrap(liked_full.clone(), tab_font, palette.on_surface)
+                    .size()
+                    .x
+                    <= seg_text_budget;
+            let up_next_label = if fits_counts {
+                up_next_full
+            } else {
+                up_next_base.to_string()
+            };
+            let liked_label = if fits_counts {
+                liked_full
+            } else {
+                liked_base.to_string()
+            };
             let opts = [
                 (QueueTab::UpNext, up_next_label.as_str()),
                 (QueueTab::Liked, liked_label.as_str()),
@@ -3720,15 +3886,38 @@ fn render_stats_widget(
                 (
                     m3e_text(input.lang, M3eTextKey::StatToday),
                     format_stat_duration(stats.today_seconds, input.lang),
+                    (stats.today_seconds as f32 / 3600.0).clamp(0.15, 1.0),
+                    M3eShapeKind::Cookie9,
+                    palette.primary_container,
+                    palette.on_primary_container,
+                    palette.primary,
                 ),
                 (
                     m3e_text(input.lang, M3eTextKey::StatLast7Days),
                     format_stat_duration(stats.last_7d_seconds, input.lang),
+                    (stats.last_7d_seconds as f32 / 25_200.0).clamp(0.15, 1.0),
+                    M3eShapeKind::Clover4,
+                    palette.secondary_container,
+                    palette.on_secondary_container,
+                    palette.secondary,
                 ),
-                (m3e_text(input.lang, M3eTextKey::StatStreak), streak_val),
+                (
+                    m3e_text(input.lang, M3eTextKey::StatStreak),
+                    streak_val,
+                    (stats.active_streak_days as f32 / 14.0).clamp(0.15, 1.0),
+                    M3eShapeKind::Pill,
+                    palette.tertiary_container,
+                    palette.on_tertiary_container,
+                    palette.tertiary,
+                ),
                 (
                     m3e_text(input.lang, M3eTextKey::StatTotalTracks),
                     stats.total_tracks.to_string(),
+                    (stats.total_tracks as f32 / 100.0).clamp(0.15, 1.0),
+                    M3eShapeKind::Circle,
+                    palette.primary_container,
+                    palette.on_primary_container,
+                    palette.primary,
                 ),
             ];
 
@@ -3746,10 +3935,15 @@ fn render_stats_widget(
             let gap = 8.0_f32;
             let tile_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(40.0);
             let tile_h = ((avail_h - gap * (rows as f32 - 1.0)) / rows as f32).max(28.0);
-            let pad_y = (tile_h * 0.10).clamp(2.0, 6.0);
+            let pad_y = (tile_h * 0.09).clamp(2.0, 6.0);
             let inner_tile_h = (tile_h - pad_y * 2.0).max(20.0);
-            let label_size = (inner_tile_h * 0.28).clamp(8.5, 11.5);
-            let val_size = (inner_tile_h * 0.44).clamp(11.0, 18.5);
+            let show_indicator = tile_h >= 40.0;
+            let ind_reserve = if show_indicator { 7.0 } else { 0.0 };
+            let text_budget_h = (inner_tile_h - ind_reserve).max(18.0);
+            let show_badge = tile_w >= 88.0 && inner_tile_h >= 24.0;
+            let badge_dim = (text_budget_h * 0.62).clamp(16.0, 26.0);
+            let label_size = (text_budget_h * 0.28).clamp(8.0, 11.5);
+            let mut val_size = (text_budget_h * 0.46).clamp(10.5, 19.0);
 
             for r in 0..rows {
                 if r > 0 {
@@ -3758,7 +3952,9 @@ fn render_stats_widget(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for c in 0..cols {
-                        let (label, value) = &items[r * cols + c];
+                        let idx = r * cols + c;
+                        let (label, value, frac, shape_kind, badge_bg, badge_fg, ind_col) =
+                            &items[idx];
                         let (tile_rect, _) =
                             ui.allocate_exact_size(vec2(tile_w, tile_h), Sense::hover());
                         if ui.is_rect_visible(tile_rect) {
@@ -3769,22 +3965,35 @@ fn render_stats_widget(
                             );
                         }
                         let text_rect = tile_rect.shrink2(vec2(10.0, pad_y));
+                        let badge_reserve = if show_badge { badge_dim + 6.0 } else { 0.0 };
+                        let text_w = (text_rect.width() - badge_reserve).max(20.0);
                         let lbl_g = ui.painter().layout(
                             (*label).to_string(),
                             font_medium(ui.ctx(), label_size),
                             palette.on_surface_variant,
-                            text_rect.width().max(20.0),
+                            text_w,
                         );
-                        let val_g = ui.painter().layout(
+                        let mut val_g = ui.painter().layout(
                             value.clone(),
-                            font_mono_bold(ui.ctx(), val_size),
+                            font_display_round(ui.ctx(), val_size),
                             palette.primary,
-                            text_rect.width().max(20.0),
+                            text_w,
                         );
-                        let total_txt_h = lbl_g.size().y + 2.0 + val_g.size().y;
-                        let start_y = (text_rect.center().y - total_txt_h * 0.5)
-                            .max(text_rect.top());
-                        let clipped = ui.painter().with_clip_rect(tile_rect.intersect(ui.clip_rect()));
+                        if lbl_g.size().y + 1.0 + val_g.size().y > text_budget_h {
+                            val_size = (val_size * 0.84).max(10.0);
+                            val_g = ui.painter().layout(
+                                value.clone(),
+                                font_display_round(ui.ctx(), val_size),
+                                palette.primary,
+                                text_w,
+                            );
+                        }
+                        let total_txt_h = (lbl_g.size().y + 1.0 + val_g.size().y).min(text_budget_h);
+                        let content_top = text_rect.top();
+                        let content_center_y = content_top + text_budget_h * 0.5;
+                        let start_y = (content_center_y - total_txt_h * 0.5).max(content_top);
+                        let clipped =
+                            ui.painter().with_clip_rect(tile_rect.intersect(ui.clip_rect()));
                         clipped.galley(
                             pos2(text_rect.left(), start_y),
                             lbl_g,
@@ -3795,6 +4004,99 @@ fn render_stats_widget(
                             val_g,
                             palette.primary,
                         );
+
+                        if show_badge {
+                            let badge_rect = Rect::from_center_size(
+                                pos2(text_rect.right() - badge_dim * 0.5, content_center_y),
+                                Vec2::splat(badge_dim),
+                            );
+                            paint_filled_shape(&clipped, badge_rect, *shape_kind, *badge_bg);
+                            let bc = badge_rect.center();
+                            let br = badge_dim * 0.25;
+                            match idx {
+                                0 => {
+                                    let st = Stroke::new(1.4_f32, *badge_fg);
+                                    clipped.line_segment([bc, pos2(bc.x, bc.y - br)], st);
+                                    clipped.line_segment([bc, pos2(bc.x + br * 0.8, bc.y)], st);
+                                }
+                                1 => {
+                                    for (bi, bh) in [0.55_f32, 0.95, 0.72].into_iter().enumerate() {
+                                        let bx = bc.x + (bi as f32 - 1.0) * (br * 0.68);
+                                        let h = br * 1.6 * bh;
+                                        clipped.rect_filled(
+                                            Rect::from_min_max(
+                                                pos2(bx - 1.2, bc.y + br * 0.7 - h),
+                                                pos2(bx + 1.2, bc.y + br * 0.7),
+                                            ),
+                                            CornerRadius::same(1),
+                                            *badge_fg,
+                                        );
+                                    }
+                                }
+                                2 => {
+                                    let pts = vec![
+                                        pos2(bc.x, bc.y - br),
+                                        pos2(bc.x + br * 0.75, bc.y),
+                                        pos2(bc.x, bc.y + br),
+                                        pos2(bc.x - br * 0.75, bc.y),
+                                    ];
+                                    clipped.add(egui::Shape::convex_polygon(
+                                        pts,
+                                        *badge_fg,
+                                        Stroke::NONE,
+                                    ));
+                                }
+                                _ => {
+                                    paint_icon(
+                                        &clipped,
+                                        IconKey::MusicNote,
+                                        bc,
+                                        badge_dim * 0.48,
+                                        *badge_fg,
+                                    );
+                                }
+                            }
+                        }
+
+                        if show_indicator {
+                            let ind_y = (text_rect.bottom() - 2.5).max(start_y + total_txt_h + 2.0);
+                            if ind_y + 1.5 <= tile_rect.bottom() - 1.5 {
+                                let track_rect = Rect::from_min_size(
+                                    pos2(text_rect.left(), ind_y - 1.5),
+                                    vec2(text_rect.width(), 3.0),
+                                );
+                                clipped.rect_filled(
+                                    track_rect,
+                                    CornerRadius::same(2),
+                                    palette.surface_container_highest,
+                                );
+                                let active_w = (track_rect.width() * *frac).max(4.0);
+                                if idx < 2 && active_w >= 16.0 {
+                                    let steps = ((active_w / 2.0).ceil() as usize).clamp(8, 64);
+                                    let mut pts = Vec::with_capacity(steps + 1);
+                                    for s in 0..=steps {
+                                        let sx = track_rect.left()
+                                            + (s as f32 / steps as f32) * active_w;
+                                        let sy = ind_y
+                                            + ((sx - track_rect.left()) * 0.45).sin() * 1.25;
+                                        pts.push(pos2(sx, sy));
+                                    }
+                                    clipped.add(egui::Shape::line(
+                                        pts,
+                                        Stroke::new(2.0_f32, *ind_col),
+                                    ));
+                                } else {
+                                    clipped.rect_filled(
+                                        Rect::from_min_size(
+                                            track_rect.min,
+                                            vec2(active_w, 3.0),
+                                        ),
+                                        CornerRadius::same(2),
+                                        *ind_col,
+                                    );
+                                }
+                            }
+                        }
                     }
                 });
             }
@@ -3869,12 +4171,37 @@ fn render_clock_widget(
         UiBuilder::new().id_salt("m3e_v8_clock_inner").max_rect(inner),
         |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
+            let bg_shape_dim = (inner.height() * 0.95).clamp(44.0, 110.0);
+            paint_filled_shape(
+                ui.painter(),
+                Rect::from_center_size(
+                    pos2(inner.right() - bg_shape_dim * 0.18, inner.bottom() - bg_shape_dim * 0.18),
+                    Vec2::splat(bg_shape_dim),
+                ),
+                M3eShapeKind::SoftBurst,
+                unorm_tint(palette.on_secondary_container, 0.06),
+            );
+
             if wide_horiz {
-                let left_w = (inner.width() * 0.44).max(96.0);
-                let time_size = (inner.height() * 0.56)
-                    .min(left_w * 0.34)
-                    .clamp(24.0, 52.0);
-                let left_rect = Rect::from_min_size(inner.min, vec2(left_w, inner.height()));
+                let badge_r = (inner.height() * 0.24).clamp(14.0, 24.0);
+                let badge_cx = inner.left() + badge_r;
+                paint_time_of_day_emblem(
+                    ui.painter(),
+                    pos2(badge_cx, inner.center().y),
+                    badge_r,
+                    now.hour,
+                    palette.primary,
+                    palette.on_primary,
+                );
+                let time_left = badge_cx + badge_r + 12.0;
+                let left_w = ((inner.width() * 0.44).max(120.0) - (badge_r * 2.0 + 12.0)).max(64.0);
+                let time_size = (inner.height() * 0.54)
+                    .min(left_w * 0.36)
+                    .clamp(22.0, 48.0);
+                let left_rect = Rect::from_min_size(
+                    pos2(time_left, inner.top()),
+                    vec2(left_w, inner.height()),
+                );
                 let right_rect = Rect::from_min_max(
                     pos2(left_rect.right() + 12.0, inner.top()),
                     pos2((inner.right() - edit_inset).max(left_rect.right() + 24.0), inner.bottom()),
@@ -3916,7 +4243,21 @@ fn render_clock_widget(
                     unorm_tint(palette.on_secondary_container, 0.85),
                 );
             } else {
-                let time_size = (inner.height() * 0.40)
+                let badge_r = (inner.height() * 0.16).clamp(12.0, 20.0);
+                let show_emblem = inner.width() >= 140.0 && inner.height() >= 84.0;
+                if show_emblem {
+                    let badge_cx = (inner.right() - edit_inset - badge_r).max(inner.left() + badge_r);
+                    let badge_cy = inner.top() + badge_r;
+                    paint_time_of_day_emblem(
+                        ui.painter(),
+                        pos2(badge_cx, badge_cy),
+                        badge_r,
+                        now.hour,
+                        palette.primary,
+                        palette.on_primary,
+                    );
+                }
+                let time_size = (inner.height() * 0.42)
                     .min(inner.width() * 0.28)
                     .clamp(22.0, 52.0);
                 let greet_g = ui.painter().layout_no_wrap(
@@ -5880,5 +6221,284 @@ mod tests {
                 "stat text '{needle}' clipped vertically: text={r:?}, tile={host:?}"
             );
         }
+    }
+
+    #[test]
+    fn player_card_3_line_title_clamps_to_2_lines_with_ellipsis_and_zero_artist_overlap() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let mut audio = sample_audio(false, false);
+        audio.active_track = Some(Track {
+            id: 777,
+            title: "Extremely Long SoundCloud Track Title That Would Definitely Wrap Onto Three Or Four Lines If Unclamped".to_string(),
+            artist: "Clamped Artist Name".to_string(),
+            duration_ms: 210_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: "https://soundcloud.com/test/long".to_string(),
+            transcodings: Vec::new(),
+        });
+        let dsp = AudioDspConfig::default();
+        let liked_ids = HashSet::new();
+        let home_feed = HomeFeedState::default();
+        let downloads = DownloadsUiState::default();
+        let stats = ListeningStatsSnapshot::default();
+        let mut cfg = M3eConfig::default();
+        ensure_valid_widgets(&mut cfg);
+        let mut bento = BentoState::default();
+        let mut seek_wheel = SeekWheel::default();
+        let mut volume_wheel = VolumeWheel::default();
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 740.0));
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.016),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_bento_canvas(
+                        ui,
+                        &mut cfg,
+                        &mut bento,
+                        BentoRenderInput {
+                            audio: &audio,
+                            dsp: &dsp,
+                            liked_ids: &liked_ids,
+                            liked_tracks: &[],
+                            history: &[],
+                            home_feed: &home_feed,
+                            downloads: &downloads,
+                            artwork: &mut artwork,
+                            seek_wheel: &mut seek_wheel,
+                            volume_wheel: &mut volume_wheel,
+                            wheel_target_ms: None,
+                            queue_drawer_open: false,
+                            palette: &palette,
+                            lang: AppLanguage::En,
+                            is_dark: true,
+                            arrive_active: false,
+                            listening_stats: &stats,
+                            window_visible_unminimized: true,
+                        },
+                    );
+                });
+            },
+        );
+
+        let mut title_info: Option<(Rect, usize, String)> = None;
+        let mut artist_rect: Option<Rect> = None;
+        fn walk(
+            shape: &egui::Shape,
+            title_info: &mut Option<(Rect, usize, String)>,
+            artist_rect: &mut Option<Rect>,
+        ) {
+            match shape {
+                egui::Shape::Text(ts) => {
+                    if ts.galley.job.text.starts_with("Extremely Long") {
+                        *title_info = Some((
+                            Rect::from_min_size(ts.pos, ts.galley.size()),
+                            ts.galley.rows.len(),
+                            ts.galley.job.text.clone(),
+                        ));
+                    } else if ts.galley.job.text == "Clamped Artist Name" {
+                        *artist_rect = Some(Rect::from_min_size(ts.pos, ts.galley.size()));
+                    }
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, title_info, artist_rect);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut title_info, &mut artist_rect);
+        }
+        let (tr, rows, txt) = title_info.expect("clamped player card title must render");
+        let ar = artist_rect.expect("player card artist must render");
+        assert!(rows <= 2, "title wrapped to {rows} rows (>2): '{txt}'");
+        assert!(txt.ends_with("..."), "clamped title must end with '...': '{txt}'");
+        assert!(
+            tr.bottom() <= ar.top() + 0.5,
+            "title {tr:?} overlapped artist {ar:?}"
+        );
+    }
+
+    #[test]
+    fn recent_recommended_wide_1_row_card_scales_tiles_to_fill_height() {
+        let (_cols, rows, tile_dim, _gap) =
+            compute_recent_grid_layout(580.0, 170.0, 12.0, 8.0, 18.0, 8);
+        assert_eq!(rows, 1);
+        assert!(
+            tile_dim >= 120.0,
+            "wide 1-row Recent & Recommended tile_dim {tile_dim} did not scale up to balance height"
+        );
+    }
+
+    #[test]
+    fn vibe_player_queue_button_flashes_visible_up_next_without_opening_drawer() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let audio = sample_audio(false, false);
+        let dsp = AudioDspConfig::default();
+        let liked_ids = HashSet::new();
+        let home_feed = HomeFeedState::default();
+        let downloads = DownloadsUiState::default();
+        let stats = ListeningStatsSnapshot::default();
+        let mut cfg = M3eConfig::default();
+        ensure_valid_widgets(&mut cfg);
+        let mut bento = BentoState {
+            queue_tab: QueueTab::Liked,
+            ..Default::default()
+        };
+        let mut seek_wheel = SeekWheel::default();
+        let mut volume_wheel = VolumeWheel::default();
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+
+        let player_placement = cfg
+            .bento_widgets
+            .iter()
+            .find(|w| w.id == WIDGET_PLAYER_CONTROLS)
+            .cloned()
+            .unwrap();
+        let card_rect = grid_cell_rect(screen.shrink2(vec2(20.0, 10.0)), &player_placement);
+
+        let out0 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.016),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_bento_canvas(
+                        ui,
+                        &mut cfg,
+                        &mut bento,
+                        BentoRenderInput {
+                            audio: &audio,
+                            dsp: &dsp,
+                            liked_ids: &liked_ids,
+                            liked_tracks: &[],
+                            history: &[],
+                            home_feed: &home_feed,
+                            downloads: &downloads,
+                            artwork: &mut artwork,
+                            seek_wheel: &mut seek_wheel,
+                            volume_wheel: &mut volume_wheel,
+                            wheel_target_ms: None,
+                            queue_drawer_open: false,
+                            palette: &palette,
+                            lang: AppLanguage::En,
+                            is_dark: true,
+                            arrive_active: false,
+                            listening_stats: &stats,
+                            window_visible_unminimized: true,
+                        },
+                    );
+                });
+            },
+        );
+
+        let mut btns = Vec::new();
+        fn collect_btns(shape: &egui::Shape, card_rect: Rect, bg: Color32, out: &mut Vec<Rect>) {
+            match shape {
+                egui::Shape::Rect(rs)
+                    if card_rect.contains(rs.rect.center())
+                        && rs.fill == bg
+                        && (rs.rect.width() - rs.rect.height()).abs() < 0.5
+                        && (30.0..=40.0).contains(&rs.rect.width()) =>
+                {
+                    out.push(rs.rect);
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_btns(s, card_rect, bg, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out0.shapes {
+            collect_btns(&cs.shape, card_rect, palette.surface_container_high, &mut btns);
+        }
+        btns.sort_by(|a, b| a.center().x.total_cmp(&b.center().x));
+        // Order left->right: Like, Shuffle, Queue, Focus -> Queue is 3rd button.
+        let q_pos = btns.get(2).expect("Queue button rect in Player Card").center();
+
+        let mut toggle_drawer_emitted = false;
+        for (i, pressed) in [true, false].into_iter().enumerate() {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(0.032 + i as f64 * 0.016),
+                    events: vec![
+                        egui::Event::PointerMoved(q_pos),
+                        egui::Event::PointerButton {
+                            pos: q_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let res = render_bento_canvas(
+                            ui,
+                            &mut cfg,
+                            &mut bento,
+                            BentoRenderInput {
+                                audio: &audio,
+                                dsp: &dsp,
+                                liked_ids: &liked_ids,
+                                liked_tracks: &[],
+                                history: &[],
+                                home_feed: &home_feed,
+                                downloads: &downloads,
+                                artwork: &mut artwork,
+                                seek_wheel: &mut seek_wheel,
+                                volume_wheel: &mut volume_wheel,
+                                wheel_target_ms: None,
+                                queue_drawer_open: false,
+                                palette: &palette,
+                                lang: AppLanguage::En,
+                                is_dark: true,
+                                arrive_active: false,
+                                listening_stats: &stats,
+                                window_visible_unminimized: true,
+                            },
+                        );
+                        toggle_drawer_emitted |= res.player_actions.toggle_queue_drawer;
+                    });
+                },
+            );
+        }
+        assert!(
+            !toggle_drawer_emitted,
+            "Queue button must NOT open duplicate drawer when WIDGET_UP_NEXT is visible"
+        );
+        assert_eq!(bento.queue_tab(), QueueTab::UpNext);
+        assert!(bento.up_next_flash_value() > 0.2);
     }
 }

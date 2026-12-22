@@ -157,16 +157,15 @@ impl ColorSpec2025 {
                 M3eContrast::High => 2.0_f32,
             };
             match role {
-                SurfaceRole2025::SurfaceContainerLowest => (0.0, 0.65),
-                SurfaceRole2025::SurfaceDim => (4.0 - shift * 0.5, 0.72),
-                SurfaceRole2025::BgBase => (5.0 - shift * 0.5, 0.78),
-                SurfaceRole2025::SurfaceContainerLow => (6.0 - shift * 0.5, 1.00),
-                SurfaceRole2025::Surface | SurfaceRole2025::SurfaceContainer => {
-                    (9.0 - shift * 0.75, 1.25)
-                }
-                SurfaceRole2025::SurfaceContainerHigh => (12.0 - shift * 1.0, 1.45),
-                SurfaceRole2025::SurfaceContainerHighest => (15.0 - shift * 1.25, 1.65),
-                SurfaceRole2025::SurfaceBright => (24.0 - shift * 1.5, 1.75),
+                SurfaceRole2025::SurfaceContainerLowest => (4.0 - shift * 0.5, 0.80),
+                SurfaceRole2025::BgBase => (7.0 - shift * 0.5, 0.88),
+                SurfaceRole2025::SurfaceDim => (8.0 - shift * 0.5, 0.92),
+                SurfaceRole2025::Surface => (10.0 - shift * 0.5, 1.00),
+                SurfaceRole2025::SurfaceContainerLow => (13.0 - shift * 0.75, 1.12),
+                SurfaceRole2025::SurfaceContainer => (16.0 - shift * 1.0, 1.25),
+                SurfaceRole2025::SurfaceContainerHigh => (21.0 - shift * 1.25, 1.42),
+                SurfaceRole2025::SurfaceContainerHighest => (26.0 - shift * 1.5, 1.56),
+                SurfaceRole2025::SurfaceBright => (32.0 - shift * 2.0, 1.65),
             }
         } else {
             let shift = match contrast {
@@ -661,7 +660,7 @@ pub fn generate_palette(
                 spec.neutral_h
             };
             let c = if is_dark {
-                if is_olive { 0.048 } else { 0.088 }
+                if is_olive { 0.048 } else { 0.072 }
             } else {
                 0.030
             };
@@ -759,65 +758,87 @@ pub fn generate_palette(
         is_dark,
     );
 
-    let build_accent_group = |h: f32, c: f32| -> (Color32, Color32, Color32, Color32) {
-        let c = c.max(0.0);
-        if is_dark {
-            let role_l = (0.80 + accent_shift).min(0.93);
-            let role = make_bg_with_headroom(role_l, c, h, false, min_ratio);
-            let on_role = ensure_contrast_against(
-                (0.24 - accent_shift).max(0.06),
-                c * 0.55,
-                h,
-                &[role],
-                min_ratio,
-                false,
-            );
+    let build_accent_group =
+        |h: f32, c: f32, dark_cont_tone: f32, dark_cont_c_mul: f32| -> (Color32, Color32, Color32, Color32) {
+            let c = c.max(0.0);
+            if is_dark {
+                let role_l = (0.80 + accent_shift).min(0.93);
+                let role = make_bg_with_headroom(role_l, c, h, false, min_ratio);
+                let on_role = ensure_contrast_against(
+                    (0.24 - accent_shift).max(0.06),
+                    c * 0.55,
+                    h,
+                    &[role],
+                    min_ratio,
+                    false,
+                );
 
-            let cont_l = (0.34 - container_shift).max(0.18);
-            let container = make_bg_with_headroom(cont_l, c * 0.82, h, true, min_ratio);
-            let on_container = ensure_contrast_against(
-                (0.91 + container_shift * 0.7).min(0.98),
-                c * 0.35,
-                h,
-                &[container],
-                min_ratio,
-                true,
-            );
-            (role, on_role, container, on_container)
-        } else {
-            let role_l = (0.48 - accent_shift).max(0.28);
-            let role = make_bg_with_headroom(role_l, c, h, true, min_ratio);
-            let on_role = ensure_contrast_against(
-                0.98,
-                c * 0.15,
-                h,
-                &[role],
-                min_ratio,
-                true,
-            );
+                let cont_l = tone_to_oklch_l(dark_cont_tone);
+                let container = make_bg_with_headroom(cont_l, c * dark_cont_c_mul, h, true, min_ratio);
+                let on_container = ensure_contrast_against(
+                    (0.92 + container_shift * 0.6).min(0.98),
+                    c * 0.35,
+                    h,
+                    &[container],
+                    min_ratio,
+                    true,
+                );
+                (role, on_role, container, on_container)
+            } else {
+                let role_l = (0.48 - accent_shift).max(0.28);
+                let role = make_bg_with_headroom(role_l, c, h, true, min_ratio);
+                let on_role = ensure_contrast_against(
+                    0.98,
+                    c * 0.15,
+                    h,
+                    &[role],
+                    min_ratio,
+                    true,
+                );
 
-            let cont_l = (0.89 + container_shift * 0.55).min(0.96);
-            let container = make_bg_with_headroom(cont_l, c * 0.50, h, false, min_ratio);
-            let on_container = ensure_contrast_against(
-                (0.22 - container_shift).max(0.06),
-                c * 0.65,
-                h,
-                &[container],
-                min_ratio,
-                false,
-            );
-            (role, on_role, container, on_container)
-        }
+                let cont_l = (0.89 + container_shift * 0.55).min(0.96);
+                let container = make_bg_with_headroom(cont_l, c * 0.50, h, false, min_ratio);
+                let on_container = ensure_contrast_against(
+                    (0.22 - container_shift).max(0.06),
+                    c * 0.65,
+                    h,
+                    &[container],
+                    min_ratio,
+                    false,
+                );
+                (role, on_role, container, on_container)
+            }
+        };
+
+    let cont_tone_shift = match contrast {
+        M3eContrast::Standard => 0.0_f32,
+        M3eContrast::Medium => 2.0_f32,
+        M3eContrast::High => 4.0_f32,
     };
-
-    let (primary, on_primary, primary_container, on_primary_container) =
-        build_accent_group(spec.primary_h, spec.primary_c);
-    let (secondary, on_secondary, secondary_container, on_secondary_container) =
-        build_accent_group(spec.secondary_h, spec.secondary_c);
-    let (tertiary, on_tertiary, tertiary_container, on_tertiary_container) =
-        build_accent_group(spec.tertiary_h, spec.tertiary_c);
-    let (error, on_error, error_container, on_error_container) =
-        build_accent_group(ERROR_HUE_DEG, spec.error_c);
+    let (primary, on_primary, primary_container, on_primary_container) = build_accent_group(
+        spec.primary_h,
+        spec.primary_c,
+        (32.0 - cont_tone_shift).max(28.0),
+        0.92,
+    );
+    let (secondary, on_secondary, secondary_container, on_secondary_container) = build_accent_group(
+        spec.secondary_h,
+        spec.secondary_c,
+        (27.0 - cont_tone_shift * 0.75).max(24.0),
+        0.88,
+    );
+    let (tertiary, on_tertiary, tertiary_container, on_tertiary_container) = build_accent_group(
+        spec.tertiary_h,
+        spec.tertiary_c,
+        (28.0 - cont_tone_shift).max(24.0),
+        0.85,
+    );
+    let (error, on_error, error_container, on_error_container) = build_accent_group(
+        ERROR_HUE_DEG,
+        spec.error_c,
+        (28.0 - cont_tone_shift).max(24.0),
+        0.85,
+    );
 
     let outline = oklch_to_color(
         if is_dark {
@@ -1612,5 +1633,93 @@ mod tests {
             l > 0.62,
             "expected dislike correction to lift olive seed lightness > 0.62, got L={l:.3}, C={c:.3}, H={h:.1}"
         );
+    }
+
+    #[test]
+    fn color_spec_2025_dark_surface_ladder_spans_at_least_18_tones_with_wcag_aa() {
+        let (t_lowest, cm_lowest) = ColorSpec2025::surface_tone_and_chroma_mul(
+            SurfaceRole2025::SurfaceContainerLowest,
+            true,
+            M3eContrast::Standard,
+        );
+        let (t_bg, cm_bg) = ColorSpec2025::surface_tone_and_chroma_mul(
+            SurfaceRole2025::BgBase,
+            true,
+            M3eContrast::Standard,
+        );
+        let (t_dim, cm_dim) = ColorSpec2025::surface_tone_and_chroma_mul(
+            SurfaceRole2025::SurfaceDim,
+            true,
+            M3eContrast::Standard,
+        );
+        let (t_surf, cm_surf) = ColorSpec2025::surface_tone_and_chroma_mul(
+            SurfaceRole2025::Surface,
+            true,
+            M3eContrast::Standard,
+        );
+        let (t_low, cm_low) = ColorSpec2025::surface_tone_and_chroma_mul(
+            SurfaceRole2025::SurfaceContainerLow,
+            true,
+            M3eContrast::Standard,
+        );
+        let (t_mid, cm_mid) = ColorSpec2025::surface_tone_and_chroma_mul(
+            SurfaceRole2025::SurfaceContainer,
+            true,
+            M3eContrast::Standard,
+        );
+        let (t_high, cm_high) = ColorSpec2025::surface_tone_and_chroma_mul(
+            SurfaceRole2025::SurfaceContainerHigh,
+            true,
+            M3eContrast::Standard,
+        );
+        let (t_highest, cm_highest) = ColorSpec2025::surface_tone_and_chroma_mul(
+            SurfaceRole2025::SurfaceContainerHighest,
+            true,
+            M3eContrast::Standard,
+        );
+        let (t_bright, cm_bright) = ColorSpec2025::surface_tone_and_chroma_mul(
+            SurfaceRole2025::SurfaceBright,
+            true,
+            M3eContrast::Standard,
+        );
+
+        assert_eq!(
+            [t_lowest, t_bg, t_dim, t_surf, t_low, t_mid, t_high, t_highest, t_bright],
+            [4.0, 7.0, 8.0, 10.0, 13.0, 16.0, 21.0, 26.0, 32.0]
+        );
+        assert!(t_highest - t_lowest >= 18.0);
+        assert!(
+            cm_lowest >= 0.80
+                && cm_lowest < cm_bg
+                && cm_bg < cm_dim
+                && cm_dim < cm_surf
+                && cm_surf < cm_low
+                && cm_low < cm_mid
+                && cm_mid < cm_high
+                && cm_high < cm_highest
+                && cm_highest < cm_bright
+                && (cm_bright - 1.65).abs() < 1e-4
+        );
+
+        for scheme in M3eColorScheme::ALL {
+            let p = generate_palette(DEFAULT_M3E_SEED, scheme, M3eContrast::Standard, true);
+            for s in [
+                p.surface_container_lowest,
+                p.surface_dim,
+                p.surface,
+                p.surface_container_low,
+                p.surface_container,
+                p.surface_container_high,
+                p.surface_container_highest,
+                p.surface_bright,
+            ] {
+                assert!(contrast_ratio(p.on_surface, s) >= 4.5);
+                assert!(contrast_ratio(p.on_surface_variant, s) >= 4.5);
+            }
+            assert!(contrast_ratio(p.on_primary, p.primary) >= 4.5);
+            assert!(contrast_ratio(p.on_primary_container, p.primary_container) >= 4.5);
+            assert!(contrast_ratio(p.on_secondary_container, p.secondary_container) >= 4.5);
+            assert!(contrast_ratio(p.on_tertiary_container, p.tertiary_container) >= 4.5);
+        }
     }
 }

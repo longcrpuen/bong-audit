@@ -37,14 +37,10 @@ impl SpringSpec {
         }
     }
 
-    /// Critically damped (`zeta = 1.0`, zero overshoot) Focus sheet spring tokens.
+    /// Critically damped (`zeta = 1.0`, zero overshoot) Focus sheet spring tokens (~500 ms braking tail).
     #[inline]
-    pub const fn focus_sheet(preset: M3eMotionPreset) -> Self {
-        match preset {
-            M3eMotionPreset::Expressive => Self::new(380.0, 1.0),
-            M3eMotionPreset::Standard => Self::new(700.0, 1.0),
-            M3eMotionPreset::Fluid => Self::new(220.0, 1.0),
-        }
+    pub const fn focus_sheet(_preset: M3eMotionPreset) -> Self {
+        Self::new(190.0, 1.0)
     }
 }
 
@@ -63,6 +59,8 @@ pub const FAST_EFFECTS: SpringSpec = SpringSpec::new(3800.0, 1.0);
 pub const DEFAULT_EFFECTS: SpringSpec = SpringSpec::new(1600.0, 1.0);
 /// Official M3E 7-shape loading indicator morph spring (subtle ~9.5% overshoot).
 pub const LOADING_MORPH: SpringSpec = SpringSpec::new(200.0, 0.60);
+/// Silky deceleration slide spring (~480–520 ms) for Focus Up Next & side drawers.
+pub const PANEL_SLIDE: SpringSpec = SpringSpec::new(180.0, 0.92);
 
 /// 1D damped harmonic spring with frame-rate-independent fixed sub-stepping and
 /// deterministic zero-idle settling.
@@ -266,6 +264,7 @@ mod tests {
             ("FAST_EFFECTS", FAST_EFFECTS),
             ("DEFAULT_EFFECTS", DEFAULT_EFFECTS),
             ("LOADING_MORPH", LOADING_MORPH),
+            ("PANEL_SLIDE", PANEL_SLIDE),
         ];
 
         for (name, spec) in specs {
@@ -410,6 +409,56 @@ mod tests {
             }
             assert!(open.is_settled());
             assert_eq!(open.value, 0.0);
+        }
+    }
+
+    #[test]
+    fn panel_slide_and_focus_sheet_have_smooth_braking_tails() {
+        let dt = 1.0 / 60.0;
+        let mut panel = Spring1D::new(0.0, PANEL_SLIDE);
+        panel.set_target(1.0);
+        let mut steps_to_99 = 0usize;
+        let mut total_steps = 0usize;
+        for step in 1..=180 {
+            let moving = panel.step(dt);
+            if steps_to_99 == 0 && panel.value >= 0.99 {
+                steps_to_99 = step;
+            }
+            if !moving {
+                total_steps = step;
+                break;
+            }
+        }
+        let ms_to_99 = steps_to_99 as f32 * dt * 1000.0;
+        assert!(
+            ms_to_99 > 350.0 && ms_to_99 < 900.0,
+            "PANEL_SLIDE 99% settle time {ms_to_99:.1}ms out of expected braking range"
+        );
+        assert!(total_steps > 0 && panel.is_settled());
+        assert!(!panel.step(dt), "settled PANEL_SLIDE must not request repaint");
+
+        for preset in M3eMotionPreset::ALL {
+            let fs_spec = SpringSpec::focus_sheet(preset);
+            assert_eq!(fs_spec, SpringSpec::new(190.0, 1.0));
+            let mut fs = Spring1D::new(0.0, fs_spec);
+            fs.set_target(1.0);
+            let mut fs_steps_99 = 0usize;
+            for step in 1..=180 {
+                let moving = fs.step(dt);
+                assert!(fs.value <= 1.0 + 1e-4, "focus_sheet must have zero overshoot");
+                if fs_steps_99 == 0 && fs.value >= 0.99 {
+                    fs_steps_99 = step;
+                }
+                if !moving {
+                    break;
+                }
+            }
+            let fs_ms_99 = fs_steps_99 as f32 * dt * 1000.0;
+            assert!(
+                fs_ms_99 > 350.0 && fs_ms_99 < 900.0,
+                "focus_sheet 99% settle time {fs_ms_99:.1}ms out of expected range"
+            );
+            assert!(!fs.step(dt), "settled focus_sheet must not request repaint");
         }
     }
 }

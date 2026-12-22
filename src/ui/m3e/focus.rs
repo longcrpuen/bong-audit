@@ -23,7 +23,7 @@ use crate::ui::m3e::controls::{
     ExpressiveSwitchState, concentric_corner_radius, concentric_radius, m3e_expressive_switch,
     m3e_pill_action_button,
 };
-use crate::ui::m3e::motion::{FAST_SPATIAL, Spring1D, SpringSpec};
+use crate::ui::m3e::motion::{FAST_SPATIAL, PANEL_SLIDE, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes;
 use crate::ui::row_drag::{self, Rows};
 use crate::ui::state::{ViewsActions, format_duration_ms};
@@ -34,7 +34,7 @@ use super::shell::{
     font_semibold, render_m3e_track_context_menu, render_window_ctrl_button,
 };
 
-pub const FOCUS_BOTTOM_BAR_H: f32 = 96.0;
+pub const FOCUS_BOTTOM_BAR_H: f32 = 84.0;
 pub const QUEUE_SCROLLBAR_GUTTER_PX: f32 = 14.0;
 const QUEUE_ROW_H: f32 = 52.0;
 const QUEUE_ROW_GAP: f32 = 4.0;
@@ -51,7 +51,7 @@ impl Default for FocusViewState {
         Self {
             auto_vibe_switch: ExpressiveSwitchState::default(),
             art_hover_spring: Spring1D::new(0.0, FAST_SPATIAL),
-            up_next_spring: Spring1D::new(1.0, SpringSpec::default()),
+            up_next_spring: Spring1D::new(1.0, PANEL_SLIDE),
             up_next_open: true,
         }
     }
@@ -591,6 +591,7 @@ pub fn render_focus_view(
         dt,
         focus_t,
         FOCUS_BOTTOM_BAR_H,
+        false,
         settings_open,
         focus_state,
         input,
@@ -837,6 +838,11 @@ fn render_focus_top_bar_strip(
     }
 }
 
+#[inline]
+pub(super) fn focus_unified_y_offset(screen_h: f32, focus_t: f32) -> f32 {
+    screen_h.max(0.0) * (1.0 - focus_t.clamp(0.0, 1.0))
+}
+
 /// Single unified 1-layer opaque vertical slide-up / slide-down Focus View sheet starting at `y = 0`
 /// (`[screen.top(), screen.bottom() - bottom_inset]`) so there is zero `TOP_BAR_H` seam while the
 /// Bottom Player Bar and `Order::Foreground` Settings Drawer remain topmost and clickable.
@@ -850,6 +856,7 @@ pub(super) fn render_focus_sheet_overlay(
     dt: f32,
     focus_t: f32,
     bottom_inset: f32,
+    unified_with_bottom_bar: bool,
     settings_open: bool,
     focus_state: &mut FocusViewState,
     input: &mut ClassicFrameInput<'_>,
@@ -861,16 +868,24 @@ pub(super) fn render_focus_sheet_overlay(
     }
     let screen = ctx.screen_rect();
     let top = screen.top();
-    let bottom = (screen.bottom() - bottom_inset.max(0.0)).max(top + 120.0);
-    let bounds = Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), bottom));
+    let stage_bottom = (screen.bottom() - bottom_inset.max(0.0)).max(top + 120.0);
+    let stage_h = (stage_bottom - top).max(120.0);
+    let bounds = if unified_with_bottom_bar {
+        screen
+    } else {
+        Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), stage_bottom))
+    };
     if !bounds.is_positive() {
         return FocusViewOutput::default();
     }
-    let avail_h = bounds.height();
-    let slide_offset = avail_h * (1.0 - t);
+    let slide_offset = if unified_with_bottom_bar {
+        focus_unified_y_offset(screen.height(), t)
+    } else {
+        stage_h * (1.0 - t)
+    };
     let sheet_rect = Rect::from_min_size(
         pos2(screen.left(), top + slide_offset),
-        vec2(bounds.width().max(320.0), avail_h),
+        vec2(bounds.width().max(320.0), stage_h),
     );
     let visible_sheet = sheet_rect.intersect(bounds);
     if !visible_sheet.is_positive() {
@@ -888,84 +903,81 @@ pub(super) fn render_focus_sheet_overlay(
     let mut focus_out = FocusViewOutput::default();
     let interactive = t > 0.05;
 
-    egui::Area::new(Id::new("m3e_focus_sheet_overlay"))
-        .order(egui::Order::Middle)
-        .interactable(true)
-        .movable(false)
-        .constrain(false)
-        .fade_in(false)
-        .fixed_pos(visible_sheet.min)
-        .default_size(visible_sheet.size())
-        .show(ctx, |ui| {
-            ui.set_min_size(visible_sheet.size());
-            ui.set_max_size(visible_sheet.size());
-            ui.set_clip_rect(visible_sheet);
-            ui.painter()
-                .rect_filled(visible_sheet, CornerRadius::ZERO, palette.surface);
-            // Block pointer clicks only over the visible portion above the bottom player bar.
-            let _ = ui.interact(
-                visible_sheet,
-                ui.id().with("m3e_focus_sheet_bg_block"),
-                Sense::click(),
-            );
+    let sheet_layer = egui::LayerId::new(egui::Order::Middle, Id::new("m3e_focus_sheet_overlay"));
+    let mut sheet_ui = Ui::new(
+        ctx.clone(),
+        sheet_layer.id,
+        UiBuilder::new().layer_id(sheet_layer).max_rect(visible_sheet),
+    );
+    {
+        let ui = &mut sheet_ui;
+        ui.set_clip_rect(visible_sheet);
+        ui.painter()
+            .rect_filled(visible_sheet, CornerRadius::ZERO, palette.surface);
+        // Block pointer clicks only over the visible portion above the bottom player bar.
+        let _ = ui.interact(
+            visible_sheet,
+            ui.id().with("m3e_focus_sheet_bg_block"),
+            Sense::click(),
+        );
 
-            let top_bar_rect =
-                Rect::from_min_size(sheet_rect.min, vec2(sheet_rect.width(), TOP_BAR_H));
+        let top_bar_rect =
+            Rect::from_min_size(sheet_rect.min, vec2(sheet_rect.width(), TOP_BAR_H));
+        crate::ui::classic::queue::child_no_advance(
+            ui,
+            UiBuilder::new()
+                .id_salt("m3e_focus_top_bar")
+                .max_rect(top_bar_rect),
+            |ui| {
+                ui.set_clip_rect(visible_sheet.intersect(ui.clip_rect()));
+                render_focus_top_bar_strip(
+                    ui,
+                    top_bar_rect,
+                    palette,
+                    lang,
+                    t,
+                    settings_open,
+                    track.as_ref(),
+                    input,
+                    out,
+                    &mut focus_out,
+                );
+            },
+        );
+
+        let stage_rect = Rect::from_min_max(
+            pos2(sheet_rect.left(), top_bar_rect.bottom()),
+            sheet_rect.max,
+        );
+        if stage_rect.is_positive() {
             crate::ui::classic::queue::child_no_advance(
                 ui,
                 UiBuilder::new()
-                    .id_salt("m3e_focus_top_bar")
-                    .max_rect(top_bar_rect),
+                    .id_salt("m3e_focus_sheet_stage")
+                    .max_rect(stage_rect),
                 |ui| {
                     ui.set_clip_rect(visible_sheet.intersect(ui.clip_rect()));
-                    render_focus_top_bar_strip(
+                    render_focus_stage(
                         ui,
-                        top_bar_rect,
                         palette,
                         lang,
-                        t,
-                        settings_open,
+                        is_dark,
+                        classic,
+                        dt,
+                        1.0,
+                        interactive,
+                        motion,
+                        card_r,
                         track.as_ref(),
+                        focus_state,
                         input,
                         out,
                         &mut focus_out,
                     );
                 },
             );
-
-            let stage_rect = Rect::from_min_max(
-                pos2(sheet_rect.left(), top_bar_rect.bottom()),
-                sheet_rect.max,
-            );
-            if stage_rect.is_positive() {
-                crate::ui::classic::queue::child_no_advance(
-                    ui,
-                    UiBuilder::new()
-                        .id_salt("m3e_focus_sheet_stage")
-                        .max_rect(stage_rect),
-                    |ui| {
-                        ui.set_clip_rect(visible_sheet.intersect(ui.clip_rect()));
-                        render_focus_stage(
-                            ui,
-                            palette,
-                            lang,
-                            is_dark,
-                            classic,
-                            dt,
-                            1.0,
-                            interactive,
-                            motion,
-                            card_r,
-                            track.as_ref(),
-                            focus_state,
-                            input,
-                            out,
-                            &mut focus_out,
-                        );
-                    },
-                );
-            }
-        });
+        }
+    }
 
     focus_out
 }
@@ -998,9 +1010,7 @@ fn render_focus_stage(
             let h = stage.height().max(220.0);
             let gap = 24.0;
 
-            focus_state
-                .up_next_spring
-                .set_spec(SpringSpec::from_preset(motion));
+            focus_state.up_next_spring.set_spec(PANEL_SLIDE);
             focus_state
                 .up_next_spring
                 .set_target(if focus_state.up_next_open { 1.0 } else { 0.0 });
@@ -1268,6 +1278,7 @@ mod tests {
     #[test]
     fn focus_view_state_up_next_spring_defaults_and_snaps() {
         let mut state = FocusViewState::default();
+        assert_eq!(state.up_next_spring.spec, PANEL_SLIDE);
         assert!(state.up_next_open);
         assert!((state.up_next_spring.value - 1.0).abs() < 1e-6);
         assert!(!state.up_next_spring.step(1.0 / 60.0));
