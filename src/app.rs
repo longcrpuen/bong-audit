@@ -5567,15 +5567,18 @@ impl BongApp {
             self.playlist_page.as_ref(),
         );
         {
+            let use_m3e = self.is_m3e_active();
             let classic = self.shell.classic_mut();
             if post_view_key != classic.last_view_key {
                 classic.last_view_key = post_view_key;
-                classic.pending_scroll_reset = true;
-                classic.tab_changed_this_frame = true;
-                let changed_at = ctx.input(|i| i.time);
-                arrive::page(ctx, changed_at);
-                classic.arrive_active = true;
-                ctx.request_repaint();
+                if !use_m3e {
+                    classic.pending_scroll_reset = true;
+                    classic.tab_changed_this_frame = true;
+                    let changed_at = ctx.input(|i| i.time);
+                    arrive::page(ctx, changed_at);
+                    classic.arrive_active = true;
+                    ctx.request_repaint();
+                }
             }
         }
 

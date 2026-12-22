@@ -1001,7 +1001,7 @@ fn render_focus_top_bar_strip(
         },
     );
 
-    // Top-right action island: `[Up Next | Related] [Studio] | [Min] [Max] [Close]`.
+    // Top-right action island: `[Up Next | Related] [Studio] | [Fullscreen] [Min] [Max] [Close]`.
     let tab_font = font_medium(ui.ctx(), 12.5);
     let up_label = i18n::tr(lang, "Tiếp theo", "Up Next");
     let rel_label = i18n::tr(lang, "Liên quan", "Related");
@@ -1018,7 +1018,7 @@ fn render_focus_top_bar_strip(
     let switcher_gap = 4.0_f32;
     let switcher_pad = 3.0_f32;
     let switcher_w = up_w + switcher_gap + rel_w + switcher_pad * 2.0;
-    let base_right_w = 166.0_f32;
+    let base_right_w = 200.0_f32;
     let show_switcher = top_bar_rect.width() >= (side_pad * 2.0 + 38.0 + 14.0 + base_right_w + switcher_w + 6.0);
     let right_island_w = if show_switcher {
         base_right_w + switcher_w + 6.0
@@ -1133,9 +1133,11 @@ fn render_focus_top_bar_strip(
 
                             let (st_r, st_resp) =
                                 ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
-                            let st_resp = st_resp
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(i18n::m3e_text(lang, M3eTextKey::M3eSettings));
+                            let mut st_resp = st_resp.on_hover_cursor(CursorIcon::PointingHand);
+                            if !settings_open && !st_resp.clicked() {
+                                st_resp = st_resp
+                                    .on_hover_text(i18n::m3e_text(lang, M3eTextKey::M3eSettings));
+                            }
                             let st_state = m3e_state_layer_alpha(&st_resp);
                             if settings_open {
                                 ui.painter().circle_filled(
@@ -1180,6 +1182,14 @@ fn render_focus_top_bar_strip(
                                 Stroke::new(1.0_f32, unorm_tint(palette.outline_variant, 0.45)),
                             );
 
+                            render_window_ctrl_button(
+                                ui,
+                                palette,
+                                WindowCtrlKind::Fullscreen,
+                                input.window_maximized,
+                                input.window_fullscreen,
+                                &mut out.win_actions,
+                            );
                             render_window_ctrl_button(
                                 ui,
                                 palette,

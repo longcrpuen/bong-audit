@@ -406,15 +406,26 @@ impl M3eShellState {
     #[inline]
     pub fn close_queue(&mut self) {
         self.queue_drawer_open = false;
+        self.focus_state.up_next_open = false;
     }
 
     #[inline]
     pub fn toggle_queue_drawer(&mut self) {
         if self.focus_view_open {
             self.focus_state.up_next_open = !self.focus_state.up_next_open;
+            self.queue_drawer_open = self.focus_state.up_next_open;
+            if self.queue_drawer_open {
+                self.settings_open = false;
+            }
+            if self.focus_spring.value >= 0.999 {
+                self.queue_drawer_spring
+                    .snap(if self.queue_drawer_open { 1.0 } else { 0.0 });
+            }
             return;
         }
         self.queue_drawer_open = !self.queue_drawer_open;
+        self.focus_state
+            .set_up_next_open_snapped(self.queue_drawer_open);
         if self.queue_drawer_open {
             self.settings_open = false;
         }
@@ -424,6 +435,14 @@ impl M3eShellState {
     pub fn toggle_queue_in_context(&mut self, window_fullscreen: bool) {
         if self.focus_view_open || window_fullscreen {
             self.focus_state.up_next_open = !self.focus_state.up_next_open;
+            self.queue_drawer_open = self.focus_state.up_next_open;
+            if self.queue_drawer_open {
+                self.settings_open = false;
+            }
+            if self.focus_spring.value >= 0.999 {
+                self.queue_drawer_spring
+                    .snap(if self.queue_drawer_open { 1.0 } else { 0.0 });
+            }
         } else {
             self.toggle_queue_drawer();
         }
@@ -443,7 +462,8 @@ impl M3eShellState {
     pub fn toggle_focus(&mut self) {
         self.focus_view_open = !self.focus_view_open;
         if self.focus_view_open {
-            self.focus_state.set_up_next_open_snapped(true);
+            self.focus_state
+                .set_up_next_open_snapped(self.queue_drawer_open);
         }
     }
 
@@ -764,6 +784,8 @@ impl M3eShellState {
             self.focus_synced = true;
             if input.window_fullscreen {
                 self.focus_spring.snap(1.0);
+                self.focus_state
+                    .set_up_next_open_snapped(self.queue_drawer_open);
             }
         }
         self.focus_spring.set_target(if in_focus { 1.0 } else { 0.0 });
@@ -883,8 +905,13 @@ impl M3eShellState {
             self.toggle_queue_in_context(input.window_fullscreen);
             dock_or_nav_toggled = true;
         }
-        if std::mem::take(&mut out.player_actions.toggle_now_playing) && !input.window_fullscreen {
-            self.toggle_focus();
+        if std::mem::take(&mut out.player_actions.toggle_now_playing) {
+            if input.window_fullscreen {
+                out.win_actions.toggle_fullscreen = true;
+                self.focus_view_open = false;
+            } else {
+                self.toggle_focus();
+            }
             dock_or_nav_toggled = true;
         }
 
@@ -897,6 +924,8 @@ impl M3eShellState {
         //    Keep rendering underneath Focus while sliding (`focus_t < 0.999`); occlusion-cull once opaque.
         let (queue_drawer_repaint, queue_width_changed) = if focus_opaque {
             self.last_queue_drawer_rect = None;
+            self.queue_drawer_spring
+                .snap(if self.queue_drawer_open { 1.0 } else { 0.0 });
             (false, false)
         } else {
             self.render_global_queue_drawer(
@@ -1049,6 +1078,7 @@ impl M3eShellState {
             0.0
         };
         if focus_visible {
+            let prev_focus_up_next = self.focus_state.up_next_open;
             let focus_out = render_focus_sheet_overlay(
                 ctx,
                 &palette,
@@ -1065,6 +1095,16 @@ impl M3eShellState {
                 &mut out,
             );
             focus_sheet_repaint = focus_out.needs_repaint;
+            if in_focus && self.focus_state.up_next_open != prev_focus_up_next {
+                self.queue_drawer_open = self.focus_state.up_next_open;
+                if self.queue_drawer_open {
+                    self.settings_open = false;
+                }
+                if focus_opaque {
+                    self.queue_drawer_spring
+                        .snap(if self.queue_drawer_open { 1.0 } else { 0.0 });
+                }
+            }
             if focus_out.drag_remove_queue.is_some() {
                 self.pending_drag_remove = focus_out.drag_remove_queue;
             }
@@ -1135,9 +1175,14 @@ impl M3eShellState {
         }
 
         let q_toggle = std::mem::take(&mut out.player_actions.toggle_queue_drawer);
-        let f_toggle =
-            std::mem::take(&mut out.player_actions.toggle_now_playing) && !input.window_fullscreen;
-        if !is_vibe_discard_rerun && (q_toggle || f_toggle) {
+        let f_toggle = std::mem::take(&mut out.player_actions.toggle_now_playing);
+        if f_toggle && input.window_fullscreen {
+            out.win_actions.toggle_fullscreen = true;
+            self.focus_view_open = false;
+            dock_or_nav_toggled = true;
+        }
+        let f_toggle_windowed = f_toggle && !input.window_fullscreen;
+        if !is_vibe_discard_rerun && (q_toggle || f_toggle_windowed) {
             if q_toggle {
                 let up_next_visible = show_bento_now
                     && !in_focus
@@ -1154,7 +1199,7 @@ impl M3eShellState {
                     self.toggle_queue_in_context(input.window_fullscreen);
                 }
             }
-            if f_toggle {
+            if f_toggle_windowed {
                 self.toggle_focus();
             }
             dock_or_nav_toggled = true;
@@ -2112,32 +2157,35 @@ impl M3eShellState {
                             );
                             self.last_account_btn_rect = Some(acct_r);
                             let acct_resp = if avatar_interactive {
-                                let acct_tip = if let Some(ref prof) = input.account.profile {
-                                    if prof.permalink.trim().is_empty() {
-                                        prof.display_name().to_string()
+                                let resp = acct_resp.on_hover_cursor(CursorIcon::PointingHand);
+                                if !input.account.popover_open && !resp.clicked() {
+                                    let acct_tip = if let Some(ref prof) = input.account.profile {
+                                        if prof.permalink.trim().is_empty() {
+                                            prof.display_name().to_string()
+                                        } else {
+                                            format!("{} (@{})", prof.display_name(), prof.permalink)
+                                        }
+                                    } else if input.account.is_signing_in
+                                        || input.account.is_loading_profile
+                                    {
+                                        i18n::tr(
+                                            lang,
+                                            "Đang đăng nhập SoundCloud...",
+                                            "Signing in to SoundCloud...",
+                                        )
+                                        .to_string()
                                     } else {
-                                        format!("{} (@{})", prof.display_name(), prof.permalink)
-                                    }
-                                } else if input.account.is_signing_in
-                                    || input.account.is_loading_profile
-                                {
-                                    i18n::tr(
-                                        lang,
-                                        "Đang đăng nhập SoundCloud...",
-                                        "Signing in to SoundCloud...",
-                                    )
-                                    .to_string()
+                                        i18n::tr(
+                                            lang,
+                                            "Đăng nhập SoundCloud",
+                                            "Sign in to SoundCloud",
+                                        )
+                                        .to_string()
+                                    };
+                                    resp.on_hover_text(acct_tip)
                                 } else {
-                                    i18n::tr(
-                                        lang,
-                                        "Đăng nhập SoundCloud",
-                                        "Sign in to SoundCloud",
-                                    )
-                                    .to_string()
-                                };
-                                acct_resp
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(acct_tip)
+                                    resp
+                                }
                             } else {
                                 acct_resp
                             };
@@ -2225,9 +2273,14 @@ impl M3eShellState {
                             let studio_clicked = if compact_actions {
                                 let (sr, sr_resp) =
                                     ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
-                                let sr_resp = sr_resp
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(i18n::m3e_text(lang, M3eTextKey::M3eSettings));
+                                let mut sr_resp =
+                                    sr_resp.on_hover_cursor(CursorIcon::PointingHand);
+                                if !self.settings_open && !sr_resp.clicked() {
+                                    sr_resp = sr_resp.on_hover_text(i18n::m3e_text(
+                                        lang,
+                                        M3eTextKey::M3eSettings,
+                                    ));
+                                }
                                 let (bg, fg) = if self.settings_open {
                                     (palette.primary_container, palette.on_primary_container)
                                 } else {
@@ -2476,23 +2529,16 @@ impl M3eShellState {
                     .clamp(240.0, 340.0)
                     .min((total_w - right_w - pad_x * 2.0 - 264.0).max(150.0));
 
-                // Register background click-to-toggle Focus View BEFORE child zones so transport,
-                // seekbar, volume, Like, More, Shuffle, Repeat, Queue, and Back-to-Vibe win hit-testing.
-                // Disabled in Fullscreen so background clicks never desync hidden `focus_view_open`.
-                let bg_toggle_resp = ui.interact(
-                    bar_rect,
-                    ui.id().with("m3e_shared_bar_bg_toggle"),
-                    if input.window_fullscreen {
-                        Sense::hover()
-                    } else {
-                        Sense::click()
-                    },
-                );
-                let bg_toggle_resp = if input.window_fullscreen {
-                    bg_toggle_resp
-                } else {
-                    bg_toggle_resp.on_hover_cursor(CursorIcon::PointingHand)
-                };
+                // Register background click-to-toggle Focus View (or exit Fullscreen) BEFORE child
+                // zones so transport, seekbar, volume, Like, More, Shuffle, Repeat, Queue, and
+                // Back-to-Vibe win hit-testing.
+                let bg_toggle_resp = ui
+                    .interact(
+                        bar_rect,
+                        ui.id().with("m3e_shared_bar_bg_toggle"),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand);
                 let mut child_clicked = false;
 
                 let left_rect = Rect::from_min_size(
@@ -2578,18 +2624,17 @@ impl M3eShellState {
                                 palette,
                             );
                         }
-                        if !input.window_fullscreen
-                            && thumb_resp
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(i18n::m3e_text(
-                                    lang,
-                                    if in_focus {
-                                        M3eTextKey::CollapseFocus
-                                    } else {
-                                        M3eTextKey::FocusView
-                                    },
-                                ))
-                                .clicked()
+                        if thumb_resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(i18n::m3e_text(
+                                lang,
+                                if in_focus {
+                                    M3eTextKey::CollapseFocus
+                                } else {
+                                    M3eTextKey::FocusView
+                                },
+                            ))
+                            .clicked()
                         {
                             child_clicked = true;
                             player_actions.toggle_now_playing = true;
@@ -2713,13 +2758,8 @@ impl M3eShellState {
                                 |ui| {
                                     let (more_r, more_resp) =
                                         ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
-                                    let more_resp = more_resp
-                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                        .on_hover_text(i18n::tr(
-                                            lang,
-                                            "Tùy chọn bài hát",
-                                            "Track actions",
-                                        ));
+                                    let more_resp =
+                                        more_resp.on_hover_cursor(CursorIcon::PointingHand);
                                     let more_state = m3e_state_layer_alpha(&more_resp);
                                     if more_state > 0.0 {
                                         ui.painter().circle_filled(
@@ -2759,6 +2799,12 @@ impl M3eShellState {
                                     );
                                     if menu_active {
                                         child_clicked = true;
+                                    } else {
+                                        let _ = more_resp.on_hover_text(i18n::tr(
+                                            lang,
+                                            "Tùy chọn bài hát",
+                                            "Track actions",
+                                        ));
                                     }
                                 },
                             );
@@ -3056,7 +3102,7 @@ impl M3eShellState {
                     || player_actions.seek_commit_ms.is_some()
                     || player_actions.seek_preview_ms.is_some()
                     || player_actions.set_volume.is_some();
-                if !input.window_fullscreen && bg_toggle_resp.clicked() && !interactive_taken {
+                if bg_toggle_resp.clicked() && !interactive_taken {
                     player_actions.toggle_now_playing = true;
                 }
             });
@@ -8437,6 +8483,7 @@ mod tests {
         crate::ui::fonts::configure_vietnamese_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
 
+        h.shell.toggle_queue_drawer();
         h.shell.toggle_focus();
         assert!(h.shell.is_focus_open());
         let mut t = 0.016;
@@ -8647,7 +8694,14 @@ mod tests {
         h.shell.toggle_queue_in_context(false);
         let _ = h.step(&ctx, screen, t + 0.016, Vec::new(), false);
         assert!(!h.shell.focus_up_next_open());
-        assert!(h.shell.is_queue_open());
+        assert!(
+            !h.shell.is_queue_open(),
+            "UI-2c.2c.2: toggling Queue in Focus must stay 1:1 synced with queue_drawer_open"
+        );
+        assert!(
+            h.shell.queue_drawer_spring.value <= 0.001,
+            "UI-2c.2c.2: queue_drawer_spring must snap to 0.0 while Focus is opaque"
+        );
         assert!(h.shell.last_queue_drawer_rect().is_none());
     }
 
@@ -10614,7 +10668,8 @@ mod tests {
         let _ = h.step_with_window(&ctx, screen, t, Vec::new(), false, false);
         assert!((h.shell.focus_spring.value - 0.0).abs() < 1e-4);
 
-        // R5a: Runtime transition `window_fullscreen: false -> true` snaps `focus_spring` to 1.0 immediately.
+        // R5a: Runtime transition `window_fullscreen: false -> true` snaps `focus_spring` to 1.0
+        // and syncs `focus_state.up_next_open` 1:1 with `queue_drawer_open` (false initially).
         t += 0.016;
         let (fs_out, _) = h.step_with_window(&ctx, screen, t, Vec::new(), false, true);
         assert!(
@@ -10623,7 +10678,10 @@ mod tests {
             h.shell.focus_spring.value
         );
         assert!(!h.shell.is_focus_open());
-        assert!(h.shell.focus_up_next_open());
+        assert!(
+            !h.shell.focus_up_next_open(),
+            "UI-2c.2c.2: entering Fullscreen with Queue closed must sync up_next_open=false"
+        );
 
         // Find Queue button in bottom player bar right zone (first of two 40x40 right buttons).
         let dock_rect = h.shell.last_mini_dock_rect().expect("dock rect in fullscreen");
@@ -10653,7 +10711,8 @@ mod tests {
         assert_eq!(right_40s.len(), 2);
         let queue_btn_pt = right_40s[0].center();
 
-        // R5b: Clicking Queue in Fullscreen toggles `focus_state.up_next_open` via PANEL_SLIDE (not global drawer).
+        // R5b: Clicking Queue in Fullscreen toggles BOTH `focus_state.up_next_open` AND
+        // `queue_drawer_open` in 1:1 lockstep (snapping hidden `queue_drawer_spring` while opaque).
         for pressed in [true, false] {
             t += 0.016;
             let _ = h.step_with_window(
@@ -10674,28 +10733,32 @@ mod tests {
             );
         }
         assert!(
-            !h.shell.focus_up_next_open(),
-            "R5: clicking Queue in Fullscreen must toggle focus_state.up_next_open"
+            h.shell.focus_up_next_open(),
+            "R5: clicking Queue in Fullscreen must open focus_state.up_next_open"
         );
         assert!(
-            !h.shell.is_queue_open(),
-            "R5: clicking Queue in Fullscreen must NOT toggle hidden queue_drawer_open"
+            h.shell.is_queue_open(),
+            "UI-2c.2c.2: clicking Queue in Fullscreen must sync queue_drawer_open 1:1"
+        );
+        assert!(
+            h.shell.queue_drawer_spring.value >= 0.999,
+            "UI-2c.2c.2: opaque Fullscreen must snap queue_drawer_spring to 1.0"
         );
         t += 0.016;
         let _ = h.step_with_window(&ctx, screen, t, Vec::new(), false, true);
         assert!(
-            h.shell.focus_state.up_next_spring.value > 0.05
+            h.shell.focus_state.up_next_spring.value > 0.01
                 && h.shell.focus_state.up_next_spring.value < 0.99,
             "R5: Focus Up Next must animate smoothly via PANEL_SLIDE, got {}",
             h.shell.focus_state.up_next_spring.value
         );
 
-        // R5c: Clicking shared player bar background in Fullscreen must NOT toggle `focus_view_open`
-        // or snap `up_next_open` back to true.
+        // R5c: Clicking shared player bar background in Fullscreen cleanly exits Fullscreen & Focus.
         let bg_pt = pos2(dock_rect.left() + 420.0, dock_rect.center().y);
+        let mut exited_fs = false;
         for pressed in [true, false] {
             t += 0.016;
-            let _ = h.step_with_window(
+            let (_, frame_out) = h.step_with_window(
                 &ctx,
                 screen,
                 t,
@@ -10711,11 +10774,15 @@ mod tests {
                 false,
                 true,
             );
+            exited_fs |= frame_out.win_actions.toggle_fullscreen;
         }
-        assert!(!h.shell.is_focus_open(), "R5: bg click in Fullscreen must not set focus_view_open");
         assert!(
-            !h.shell.focus_up_next_open(),
-            "R5: bg click in Fullscreen must not snap up_next_open back to true"
+            exited_fs,
+            "UI-2c.2c.2: bg click on playbar in Fullscreen must emit toggle_fullscreen"
+        );
+        assert!(
+            !h.shell.is_focus_open(),
+            "UI-2c.2c.2: bg click in Fullscreen must keep focus_view_open cleared"
         );
     }
 
@@ -10837,6 +10904,7 @@ mod tests {
         crate::ui::fonts::configure_vietnamese_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
 
+        h.shell.toggle_queue_drawer();
         h.shell.toggle_focus();
         let mut t = 0.0;
         let mut full = Default::default();
@@ -10890,6 +10958,322 @@ mod tests {
         assert!(
             rel_text.contains("Related Discovery Track"),
             "R1: switching Focus to Related must display input.np_related_tracks"
+        );
+    }
+
+    #[test]
+    fn linked_queue_state_syncs_1_to_1_across_focus_open_toggle_and_close() {
+        let mut h = TestShellHarness::new(M3eDestination::Explore);
+        h.state.active_track = Some(sample_track(201, "Linked Queue Track"));
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut t = 0.016;
+
+        // 1) Queue starts closed -> entering Focus must keep Up Next closed (never hardcoded true).
+        let _ = h.step(&ctx, screen, t, Vec::new(), false);
+        assert!(!h.shell.is_queue_open());
+        h.shell.toggle_focus();
+        assert!(!h.shell.focus_up_next_open());
+        for _ in 0..160 {
+            t += 0.016;
+            let _ = h.step(&ctx, screen, t, Vec::new(), false);
+            if !h.shell.needs_repaint() {
+                break;
+            }
+        }
+        assert!(h.shell.focus_spring.value >= 0.999);
+        assert!(!h.shell.focus_up_next_open());
+        assert!(!h.shell.is_queue_open());
+
+        // 2) Toggle Queue OPEN while opaque in Focus -> syncs queue_drawer_open & snaps drawer spring to 1.0.
+        h.shell.toggle_queue_in_context(false);
+        assert!(h.shell.focus_up_next_open());
+        assert!(h.shell.is_queue_open());
+        assert!(
+            h.shell.queue_drawer_spring.value >= 0.999,
+            "opaque Focus must snap queue_drawer_spring to 1.0, got {}",
+            h.shell.queue_drawer_spring.value
+        );
+
+        // 3) Close Focus -> outside Queue Drawer is ALREADY open with zero jump on the first mid-close frame!
+        h.shell.toggle_focus();
+        t += 0.032;
+        let _ = h.step(&ctx, screen, t, Vec::new(), false);
+        assert!(h.shell.is_queue_open());
+        let drawer_rect = h
+            .shell
+            .last_queue_drawer_rect()
+            .expect("Queue Drawer must already be open underneath as Focus slides down");
+        assert!(
+            drawer_rect.width() >= 250.0,
+            "expected full pre-snapped drawer width without slide-in jump, got {}",
+            drawer_rect.width()
+        );
+
+        // 4) Re-enter Focus with Queue open -> Up Next is snapped open -> toggle closed in Focus -> closes outside too!
+        h.shell.toggle_focus();
+        assert!(h.shell.focus_up_next_open());
+        for _ in 0..160 {
+            t += 0.016;
+            let _ = h.step(&ctx, screen, t, Vec::new(), false);
+            if !h.shell.needs_repaint() {
+                break;
+            }
+        }
+        h.shell.toggle_queue_drawer();
+        assert!(!h.shell.focus_up_next_open());
+        assert!(!h.shell.is_queue_open());
+        assert!(h.shell.queue_drawer_spring.value <= 0.001);
+
+        h.shell.toggle_focus();
+        t += 0.032;
+        let _ = h.step(&ctx, screen, t, Vec::new(), false);
+        assert!(
+            h.shell.last_queue_drawer_rect().is_none(),
+            "closing Queue in Focus must leave outside Queue Drawer closed when Focus exits"
+        );
+    }
+
+    #[test]
+    fn focus_top_bar_fullscreen_button_emits_toggle_fullscreen() {
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        h.state.active_track = Some(sample_track(202, "Focus Fullscreen Button"));
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+
+        h.shell.toggle_focus();
+        let mut t = 0.0;
+        for _ in 0..160 {
+            t += 0.016;
+            let _ = h.step(&ctx, screen, t, Vec::new(), false);
+            if !h.shell.needs_repaint() {
+                break;
+            }
+        }
+        assert!(h.shell.focus_spring.value >= 0.999);
+
+        // In Focus top bar right island: right edge = screen.right() - 14.0, Frame margin = 10.0.
+        // Controls from right: Close (28), gap (6), Max (28), gap (6), Min (28), gap (6), Fullscreen (28).
+        // Fullscreen center x = 1280 - 14 - 10 - (3 * 34 + 14) = 1140.0, y = TOP_BAR_H * 0.5 = 29.0.
+        let fs_btn_pt = pos2(screen.right() - 140.0, TOP_BAR_H * 0.5);
+        let mut toggled_fs = false;
+        let mut other_win_act = false;
+        for pressed in [true, false] {
+            t += 0.016;
+            let (_, frame_out) = h.step(
+                &ctx,
+                screen,
+                t,
+                vec![
+                    egui::Event::PointerMoved(fs_btn_pt),
+                    egui::Event::PointerButton {
+                        pos: fs_btn_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                false,
+            );
+            toggled_fs |= frame_out.win_actions.toggle_fullscreen;
+            other_win_act |= frame_out.win_actions.minimize
+                || frame_out.win_actions.toggle_maximize
+                || frame_out.win_actions.close;
+        }
+        assert!(
+            toggled_fs,
+            "clicking Focus top-bar Fullscreen button must emit win_actions.toggle_fullscreen"
+        );
+        assert!(
+            !other_win_act,
+            "Focus top-bar Fullscreen button click must not hit Minimize/Maximize/Close"
+        );
+    }
+
+    #[test]
+    fn playbar_background_and_artwork_clicks_exit_fullscreen_and_focus() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+
+        // (a) Non-Vibe tab (Explore): background click & artwork click both exit Fullscreen + Focus.
+        for click_artwork in [false, true] {
+            let mut h = TestShellHarness::new(M3eDestination::Explore);
+            h.state.active_track = Some(sample_track(203, "Exit Fullscreen Track"));
+            let ctx = egui::Context::default();
+            crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+            h.shell.toggle_focus();
+            let mut t = 0.016;
+            let _ = h.step_with_window(&ctx, screen, t, Vec::new(), false, true);
+            assert!(h.shell.is_focus_open());
+            let dock = h.shell.last_mini_dock_rect().expect("persistent dock in Fullscreen");
+            let click_pt = if click_artwork {
+                pos2(dock.left() + 16.0 + 26.0, dock.center().y)
+            } else {
+                pos2(dock.left() + 420.0, dock.center().y)
+            };
+            let mut exited_fs = false;
+            for pressed in [true, false] {
+                t += 0.016;
+                let (_, frame_out) = h.step_with_window(
+                    &ctx,
+                    screen,
+                    t,
+                    vec![
+                        egui::Event::PointerMoved(click_pt),
+                        egui::Event::PointerButton {
+                            pos: click_pt,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    false,
+                    true,
+                );
+                exited_fs |= frame_out.win_actions.toggle_fullscreen;
+            }
+            assert!(
+                exited_fs,
+                "Explore playbar (artwork={click_artwork}) click in Fullscreen must emit toggle_fullscreen"
+            );
+            assert!(
+                !h.shell.is_focus_open(),
+                "Explore playbar (artwork={click_artwork}) click in Fullscreen must close focus_view_open"
+            );
+        }
+
+        // (b) Vibe (Bento) tab: attached Focus player bar background click exits Fullscreen + Focus.
+        {
+            let mut h = TestShellHarness::new(M3eDestination::Bento);
+            h.state.active_track = Some(sample_track(204, "Vibe Exit Fullscreen Track"));
+            let ctx = egui::Context::default();
+            crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+            h.shell.toggle_focus();
+            let mut t = 0.016;
+            let _ = h.step_with_window(&ctx, screen, t, Vec::new(), false, true);
+            assert!(h.shell.is_focus_open());
+            let dock = h.shell.last_mini_dock_rect().expect("vibe-attached dock in Fullscreen");
+            let bg_pt = pos2(dock.left() + 420.0, dock.center().y);
+            let mut exited_fs = false;
+            for pressed in [true, false] {
+                t += 0.016;
+                let (_, frame_out) = h.step_with_window(
+                    &ctx,
+                    screen,
+                    t,
+                    vec![
+                        egui::Event::PointerMoved(bg_pt),
+                        egui::Event::PointerButton {
+                            pos: bg_pt,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    false,
+                    true,
+                );
+                exited_fs |= frame_out.win_actions.toggle_fullscreen;
+            }
+            assert!(
+                exited_fs,
+                "Vibe-attached playbar click in Fullscreen must emit toggle_fullscreen"
+            );
+            assert!(
+                !h.shell.is_focus_open(),
+                "Vibe-attached playbar click in Fullscreen must close focus_view_open"
+            );
+        }
+    }
+
+    #[test]
+    fn open_popup_and_settings_triggers_suppress_hover_tooltips() {
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        let trk = sample_track(205, "Tooltip Guard Track");
+        h.state.active_track = Some(trk.clone());
+        h.state.queue = vec![trk].into();
+        h.state.queue_index = Some(0);
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+
+        // 1) Bottom bar `MoreHoriz`: hover closed -> tooltip appears; open menu & hover -> tooltip suppressed.
+        let mut t = 0.016;
+        let (frame0, _) = h.step(&ctx, screen, t, Vec::new(), false);
+        let dock_rect = h.shell.last_mini_dock_rect().expect("dock rect");
+        fn find_left_like_40(shape: &Shape, dock: Rect) -> Option<Rect> {
+            match shape {
+                Shape::Rect(rs)
+                    if dock.contains(rs.rect.center())
+                        && rs.rect.center().x < dock.left() + 360.0
+                        && (rs.rect.width() - 40.0).abs() < 0.5
+                        && (rs.rect.height() - 40.0).abs() < 0.5 =>
+                {
+                    Some(rs.rect)
+                }
+                Shape::Vec(v) => v.iter().find_map(|s| find_left_like_40(s, dock)),
+                _ => None,
+            }
+        }
+        let like_rect = frame0
+            .shapes
+            .iter()
+            .find_map(|cs| find_left_like_40(&cs.shape, dock_rect))
+            .expect("Like 40x40 rect");
+        let more_pos = pos2(like_rect.right() + 4.0 + 18.0, dock_rect.center().y);
+
+        // Hover closed MoreHoriz long enough for egui tooltip delay.
+        let mut hovered_closed = egui::FullOutput::default();
+        for _ in 0..4 {
+            t += 0.35;
+            hovered_closed = h
+                .step(&ctx, screen, t, vec![egui::Event::PointerMoved(more_pos)], false)
+                .0;
+        }
+        assert!(
+            collect_rendered_text(&hovered_closed.shapes).contains("Tùy chọn bài hát"),
+            "closed MoreHoriz button should show hover tooltip"
+        );
+
+        // Click MoreHoriz to open context menu, then linger pointer over it -> tooltip MUST be suppressed.
+        let _ = h.click(&ctx, screen, more_pos, t + 0.02);
+        t += 0.05;
+        let mut hovered_open = egui::FullOutput::default();
+        for _ in 0..4 {
+            t += 0.35;
+            hovered_open = h
+                .step(&ctx, screen, t, vec![egui::Event::PointerMoved(more_pos)], false)
+                .0;
+        }
+        let open_text = collect_rendered_text(&hovered_open.shapes);
+        assert!(open_text.contains("Phát tiếp theo"), "MoreHoriz context menu must stay open");
+        assert!(
+            !open_text.contains("Tùy chọn bài hát"),
+            "open MoreHoriz menu must suppress hover tooltip"
+        );
+
+        // 2) Account avatar popover: open popover & linger over avatar -> only popover CTA renders
+        //    "Đăng nhập SoundCloud" (1 occurrence, zero extra hover tooltip).
+        let acct_pos = h
+            .shell
+            .last_account_btn_rect
+            .expect("account button rect")
+            .center();
+        h.account.popover_open = true;
+        let mut acct_hover = egui::FullOutput::default();
+        for _ in 0..4 {
+            t += 0.35;
+            acct_hover = h
+                .step(&ctx, screen, t, vec![egui::Event::PointerMoved(acct_pos)], false)
+                .0;
+        }
+        assert_eq!(
+            collect_rendered_text(&acct_hover.shapes)
+                .matches("Đăng nhập SoundCloud")
+                .count(),
+            1,
+            "open Account popover must suppress avatar hover tooltip (only popover CTA may render)"
         );
     }
 }
