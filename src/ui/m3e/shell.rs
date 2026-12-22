@@ -345,7 +345,7 @@ impl Default for M3eShellState {
             last_needs_repaint: false,
             shared_player_bar: SharedPlayerBarState::default(),
             focus_view_open: false,
-            focus_spring: Spring1D::new(0.0, SpringSpec::default()),
+            focus_spring: Spring1D::new(0.0, SpringSpec::focus_sheet(bong::config::M3eMotionPreset::Expressive)),
             focus_synced: false,
             focus_state: FocusViewState::default(),
             pending_drag_remove: None,
@@ -750,7 +750,7 @@ impl M3eShellState {
 
         let in_focus = self.focus_view_open || input.window_fullscreen;
         let motion = classic.appearance.m3e.motion_preset;
-        self.focus_spring.set_spec(SpringSpec::from_preset(motion));
+        self.focus_spring.set_spec(SpringSpec::focus_sheet(motion));
         if !self.focus_synced {
             self.focus_synced = true;
             if input.window_fullscreen && !self.focus_view_open {
@@ -762,132 +762,11 @@ impl M3eShellState {
         let focus_t = self.focus_spring.value.clamp(0.0, 1.0);
         let focus_visible = in_focus || focus_t > 0.005;
 
-        if in_focus && focus_t >= 0.995 {
+        if in_focus {
             self.queue_drawer_open = false;
             self.queue_drawer_t = 0.0;
             self.last_queue_drawer_rect = None;
             input.account.popover_open = false;
-
-            let mut shared_bar_repaint = false;
-            let dock_resp = egui::TopBottomPanel::bottom("m3e_shared_player_bar")
-                .exact_height(SHARED_PLAYER_BAR_H)
-                .show_separator_line(false)
-                .frame(
-                    Frame::new()
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE)
-                        .inner_margin(Margin {
-                            left: 22,
-                            right: 22,
-                            top: 4,
-                            bottom: 10,
-                        }),
-                )
-                .show(ctx, |ui| {
-                    shared_bar_repaint = self.render_shared_player_bar(
-                        ui,
-                        &palette,
-                        lang,
-                        classic,
-                        dt,
-                        true,
-                        &mut input,
-                        &mut out.player_actions,
-                    );
-                });
-            self.last_mini_dock_rect = Some(dock_resp.response.rect);
-
-            let focus_out = render_focus_view(
-                ctx,
-                &palette,
-                lang,
-                is_dark,
-                classic,
-                dt,
-                focus_t,
-                self.settings_open,
-                &mut self.focus_state,
-                &mut input,
-                &mut out,
-            );
-            if focus_out.drag_remove_queue.is_some() {
-                self.pending_drag_remove = focus_out.drag_remove_queue;
-            }
-            let mut focus_toggled = false;
-            if focus_out.close_requested {
-                self.focus_view_open = false;
-                focus_toggled = true;
-                if input.window_fullscreen {
-                    out.win_actions.toggle_fullscreen = true;
-                }
-            }
-            if focus_out.toggle_settings {
-                self.toggle_settings();
-            }
-            if std::mem::take(&mut out.player_actions.toggle_queue_drawer) {
-                self.focus_state.up_next_open = !self.focus_state.up_next_open;
-            }
-            if std::mem::take(&mut out.player_actions.toggle_now_playing) {
-                self.focus_view_open = false;
-                focus_toggled = true;
-                if input.window_fullscreen {
-                    out.win_actions.toggle_fullscreen = true;
-                }
-            }
-
-            let wp_err_str = self.wallpaper_error.map(|k| i18n::m3e_text(lang, k));
-            let settings_out = render_m3e_settings_drawer(
-                ctx,
-                self.settings_open,
-                &mut classic.appearance,
-                &mut self.settings_drawer_state,
-                M3eSettingsInput {
-                    palette: &palette,
-                    seed,
-                    lang,
-                    is_dark,
-                    edit_mode: self.bento_state.edit_mode,
-                    wallpaper_loading: self.wallpaper_loading,
-                    wallpaper_error: wp_err_str,
-                    top_inset: TOP_BAR_H,
-                    bottom_inset: SHARED_PLAYER_BAR_H,
-                },
-            );
-            self.apply_settings_drawer_output(
-                ctx,
-                lang,
-                &settings_out,
-                classic,
-                &input,
-                &mut out,
-                &mut config_changed,
-            );
-
-            let toast_theme = m3e_drag_theme(&classic.theme, &palette, is_dark);
-            out.toast_undo = crate::ui::classic::toast::render_toast(
-                ctx,
-                &toast_theme,
-                &mut classic.toast,
-                SHARED_PLAYER_BAR_H,
-                now,
-            );
-
-            handle_edge_resize_hit_targets(ctx, input.window_maximized, &mut out.win_actions);
-            self.playing_motion_active =
-                input.state.is_playing && input.window_visible && !input.window_minimized;
-            classic.arrive_active = crate::ui::arrive::is_active(ctx);
-            classic.shelf_scroll_active = crate::ui::classic::shelf::is_active(ctx);
-            classic.row_drag_active = crate::ui::row_drag::is_dragging(input.row_drag);
-            self.last_needs_repaint = focus_out.needs_repaint
-                || focus_spring_repaint
-                || focus_toggled
-                || shared_bar_repaint
-                || settings_out.needs_repaint
-                || input.state.is_buffering;
-            if self.last_needs_repaint {
-                ctx.request_repaint();
-            }
-            return out;
         }
 
         let show_bento = self.destination == M3eDestination::Bento
@@ -898,25 +777,29 @@ impl M3eShellState {
             && !initial_loading
             && is_m3e_background_loading(self.destination, &input);
 
-        // 4) Floating Top Pill Island Bar (separated Brand | Nav | Search | Actions).
+        let focus_opaque = focus_t >= 0.999;
+
+        // 4) Floating Top Pill Island Bar (skipped when 100% covered by Focus Sheet).
         let mut top_nav_repaint = false;
-        egui::TopBottomPanel::top("m3e_floating_top_bar")
-            .exact_height(TOP_BAR_H)
-            .show_separator_line(false)
-            .frame(Frame::NONE)
-            .show(ctx, |ui| {
-                top_nav_repaint = self.render_floating_top_bar(
-                    ui,
-                    &palette,
-                    lang,
-                    dt,
-                    focus_t,
-                    classic,
-                    &mut input,
-                    bg_loading,
-                    &mut out,
-                );
-            });
+        if !focus_opaque {
+            egui::TopBottomPanel::top("m3e_floating_top_bar")
+                .exact_height(TOP_BAR_H)
+                .show_separator_line(false)
+                .frame(Frame::NONE)
+                .show(ctx, |ui| {
+                    top_nav_repaint = self.render_floating_top_bar(
+                        ui,
+                        &palette,
+                        lang,
+                        dt,
+                        focus_t,
+                        classic,
+                        &mut input,
+                        bg_loading,
+                        &mut out,
+                    );
+                });
+        }
 
         // Flush debounced global search query.
         if let Some((armed_at, ref q)) = self.global_search_debounce {
@@ -1029,9 +912,10 @@ impl M3eShellState {
         let mut bento_playing_motion = false;
         let mut page_hover_repaint = false;
         let mut coarse_clock_repaint: Option<std::time::Duration> = None;
-        egui::CentralPanel::default()
-            .frame(Frame::NONE)
-            .show(ctx, |ui| {
+        if !focus_opaque {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ctx, |ui| {
                 if show_bento_now {
                     let bento_out = render_bento_canvas(
                         ui,
@@ -1086,7 +970,11 @@ impl M3eShellState {
                     let reset_scroll = std::mem::take(&mut classic.pending_scroll_reset);
                     let card_r = card_corner_radius(&classic.appearance.m3e);
 
-                    if initial_loading {
+                    let is_explore_tab = self.destination == M3eDestination::Explore
+                        && input.playlist_page.is_none()
+                        && input.artist_page.is_none();
+
+                    if initial_loading && !is_explore_tab {
                         let skel_kind = if input.playlist_page.is_some()
                             || input.artist_page.is_some()
                         {
@@ -1125,6 +1013,7 @@ impl M3eShellState {
                     }
                 }
             });
+        }
 
         if let Some(wait) = coarse_clock_repaint {
             out.debounce_repaint = Some(match out.debounce_repaint {
@@ -1145,6 +1034,7 @@ impl M3eShellState {
                 dt,
                 focus_t,
                 if show_shared_bar { SHARED_PLAYER_BAR_H } else { 0.0 },
+                self.settings_open,
                 &mut self.focus_state,
                 &mut input,
                 &mut out,
@@ -1152,6 +1042,10 @@ impl M3eShellState {
             focus_sheet_repaint = focus_out.needs_repaint;
             if focus_out.drag_remove_queue.is_some() {
                 self.pending_drag_remove = focus_out.drag_remove_queue;
+            }
+            if focus_out.toggle_settings {
+                self.toggle_settings();
+                focus_toggled_from_sheet = true;
             }
             if focus_out.close_requested {
                 self.focus_view_open = false;
@@ -1175,7 +1069,7 @@ impl M3eShellState {
         let f_toggle = std::mem::take(&mut out.player_actions.toggle_now_playing);
         if !is_vibe_discard_rerun && (q_toggle || f_toggle) {
             if q_toggle {
-                self.toggle_queue_drawer();
+                self.toggle_queue_in_context(input.window_fullscreen);
             }
             if f_toggle {
                 self.toggle_focus();
@@ -1743,8 +1637,8 @@ impl M3eShellState {
             font_medium(ui.ctx(), 12.5),
             palette.on_surface,
         );
-        let edit_btn_w = edit_g.size().x + 26.0;
-        let studio_btn_w = studio_g.size().x + 26.0;
+        let edit_btn_w = edit_g.size().x + 22.0;
+        let studio_btn_w = studio_g.size().x + 22.0;
         let compute_right_w = |compact: bool| -> f32 {
             let loader_part = if bg_loading { 24.0 + 6.0 } else { 0.0 };
             let acct_part = 30.0 + 6.0;
@@ -1772,7 +1666,7 @@ impl M3eShellState {
                 - gap * 3.0;
         }
         let search_outer_w = if remaining >= 88.0 {
-            remaining.min(220.0)
+            remaining.min(190.0)
         } else if remaining >= 42.0 {
             42.0
         } else {
@@ -1792,14 +1686,7 @@ impl M3eShellState {
         );
         let center_min_x = brand_rect.right() + gap;
         let center_max_x = (right_rect.left() - gap).max(center_min_x);
-        let cluster_w = if search_outer_w > 0.0 {
-            nav_w + gap + search_outer_w
-        } else {
-            nav_w
-        };
-        let ideal_nav_x = bar_rect.center().x - cluster_w * 0.5;
-        let max_nav_x = (center_max_x - cluster_w).max(center_min_x);
-        let nav_x = ideal_nav_x.clamp(center_min_x, max_nav_x);
+        let nav_x = center_min_x;
         let nav_rect = Rect::from_min_size(
             pos2(nav_x, island_top),
             vec2(nav_w.min((center_max_x - nav_x).max(0.0)), ISLAND_H),
@@ -1816,47 +1703,29 @@ impl M3eShellState {
             Rect::NOTHING
         };
 
-        // 1) Left Brand Island: circular 32 px `primary` badge (`B`) + bold Display `Bông`.
-        crate::ui::classic::queue::child_no_advance(
-            ui,
-            UiBuilder::new()
-                .id_salt("m3e_top_brand_island")
-                .max_rect(brand_rect)
-                .layout(Layout::top_down(Align::LEFT)),
-            |ui| {
-                ui.set_clip_rect(brand_rect.intersect(ui.clip_rect()));
-                Frame::new()
-                    .fill(island_fill)
-                    .corner_radius(pill_r)
-                    .inner_margin(Margin::same(5))
-                    .show(ui, |ui| {
-                        ui.allocate_ui_with_layout(
-                            vec2((brand_rect.width() - 10.0).max(20.0), 32.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                let (badge_rect, _) =
-                                    ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-                                ui.painter()
-                                    .circle_filled(badge_rect.center(), 16.0, palette.primary);
-                                ui.painter().text(
-                                    badge_rect.center(),
-                                    Align2::CENTER_CENTER,
-                                    "B",
-                                    font_display(ui.ctx(), 16.0),
-                                    palette.on_primary,
-                                );
-                                ui.label(
-                                    RichText::new("Bông")
-                                        .font(font_display(ui.ctx(), 17.0))
-                                        .color(palette.on_surface),
-                                );
-                                ui.add_space(4.0);
-                            },
-                        );
-                    });
-            },
-        );
+        // 1) Left Brand Island: painted purely via `ui.painter()` (zero `Sense::hover()` or widget
+        //    allocation) so dragging or double-clicking on `Bông` falls straight through to `bg_drag_resp`.
+        {
+            let painter = ui.painter().with_clip_rect(brand_rect.intersect(ui.clip_rect()));
+            painter.rect_filled(brand_rect, pill_r, island_fill);
+            let badge_center = pos2(brand_rect.left() + 5.0 + 16.0, brand_rect.center().y);
+            painter.circle_filled(badge_center, 16.0, palette.primary);
+            painter.text(
+                badge_center,
+                Align2::CENTER_CENTER,
+                "B",
+                font_display(ui.ctx(), 16.0),
+                palette.on_primary,
+            );
+            painter.galley(
+                pos2(
+                    badge_center.x + 16.0 + 8.0,
+                    brand_rect.center().y - brand_g.size().y * 0.5,
+                ),
+                brand_g,
+                palette.on_surface,
+            );
+        }
 
         // 2a) Navigation Pill (`m3e_top_nav_pill`, R_outer = 21, pad = 4 -> R_inner = 17).
         crate::ui::classic::queue::child_no_advance(
@@ -2330,7 +2199,7 @@ impl M3eShellState {
 
                             // Hairline vertical divider before Windows chrome controls.
                             let (div_r, _) =
-                                ui.allocate_exact_size(vec2(2.0, 20.0), Sense::hover());
+                                ui.allocate_exact_size(vec2(2.0, 20.0), Sense::empty());
                             ui.painter().line_segment(
                                 [
                                     pos2(div_r.center().x, div_r.top() + 2.0),
@@ -4728,6 +4597,7 @@ fn render_explore_tab(
             });
 
             let tracks = input.explore_state.current_tracks().to_vec();
+            let explore_loading = input.explore_state.is_loading_current() && tracks.is_empty();
             crate::ui::arrive::item(ui, since, 1, crate::ui::arrive::RISE, |ui| {
                 Frame::new()
                     .fill(unorm_tint(palette.surface_container_low, 0.90))
@@ -4735,6 +4605,99 @@ fn render_explore_tab(
                     .inner_margin(Margin::same(18))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        if explore_loading {
+                            let w = ui.available_width().max(260.0);
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            for _ in 0..5 {
+                                let (full_row_rect, _) =
+                                    ui.allocate_exact_size(vec2(w, 60.0), Sense::empty());
+                                if input.explore_state.kind == ChartKind::Top {
+                                    let rank_r = Rect::from_center_size(
+                                        pos2(full_row_rect.left() + 16.0, full_row_rect.center().y),
+                                        vec2(26.0, 26.0),
+                                    );
+                                    controls::m3e_skeleton_rect(
+                                        ui,
+                                        rank_r,
+                                        CornerRadius::same(8),
+                                        true,
+                                        palette,
+                                    );
+                                    let thumb_r = Rect::from_center_size(
+                                        pos2(rank_r.right() + 30.0, full_row_rect.center().y),
+                                        vec2(42.0, 42.0),
+                                    );
+                                    controls::m3e_skeleton_rect(
+                                        ui,
+                                        thumb_r,
+                                        CornerRadius::same(10),
+                                        true,
+                                        palette,
+                                    );
+                                    let tl = thumb_r.right() + 14.0;
+                                    let tw = (full_row_rect.width() - 140.0).max(60.0);
+                                    controls::m3e_skeleton_rect(
+                                        ui,
+                                        Rect::from_min_size(
+                                            pos2(tl, full_row_rect.center().y - 14.0),
+                                            vec2(tw * 0.55, 13.0),
+                                        ),
+                                        CornerRadius::same(6),
+                                        true,
+                                        palette,
+                                    );
+                                    controls::m3e_skeleton_rect(
+                                        ui,
+                                        Rect::from_min_size(
+                                            pos2(tl, full_row_rect.center().y + 4.0),
+                                            vec2(tw * 0.34, 10.0),
+                                        ),
+                                        CornerRadius::same(5),
+                                        true,
+                                        palette,
+                                    );
+                                } else {
+                                    let (left_r, right_r) =
+                                        split_two_column_row(full_row_rect, 14.0);
+                                    for cell in [left_r, right_r] {
+                                        let thumb_r = Rect::from_center_size(
+                                            pos2(cell.left() + 26.0, cell.center().y),
+                                            vec2(42.0, 42.0),
+                                        );
+                                        controls::m3e_skeleton_rect(
+                                            ui,
+                                            thumb_r,
+                                            CornerRadius::same(10),
+                                            true,
+                                            palette,
+                                        );
+                                        let tl = thumb_r.right() + 12.0;
+                                        let tw = (cell.width() - 96.0).max(48.0);
+                                        controls::m3e_skeleton_rect(
+                                            ui,
+                                            Rect::from_min_size(
+                                                pos2(tl, cell.center().y - 14.0),
+                                                vec2(tw, 13.0),
+                                            ),
+                                            CornerRadius::same(6),
+                                            true,
+                                            palette,
+                                        );
+                                        controls::m3e_skeleton_rect(
+                                            ui,
+                                            Rect::from_min_size(
+                                                pos2(tl, cell.center().y + 4.0),
+                                                vec2(tw * 0.62, 10.0),
+                                            ),
+                                            CornerRadius::same(5),
+                                            true,
+                                            palette,
+                                        );
+                                    }
+                                }
+                            }
+                            return;
+                        }
                         if tracks.is_empty() {
                             ui.label(
                                 RichText::new(i18n::m3e_text(lang, M3eTextKey::NoTracksYet))
@@ -6812,6 +6775,7 @@ mod tests {
             generation_id: 0,
             confirmed_generation_id: 0,
             active_voices: 0,
+            active_stream_preset: None,
             last_error: None,
         }
     }
@@ -9242,6 +9206,202 @@ mod tests {
                 "mixed_selection",
                 "mixed_selection",
             ]
+        );
+    }
+
+    #[test]
+    fn focus_sheet_starts_at_y_zero_with_critically_damped_spring_and_restores_tab() {
+        let mut h = TestShellHarness::new(M3eDestination::Explore);
+        h.state.active_track = Some(sample_track(81, "Unified Focus Track"));
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+
+        let mut t = 0.016;
+        let _ = h.step(&ctx, screen, t, Vec::new(), false);
+        assert_eq!(h.shell.destination, M3eDestination::Explore);
+        assert_eq!(h.shell.focus_spring.spec.damping_ratio, 1.0);
+
+        h.shell.toggle_focus();
+        let mut settled_out = egui::FullOutput::default();
+        for _ in 0..160 {
+            t += 0.016;
+            assert!(
+                (-1e-4..=1.0 + 1e-4).contains(&h.shell.focus_spring.value),
+                "critically damped focus_spring must never overshoot: {}",
+                h.shell.focus_spring.value
+            );
+            settled_out = h.step(&ctx, screen, t, Vec::new(), false).0;
+            if !h.shell.needs_repaint() {
+                break;
+            }
+        }
+        assert!(!h.shell.needs_repaint());
+
+        // Focus background sheet must start flush at y = 0.0 (zero 58 px TOP_BAR_H seam).
+        let has_y0_sheet = settled_out.shapes.iter().any(|cs| {
+            fn walk(shape: &Shape) -> bool {
+                match shape {
+                    Shape::Rect(rs)
+                        if rs.rect.left() <= 1.0
+                            && rs.rect.top() <= 0.5
+                            && rs.rect.width() >= 1200.0
+                            && rs.rect.height() >= 650.0
+                            && rs.fill.a() == 255 =>
+                    {
+                        true
+                    }
+                    Shape::Vec(v) => v.iter().any(walk),
+                    _ => false,
+                }
+            }
+            walk(&cs.shape)
+        });
+        assert!(has_y0_sheet, "Focus sheet must start at y = 0 without a TOP_BAR_H seam");
+
+        // Closing Focus restores exact previous tab (Explore).
+        h.shell.toggle_focus();
+        for _ in 0..160 {
+            t += 0.016;
+            let _ = h.step(&ctx, screen, t, Vec::new(), false);
+            if !h.shell.needs_repaint() {
+                break;
+            }
+        }
+        assert!(!h.shell.is_focus_open());
+        assert_eq!(h.shell.destination, M3eDestination::Explore);
+    }
+
+    #[test]
+    fn explore_header_chips_stay_mounted_and_interactive_during_initial_loading() {
+        let mut h = TestShellHarness::new(M3eDestination::Explore);
+        h.explore_state.kind = ChartKind::Top;
+        h.explore_state.loading_key = Some((ChartKind::Top, h.explore_state.selected_genre_id));
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+
+        let _ = h.step(&ctx, screen, 0.016, Vec::new(), false);
+        let (out, _) = h.step(&ctx, screen, 1.0, Vec::new(), false);
+        let txt = collect_rendered_text(&out.shapes);
+        let top_lbl = i18n::chart_kind_label(AppLanguage::Vi, ChartKind::Top);
+        let hot_lbl = i18n::chart_kind_label(AppLanguage::Vi, ChartKind::Trending);
+        assert!(txt.contains(top_lbl), "Top Charts chip must stay mounted while loading");
+        assert!(txt.contains(hot_lbl), "New & Hot chip must stay mounted while loading");
+
+        let find_center = |needle: &str| -> Pos2 {
+            out.shapes
+                .iter()
+                .find_map(|cs| {
+                    fn walk(shape: &Shape, needle: &str) -> Option<Rect> {
+                        match shape {
+                            Shape::Text(ts) if ts.galley.job.text == needle => {
+                                Some(Rect::from_min_size(ts.pos, ts.galley.size()))
+                            }
+                            Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                            _ => None,
+                        }
+                    }
+                    walk(&cs.shape, needle)
+                })
+                .expect("Explore chip label")
+                .center()
+        };
+
+        let hot_pos = find_center(hot_lbl);
+        let mut picked_hot = false;
+        for (i, pressed) in [true, false].into_iter().enumerate() {
+            let (_, fout) = h.step(
+                &ctx,
+                screen,
+                1.032 + i as f64 * 0.016,
+                vec![
+                    egui::Event::PointerMoved(hot_pos),
+                    egui::Event::PointerButton {
+                        pos: hot_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                false,
+            );
+            if fout.view_actions.select_explore_kind == Some(ChartKind::Trending) {
+                picked_hot = true;
+            }
+        }
+        assert!(picked_hot, "Explore filter chips must remain clickable while loading");
+    }
+
+    #[test]
+    fn brand_logo_area_does_not_block_window_drag_or_double_click_maximize() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        let _ = h.step(&ctx, screen, 0.016, Vec::new(), false);
+        let _ = h.step(&ctx, screen, 0.032, Vec::new(), false);
+
+        // Brand pill starts at left + 14, center y = TOP_BAR_H * 0.5.
+        let brand_pos = pos2(48.0, TOP_BAR_H * 0.5);
+        let (_, press_out) = h.step(
+            &ctx,
+            screen,
+            0.048,
+            vec![
+                egui::Event::PointerMoved(brand_pos),
+                egui::Event::PointerButton {
+                    pos: brand_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            false,
+        );
+        let (_, drag_out) = h.step(
+            &ctx,
+            screen,
+            0.064,
+            vec![egui::Event::PointerMoved(brand_pos + vec2(18.0, 0.0))],
+            false,
+        );
+        assert!(
+            press_out.win_actions.start_drag || drag_out.win_actions.start_drag,
+            "dragging on Bông brand area must emit start_drag"
+        );
+
+        let dbl_ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&dbl_ctx);
+        let mut h2 = TestShellHarness::new(M3eDestination::Home);
+        let _ = h2.step(&dbl_ctx, screen, 0.016, Vec::new(), false);
+        let _ = h2.step(&dbl_ctx, screen, 0.032, Vec::new(), false);
+        let mut toggled_max = false;
+        let mut t = 0.048;
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                t += 0.016;
+                let (_, fout) = h2.step(
+                    &dbl_ctx,
+                    screen,
+                    t,
+                    vec![
+                        egui::Event::PointerMoved(brand_pos),
+                        egui::Event::PointerButton {
+                            pos: brand_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    false,
+                );
+                toggled_max |= fout.win_actions.toggle_maximize;
+            }
+        }
+        assert!(
+            toggled_max,
+            "double-clicking on Bông brand area must toggle maximize"
         );
     }
 }

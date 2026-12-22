@@ -1120,6 +1120,7 @@ mod tests {
             generation_id: 1,
             confirmed_generation_id: 1,
             active_voices: 0,
+            active_stream_preset: None,
             last_error: None,
         }
     }

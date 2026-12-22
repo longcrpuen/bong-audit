@@ -17,13 +17,13 @@ use crate::ui::color::unorm_tint;
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::motion::{Spring1D, SpringSpec};
 
-/// Fixed vertex count for every resampled M3E polygon.
-pub const SHAPE_POINTS: usize = 64;
+/// Fixed vertex count for every resampled M3E polygon (`>= 160` for smooth large morph discs).
+pub const SHAPE_POINTS: usize = 160;
 pub const BACKDROP_MIN_GAP_PX: f32 = 28.0;
 pub const DASH_OUTER_HALO_SCALE: f32 = 1.075;
 pub const DASH_EXACT_CONTOUR_SCALE: f32 = 1.0;
 
-const DENSE_SAMPLES: usize = 1024;
+const DENSE_SAMPLES: usize = 2048;
 const SHAPE_COUNT: usize = 22;
 const FEATHER_PX: f32 = 1.25;
 
@@ -911,48 +911,26 @@ pub fn generate_backdrop_composition(
     };
     let mut rng = SplitMix64::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ preset_salt);
 
-    // Perimeter anchor zones surrounding the calm Center Quiet Zone.
+    // Clean low-contrast edge-bleeding organic corner contours (zero scattered small stamps).
     let anchor_specs: &[(f32, f32, f32, bool, u8)] = match preset {
         M3eBackdropPreset::Editorial => &[
-            (0.08, 0.16, 0.24, false, 0),
-            (0.92, 0.18, 0.22, false, 1),
-            (0.91, 0.88, 0.27, true, 2),
-            (0.09, 0.85, 0.16, false, 1),
-            (0.42, 0.12, 0.055, false, 4),
-            (0.64, 0.12, 0.062, true, 3),
-            (0.05, 0.50, 0.075, false, 3),
-            (0.50, 0.91, 0.068, false, 0),
-            (0.75, 0.60, 0.045, false, 4),
+            (0.00, 0.08, 0.30, false, 0),
+            (1.00, 0.14, 0.27, true, 1),
+            (0.98, 0.94, 0.33, true, 2),
         ],
         M3eBackdropPreset::Tension => &[
-            (0.09, 0.16, 0.22, true, 1),
-            (0.91, 0.17, 0.21, false, 0),
-            (0.90, 0.86, 0.25, true, 2),
-            (0.10, 0.84, 0.18, false, 3),
-            (0.35, 0.11, 0.065, false, 4),
-            (0.66, 0.13, 0.060, true, 1),
-            (0.95, 0.51, 0.070, false, 4),
-            (0.05, 0.49, 0.068, true, 2),
-            (0.48, 0.90, 0.064, false, 3),
+            (0.00, 0.10, 0.29, true, 1),
+            (1.00, 0.12, 0.27, false, 0),
+            (0.98, 0.92, 0.32, true, 2),
         ],
         M3eBackdropPreset::Gallery => &[
-            (0.07, 0.14, 0.20, false, 0),
-            (0.93, 0.15, 0.20, true, 1),
-            (0.92, 0.86, 0.22, false, 2),
-            (0.08, 0.86, 0.19, true, 0),
-            (0.30, 0.10, 0.055, false, 3),
-            (0.52, 0.09, 0.050, false, 4),
-            (0.72, 0.10, 0.055, true, 2),
-            (0.95, 0.50, 0.070, false, 3),
-            (0.05, 0.50, 0.070, false, 4),
-            (0.34, 0.91, 0.056, true, 1),
-            (0.64, 0.91, 0.056, false, 3),
+            (0.00, 0.08, 0.28, false, 0),
+            (1.00, 0.10, 0.28, true, 1),
+            (0.02, 0.92, 0.30, true, 2),
         ],
         M3eBackdropPreset::Minimal => &[
-            (0.09, 0.18, 0.22, false, 0),
-            (0.91, 0.84, 0.24, true, 2),
-            (0.90, 0.16, 0.12, false, 1),
-            (0.11, 0.84, 0.11, false, 4),
+            (0.00, 0.10, 0.30, false, 0),
+            (1.00, 0.92, 0.32, true, 1),
         ],
         M3eBackdropPreset::Clean => &[],
     };
@@ -961,8 +939,8 @@ pub fn generate_backdrop_composition(
     for (slot_idx, &(nx, ny, r_frac, dashed, tone_slot)) in anchor_specs.iter().enumerate() {
         let pick_tension = match preset {
             M3eBackdropPreset::Tension => slot_idx % 2 == 0,
-            M3eBackdropPreset::Gallery => slot_idx % 3 == 1,
-            _ => slot_idx >= 4 && slot_idx % 2 == 0,
+            M3eBackdropPreset::Gallery => slot_idx == 1,
+            _ => false,
         };
         let kind = if pick_tension {
             BACKDROP_TENSION_SHAPES[(rng.next_u64() as usize) % BACKDROP_TENSION_SHAPES.len()]
@@ -970,15 +948,15 @@ pub fn generate_backdrop_composition(
             BACKDROP_ORGANIC_SHAPES[(rng.next_u64() as usize) % BACKDROP_ORGANIC_SHAPES.len()]
         };
 
-        let base_r = (min_dim * r_frac).clamp(20.0, min_dim * 0.36);
-        let rot = rng.range(-0.55, 0.55);
+        let base_r = (min_dim * r_frac).clamp(24.0, (min_dim * 0.38).max(24.0));
+        let rot = rng.range(-0.45, 0.45);
 
         for attempt in 0..8usize {
-            let jitter_scale = if attempt == 0 { 0.02 } else { 0.045 };
+            let jitter_scale = if attempt == 0 { 0.01 } else { 0.025 };
             let jx = rng.range(-jitter_scale, jitter_scale) * w;
             let jy = rng.range(-jitter_scale, jitter_scale) * h;
-            let r_scale = 1.0 - (attempt as f32) * 0.07;
-            let r = (base_r * r_scale).max(16.0);
+            let r_scale = 1.0 - (attempt as f32) * 0.05;
+            let r = (base_r * r_scale).max(20.0);
             let center = pos2(
                 viewport_rect.left() + (nx * w + jx).clamp(0.0, w),
                 viewport_rect.top() + (ny * h + jy).clamp(0.0, h),
@@ -1001,8 +979,8 @@ pub fn generate_backdrop_composition(
 }
 
 /// Paints the deterministic Zero-Overlap M3E Expressive Backdrop across all 5 presets
-/// (`Editorial`, `Tension`, `Gallery`, `Minimal`, `Clean`) with exact `1.0×` or `1.075×`
-/// dashed contours derived directly from each shape's 64-point vertices.
+/// (`Editorial`, `Tension`, `Gallery`, `Minimal`, `Clean`) with clean low-contrast
+/// edge-bleeding organic contours (zero scattered stamps, zero surface_tint, zero blur).
 pub fn paint_m3e_backdrop(
     painter: &Painter,
     viewport_rect: Rect,
@@ -1017,43 +995,14 @@ pub fn paint_m3e_backdrop(
     let clipped = painter.with_clip_rect(viewport_rect);
     clipped.rect_filled(viewport_rect, egui::CornerRadius::ZERO, palette.bg_base);
 
-    if preset != M3eBackdropPreset::Clean {
-        // Subtle static organic bottom-right RoundedPolygon morph silhouette outside Center Quiet Zone.
-        let min_dim = viewport_rect.width().min(viewport_rect.height());
-        let morph_r = (min_dim * 0.42).clamp(110.0, 400.0);
-        let morph_center = pos2(
-            viewport_rect.right() - morph_r * 0.28,
-            viewport_rect.bottom() - morph_r * 0.20,
-        );
-        let morph_poly = rotate_polygon(
-            &morph_shapes(
-                M3eShapeKind::Puffy.polygon(),
-                M3eShapeKind::Cookie9.polygon(),
-                0.38,
-            ),
-            -0.28,
-        );
-        let morph_rect = Rect::from_center_size(morph_center, Vec2::splat(morph_r * 2.0));
-        paint_morphed_artwork(
-            &clipped,
-            morph_rect,
-            &morph_poly,
-            None,
-            unorm_tint(palette.bg_lobe, 0.26),
-            Color32::WHITE,
-        );
-    }
-
     let instances = generate_backdrop_composition(viewport_rect, preset, seed);
     for inst in instances {
         let poly = rotate_polygon(inst.kind.polygon(), inst.rotation_rad);
         let rect = Rect::from_center_size(inst.center, Vec2::splat(inst.radius * 2.0));
         let fill = match inst.tone_slot {
-            0 => unorm_tint(palette.bg_pastel, 0.88),
-            1 => unorm_tint(palette.bg_lobe, 0.90),
-            2 => unorm_tint(palette.bg_scallop, 0.92),
-            3 => unorm_tint(palette.bg_doodle, 0.78),
-            _ => unorm_tint(palette.bg_doodle_2, 0.82),
+            0 => unorm_tint(palette.bg_pastel, 0.22),
+            1 => unorm_tint(palette.bg_lobe, 0.24),
+            _ => unorm_tint(palette.bg_scallop, 0.20),
         };
         paint_morphed_artwork(&clipped, rect, &poly, None, fill, Color32::WHITE);
         if inst.dashed {
@@ -1064,7 +1013,7 @@ pub fn paint_m3e_backdrop(
                 &pts,
                 dash_px,
                 dash_px,
-                Stroke::new(2.0_f32, unorm_tint(palette.bg_dash, 0.72)),
+                Stroke::new(1.5_f32, unorm_tint(palette.bg_dash, 0.28)),
             );
         }
     }
@@ -1604,10 +1553,10 @@ mod tests {
     use crate::ui::m3e::color::{DEFAULT_M3E_SEED, M3eColorScheme, M3eContrast, generate_palette};
 
     #[test]
-    fn all_22_shapes_have_64_finite_points_unit_radius_cw_winding_and_top_phase() {
-        assert!((48..=64).contains(&SHAPE_POINTS));
-        assert_eq!(SHAPE_POINTS, 64);
-        assert_eq!(M3eShapeKind::ALL.len(), 22);
+    fn all_22_shapes_have_160_finite_points_unit_radius_cw_winding_and_top_phase() {
+        const { assert!(SHAPE_POINTS >= 160) };
+        const { assert!(SHAPE_POINTS == 160) };
+        const { assert!(M3eShapeKind::ALL.len() == 22) };
 
         for &kind in M3eShapeKind::ALL {
             let poly = kind.polygon();
@@ -1833,7 +1782,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(mesh_count >= 4, "expected >= 4 backdrop meshes, got {mesh_count}");
+        assert!(mesh_count >= 3, "expected >= 3 backdrop meshes, got {mesh_count}");
         assert!(dash_lines >= 2, "expected dashed stroke segments, got {dash_lines}");
 
         let mut tile = HoverMorphTileState::default();
@@ -1871,7 +1820,13 @@ mod tests {
                         !placed.is_empty(),
                         "Non-Clean preset {preset:?} seed={seed} must emit shapes"
                     );
+                    let min_dim = vp.width().min(vp.height());
                     for i in 0..placed.len() {
+                        assert!(
+                            placed[i].radius >= min_dim * 0.15,
+                            "Small decorative stamps must be excluded from backdrop ({preset:?}: r={})",
+                            placed[i].radius
+                        );
                         assert!(placed[i].radius.is_finite() && placed[i].radius > 0.0);
                         for j in (i + 1)..placed.len() {
                             let dist = placed[i].center.distance(placed[j].center);

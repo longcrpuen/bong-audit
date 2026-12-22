@@ -2503,6 +2503,7 @@ mod tests {
             generation_id: 1,
             confirmed_generation_id: 1,
             active_voices: 0,
+            active_stream_preset: None,
             last_error: None,
         };
         let ram = ProcessMemoryMb::default();
@@ -2678,6 +2679,7 @@ mod tests {
                 generation_id: 1,
                 confirmed_generation_id: 1,
                 active_voices: 0,
+                active_stream_preset: None,
                 last_error: None,
             };
             let mut storage = cache::Storage::default();
@@ -2787,6 +2789,7 @@ mod tests {
             generation_id: 1,
             confirmed_generation_id: 1,
             active_voices: 0,
+            active_stream_preset: None,
             last_error: None,
         };
         let ram = ProcessMemoryMb::default();
@@ -2935,6 +2938,7 @@ mod tests {
             generation_id: 1,
             confirmed_generation_id: 1,
             active_voices: 0,
+            active_stream_preset: None,
             last_error: None,
         };
         let ram = ProcessMemoryMb::default();

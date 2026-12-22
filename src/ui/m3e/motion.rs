@@ -36,6 +36,16 @@ impl SpringSpec {
             M3eMotionPreset::Fluid => Self::new(200.0, 0.82),
         }
     }
+
+    /// Critically damped (`zeta = 1.0`, zero overshoot) Focus sheet spring tokens.
+    #[inline]
+    pub const fn focus_sheet(preset: M3eMotionPreset) -> Self {
+        match preset {
+            M3eMotionPreset::Expressive => Self::new(380.0, 1.0),
+            M3eMotionPreset::Standard => Self::new(700.0, 1.0),
+            M3eMotionPreset::Fluid => Self::new(220.0, 1.0),
+        }
+    }
 }
 
 impl Default for SpringSpec {
@@ -362,5 +372,44 @@ mod tests {
             prev = y;
         }
         assert!((prev - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn focus_sheet_spring_is_critically_damped_with_zero_overshoot() {
+        for preset in M3eMotionPreset::ALL {
+            let spec = SpringSpec::focus_sheet(preset);
+            assert_eq!(spec.damping_ratio, 1.0);
+
+            let mut open = Spring1D::new(0.0, spec);
+            open.set_target(1.0);
+            for _ in 0..180 {
+                let moving = open.step(1.0 / 60.0);
+                assert!(
+                    (-1e-4..=1.0 + 1e-4).contains(&open.value),
+                    "{preset:?} focus open overshot bounds: {}",
+                    open.value
+                );
+                if !moving {
+                    break;
+                }
+            }
+            assert!(open.is_settled());
+            assert_eq!(open.value, 1.0);
+
+            open.set_target(0.0);
+            for _ in 0..180 {
+                let moving = open.step(1.0 / 60.0);
+                assert!(
+                    (-1e-4..=1.0 + 1e-4).contains(&open.value),
+                    "{preset:?} focus close overshot bounds: {}",
+                    open.value
+                );
+                if !moving {
+                    break;
+                }
+            }
+            assert!(open.is_settled());
+            assert_eq!(open.value, 0.0);
+        }
     }
 }

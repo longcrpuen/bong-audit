@@ -48,10 +48,18 @@ static INTER_REGULAR: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.t
 static INTER_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/Inter-Medium.ttf");
 static INTER_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-SemiBold.ttf");
 static INTER_EXTRABOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-ExtraBold.ttf");
-static PJS_REGULAR: &[u8] = include_bytes!("../../assets/fonts/PlusJakartaSans-Regular.ttf");
-static PJS_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/PlusJakartaSans-Medium.ttf");
-static PJS_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/PlusJakartaSans-SemiBold.ttf");
-static PJS_BOLD: &[u8] = include_bytes!("../../assets/fonts/PlusJakartaSans-Bold.ttf");
+static GSF_BODY: &[u8] = include_bytes!("../../assets/fonts/GoogleSansFlex-Body.ttf");
+static GSF_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/GoogleSansFlex-Medium.ttf");
+static GSF_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/GoogleSansFlex-SemiBold.ttf");
+static GSF_ITALIC: &[u8] = include_bytes!("../../assets/fonts/GoogleSansFlex-Italic.ttf");
+static GSF_DISPLAY_ROUND: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-DisplayRound.ttf");
+static GSF_DISPLAY_TALL: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-DisplayTall.ttf");
+static GSF_DISPLAY_SLANT: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-DisplaySlant.ttf");
+static GSC_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/GoogleSansCode-Medium.ttf");
+static GSC_BOLD: &[u8] = include_bytes!("../../assets/fonts/GoogleSansCode-Bold.ttf");
 static LUCIDE: &[u8] = include_bytes!("../../assets/fonts/lucide.ttf");
 static JETBRAINS_MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
 
@@ -104,6 +112,11 @@ pub fn m3e_semibold(size: f32) -> FontId {
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn m3e_display(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("m3e_display".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_display_round(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_display_round".into()))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -226,63 +239,6 @@ fn load_windows_fallback_fonts_uncached() -> Vec<(String, Arc<FontData>)> {
 fn load_windows_fallback_fonts() -> &'static [(String, Arc<FontData>)] {
     static FALLBACKS: OnceLock<Vec<(String, Arc<FontData>)>> = OnceLock::new();
     FALLBACKS.get_or_init(load_windows_fallback_fonts_uncached)
-}
-
-#[cfg(windows)]
-struct WindowsM3ePairingBytes {
-    bahnschrift: Option<&'static [u8]>,
-    cambria_bold: Option<&'static [u8]>,
-    sitka_vf: Option<&'static [u8]>,
-    cambria_ttc: Option<&'static [u8]>,
-    georgia_bold: Option<&'static [u8]>,
-    georgia_reg: Option<&'static [u8]>,
-    consolas_bold: Option<&'static [u8]>,
-    cascadia_mono: Option<&'static [u8]>,
-}
-
-#[cfg(windows)]
-fn load_windows_m3e_pairing_fonts() -> &'static WindowsM3ePairingBytes {
-    static PAIRING_FONTS: OnceLock<WindowsM3ePairingBytes> = OnceLock::new();
-    PAIRING_FONTS.get_or_init(|| {
-        let fonts_dir = windows_fonts_dir();
-        let map_opt = |name: &str| map_file_readonly_static(&fonts_dir.join(name));
-        WindowsM3ePairingBytes {
-            bahnschrift: map_opt("bahnschrift.ttf"),
-            cambria_bold: map_opt("cambriab.ttf"),
-            sitka_vf: map_opt("SitkaVF.ttf"),
-            cambria_ttc: map_opt("cambria.ttc"),
-            georgia_bold: map_opt("georgiab.ttf"),
-            georgia_reg: map_opt("georgia.ttf"),
-            consolas_bold: map_opt("consolab.ttf"),
-            cascadia_mono: map_opt("CascadiaMono.ttf"),
-        }
-    })
-}
-
-#[cfg(not(windows))]
-struct WindowsM3ePairingBytes {
-    bahnschrift: Option<&'static [u8]>,
-    cambria_bold: Option<&'static [u8]>,
-    sitka_vf: Option<&'static [u8]>,
-    cambria_ttc: Option<&'static [u8]>,
-    georgia_bold: Option<&'static [u8]>,
-    georgia_reg: Option<&'static [u8]>,
-    consolas_bold: Option<&'static [u8]>,
-    cascadia_mono: Option<&'static [u8]>,
-}
-
-#[cfg(not(windows))]
-fn load_windows_m3e_pairing_fonts() -> &'static WindowsM3ePairingBytes {
-    &WindowsM3ePairingBytes {
-        bahnschrift: None,
-        cambria_bold: None,
-        sitka_vf: None,
-        cambria_ttc: None,
-        georgia_bold: None,
-        georgia_reg: None,
-        consolas_bold: None,
-        cascadia_mono: None,
-    }
 }
 
 /// Builds 5-weight Vietnamese-safe `FontDefinitions` (`Proportional` 400, `"light"` 300,
@@ -486,44 +442,35 @@ pub fn build_font_definitions(family: UiFontFamily, all_bold: bool) -> FontDefin
 }
 
 /// Builds `FontDefinitions` for M3E Expressive across 4 Vietnamese-safe `M3eFontPairing`
-/// presets (`Rounded`, `Geometric`, `Editorial`, `Mono`), keeping Classic families untouched.
+/// presets (`Rounded`, `Geometric`, `Editorial`, `Mono`) using static-baked Google Sans Flex
+/// and Google Sans Code fonts, keeping Classic families untouched.
 pub fn build_m3e_font_definitions(all_bold: bool, pairing: M3eFontPairing) -> FontDefinitions {
     let mut fonts = build_font_definitions(UiFontFamily::Inter, all_bold);
-    let pjs_regular = "pjs_regular".to_owned();
-    let pjs_medium = "pjs_medium".to_owned();
-    let pjs_semibold = "pjs_semibold".to_owned();
-    let pjs_bold = "pjs_bold".to_owned();
+    let gsf_body = "gsf_body".to_owned();
+    let gsf_medium = "gsf_medium".to_owned();
+    let gsf_semibold = "gsf_semibold".to_owned();
+    let gsf_italic = "gsf_italic".to_owned();
+    let gsf_display_round = "gsf_display_round".to_owned();
+    let gsf_display_tall = "gsf_display_tall".to_owned();
+    let gsf_display_slant = "gsf_display_slant".to_owned();
+    let gsc_medium = "gsc_medium".to_owned();
+    let gsc_bold = "gsc_bold".to_owned();
 
-    fonts
-        .font_data
-        .insert(pjs_regular.clone(), Arc::new(FontData::from_static(PJS_REGULAR)));
-    fonts
-        .font_data
-        .insert(pjs_medium.clone(), Arc::new(FontData::from_static(PJS_MEDIUM)));
-    fonts
-        .font_data
-        .insert(pjs_semibold.clone(), Arc::new(FontData::from_static(PJS_SEMIBOLD)));
-    fonts
-        .font_data
-        .insert(pjs_bold.clone(), Arc::new(FontData::from_static(PJS_BOLD)));
-
-    let sys = load_windows_m3e_pairing_fonts();
-    let mut insert_sys = |key: &str, bytes: Option<&'static [u8]>, ttc_idx: u32| -> Option<String> {
-        bytes.map(|b| {
-            let mut fd = FontData::from_static(b);
-            fd.index = ttc_idx;
-            fonts.font_data.insert(key.to_owned(), Arc::new(fd));
-            key.to_owned()
-        })
-    };
-    let bahnschrift = insert_sys("m3e_bahnschrift", sys.bahnschrift, 0);
-    let cambria_b = insert_sys("m3e_cambria_bold", sys.cambria_bold, 0);
-    let sitka_vf = insert_sys("m3e_sitka_vf", sys.sitka_vf, 0);
-    let cambria_reg = insert_sys("m3e_cambria_reg", sys.cambria_ttc, 0);
-    let g_bold = insert_sys("m3e_georgia_bold", sys.georgia_bold, 0);
-    let g_reg = insert_sys("m3e_georgia_reg", sys.georgia_reg, 0);
-    let c_bold = insert_sys("m3e_consolas_bold", sys.consolas_bold, 0);
-    let cascadia_mono = insert_sys("m3e_cascadia_mono", sys.cascadia_mono, 0);
+    for (key, bytes) in [
+        (&gsf_body, GSF_BODY),
+        (&gsf_medium, GSF_MEDIUM),
+        (&gsf_semibold, GSF_SEMIBOLD),
+        (&gsf_italic, GSF_ITALIC),
+        (&gsf_display_round, GSF_DISPLAY_ROUND),
+        (&gsf_display_tall, GSF_DISPLAY_TALL),
+        (&gsf_display_slant, GSF_DISPLAY_SLANT),
+        (&gsc_medium, GSC_MEDIUM),
+        (&gsc_bold, GSC_BOLD),
+    ] {
+        fonts
+            .font_data
+            .insert(key.clone(), Arc::new(FontData::from_static(bytes)));
+    }
 
     let fallback_keys: Vec<String> = load_windows_fallback_fonts()
         .iter()
@@ -537,30 +484,42 @@ pub fn build_m3e_font_definitions(all_bold: bool, pairing: M3eFontPairing) -> Fo
             .insert(FontFamily::Name(name.into()), chain);
     };
 
-    let opt_push = |chain: &mut Vec<String>, opt: Option<String>| {
-        if let Some(k) = opt {
-            chain.push(k);
-        }
-    };
-
-    let mut mono_bold_chain = Vec::new();
-    opt_push(&mut mono_bold_chain, c_bold.clone());
-    opt_push(&mut mono_bold_chain, cascadia_mono.clone());
-    mono_bold_chain.push("bong_mono".to_owned());
-    mono_bold_chain.push("inter_regular".to_owned());
-    add_m3e_fam("m3e_mono_bold", mono_bold_chain);
+    add_m3e_fam(
+        "m3e_display_round",
+        vec![
+            gsf_display_round.clone(),
+            "inter_extrabold".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_mono_bold",
+        vec![
+            gsc_bold.clone(),
+            gsc_medium.clone(),
+            "bong_mono".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
 
     match pairing {
         M3eFontPairing::Rounded => {
-            add_m3e_fam("m3e_body", vec![pjs_regular, "inter_regular".to_owned()]);
+            add_m3e_fam(
+                "m3e_body",
+                vec![gsf_body.clone(), "inter_regular".to_owned()],
+            );
             add_m3e_fam(
                 "m3e_medium",
-                vec![pjs_medium, "inter_medium".to_owned(), "inter_regular".to_owned()],
+                vec![
+                    gsf_medium.clone(),
+                    "inter_medium".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
             );
             add_m3e_fam(
                 "m3e_semibold",
                 vec![
-                    pjs_semibold,
+                    gsf_semibold.clone(),
                     "inter_semibold".to_owned(),
                     "inter_regular".to_owned(),
                 ],
@@ -568,101 +527,105 @@ pub fn build_m3e_font_definitions(all_bold: bool, pairing: M3eFontPairing) -> Fo
             add_m3e_fam(
                 "m3e_display",
                 vec![
-                    pjs_bold,
+                    gsf_display_round,
                     "inter_extrabold".to_owned(),
                     "inter_regular".to_owned(),
                 ],
             );
         }
         M3eFontPairing::Geometric => {
-            let mut body_chain = Vec::new();
-            opt_push(&mut body_chain, bahnschrift.clone());
-            body_chain.push("inter_regular".to_owned());
-            add_m3e_fam("m3e_body", body_chain);
-
-            let mut med_chain = Vec::new();
-            opt_push(&mut med_chain, bahnschrift.clone());
-            med_chain.push("inter_medium".to_owned());
-            med_chain.push("inter_regular".to_owned());
-            add_m3e_fam("m3e_medium", med_chain);
-
-            let mut sb_chain = Vec::new();
-            opt_push(&mut sb_chain, bahnschrift.clone());
-            sb_chain.push("inter_semibold".to_owned());
-            sb_chain.push("inter_regular".to_owned());
-            add_m3e_fam("m3e_semibold", sb_chain);
-
-            let mut disp_chain = Vec::new();
-            opt_push(&mut disp_chain, bahnschrift);
-            disp_chain.push("inter_extrabold".to_owned());
-            disp_chain.push("inter_regular".to_owned());
-            add_m3e_fam("m3e_display", disp_chain);
+            add_m3e_fam(
+                "m3e_body",
+                vec![gsf_body.clone(), "inter_regular".to_owned()],
+            );
+            add_m3e_fam(
+                "m3e_medium",
+                vec![
+                    gsf_medium.clone(),
+                    "inter_medium".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
+            add_m3e_fam(
+                "m3e_semibold",
+                vec![
+                    gsf_semibold.clone(),
+                    "inter_semibold".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
+            add_m3e_fam(
+                "m3e_display",
+                vec![
+                    gsf_display_tall.clone(),
+                    "inter_extrabold".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
         }
         M3eFontPairing::Editorial => {
-            let mut body_chain = Vec::new();
-            opt_push(&mut body_chain, sitka_vf.clone());
-            opt_push(&mut body_chain, cambria_reg.clone());
-            opt_push(&mut body_chain, g_reg.clone());
-            body_chain.push(pjs_regular);
-            body_chain.push("inter_regular".to_owned());
-            add_m3e_fam("m3e_body", body_chain);
-
-            let mut med_chain = Vec::new();
-            opt_push(&mut med_chain, sitka_vf.clone());
-            opt_push(&mut med_chain, cambria_reg);
-            opt_push(&mut med_chain, g_reg);
-            med_chain.push(pjs_medium);
-            med_chain.push("inter_medium".to_owned());
-            med_chain.push("inter_regular".to_owned());
-            add_m3e_fam("m3e_medium", med_chain);
-
-            let mut sb_chain = Vec::new();
-            opt_push(&mut sb_chain, cambria_b.clone());
-            opt_push(&mut sb_chain, sitka_vf.clone());
-            opt_push(&mut sb_chain, g_bold.clone());
-            sb_chain.push(pjs_semibold);
-            sb_chain.push("inter_semibold".to_owned());
-            sb_chain.push("inter_regular".to_owned());
-            add_m3e_fam("m3e_semibold", sb_chain);
-
-            let mut disp_chain = Vec::new();
-            opt_push(&mut disp_chain, cambria_b);
-            opt_push(&mut disp_chain, sitka_vf);
-            opt_push(&mut disp_chain, g_bold);
-            disp_chain.push(pjs_bold);
-            disp_chain.push("inter_extrabold".to_owned());
-            disp_chain.push("inter_regular".to_owned());
-            add_m3e_fam("m3e_display", disp_chain);
+            add_m3e_fam(
+                "m3e_body",
+                vec![gsf_body.clone(), "inter_regular".to_owned()],
+            );
+            add_m3e_fam(
+                "m3e_medium",
+                vec![
+                    gsf_italic,
+                    gsf_medium.clone(),
+                    "inter_medium".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
+            add_m3e_fam(
+                "m3e_semibold",
+                vec![
+                    gsf_semibold,
+                    "inter_semibold".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
+            add_m3e_fam(
+                "m3e_display",
+                vec![
+                    gsf_display_slant,
+                    "inter_extrabold".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
         }
         M3eFontPairing::Mono => {
-            let mut body_chain = Vec::new();
-            opt_push(&mut body_chain, cascadia_mono.clone());
-            body_chain.push("bong_mono".to_owned());
-            body_chain.push("inter_regular".to_owned());
-            add_m3e_fam("m3e_body", body_chain);
-
-            let mut med_chain = Vec::new();
-            opt_push(&mut med_chain, cascadia_mono.clone());
-            med_chain.push("bong_mono".to_owned());
-            med_chain.push("inter_medium".to_owned());
-            med_chain.push("inter_regular".to_owned());
-            add_m3e_fam("m3e_medium", med_chain);
-
-            let mut sb_chain = Vec::new();
-            opt_push(&mut sb_chain, c_bold.clone());
-            opt_push(&mut sb_chain, cascadia_mono.clone());
-            sb_chain.push("bong_mono".to_owned());
-            sb_chain.push("inter_semibold".to_owned());
-            sb_chain.push("inter_regular".to_owned());
-            add_m3e_fam("m3e_semibold", sb_chain);
-
-            let mut disp_chain = Vec::new();
-            opt_push(&mut disp_chain, c_bold);
-            opt_push(&mut disp_chain, cascadia_mono);
-            disp_chain.push("bong_mono".to_owned());
-            disp_chain.push("inter_extrabold".to_owned());
-            disp_chain.push("inter_regular".to_owned());
-            add_m3e_fam("m3e_display", disp_chain);
+            add_m3e_fam(
+                "m3e_body",
+                vec![gsc_medium.clone(), gsf_body, "inter_regular".to_owned()],
+            );
+            add_m3e_fam(
+                "m3e_medium",
+                vec![
+                    gsc_medium.clone(),
+                    gsf_medium,
+                    "inter_medium".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
+            add_m3e_fam(
+                "m3e_semibold",
+                vec![
+                    gsc_bold.clone(),
+                    gsc_medium,
+                    "inter_semibold".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
+            add_m3e_fam(
+                "m3e_display",
+                vec![
+                    gsc_bold,
+                    gsf_display_tall,
+                    "inter_extrabold".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
         }
     }
     fonts
@@ -956,5 +919,85 @@ mod tests {
             display_heads.len() >= 3,
             "expected distinct M3E display chains across pairings, got {display_heads:?}"
         );
+    }
+
+    fn sfnt_has_table(bytes: &[u8], tag: &[u8; 4]) -> bool {
+        if bytes.len() < 12 {
+            return false;
+        }
+        let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+        for i in 0..num_tables {
+            let off = 12 + i * 16;
+            if off + 4 <= bytes.len() && &bytes[off..off + 4] == tag {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn baked_google_sans_fonts_are_static_have_valid_space_advance_and_full_vietnamese_nfc() {
+        let viet_nfc = concat!(
+            "aàáảãạăằắẳẵặâầấẩẫậ",
+            "eèéẻẽẹêềếểễệ",
+            "iìíỉĩị",
+            "oòóỏõọôồốổỗộơờớởỡợ",
+            "uùúủũụưừứửữự",
+            "yỳýỷỹỵ",
+            "đĐĂÂÊÔƠƯ"
+        );
+        let all_baked = [
+            ("GoogleSansFlex-Body", GSF_BODY, true),
+            ("GoogleSansFlex-Medium", GSF_MEDIUM, true),
+            ("GoogleSansFlex-SemiBold", GSF_SEMIBOLD, true),
+            ("GoogleSansFlex-Italic", GSF_ITALIC, true),
+            ("GoogleSansFlex-DisplayRound", GSF_DISPLAY_ROUND, true),
+            ("GoogleSansFlex-DisplayTall", GSF_DISPLAY_TALL, false),
+            ("GoogleSansFlex-DisplaySlant", GSF_DISPLAY_SLANT, true),
+            ("GoogleSansCode-Medium", GSC_MEDIUM, true),
+            ("GoogleSansCode-Bold", GSC_BOLD, true),
+        ];
+
+        for (name, bytes, check_wide_space) in all_baked {
+            assert!(
+                !sfnt_has_table(bytes, b"fvar"),
+                "{name} must strip variable fvar table"
+            );
+            assert!(
+                !sfnt_has_table(bytes, b"gvar"),
+                "{name} must strip variable gvar table"
+            );
+
+            // Test each baked font in isolation (no Inter fallback) so U+0020 and Vietnamese
+            // coverage are guaranteed directly in the baked font itself.
+            let mut single = FontDefinitions::empty();
+            single
+                .font_data
+                .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
+            single
+                .families
+                .insert(FontFamily::Proportional, vec![name.to_owned()]);
+            let ctx = egui::Context::default();
+            ctx.set_fonts(single);
+            let font_sz = 24.0;
+            let _ = ctx.run(Default::default(), |ctx| {
+                ctx.fonts(|f| {
+                    let fid = FontId::new(font_sz, FontFamily::Proportional);
+                    let space_em = f.glyph_width(&fid, ' ') / font_sz;
+                    let min_space = if check_wide_space { 0.22 } else { 0.18 };
+                    assert!(
+                        space_em >= min_space,
+                        "{name} U+0020 advance width {space_em:.4} em < {min_space} em"
+                    );
+                    for ch in viet_nfc.chars() {
+                        assert!(
+                            f.has_glyph(&fid, ch),
+                            "{name} missing Vietnamese NFC glyph '{ch}' (U+{:04X})",
+                            ch as u32
+                        );
+                    }
+                });
+            });
+        }
     }
 }

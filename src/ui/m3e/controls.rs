@@ -1033,13 +1033,13 @@ pub fn m3e_utility_button_group(
 pub const STANDARD_BUTTON_GROUP_GAP: f32 = 12.0;
 /// Horizontal gap between segments in `m3e_connected_button_group`.
 pub const CONNECTED_BUTTON_GROUP_GAP: f32 = 2.0;
-const STANDARD_BUTTON_GROUP_ROW_GAP: f32 = 8.0;
 
 /// Persistent spring state for dynamically sized M3E standard and connected button groups.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DynamicButtonGroupState {
     pub press_springs: Vec<Spring1D>,
     pub select_springs: Vec<Spring1D>,
+    pub last_pressed: Vec<bool>,
     synced_len: usize,
 }
 
@@ -1049,6 +1049,7 @@ impl DynamicButtonGroupState {
         if self.synced_len != n
             || self.select_springs.len() != n
             || self.press_springs.len() != n
+            || self.last_pressed.len() != n
         {
             let spec = SpringSpec::from_preset(motion);
             self.press_springs = vec![Spring1D::new(0.0, FAST_SPATIAL); n];
@@ -1056,6 +1057,7 @@ impl DynamicButtonGroupState {
                 .iter()
                 .map(|&sel| Spring1D::new(if sel { 1.0 } else { 0.0 }, spec))
                 .collect();
+            self.last_pressed = vec![false; n];
             self.synced_len = n;
         }
     }
@@ -1190,8 +1192,9 @@ pub fn standard_button_group_widths(base_widths: &[f32], active_factors: &[f32])
     widths
 }
 
-/// M3E Standard Button Group with wrapping rows (`12 px` horizontal / `8 px` vertical gaps),
-/// `+15%` active/pressed width expansion with neighbor squish, and pill-to-squircle corner morph.
+/// M3E Standard Button Group in a single row (`12 px` horizontal gaps, horizontal scroll if
+/// narrower than total pills), `+15%` active/pressed width expansion with neighbor squish,
+/// same-frame hit/draw parity, and pill-to-squircle corner morph.
 #[allow(clippy::too_many_arguments)]
 pub fn m3e_standard_button_group<T: Copy + PartialEq>(
     ui: &mut Ui,
@@ -1203,7 +1206,8 @@ pub fn m3e_standard_button_group<T: Copy + PartialEq>(
     motion: M3eMotionPreset,
     state: &mut DynamicButtonGroupState,
 ) -> (Option<T>, bool) {
-    if options.is_empty() {
+    let n = options.len();
+    if n == 0 {
         return (None, false);
     }
 
@@ -1219,118 +1223,80 @@ pub fn m3e_standard_button_group<T: Copy + PartialEq>(
         })
         .collect();
 
-    let avail_w = ui.available_width().max(48.0);
-    let mut rows: Vec<Vec<usize>> = Vec::new();
-    let mut cur_row: Vec<usize> = Vec::new();
-    let mut cur_w = 0.0_f32;
-    for (idx, &bw) in base_widths.iter().enumerate() {
-        let next_w = if cur_row.is_empty() {
-            bw
-        } else {
-            cur_w + STANDARD_BUTTON_GROUP_GAP + bw
-        };
-        if !cur_row.is_empty() && next_w > avail_w + 0.5 {
-            rows.push(cur_row);
-            cur_row = vec![idx];
-            cur_w = bw;
-        } else {
-            cur_row.push(idx);
-            cur_w = next_w;
-        }
-    }
-    if !cur_row.is_empty() {
-        rows.push(cur_row);
-    }
-
     let selected: Vec<bool> = options.iter().map(|(v, _)| *v == active).collect();
     state.ensure_synced(&selected, motion);
-    let hit_factors = state.factors();
-
-    let mut responses: Vec<Option<Response>> = vec![None; options.len()];
-    let mut row_rects: Vec<Rect> = Vec::with_capacity(rows.len());
-    let base_id = ui.id().with(id_salt);
-
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = STANDARD_BUTTON_GROUP_ROW_GAP;
-        for row in &rows {
-            let row_base: Vec<f32> = row.iter().map(|&i| base_widths[i]).collect();
-            let row_hit_f: Vec<f32> = row.iter().map(|&i| hit_factors[i]).collect();
-            let row_hit_w = standard_button_group_widths(&row_base, &row_hit_f);
-            let total_row_w = row_base.iter().sum::<f32>()
-                + STANDARD_BUTTON_GROUP_GAP * (row.len().saturating_sub(1) as f32);
-            let (row_rect, _) = ui.allocate_exact_size(vec2(total_row_w, h), Sense::hover());
-            row_rects.push(row_rect);
-
-            let mut x = row_rect.left();
-            for (pos, &opt_idx) in row.iter().enumerate() {
-                let w = row_hit_w[pos];
-                let hit_rect = Rect::from_min_size(pos2(x, row_rect.top()), vec2(w, h));
-                let resp = ui
-                    .interact(hit_rect, base_id.with(opt_idx), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                responses[opt_idx] = Some(resp);
-                x += w + STANDARD_BUTTON_GROUP_GAP;
-            }
-        }
-    });
-
-    let pressed: Vec<bool> = responses
-        .iter()
-        .map(|r| r.as_ref().is_some_and(Response::is_pointer_button_down_on))
-        .collect();
+    let prev_pressed = state.last_pressed.clone();
     let dt = ui.input(|i| i.stable_dt);
-    let needs_repaint = state.step(&pressed, &selected, motion, dt);
+    let mut needs_repaint = state.step(&prev_pressed, &selected, motion, dt);
 
-    let draw_factors = state.factors();
-
-    let mut chosen = None;
+    let factors = state.factors();
+    let widths = standard_button_group_widths(&base_widths, &factors);
+    let total_row_w = base_widths.iter().sum::<f32>()
+        + STANDARD_BUTTON_GROUP_GAP * (n.saturating_sub(1) as f32);
+    let avail_w = ui.available_width().max(48.0);
+    let base_id = ui.id().with(id_salt);
     let pill_r = h * 0.5;
     let squircle_r = (h * 0.28).clamp(8.0, 12.0).min(pill_r);
-    let painter = ui.painter();
 
-    for (row, &row_rect) in rows.iter().zip(row_rects.iter()) {
-        let row_base: Vec<f32> = row.iter().map(|&i| base_widths[i]).collect();
-        let row_draw_f: Vec<f32> = row.iter().map(|&i| draw_factors[i]).collect();
-        let row_draw_w = standard_button_group_widths(&row_base, &row_draw_f);
+    let mut chosen = None;
+    let mut now_pressed = vec![false; n];
 
+    let mut render_row = |ui: &mut Ui| {
+        let (row_rect, _) = ui.allocate_exact_size(vec2(total_row_w, h), Sense::hover());
+        let visible = ui.is_rect_visible(row_rect);
+        let painter = ui.painter().clone();
         let mut x = row_rect.left();
-        for (pos, &opt_idx) in row.iter().enumerate() {
-            let w = row_draw_w[pos];
-            let draw_rect = Rect::from_min_size(pos2(x, row_rect.top()), vec2(w, h));
+        for (i, ((val, label), &w)) in options.iter().zip(widths.iter()).enumerate() {
+            let rect = Rect::from_min_size(pos2(x, row_rect.top()), vec2(w, h));
             x += w + STANDARD_BUTTON_GROUP_GAP;
 
-            let Some(ref resp) = responses[opt_idx] else {
-                continue;
-            };
-            let (val, label) = options[opt_idx];
-            if resp.clicked() && val != active {
-                chosen = Some(val);
+            let resp = ui
+                .interact(rect, base_id.with(i), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            now_pressed[i] = resp.is_pointer_button_down_on();
+            if resp.clicked() && *val != active {
+                chosen = Some(*val);
             }
 
-            if ui.is_rect_visible(draw_rect) {
-                let t_morph = draw_factors[opt_idx];
-                let t_col = state.select_springs[opt_idx].value.clamp(0.0, 1.0);
+            if visible {
+                let t_morph = factors[i];
+                let t_col = state.select_springs[i].value.clamp(0.0, 1.0);
                 let radius =
                     (pill_r + (squircle_r - pill_r) * t_morph).clamp(squircle_r * 0.8, pill_r);
                 paint_button_group_item(
-                    painter,
-                    draw_rect,
+                    &painter,
+                    rect,
                     corner_u8(radius),
                     t_col,
-                    resp,
+                    &resp,
                     label,
                     &font,
                     palette,
                 );
             }
         }
+    };
+
+    if total_row_w > avail_w + 0.5 {
+        egui::ScrollArea::horizontal()
+            .id_salt((id_salt, "single_row_hscroll"))
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, render_row);
+    } else {
+        render_row(ui);
+    }
+
+    if now_pressed != state.last_pressed {
+        state.last_pressed = now_pressed;
+        needs_repaint = true;
     }
 
     (chosen, needs_repaint)
 }
 
 /// M3E Connected Button Group (`2 px` gaps, full-pill outer caps, `6 px` inner corners
-/// morphing smoothly to full pill when active, with gentle width squeeze on neighbors).
+/// morphing ONLY the active segment's shape & color with zero width displacement on neighbors
+/// and exact same-frame hit/draw parity).
 #[allow(clippy::too_many_arguments)]
 pub fn m3e_connected_button_group<T: Copy + PartialEq>(
     ui: &mut Ui,
@@ -1354,46 +1320,31 @@ pub fn m3e_connected_button_group<T: Copy + PartialEq>(
     let (outer_rect, outer_resp) = ui.allocate_exact_size(vec2(total_w, h), Sense::hover());
 
     let content_w = (outer_rect.width() - total_gap).max(n as f32);
-    let base_widths = vec![content_w / (n as f32); n];
+    let seg_w = content_w / (n as f32);
     let selected: Vec<bool> = options.iter().map(|(v, _)| *v == active).collect();
     state.ensure_synced(&selected, motion);
 
-    let hit_factors = state.factors();
-    let hit_widths = standard_button_group_widths(&base_widths, &hit_factors);
-
-    let mut responses = Vec::with_capacity(n);
-    let mut hx = outer_rect.left();
-    for (i, &w) in hit_widths.iter().enumerate() {
-        let hit_rect = Rect::from_min_size(pos2(hx, outer_rect.top()), vec2(w, h));
-        let resp = ui
-            .interact(hit_rect, outer_resp.id.with((id_salt, i)), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        responses.push(resp);
-        hx += w + CONNECTED_BUTTON_GROUP_GAP;
-    }
-
-    let pressed: Vec<bool> = responses
-        .iter()
-        .map(Response::is_pointer_button_down_on)
-        .collect();
+    let prev_pressed = state.last_pressed.clone();
     let dt = ui.input(|i| i.stable_dt);
-    let needs_repaint = state.step(&pressed, &selected, motion, dt);
-
-    let draw_factors = state.factors();
-    let draw_widths = standard_button_group_widths(&base_widths, &draw_factors);
+    let mut needs_repaint = state.step(&prev_pressed, &selected, motion, dt);
 
     let mut chosen = None;
     let visible = ui.is_rect_visible(outer_rect);
-    let painter = ui.painter();
+    let painter = ui.painter().clone();
     let font = font_medium(ui.ctx(), 12.5);
     let pill_r = h * 0.5;
     let inner_r = 6.0_f32.min(pill_r);
+    let mut now_pressed = vec![false; n];
 
     let mut dx = outer_rect.left();
-    for (i, ((val, label), resp)) in options.iter().zip(responses.iter()).enumerate() {
-        let w = draw_widths[i];
-        let draw_rect = Rect::from_min_size(pos2(dx, outer_rect.top()), vec2(w, h));
-        dx += w + CONNECTED_BUTTON_GROUP_GAP;
+    for (i, (val, label)) in options.iter().enumerate() {
+        let rect = Rect::from_min_size(pos2(dx, outer_rect.top()), vec2(seg_w, h));
+        dx += seg_w + CONNECTED_BUTTON_GROUP_GAP;
+
+        let resp = ui
+            .interact(rect, outer_resp.id.with((id_salt, i)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        now_pressed[i] = resp.is_pointer_button_down_on();
 
         if resp.clicked() && *val != active {
             chosen = Some(*val);
@@ -1411,18 +1362,22 @@ pub fn m3e_connected_button_group<T: Copy + PartialEq>(
                 se: right_r,
             };
 
-            let bg_t = state.select_springs[i].value.clamp(0.0, 1.0);
             paint_button_group_item(
-                painter,
-                draw_rect,
+                &painter,
+                rect,
                 rounding,
-                bg_t,
-                resp,
+                t_sel,
+                &resp,
                 label,
                 &font,
                 palette,
             );
         }
+    }
+
+    if now_pressed != state.last_pressed {
+        state.last_pressed = now_pressed;
+        needs_repaint = true;
     }
 
     (chosen, needs_repaint)
@@ -3267,9 +3222,15 @@ mod tests {
                 se: 18
             }
         );
-        assert!(segs[1].0.width() > segs[0].0.width());
+        assert!(
+            (segs[1].0.width() - segs[0].0.width()).abs() < 0.1
+                && (segs[2].0.width() - segs[0].0.width()).abs() < 0.1,
+            "connected button group must have zero neighbor squish: {:?}",
+            segs.iter().map(|s| s.0.width()).collect::<Vec<_>>()
+        );
 
-        // Switch active to 2 -> settles cleanly with segment 2 morphed to full pill and segment 1 back to 6px.
+        // Switch active to 2 -> settles cleanly with segment 2 morphed to full pill and segment 1 back to 6px,
+        // with zero width displacement across all neighbors.
         let mut last_shapes = Vec::new();
         for _ in 0..180 {
             let out = ctx.run(
@@ -3302,5 +3263,140 @@ mod tests {
         assert_eq!(segs_2.len(), 3);
         assert_eq!(segs_2[1].1, CornerRadius::same(6));
         assert_eq!(segs_2[2].1, CornerRadius::same(18));
+        assert!(
+            (segs_2[2].0.width() - segs[0].0.width()).abs() < 0.1
+                && (segs_2[1].0.width() - segs[1].0.width()).abs() < 0.1,
+            "connected button group widths must stay unchanged after active switch"
+        );
+    }
+
+    #[test]
+    fn standard_button_group_stays_single_row_in_narrow_width_and_has_hit_draw_parity() {
+        let ctx = egui::Context::default();
+        let palette = test_palette();
+        let options = [
+            (0_u8, "All"),
+            (1_u8, "Electronic"),
+            (2_u8, "Hip-Hop"),
+            (3_u8, "Ambient"),
+            (4_u8, "Lo-Fi Beats"),
+        ];
+        let mut state = DynamicButtonGroupState::default();
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(180.0, 140.0));
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(narrow),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = m3e_standard_button_group(
+                        ui,
+                        "std_single_row",
+                        &options,
+                        0_u8,
+                        32.0,
+                        &palette,
+                        M3eMotionPreset::Expressive,
+                        &mut state,
+                    );
+                });
+            },
+        );
+        let pill_rects: Vec<Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                Shape::Rect(r)
+                    if (r.rect.height() - 32.0).abs() < 0.5
+                        && (r.fill == palette.primary || r.fill == palette.surface_container_high) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pill_rects.len(), 5);
+        for r in &pill_rects[1..] {
+            assert!(
+                (r.top() - pill_rects[0].top()).abs() < 0.5
+                    && (r.bottom() - pill_rects[0].bottom()).abs() < 0.5,
+                "standard button group wrapped to 2 lines: {:?} vs {:?}",
+                pill_rects[0],
+                r
+            );
+        }
+
+        // Same-frame hit/draw parity on click:
+        let wide = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 120.0));
+        let mut click_state = DynamicButtonGroupState::default();
+        let mut target_pt = Pos2::ZERO;
+        let out0 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(wide),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = m3e_connected_button_group(
+                        ui,
+                        "conn_parity",
+                        &[(0_u8, "Left"), (1_u8, "Right")],
+                        0_u8,
+                        36.0,
+                        &palette,
+                        M3eMotionPreset::Expressive,
+                        &mut click_state,
+                    );
+                });
+            },
+        );
+        for cs in &out0.shapes {
+            if let Shape::Rect(r) = &cs.shape {
+                if (r.rect.height() - 36.0).abs() < 0.5 && r.fill == palette.surface_container_high {
+                    target_pt = r.rect.center();
+                }
+            }
+        }
+        assert_ne!(target_pt, Pos2::ZERO);
+        let mut picked_click = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(wide),
+                events: vec![
+                    egui::Event::PointerMoved(target_pt),
+                    egui::Event::PointerButton {
+                        pos: target_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: target_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (p, _) = m3e_connected_button_group(
+                        ui,
+                        "conn_parity",
+                        &[(0_u8, "Left"), (1_u8, "Right")],
+                        0_u8,
+                        36.0,
+                        &palette,
+                        M3eMotionPreset::Expressive,
+                        &mut click_state,
+                    );
+                    picked_click = p;
+                });
+            },
+        );
+        assert_eq!(picked_click, Some(1_u8));
     }
 }

@@ -204,11 +204,21 @@ pub struct AudioState {
     pub generation_id: u64,
     pub confirmed_generation_id: u64,
     pub active_voices: usize,
+    pub active_stream_preset: Option<String>,
     pub last_error: Option<String>,
 }
 
 /// Alias for [`AudioState`] matching UI/telemetry snapshot terminology.
 pub type PlaybackSnapshot = AudioState;
+
+#[inline]
+fn session_stream_preset(session: &TrackStreamSession) -> Option<String> {
+    if session.stream_info.url.is_empty() {
+        None
+    } else {
+        session.stream_info.preset.clone()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TransitionKind {
@@ -732,6 +742,7 @@ impl Drop for EngineInner {
                 load.cancel.cancel();
             }
             st.active_session = None;
+            st.snapshot.active_stream_preset = None;
         }
         if let Ok(mut tx_opt) = self.host_tx.lock() {
             if let Some(tx) = tx_opt.take() {
@@ -926,6 +937,7 @@ impl AudioEngine {
             generation_id: 0,
             confirmed_generation_id: 0,
             active_voices: 0,
+            active_stream_preset: None,
             last_error: init_error,
         };
 
@@ -1778,6 +1790,7 @@ impl AudioEngine {
         st.snapshot.queue = Arc::from([track.clone()]);
         st.snapshot.queue_index = Some(0);
         st.snapshot.active_track = Some(track);
+        st.snapshot.active_stream_preset = None;
         drop(st);
         notify_ui(&self.inner);
     }
@@ -2060,6 +2073,7 @@ impl AudioEngine {
                     generation_id: 0,
                     confirmed_generation_id: 0,
                     active_voices: 0,
+                    active_stream_preset: None,
                     last_error: Some("audio state lock poisoned".to_string()),
                 };
             };
@@ -2107,6 +2121,7 @@ impl AudioEngine {
                 .is_some_and(|sess| sess.track_id != track.id)
             {
                 st.active_session = None;
+                st.snapshot.active_stream_preset = None;
             }
 
             let is_rapid_skip = if kind == TransitionKind::ManualSwitch {
@@ -2150,6 +2165,7 @@ impl AudioEngine {
                 st.pending_queue_index = None;
                 st.snapshot.duration_ms = track.duration_ms;
                 st.snapshot.position_ms = seek_ms;
+                st.snapshot.active_stream_preset = None;
             } else {
                 st.snapshot.loading_track = None;
                 st.pending_queue_index = None;
@@ -2241,6 +2257,7 @@ impl AudioEngine {
                             st.snapshot.loading_track = None;
                             st.snapshot.is_buffering = false;
                             st.snapshot.is_playing = false;
+                            st.snapshot.active_stream_preset = None;
                             st.snapshot.last_error = Some(err_msg);
                             let prev = st.active_load.take();
                             if prev.is_some() {
@@ -2345,6 +2362,7 @@ impl AudioEngine {
                 st.pending_load = None;
             }
             st.transition_gate = TransitionGate::Idle;
+            st.snapshot.active_stream_preset = session_stream_preset(&session);
             st.active_session = Some(session);
             let prev = st.active_load.replace(ActiveMixerLoad {
                 generation_id: new_gen,
@@ -2572,6 +2590,7 @@ fn sync_state_from_telemetry(
                     st.snapshot.is_buffering = false;
                     if tel.active_voice_count == 0 {
                         st.snapshot.is_playing = false;
+                        st.snapshot.active_stream_preset = None;
                     }
                     should_notify_ui = true;
                 }
@@ -2631,6 +2650,7 @@ fn sync_state_from_telemetry(
             if let Some(done_load) = st.active_load.take() {
                 done_load.cancel.cancel();
             }
+            st.snapshot.active_stream_preset = None;
             should_notify_ui = true;
         }
     }
@@ -3349,6 +3369,7 @@ fn try_trigger_prefetched_transition(
         voice.generation_id = new_gen;
 
         let prev_cancel = st.active_load.take().map(|l| l.cancel);
+        st.snapshot.active_stream_preset = session_stream_preset(&session);
         st.active_session = Some(session);
         st.active_load = Some(ActiveMixerLoad {
             generation_id: new_gen,
@@ -3588,6 +3609,7 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
                 if notify {
                     st.snapshot.is_playing = false;
                     st.snapshot.is_crossfading = false;
+                    st.snapshot.active_stream_preset = None;
                 }
                 if !st.snapshot.is_playing
                     && st.active_load.is_none()
