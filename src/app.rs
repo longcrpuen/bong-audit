@@ -5032,13 +5032,13 @@ impl BongApp {
                     self.account.manual_token_input.clear();
                 } else if self.m3e_shell.is_settings_open() {
                     self.m3e_shell.close_settings();
-                } else if self.m3e_shell.is_queue_open() {
-                    self.m3e_shell.close_queue();
                 } else if self.m3e_shell.is_focus_open() || self.window_fullscreen {
                     self.m3e_shell.close_focus();
                     if self.window_fullscreen {
                         self.pending_toggle_fullscreen = true;
                     }
+                } else if self.m3e_shell.is_queue_open() {
+                    self.m3e_shell.close_queue();
                 }
                 ctx.request_repaint();
             } else {
@@ -8334,6 +8334,59 @@ mod tests {
         assert_eq!(
             app.shell.classic().toast.message.as_deref(),
             Some("Removed from likes")
+        );
+    }
+
+    #[test]
+    fn m3e_escape_closes_focus_before_queue_drawer() {
+        use bong::config::UiFamily;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let ctx = egui::Context::default();
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        app.shell.classic_mut().appearance.ui_family = UiFamily::M3eExpressive;
+        app.m3e_shell.toggle_queue_drawer();
+        app.m3e_shell.toggle_focus();
+        assert!(app.m3e_shell.is_focus_open());
+        assert!(app.m3e_shell.is_queue_open());
+
+        let state = app.engine.snapshot();
+        let esc_input = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        let _ = ctx.run(esc_input(), |ctx| {
+            app.handle_keyboard_shortcuts(ctx, &state);
+        });
+        assert!(
+            !app.m3e_shell.is_focus_open(),
+            "first Escape must close Focus View before Queue"
+        );
+        assert!(
+            app.m3e_shell.is_queue_open(),
+            "first Escape must leave Queue drawer open while closing Focus View"
+        );
+
+        let _ = ctx.run(esc_input(), |ctx| {
+            app.handle_keyboard_shortcuts(ctx, &state);
+        });
+        assert!(
+            !app.m3e_shell.is_queue_open(),
+            "second Escape must close Queue drawer once Focus View is closed"
         );
     }
 }

@@ -373,6 +373,48 @@ impl M3eFontPairing {
     pub const ALL: [Self; 4] = [Self::Rounded, Self::Geometric, Self::Editorial, Self::Mono];
 }
 
+/// Bento surface color assignment strategy for the 60-30-10 + adjacent graph solver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum M3eBentoColorStrategy {
+    #[default]
+    Balanced,
+    Expressive,
+    CalmTonal,
+}
+
+impl M3eBentoColorStrategy {
+    pub const ALL: [Self; 3] = [Self::Balanced, Self::Expressive, Self::CalmTonal];
+}
+
+/// Decorative rounded-clipped MaterialShape density inside Bento cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum M3eBlockDecorLevel {
+    Off,
+    Subtle,
+    #[default]
+    Expressive,
+}
+
+impl M3eBlockDecorLevel {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Subtle, Self::Expressive];
+}
+
+/// Persistent bottom player bar silhouette style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum M3ePlayerBarStyle {
+    #[default]
+    ExpressiveDock,
+    FloatingPill,
+    CleanDocked,
+}
+
+impl M3ePlayerBarStyle {
+    pub const ALL: [Self; 3] = [Self::ExpressiveDock, Self::FloatingPill, Self::CleanDocked];
+}
+
 /// Grid placement of a single widget in the 12x8 M3E Bento layout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -455,6 +497,14 @@ pub struct M3eConfig {
     pub show_clock_widget: bool,
     #[serde(default)]
     pub show_note_widget: bool,
+    #[serde(default)]
+    pub bento_color_strategy: M3eBentoColorStrategy,
+    #[serde(default)]
+    pub block_decor_level: M3eBlockDecorLevel,
+    #[serde(default)]
+    pub player_bar_style: M3ePlayerBarStyle,
+    #[serde(default = "default_true")]
+    pub expressive_decor_type: bool,
 }
 
 impl Default for M3eConfig {
@@ -488,6 +538,10 @@ impl Default for M3eConfig {
             show_stats_widget: false,
             show_clock_widget: false,
             show_note_widget: false,
+            bento_color_strategy: M3eBentoColorStrategy::Balanced,
+            block_decor_level: M3eBlockDecorLevel::Expressive,
+            player_bar_style: M3ePlayerBarStyle::ExpressiveDock,
+            expressive_decor_type: true,
         }
     }
 }
@@ -865,6 +919,10 @@ mod tests {
             show_stats_widget: true,
             show_clock_widget: false,
             show_note_widget: true,
+            bento_color_strategy: M3eBentoColorStrategy::Expressive,
+            block_decor_level: M3eBlockDecorLevel::Subtle,
+            player_bar_style: M3ePlayerBarStyle::FloatingPill,
+            expressive_decor_type: false,
         };
         let json = serde_json::to_string(&cfg).expect("serialize m3e");
         assert!(json.contains("\"fruit-salad\""));
@@ -977,5 +1035,28 @@ mod tests {
         cfg.guest_display_name = "  Minh Anh  ".to_string();
         assert_eq!(cfg.resolved_guest_display_name(AppLanguage::Vi), "Minh Anh");
         assert_eq!(cfg.resolved_guest_display_name(AppLanguage::En), "Minh Anh");
+    }
+
+    #[test]
+    fn m3e_v4_expression_enums_default_and_roundtrip() {
+        let legacy: M3eConfig = serde_json::from_str("{}").expect("legacy json");
+        assert_eq!(legacy.bento_color_strategy, M3eBentoColorStrategy::Balanced);
+        assert_eq!(legacy.block_decor_level, M3eBlockDecorLevel::Expressive);
+        assert_eq!(legacy.player_bar_style, M3ePlayerBarStyle::ExpressiveDock);
+        assert!(legacy.expressive_decor_type);
+
+        let cfg = M3eConfig {
+            bento_color_strategy: M3eBentoColorStrategy::CalmTonal,
+            block_decor_level: M3eBlockDecorLevel::Subtle,
+            player_bar_style: M3ePlayerBarStyle::FloatingPill,
+            expressive_decor_type: false,
+            ..M3eConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let parsed: M3eConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed.bento_color_strategy, M3eBentoColorStrategy::CalmTonal);
+        assert_eq!(parsed.block_decor_level, M3eBlockDecorLevel::Subtle);
+        assert_eq!(parsed.player_bar_style, M3ePlayerBarStyle::FloatingPill);
+        assert!(!parsed.expressive_decor_type);
     }
 }

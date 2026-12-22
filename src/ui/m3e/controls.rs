@@ -37,12 +37,16 @@ const LOADER_SPIN_PERIOD_SECS: f64 = 4.666;
 const LOADER_STEP_PERIOD_SECS: f64 = 2.600;
 const LOADER_MORPH_PERIOD_SECS: f64 = 4.550;
 
-const SEEKBAR_TRACK_HEIGHT: f32 = 7.0;
+const SEEKBAR_TRACK_HEIGHT: f32 = 8.0;
 const SEEKBAR_HANDLE_GAP: f32 = 6.0;
 const SEEKBAR_HANDLE_HEIGHT: f32 = 26.0;
 const SEEKBAR_HANDLE_REST_W: f32 = 4.0;
-const SEEKBAR_HANDLE_DRAG_W: f32 = 2.5;
+const SEEKBAR_HANDLE_DRAG_W: f32 = 2.0;
 const SEEKBAR_HIT_HEIGHT: f32 = 30.0;
+const WAVY_STROKE_PX: f32 = 4.0;
+const WAVY_AMPLITUDE_PX: f32 = 3.0;
+const WAVY_WAVELENGTH_PX: f32 = 40.0;
+const LOADER_INNER_RATIO: f32 = 38.0 / 48.0;
 
 #[inline]
 pub fn corner_u8_val(radius: f32) -> u8 {
@@ -389,6 +393,27 @@ pub struct SeekbarOutput {
     pub needs_repaint: bool,
 }
 
+/// Smooth M3E v4.0 wavy progress edge amplitude envelope:
+/// ramps smoothly from `0.0 -> 1.0` over `0.0..0.1`, holds `1.0` for `0.1..=0.95`,
+/// and flattens smoothly from `1.0 -> 0.0` over `0.95..1.0` (`.empty`/`.complete` = `0.0`).
+#[inline]
+pub fn wavy_progress_edge_envelope(progress: f32) -> f32 {
+    if !progress.is_finite() || progress <= 0.0 || progress >= 1.0 {
+        return 0.0;
+    }
+    let smooth = |u: f32| {
+        let t = u.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    if progress < 0.1 {
+        smooth(progress / 0.1)
+    } else if progress > 0.95 {
+        smooth((1.0 - progress) / 0.05)
+    } else {
+        1.0
+    }
+}
+
 /// Maps pointer X coordinate onto `[0.0, 1.0]` along `[left, right]` without NaN.
 #[inline]
 pub fn map_seekbar_x_to_progress(x: f32, left: f32, right: f32) -> f32 {
@@ -497,7 +522,8 @@ fn m3e_expressive_seekbar_with_height(
     let display_progress = state.drag_progress.or(seek_to).unwrap_or(base_progress);
     let hovered = response.hovered();
     let show_bubble = hovered || is_dragging;
-    let wave_active = is_playing && (0.03..=0.97).contains(&display_progress);
+    let edge_env = wavy_progress_edge_envelope(display_progress);
+    let wave_active = is_playing && edge_env > 0.01;
 
     let handle_spec = match motion {
         M3eMotionPreset::Fluid => SpringSpec::from_preset(M3eMotionPreset::Fluid),
@@ -512,18 +538,18 @@ fn m3e_expressive_seekbar_with_height(
         let painter = ui.painter();
         let span = track_right - track_left;
         let handle_x = track_left + display_progress * span;
-        let handle_w = state.handle_width_spring.value.clamp(2.0, 4.5);
+        let handle_w = state.handle_width_spring.value.clamp(SEEKBAR_HANDLE_DRAG_W, 4.5);
         let half_handle = handle_w * 0.5;
         let track_r = corner_u8(SEEKBAR_TRACK_HEIGHT * 0.5);
 
         let active_right = handle_x - half_handle - SEEKBAR_HANDLE_GAP;
         let active_w = active_right - track_left;
-        let amp = state.wave_amp_spring.value.clamp(0.0, 1.0);
-        if amp > 0.15 && active_w > 10.0 {
-            const WAVELENGTH_PX: f32 = 32.0;
-            const WAVE_STROKE_PX: f32 = 4.5;
+        let amp = state.wave_amp_spring.value.clamp(0.0, 1.0) * edge_env;
+        if display_progress <= 0.001 {
+            // `.empty`: skip active fill cleanly.
+        } else if display_progress < 0.999 && amp > 0.05 && active_w > 10.0 {
             const TAPER_PX: f32 = 6.0;
-            let wave_amp = 2.8 * amp;
+            let wave_amp = WAVY_AMPLITUDE_PX * amp;
             let steps = ((active_w / 2.0).ceil() as usize).clamp(12, 256);
             let mut pts = Vec::with_capacity(steps + 1);
             for i in 0..=steps {
@@ -532,12 +558,12 @@ fn m3e_expressive_seekbar_with_height(
                 let edge_dist = (x - track_left).min(active_right - x);
                 let t = (edge_dist / TAPER_PX).clamp(0.0, 1.0);
                 let taper = t * t * (3.0 - 2.0 * t);
-                let phase = ((x - track_left) * (TAU / WAVELENGTH_PX)) - state.wave_phase;
+                let phase = ((x - track_left) * (TAU / WAVY_WAVELENGTH_PX)) - state.wave_phase;
                 let y = center_y + phase.sin() * wave_amp * taper;
                 pts.push(pos2(x, y));
             }
-            painter.add(Shape::line(pts, Stroke::new(WAVE_STROKE_PX, palette.primary)));
-            let cap_r = WAVE_STROKE_PX * 0.5;
+            painter.add(Shape::line(pts, Stroke::new(WAVY_STROKE_PX, palette.primary)));
+            let cap_r = WAVY_STROKE_PX * 0.5;
             painter.circle_filled(pos2(track_left, center_y), cap_r, palette.primary);
             painter.circle_filled(pos2(active_right, center_y), cap_r, palette.primary);
         } else if active_right > track_left + 0.5 {
@@ -549,7 +575,7 @@ fn m3e_expressive_seekbar_with_height(
         }
 
         let inactive_left = handle_x + half_handle + SEEKBAR_HANDLE_GAP;
-        if track_right > inactive_left + 0.5 {
+        if display_progress < 0.999 && track_right > inactive_left + 0.5 {
             let inactive_rect = Rect::from_min_max(
                 pos2(inactive_left, center_y - SEEKBAR_TRACK_HEIGHT * 0.5),
                 pos2(track_right, center_y + SEEKBAR_TRACK_HEIGHT * 0.5),
@@ -586,8 +612,8 @@ fn m3e_expressive_seekbar_with_height(
             } else {
                 unorm_tint(palette.inverse_surface, bubble_alpha)
             };
-            let galley = tip_painter.layout_no_wrap(label, font_mono_bold(ui.ctx(), 11.5), fg);
-            let pill_size = galley.size() + vec2(14.0, 6.0);
+            let galley = tip_painter.layout_no_wrap(label, font_mono_bold(ui.ctx(), 12.0), fg);
+            let pill_size = vec2((galley.size().x + 18.0).max(48.0), 44.0);
             let half_pw = pill_size.x * 0.5;
             let clamped_cx = bubble_x.clamp(
                 (rect.left() + half_pw).min(rect.center().x),
@@ -688,7 +714,7 @@ pub fn m3e_buffer_loader(
     let _ = container_rect;
     painter.circle_filled(center, diameter * 0.5, palette.primary_container);
 
-    let rect = Rect::from_center_size(center, Vec2::splat(diameter * 0.62));
+    let rect = Rect::from_center_size(center, Vec2::splat(diameter * LOADER_INNER_RATIO));
     paint_morphed_artwork(
         painter,
         rect,
@@ -2035,8 +2061,22 @@ pub fn m3e_corner_radius_chips(
             let (rect, mut resp) = ui.allocate_exact_size(vec2(chip_w, 34.0), Sense::click());
             resp = resp.on_hover_cursor(CursorIcon::PointingHand);
             if ui.is_rect_visible(rect) {
-                let r = corner_u8(if selected { 14.0 } else { 17.0 });
-                ui.painter().rect_filled(rect, r, bg);
+                let r = if selected {
+                    corner_u8(rect.height() * 0.5)
+                } else {
+                    CornerRadius::same(12)
+                };
+                if selected {
+                    ui.painter().rect_filled(rect, r, bg);
+                } else {
+                    ui.painter().rect(
+                        rect,
+                        r,
+                        bg,
+                        Stroke::new(1.0_f32, palette.outline_variant),
+                        StrokeKind::Inside,
+                    );
+                }
                 let state_alpha = m3e_state_layer_alpha(&resp);
                 if state_alpha > 0.0 {
                     ui.painter()
@@ -3528,5 +3568,96 @@ mod tests {
                 "connected button group text {txt:?} overflowed segment {seg:?}"
             );
         }
+    }
+
+    #[test]
+    fn m3e_v4_controls_match_exact_specs_for_loader_wavy_slider_and_chips() {
+        assert!((LOADER_INNER_RATIO - (38.0 / 48.0)).abs() < 1e-6);
+        assert_eq!(SEEKBAR_TRACK_HEIGHT, 8.0);
+        assert_eq!(SEEKBAR_HANDLE_DRAG_W, 2.0);
+        assert_eq!(WAVY_STROKE_PX, 4.0);
+        assert_eq!(WAVY_AMPLITUDE_PX, 3.0);
+        assert_eq!(WAVY_WAVELENGTH_PX, 40.0);
+
+        // Wavy progress edge envelope ramps smoothly outside 0.1..=0.95 and zeroes at endpoints.
+        assert_eq!(wavy_progress_edge_envelope(0.0), 0.0);
+        assert_eq!(wavy_progress_edge_envelope(1.0), 0.0);
+        assert!(wavy_progress_edge_envelope(0.05) > 0.1 && wavy_progress_edge_envelope(0.05) < 0.9);
+        assert_eq!(wavy_progress_edge_envelope(0.1), 1.0);
+        assert_eq!(wavy_progress_edge_envelope(0.5), 1.0);
+        assert_eq!(wavy_progress_edge_envelope(0.95), 1.0);
+        assert!(wavy_progress_edge_envelope(0.975) > 0.1 && wavy_progress_edge_envelope(0.975) < 0.9);
+
+        let ctx = egui::Context::default();
+        let palette = test_palette();
+        let mut seek_state = SeekbarSpringState::new();
+        seek_state.bubble_spring.snap(1.0);
+        let mut seek_rect = Rect::NOTHING;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                seek_rect = m3e_expressive_seekbar(
+                    ui,
+                    0.5,
+                    180.0,
+                    false,
+                    &palette,
+                    M3eMotionPreset::Expressive,
+                    &mut seek_state,
+                )
+                .response
+                .rect;
+            });
+        });
+        seek_state.bubble_spring.snap(1.0);
+        let out = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(seek_rect.center())],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = m3e_expressive_seekbar(
+                        ui,
+                        0.5,
+                        180.0,
+                        false,
+                        &palette,
+                        M3eMotionPreset::Expressive,
+                        &mut seek_state,
+                    );
+                    let _ = m3e_corner_radius_chips(ui, 28.0, &palette);
+                });
+            },
+        );
+
+        let has_48x44_bubble = out.shapes.iter().any(|cs| match &cs.shape {
+            Shape::Rect(r) => {
+                r.fill == palette.inverse_surface
+                    && r.rect.width() >= 47.5
+                    && (r.rect.height() - 44.0).abs() < 0.5
+            }
+            _ => false,
+        });
+        assert!(has_48x44_bubble, "seekbar value bubble must be at least 48x44");
+
+        let chip_rects: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                Shape::Rect(r) if (r.rect.height() - 34.0).abs() < 0.5 => Some(r),
+                _ => None,
+            })
+            .collect();
+        let selected_chip = chip_rects
+            .iter()
+            .find(|r| r.fill == palette.primary)
+            .expect("selected 28px chip");
+        assert_eq!(selected_chip.corner_radius, CornerRadius::same(17));
+        let unselected_chip = chip_rects
+            .iter()
+            .find(|r| r.fill == palette.surface_container_high)
+            .expect("unselected chip");
+        assert_eq!(unselected_chip.corner_radius, CornerRadius::same(12));
+        assert_eq!(unselected_chip.stroke.color, palette.outline_variant);
     }
 }

@@ -49,6 +49,7 @@ pub enum FocusPanelTab {
 pub struct FocusViewState {
     auto_vibe_switch: ExpressiveSwitchState,
     art_hover_spring: Spring1D,
+    pub disc_motion: shapes::ExpressiveDiscMotion,
     pub up_next_spring: Spring1D,
     pub up_next_open: bool,
     pub panel_tab: FocusPanelTab,
@@ -59,6 +60,7 @@ impl Default for FocusViewState {
         Self {
             auto_vibe_switch: ExpressiveSwitchState::default(),
             art_hover_spring: Spring1D::new(0.0, FAST_SPATIAL),
+            disc_motion: shapes::ExpressiveDiscMotion::default(),
             up_next_spring: Spring1D::new(1.0, PANEL_SLIDE),
             up_next_open: true,
             panel_tab: FocusPanelTab::UpNext,
@@ -1454,6 +1456,7 @@ fn render_focus_stage(
                             Vec2::splat(art_dim),
                             if interactive { Sense::click() } else { Sense::hover() },
                         );
+                        let art_hovered = interactive && art_resp.hovered();
                         if interactive {
                             let art_resp = art_resp.on_hover_cursor(CursorIcon::PointingHand);
                             if art_resp.clicked() {
@@ -1464,8 +1467,20 @@ fn render_focus_stage(
                                 .set_spec(SpringSpec::from_preset(motion));
                             focus_state
                                 .art_hover_spring
-                                .set_target(if art_resp.hovered() { 1.0 } else { 0.0 });
+                                .set_target(if art_hovered { 1.0 } else { 0.0 });
                             focus_out.needs_repaint |= focus_state.art_hover_spring.step(dt);
+                        }
+
+                        let playing_disc = input.state.is_playing && interactive && vis_t > 0.01;
+                        let (disc_poly, _disc_kind, disc_moving) = focus_state.disc_motion.step(
+                            playing_disc,
+                            track.map(|t| t.id),
+                            art_hovered,
+                            motion,
+                            dt,
+                        );
+                        if disc_moving {
+                            focus_out.needs_repaint = true;
                         }
 
                         let hover_t = focus_state.art_hover_spring.value.clamp(0.0, 1.0);
@@ -1488,7 +1503,7 @@ fn render_focus_stage(
                             shapes::paint_morphed_artwork(
                                 ui.painter(),
                                 art_rect.translate(vec2(0.0, 12.0)),
-                                shapes::M3eShapeKind::Squircle.polygon(),
+                                &disc_poly,
                                 None,
                                 unorm_black(0.28 * vis_t),
                                 Color32::WHITE,
@@ -1496,7 +1511,7 @@ fn render_focus_stage(
                             shapes::paint_morphed_artwork(
                                 ui.painter(),
                                 art_rect,
-                                shapes::M3eShapeKind::Squircle.polygon(),
+                                &disc_poly,
                                 tex_id,
                                 unorm_tint(palette.primary_container, vis_t),
                                 unorm_tint(Color32::WHITE, vis_t),
@@ -1761,5 +1776,61 @@ mod tests {
         let near_end = focus_panel_alpha(0.15, false);
         assert!(near_end > 0.01 && near_end < mid, "expected gradual tail decay, got {near_end}");
         assert!(focus_panel_alpha(0.01, false) <= 1e-5);
+    }
+
+    #[test]
+    fn focus_disc_runs_3_layer_motion_while_playing_and_settles_to_zero_idle_on_pause() {
+        let mut state = FocusViewState::default();
+        let mut moving = false;
+        for _ in 0..90 {
+            let (_poly, kind, m) = state.disc_motion.step(
+                true,
+                Some(42),
+                false,
+                M3eMotionPreset::Expressive,
+                0.016,
+            );
+            moving = m;
+            assert_eq!(kind, shapes::M3eShapeKind::Cookie9);
+        }
+        assert!(moving);
+        let rot_playing = state.disc_motion.total_rotation_rad();
+        assert!(rot_playing > 0.0);
+
+        // Track change advances to next expressive shape and triggers +90° burst.
+        let (_poly, next_kind, _) = state.disc_motion.step(
+            true,
+            Some(99),
+            false,
+            M3eMotionPreset::Expressive,
+            0.016,
+        );
+        assert_eq!(next_kind, shapes::M3eShapeKind::ClamShell);
+        assert!(state.disc_motion.burst_active);
+
+        // Pausing settles back to Squircle, freezes rotation, and reports needs_repaint == false.
+        let mut pause_moving = true;
+        for _ in 0..90 {
+            let (_poly, kind, m) = state.disc_motion.step(
+                false,
+                Some(99),
+                false,
+                M3eMotionPreset::Expressive,
+                0.016,
+            );
+            pause_moving = m;
+            assert_eq!(kind, shapes::M3eShapeKind::Squircle);
+        }
+        assert!(!pause_moving, "paused Focus Disc must settle to 0% idle");
+        let rot_paused = state.disc_motion.total_rotation_rad();
+        let (_poly, _, still_moving) = state.disc_motion.step(
+            false,
+            Some(99),
+            false,
+            M3eMotionPreset::Expressive,
+            0.016,
+        );
+        assert!(!still_moving);
+        assert_eq!(state.disc_motion.total_rotation_rad(), rot_paused);
     }
 }

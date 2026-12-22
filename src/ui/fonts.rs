@@ -120,6 +120,64 @@ pub fn m3e_display_round(size: f32) -> FontId {
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_display_tall(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_display_tall".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_display_slant(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_display_slant".into()))
+}
+
+#[inline]
+fn resolve_m3e_display_axis(ctx: &egui::Context, family_name: &'static str, size: f32) -> FontId {
+    let has_fam = ctx.fonts(|f| {
+        f.families()
+            .iter()
+            .any(|fam| *fam == FontFamily::Name(family_name.into()))
+    });
+    if has_fam {
+        return FontId::new(size, FontFamily::Name(family_name.into()));
+    }
+    let has_display = ctx.fonts(|f| {
+        f.families()
+            .iter()
+            .any(|fam| *fam == FontFamily::Name("m3e_display".into()))
+    });
+    if has_display {
+        return m3e_display(size);
+    }
+    let has_bold = ctx.fonts(|f| {
+        f.families()
+            .iter()
+            .any(|fam| *fam == FontFamily::Name("bold".into()))
+    });
+    if has_bold {
+        bold(size)
+    } else {
+        FontId::new(size, FontFamily::Proportional)
+    }
+}
+
+/// Context-aware `GoogleSansFlex-DisplayRound` font helper with graceful fallback in headless tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn font_display_round(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_display_round", size)
+}
+
+/// Context-aware `GoogleSansFlex-DisplayTall` font helper with graceful fallback in headless tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn font_display_tall(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_display_tall", size)
+}
+
+/// Context-aware `GoogleSansFlex-DisplaySlant` font helper with graceful fallback in headless tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn font_display_slant(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_display_slant", size)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn m3e_italic(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("m3e_italic".into()))
 }
@@ -493,6 +551,22 @@ pub fn build_m3e_font_definitions(all_bold: bool, pairing: M3eFontPairing) -> Fo
         "m3e_display_round",
         vec![
             gsf_display_round.clone(),
+            "inter_extrabold".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_display_tall",
+        vec![
+            gsf_display_tall.clone(),
+            "inter_extrabold".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_display_slant",
+        vec![
+            gsf_display_slant.clone(),
             "inter_extrabold".to_owned(),
             "inter_regular".to_owned(),
         ],
@@ -944,6 +1018,32 @@ mod tests {
         assert_eq!(display_head, "gsf_display_slant");
         assert_eq!(italic_head, "gsf_italic");
         assert_eq!(m3e_italic(14.0), FontId::new(14.0, FontFamily::Name("m3e_italic".into())));
+    }
+
+    #[test]
+    fn dedicated_display_tall_and_slant_axes_are_registered_across_all_pairings() {
+        let ctx = egui::Context::default();
+        for pairing in M3eFontPairing::ALL {
+            let defs = build_m3e_font_definitions(false, pairing);
+            assert_eq!(
+                defs.families[&FontFamily::Name("m3e_display_tall".into())][0],
+                "gsf_display_tall"
+            );
+            assert_eq!(
+                defs.families[&FontFamily::Name("m3e_display_slant".into())][0],
+                "gsf_display_slant"
+            );
+            assert_eq!(
+                defs.families[&FontFamily::Name("m3e_display_round".into())][0],
+                "gsf_display_round"
+            );
+        }
+        install_m3e_fonts(&ctx, false, M3eFontPairing::Rounded);
+        let _ = ctx.run(Default::default(), |ctx| {
+            assert_eq!(font_display_round(ctx, 24.0), m3e_display_round(24.0));
+            assert_eq!(font_display_tall(ctx, 24.0), m3e_display_tall(24.0));
+            assert_eq!(font_display_slant(ctx, 24.0), m3e_display_slant(24.0));
+        });
     }
 
     fn sfnt_has_table(bytes: &[u8], tag: &[u8; 4]) -> bool {

@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 
 use bong::config::{
     AppLanguage, M3E_SCRIM_DEFAULT, M3E_SCRIM_MAX, M3E_SCRIM_MIN, M3eBackdropDashMode,
-    M3eBackdropPreset, M3eColorPreset, M3eColorScheme, M3eContrast, M3eFontPairing,
-    M3eMotionPreset, M3eSeedSource, UiFamily, format_hex_rgb, parse_hex_rgb,
+    M3eBackdropPreset, M3eBentoColorStrategy, M3eBlockDecorLevel, M3eColorPreset, M3eColorScheme,
+    M3eContrast, M3eFontPairing, M3eMotionPreset, M3ePlayerBarStyle, M3eSeedSource, UiFamily,
+    format_hex_rgb, parse_hex_rgb,
 };
 use egui::epaint::{Vertex, WHITE_UV};
 use egui::{
@@ -80,11 +81,15 @@ pub struct M3eSettingsDrawerState {
     note_widget_switch: ExpressiveSwitchState,
     edit_mode_switch: ExpressiveSwitchState,
     wallpaper_switch: ExpressiveSwitchState,
+    expressive_decor_type_switch: ExpressiveSwitchState,
     ui_family_group: DynamicButtonGroupState,
     contrast_group: DynamicButtonGroupState,
     motion_group: DynamicButtonGroupState,
     dash_mode_group: DynamicButtonGroupState,
     backdrop_preset_group: DynamicButtonGroupState,
+    bento_color_strategy_group: DynamicButtonGroupState,
+    block_decor_group: DynamicButtonGroupState,
+    player_bar_style_group: DynamicButtonGroupState,
 }
 
 impl Default for M3eSettingsDrawerState {
@@ -109,11 +114,15 @@ impl Default for M3eSettingsDrawerState {
             note_widget_switch: ExpressiveSwitchState::default(),
             edit_mode_switch: ExpressiveSwitchState::default(),
             wallpaper_switch: ExpressiveSwitchState::default(),
+            expressive_decor_type_switch: ExpressiveSwitchState::default(),
             ui_family_group: DynamicButtonGroupState::default(),
             contrast_group: DynamicButtonGroupState::default(),
             motion_group: DynamicButtonGroupState::default(),
             dash_mode_group: DynamicButtonGroupState::default(),
             backdrop_preset_group: DynamicButtonGroupState::default(),
+            bento_color_strategy_group: DynamicButtonGroupState::default(),
+            block_decor_group: DynamicButtonGroupState::default(),
+            player_bar_style_group: DynamicButtonGroupState::default(),
         }
     }
 }
@@ -321,6 +330,7 @@ pub struct M3eSettingsInput<'a> {
 pub struct M3eSettingsOutput {
     pub config_changed: bool,
     pub close_requested: bool,
+    pub open_full_settings: bool,
     pub pick_wallpaper: bool,
     pub clear_wallpaper: bool,
     pub toggle_edit_mode: bool,
@@ -525,6 +535,22 @@ pub fn render_m3e_settings_drawer(
                                 );
                                 ui.spacing_mut().item_spacing.y = 12.0;
 
+                                let full_btn_w = ui.available_width().max(160.0);
+                                if tonal_pill_button(
+                                    ui,
+                                    tr(
+                                        input.lang,
+                                        "Mở Cài đặt đầy đủ →",
+                                        "Open Full Settings →",
+                                    ),
+                                    true,
+                                    input.palette.primary,
+                                    input.palette.on_primary,
+                                    vec2(full_btn_w, 36.0),
+                                ) {
+                                    out.open_full_settings = true;
+                                }
+
                                 render_group_expressive_palette(
                                     ui,
                                     appearance,
@@ -532,38 +558,15 @@ pub fn render_m3e_settings_drawer(
                                     &input,
                                     &mut out,
                                 );
-                                render_group_backdrop_composition(
-                                    ui,
-                                    appearance,
-                                    drawer_state,
-                                    &input,
-                                    &mut out,
-                                );
                                 render_group_font_pairing(ui, appearance, &input, &mut out);
-                                render_group_personalization(ui, appearance, &input, &mut out);
-                                render_group_canvas_widgets(
+                                render_group_bento_color_strategy(
                                     ui,
                                     appearance,
                                     drawer_state,
                                     &input,
                                     &mut out,
                                 );
-                                render_group_corner_radius(ui, appearance, &input, &mut out);
-                                render_group_seed_and_wallpaper(
-                                    ui,
-                                    appearance,
-                                    drawer_state,
-                                    &input,
-                                    &mut out,
-                                );
-                                render_group_scheme_contrast_motion(
-                                    ui,
-                                    appearance,
-                                    drawer_state,
-                                    &input,
-                                    &mut out,
-                                );
-                                render_group_ui_family(
+                                render_group_motion_preset(
                                     ui,
                                     appearance,
                                     drawer_state,
@@ -578,6 +581,164 @@ pub fn render_m3e_settings_drawer(
     out.drawer_rect = Some(sheet_rect);
     out.scrim_rect = Some(scrim_rect);
     ctx.move_to_top(sheet_resp.response.layer_id);
+    out
+}
+
+/// Renders the dedicated 2-column desktop Full Settings view (`Appearance & Backdrop`,
+/// `Player & Typography`, `Canvas & System`).
+pub fn render_m3e_full_settings_view(
+    ui: &mut Ui,
+    appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
+    input: M3eSettingsInput<'_>,
+) -> M3eSettingsOutput {
+    let mut out = M3eSettingsOutput::default();
+    drawer_state.sync_hex_from_config(&appearance.m3e.custom_seed_hex);
+    let p = input.palette;
+    let lang = input.lang;
+
+    m3e_vertical_scroll(ui, "bong_m3e_full_settings_scroll", false, |ui| {
+        Frame::new()
+            .inner_margin(Margin {
+                left: 22,
+                right: 22,
+                top: 8,
+                bottom: 24,
+            })
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 14.0;
+
+                Frame::new()
+                    .fill(unorm_tint(p.surface_container_low, 0.90))
+                    .corner_radius(CornerRadius::same(24))
+                    .inner_margin(Margin::symmetric(20, 16))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(tr(lang, "Cài đặt M3E Studio", "M3E Studio Settings"))
+                                .font(fonts::font_display_round(ui.ctx(), 26.0))
+                                .color(p.on_surface),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "Tùy chỉnh màu sắc Bento, hiệu ứng nền 1+1=3, thanh phát nhạc và kiểu chữ",
+                                "Customize Bento color solver, 1+1=3 backdrop, player bar & living typography",
+                            ))
+                            .font(fonts::font_display_slant(ui.ctx(), 13.5))
+                            .color(p.on_surface_variant),
+                        );
+                    });
+
+                let avail_w = ui.available_width().max(260.0);
+                let col_gap = 16.0;
+                if avail_w >= 760.0 {
+                    let col_w = ((avail_w - col_gap) * 0.5).floor();
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = col_gap;
+                        ui.allocate_ui_with_layout(
+                            vec2(col_w, 0.0),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.set_width(col_w);
+                                ui.spacing_mut().item_spacing.y = 12.0;
+                                render_group_expressive_palette(
+                                    ui,
+                                    appearance,
+                                    drawer_state,
+                                    &input,
+                                    &mut out,
+                                );
+                                render_group_backdrop_composition(
+                                    ui,
+                                    appearance,
+                                    drawer_state,
+                                    &input,
+                                    &mut out,
+                                );
+                                render_group_block_decor(
+                                    ui,
+                                    appearance,
+                                    drawer_state,
+                                    &input,
+                                    &mut out,
+                                );
+                                render_group_corner_radius(ui, appearance, &input, &mut out);
+                                render_group_seed_and_wallpaper(
+                                    ui,
+                                    appearance,
+                                    drawer_state,
+                                    &input,
+                                    &mut out,
+                                );
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            vec2(col_w, 0.0),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.set_width(col_w);
+                                ui.spacing_mut().item_spacing.y = 12.0;
+                                render_group_player_and_typography(
+                                    ui,
+                                    appearance,
+                                    drawer_state,
+                                    &input,
+                                    &mut out,
+                                );
+                                render_group_bento_color_strategy(
+                                    ui,
+                                    appearance,
+                                    drawer_state,
+                                    &input,
+                                    &mut out,
+                                );
+                                render_group_scheme_contrast_motion(
+                                    ui,
+                                    appearance,
+                                    drawer_state,
+                                    &input,
+                                    &mut out,
+                                );
+                                render_group_canvas_widgets(
+                                    ui,
+                                    appearance,
+                                    drawer_state,
+                                    &input,
+                                    &mut out,
+                                );
+                                render_group_personalization(ui, appearance, &input, &mut out);
+                                render_group_ui_family(
+                                    ui,
+                                    appearance,
+                                    drawer_state,
+                                    &input,
+                                    &mut out,
+                                );
+                            },
+                        );
+                    });
+                } else {
+                    ui.spacing_mut().item_spacing.y = 12.0;
+                    render_group_expressive_palette(ui, appearance, drawer_state, &input, &mut out);
+                    render_group_player_and_typography(ui, appearance, drawer_state, &input, &mut out);
+                    render_group_bento_color_strategy(ui, appearance, drawer_state, &input, &mut out);
+                    render_group_backdrop_composition(ui, appearance, drawer_state, &input, &mut out);
+                    render_group_block_decor(ui, appearance, drawer_state, &input, &mut out);
+                    render_group_corner_radius(ui, appearance, &input, &mut out);
+                    render_group_seed_and_wallpaper(ui, appearance, drawer_state, &input, &mut out);
+                    render_group_scheme_contrast_motion(ui, appearance, drawer_state, &input, &mut out);
+                    render_group_canvas_widgets(ui, appearance, drawer_state, &input, &mut out);
+                    render_group_personalization(ui, appearance, &input, &mut out);
+                    render_group_ui_family(ui, appearance, drawer_state, &input, &mut out);
+                }
+            });
+    });
+
     out
 }
 
@@ -1597,6 +1758,188 @@ fn render_group_scheme_contrast_motion(
     });
 }
 
+fn render_group_motion_preset(
+    ui: &mut Ui,
+    appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
+    input: &M3eSettingsInput<'_>,
+    out: &mut M3eSettingsOutput,
+) {
+    let p = input.palette;
+    let lang = input.lang;
+    let motion = appearance.m3e.motion_preset;
+    inspector_group(ui, p, |ui| {
+        group_title(ui, p, m3e_text(lang, M3eTextKey::MotionPreset));
+        let m_opts = [
+            (
+                M3eMotionPreset::Expressive,
+                m3e_motion_preset_label(lang, M3eMotionPreset::Expressive),
+            ),
+            (
+                M3eMotionPreset::Standard,
+                m3e_motion_preset_label(lang, M3eMotionPreset::Standard),
+            ),
+            (
+                M3eMotionPreset::Fluid,
+                m3e_motion_preset_label(lang, M3eMotionPreset::Fluid),
+            ),
+        ];
+        let (m_pick, m_rep) = m3e_connected_button_group(
+            ui,
+            "m3e_quick_settings_motion",
+            &m_opts,
+            appearance.m3e.motion_preset,
+            34.0,
+            p,
+            motion,
+            &mut drawer_state.motion_group,
+        );
+        out.needs_repaint |= m_rep;
+        if let Some(chosen) = m_pick {
+            if appearance.m3e.motion_preset != chosen {
+                appearance.m3e.motion_preset = chosen;
+                out.config_changed = true;
+            }
+        }
+    });
+}
+
+fn render_group_bento_color_strategy(
+    ui: &mut Ui,
+    appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
+    input: &M3eSettingsInput<'_>,
+    out: &mut M3eSettingsOutput,
+) {
+    let p = input.palette;
+    let lang = input.lang;
+    let motion = appearance.m3e.motion_preset;
+    inspector_group(ui, p, |ui| {
+        group_title(
+            ui,
+            p,
+            tr(lang, "Chiến lược màu Bento", "Bento Color Strategy"),
+        );
+        let opts = [
+            (M3eBentoColorStrategy::Balanced, tr(lang, "Cân bằng", "Balanced")),
+            (
+                M3eBentoColorStrategy::Expressive,
+                tr(lang, "Biểu cảm", "Expressive"),
+            ),
+            (M3eBentoColorStrategy::CalmTonal, tr(lang, "Dịu nhẹ", "Calm Tonal")),
+        ];
+        let (pick, rep) = m3e_connected_button_group(
+            ui,
+            "m3e_settings_bento_strategy",
+            &opts,
+            appearance.m3e.bento_color_strategy,
+            34.0,
+            p,
+            motion,
+            &mut drawer_state.bento_color_strategy_group,
+        );
+        out.needs_repaint |= rep;
+        if let Some(chosen) = pick {
+            if appearance.m3e.bento_color_strategy != chosen {
+                appearance.m3e.bento_color_strategy = chosen;
+                out.config_changed = true;
+            }
+        }
+    });
+}
+
+fn render_group_block_decor(
+    ui: &mut Ui,
+    appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
+    input: &M3eSettingsInput<'_>,
+    out: &mut M3eSettingsOutput,
+) {
+    let p = input.palette;
+    let lang = input.lang;
+    let motion = appearance.m3e.motion_preset;
+    inspector_group(ui, p, |ui| {
+        group_title(
+            ui,
+            p,
+            tr(lang, "Hình khối trang trí thẻ", "Block Decor Shapes"),
+        );
+        let opts = [
+            (M3eBlockDecorLevel::Off, tr(lang, "Tắt", "Off")),
+            (M3eBlockDecorLevel::Subtle, tr(lang, "Nhẹ", "Subtle")),
+            (M3eBlockDecorLevel::Expressive, tr(lang, "Nổi bật", "Expressive")),
+        ];
+        let (pick, rep) = m3e_connected_button_group(
+            ui,
+            "m3e_settings_block_decor",
+            &opts,
+            appearance.m3e.block_decor_level,
+            34.0,
+            p,
+            motion,
+            &mut drawer_state.block_decor_group,
+        );
+        out.needs_repaint |= rep;
+        if let Some(chosen) = pick {
+            if appearance.m3e.block_decor_level != chosen {
+                appearance.m3e.block_decor_level = chosen;
+                out.config_changed = true;
+            }
+        }
+    });
+}
+
+fn render_group_player_and_typography(
+    ui: &mut Ui,
+    appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
+    input: &M3eSettingsInput<'_>,
+    out: &mut M3eSettingsOutput,
+) {
+    let p = input.palette;
+    let lang = input.lang;
+    let motion = appearance.m3e.motion_preset;
+    inspector_group(ui, p, |ui| {
+        group_title(ui, p, tr(lang, "Thanh phát nhạc & Kiểu chữ", "Player Bar & Typography"));
+        let bar_opts = [
+            (M3ePlayerBarStyle::ExpressiveDock, tr(lang, "Dock bo góc", "Expressive Dock")),
+            (M3ePlayerBarStyle::FloatingPill, tr(lang, "Viên thuốc nổi", "Floating Pill")),
+            (M3ePlayerBarStyle::CleanDocked, tr(lang, "Phẳng gọn", "Clean Docked")),
+        ];
+        let (pick, rep) = m3e_connected_button_group(
+            ui,
+            "m3e_settings_player_bar_style",
+            &bar_opts,
+            appearance.m3e.player_bar_style,
+            34.0,
+            p,
+            motion,
+            &mut drawer_state.player_bar_style_group,
+        );
+        out.needs_repaint |= rep;
+        if let Some(chosen) = pick {
+            if appearance.m3e.player_bar_style != chosen {
+                appearance.m3e.player_bar_style = chosen;
+                out.config_changed = true;
+            }
+        }
+
+        if switch_row(
+            ui,
+            p,
+            tr(lang, "Số vector nghệ thuật (Clock)", "Expressive Decor Type"),
+            appearance.m3e.expressive_decor_type,
+            motion,
+            &mut drawer_state.expressive_decor_type_switch,
+            &mut out.needs_repaint,
+        ) {
+            appearance.m3e.expressive_decor_type = !appearance.m3e.expressive_decor_type;
+            out.config_changed = true;
+        }
+    });
+    render_group_font_pairing(ui, appearance, input, out);
+}
+
 fn render_group_ui_family(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
@@ -2015,21 +2358,10 @@ mod tests {
             let rendered = collect_rendered_text(&frame.shapes);
 
             assert!(rendered.contains(m3e_text(lang, M3eTextKey::ExpressivePalette)));
-            assert!(rendered.contains(m3e_text(lang, M3eTextKey::BackdropComposition)));
-            assert!(rendered.contains(m3e_text(lang, M3eTextKey::DashedStrokeMode)));
-            assert!(rendered.contains(tr(lang, "Vòng ngoài", "Outer Ring")));
-            assert!(rendered.contains(tr(lang, "Viền sát", "Tight Outline")));
-            assert!(rendered.contains(tr(lang, "Đổi bố cục", "Randomize Layout")));
             assert!(rendered.contains(m3e_text(lang, M3eTextKey::FontPairing)));
-            assert!(rendered.contains(m3e_text(lang, M3eTextKey::CanvasWidgets)));
-            assert!(rendered.contains(m3e_text(lang, M3eTextKey::ResetLayout)));
-            assert!(rendered.contains(m3e_text(lang, M3eTextKey::CardCornerRadius)));
-            assert!(rendered.contains("18px"));
-            assert!(rendered.contains("28px"));
-            assert!(rendered.contains("36px"));
-            for bp in M3eBackdropPreset::ALL {
-                assert!(rendered.contains(m3e_backdrop_preset_label(lang, bp)));
-            }
+            assert!(rendered.contains(m3e_text(lang, M3eTextKey::MotionPreset)));
+            assert!(rendered.contains(tr(lang, "Chiến lược màu Bento", "Bento Color Strategy")));
+            assert!(rendered.contains(tr(lang, "Mở Cài đặt đầy đủ →", "Open Full Settings →")));
             for fp in M3eFontPairing::ALL {
                 assert!(rendered.contains(m3e_font_pairing_label(lang, fp)));
             }
@@ -2037,8 +2369,6 @@ mod tests {
                 let label = m3e_color_preset_label(lang, preset);
                 assert!(rendered.contains(label), "missing preset {label:?}");
             }
-            assert!(rendered.contains("Sample wallpaper error"));
-            assert!(rendered.contains("forest.png"));
         }
 
         // Clicking scrim to the left of the drawer closes it.
@@ -2082,7 +2412,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_drawer_color_source_2x2_and_palette_swatches_do_not_overlap() {
+    fn quick_studio_open_full_settings_button_emits_navigation_flag() {
         let ctx = egui::Context::default();
         fonts::configure_vietnamese_fonts(&ctx);
         let palette = generate_palette(
@@ -2096,14 +2426,73 @@ mod tests {
             ..Default::default()
         };
         let mut drawer_state = M3eSettingsDrawerState::default();
-        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
-        let mut drawer_rect = Rect::NOTHING;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 1200.0));
+
         let mut last_shapes = Vec::new();
-        for i in 0..80 {
+        for step in 0..80 {
             let frame = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
-                    time: Some(i as f64 * 0.016),
+                    time: Some(step as f64 * 0.016),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = render_m3e_settings_drawer(
+                        ctx,
+                        true,
+                        &mut appearance,
+                        &mut drawer_state,
+                        M3eSettingsInput {
+                            palette: &palette,
+                            seed: DEFAULT_M3E_SEED,
+                            lang: AppLanguage::En,
+                            is_dark: true,
+                            edit_mode: false,
+                            wallpaper_loading: false,
+                            wallpaper_error: None,
+                            top_inset: crate::ui::m3e::shell::TOP_BAR_H,
+                            bottom_inset: 84.0,
+                        },
+                    );
+                },
+            );
+            last_shapes = frame.shapes;
+        }
+
+        fn find_label_pos(shape: &Shape, needle: &str, out: &mut Option<egui::Pos2>) {
+            match shape {
+                Shape::Text(ts) if ts.galley.text().contains(needle) => {
+                    *out = Some(ts.pos + ts.galley.rect.size() * 0.5);
+                }
+                Shape::Vec(children) => {
+                    for c in children {
+                        find_label_pos(c, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut btn_pos = None;
+        for cs in &last_shapes {
+            find_label_pos(&cs.shape, "Open Full Settings", &mut btn_pos);
+        }
+        let click_pos = btn_pos.expect("Open Full Settings button must render in Quick Studio");
+
+        let mut clicked_out = M3eSettingsOutput::default();
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
                     ..Default::default()
                 },
                 |ctx| {
@@ -2121,12 +2510,62 @@ mod tests {
                             wallpaper_loading: false,
                             wallpaper_error: None,
                             top_inset: crate::ui::m3e::shell::TOP_BAR_H,
-                            bottom_inset: 100.0,
+                            bottom_inset: 84.0,
                         },
                     );
-                    if let Some(r) = out.drawer_rect {
-                        drawer_rect = r;
-                    }
+                    clicked_out.open_full_settings |= out.open_full_settings;
+                },
+            );
+        }
+        assert!(
+            clicked_out.open_full_settings,
+            "clicking Open Full Settings in Quick Studio must set open_full_settings"
+        );
+    }
+
+    #[test]
+    fn settings_drawer_color_source_2x2_and_palette_swatches_do_not_overlap() {
+        let ctx = egui::Context::default();
+        fonts::configure_vietnamese_fonts(&ctx);
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let mut appearance = AppearanceConfig {
+            ui_family: UiFamily::M3eExpressive,
+            ..Default::default()
+        };
+        let mut drawer_state = M3eSettingsDrawerState::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 1400.0));
+        let mut last_shapes = Vec::new();
+        for i in 0..10 {
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(i as f64 * 0.016),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = render_m3e_full_settings_view(
+                            ui,
+                            &mut appearance,
+                            &mut drawer_state,
+                            M3eSettingsInput {
+                                palette: &palette,
+                                seed: DEFAULT_M3E_SEED,
+                                lang: AppLanguage::En,
+                                is_dark: true,
+                                edit_mode: false,
+                                wallpaper_loading: false,
+                                wallpaper_error: Some("Sample wallpaper error"),
+                                top_inset: crate::ui::m3e::shell::TOP_BAR_H,
+                                bottom_inset: 100.0,
+                            },
+                        );
+                    });
                 },
             );
             last_shapes = frame.shapes;
@@ -2155,7 +2594,7 @@ mod tests {
             }
             hits.into_iter()
                 .next()
-                .unwrap_or_else(|| panic!("expected label {needle:?} in settings drawer"))
+                .unwrap_or_else(|| panic!("expected label {needle:?} in full settings view"))
         };
 
         let mut source_rects = Vec::new();
@@ -2163,8 +2602,8 @@ mod tests {
             let (r, rows) = locate(label);
             assert_eq!(rows, 1, "{label} should fit on 1 line");
             assert!(
-                r.left() >= drawer_rect.left() && r.right() <= drawer_rect.right(),
-                "{label} clipped outside drawer: {r:?} vs {drawer_rect:?}"
+                r.left() >= screen.left() && r.right() <= screen.right(),
+                "{label} clipped outside screen: {r:?}"
             );
             source_rects.push((label, r));
         }
@@ -2180,13 +2619,18 @@ mod tests {
         }
 
         for swatch in ["Ocean Blue", "Monochrome"] {
-            let (r, rows) = locate(swatch);
+            let (_r, rows) = locate(swatch);
             assert_eq!(rows, 1, "swatch {swatch} must stay single-line");
-            assert!(
-                r.left() >= drawer_rect.left() && r.right() <= drawer_rect.right(),
-                "swatch {swatch} overflowed drawer: {r:?} vs {drawer_rect:?}"
-            );
         }
+        let rendered = collect_rendered_text(&last_shapes);
+        for bp in M3eBackdropPreset::ALL {
+            assert!(rendered.contains(m3e_backdrop_preset_label(AppLanguage::En, bp)));
+        }
+        assert!(rendered.contains("Expressive Dock"));
+        assert!(rendered.contains("Floating Pill"));
+        assert!(rendered.contains("Clean Docked"));
+        assert!(rendered.contains("Block Decor Shapes"));
+        assert!(rendered.contains("Sample wallpaper error"));
     }
 
     #[test]
@@ -2218,23 +2662,24 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    let _ = render_m3e_settings_drawer(
-                        ctx,
-                        true,
-                        &mut appearance,
-                        &mut drawer_state,
-                        M3eSettingsInput {
-                            palette: &palette,
-                            seed: DEFAULT_M3E_SEED,
-                            lang: AppLanguage::En,
-                            is_dark: true,
-                            edit_mode: false,
-                            wallpaper_loading: false,
-                            wallpaper_error: None,
-                            top_inset: crate::ui::m3e::shell::TOP_BAR_H,
-                            bottom_inset: 0.0,
-                        },
-                    );
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = render_m3e_full_settings_view(
+                            ui,
+                            &mut appearance,
+                            &mut drawer_state,
+                            M3eSettingsInput {
+                                palette: &palette,
+                                seed: DEFAULT_M3E_SEED,
+                                lang: AppLanguage::En,
+                                is_dark: true,
+                                edit_mode: false,
+                                wallpaper_loading: false,
+                                wallpaper_error: None,
+                                top_inset: crate::ui::m3e::shell::TOP_BAR_H,
+                                bottom_inset: 0.0,
+                            },
+                        );
+                    });
                 },
             );
             last_shapes = frame.shapes;
@@ -2282,24 +2727,25 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    let out = render_m3e_settings_drawer(
-                        ctx,
-                        true,
-                        &mut appearance,
-                        &mut drawer_state,
-                        M3eSettingsInput {
-                            palette: &palette,
-                            seed: DEFAULT_M3E_SEED,
-                            lang: AppLanguage::En,
-                            is_dark: true,
-                            edit_mode: false,
-                            wallpaper_loading: false,
-                            wallpaper_error: None,
-                            top_inset: crate::ui::m3e::shell::TOP_BAR_H,
-                            bottom_inset: 0.0,
-                        },
-                    );
-                    sv_changed |= out.config_changed;
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let out = render_m3e_full_settings_view(
+                            ui,
+                            &mut appearance,
+                            &mut drawer_state,
+                            M3eSettingsInput {
+                                palette: &palette,
+                                seed: DEFAULT_M3E_SEED,
+                                lang: AppLanguage::En,
+                                is_dark: true,
+                                edit_mode: false,
+                                wallpaper_loading: false,
+                                wallpaper_error: None,
+                                top_inset: crate::ui::m3e::shell::TOP_BAR_H,
+                                bottom_inset: 0.0,
+                            },
+                        );
+                        sv_changed |= out.config_changed;
+                    });
                 },
             );
         }
@@ -2307,7 +2753,7 @@ mod tests {
         assert_ne!(appearance.m3e.custom_seed_hex, initial_hex);
         let after_sv_hex = appearance.m3e.custom_seed_hex.clone();
 
-        // Click near green/cyan region of Hue spectrum bar.
+        // Click near center of Hue spectrum bar.
         let hue_click = pos2(hue_rect.center().x, hue_rect.center().y);
         let mut hue_changed = false;
         for pressed in [true, false] {
@@ -2326,24 +2772,25 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    let out = render_m3e_settings_drawer(
-                        ctx,
-                        true,
-                        &mut appearance,
-                        &mut drawer_state,
-                        M3eSettingsInput {
-                            palette: &palette,
-                            seed: DEFAULT_M3E_SEED,
-                            lang: AppLanguage::En,
-                            is_dark: true,
-                            edit_mode: false,
-                            wallpaper_loading: false,
-                            wallpaper_error: None,
-                            top_inset: crate::ui::m3e::shell::TOP_BAR_H,
-                            bottom_inset: 0.0,
-                        },
-                    );
-                    hue_changed |= out.config_changed;
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let out = render_m3e_full_settings_view(
+                            ui,
+                            &mut appearance,
+                            &mut drawer_state,
+                            M3eSettingsInput {
+                                palette: &palette,
+                                seed: DEFAULT_M3E_SEED,
+                                lang: AppLanguage::En,
+                                is_dark: true,
+                                edit_mode: false,
+                                wallpaper_loading: false,
+                                wallpaper_error: None,
+                                top_inset: crate::ui::m3e::shell::TOP_BAR_H,
+                                bottom_inset: 0.0,
+                            },
+                        );
+                        hue_changed |= out.config_changed;
+                    });
                 },
             );
         }

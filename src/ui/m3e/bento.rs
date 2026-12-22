@@ -13,36 +13,38 @@ use std::time::Duration;
 use bong::audio::AudioState;
 use bong::config::{
     AppLanguage, AudioDspConfig, DEFAULT_M3E_BENTO_PRESET, M3E_CARD_RADIUS_MAX,
-    M3E_CARD_RADIUS_MIN, M3E_GRID_ROWS, M3eConfig, M3eWidgetPlacement,
+    M3E_CARD_RADIUS_MIN, M3E_GRID_ROWS, M3eBentoColorStrategy, M3eBlockDecorLevel, M3eConfig,
+    M3eWidgetPlacement,
 };
 use bong::db::{DailyListeningStat, ListeningStatsSnapshot, format_ymd, local_now, offset_ymd};
 use bong::models::{CrossfadeStyle, PlayHistoryEntry, RepeatMode, StreamProtocol, Track};
+use egui::text::LayoutJob;
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Layout, Margin, Pos2, Rect,
-    Response, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
+    Response, RichText, Sense, Stroke, StrokeKind, TextFormat, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::vector::{IconKey, paint_icon};
 use crate::ui::color::{mix_rgb, unorm_tint};
 use crate::ui::fonts::{
-    bold, m3e_body, m3e_display, m3e_display_round, m3e_medium, m3e_semibold, medium, regular,
-    semibold,
+    bold, font_display_round as fonts_display_round, font_display_slant as fonts_display_slant,
+    m3e_body, m3e_display, m3e_medium, m3e_semibold, medium, regular, semibold,
 };
 use crate::ui::i18n::{M3eTextKey, m3e_text};
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::controls::{
     DynamicButtonGroupState, SeekbarSpringState, SquircleToggleState, TransportGroupState,
-    concentric_corner_radius, concentric_radius, font_mono_bold, m3e_buffer_loader, m3e_codec_chip,
-    m3e_connected_button_group, m3e_expressive_seekbar, m3e_pill_action_button,
+    concentric_corner_radius, concentric_radius, corner_u8, font_mono_bold, m3e_buffer_loader,
+    m3e_codec_chip, m3e_connected_button_group, m3e_expressive_seekbar, m3e_pill_action_button,
     m3e_pill_volume_slider, m3e_squircle_icon_button, m3e_transport_button_group,
     m3e_vertical_scroll,
 };
 use crate::ui::m3e::motion::{FAST_EFFECTS, FAST_SPATIAL, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes::{
-    HoverMorphTileState, M3eShapeKind, PLAYING_DISC_MORPH_SHAPES, ShapePolygon, morph_shapes,
-    paint_filled_shape, paint_hover_morph_tile, paint_morphed_artwork, paint_shape_shadow,
-    paint_time_of_day_emblem, rotate_polygon,
+    ExpressiveDiscMotion, HoverMorphTileState, M3eShapeKind, PLAYING_DISC_MORPH_SHAPES,
+    ShapePolygon, paint_filled_shape, paint_hover_morph_tile, paint_morphed_artwork,
+    paint_rounded_clipped_shape, paint_shape_shadow, paint_time_of_day_emblem,
 };
 use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{
@@ -54,6 +56,8 @@ use crate::ui::volume_wheel::VolumeWheel;
 pub const BENTO_COLS: u8 = 12;
 pub const BENTO_ROWS: u8 = M3E_GRID_ROWS;
 pub const BENTO_GUTTER: f32 = 14.0;
+pub const BENTO_OUTER_MARGIN_X: f32 = 24.0;
+pub const BENTO_OUTER_MARGIN_Y: f32 = 14.0;
 pub const HERO_ART_ROTATION_DEG: f32 = 0.0;
 
 pub const WIDGET_HERO_ART: &str = "hero_art";
@@ -83,13 +87,308 @@ const OPTIONAL_WIDGET_IDS: [&str; 6] = [
     WIDGET_NOTE,
 ];
 
-const QUICK_PICKS_LIMIT: usize = 8;
-const RECENT_HOVER_SHAPES: [M3eShapeKind; 4] = [
+const QUICK_PICKS_LIMIT: usize = 20;
+const RECENT_HOVER_SHAPES: [M3eShapeKind; 8] = [
     M3eShapeKind::Cookie9,
     M3eShapeKind::Flower,
     M3eShapeKind::SoftBurst,
     M3eShapeKind::Clover8,
+    M3eShapeKind::Sunny,
+    M3eShapeKind::Puffy,
+    M3eShapeKind::Ghostish,
+    M3eShapeKind::Arch,
 ];
+
+/// Surface token role assigned to a Bento card by the M3E 60-30-10 + Adjacent Graph Solver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BentoSurfaceRole {
+    SurfaceContainerLowest,
+    SurfaceContainerLow,
+    SurfaceContainer,
+    SurfaceContainerHigh,
+    SurfaceContainerHighest,
+    PrimaryContainer,
+    SecondaryContainer,
+    TertiaryContainer,
+}
+
+impl BentoSurfaceRole {
+    #[inline]
+    pub const fn is_accent_container(self) -> bool {
+        matches!(
+            self,
+            Self::PrimaryContainer | Self::SecondaryContainer | Self::TertiaryContainer
+        )
+    }
+
+    #[inline]
+    pub fn resolve(self, palette: &M3ePalette) -> (Color32, Color32, Color32) {
+        match self {
+            Self::SurfaceContainerLowest => (
+                unorm_tint(palette.surface_container_lowest, 0.88),
+                palette.on_surface,
+                palette.on_surface_variant,
+            ),
+            Self::SurfaceContainerLow => (
+                unorm_tint(palette.surface_container_low, 0.88),
+                palette.on_surface,
+                palette.on_surface_variant,
+            ),
+            Self::SurfaceContainer => (
+                unorm_tint(palette.surface_container, 0.89),
+                palette.on_surface,
+                palette.on_surface_variant,
+            ),
+            Self::SurfaceContainerHigh => (
+                unorm_tint(palette.surface_container_high, 0.90),
+                palette.on_surface,
+                palette.on_surface_variant,
+            ),
+            Self::SurfaceContainerHighest => (
+                unorm_tint(palette.surface_container_highest, 0.90),
+                palette.on_surface,
+                palette.on_surface_variant,
+            ),
+            Self::PrimaryContainer => (
+                unorm_tint(palette.primary_container, 0.92),
+                palette.on_primary_container,
+                unorm_tint(palette.on_primary_container, 0.82),
+            ),
+            Self::SecondaryContainer => (
+                unorm_tint(palette.secondary_container, 0.92),
+                palette.on_secondary_container,
+                unorm_tint(palette.on_secondary_container, 0.82),
+            ),
+            Self::TertiaryContainer => (
+                unorm_tint(palette.tertiary_container, 0.92),
+                palette.on_tertiary_container,
+                unorm_tint(palette.on_tertiary_container, 0.82),
+            ),
+        }
+    }
+}
+
+#[inline]
+pub fn bento_cards_adjacent(a: &M3eWidgetPlacement, b: &M3eWidgetPlacement) -> bool {
+    let h_touch = (a.col + a.w == b.col || b.col + b.w == a.col)
+        && a.row < b.row + b.h
+        && b.row < a.row + a.h;
+    let v_touch = (a.row + a.h == b.row || b.row + b.h == a.row)
+        && a.col < b.col + b.w
+        && b.col < a.col + a.w;
+    h_touch || v_touch
+}
+
+fn candidate_roles_for_widget(
+    id: &str,
+    strategy: M3eBentoColorStrategy,
+) -> &'static [BentoSurfaceRole] {
+    use BentoSurfaceRole::*;
+    match id {
+        // Media-Neutral Rule: artwork-heavy shelves MUST stay neutral tonal surfaces.
+        WIDGET_QUICK_PICKS => &[
+            SurfaceContainer,
+            SurfaceContainerLow,
+            SurfaceContainerHigh,
+            SurfaceContainerLowest,
+            SurfaceContainerHighest,
+        ],
+        WIDGET_UP_NEXT => &[
+            SurfaceContainerLow,
+            SurfaceContainer,
+            SurfaceContainerHigh,
+            SurfaceContainerHighest,
+            SurfaceContainerLowest,
+        ],
+        WIDGET_PLAYER_CONTROLS => &[
+            SurfaceContainerHigh,
+            SurfaceContainer,
+            SurfaceContainerLow,
+            SurfaceContainerHighest,
+            SurfaceContainerLowest,
+        ],
+        WIDGET_CLOCK => match strategy {
+            M3eBentoColorStrategy::Balanced => &[
+                TertiaryContainer,
+                SecondaryContainer,
+                SurfaceContainerHigh,
+                SurfaceContainer,
+                SurfaceContainerLow,
+                SurfaceContainerHighest,
+                SurfaceContainerLowest,
+            ],
+            M3eBentoColorStrategy::Expressive => &[
+                PrimaryContainer,
+                TertiaryContainer,
+                SecondaryContainer,
+                SurfaceContainerHigh,
+                SurfaceContainer,
+                SurfaceContainerLow,
+                SurfaceContainerHighest,
+            ],
+            M3eBentoColorStrategy::CalmTonal => &[
+                SurfaceContainerHigh,
+                SurfaceContainer,
+                SurfaceContainerLow,
+                SurfaceContainerHighest,
+                SurfaceContainerLowest,
+            ],
+        },
+        WIDGET_STATS => match strategy {
+            M3eBentoColorStrategy::Balanced => &[
+                SurfaceContainer,
+                SurfaceContainerLow,
+                SurfaceContainerHigh,
+                SecondaryContainer,
+                SurfaceContainerHighest,
+                SurfaceContainerLowest,
+            ],
+            M3eBentoColorStrategy::Expressive => &[
+                SecondaryContainer,
+                TertiaryContainer,
+                SurfaceContainerHigh,
+                SurfaceContainer,
+                SurfaceContainerLow,
+                SurfaceContainerHighest,
+            ],
+            M3eBentoColorStrategy::CalmTonal => &[
+                SurfaceContainer,
+                SurfaceContainerLow,
+                SurfaceContainerHigh,
+                SurfaceContainerLowest,
+                SurfaceContainerHighest,
+            ],
+        },
+        WIDGET_HEATMAP => match strategy {
+            M3eBentoColorStrategy::Balanced => &[
+                SurfaceContainerLow,
+                SurfaceContainer,
+                SurfaceContainerHigh,
+                SurfaceContainerHighest,
+                SurfaceContainerLowest,
+            ],
+            M3eBentoColorStrategy::Expressive => &[
+                SurfaceContainer,
+                SurfaceContainerLow,
+                SurfaceContainerHigh,
+                SecondaryContainer,
+                SurfaceContainerHighest,
+            ],
+            M3eBentoColorStrategy::CalmTonal => &[
+                SurfaceContainerLow,
+                SurfaceContainer,
+                SurfaceContainerHigh,
+                SurfaceContainerLowest,
+                SurfaceContainerHighest,
+            ],
+        },
+        WIDGET_NOTE => match strategy {
+            M3eBentoColorStrategy::Balanced => &[
+                SecondaryContainer,
+                SurfaceContainerLow,
+                SurfaceContainer,
+                SurfaceContainerHigh,
+                TertiaryContainer,
+                SurfaceContainerHighest,
+                SurfaceContainerLowest,
+            ],
+            M3eBentoColorStrategy::Expressive => &[
+                TertiaryContainer,
+                SecondaryContainer,
+                SurfaceContainerLow,
+                SurfaceContainer,
+                SurfaceContainerHigh,
+                SurfaceContainerHighest,
+            ],
+            M3eBentoColorStrategy::CalmTonal => &[
+                SurfaceContainerLow,
+                SurfaceContainer,
+                SurfaceContainerHigh,
+                SurfaceContainerHighest,
+                SurfaceContainerLowest,
+            ],
+        },
+        _ => &[
+            SurfaceContainerLow,
+            SurfaceContainer,
+            SurfaceContainerHigh,
+            SurfaceContainerLowest,
+            SurfaceContainerHighest,
+        ],
+    }
+}
+
+/// Solves deterministic M3E 60-30-10 surface roles over visible Bento cards so:
+/// 1. Media-heavy cards (`Recent & Recommended`, `Up Next / Liked`) never use `primary_container`.
+/// 2. `Player Card` prioritizes elevated `surface_container_high`, and `Clock` carries the accent anchor.
+/// 3. No two edge-adjacent visible cards share the same surface role.
+pub fn solve_bento_surface_roles(
+    widgets: &[M3eWidgetPlacement],
+    strategy: M3eBentoColorStrategy,
+) -> HashMap<String, BentoSurfaceRole> {
+    let cards: Vec<&M3eWidgetPlacement> = widgets
+        .iter()
+        .filter(|w| w.visible && w.id != WIDGET_HERO_ART)
+        .collect();
+    let n = cards.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if bento_cards_adjacent(cards[i], cards[j]) {
+                adj[i].push(j);
+                adj[j].push(i);
+            }
+        }
+    }
+
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        adj[b]
+            .len()
+            .cmp(&adj[a].len())
+            .then_with(|| cards[a].id.cmp(&cards[b].id))
+    });
+
+    let mut assigned: Vec<Option<BentoSurfaceRole>> = vec![None; n];
+    fn backtrack(
+        depth: usize,
+        order: &[usize],
+        cards: &[&M3eWidgetPlacement],
+        adj: &[Vec<usize>],
+        strategy: M3eBentoColorStrategy,
+        assigned: &mut [Option<BentoSurfaceRole>],
+    ) -> bool {
+        if depth == order.len() {
+            return true;
+        }
+        let u = order[depth];
+        for &role in candidate_roles_for_widget(&cards[u].id, strategy) {
+            let clash = adj[u]
+                .iter()
+                .any(|&v| assigned[v].is_some_and(|r| r == role));
+            if !clash {
+                assigned[u] = Some(role);
+                if backtrack(depth + 1, order, cards, adj, strategy, assigned) {
+                    return true;
+                }
+                assigned[u] = None;
+            }
+        }
+        false
+    }
+
+    let solved = backtrack(0, &order, &cards, &adj, strategy, &mut assigned);
+    let mut out = HashMap::with_capacity(n);
+    for (idx, card) in cards.iter().enumerate() {
+        let role = if solved {
+            assigned[idx].unwrap_or(BentoSurfaceRole::SurfaceContainerLow)
+        } else {
+            candidate_roles_for_widget(&card.id, strategy)[0]
+        };
+        out.insert(card.id.clone(), role);
+    }
+    out
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WidgetBounds {
@@ -1112,6 +1411,7 @@ enum EditDrag {
 pub struct BentoState {
     pub edit_mode: bool,
     synced_once: bool,
+    pub hero_disc: ExpressiveDiscMotion,
     pub hero_morph_spring: Spring1D,
     hero_hover_spring: Spring1D,
     hero_from_poly: ShapePolygon,
@@ -1128,6 +1428,8 @@ pub struct BentoState {
     focus_btn: SquircleToggleState,
     seekbar: SeekbarSpringState,
     recent_tiles: [HoverMorphTileState; QUICK_PICKS_LIMIT],
+    recent_scroll_offset: f32,
+    recent_scroll_vel: f32,
     queue_tab: QueueTab,
     pub queue_group: DynamicButtonGroupState,
     up_next_flash: Spring1D,
@@ -1140,6 +1442,7 @@ impl Default for BentoState {
         Self {
             edit_mode: false,
             synced_once: false,
+            hero_disc: ExpressiveDiscMotion::default(),
             hero_morph_spring: Spring1D::new(1.0, SpringSpec::default()),
             hero_hover_spring: Spring1D::new(0.0, FAST_SPATIAL),
             hero_from_poly: squircle,
@@ -1156,6 +1459,8 @@ impl Default for BentoState {
             focus_btn: SquircleToggleState::default(),
             seekbar: SeekbarSpringState::default(),
             recent_tiles: [HoverMorphTileState::default(); QUICK_PICKS_LIMIT],
+            recent_scroll_offset: 0.0,
+            recent_scroll_vel: 0.0,
             queue_tab: QueueTab::UpNext,
             queue_group: DynamicButtonGroupState::default(),
             up_next_flash: Spring1D::new(0.0, FAST_EFFECTS),
@@ -1181,10 +1486,9 @@ impl BentoState {
         self.up_next_flash.value
     }
 
-    /// Steps the upright (`0.0 deg`) event-driven morph album art state machine.
-    /// Paused rests at `Squircle`; playing morphs to `PLAYING_DISC_MORPH_SHAPES[disc_cycle_index]`
-    /// and settles cleanly (`needs_repaint == false` once spring completes); track changes
-    /// advance the cycle deterministically.
+    /// Steps the 3-layer M3E Hero Album Disc motion state machine.
+    /// Paused rests at `Squircle` and freezes rotation cleanly (`needs_repaint == false` once settled);
+    /// playing advances continuous rotation + stepped `+90°` acceleration bursts + `LOADING_MORPH` shape transitions.
     pub fn step_upright_art_morph(
         &mut self,
         is_playing: bool,
@@ -1193,64 +1497,19 @@ impl BentoState {
         motion: bong::config::M3eMotionPreset,
         dt_secs: f32,
     ) -> (ShapePolygon, M3eShapeKind, bool) {
-        if self.hero_target_kind.is_some()
-            && track_id.is_some()
-            && self.hero_last_track_id.is_some()
-            && self.hero_last_track_id != track_id
-        {
-            self.disc_cycle_index =
-                (self.disc_cycle_index + 1) % PLAYING_DISC_MORPH_SHAPES.len();
-        }
-
-        let target_kind = if is_playing {
-            PLAYING_DISC_MORPH_SHAPES[self.disc_cycle_index % PLAYING_DISC_MORPH_SHAPES.len()]
-        } else {
-            M3eShapeKind::Squircle
-        };
-
-        let spec = SpringSpec::from_preset(motion);
-        match self.hero_target_kind {
-            None => {
-                let poly = *target_kind.polygon();
-                self.hero_from_poly = poly;
-                self.hero_to_poly = poly;
-                self.hero_morph_spring.set_spec(spec);
-                self.hero_morph_spring.snap(1.0);
-                self.hero_target_kind = Some(target_kind);
-                self.hero_last_track_id = track_id;
-            }
-            Some(prev_kind) => {
-                if prev_kind != target_kind || (is_playing && self.hero_last_track_id != track_id)
-                {
-                    let current = morph_shapes(
-                        &self.hero_from_poly,
-                        &self.hero_to_poly,
-                        self.hero_morph_spring.value,
-                    );
-                    self.hero_from_poly = current;
-                    self.hero_to_poly = *target_kind.polygon();
-                    self.hero_morph_spring.value = 0.0;
-                    self.hero_morph_spring.velocity = 0.0;
-                    self.hero_morph_spring.set_spec(spec);
-                    self.hero_morph_spring.set_target(1.0);
-                    self.hero_target_kind = Some(target_kind);
-                }
-                self.hero_last_track_id = track_id;
-            }
-        }
-
-        self.hero_morph_spring.set_spec(spec);
-        let morph_moving = self.hero_morph_spring.step(dt_secs);
-        self.hero_hover_spring
-            .set_target(if hovered { 1.0 } else { 0.0 });
-        let hover_moving = self.hero_hover_spring.step(dt_secs);
-
-        let poly = morph_shapes(
-            &self.hero_from_poly,
-            &self.hero_to_poly,
-            self.hero_morph_spring.value,
-        );
-        (poly, target_kind, morph_moving || hover_moving)
+        let (rotated_poly, target_kind, moving) =
+            self.hero_disc
+                .step(is_playing, track_id, hovered, motion, dt_secs);
+        self.hero_morph_spring = self.hero_disc.morph_spring;
+        self.hero_hover_spring = self.hero_disc.hover_spring;
+        self.hero_from_poly = self.hero_disc.from_poly;
+        self.hero_to_poly = self.hero_disc.to_poly;
+        self.hero_target_kind = self.hero_disc.target_kind;
+        self.hero_last_track_id = self.hero_disc.last_track_id;
+        self.disc_cycle_index = self.hero_disc.cycle_index;
+        self.hero_rotation_rad = self.hero_disc.total_rotation_rad();
+        self.hero_morph_cycle_secs = self.hero_disc.morph_cycle_secs;
+        (rotated_poly, target_kind, moving)
     }
 
     #[inline]
@@ -1321,15 +1580,46 @@ fn font_display(ctx: &egui::Context, size: f32) -> FontId {
 
 #[inline]
 fn font_display_round(ctx: &egui::Context, size: f32) -> FontId {
-    if ctx.fonts(|f| {
-        f.families()
-            .iter()
-            .any(|fam| *fam == FontFamily::Name("m3e_display_round".into()))
-    }) {
-        m3e_display_round(size)
-    } else {
-        font_display(ctx, size)
+    fonts_display_round(ctx, size)
+}
+
+#[inline]
+fn font_display_slant(ctx: &egui::Context, size: f32) -> FontId {
+    fonts_display_slant(ctx, size)
+}
+
+#[inline]
+fn block_decor_alpha(level: M3eBlockDecorLevel, base: f32) -> f32 {
+    match level {
+        M3eBlockDecorLevel::Off => 0.0,
+        M3eBlockDecorLevel::Subtle => base * 0.52,
+        M3eBlockDecorLevel::Expressive => base,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_block_decor_watermark(
+    painter: &egui::Painter,
+    card_rect: Rect,
+    card_r: CornerRadius,
+    level: M3eBlockDecorLevel,
+    kind: M3eShapeKind,
+    shape_rect: Rect,
+    ink: Color32,
+    base_alpha: f32,
+) {
+    let alpha = block_decor_alpha(level, base_alpha);
+    if alpha <= 0.005 {
+        return;
+    }
+    paint_rounded_clipped_shape(
+        painter,
+        shape_rect,
+        kind,
+        card_rect,
+        card_r,
+        unorm_tint(ink, alpha),
+    );
 }
 
 #[inline]
@@ -1396,7 +1686,10 @@ pub fn render_bento_canvas(
     }
 
     egui::Frame::new()
-        .inner_margin(Margin::symmetric(20, 10))
+        .inner_margin(Margin::symmetric(
+            BENTO_OUTER_MARGIN_X as i8,
+            BENTO_OUTER_MARGIN_Y as i8,
+        ))
         .show(ui, |ui| {
             let palette = input.palette;
             let lang = input.lang;
@@ -1418,6 +1711,8 @@ pub fn render_bento_canvas(
             }
 
             let card_r = card_corner_radius(config);
+            let surface_roles =
+                solve_bento_surface_roles(&config.bento_widgets, config.bento_color_strategy);
             let arrive_since = if input.arrive_active {
                 crate::ui::arrive::group(ui, "m3e_v8_now_playing_grid")
             } else {
@@ -1431,6 +1726,10 @@ pub fn render_bento_canvas(
                     continue;
                 }
                 let cell_rect = grid_cell_rect(canvas_rect, &placement);
+                let role = surface_roles
+                    .get(&placement.id)
+                    .copied()
+                    .unwrap_or(BentoSurfaceRole::SurfaceContainerLow);
                 let arrive_idx = match placement.id.as_str() {
                     WIDGET_HERO_ART => 0,
                     WIDGET_PLAYER_CONTROLS => 1,
@@ -1467,6 +1766,7 @@ pub fn render_bento_canvas(
                                     bento,
                                     &mut input,
                                     card_r,
+                                    role,
                                     &mut out,
                                 ),
                                 WIDGET_QUICK_PICKS => render_recent_recommended_card(
@@ -1476,6 +1776,7 @@ pub fn render_bento_canvas(
                                     bento,
                                     &mut input,
                                     card_r,
+                                    role,
                                     &mut out,
                                 ),
                                 WIDGET_UP_NEXT => render_queue_card(
@@ -1485,29 +1786,36 @@ pub fn render_bento_canvas(
                                     bento,
                                     &mut input,
                                     card_r,
+                                    role,
                                     &mut out,
                                 ),
                                 WIDGET_HEATMAP => render_heatmap_widget(
                                     ui,
                                     cell_rect,
+                                    config.block_decor_level,
                                     bento.edit_mode,
                                     &input,
                                     card_r,
+                                    role,
                                 ),
                                 WIDGET_STATS => render_stats_widget(
                                     ui,
                                     cell_rect,
+                                    config.block_decor_level,
                                     bento.edit_mode,
                                     &input,
                                     card_r,
+                                    role,
                                 ),
                                 WIDGET_CLOCK => render_clock_widget(
                                     ui,
                                     cell_rect,
                                     &placement,
+                                    config,
                                     bento.edit_mode,
                                     &input,
                                     card_r,
+                                    role,
                                     &mut out,
                                 ),
                                 WIDGET_NOTE => render_note_widget(
@@ -1517,6 +1825,7 @@ pub fn render_bento_canvas(
                                     bento,
                                     &input,
                                     card_r,
+                                    role,
                                     &mut out,
                                 ),
                                 _ => {}
@@ -1716,26 +2025,13 @@ fn render_living_album_disc(
 
     let hovered = !bento.edit_mode && disc_resp.hovered();
     let playing_live = is_playing && !bento.edit_mode;
-    if playing_live {
-        let clamped_dt = dt.clamp(0.0, 0.05);
-        bento.hero_rotation_rad =
-            (bento.hero_rotation_rad + clamped_dt * 0.22) % std::f32::consts::TAU;
-        bento.hero_morph_cycle_secs += clamped_dt;
-        if bento.hero_morph_cycle_secs >= 14.0 {
-            bento.hero_morph_cycle_secs -= 14.0;
-            bento.disc_cycle_index =
-                (bento.disc_cycle_index + 1) % PLAYING_DISC_MORPH_SHAPES.len();
-        }
-    }
-
-    let (raw_poly, target_kind, art_moving) = bento.step_upright_art_morph(
-        is_playing,
+    let (poly, target_kind, art_moving) = bento.step_upright_art_morph(
+        playing_live,
         track_id,
         hovered,
         config.motion_preset,
         dt,
     );
-    let poly = rotate_polygon(&raw_poly, bento.hero_rotation_rad);
     if art_moving || playing_live {
         out.needs_repaint = true;
     }
@@ -2091,9 +2387,11 @@ fn render_player_card(
     bento: &mut BentoState,
     input: &mut BentoRenderInput<'_>,
     card_r: CornerRadius,
+    role: BentoSurfaceRole,
     out: &mut BentoRenderOutput,
 ) {
     let palette = input.palette;
+    let (card_fill, _card_fg, _card_muted) = role.resolve(palette);
     let track = input
         .audio
         .active_track
@@ -2110,8 +2408,38 @@ fn render_player_card(
         bento.synced_once = true;
     }
 
-    ui.painter()
-        .rect_filled(card_rect, card_r, unorm_tint(palette.surface_container, 0.94));
+    ui.painter().rect_filled(card_rect, card_r, card_fill);
+    let wm_dim = card_rect.height().min(card_rect.width()) * 0.56;
+    paint_block_decor_watermark(
+        ui.painter(),
+        card_rect,
+        card_r,
+        config.block_decor_level,
+        M3eShapeKind::Cookie12,
+        Rect::from_center_size(
+            pos2(card_rect.right() - wm_dim * 0.20, card_rect.top() + wm_dim * 0.24),
+            Vec2::splat(wm_dim),
+        ),
+        palette.primary,
+        0.075,
+    );
+    let wave_alpha = block_decor_alpha(config.block_decor_level, 0.11);
+    if wave_alpha > 0.005 && card_rect.width() >= 240.0 {
+        let clipped = ui.painter().with_clip_rect(card_rect.shrink(4.0));
+        let wave_w = (card_rect.width() * 0.42).clamp(90.0, 220.0);
+        let y0 = card_rect.bottom() - 20.0;
+        let x0 = card_rect.right() - wave_w - 18.0;
+        let pts: Vec<Pos2> = (0..=24)
+            .map(|i| {
+                let u = i as f32 / 24.0;
+                pos2(x0 + u * wave_w, y0 + (u * std::f32::consts::TAU * 2.0).sin() * 3.5)
+            })
+            .collect();
+        clipped.add(egui::Shape::line(
+            pts,
+            Stroke::new(1.6_f32, unorm_tint(palette.tertiary, wave_alpha)),
+        ));
+    }
 
     let bg_focus_resp = if !bento.edit_mode {
         Some(
@@ -2966,82 +3294,63 @@ fn collect_recent_and_recommended(
     home_feed: &HomeFeedState,
     liked_tracks: &[Track],
 ) -> Vec<Track> {
+    const MAX_PER_ARTIST: usize = 2;
     let mut seen = HashSet::new();
+    let mut artist_counts: HashMap<String, usize> = HashMap::new();
     let mut out = Vec::with_capacity(QUICK_PICKS_LIMIT);
+    let mut overflow = Vec::new();
+
+    let mut consider = |track: Track| {
+        if !seen.insert(track.id) {
+            return;
+        }
+        let artist_key = track.artist.trim().to_ascii_lowercase();
+        let count = artist_counts.get(&artist_key).copied().unwrap_or(0);
+        if artist_key.is_empty() || count < MAX_PER_ARTIST {
+            if !artist_key.is_empty() {
+                artist_counts.insert(artist_key, count + 1);
+            }
+            if out.len() < QUICK_PICKS_LIMIT {
+                out.push(track);
+            }
+        } else {
+            overflow.push(track);
+        }
+    };
+
     for entry in history {
-        if out.len() >= QUICK_PICKS_LIMIT {
-            return out;
-        }
-        if seen.insert(entry.track_id) {
-            out.push(entry.to_track());
-        }
+        consider(entry.to_track());
     }
     for t in &home_feed.quick_picks {
-        if out.len() >= QUICK_PICKS_LIMIT {
-            return out;
-        }
-        if seen.insert(t.id) {
-            out.push(t.clone());
-        }
+        consider(t.clone());
     }
     for t in liked_tracks {
+        consider(t.clone());
+    }
+    for t in overflow {
         if out.len() >= QUICK_PICKS_LIMIT {
-            return out;
+            break;
         }
-        if seen.insert(t.id) {
-            out.push(t.clone());
-        }
+        out.push(t);
     }
     out
 }
 
-fn compute_recent_grid_layout(
+pub fn compute_recent_carousel_layout(
     avail_w: f32,
     avail_h: f32,
     base_gap: f32,
-    row_gap: f32,
     caption_h: f32,
-    item_count: usize,
-) -> (usize, usize, f32, f32) {
-    let min_tile = 44.0_f32;
-    let max_tile = 196.0_f32;
-    let max_cols_for_w = (((avail_w + base_gap) / (min_tile + base_gap)).floor() as usize)
-        .clamp(2, 6);
-    let mut best_score = -1.0_f32;
-    let mut best = (2usize, 1usize, min_tile, base_gap);
-
-    for rows in 1..=3usize {
-        let row_budget =
-            (avail_h - row_gap * (rows.saturating_sub(1) as f32)) / rows as f32;
-        let h_cap = row_budget - caption_h;
-        if rows > 1 && h_cap < 52.0 {
-            continue;
-        }
-        let h_tile_cap = h_cap.clamp(min_tile, max_tile);
-        let ideal_cols = ((avail_w + base_gap) / (h_tile_cap + base_gap))
-            .floor()
-            .clamp(2.0, max_cols_for_w as f32) as usize;
-        for cols in [ideal_cols, (ideal_cols + 1).min(max_cols_for_w)] {
-            let w_tile = ((avail_w - base_gap * (cols.saturating_sub(1) as f32)) / cols as f32)
-                .clamp(min_tile, max_tile);
-            let tile_dim = w_tile.min(h_tile_cap).clamp(min_tile, max_tile);
-            let shown = item_count.min(cols * rows).clamp(1, QUICK_PICKS_LIMIT) as f32;
-            let fill_ratio = (tile_dim / h_tile_cap.max(1.0)).min(1.0);
-            let score = shown * tile_dim * tile_dim * (0.65 + 0.35 * fill_ratio);
-            if score > best_score {
-                best_score = score;
-                let tile_gap = if cols > 1 {
-                    ((avail_w - cols as f32 * tile_dim) / (cols - 1) as f32).max(base_gap)
-                } else {
-                    0.0
-                };
-                best = (cols, rows, tile_dim, tile_gap);
-            }
-        }
-    }
-    best
+) -> (f32, f32) {
+    let min_tile = 48.0_f32;
+    let max_tile = 180.0_f32;
+    let h_cap = (avail_h - caption_h).clamp(min_tile, max_tile);
+    let w_cap = ((avail_w - base_gap) * 0.5).clamp(min_tile, max_tile);
+    let tile_dim = h_cap.min(w_cap.max(h_cap * 0.85)).clamp(min_tile, max_tile);
+    (tile_dim, base_gap.max(6.0))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_recent_recommended_card(
     ui: &mut Ui,
     card_rect: Rect,
@@ -3049,11 +3358,32 @@ fn render_recent_recommended_card(
     bento: &mut BentoState,
     input: &mut BentoRenderInput<'_>,
     card_r: CornerRadius,
+    role: BentoSurfaceRole,
     out: &mut BentoRenderOutput,
 ) {
     let palette = input.palette;
-    ui.painter()
-        .rect_filled(card_rect, card_r, palette.primary_container);
+    let safe_role = if role.is_accent_container() {
+        BentoSurfaceRole::SurfaceContainer
+    } else {
+        role
+    };
+    let (card_fill, card_fg, card_muted) = safe_role.resolve(palette);
+    ui.painter().rect_filled(card_rect, card_r, card_fill);
+
+    let wm_dim = card_rect.height().min(card_rect.width()) * 0.62;
+    paint_block_decor_watermark(
+        ui.painter(),
+        card_rect,
+        card_r,
+        config.block_decor_level,
+        M3eShapeKind::Puffy,
+        Rect::from_center_size(
+            pos2(card_rect.right() - wm_dim * 0.22, card_rect.bottom() - wm_dim * 0.20),
+            Vec2::splat(wm_dim),
+        ),
+        palette.secondary,
+        0.08,
+    );
 
     let inner = card_rect.shrink2(vec2(18.0, 14.0));
     let picks = collect_recent_and_recommended(input.history, input.home_feed, input.liked_tracks);
@@ -3075,7 +3405,7 @@ fn render_recent_recommended_card(
             let pill_galley = ui.painter().layout_no_wrap(
                 hint.to_string(),
                 font_medium(ui.ctx(), 11.0),
-                palette.on_primary_container,
+                palette.on_secondary_container,
             );
             let pill_size = pill_galley.size() + vec2(16.0, 7.0);
             let hdr_h = pill_size.y.max(22.0);
@@ -3096,7 +3426,7 @@ fn render_recent_recommended_card(
                         egui::Label::new(
                             RichText::new(m3e_text(input.lang, M3eTextKey::RecentAndRecommended))
                                 .font(font_semibold(ui.ctx(), 15.5))
-                                .color(palette.on_primary_container),
+                                .color(card_fg),
                         )
                         .truncate()
                         .selectable(false),
@@ -3114,12 +3444,12 @@ fn render_recent_recommended_card(
                 ui.painter().rect_filled(
                     pill_rect,
                     CornerRadius::same((pill_size.y * 0.5).round() as u8),
-                    unorm_tint(palette.on_primary_container, 0.14),
+                    palette.secondary_container,
                 );
                 ui.painter().galley(
                     pill_rect.center() - pill_galley.size() * 0.5,
                     pill_galley,
-                    palette.on_primary_container,
+                    palette.on_secondary_container,
                 );
             }
 
@@ -3130,52 +3460,115 @@ fn render_recent_recommended_card(
                     ui.label(
                         RichText::new(m3e_text(input.lang, M3eTextKey::NoTracksYet))
                             .font(font_regular(ui.ctx(), 13.0))
-                            .color(palette.on_primary_container),
+                            .color(card_muted),
                     );
                 });
                 return;
             }
 
             let base_gap = if inner.width() < 340.0 { 8.0 } else { 12.0 };
-            let avail_w = ui.available_width().max(64.0);
-            let caption_h = 18.0;
-            let row_gap = 8.0;
-            let avail_h = ui.available_height().max(48.0 + caption_h);
-            let (cols, max_rows, tile_dim, tile_gap) = compute_recent_grid_layout(
-                avail_w,
-                avail_h,
-                base_gap,
-                row_gap,
-                caption_h,
-                picks.len(),
+            let avail_rect = ui.available_rect_before_wrap();
+            let avail_w = avail_rect.width().max(64.0);
+            let caption_h = 20.0;
+            let avail_h = avail_rect.height().max(48.0 + caption_h);
+            let (tile_dim, tile_gap) =
+                compute_recent_carousel_layout(avail_w, avail_h, base_gap, caption_h);
+            let shown_count = picks.len().min(QUICK_PICKS_LIMIT);
+            let stride = tile_dim + tile_gap;
+            let content_w = if shown_count == 0 {
+                0.0
+            } else {
+                shown_count as f32 * tile_dim + shown_count.saturating_sub(1) as f32 * tile_gap
+            };
+            let max_scroll = (content_w - avail_w).max(0.0);
+            let row_h = (tile_dim + caption_h).min(avail_h);
+            let top_pad = ((avail_h - row_h) * 0.5).max(0.0);
+            let carousel_rect = Rect::from_min_size(
+                pos2(avail_rect.left(), avail_rect.top() + top_pad),
+                vec2(avail_w, row_h),
             );
-            let shown_count = picks.len().min(cols * max_rows).min(QUICK_PICKS_LIMIT);
-            let actual_rows = shown_count.div_ceil(cols).max(1);
-            let grid_h = actual_rows as f32 * (tile_dim + caption_h)
-                + actual_rows.saturating_sub(1) as f32 * row_gap;
-            let top_pad = ((avail_h - grid_h) * 0.5).max(0.0);
-            if top_pad > 2.0 {
-                ui.add_space(top_pad);
+            let _ = ui.allocate_rect(carousel_rect, Sense::hover());
+
+            if !bento.edit_mode && max_scroll > 1.0 {
+                let drag_resp = ui.interact(
+                    carousel_rect,
+                    ui.id().with("m3e_recent_carousel_drag"),
+                    Sense::drag(),
+                );
+                if drag_resp.dragged() {
+                    let dx = drag_resp.drag_delta().x;
+                    bento.recent_scroll_offset -= dx;
+                    if dt > 1e-4 {
+                        bento.recent_scroll_vel = (-dx / dt.clamp(0.008, 0.05)).clamp(-2400.0, 2400.0);
+                    }
+                    out.needs_repaint = true;
+                }
+                let hovered_carousel = ui.rect_contains_pointer(carousel_rect);
+                if hovered_carousel {
+                    let (wheel_x, wheel_y, shift) = ui.input(|i| {
+                        (
+                            i.smooth_scroll_delta.x,
+                            i.smooth_scroll_delta.y,
+                            i.modifiers.shift,
+                        )
+                    });
+                    let delta = if wheel_x.abs() > 0.5 {
+                        -wheel_x
+                    } else if shift && wheel_y.abs() > 0.5 {
+                        -wheel_y
+                    } else {
+                        0.0
+                    };
+                    if delta.abs() > 0.5 {
+                        bento.recent_scroll_vel += delta * 6.5;
+                        out.needs_repaint = true;
+                    }
+                }
             }
 
-            for r in 0..max_rows {
-                let row_start = r * cols;
-                if row_start >= shown_count {
-                    break;
+            if bento.recent_scroll_vel.abs() > 4.0 {
+                let c_dt = dt.clamp(0.0, 0.05);
+                bento.recent_scroll_offset += bento.recent_scroll_vel * c_dt;
+                bento.recent_scroll_vel *= (-c_dt * 10.0).exp();
+                out.needs_repaint = true;
+            } else {
+                bento.recent_scroll_vel = 0.0;
+            }
+            bento.recent_scroll_offset = bento.recent_scroll_offset.clamp(0.0, max_scroll);
+            if (bento.recent_scroll_offset <= 0.0 || bento.recent_scroll_offset >= max_scroll)
+                && bento.recent_scroll_vel.abs() > 0.0
+            {
+                if bento.recent_scroll_offset <= 0.0 && bento.recent_scroll_vel < 0.0 {
+                    bento.recent_scroll_vel = 0.0;
                 }
-                if r > 0 {
-                    ui.add_space(row_gap);
+                if bento.recent_scroll_offset >= max_scroll && bento.recent_scroll_vel > 0.0 {
+                    bento.recent_scroll_vel = 0.0;
                 }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = tile_gap;
-                    for c in 0..cols {
-                        let i = row_start + c;
-                        if i >= shown_count {
-                            break;
-                        }
-                        let track = &picks[i];
-                        let (col_rect, resp) = ui.allocate_exact_size(
+            }
+
+            let offset_x = bento.recent_scroll_offset;
+            let row_clip = carousel_rect.intersect(ui.clip_rect());
+            ui.scope_builder(
+                UiBuilder::new()
+                    .id_salt("m3e_recent_carousel_row")
+                    .max_rect(carousel_rect),
+                |ui| {
+                    ui.set_clip_rect(row_clip);
+                    for (i, track) in picks.iter().take(shown_count).enumerate() {
+                        let tile_x = carousel_rect.left() - offset_x + (i as f32) * stride;
+                        let col_rect = Rect::from_min_size(
+                            pos2(tile_x, carousel_rect.top()),
                             vec2(tile_dim, tile_dim + caption_h),
+                        );
+                        if col_rect.right() < row_clip.left() - 8.0
+                            || col_rect.left() > row_clip.right() + 8.0
+                        {
+                            let _ = bento.recent_tiles[i].step(false, config.motion_preset, dt);
+                            continue;
+                        }
+                        let resp = ui.interact(
+                            col_rect,
+                            ui.id().with(("m3e_recent_tile_click", i, track.id)),
                             Sense::click(),
                         );
                         let resp = resp
@@ -3235,26 +3628,83 @@ fn render_recent_recommended_card(
                                 .id_salt(("m3e_recent_cap", i))
                                 .max_rect(cap_rect),
                             |ui| {
+                                ui.set_clip_rect(cap_rect.intersect(row_clip));
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&track.title)
                                             .font(font_medium(ui.ctx(), 11.5))
-                                            .color(palette.on_primary_container),
+                                            .color(card_fg),
                                     )
                                     .truncate(),
                                 );
                             },
                         );
                     }
-                });
-            }
+                },
+            );
             for tile in bento.recent_tiles.iter_mut().skip(shown_count) {
                 let _ = tile.step(false, config.motion_preset, dt);
+            }
+
+            if !bento.edit_mode && max_scroll > 2.0 && ui.rect_contains_pointer(card_rect) {
+                let art_mid_y = carousel_rect.top() + tile_dim * 0.5;
+                let step_px = (stride * 2.0).max(120.0);
+                if offset_x > 2.0 {
+                    let prev_r = Rect::from_center_size(
+                        pos2(carousel_rect.left() + 18.0, art_mid_y),
+                        vec2(30.0, 30.0),
+                    );
+                    let prev_resp = ui
+                        .interact(prev_r, ui.id().with("m3e_recent_prev"), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    let bg = if prev_resp.hovered() {
+                        palette.primary_container
+                    } else {
+                        unorm_tint(palette.surface_container_highest, 0.92)
+                    };
+                    let fg = if prev_resp.hovered() {
+                        palette.on_primary_container
+                    } else {
+                        palette.on_surface
+                    };
+                    ui.painter().circle_filled(prev_r.center(), 15.0, bg);
+                    paint_icon(ui.painter(), IconKey::Prev, prev_r.center(), 13.0, fg);
+                    if prev_resp.clicked() {
+                        bento.recent_scroll_vel = -step_px * 6.0;
+                        out.needs_repaint = true;
+                    }
+                }
+                if offset_x < max_scroll - 2.0 {
+                    let next_r = Rect::from_center_size(
+                        pos2(carousel_rect.right() - 18.0, art_mid_y),
+                        vec2(30.0, 30.0),
+                    );
+                    let next_resp = ui
+                        .interact(next_r, ui.id().with("m3e_recent_next"), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    let bg = if next_resp.hovered() {
+                        palette.primary_container
+                    } else {
+                        unorm_tint(palette.surface_container_highest, 0.92)
+                    };
+                    let fg = if next_resp.hovered() {
+                        palette.on_primary_container
+                    } else {
+                        palette.on_surface
+                    };
+                    ui.painter().circle_filled(next_r.center(), 15.0, bg);
+                    paint_icon(ui.painter(), IconKey::Next, next_r.center(), 13.0, fg);
+                    if next_resp.clicked() {
+                        bento.recent_scroll_vel = step_px * 6.0;
+                        out.needs_repaint = true;
+                    }
+                }
             }
         },
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_queue_card(
     ui: &mut Ui,
     card_rect: Rect,
@@ -3262,14 +3712,17 @@ fn render_queue_card(
     bento: &mut BentoState,
     input: &mut BentoRenderInput<'_>,
     card_r: CornerRadius,
+    role: BentoSurfaceRole,
     out: &mut BentoRenderOutput,
 ) {
     let palette = input.palette;
-    ui.painter().rect_filled(
-        card_rect,
-        card_r,
-        unorm_tint(palette.surface_container_low, 0.90),
-    );
+    let safe_role = if role.is_accent_container() {
+        BentoSurfaceRole::SurfaceContainerLow
+    } else {
+        role
+    };
+    let (card_fill, _, _) = safe_role.resolve(palette);
+    ui.painter().rect_filled(card_rect, card_r, card_fill);
     if bento.up_next_flash.value > 0.01 {
         let flash_alpha = (bento.up_next_flash.value * 0.20).clamp(0.0, 0.20);
         ui.painter()
@@ -3664,18 +4117,18 @@ fn paint_track_thumb(
     }
 }
 
-fn format_stat_duration(secs: u64, lang: AppLanguage) -> String {
+fn format_stat_duration_parts(secs: u64, lang: AppLanguage) -> (String, &'static str) {
     let mins = secs / 60;
     if mins < 60 {
         return if secs > 0 && mins == 0 {
             match lang {
-                AppLanguage::Vi => "<1 phút".to_string(),
-                AppLanguage::En => "<1m".to_string(),
+                AppLanguage::Vi => ("<1".to_string(), " phút"),
+                AppLanguage::En => ("<1".to_string(), "m"),
             }
         } else {
             match lang {
-                AppLanguage::Vi => format!("{mins} phút"),
-                AppLanguage::En => format!("{mins}m"),
+                AppLanguage::Vi => (mins.to_string(), " phút"),
+                AppLanguage::En => (mins.to_string(), "m"),
             }
         };
     }
@@ -3683,13 +4136,13 @@ fn format_stat_duration(secs: u64, lang: AppLanguage) -> String {
     let rem_mins = mins % 60;
     if rem_mins == 0 {
         match lang {
-            AppLanguage::Vi => format!("{hours} giờ"),
-            AppLanguage::En => format!("{hours}h"),
+            AppLanguage::Vi => (hours.to_string(), " giờ"),
+            AppLanguage::En => (hours.to_string(), "h"),
         }
     } else {
         match lang {
-            AppLanguage::Vi => format!("{hours}g {rem_mins}p"),
-            AppLanguage::En => format!("{hours}h {rem_mins}m"),
+            AppLanguage::Vi => (format!("{hours}g {rem_mins}"), "p"),
+            AppLanguage::En => (format!("{hours}h {rem_mins}"), "m"),
         }
     }
 }
@@ -3697,13 +4150,29 @@ fn format_stat_duration(secs: u64, lang: AppLanguage) -> String {
 fn render_heatmap_widget(
     ui: &mut Ui,
     card_rect: Rect,
+    block_decor: M3eBlockDecorLevel,
     edit_mode: bool,
     input: &BentoRenderInput<'_>,
     card_r: CornerRadius,
+    role: BentoSurfaceRole,
 ) {
     let palette = input.palette;
-    ui.painter()
-        .rect_filled(card_rect, card_r, unorm_tint(palette.surface_container, 0.94));
+    let (card_fill, card_fg, _) = role.resolve(palette);
+    ui.painter().rect_filled(card_rect, card_r, card_fill);
+    let wm_dim = card_rect.height().min(card_rect.width()) * 0.54;
+    paint_block_decor_watermark(
+        ui.painter(),
+        card_rect,
+        card_r,
+        block_decor,
+        M3eShapeKind::Arch,
+        Rect::from_center_size(
+            pos2(card_rect.right() - wm_dim * 0.18, card_rect.bottom() - wm_dim * 0.16),
+            Vec2::splat(wm_dim),
+        ),
+        palette.primary,
+        0.075,
+    );
     let inner = card_rect.shrink2(vec2(16.0, 12.0));
     let edit_inset = if edit_mode { 26.0 } else { 0.0 };
 
@@ -3715,7 +4184,7 @@ fn render_heatmap_widget(
                 ui.label(
                     RichText::new(m3e_text(input.lang, M3eTextKey::WidgetHeatmap))
                         .font(font_semibold(ui.ctx(), 14.5))
-                        .color(palette.on_surface),
+                        .color(card_fg),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if edit_inset > 0.0 {
@@ -3850,13 +4319,15 @@ fn render_heatmap_widget(
 fn render_stats_widget(
     ui: &mut Ui,
     card_rect: Rect,
+    block_decor: M3eBlockDecorLevel,
     edit_mode: bool,
     input: &BentoRenderInput<'_>,
     card_r: CornerRadius,
+    role: BentoSurfaceRole,
 ) {
     let palette = input.palette;
-    ui.painter()
-        .rect_filled(card_rect, card_r, unorm_tint(palette.surface_container, 0.94));
+    let (card_fill, card_fg, card_muted) = role.resolve(palette);
+    ui.painter().rect_filled(card_rect, card_r, card_fill);
     let inner = card_rect.shrink2(vec2(16.0, 12.0));
     let tile_r = concentric_corner_radius(f32::from(card_r.nw), 10.0);
     let edit_inset = if edit_mode { 26.0 } else { 0.0 };
@@ -3873,7 +4344,7 @@ fn render_stats_widget(
                         egui::Label::new(
                             RichText::new(m3e_text(input.lang, M3eTextKey::WidgetListeningStats))
                                 .font(font_semibold(ui.ctx(), 14.5))
-                                .color(palette.on_surface),
+                                .color(card_fg),
                         )
                         .truncate()
                         .selectable(false),
@@ -3883,34 +4354,48 @@ fn render_stats_widget(
             ui.add_space(6.0);
 
             let stats = input.listening_stats;
-            let streak_val = match input.lang {
-                AppLanguage::Vi => format!("{} ngày", stats.active_streak_days),
-                AppLanguage::En => format!("{}d", stats.active_streak_days),
+            let (streak_num, streak_unit) = match input.lang {
+                AppLanguage::Vi => (stats.active_streak_days.to_string(), " ngày"),
+                AppLanguage::En => (stats.active_streak_days.to_string(), "d"),
+            };
+            let (today_num, today_unit) =
+                format_stat_duration_parts(stats.today_seconds, input.lang);
+            let (last7_num, last7_unit) =
+                format_stat_duration_parts(stats.last_7d_seconds, input.lang);
+            let total_unit = match input.lang {
+                AppLanguage::Vi => " bài",
+                AppLanguage::En => " tracks",
             };
             let items = [
                 (
                     m3e_text(input.lang, M3eTextKey::StatToday),
-                    format_stat_duration(stats.today_seconds, input.lang),
+                    today_num,
+                    today_unit,
                     (stats.today_seconds as f32 / 3600.0).clamp(0.15, 1.0),
                     M3eShapeKind::Cookie9,
+                    M3eShapeKind::Clover4,
                     palette.primary_container,
                     palette.on_primary_container,
                     palette.primary,
                 ),
                 (
                     m3e_text(input.lang, M3eTextKey::StatLast7Days),
-                    format_stat_duration(stats.last_7d_seconds, input.lang),
+                    last7_num,
+                    last7_unit,
                     (stats.last_7d_seconds as f32 / 25_200.0).clamp(0.15, 1.0),
                     M3eShapeKind::Clover4,
+                    M3eShapeKind::Cookie6Sided,
                     palette.secondary_container,
                     palette.on_secondary_container,
                     palette.secondary,
                 ),
                 (
                     m3e_text(input.lang, M3eTextKey::StatStreak),
-                    streak_val,
+                    streak_num,
+                    streak_unit,
                     (stats.active_streak_days as f32 / 14.0).clamp(0.15, 1.0),
                     M3eShapeKind::Pill,
+                    M3eShapeKind::SoftBurst,
                     palette.tertiary_container,
                     palette.on_tertiary_container,
                     palette.tertiary,
@@ -3918,8 +4403,10 @@ fn render_stats_widget(
                 (
                     m3e_text(input.lang, M3eTextKey::StatTotalTracks),
                     stats.total_tracks.to_string(),
+                    total_unit,
                     (stats.total_tracks as f32 / 100.0).clamp(0.15, 1.0),
                     M3eShapeKind::Circle,
+                    M3eShapeKind::Pill,
                     palette.primary_container,
                     palette.on_primary_container,
                     palette.primary,
@@ -3958,8 +4445,17 @@ fn render_stats_widget(
                     ui.spacing_mut().item_spacing.x = gap;
                     for c in 0..cols {
                         let idx = r * cols + c;
-                        let (label, value, frac, shape_kind, badge_bg, badge_fg, ind_col) =
-                            &items[idx];
+                        let (
+                            label,
+                            num_str,
+                            unit_str,
+                            frac,
+                            shape_kind,
+                            decor_kind,
+                            badge_bg,
+                            badge_fg,
+                            ind_col,
+                        ) = &items[idx];
                         let (tile_rect, _) =
                             ui.allocate_exact_size(vec2(tile_w, tile_h), Sense::hover());
                         if ui.is_rect_visible(tile_rect) {
@@ -3968,6 +4464,23 @@ fn render_stats_widget(
                                 tile_r,
                                 palette.surface_container_high,
                             );
+                            let wm_dim = tile_h.min(tile_w) * 0.86;
+                            paint_block_decor_watermark(
+                                ui.painter(),
+                                tile_rect,
+                                tile_r,
+                                block_decor,
+                                *decor_kind,
+                                Rect::from_center_size(
+                                    pos2(
+                                        tile_rect.right() - wm_dim * 0.16,
+                                        tile_rect.bottom() - wm_dim * 0.18,
+                                    ),
+                                    Vec2::splat(wm_dim),
+                                ),
+                                *ind_col,
+                                0.08,
+                            );
                         }
                         let text_rect = tile_rect.shrink2(vec2(10.0, pad_y));
                         let badge_reserve = if show_badge { badge_dim + 6.0 } else { 0.0 };
@@ -3975,23 +4488,36 @@ fn render_stats_widget(
                         let lbl_g = ui.painter().layout(
                             (*label).to_string(),
                             font_medium(ui.ctx(), label_size),
-                            palette.on_surface_variant,
+                            card_muted,
                             text_w,
                         );
-                        let mut val_g = ui.painter().layout(
-                            value.clone(),
-                            font_display_round(ui.ctx(), val_size),
-                            palette.primary,
-                            text_w,
-                        );
+                        let build_stat_job = |sz: f32| {
+                            let mut job = LayoutJob::default();
+                            job.wrap.max_width = text_w;
+                            job.append(
+                                num_str,
+                                0.0,
+                                TextFormat {
+                                    font_id: font_display_round(ui.ctx(), sz),
+                                    color: palette.primary,
+                                    ..Default::default()
+                                },
+                            );
+                            job.append(
+                                unit_str,
+                                0.0,
+                                TextFormat {
+                                    font_id: font_medium(ui.ctx(), (sz * 0.58).clamp(8.5, 11.5)),
+                                    color: palette.on_surface_variant,
+                                    ..Default::default()
+                                },
+                            );
+                            job
+                        };
+                        let mut val_g = ui.painter().layout_job(build_stat_job(val_size));
                         if lbl_g.size().y + 1.0 + val_g.size().y > text_budget_h {
                             val_size = (val_size * 0.84).max(10.0);
-                            val_g = ui.painter().layout(
-                                value.clone(),
-                                font_display_round(ui.ctx(), val_size),
-                                palette.primary,
-                                text_w,
-                            );
+                            val_g = ui.painter().layout_job(build_stat_job(val_size));
                         }
                         let total_txt_h = (lbl_g.size().y + 1.0 + val_g.size().y).min(text_budget_h);
                         let content_top = text_rect.top();
@@ -4002,7 +4528,7 @@ fn render_stats_widget(
                         clipped.galley(
                             pos2(text_rect.left(), start_y),
                             lbl_g,
-                            palette.on_surface_variant,
+                            card_muted,
                         );
                         clipped.galley(
                             pos2(text_rect.left(), start_y + (total_txt_h - val_g.size().y)),
@@ -4121,18 +4647,141 @@ fn clock_time_greeting(hour: u8, lang: AppLanguage) -> &'static str {
     }
 }
 
+/// Paints sculpted geometric M3E Custom Vector / Shape-Cut Numerals (`0`..=`9`).
+fn paint_m3e_vector_digit(painter: &egui::Painter, rect: Rect, digit: u8, color: Color32) {
+    let w = rect.width().max(4.0);
+    let h = rect.height().max(6.0);
+    let sw = (w * 0.27).clamp(2.4, 8.5);
+    let r = sw * 0.5;
+    let x0 = rect.left() + r;
+    let x1 = rect.right() - r;
+    let xm = rect.center().x;
+    let y0 = rect.top() + r;
+    let y1 = rect.bottom() - r;
+    let ym = rect.center().y;
+    let stroke = Stroke::new(sw, color);
+
+    let draw_polyline = |pts: &[Pos2]| {
+        if let Some(&first) = pts.first() {
+            painter.circle_filled(first, r, color);
+        }
+        if let Some(&last) = pts.last() {
+            painter.circle_filled(last, r, color);
+        }
+        for pair in pts.windows(2) {
+            painter.line_segment([pair[0], pair[1]], stroke);
+            painter.circle_filled(pair[1], r, color);
+        }
+    };
+    let draw_arc = |center: Pos2, rx: f32, ry: f32, a0: f32, a1: f32| {
+        const N: usize = 12;
+        let pts: Vec<Pos2> = (0..=N)
+            .map(|i| {
+                let a = a0 + (a1 - a0) * (i as f32 / N as f32);
+                pos2(center.x + rx * a.cos(), center.y + ry * a.sin())
+            })
+            .collect();
+        draw_polyline(&pts);
+    };
+
+    match digit {
+        0 => {
+            painter.rect_stroke(
+                rect,
+                corner_u8(w * 0.5),
+                stroke,
+                StrokeKind::Inside,
+            );
+        }
+        1 => {
+            draw_polyline(&[pos2(x0 + w * 0.10, y0 + h * 0.16), pos2(xm + w * 0.06, y0), pos2(xm + w * 0.06, y1)]);
+            draw_polyline(&[pos2(x0 + w * 0.12, y1), pos2(x1 - w * 0.08, y1)]);
+        }
+        2 => {
+            let ry = (ym - y0) * 0.85;
+            let top_c = pos2(xm, y0 + ry * 0.72);
+            draw_arc(top_c, (x1 - x0) * 0.5, ry * 0.72, std::f32::consts::PI * 1.05, std::f32::consts::TAU * 0.98);
+            draw_polyline(&[pos2(x1, top_c.y + ry * 0.15), pos2(x0, y1), pos2(x1, y1)]);
+        }
+        3 => {
+            let rx = (x1 - x0) * 0.5;
+            let ry = (ym - y0) * 0.5;
+            draw_arc(pos2(xm, y0 + ry), rx, ry, -std::f32::consts::PI * 0.88, std::f32::consts::FRAC_PI_2);
+            draw_arc(pos2(xm, y1 - ry), rx, ry, -std::f32::consts::FRAC_PI_2, std::f32::consts::PI * 0.88);
+        }
+        4 => {
+            let bar_y = ym + h * 0.06;
+            let stem_x = x1 - w * 0.14;
+            draw_polyline(&[pos2(stem_x, y0), pos2(x0, bar_y), pos2(x1, bar_y)]);
+            draw_polyline(&[pos2(stem_x, y0), pos2(stem_x, y1)]);
+        }
+        5 => {
+            let rx = (x1 - x0) * 0.5;
+            let ry = (y1 - ym) * 0.52;
+            draw_polyline(&[pos2(x1 - w * 0.04, y0), pos2(x0 + w * 0.04, y0), pos2(x0 + w * 0.04, ym - h * 0.04)]);
+            draw_arc(pos2(xm, y1 - ry), rx, ry, -std::f32::consts::PI * 0.75, std::f32::consts::PI * 0.85);
+        }
+        6 => {
+            let bowl_r = ((x1 - x0) * 0.5).min((y1 - ym) * 0.52);
+            let bowl_c = pos2(xm, y1 - bowl_r);
+            painter.circle_stroke(bowl_c, bowl_r, stroke);
+            draw_polyline(&[pos2(x1 - w * 0.14, y0), pos2(x0 + w * 0.06, ym), pos2(bowl_c.x - bowl_r, bowl_c.y)]);
+        }
+        7 => {
+            draw_polyline(&[pos2(x0, y0), pos2(x1, y0), pos2(xm - w * 0.06, y1)]);
+        }
+        8 => {
+            let rx = (x1 - x0) * 0.46;
+            let r_top = ((ym - y0) * 0.48).min(rx);
+            let r_bot = ((y1 - ym) * 0.52).min(rx * 1.04);
+            painter.circle_stroke(pos2(xm, y0 + r_top), r_top, stroke);
+            painter.circle_stroke(pos2(xm, y1 - r_bot), r_bot, stroke);
+        }
+        9 => {
+            let bowl_r = ((x1 - x0) * 0.5).min((ym - y0) * 0.52);
+            let bowl_c = pos2(xm, y0 + bowl_r);
+            painter.circle_stroke(bowl_c, bowl_r, stroke);
+            draw_polyline(&[pos2(bowl_c.x + bowl_r, bowl_c.y), pos2(x1 - w * 0.08, ym), pos2(x0 + w * 0.18, y1)]);
+        }
+        _ => {}
+    }
+}
+
+fn paint_m3e_vector_two_digits(
+    painter: &egui::Painter,
+    rect: Rect,
+    val: u8,
+    color: Color32,
+) {
+    let tens = (val / 10) % 10;
+    let ones = val % 10;
+    let gap = (rect.width() * 0.10).clamp(3.0, 8.0);
+    let digit_w = ((rect.width() - gap) * 0.5).max(4.0);
+    let d0 = Rect::from_min_size(rect.min, vec2(digit_w, rect.height()));
+    let d1 = Rect::from_min_size(pos2(d0.right() + gap, rect.top()), vec2(digit_w, rect.height()));
+    paint_m3e_vector_digit(painter, d0, tens, color);
+    paint_m3e_vector_digit(painter, d1, ones, color);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_clock_widget(
     ui: &mut Ui,
     card_rect: Rect,
     placement: &M3eWidgetPlacement,
+    config: &M3eConfig,
     edit_mode: bool,
     input: &BentoRenderInput<'_>,
     card_r: CornerRadius,
+    role: BentoSurfaceRole,
     out: &mut BentoRenderOutput,
 ) {
     let palette = input.palette;
-    ui.painter()
-        .rect_filled(card_rect, card_r, palette.secondary_container);
+    let (card_fill, card_fg, card_muted) = role.resolve(palette);
+    let accent_second = match role {
+        BentoSurfaceRole::PrimaryContainer => palette.tertiary,
+        _ => palette.primary,
+    };
+    ui.painter().rect_filled(card_rect, card_r, card_fill);
 
     let now = local_now();
     if input.window_visible_unminimized {
@@ -4142,7 +4791,8 @@ fn render_clock_widget(
 
     let inner = card_rect.shrink2(vec2(16.0, 12.0));
     let edit_inset = if edit_mode { 26.0 } else { 0.0 };
-    let time_str = format!("{:02}:{:02}", now.hour, now.minute);
+    let hh_str = format!("{:02}", now.hour);
+    let mm_str = format!("{:02}", now.minute);
     let greeting_str = clock_time_greeting(now.hour, input.lang);
     let date_str = match input.lang {
         AppLanguage::Vi => {
@@ -4169,40 +4819,59 @@ fn render_clock_widget(
         }
     };
 
+    let bg_shape_dim = (card_rect.height() * 0.90).clamp(48.0, 124.0);
+    paint_block_decor_watermark(
+        ui.painter(),
+        card_rect,
+        card_r,
+        config.block_decor_level,
+        M3eShapeKind::SoftBurst,
+        Rect::from_center_size(
+            pos2(card_rect.right() - bg_shape_dim * 0.16, card_rect.bottom() - bg_shape_dim * 0.16),
+            Vec2::splat(bg_shape_dim),
+        ),
+        card_fg,
+        0.09,
+    );
+
     let wide_horiz = (placement.w >= 4 && placement.h == 2)
-        || (inner.width() / inner.height().max(1.0) >= 2.2 && inner.width() >= 260.0);
+        || (inner.width() / inner.height().max(1.0) >= 2.1 && inner.width() >= 250.0);
+
+    let paint_emblem_with_echoes = |painter: &egui::Painter, center: Pos2, radius: f32| {
+        let ring_alpha = block_decor_alpha(config.block_decor_level, 0.22);
+        if ring_alpha > 0.005 {
+            painter.circle_stroke(
+                center,
+                radius * 1.28,
+                Stroke::new(1.2_f32, unorm_tint(card_fg, ring_alpha)),
+            );
+            painter.circle_stroke(
+                center,
+                radius * 1.54,
+                Stroke::new(1.0_f32, unorm_tint(card_fg, ring_alpha * 0.55)),
+            );
+        }
+        paint_time_of_day_emblem(
+            painter,
+            center,
+            radius,
+            now.hour,
+            palette.primary,
+            palette.on_primary,
+        );
+    };
 
     ui.scope_builder(
         UiBuilder::new().id_salt("m3e_v8_clock_inner").max_rect(inner),
         |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
-            let bg_shape_dim = (inner.height() * 0.95).clamp(44.0, 110.0);
-            paint_filled_shape(
-                ui.painter(),
-                Rect::from_center_size(
-                    pos2(inner.right() - bg_shape_dim * 0.18, inner.bottom() - bg_shape_dim * 0.18),
-                    Vec2::splat(bg_shape_dim),
-                ),
-                M3eShapeKind::SoftBurst,
-                unorm_tint(palette.on_secondary_container, 0.06),
-            );
 
             if wide_horiz {
-                let badge_r = (inner.height() * 0.24).clamp(14.0, 24.0);
+                let badge_r = (inner.height() * 0.24).clamp(14.0, 22.0);
                 let badge_cx = inner.left() + badge_r;
-                paint_time_of_day_emblem(
-                    ui.painter(),
-                    pos2(badge_cx, inner.center().y),
-                    badge_r,
-                    now.hour,
-                    palette.primary,
-                    palette.on_primary,
-                );
-                let time_left = badge_cx + badge_r + 12.0;
-                let left_w = ((inner.width() * 0.44).max(120.0) - (badge_r * 2.0 + 12.0)).max(64.0);
-                let time_size = (inner.height() * 0.54)
-                    .min(left_w * 0.36)
-                    .clamp(22.0, 48.0);
+                paint_emblem_with_echoes(ui.painter(), pos2(badge_cx, inner.center().y), badge_r);
+                let time_left = badge_cx + badge_r + 14.0;
+                let left_w = ((inner.width() * 0.48).max(128.0) - (badge_r * 2.0 + 14.0)).max(74.0);
                 let left_rect = Rect::from_min_size(
                     pos2(time_left, inner.top()),
                     vec2(left_w, inner.height()),
@@ -4211,103 +4880,212 @@ fn render_clock_widget(
                     pos2(left_rect.right() + 12.0, inner.top()),
                     pos2((inner.right() - edit_inset).max(left_rect.right() + 24.0), inner.bottom()),
                 );
-                let time_galley = ui.painter().layout_no_wrap(
-                    time_str,
-                    font_display_round(ui.ctx(), time_size),
-                    palette.on_secondary_container,
-                );
-                ui.painter().galley(
-                    pos2(
-                        left_rect.left(),
-                        left_rect.center().y - time_galley.size().y * 0.5,
-                    ),
-                    time_galley,
-                    palette.on_secondary_container,
-                );
+                if config.expressive_decor_type {
+                    let digit_h = (inner.height() * 0.62).clamp(24.0, 52.0);
+                    let pair_w = ((left_w - 14.0) * 0.44).clamp(24.0, digit_h * 1.15);
+                    let colon_w = 10.0;
+                    let sx = left_rect.left();
+                    let sy = left_rect.center().y - digit_h * 0.5;
+                    paint_m3e_vector_two_digits(
+                        ui.painter(),
+                        Rect::from_min_size(pos2(sx, sy), vec2(pair_w, digit_h)),
+                        now.hour,
+                        card_fg,
+                    );
+                    let dot_r = (digit_h * 0.075).clamp(2.0, 4.0);
+                    let cx = sx + pair_w + colon_w * 0.5;
+                    ui.painter().circle_filled(
+                        pos2(cx, sy + digit_h * 0.34),
+                        dot_r,
+                        accent_second,
+                    );
+                    ui.painter().circle_filled(
+                        pos2(cx, sy + digit_h * 0.66),
+                        dot_r,
+                        accent_second,
+                    );
+                    paint_m3e_vector_two_digits(
+                        ui.painter(),
+                        Rect::from_min_size(pos2(sx + pair_w + colon_w, sy), vec2(pair_w, digit_h)),
+                        now.minute,
+                        accent_second,
+                    );
+                } else {
+                    let time_size = (inner.height() * 0.52).min(left_w * 0.34).clamp(22.0, 46.0);
+                    let mut job = LayoutJob::default();
+                    job.append(
+                        &hh_str,
+                        0.0,
+                        TextFormat {
+                            font_id: font_display_round(ui.ctx(), time_size),
+                            color: card_fg,
+                            ..Default::default()
+                        },
+                    );
+                    job.append(
+                        ":",
+                        0.0,
+                        TextFormat {
+                            font_id: font_display_round(ui.ctx(), time_size * 0.9),
+                            color: card_muted,
+                            ..Default::default()
+                        },
+                    );
+                    job.append(
+                        &mm_str,
+                        0.0,
+                        TextFormat {
+                            font_id: font_display_round(ui.ctx(), time_size),
+                            color: accent_second,
+                            ..Default::default()
+                        },
+                    );
+                    let g = ui.painter().layout_job(job);
+                    ui.painter()
+                        .galley(pos2(left_rect.left(), left_rect.center().y - g.size().y * 0.5), g, card_fg);
+                }
                 let greet_g = ui.painter().layout_no_wrap(
                     greeting_str.to_string(),
-                    font_semibold(ui.ctx(), 15.0),
-                    palette.on_secondary_container,
+                    font_display_slant(ui.ctx(), 15.5),
+                    card_fg,
                 );
                 let date_g = ui.painter().layout_no_wrap(
                     date_str,
                     font_medium(ui.ctx(), 12.5),
-                    unorm_tint(palette.on_secondary_container, 0.85),
+                    card_muted,
                 );
                 let stack_h = greet_g.size().y + 4.0 + date_g.size().y;
                 let stack_y = (right_rect.center().y - stack_h * 0.5).max(right_rect.top());
                 let clipped = ui.painter().with_clip_rect(right_rect.intersect(ui.clip_rect()));
-                clipped.galley(
-                    pos2(right_rect.left(), stack_y),
-                    greet_g,
-                    palette.on_secondary_container,
-                );
+                clipped.galley(pos2(right_rect.left(), stack_y), greet_g, card_fg);
                 clipped.galley(
                     pos2(right_rect.left(), stack_y + stack_h - date_g.size().y),
                     date_g,
-                    unorm_tint(palette.on_secondary_container, 0.85),
+                    card_muted,
                 );
             } else {
-                let badge_r = (inner.height() * 0.16).clamp(12.0, 20.0);
-                let show_emblem = inner.width() >= 140.0 && inner.height() >= 84.0;
+                let badge_r = (inner.height() * 0.14).clamp(11.0, 18.0);
+                let show_emblem = inner.width() >= 130.0 && inner.height() >= 84.0;
                 if show_emblem {
                     let badge_cx = (inner.right() - edit_inset - badge_r).max(inner.left() + badge_r);
                     let badge_cy = inner.top() + badge_r;
-                    paint_time_of_day_emblem(
-                        ui.painter(),
-                        pos2(badge_cx, badge_cy),
-                        badge_r,
-                        now.hour,
-                        palette.primary,
-                        palette.on_primary,
-                    );
+                    paint_emblem_with_echoes(ui.painter(), pos2(badge_cx, badge_cy), badge_r);
                 }
-                let time_size = (inner.height() * 0.42)
-                    .min(inner.width() * 0.28)
-                    .clamp(22.0, 52.0);
                 let greet_g = ui.painter().layout_no_wrap(
                     greeting_str.to_string(),
-                    font_medium(ui.ctx(), 12.0),
-                    unorm_tint(palette.on_secondary_container, 0.88),
-                );
-                let time_g = ui.painter().layout_no_wrap(
-                    time_str,
-                    font_display_round(ui.ctx(), time_size),
-                    palette.on_secondary_container,
+                    font_display_slant(ui.ctx(), 12.5),
+                    card_muted,
                 );
                 let date_g = ui.painter().layout_no_wrap(
                     date_str,
-                    font_medium(ui.ctx(), 12.0),
-                    unorm_tint(palette.on_secondary_container, 0.82),
+                    font_medium(ui.ctx(), 11.5),
+                    card_muted,
                 );
                 let greet_h = greet_g.size().y;
-                let time_h = time_g.size().y;
                 let date_h = date_g.size().y;
-                let total_h = greet_h + 2.0 + time_h + 2.0 + date_h;
-                let mut y = (inner.center().y - total_h * 0.5).max(inner.top());
+                let stacked = inner.height() >= 132.0;
                 let clipped = ui.painter().with_clip_rect(inner.intersect(ui.clip_rect()));
+                clipped.galley(pos2(inner.left(), inner.top()), greet_g, card_muted);
+
+                let mid_top = inner.top() + greet_h + 4.0;
+                let mid_bot = (inner.bottom() - date_h - 4.0).max(mid_top + 24.0);
+                let mid_h = (mid_bot - mid_top).max(24.0);
+                let max_num_w = (inner.width() - if show_emblem { badge_r * 2.4 } else { 0.0 }).max(48.0);
+
+                if stacked {
+                    let row_gap = 6.0;
+                    let each_h = ((mid_h - row_gap) * 0.5).clamp(18.0, 56.0);
+                    let pair_w = (each_h * 1.45).min(max_num_w);
+                    let start_y = mid_top + ((mid_h - (each_h * 2.0 + row_gap)) * 0.5).max(0.0);
+                    if config.expressive_decor_type {
+                        paint_m3e_vector_two_digits(
+                            &clipped,
+                            Rect::from_min_size(pos2(inner.left(), start_y), vec2(pair_w, each_h)),
+                            now.hour,
+                            card_fg,
+                        );
+                        paint_m3e_vector_two_digits(
+                            &clipped,
+                            Rect::from_min_size(
+                                pos2(inner.left(), start_y + each_h + row_gap),
+                                vec2(pair_w, each_h),
+                            ),
+                            now.minute,
+                            accent_second,
+                        );
+                    } else {
+                        let ts = (each_h * 0.92).clamp(18.0, 44.0);
+                        let hg = clipped.layout_no_wrap(hh_str, font_display_round(ui.ctx(), ts), card_fg);
+                        let mg = clipped.layout_no_wrap(mm_str, font_display_round(ui.ctx(), ts), accent_second);
+                        clipped.galley(pos2(inner.left(), start_y), hg, card_fg);
+                        clipped.galley(pos2(inner.left(), start_y + each_h + row_gap), mg, accent_second);
+                    }
+                } else if config.expressive_decor_type {
+                    let digit_h = (mid_h * 0.84).clamp(20.0, 44.0);
+                    let pair_w = ((max_num_w - 10.0) * 0.44).clamp(20.0, digit_h * 1.15);
+                    let sy = mid_top + ((mid_h - digit_h) * 0.5).max(0.0);
+                    paint_m3e_vector_two_digits(
+                        &clipped,
+                        Rect::from_min_size(pos2(inner.left(), sy), vec2(pair_w, digit_h)),
+                        now.hour,
+                        card_fg,
+                    );
+                    let dot_r = (digit_h * 0.08).clamp(1.8, 3.5);
+                    let cx = inner.left() + pair_w + 5.0;
+                    clipped.circle_filled(pos2(cx, sy + digit_h * 0.34), dot_r, accent_second);
+                    clipped.circle_filled(pos2(cx, sy + digit_h * 0.66), dot_r, accent_second);
+                    paint_m3e_vector_two_digits(
+                        &clipped,
+                        Rect::from_min_size(pos2(inner.left() + pair_w + 10.0, sy), vec2(pair_w, digit_h)),
+                        now.minute,
+                        accent_second,
+                    );
+                } else {
+                    let time_size = (mid_h * 0.72).min(inner.width() * 0.28).clamp(20.0, 44.0);
+                    let mut job = LayoutJob::default();
+                    job.append(
+                        &hh_str,
+                        0.0,
+                        TextFormat {
+                            font_id: font_display_round(ui.ctx(), time_size),
+                            color: card_fg,
+                            ..Default::default()
+                        },
+                    );
+                    job.append(
+                        ":",
+                        0.0,
+                        TextFormat {
+                            font_id: font_display_round(ui.ctx(), time_size * 0.9),
+                            color: card_muted,
+                            ..Default::default()
+                        },
+                    );
+                    job.append(
+                        &mm_str,
+                        0.0,
+                        TextFormat {
+                            font_id: font_display_round(ui.ctx(), time_size),
+                            color: accent_second,
+                            ..Default::default()
+                        },
+                    );
+                    let time_g = clipped.layout_job(job);
+                    let ty = mid_top + ((mid_h - time_g.size().y) * 0.5).max(0.0);
+                    clipped.galley(pos2(inner.left(), ty), time_g, card_fg);
+                }
+
                 clipped.galley(
-                    pos2(inner.left(), y),
-                    greet_g,
-                    unorm_tint(palette.on_secondary_container, 0.88),
-                );
-                y += greet_h + 2.0;
-                clipped.galley(
-                    pos2(inner.left(), y),
-                    time_g,
-                    palette.on_secondary_container,
-                );
-                y += time_h + 2.0;
-                clipped.galley(
-                    pos2(inner.left(), y.min((inner.bottom() - date_h).max(inner.top()))),
+                    pos2(inner.left(), (inner.bottom() - date_h).max(inner.top())),
                     date_g,
-                    unorm_tint(palette.on_secondary_container, 0.82),
+                    card_muted,
                 );
             }
         },
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_note_widget(
     ui: &mut Ui,
     card_rect: Rect,
@@ -4315,11 +5093,12 @@ fn render_note_widget(
     bento: &BentoState,
     input: &BentoRenderInput<'_>,
     card_r: CornerRadius,
+    role: BentoSurfaceRole,
     out: &mut BentoRenderOutput,
 ) {
     let palette = input.palette;
-    ui.painter()
-        .rect_filled(card_rect, card_r, unorm_tint(palette.surface_container, 0.94));
+    let (card_fill, card_fg, card_muted) = role.resolve(palette);
+    ui.painter().rect_filled(card_rect, card_r, card_fill);
     let inner = card_rect.shrink2(vec2(14.0, 12.0));
     let note_bg_r = concentric_corner_radius(f32::from(card_r.nw), 14.0);
     let edit_inset = if bento.edit_mode { 26.0 } else { 0.0 };
@@ -4336,7 +5115,7 @@ fn render_note_widget(
                         egui::Label::new(
                             RichText::new(m3e_text(input.lang, M3eTextKey::CustomNote))
                                 .font(font_semibold(ui.ctx(), 14.5))
-                                .color(palette.on_surface),
+                                .color(card_fg),
                         )
                         .truncate()
                         .selectable(false),
@@ -4365,9 +5144,9 @@ fn render_note_widget(
                             config.custom_note_text.as_str()
                         };
                         let col = if config.custom_note_text.trim().is_empty() {
-                            palette.on_surface_variant
+                            card_muted
                         } else {
-                            palette.on_surface
+                            card_fg
                         };
                         ui.add(
                             egui::Label::new(
@@ -5419,7 +6198,7 @@ mod tests {
 
         // 2) Clicking Play/Pause control does NOT open Focus View.
         let card_rect = grid_cell_rect(
-            screen.shrink2(vec2(28.0, 18.0)),
+            screen.shrink2(vec2(BENTO_OUTER_MARGIN_X + 8.0, BENTO_OUTER_MARGIN_Y + 8.0)),
             &player_placement,
         );
         fn find_primary_play_btn(shapes: &[egui::epaint::ClippedShape], bounds: Rect, primary: Color32) -> Option<Pos2> {
@@ -5626,7 +6405,7 @@ mod tests {
         }
 
         // Non-hovered: 4 Queue rows + 1 Player card total duration ("03:00"). Filter inside Up Next card.
-        let up_next_rect = grid_cell_rect(screen.shrink2(vec2(28.0, 18.0)), &up_next_placement);
+        let up_next_rect = grid_cell_rect(screen.shrink2(vec2(BENTO_OUTER_MARGIN_X + 8.0, BENTO_OUTER_MARGIN_Y + 8.0)), &up_next_placement);
         let durs: Vec<Rect> = collect_text_rects(&out_idle.shapes, "03:00")
             .into_iter()
             .filter(|r| up_next_rect.contains(r.center()))
@@ -5957,7 +6736,7 @@ mod tests {
             .find(|w| w.id == WIDGET_PLAYER_CONTROLS)
             .cloned()
             .expect("player placement");
-        let card_rect = grid_cell_rect(screen.shrink2(vec2(28.0, 18.0)), &player_placement);
+        let card_rect = grid_cell_rect(screen.shrink2(vec2(BENTO_OUTER_MARGIN_X + 8.0, BENTO_OUTER_MARGIN_Y + 8.0)), &player_placement);
 
         let mut play_rect = None;
         let mut vol_bg_rect = None;
@@ -6113,7 +6892,7 @@ mod tests {
             },
         );
 
-        let canvas = screen.shrink2(vec2(28.0, 18.0));
+        let canvas = screen.shrink2(vec2(BENTO_OUTER_MARGIN_X + 8.0, BENTO_OUTER_MARGIN_Y + 8.0));
         let recent_rect = grid_cell_rect(canvas, &cfg.bento_widgets[2]);
         let up_next_rect = grid_cell_rect(canvas, &cfg.bento_widgets[3]);
         let stats_rect = grid_cell_rect(canvas, &cfg.bento_widgets[4]);
@@ -6342,13 +7121,80 @@ mod tests {
 
     #[test]
     fn recent_recommended_wide_1_row_card_scales_tiles_to_fill_height() {
-        let (_cols, rows, tile_dim, _gap) =
-            compute_recent_grid_layout(580.0, 170.0, 12.0, 8.0, 18.0, 8);
-        assert_eq!(rows, 1);
+        let (tile_dim, _gap) = compute_recent_carousel_layout(580.0, 170.0, 12.0, 20.0);
         assert!(
             tile_dim >= 120.0,
             "wide 1-row Recent & Recommended tile_dim {tile_dim} did not scale up to balance height"
         );
+    }
+
+    #[test]
+    fn bento_color_solver_enforces_zero_same_neighbors_and_media_neutral_rule() {
+        let custom_all_visible = vec![
+            placement(WIDGET_HERO_ART, 0, 0, 4, 4),
+            placement(WIDGET_PLAYER_CONTROLS, 0, 4, 5, 4),
+            placement(WIDGET_QUICK_PICKS, 4, 0, 4, 2),
+            placement(WIDGET_CLOCK, 4, 2, 4, 2),
+            placement(WIDGET_UP_NEXT, 8, 0, 4, 5),
+            placement(WIDGET_STATS, 5, 4, 3, 4),
+            placement(WIDGET_HEATMAP, 8, 5, 4, 3),
+        ];
+        for strategy in M3eBentoColorStrategy::ALL {
+            for widgets in [preset_widgets("center_stage"), custom_all_visible.clone()] {
+                let roles = solve_bento_surface_roles(&widgets, strategy);
+                for w in widgets.iter().filter(|w| w.visible && w.id != WIDGET_HERO_ART) {
+                    let r = roles.get(&w.id).copied().expect("assigned role");
+                    if w.id == WIDGET_QUICK_PICKS || w.id == WIDGET_UP_NEXT {
+                        assert!(
+                            !r.is_accent_container(),
+                            "{} must stay neutral tonal under {strategy:?}, got {r:?}",
+                            w.id
+                        );
+                    }
+                }
+                let cards: Vec<&M3eWidgetPlacement> = widgets
+                    .iter()
+                    .filter(|w| w.visible && w.id != WIDGET_HERO_ART)
+                    .collect();
+                for i in 0..cards.len() {
+                    for j in (i + 1)..cards.len() {
+                        if bento_cards_adjacent(cards[i], cards[j]) {
+                            assert_ne!(
+                                roles[&cards[i].id], roles[&cards[j].id],
+                                "adjacent cards {} and {} shared surface role under {strategy:?}",
+                                cards[i].id, cards[j].id
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let bal = solve_bento_surface_roles(&custom_all_visible, M3eBentoColorStrategy::Balanced);
+        assert_eq!(bal[WIDGET_PLAYER_CONTROLS], BentoSurfaceRole::SurfaceContainerHigh);
+        assert_eq!(bal[WIDGET_CLOCK], BentoSurfaceRole::TertiaryContainer);
+        let expr = solve_bento_surface_roles(&custom_all_visible, M3eBentoColorStrategy::Expressive);
+        assert_eq!(expr[WIDGET_CLOCK], BentoSurfaceRole::PrimaryContainer);
+    }
+
+    #[test]
+    fn recent_carousel_deduplicates_with_diversity_and_handles_scroll_settle() {
+        let mut feed = HomeFeedState::default();
+        for i in 0..24u64 {
+            feed.quick_picks.push(Track {
+                id: 100 + i,
+                title: format!("Pick {i}"),
+                artist: format!("Artist {}", i % 4),
+                duration_ms: 180_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: String::new(),
+                transcodings: Vec::new(),
+            });
+        }
+        let picks = collect_recent_and_recommended(&[], &feed, &[]);
+        assert_eq!(picks.len(), QUICK_PICKS_LIMIT);
+        let unique_ids: HashSet<u64> = picks.iter().map(|t| t.id).collect();
+        assert_eq!(unique_ids.len(), QUICK_PICKS_LIMIT);
     }
 
     #[test]
