@@ -21,8 +21,9 @@ use crate::ui::i18n::{self, M3eTextKey};
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::controls::{
     ExpressiveSwitchState, concentric_corner_radius, concentric_radius, m3e_expressive_switch,
-    m3e_pill_action_button, m3e_state_layer_alpha, m3e_vertical_scroll,
+    m3e_pill_action_button, m3e_state_layer_alpha, m3e_vertical_scroll, render_artist_link,
 };
+use crate::ui::m3e::layers::M3eLayer;
 use crate::ui::m3e::motion::{FAST_SPATIAL, PANEL_SLIDE, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes;
 use crate::ui::row_drag::{self, Rows};
@@ -887,35 +888,14 @@ fn paint_m3e_queue_row(
             } else {
                 sub_fg
             };
-            let art_resp = ui
-                .add(
-                    egui::Label::new(
-                        RichText::new(&track.artist)
-                            .font(font_body(ui.ctx(), 11.5))
-                            .color(artist_col),
-                    )
-                    .truncate()
-                    .selectable(false)
-                    .sense(Sense::click()),
-                )
-                .on_hover_cursor(CursorIcon::PointingHand);
-            if art_resp.hovered() || is_active {
-                let r = art_resp.rect;
-                ui.painter().line_segment(
-                    [pos2(r.left(), r.bottom() - 1.0), pos2(r.right(), r.bottom() - 1.0)],
-                    Stroke::new(
-                        1.0_f32,
-                        unorm_tint(
-                            link_col,
-                            if art_resp.hovered() {
-                                row_alpha
-                            } else {
-                                0.45 * row_alpha
-                            },
-                        ),
-                    ),
-                );
-            }
+            let art_resp = render_artist_link(
+                ui,
+                &track.artist,
+                artist_col,
+                link_col,
+                is_active,
+                row_alpha,
+            );
             if art_resp.clicked() {
                 artist_clicked = true;
             }
@@ -1316,10 +1296,10 @@ pub(super) fn render_focus_sheet_overlay(
     let mut focus_out = FocusViewOutput::default();
     let interactive = t > 0.05;
 
-    // Register Focus Sheet as a proper `egui::Area` on `Order::Middle` so `layer_id_at`
+    // Register Focus Sheet as a proper `egui::Area` on `M3eLayer::FocusSheet` so `layer_id_at`
     // resolves to this layer and child `ScrollArea`s receive mouse-wheel scroll deltas.
-    egui::Area::new(Id::new("m3e_focus_sheet_overlay"))
-        .order(egui::Order::Middle)
+    M3eLayer::FocusSheet
+        .area()
         .movable(false)
         .fade_in(false)
         .fixed_pos(visible_sheet.min)

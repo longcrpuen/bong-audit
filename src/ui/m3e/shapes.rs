@@ -26,8 +26,6 @@ pub const SHAPE_POINTS: usize = 192;
 pub const BACKDROP_MIN_GAP_PX: f32 = 28.0;
 pub const DASH_OUTER_HALO_SCALE: f32 = 1.075;
 pub const DASH_EXACT_CONTOUR_SCALE: f32 = 1.0;
-#[allow(dead_code)]
-pub const EXPRESSIVE_PLAYBAR_CREST_H: f32 = 12.0;
 
 #[cfg(test)]
 static EAR_CLIP_CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -837,7 +835,7 @@ impl Default for ExpressiveDiscMotion {
 }
 
 impl ExpressiveDiscMotion {
-    const BASE_ROT_RAD_PER_SEC: f32 = 0.22;
+    const BASE_ROT_RAD_PER_SEC: f32 = 0.62;
     const MORPH_BEAT_PERIOD_SECS: f32 = 7.0;
     const BURST_DURATION_SECS: f32 = 0.60;
     /// Peak-velocity morph trigger (~0.21s into the 0.60s +90° rotational wind-up).
@@ -1063,9 +1061,9 @@ pub fn paint_shape_shadow(
     );
 }
 
-/// Walks a closed world-space polyline and paints crisp dashed segments.
-fn paint_dashed_closed_loop(
-    painter: &Painter,
+/// Walks a closed world-space polyline and collects crisp dashed line segments.
+fn push_dashed_closed_loop_shapes(
+    out: &mut Vec<Shape>,
     pts: &[Pos2],
     dash_px: f32,
     gap_px: f32,
@@ -1102,14 +1100,14 @@ fn paint_dashed_closed_loop(
                 s += step;
                 if (dist + s).rem_euclid(period) >= dash_px - 1e-3 {
                     if active_seg.len() >= 2 {
-                        painter.add(Shape::line(std::mem::take(&mut active_seg), stroke));
+                        out.push(Shape::line(std::mem::take(&mut active_seg), stroke));
                     } else {
                         active_seg.clear();
                     }
                 }
             } else {
                 if active_seg.len() >= 2 {
-                    painter.add(Shape::line(std::mem::take(&mut active_seg), stroke));
+                    out.push(Shape::line(std::mem::take(&mut active_seg), stroke));
                 } else {
                     active_seg.clear();
                 }
@@ -1121,7 +1119,22 @@ fn paint_dashed_closed_loop(
         dist += len;
     }
     if active_seg.len() >= 2 {
-        painter.add(Shape::line(active_seg, stroke));
+        out.push(Shape::line(active_seg, stroke));
+    }
+}
+
+/// Walks a closed world-space polyline and paints crisp dashed segments.
+fn paint_dashed_closed_loop(
+    painter: &Painter,
+    pts: &[Pos2],
+    dash_px: f32,
+    gap_px: f32,
+    stroke: Stroke,
+) {
+    let mut shapes = Vec::new();
+    push_dashed_closed_loop_shapes(&mut shapes, pts, dash_px, gap_px, stroke);
+    for s in shapes {
+        painter.add(s);
     }
 }
 
@@ -1321,23 +1334,27 @@ pub fn generate_backdrop_composition(
     };
     let mut rng = SplitMix64::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ preset_salt);
 
-    // Expressive presets place 3 large edge-bleeding tonal shapes with generous negative space
+    // Expressive presets place rich perimeter-framing tonal shapes with generous negative space
     // (at most 1 contour ring); Minimal preserves strict zero-overlap spacing.
     let anchor_specs: &[(f32, f32, f32, bool, u8)] = match preset {
         M3eBackdropPreset::Editorial => &[
             (0.02, 0.14, 0.36, false, 0),
             (0.97, 0.18, 0.34, true, 1),
             (0.92, 0.90, 0.38, false, 2),
+            (0.14, 0.88, 0.25, false, 3),
         ],
         M3eBackdropPreset::Tension => &[
-            (0.02, 0.15, 0.36, true, 1),
-            (0.98, 0.18, 0.34, false, 0),
-            (0.88, 0.92, 0.37, false, 3),
+            (0.02, 0.15, 0.37, true, 1),
+            (0.98, 0.16, 0.35, false, 0),
+            (0.88, 0.92, 0.38, false, 3),
+            (0.10, 0.84, 0.27, false, 2),
         ],
         M3eBackdropPreset::Gallery => &[
-            (0.02, 0.12, 0.36, false, 0),
-            (0.97, 0.16, 0.35, true, 1),
-            (0.06, 0.92, 0.36, false, 2),
+            (0.02, 0.12, 0.35, false, 0),
+            (0.97, 0.16, 0.34, true, 1),
+            (0.06, 0.92, 0.35, false, 2),
+            (0.94, 0.88, 0.33, false, 3),
+            (0.52, 0.04, 0.22, false, 0),
         ],
         M3eBackdropPreset::Minimal => &[
             (0.00, 0.10, 0.32, false, 0),
@@ -1346,8 +1363,13 @@ pub fn generate_backdrop_composition(
         M3eBackdropPreset::Clean => &[],
     };
 
+    let flip_x = seed > 0 && (seed & 1) == 1;
+    let flip_y = seed > 0 && (seed & 2) == 2;
+
     let mut placed = Vec::with_capacity(anchor_specs.len());
-    for (slot_idx, &(nx, ny, r_frac, dashed, tone_slot)) in anchor_specs.iter().enumerate() {
+    for (slot_idx, &(raw_nx, raw_ny, r_frac, dashed, tone_slot)) in anchor_specs.iter().enumerate() {
+        let nx = if flip_x { 1.0 - raw_nx } else { raw_nx };
+        let ny = if flip_y { 1.0 - raw_ny } else { raw_ny };
         let pick_tension = match preset {
             M3eBackdropPreset::Tension => slot_idx % 2 == 0,
             M3eBackdropPreset::Gallery => slot_idx == 1 || slot_idx == 3,
@@ -1360,11 +1382,12 @@ pub fn generate_backdrop_composition(
             BACKDROP_ORGANIC_SHAPES[(rng.next_u64() as usize) % BACKDROP_ORGANIC_SHAPES.len()]
         };
 
-        let base_r = (min_dim * r_frac).clamp(24.0, (min_dim * 0.38).max(24.0));
-        let rot = rng.range(-0.45, 0.45);
+        let radius_jitter = if seed == 0 { 1.0 } else { rng.range(0.92, 1.06) };
+        let base_r = (min_dim * r_frac * radius_jitter).clamp(24.0, (min_dim * 0.38).max(24.0));
+        let rot = rng.range(-0.65, 0.65);
 
         for attempt in 0..8usize {
-            let jitter_scale = if attempt == 0 { 0.01 } else { 0.025 };
+            let jitter_scale = if attempt == 0 { 0.015 } else { 0.03 };
             let jx = rng.range(-jitter_scale, jitter_scale) * w;
             let jy = rng.range(-jitter_scale, jitter_scale) * h;
             let r_scale = 1.0 - (attempt as f32) * 0.05;
@@ -1390,8 +1413,86 @@ pub fn generate_backdrop_composition(
     placed
 }
 
-/// Paints a clean M3E editorial poster backdrop: 2-3 large, smooth, edge-bleeding tonal shapes
-/// with generous negative space and at most 1 subtle low-segment contour ring (strictly `unorm_tint`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct BackdropCacheKey {
+    origin_x_q: i32,
+    origin_y_q: i32,
+    w_q: i32,
+    h_q: i32,
+    preset: u8,
+    dash_mode: u8,
+    seed: u64,
+    is_dark: bool,
+    palette_hash: u64,
+}
+
+struct BackdropGeometryCache {
+    entries: HashMap<BackdropCacheKey, (Vec<Shape>, u64)>,
+    tick: u64,
+}
+
+impl BackdropGeometryCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::with_capacity(8),
+            tick: 0,
+        }
+    }
+
+    fn get_or_build(&mut self, key: BackdropCacheKey, build: impl FnOnce() -> Vec<Shape>) -> Vec<Shape> {
+        self.tick = self.tick.wrapping_add(1);
+        let now_tick = self.tick;
+        if let Some((shapes, last_tick)) = self.entries.get_mut(&key) {
+            *last_tick = now_tick;
+            return shapes.clone();
+        }
+        if self.entries.len() >= 8 {
+            if let Some(evict) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| *k)
+            {
+                self.entries.remove(&evict);
+            }
+        }
+        let built = build();
+        self.entries.insert(key, (built.clone(), now_tick));
+        built
+    }
+}
+
+thread_local! {
+    static BACKDROP_GEOMETRY_CACHE: RefCell<BackdropGeometryCache> =
+        RefCell::new(BackdropGeometryCache::new());
+}
+
+#[inline]
+fn hash_backdrop_palette(palette: &M3ePalette) -> (bool, u64) {
+    let is_dark =
+        (u16::from(palette.bg_base.r()) + u16::from(palette.bg_base.g()) + u16::from(palette.bg_base.b()))
+            < 384;
+    let mut h = 0xCBF2_9CE4_8422_2325_u64;
+    for c in [
+        palette.bg_base,
+        palette.bg_pastel,
+        palette.bg_lobe,
+        palette.bg_scallop,
+        palette.bg_dash,
+        palette.primary,
+        palette.secondary,
+        palette.tertiary,
+    ] {
+        for b in c.to_array() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+    (is_dark, h)
+}
+
+/// Paints a clean M3E editorial poster backdrop using cached pre-tessellated polygon meshes
+/// and at most 1 subtle low-segment contour ring (strictly `unorm_tint`).
 pub fn paint_m3e_backdrop(
     painter: &Painter,
     viewport_rect: Rect,
@@ -1410,34 +1511,67 @@ pub fn paint_m3e_backdrop(
         return;
     }
 
-    let instances = generate_backdrop_composition(viewport_rect, preset, seed);
-    let mut contour_drawn = false;
-    for inst in &instances {
-        let poly = rotate_polygon(inst.kind.polygon(), inst.rotation_rad);
-        let static_tris = Some(inst.kind.triangles());
-        let rect = Rect::from_center_size(inst.center, Vec2::splat(inst.radius * 2.0));
-        let fill = match inst.tone_slot {
-            0 => unorm_tint(palette.bg_pastel, 0.26),
-            1 => unorm_tint(palette.bg_lobe, 0.24),
-            2 => unorm_tint(palette.bg_scallop, 0.22),
-            _ => unorm_tint(palette.tertiary, 0.18),
-        };
-        paint_polygon_mesh_with_tris(&clipped, rect, &poly, static_tris, None, fill, Color32::WHITE);
+    let (is_dark, palette_hash) = hash_backdrop_palette(palette);
+    let q = |v: f32| v.round().clamp(-32768.0, 32767.0) as i32;
+    let key = BackdropCacheKey {
+        origin_x_q: q(viewport_rect.left()),
+        origin_y_q: q(viewport_rect.top()),
+        w_q: q(viewport_rect.width()),
+        h_q: q(viewport_rect.height()),
+        preset: preset as u8,
+        dash_mode: dash_mode as u8,
+        seed,
+        is_dark,
+        palette_hash,
+    };
 
-        // Draw at most 1 subtle low-segment contour ring across the entire backdrop.
-        if inst.dashed && !contour_drawn {
-            contour_drawn = true;
-            let dash_px = (inst.radius * 0.085).clamp(8.0, 14.0);
-            let pts = dashed_contour_vertices(inst.center, inst.radius, &poly, dash_mode);
-            let low_seg: Vec<Pos2> = pts.iter().step_by(3).copied().collect();
-            paint_dashed_closed_loop(
-                &clipped,
-                &low_seg,
-                dash_px,
-                dash_px,
-                Stroke::new(1.4_f32, unorm_tint(palette.bg_dash, 0.24)),
-            );
-        }
+    let shapes = BACKDROP_GEOMETRY_CACHE.with(|cell| {
+        cell.borrow_mut().get_or_build(key, || {
+            let instances = generate_backdrop_composition(viewport_rect, preset, seed);
+            let mut out = Vec::with_capacity(instances.len() + 16);
+            let mut contour_drawn = false;
+            for inst in &instances {
+                let poly = rotate_polygon(inst.kind.polygon(), inst.rotation_rad);
+                let static_tris = Some(inst.kind.triangles());
+                let rect = Rect::from_center_size(inst.center, Vec2::splat(inst.radius * 2.0));
+                let fill = match inst.tone_slot {
+                    0 => unorm_tint(palette.bg_pastel, 0.28),
+                    1 => unorm_tint(palette.bg_lobe, 0.25),
+                    2 => unorm_tint(palette.bg_scallop, 0.23),
+                    _ => unorm_tint(palette.tertiary, 0.20),
+                };
+                if let Some(shape) = build_polygon_mesh_shape(
+                    rect,
+                    &poly,
+                    static_tris,
+                    None,
+                    fill,
+                    Color32::WHITE,
+                ) {
+                    out.push(shape);
+                }
+
+                // Draw at most 1 subtle low-segment contour ring across the entire backdrop.
+                if inst.dashed && !contour_drawn {
+                    contour_drawn = true;
+                    let dash_px = (inst.radius * 0.085).clamp(8.0, 14.0);
+                    let pts = dashed_contour_vertices(inst.center, inst.radius, &poly, dash_mode);
+                    let low_seg: Vec<Pos2> = pts.iter().step_by(3).copied().collect();
+                    push_dashed_closed_loop_shapes(
+                        &mut out,
+                        &low_seg,
+                        dash_px,
+                        dash_px,
+                        Stroke::new(1.4_f32, unorm_tint(palette.bg_dash, 0.24)),
+                    );
+                }
+            }
+            out
+        })
+    });
+
+    for shape in shapes {
+        clipped.add(shape);
     }
 }
 
@@ -2054,335 +2188,16 @@ pub fn paint_rounded_clipped_shape(
     );
 }
 
-#[inline]
-fn sculpted_playbar_r_end(bounds: Rect, crest_rise: f32) -> f32 {
-    ((bounds.height() - crest_rise) * 0.5).clamp(12.0, bounds.width() * 0.22)
-}
-
-#[inline]
-fn sculpted_playbar_top_y(bounds: Rect, crest_rise: f32, x: f32, r_end: f32) -> f32 {
-    let wing_top = bounds.top() + crest_rise;
-    let crest_half_w = (bounds.width() * 0.24)
-        .clamp(120.0, 220.0)
-        .min((bounds.width() * 0.5 - r_end - 8.0).max(40.0));
-    let dx = (x - bounds.center().x).abs();
-    if dx >= crest_half_w {
-        wing_top
-    } else {
-        let t = dx / crest_half_w;
-        let bell = (0.5 * (1.0 + (PI * t).cos())).powf(1.35);
-        wing_top - crest_rise * bell
-    }
-}
-
-#[inline]
-fn sculpted_playbar_bot_y(bounds: Rect, x: f32, r_end: f32) -> f32 {
-    let left_flat = bounds.left() + r_end;
-    let right_flat = bounds.right() - r_end;
-    if x <= left_flat || x >= right_flat || right_flat <= left_flat {
-        bounds.bottom()
-    } else {
-        let u = (x - left_flat) / (right_flat - left_flat);
-        let env = (u * PI).sin().powf(1.4);
-        let wave = 0.5 - 0.5 * (u * TAU * 2.0).cos();
-        bounds.bottom() - 2.6 * env * wave
-    }
-}
-
-#[allow(dead_code)]
-#[inline]
-pub fn is_inside_sculpted_playbar(bounds: Rect, crest_rise: f32, p: Pos2) -> bool {
-    if p.x < bounds.left() || p.x > bounds.right() || p.y < bounds.top() || p.y > bounds.bottom() {
-        return false;
-    }
-    let r_end = sculpted_playbar_r_end(bounds, crest_rise);
-    let left_cx = bounds.left() + r_end;
-    let right_cx = bounds.right() - r_end;
-    let wing_mid_y = bounds.top() + crest_rise + r_end;
-    if p.x < left_cx {
-        p.distance(pos2(left_cx, wing_mid_y)) <= r_end
-    } else if p.x > right_cx {
-        p.distance(pos2(right_cx, wing_mid_y)) <= r_end
-    } else {
-        p.y >= sculpted_playbar_top_y(bounds, crest_rise, p.x, r_end)
-            && p.y <= sculpted_playbar_bot_y(bounds, p.x, r_end)
-    }
-}
-
-/// Builds a smooth `>= 160`-point clockwise organic sculpted contour for `ExpressiveDock`
-/// with a raised curved transport crest (`+crest_rise`), plump pill ends, and subtle base wave.
-#[allow(dead_code)]
-pub fn build_sculpted_playbar_contour(bounds: Rect, crest_rise: f32) -> Vec<Pos2> {
-    let r_end = sculpted_playbar_r_end(bounds, crest_rise);
-    let left_cx = bounds.left() + r_end;
-    let right_cx = (bounds.right() - r_end).max(left_cx + 1.0);
-    let wing_mid_y = bounds.top() + crest_rise + r_end;
-
-    let mut pts = Vec::with_capacity(184);
-    // 1) Top sculpted edge + central arch crest (89 pts, left_cx -> right_cx).
-    let top_steps = 88usize;
-    for i in 0..=top_steps {
-        let x = left_cx + (right_cx - left_cx) * (i as f32 / top_steps as f32);
-        let y = sculpted_playbar_top_y(bounds, crest_rise, x, r_end);
-        pts.push(pos2(x, y));
-    }
-    // 2) Right plump pill cap (16 pts, -PI/2 -> +PI/2).
-    let cap_steps = 16usize;
-    for i in 1..=cap_steps {
-        let a = -FRAC_PI_2 + PI * (i as f32 / cap_steps as f32);
-        pts.push(pos2(right_cx + r_end * a.cos(), wing_mid_y + r_end * a.sin()));
-    }
-    // 3) Bottom organic wave edge (63 interior pts, right_cx -> left_cx).
-    let bot_steps = 64usize;
-    for i in 1..bot_steps {
-        let x = right_cx - (right_cx - left_cx) * (i as f32 / bot_steps as f32);
-        let y = sculpted_playbar_bot_y(bounds, x, r_end);
-        pts.push(pos2(x, y));
-    }
-    // 4) Left plump pill cap (16 pts, +PI/2 -> +3*PI/2).
-    for i in 0..cap_steps {
-        let a = FRAC_PI_2 + PI * (i as f32 / cap_steps as f32);
-        pts.push(pos2(left_cx + r_end * a.cos(), wing_mid_y + r_end * a.sin()));
-    }
-    pts
-}
-
-#[allow(dead_code)]
-fn paint_feathered_contour_fill(
-    painter: &Painter,
-    pts: &[Pos2],
-    center: Pos2,
-    fill: Color32,
-    feather_px: f32,
-) {
-    let n = pts.len();
-    if n < 3 || fill == Color32::TRANSPARENT {
-        return;
-    }
-    let mut mesh = Mesh::default();
-    mesh.vertices.reserve(2 * n + 1);
-    mesh.indices.reserve(n * 9);
-
-    for &pos in pts {
-        mesh.vertices.push(Vertex {
-            pos,
-            uv: WHITE_UV,
-            color: fill,
-        });
-    }
-    let norm_or_zero = |v: Vec2| -> Vec2 {
-        let len = v.length();
-        if len > 1e-6 { v / len } else { Vec2::ZERO }
-    };
-    for i in 0..n {
-        let p_prev = pts[(i + n - 1) % n];
-        let p_curr = pts[i];
-        let p_next = pts[(i + 1) % n];
-        let e0 = p_curr - p_prev;
-        let e1 = p_next - p_curr;
-        let n0 = norm_or_zero(vec2(e0.y, -e0.x));
-        let n1 = norm_or_zero(vec2(e1.y, -e1.x));
-        let mut norm = norm_or_zero(n0 + n1);
-        if norm == Vec2::ZERO {
-            norm = norm_or_zero(p_curr - center);
-        }
-        mesh.vertices.push(Vertex {
-            pos: p_curr + norm * feather_px,
-            uv: WHITE_UV,
-            color: Color32::TRANSPARENT,
-        });
-    }
-    let center_idx = (2 * n) as u32;
-    mesh.vertices.push(Vertex {
-        pos: center,
-        uv: WHITE_UV,
-        color: fill,
-    });
-
-    for i in 0..n {
-        let next_i = (i + 1) % n;
-        let curr = i as u32;
-        let next = next_i as u32;
-        mesh.indices.extend_from_slice(&[center_idx, curr, next]);
-        let outer_curr = (n + i) as u32;
-        let outer_next = (n + next_i) as u32;
-        mesh.indices.extend_from_slice(&[curr, outer_curr, outer_next]);
-        mesh.indices.extend_from_slice(&[curr, outer_next, next]);
-    }
-    painter.add(Shape::mesh(mesh));
-}
-
-/// Paints the custom organic sculpted `ExpressiveDock` playbar surface with a soft sculpted
-/// elevation shadow, `1.25 px` AA feathered fill, and crisp contour outline (ZERO `painter.rect`).
-#[allow(dead_code)]
-pub fn paint_sculpted_playbar_surface(
-    painter: &Painter,
-    bounds: Rect,
-    crest_rise: f32,
-    fill: Color32,
-    stroke: Stroke,
-    shadow_color: Color32,
-) {
-    if bounds.width() <= 16.0 || bounds.height() <= crest_rise + 8.0 {
-        return;
-    }
-    let pts = build_sculpted_playbar_contour(bounds, crest_rise);
-    let center = pos2(bounds.center().x, bounds.center().y + crest_rise * 0.25);
-
-    if shadow_color != Color32::TRANSPARENT {
-        let outer_pts: Vec<Pos2> = pts.iter().map(|&p| p + vec2(0.0, 6.0)).collect();
-        paint_feathered_contour_fill(
-            painter,
-            &outer_pts,
-            center + vec2(0.0, 6.0),
-            unorm_tint(shadow_color, 0.45),
-            9.0,
-        );
-        let near_pts: Vec<Pos2> = pts.iter().map(|&p| p + vec2(0.0, 3.0)).collect();
-        paint_feathered_contour_fill(
-            painter,
-            &near_pts,
-            center + vec2(0.0, 3.0),
-            unorm_tint(shadow_color, 0.72),
-            4.5,
-        );
-    }
-
-    paint_feathered_contour_fill(painter, &pts, center, fill, FEATHER_PX);
-
-    if stroke.width > 0.0 && stroke.color != Color32::TRANSPARENT {
-        let mut closed = Vec::with_capacity(pts.len() + 1);
-        closed.extend_from_slice(&pts);
-        closed.push(pts[0]);
-        painter.add(Shape::line(closed, stroke));
-    }
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct SculptedClipCacheKey {
-    kind: M3eShapeKind,
-    off_x_q: i32,
-    off_y_q: i32,
-    shape_w_q: i32,
-    shape_h_q: i32,
-    bounds_w_q: i32,
-    bounds_h_q: i32,
-    crest_q: i32,
-    rot_q: i32,
-}
-
-thread_local! {
-    #[allow(dead_code)]
-    static SCULPTED_PLAYBAR_LRU: RefCell<BoundedMeshLru<SculptedClipCacheKey, 32>> =
-        RefCell::new(BoundedMeshLru::new());
-}
-
-/// Paints a rotated, filled M3E `MaterialShape` clipped strictly inside the sculpted `ExpressiveDock`
-/// silhouette via a bounded 32-entry `thread_local!` LRU cache (zero per-frame bisection/ear-clip).
-#[allow(dead_code)]
-pub fn paint_sculpted_playbar_clipped_shape(
-    painter: &Painter,
-    shape_rect: Rect,
-    kind: M3eShapeKind,
-    rotation_rad: f32,
-    bounds: Rect,
-    crest_rise: f32,
-    fill: Color32,
-) {
-    let clip_bounds = bounds.shrink(0.5);
-    if !clip_bounds.is_positive()
-        || shape_rect.width() <= 1.0
-        || shape_rect.height() <= 1.0
-        || fill == Color32::TRANSPARENT
-    {
-        return;
-    }
-
-    let q_half = |v: f32| (v * 2.0).round().clamp(-32768.0, 32767.0) as i32;
-    let rot_norm = if rotation_rad.is_finite() {
-        rotation_rad.rem_euclid(TAU)
-    } else {
-        0.0
-    };
-    let key = SculptedClipCacheKey {
-        kind,
-        off_x_q: q_half(shape_rect.center().x - clip_bounds.left()),
-        off_y_q: q_half(shape_rect.center().y - clip_bounds.top()),
-        shape_w_q: q_half(shape_rect.width()),
-        shape_h_q: q_half(shape_rect.height()),
-        bounds_w_q: q_half(clip_bounds.width()),
-        bounds_h_q: q_half(clip_bounds.height()),
-        crest_q: q_half(crest_rise),
-        rot_q: (rot_norm * 100.0).round() as i32,
-    };
-
-    SCULPTED_PLAYBAR_LRU.with(|cell| {
-        let mut lru = cell.borrow_mut();
-        let origin = clip_bounds.min;
-        let cached = lru.get_or_build(key, || {
-            let poly = if rot_norm.abs() > 1e-4 {
-                rotate_polygon(kind.polygon(), rot_norm)
-            } else {
-                *kind.polygon()
-            };
-            let half_w = shape_rect.width() * 0.5;
-            let half_h = shape_rect.height() * 0.5;
-            let raw_center = shape_rect.center();
-            let r_end = sculpted_playbar_r_end(clip_bounds, crest_rise);
-            let wing_mid_y = clip_bounds.top() + crest_rise + r_end;
-            let center =
-                if is_inside_sculpted_playbar(clip_bounds.shrink(1.0), crest_rise, raw_center) {
-                    raw_center
-                } else {
-                    let cx = raw_center
-                        .x
-                        .clamp(clip_bounds.left() + r_end, clip_bounds.right() - r_end);
-                    let top_y = sculpted_playbar_top_y(clip_bounds, crest_rise, cx, r_end) + 2.0;
-                    let bot_y = sculpted_playbar_bot_y(clip_bounds, cx, r_end) - 2.0;
-                    pos2(cx, raw_center.y.clamp(top_y.min(wing_mid_y), bot_y.max(top_y)))
-                };
-
-            let mut boundary = Vec::with_capacity(SHAPE_POINTS);
-            for &[px, py] in &poly.points {
-                let v = pos2(raw_center.x + px * half_w, raw_center.y + py * half_h);
-                let clipped = if is_inside_sculpted_playbar(clip_bounds, crest_rise, v) {
-                    v
-                } else {
-                    let mut lo = 0.0_f32;
-                    let mut hi = 1.0_f32;
-                    for _ in 0..12 {
-                        let mid = 0.5 * (lo + hi);
-                        let pt = center + (v - center) * mid;
-                        if is_inside_sculpted_playbar(clip_bounds, crest_rise, pt) {
-                            lo = mid;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    center + (v - center) * lo
-                };
-                boundary.push(clipped);
-            }
-
-            finalize_clipped_boundary(origin, center, &boundary)
-        });
-
-        emit_cached_clipped_mesh(painter, origin, cached, fill);
-    });
-}
-
-fn paint_polygon_mesh_with_tris(
-    painter: &Painter,
+fn build_polygon_mesh_shape(
     rect: Rect,
     poly: &ShapePolygon,
     precomputed_tris: Option<&[[u32; 3]]>,
     texture_id: Option<TextureId>,
     fallback_fill: Color32,
     tint: Color32,
-) {
+) -> Option<Shape> {
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
-        return;
+        return None;
     }
 
     let center = rect.center();
@@ -2477,7 +2292,23 @@ fn paint_polygon_mesh_with_tris(
         mesh.indices.extend_from_slice(&[curr, outer_next, next]);
     }
 
-    painter.add(Shape::mesh(mesh));
+    Some(Shape::mesh(mesh))
+}
+
+fn paint_polygon_mesh_with_tris(
+    painter: &Painter,
+    rect: Rect,
+    poly: &ShapePolygon,
+    precomputed_tris: Option<&[[u32; 3]]>,
+    texture_id: Option<TextureId>,
+    fallback_fill: Color32,
+    tint: Color32,
+) {
+    if let Some(shape) =
+        build_polygon_mesh_shape(rect, poly, precomputed_tris, texture_id, fallback_fill, tint)
+    {
+        painter.add(shape);
+    }
 }
 
 /// Paints a morphed M3E shape via `O(n)` center-fan (for star-shaped/convex polygons) or
@@ -3445,15 +3276,17 @@ mod tests {
                         !placed.is_empty(),
                         "Non-Clean preset {preset:?} seed={seed} must emit shapes"
                     );
-                    if preset != M3eBackdropPreset::Minimal {
-                        assert_eq!(
-                            placed.len(),
-                            3,
-                            "Expressive preset {preset:?} must emit 3 large edge-bleeding shapes"
-                        );
-                    } else {
-                        assert_eq!(placed.len(), 2, "Minimal preset must emit 2 spaced shapes");
-                    }
+                    let expected_count = match preset {
+                        M3eBackdropPreset::Editorial | M3eBackdropPreset::Tension => 4,
+                        M3eBackdropPreset::Gallery => 5,
+                        M3eBackdropPreset::Minimal => 2,
+                        M3eBackdropPreset::Clean => 0,
+                    };
+                    assert_eq!(
+                        placed.len(),
+                        expected_count,
+                        "preset {preset:?} must emit {expected_count} shapes"
+                    );
                     let min_dim = vp.width().min(vp.height());
                     for i in 0..placed.len() {
                         assert!(
@@ -3935,16 +3768,46 @@ mod tests {
     }
 
     #[test]
-    fn sculpted_playbar_contour_has_over_160_points_and_raised_center_crest() {
-        let bounds = Rect::from_min_size(pos2(70.0, 696.0), vec2(1140.0, 90.0));
-        let pts = build_sculpted_playbar_contour(bounds, EXPRESSIVE_PLAYBAR_CREST_H);
-        assert!(pts.len() >= 160, "expected >=160 sculpted contour points, got {}", pts.len());
-        let min_y = pts.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
-        assert!((min_y - bounds.top()).abs() < 0.5, "center crest must rise to bounds.top()");
-        let wing_pt = pts.iter().find(|p| (p.x - (bounds.left() + 120.0)).abs() < 20.0).unwrap();
-        assert!(
-            wing_pt.y >= bounds.top() + EXPRESSIVE_PLAYBAR_CREST_H - 0.5,
-            "left wing must sit below raised center crest"
+    fn backdrop_geometry_cache_reuses_identical_shapes_across_frames() {
+        let ctx = egui::Context::default();
+        let palette = crate::ui::m3e::color::palette_for_preset(
+            bong::config::M3eColorPreset::Indigo,
+            bong::config::M3eColorScheme::Expressive,
+            bong::config::M3eContrast::Standard,
+            true,
+        );
+        let vp = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let paint_once = |seed: u64| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(vp),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        paint_m3e_backdrop(
+                            ui.painter(),
+                            vp,
+                            &palette,
+                            M3eBackdropPreset::Gallery,
+                            M3eBackdropDashMode::OuterHalo,
+                            seed,
+                        );
+                    });
+                },
+            )
+            .shapes
+        };
+
+        let f1 = paint_once(7);
+        let f2 = paint_once(7);
+        assert_eq!(f1.len(), f2.len());
+        assert!(f1.len() >= 6);
+        let f3 = paint_once(8);
+        assert_ne!(
+            format!("{f1:?}"),
+            format!("{f3:?}"),
+            "changing backdrop_seed must produce a distinct cached backdrop geometry"
         );
     }
 }

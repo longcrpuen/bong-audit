@@ -19,7 +19,7 @@ use bong::config::{
 use egui::epaint::{Vertex, WHITE_UV};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id, Layout, Margin, Mesh,
-    Order, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 use crate::ui::classic::preset::{AppearanceConfig, ThemeMode};
@@ -38,6 +38,7 @@ use crate::ui::m3e::controls::{
     concentric_radius, font_mono_bold, m3e_connected_button_group, m3e_expressive_switch,
     m3e_standard_button_group, m3e_state_layer_alpha, m3e_vertical_scroll,
 };
+use crate::ui::m3e::layers::{M3eLayer, enforce_m3e_layer_stack};
 use crate::ui::m3e::motion::{PANEL_SLIDE, Spring1D};
 use crate::ui::m3e::shapes::{M3eShapeKind, paint_rounded_clipped_shape_rotated};
 
@@ -91,7 +92,6 @@ pub struct M3eSettingsDrawerState {
     backdrop_preset_group: DynamicButtonGroupState,
     bento_color_strategy_group: DynamicButtonGroupState,
     block_decor_group: DynamicButtonGroupState,
-    corner_radius_group: DynamicButtonGroupState,
     player_bar_style_group: DynamicButtonGroupState,
 }
 
@@ -126,7 +126,6 @@ impl Default for M3eSettingsDrawerState {
             backdrop_preset_group: DynamicButtonGroupState::default(),
             bento_color_strategy_group: DynamicButtonGroupState::default(),
             block_decor_group: DynamicButtonGroupState::default(),
-            corner_radius_group: DynamicButtonGroupState::default(),
             player_bar_style_group: DynamicButtonGroupState::default(),
         }
     }
@@ -473,8 +472,8 @@ pub fn render_m3e_settings_drawer(
     let sheet_w = sheet_rect.width();
 
     // Tonal scrim bounded below top chrome and above bottom dock; click outside to close.
-    egui::Area::new(Id::new("bong_m3e_settings_scrim"))
-        .order(Order::Foreground)
+    M3eLayer::DrawerScrim
+        .area()
         .movable(false)
         .constrain(false)
         .fade_in(false)
@@ -500,8 +499,8 @@ pub fn render_m3e_settings_drawer(
             }
         });
 
-    let sheet_resp = egui::Area::new(Id::new("bong_m3e_settings_sheet"))
-        .order(Order::Foreground)
+    M3eLayer::SideDrawer
+        .area()
         .movable(false)
         .fade_in(false)
         .fixed_pos(sheet_rect.min)
@@ -593,7 +592,7 @@ pub fn render_m3e_settings_drawer(
 
     out.drawer_rect = Some(sheet_rect);
     out.scrim_rect = Some(scrim_rect);
-    ctx.move_to_top(sheet_resp.response.layer_id);
+    enforce_m3e_layer_stack(ctx);
     out
 }
 
@@ -887,6 +886,87 @@ fn switch_row(
     toggled
 }
 
+#[derive(Clone, Copy)]
+struct PaletteShapeSlot {
+    kind: M3eShapeKind,
+    nx: f32,
+    ny: f32,
+    scale: f32,
+    rot: f32,
+}
+
+#[derive(Clone, Copy)]
+struct PaletteTileComp([PaletteShapeSlot; 3]);
+
+const PALETTE_TILE_COMPOSITIONS: [PaletteTileComp; 11] = [
+    // 0: Indigo — bottom-left oversized Cookie9 + top-right Clover4 + center-right SoftBurst
+    PaletteTileComp([
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie9, nx: 0.24, ny: 0.78, scale: 0.98, rot: 0.16 },
+        PaletteShapeSlot { kind: M3eShapeKind::Clover4, nx: 0.74, ny: 0.30, scale: 0.74, rot: -0.26 },
+        PaletteShapeSlot { kind: M3eShapeKind::SoftBurst, nx: 0.56, ny: 0.74, scale: 0.58, rot: 0.38 },
+    ]),
+    // 1: OceanBlue — top-left Clover8 + bottom-right Arch + mid Pill
+    PaletteTileComp([
+        PaletteShapeSlot { kind: M3eShapeKind::Clover8, nx: 0.22, ny: 0.24, scale: 0.96, rot: 0.22 },
+        PaletteShapeSlot { kind: M3eShapeKind::Arch, nx: 0.76, ny: 0.72, scale: 0.76, rot: -0.18 },
+        PaletteShapeSlot { kind: M3eShapeKind::Pill, nx: 0.46, ny: 0.62, scale: 0.60, rot: 0.52 },
+    ]),
+    // 2: Emerald — bottom-right Flower + top-left Cookie4 + center PuffyDiamond
+    PaletteTileComp([
+        PaletteShapeSlot { kind: M3eShapeKind::Flower, nx: 0.80, ny: 0.78, scale: 1.00, rot: -0.14 },
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie4, nx: 0.26, ny: 0.32, scale: 0.72, rot: 0.28 },
+        PaletteShapeSlot { kind: M3eShapeKind::PuffyDiamond, nx: 0.50, ny: 0.68, scale: 0.56, rot: -0.40 },
+    ]),
+    // 3: Coral — top-right Sunny + bottom-left ClamShell + mid Cookie7
+    PaletteTileComp([
+        PaletteShapeSlot { kind: M3eShapeKind::Sunny, nx: 0.78, ny: 0.24, scale: 0.98, rot: 0.12 },
+        PaletteShapeSlot { kind: M3eShapeKind::ClamShell, nx: 0.24, ny: 0.74, scale: 0.74, rot: -0.22 },
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie7, nx: 0.54, ny: 0.52, scale: 0.58, rot: 0.34 },
+    ]),
+    // 4: Sage — top-left Puffy + bottom-right Cookie12 + mid Oval
+    PaletteTileComp([
+        PaletteShapeSlot { kind: M3eShapeKind::Puffy, nx: 0.20, ny: 0.28, scale: 0.96, rot: -0.20 },
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie12, nx: 0.74, ny: 0.74, scale: 0.76, rot: 0.25 },
+        PaletteShapeSlot { kind: M3eShapeKind::Oval, nx: 0.56, ny: 0.32, scale: 0.56, rot: -0.45 },
+    ]),
+    // 5: Teal — bottom-left Cookie6Sided + top-right Ghostish + center Pentagon
+    PaletteTileComp([
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie6Sided, nx: 0.26, ny: 0.80, scale: 0.98, rot: 0.30 },
+        PaletteShapeSlot { kind: M3eShapeKind::Ghostish, nx: 0.78, ny: 0.30, scale: 0.72, rot: -0.16 },
+        PaletteShapeSlot { kind: M3eShapeKind::Pentagon, nx: 0.48, ny: 0.38, scale: 0.54, rot: 0.22 },
+    ]),
+    // 6: Rose — top-right Flower + bottom-left Heart/Pill + mid SoftBurst
+    PaletteTileComp([
+        PaletteShapeSlot { kind: M3eShapeKind::Flower, nx: 0.78, ny: 0.22, scale: 0.96, rot: -0.28 },
+        PaletteShapeSlot { kind: M3eShapeKind::PuffyDiamond, nx: 0.24, ny: 0.72, scale: 0.74, rot: 0.24 },
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie9, nx: 0.62, ny: 0.76, scale: 0.58, rot: -0.18 },
+    ]),
+    // 7: Terracotta — bottom-right Arch + top-left Sunny + mid Clover4
+    PaletteTileComp([
+        PaletteShapeSlot { kind: M3eShapeKind::Arch, nx: 0.78, ny: 0.80, scale: 0.98, rot: 0.14 },
+        PaletteShapeSlot { kind: M3eShapeKind::Sunny, nx: 0.24, ny: 0.28, scale: 0.72, rot: -0.32 },
+        PaletteShapeSlot { kind: M3eShapeKind::Clover4, nx: 0.52, ny: 0.58, scale: 0.58, rot: 0.42 },
+    ]),
+    // 8: Honey — top-left Cookie12 + bottom-right Clover8 + mid Pill
+    PaletteTileComp([
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie12, nx: 0.22, ny: 0.22, scale: 0.96, rot: 0.18 },
+        PaletteShapeSlot { kind: M3eShapeKind::Clover8, nx: 0.72, ny: 0.74, scale: 0.74, rot: -0.20 },
+        PaletteShapeSlot { kind: M3eShapeKind::ClamShell, nx: 0.66, ny: 0.28, scale: 0.56, rot: 0.28 },
+    ]),
+    // 9: Lavender — bottom-left SoftBurst + top-right Cookie7 + mid Puffy
+    PaletteTileComp([
+        PaletteShapeSlot { kind: M3eShapeKind::SoftBurst, nx: 0.22, ny: 0.78, scale: 0.98, rot: -0.24 },
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie7, nx: 0.76, ny: 0.28, scale: 0.72, rot: 0.26 },
+        PaletteShapeSlot { kind: M3eShapeKind::Puffy, nx: 0.46, ny: 0.48, scale: 0.58, rot: -0.36 },
+    ]),
+    // 10: Monochrome — bottom-right Squircle/Oval + top-left Cookie4 + mid Cookie6Sided
+    PaletteTileComp([
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie4, nx: 0.78, ny: 0.76, scale: 0.96, rot: 0.22 },
+        PaletteShapeSlot { kind: M3eShapeKind::Oval, nx: 0.24, ny: 0.28, scale: 0.74, rot: -0.42 },
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie6Sided, nx: 0.44, ny: 0.68, scale: 0.56, rot: 0.16 },
+    ]),
+];
+
 fn render_group_expressive_palette(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
@@ -935,45 +1015,23 @@ fn render_group_expressive_palette(
                         let [surf_col, prim_col, sec_col, tert_col] = preset_swatches[idx];
                         ui.painter().rect_filled(rect, rounding, surf_col);
 
-                        let r_primary = Rect::from_center_size(
-                            pos2(rect.left() + tile_w * 0.30, rect.bottom() - tile_h * 0.30),
-                            Vec2::splat(tile_h * 0.92),
-                        );
-                        let r_secondary = Rect::from_center_size(
-                            pos2(rect.right() - tile_w * 0.28, rect.top() + tile_h * 0.32),
-                            Vec2::splat(tile_h * 0.78),
-                        );
-                        let r_tertiary = Rect::from_center_size(
-                            pos2(rect.center().x + tile_w * 0.08, rect.bottom() - tile_h * 0.22),
-                            Vec2::splat(tile_h * 0.62),
-                        );
-                        paint_rounded_clipped_shape_rotated(
-                            ui.painter(),
-                            r_primary,
-                            M3eShapeKind::Cookie9,
-                            0.18,
-                            rect,
-                            rounding,
-                            prim_col,
-                        );
-                        paint_rounded_clipped_shape_rotated(
-                            ui.painter(),
-                            r_secondary,
-                            M3eShapeKind::Clover4,
-                            -0.24,
-                            rect,
-                            rounding,
-                            sec_col,
-                        );
-                        paint_rounded_clipped_shape_rotated(
-                            ui.painter(),
-                            r_tertiary,
-                            M3eShapeKind::SoftBurst,
-                            0.35,
-                            rect,
-                            rounding,
-                            tert_col,
-                        );
+                        let comp = &PALETTE_TILE_COMPOSITIONS[idx % PALETTE_TILE_COMPOSITIONS.len()];
+                        let slot_cols = [prim_col, sec_col, tert_col];
+                        for (s_idx, slot) in comp.0.iter().enumerate() {
+                            let s_rect = Rect::from_center_size(
+                                pos2(rect.left() + tile_w * slot.nx, rect.top() + tile_h * slot.ny),
+                                Vec2::splat(tile_h * slot.scale),
+                            );
+                            paint_rounded_clipped_shape_rotated(
+                                ui.painter(),
+                                s_rect,
+                                slot.kind,
+                                slot.rot,
+                                rect,
+                                rounding,
+                                slot_cols[s_idx],
+                            );
+                        }
 
                         let state_alpha = m3e_state_layer_alpha(&resp);
                         if state_alpha > 0.0 {
@@ -1108,19 +1166,38 @@ fn render_group_backdrop_composition(
                     out.config_changed = true;
                 }
             }
+        }
 
+        let row_w = ui.available_width().max(140.0);
+        let gap = 6.0_f32;
+        let reset_w = ((row_w - gap) * 0.32).clamp(64.0, 96.0);
+        let rand_w = (row_w - gap - reset_w).max(80.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
             if tonal_pill_button(
                 ui,
                 tr(lang, "Đổi bố cục", "Randomize Layout"),
                 true,
                 p.secondary_container,
                 p.on_secondary_container,
-                vec2(ui.available_width().max(120.0), 32.0),
+                vec2(rand_w, 32.0),
             ) {
                 appearance.m3e.backdrop_seed = appearance.m3e.backdrop_seed.wrapping_add(1);
                 out.config_changed = true;
             }
-        }
+            let can_reset = appearance.m3e.backdrop_seed != 0;
+            if tonal_pill_button(
+                ui,
+                tr(lang, "Đặt lại", "Reset"),
+                can_reset,
+                p.surface_container_highest,
+                p.on_surface,
+                vec2(reset_w, 32.0),
+            ) {
+                appearance.m3e.backdrop_seed = 0;
+                out.config_changed = true;
+            }
+        });
     });
 }
 
@@ -1379,36 +1456,17 @@ fn render_group_personalization(
 fn render_group_corner_radius(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
-    drawer_state: &mut M3eSettingsDrawerState,
+    _drawer_state: &mut M3eSettingsDrawerState,
     input: &M3eSettingsInput<'_>,
     out: &mut M3eSettingsOutput,
 ) {
     let p = input.palette;
     let lang = input.lang;
-    let motion = appearance.m3e.motion_preset;
-    let active_r = if appearance.m3e.card_radius_px <= 23.0 {
-        20u8
-    } else if appearance.m3e.card_radius_px >= 30.0 {
-        32u8
-    } else {
-        28u8
-    };
     inspector_group(ui, p, |ui| {
         group_title(ui, p, m3e_text(lang, M3eTextKey::CardCornerRadius));
-        let opts = [(20u8, "20px"), (28u8, "28px"), (32u8, "32px")];
-        let (pick, rep) = m3e_connected_button_group(
-            ui,
-            "m3e_settings_card_corner_radius",
-            &opts,
-            active_r,
-            34.0,
-            p,
-            motion,
-            &mut drawer_state.corner_radius_group,
-        );
-        out.needs_repaint |= rep;
-        if let Some(chosen) = pick {
-            let next_r = f32::from(chosen);
+        if let Some(next_r) =
+            controls::m3e_corner_radius_chips(ui, appearance.m3e.card_radius_px, p)
+        {
             if (appearance.m3e.card_radius_px - next_r).abs() > 0.5 {
                 appearance.m3e.card_radius_px = next_r;
                 out.config_changed = true;
@@ -1744,7 +1802,7 @@ fn render_group_scheme_contrast_motion(
         let gap = 6.0;
         let avail = ui.available_width();
         let card_w = ((avail - gap * (cols - 1) as f32) / cols as f32).max(60.0);
-        let card_h = 62.0;
+        let card_h = 68.0;
 
         for row in 0..3 {
             ui.horizontal(|ui| {
@@ -1770,21 +1828,21 @@ fn render_group_scheme_contrast_motion(
                         let [surf_col, prim_col, sec_col, tert_col] = swatches[idx];
                         let tray_rect = Rect::from_min_size(
                             pos2(rect.left() + 6.0, rect.top() + 6.0),
-                            vec2((card_w - 12.0).max(24.0), 28.0),
+                            vec2((card_w - 12.0).max(24.0), 34.0),
                         );
                         let tray_r = CornerRadius::same(10);
                         ui.painter().rect_filled(tray_rect, tray_r, surf_col);
                         let s0 = Rect::from_center_size(
-                            pos2(tray_rect.left() + tray_rect.width() * 0.28, tray_rect.center().y + 1.0),
-                            Vec2::splat(24.0),
+                            pos2(tray_rect.left() + tray_rect.width() * 0.25, tray_rect.center().y + 3.0),
+                            Vec2::splat(28.0),
                         );
                         let s1 = Rect::from_center_size(
-                            pos2(tray_rect.center().x + 2.0, tray_rect.center().y - 2.0),
-                            Vec2::splat(21.0),
+                            pos2(tray_rect.center().x + 2.0, tray_rect.center().y - 3.0),
+                            Vec2::splat(24.0),
                         );
                         let s2 = Rect::from_center_size(
-                            pos2(tray_rect.right() - tray_rect.width() * 0.24, tray_rect.center().y + 2.0),
-                            Vec2::splat(18.0),
+                            pos2(tray_rect.right() - tray_rect.width() * 0.22, tray_rect.center().y + 4.0),
+                            Vec2::splat(20.0),
                         );
                         paint_rounded_clipped_shape_rotated(
                             ui.painter(),

@@ -7,14 +7,15 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 
 use bong::config::M3eMotionPreset;
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, LayerId, Order, Painter, Pos2,
-    Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Painter, Pos2, Rect, Response,
+    Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 use crate::ui::classic::vector::{IconKey, paint_icon};
 use crate::ui::color::{mix_rgb, unorm_tint};
-use crate::ui::fonts::{m3e_medium, m3e_mono_bold, medium};
+use crate::ui::fonts::{m3e_body, m3e_medium, m3e_mono_bold, medium, regular};
 use crate::ui::m3e::color::M3ePalette;
+use crate::ui::m3e::layers::M3eLayer;
 use crate::ui::m3e::motion::{
     DEFAULT_EFFECTS, FAST_EFFECTS, FAST_SPATIAL, LOADING_MORPH, Spring1D, SpringSpec,
     eval_cubic_bezier,
@@ -101,6 +102,20 @@ pub fn concentric_tile_corner_radius(outer_r: f32, padding: f32) -> CornerRadius
 #[inline]
 pub const fn icon_baseline_offset_y(font_size: f32) -> f32 {
     font_size * 0.115
+}
+
+#[inline]
+fn font_body(ctx: &egui::Context, size: f32) -> FontId {
+    let has_m3e = ctx.fonts(|f| {
+        f.families()
+            .iter()
+            .any(|fam| *fam == FontFamily::Name("m3e_body".into()))
+    });
+    if has_m3e {
+        m3e_body(size)
+    } else {
+        regular(size)
+    }
 }
 
 #[inline]
@@ -657,8 +672,7 @@ fn m3e_expressive_seekbar_with_height(
             let bubble_x = track_left + bubble_progress * span;
             let label = format_seekbar_time(bubble_progress, duration_secs);
 
-            let tip_layer = LayerId::new(Order::Tooltip, response.id.with("time_bubble"));
-            let tip_painter = ui.ctx().layer_painter(tip_layer);
+            let tip_painter = M3eLayer::TooltipBubble.painter(ui.ctx());
             let fg = if bubble_alpha >= 0.99 {
                 palette.inverse_on_surface
             } else {
@@ -2099,9 +2113,50 @@ pub fn m3e_pill_action_button(
     resp
 }
 
-/// `20px / 28px / 32px` M3E Connected Button Group bound to `M3eConfig::card_radius_px`.
-/// Matches `Block Decor Shapes` with `2 px` gaps, unified outer pill ends, `6 px` inner
-/// corners on unselected tonal segments (zero outline border), and full pill + `primary` on selected.
+/// Renders a clickable artist name link with UNORM-safe hover/active underline.
+pub fn render_artist_link(
+    ui: &mut Ui,
+    artist: &str,
+    text_color: Color32,
+    link_color: Color32,
+    is_active: bool,
+    row_alpha: f32,
+) -> Response {
+    let resp = ui
+        .add(
+            egui::Label::new(
+                egui::RichText::new(artist)
+                    .font(font_body(ui.ctx(), 11.5))
+                    .color(text_color),
+            )
+            .truncate()
+            .selectable(false)
+            .sense(Sense::click()),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if resp.hovered() || is_active {
+        let r = resp.rect;
+        ui.painter().line_segment(
+            [pos2(r.left(), r.bottom() - 1.0), pos2(r.right(), r.bottom() - 1.0)],
+            Stroke::new(
+                1.0_f32,
+                unorm_tint(
+                    link_color,
+                    if resp.hovered() {
+                        row_alpha
+                    } else {
+                        0.45 * row_alpha
+                    },
+                ),
+            ),
+        );
+    }
+    resp
+}
+
+/// `20px / 28px / 32px` visual corner-radius preview cards bound to `M3eConfig::card_radius_px`.
+/// Each option rounds its own outer corners to the exact radius (`20 / 28 / 32 px`) and renders
+/// a concentric mini-card corner graphic above the numeric label.
 pub fn m3e_corner_radius_chips(
     ui: &mut Ui,
     current_px: f32,
@@ -2109,9 +2164,10 @@ pub fn m3e_corner_radius_chips(
 ) -> Option<f32> {
     const OPTIONS: [(f32, &str); 3] = [(20.0, "20px"), (28.0, "28px"), (32.0, "32px")];
     let n = OPTIONS.len();
-    let h = 34.0_f32;
-    let total_gap = CONNECTED_BUTTON_GROUP_GAP * ((n - 1) as f32);
-    let min_w = (n as f32 * 52.0 + total_gap).max(52.0);
+    let h = 64.0_f32;
+    let gap = 8.0_f32;
+    let total_gap = gap * ((n - 1) as f32);
+    let min_w = (n as f32 * 64.0 + total_gap).max(64.0);
     let total_w = ui.available_width().max(min_w);
     let (outer_rect, outer_resp) = ui.allocate_exact_size(vec2(total_w, h), Sense::hover());
 
@@ -2119,14 +2175,12 @@ pub fn m3e_corner_radius_chips(
     let visible = ui.is_rect_visible(outer_rect);
     let painter = ui.painter().clone();
     let font = font_mono_bold(ui.ctx(), 12.0);
-    let pill_r = h * 0.5;
-    let inner_r = 6.0_f32;
 
     let mut chosen = None;
     let mut dx = outer_rect.left();
     for (i, &(val, label)) in OPTIONS.iter().enumerate() {
         let rect = Rect::from_min_size(pos2(dx, outer_rect.top()), vec2(seg_w, h));
-        dx += seg_w + CONNECTED_BUTTON_GROUP_GAP;
+        dx += seg_w + gap;
         let selected = (current_px - val).abs() < 1.5;
         let resp = ui
             .interact(rect, outer_resp.id.with(("m3e_corner_radius_seg", i)), Sense::click())
@@ -2135,26 +2189,59 @@ pub fn m3e_corner_radius_chips(
             chosen = Some(val);
         }
         if visible {
-            let t_sel = if selected { 1.0 } else { 0.0 };
-            let inner_morphed = inner_r + (pill_r - inner_r) * t_sel;
-            let left_r = corner_u8_val(if i == 0 { pill_r } else { inner_morphed });
-            let right_r = corner_u8_val(if i + 1 == n { pill_r } else { inner_morphed });
-            let rounding = CornerRadius {
-                nw: left_r,
-                sw: left_r,
-                ne: right_r,
-                se: right_r,
+            let rounding = corner_u8(val.min(h * 0.5));
+            let (bg, fg, accent) = if selected {
+                (
+                    palette.primary_container,
+                    palette.on_primary_container,
+                    palette.primary,
+                )
+            } else {
+                (
+                    palette.surface_container_high,
+                    palette.on_surface,
+                    palette.on_surface_variant,
+                )
             };
-            paint_button_group_item(
-                &painter,
-                rect,
-                rounding,
-                t_sel,
-                &resp,
-                label,
-                None,
-                &font,
-                palette,
+            painter.rect_filled(rect, rounding, bg);
+            let state_alpha = m3e_state_layer_alpha(&resp);
+            if state_alpha > 0.0 {
+                painter.rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
+            }
+            if selected {
+                painter.rect_stroke(
+                    rect,
+                    rounding,
+                    Stroke::new(2.0_f32, palette.primary),
+                    StrokeKind::Inside,
+                );
+            }
+
+            // Concentric mini-card corner preview graphic above the numeric label.
+            let mini_rect = Rect::from_center_size(
+                pos2(rect.center().x, rect.top() + 21.0),
+                vec2(28.0, 20.0),
+            );
+            let mini_r_px = (val * 0.34).clamp(4.0, 10.0);
+            let mini_r = corner_u8(mini_r_px);
+            let inner_r = concentric_corner_radius(mini_r_px, 4.0);
+            painter.rect_filled(
+                mini_rect.shrink(3.5),
+                inner_r,
+                unorm_tint(accent, if selected { 0.32 } else { 0.18 }),
+            );
+            painter.rect_stroke(
+                mini_rect,
+                mini_r,
+                Stroke::new(1.8_f32, accent),
+                StrokeKind::Inside,
+            );
+
+            let galley = painter.layout_no_wrap(label.to_string(), font.clone(), fg);
+            painter.galley(
+                pos2(rect.center().x - galley.size().x * 0.5, rect.bottom() - galley.size().y - 9.0),
+                galley,
+                fg,
             );
         }
     }
@@ -2392,7 +2479,7 @@ pub fn m3e_pill_volume_slider(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::Id;
+    use egui::{Id, LayerId, Order};
     use crate::ui::m3e::color::{DEFAULT_M3E_SEED, M3eColorScheme, M3eContrast, generate_palette};
 
     fn test_palette() -> M3ePalette {
@@ -3707,46 +3794,52 @@ mod tests {
             .shapes
             .iter()
             .filter_map(|cs| match &cs.shape {
-                Shape::Rect(r) if (r.rect.height() - 34.0).abs() < 0.5 => Some(r),
+                Shape::Rect(r)
+                    if (r.rect.height() - 64.0).abs() < 0.5 && r.fill != Color32::TRANSPARENT =>
+                {
+                    Some(r)
+                }
                 _ => None,
             })
             .collect();
         chip_rects.sort_by(|a, b| a.rect.left().partial_cmp(&b.rect.left()).unwrap());
-        assert_eq!(chip_rects.len(), 3, "expected 3 connected radius segments");
+        assert_eq!(chip_rects.len(), 3, "expected 3 corner-radius preview cards");
         assert!(
-            ((chip_rects[1].rect.left() - chip_rects[0].rect.right()) - CONNECTED_BUTTON_GROUP_GAP)
-                .abs()
-                < 0.5,
-            "connected corner radius segments must have 2px gap"
+            ((chip_rects[1].rect.left() - chip_rects[0].rect.right()) - 8.0).abs() < 0.5,
+            "corner radius preview cards must have 8px gap"
         );
+        assert_eq!(chip_rects[0].corner_radius, CornerRadius::same(20));
+        assert_eq!(chip_rects[1].corner_radius, CornerRadius::same(28));
+        assert_eq!(chip_rects[2].corner_radius, CornerRadius::same(32));
         let selected_chip = chip_rects
             .iter()
-            .find(|r| r.fill == palette.primary)
+            .find(|r| r.fill == palette.primary_container)
             .expect("selected 28px chip");
-        assert_eq!(selected_chip.corner_radius, CornerRadius::same(17));
+        assert_eq!(selected_chip.corner_radius, CornerRadius::same(28));
+        assert!(
+            out.shapes.iter().any(|cs| matches!(
+                &cs.shape,
+                Shape::Rect(r)
+                    if r.rect == selected_chip.rect
+                        && r.corner_radius == CornerRadius::same(28)
+                        && r.stroke == Stroke::new(2.0_f32, palette.primary)
+            )),
+            "selected 28px chip must draw 2px primary border"
+        );
         let first_unselected = chip_rects[0];
         assert_eq!(first_unselected.fill, palette.surface_container_high);
-        assert_eq!(
-            first_unselected.corner_radius,
-            CornerRadius {
-                nw: 17,
-                sw: 17,
-                ne: 6,
-                se: 6,
-            }
-        );
         assert_eq!(first_unselected.stroke, Stroke::NONE);
-        let last_unselected = chip_rects[2];
-        assert_eq!(
-            last_unselected.corner_radius,
-            CornerRadius {
-                nw: 6,
-                sw: 6,
-                ne: 17,
-                se: 17,
-            }
-        );
-        assert_eq!(last_unselected.stroke, Stroke::NONE);
+        let mini_previews = out
+            .shapes
+            .iter()
+            .filter(|cs| {
+                matches!(
+                    &cs.shape,
+                    Shape::Rect(r) if (r.rect.width() - 28.0).abs() < 0.5 && (r.rect.height() - 20.0).abs() < 0.5
+                )
+            })
+            .count();
+        assert_eq!(mini_previews, 3, "each chip must draw a mini-card corner preview");
     }
 
     #[test]

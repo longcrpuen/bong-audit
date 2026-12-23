@@ -99,6 +99,15 @@ const RECENT_HOVER_SHAPES: [M3eShapeKind; 8] = [
     M3eShapeKind::Arch,
 ];
 
+#[inline]
+fn seeded_recent_hover_shape(index: usize, seed: u64) -> M3eShapeKind {
+    let len = RECENT_HOVER_SHAPES.len();
+    // Always keep step odd so it stays coprime with len (8) and visits all 8 shapes.
+    let step = ((seed as usize).wrapping_mul(2) + 1) % len;
+    let offset = (seed as usize) % len;
+    RECENT_HOVER_SHAPES[(offset + index.wrapping_mul(step)) % len]
+}
+
 /// Surface token role assigned to a Bento card by the M3E 60-30-10 + Adjacent Graph Solver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BentoSurfaceRole {
@@ -1860,6 +1869,7 @@ pub fn render_bento_canvas(
                                 WIDGET_QUICK_PICKS => render_recent_recommended_card(
                                     ui,
                                     cell_rect,
+                                    placement.h,
                                     config,
                                     bento,
                                     &mut input,
@@ -3441,6 +3451,7 @@ pub fn compute_recent_carousel_layout(
 fn render_recent_recommended_card(
     ui: &mut Ui,
     card_rect: Rect,
+    placement_h: u8,
     config: &M3eConfig,
     bento: &mut BentoState,
     input: &mut BentoRenderInput<'_>,
@@ -3552,21 +3563,40 @@ fn render_recent_recommended_card(
             let avail_w = avail_rect.width().max(64.0);
             let caption_h = 40.0;
             let avail_h = avail_rect.height().max(48.0 + caption_h);
-            let (tile_dim, tile_gap) =
-                compute_recent_carousel_layout(avail_w, avail_h, base_gap, caption_h);
             let shown_count = picks.len().min(QUICK_PICKS_LIMIT);
+            let two_rows = (inner.height() >= 285.0 || placement_h >= 4)
+                && avail_h >= 200.0
+                && shown_count >= 2;
+            let row_gap = 10.0_f32;
+            let per_row_avail_h = if two_rows {
+                ((avail_h - row_gap) * 0.5).max(48.0 + caption_h)
+            } else {
+                avail_h
+            };
+            let (tile_dim, tile_gap) =
+                compute_recent_carousel_layout(avail_w, per_row_avail_h, base_gap, caption_h);
             let stride = tile_dim + tile_gap;
-            let content_w = if shown_count == 0 {
+            let num_cols = if two_rows {
+                shown_count.div_ceil(2)
+            } else {
+                shown_count
+            };
+            let content_w = if num_cols == 0 {
                 0.0
             } else {
-                shown_count as f32 * tile_dim + shown_count.saturating_sub(1) as f32 * tile_gap
+                num_cols as f32 * tile_dim + num_cols.saturating_sub(1) as f32 * tile_gap
             };
             let max_scroll = (content_w - avail_w).max(0.0);
-            let row_h = (tile_dim + caption_h).min(avail_h);
-            let top_pad = ((avail_h - row_h) * 0.5).max(0.0);
+            let single_row_h = (tile_dim + caption_h).min(per_row_avail_h);
+            let total_rows_h = if two_rows {
+                (single_row_h * 2.0 + row_gap).min(avail_h)
+            } else {
+                single_row_h
+            };
+            let top_pad = ((avail_h - total_rows_h) * 0.5).max(0.0);
             let carousel_rect = Rect::from_min_size(
                 pos2(avail_rect.left(), avail_rect.top() + top_pad),
-                vec2(avail_w, row_h),
+                vec2(avail_w, total_rows_h),
             );
             let _ = ui.allocate_rect(carousel_rect, Sense::hover());
 
@@ -3587,7 +3617,7 @@ fn render_recent_recommended_card(
                     let dx = drag_resp.drag_delta().x;
                     bento.recent_scroll_offset -= dx;
                     if dt > 1e-4 {
-                        bento.recent_scroll_vel = (-dx / dt.clamp(0.008, 0.05)).clamp(-2400.0, 2400.0);
+                        bento.recent_scroll_vel = (-dx / dt.clamp(0.008, 0.05)).clamp(-1400.0, 1400.0);
                     }
                     out.needs_repaint = true;
                 }
@@ -3608,7 +3638,8 @@ fn render_recent_recommended_card(
                         0.0
                     };
                     if delta.abs() > 0.5 {
-                        bento.recent_scroll_vel += delta * 6.5;
+                        bento.recent_scroll_vel =
+                            (bento.recent_scroll_vel + delta * 2.4).clamp(-1400.0, 1400.0);
                         out.needs_repaint = true;
                     }
                 }
@@ -3643,9 +3674,11 @@ fn render_recent_recommended_card(
                 |ui| {
                     ui.set_clip_rect(row_clip);
                     for (i, track) in picks.iter().take(shown_count).enumerate() {
-                        let tile_x = carousel_rect.left() - offset_x + (i as f32) * stride;
+                        let (col_idx, row_idx) = if two_rows { (i / 2, i % 2) } else { (i, 0) };
+                        let tile_x = carousel_rect.left() - offset_x + (col_idx as f32) * stride;
+                        let tile_y = carousel_rect.top() + (row_idx as f32) * (single_row_h + row_gap);
                         let col_rect = Rect::from_min_size(
-                            pos2(tile_x, carousel_rect.top()),
+                            pos2(tile_x, tile_y),
                             vec2(tile_dim, tile_dim + caption_h),
                         );
                         if col_rect.right() < row_clip.left() + 4.0
@@ -3680,7 +3713,7 @@ fn render_recent_recommended_card(
                             ui.painter(),
                             art_rect,
                             M3eShapeKind::Squircle,
-                            RECENT_HOVER_SHAPES[i % RECENT_HOVER_SHAPES.len()],
+                            seeded_recent_hover_shape(i, config.backdrop_seed),
                             hover_val,
                             tex_id,
                             palette.secondary_container,
@@ -3743,61 +3776,6 @@ fn render_recent_recommended_card(
             );
             for tile in bento.recent_tiles.iter_mut().skip(shown_count) {
                 let _ = tile.step(false, config.motion_preset, dt);
-            }
-
-            if !bento.edit_mode && max_scroll > 2.0 && ui.rect_contains_pointer(card_rect) {
-                let art_mid_y = carousel_rect.top() + tile_dim * 0.5;
-                let step_px = (stride * 2.0).max(120.0);
-                if offset_x > 2.0 {
-                    let prev_r = Rect::from_center_size(
-                        pos2(carousel_rect.left() + 18.0, art_mid_y),
-                        vec2(30.0, 30.0),
-                    );
-                    let prev_resp = ui
-                        .interact(prev_r, ui.id().with("m3e_recent_prev"), Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    let bg = if prev_resp.hovered() {
-                        palette.primary_container
-                    } else {
-                        unorm_tint(palette.surface_container_highest, 0.92)
-                    };
-                    let fg = if prev_resp.hovered() {
-                        palette.on_primary_container
-                    } else {
-                        palette.on_surface
-                    };
-                    ui.painter().circle_filled(prev_r.center(), 15.0, bg);
-                    paint_icon(ui.painter(), IconKey::Prev, prev_r.center(), 13.0, fg);
-                    if prev_resp.clicked() {
-                        bento.recent_scroll_vel = -step_px * 6.0;
-                        out.needs_repaint = true;
-                    }
-                }
-                if offset_x < max_scroll - 2.0 {
-                    let next_r = Rect::from_center_size(
-                        pos2(carousel_rect.right() - 18.0, art_mid_y),
-                        vec2(30.0, 30.0),
-                    );
-                    let next_resp = ui
-                        .interact(next_r, ui.id().with("m3e_recent_next"), Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    let bg = if next_resp.hovered() {
-                        palette.primary_container
-                    } else {
-                        unorm_tint(palette.surface_container_highest, 0.92)
-                    };
-                    let fg = if next_resp.hovered() {
-                        palette.on_primary_container
-                    } else {
-                        palette.on_surface
-                    };
-                    ui.painter().circle_filled(next_r.center(), 15.0, bg);
-                    paint_icon(ui.painter(), IconKey::Next, next_r.center(), 13.0, fg);
-                    if next_resp.clicked() {
-                        bento.recent_scroll_vel = step_px * 6.0;
-                        out.needs_repaint = true;
-                    }
-                }
             }
         },
     );
@@ -4435,6 +4413,7 @@ fn render_stats_widget(
         UiBuilder::new().id_salt("m3e_v8_stats_inner").max_rect(inner),
         |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
+            ui.spacing_mut().item_spacing.y = 0.0;
             ui.allocate_ui_with_layout(
                 vec2((inner.width() - edit_inset).max(60.0), 20.0),
                 Layout::left_to_right(Align::Center),
@@ -4510,15 +4489,19 @@ fn render_stats_widget(
             let gap = 8.0_f32;
             let tile_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(40.0);
             let tile_h = ((avail_h - gap * (rows as f32 - 1.0)) / rows as f32).max(28.0);
-            let pad_y = (tile_h * 0.09).clamp(2.0, 6.0);
+            let pad_y = (tile_h * 0.10).clamp(3.0, 10.0);
             let inner_tile_h = (tile_h - pad_y * 2.0).max(20.0);
             let show_indicator = tile_h >= 40.0;
-            let ind_reserve = if show_indicator { 7.0 } else { 0.0 };
+            let ind_reserve = if show_indicator { 8.0 } else { 0.0 };
             let text_budget_h = (inner_tile_h - ind_reserve).max(18.0);
-            let show_decor_icon = tile_w >= 88.0 && inner_tile_h >= 30.0;
-            let decor_dim = (tile_h * 0.72).clamp(28.0, 52.0).min(tile_w * 0.36);
-            let label_size = (text_budget_h * 0.28).clamp(8.0, 11.5);
-            let mut val_size = (text_budget_h * 0.46).clamp(10.5, 19.0);
+            let show_decor_icon = tile_w >= 84.0 && inner_tile_h >= 30.0;
+            let decor_dim = (tile_h * 0.88).clamp(34.0, 76.0).min(tile_w * 0.46);
+            let label_size = (text_budget_h * 0.24).clamp(8.5, 12.5);
+            let val_size = if tile_h >= 62.0 {
+                (text_budget_h * 0.54).clamp(26.0, 34.0)
+            } else {
+                (text_budget_h * 0.48).clamp(11.0, 24.0)
+            };
 
             for r in 0..rows {
                 if r > 0 {
@@ -4542,10 +4525,10 @@ fn render_stats_widget(
                             ui.painter().with_clip_rect(tile_rect.intersect(ui.clip_rect()));
 
                         if show_decor_icon && ui.is_rect_visible(tile_rect) {
-                            let decor_col = unorm_tint(*ind_col, 0.16);
+                            let decor_col = unorm_tint(*ind_col, 0.28);
                             let dc = pos2(
-                                tile_rect.right() - decor_dim * 0.44 - 4.0,
-                                tile_rect.bottom() - decor_dim * 0.42 - (if show_indicator { 6.0 } else { 3.0 }),
+                                tile_rect.right() - decor_dim * 0.34,
+                                tile_rect.bottom() - decor_dim * 0.34 - (if show_indicator { 4.0 } else { 0.0 }),
                             );
                             let dr = decor_dim * 0.44;
                             match idx {
@@ -4650,7 +4633,7 @@ fn render_stats_widget(
                             }
                         }
 
-                        let text_rect = tile_rect.shrink2(vec2(10.0, pad_y));
+                        let text_rect = tile_rect.shrink2(vec2(12.0, pad_y));
                         let text_w = text_rect.width().max(24.0);
                         let lbl_g = ui.painter().layout(
                             (*label).to_string(),
@@ -4666,15 +4649,24 @@ fn render_stats_widget(
                             );
                             let ug = ui.painter().layout_no_wrap(
                                 (*unit_str).to_string(),
-                                font_regular(ui.ctx(), (sz * 0.56).clamp(9.0, 11.5)),
+                                font_regular(ui.ctx(), (sz * 0.44).clamp(9.5, 14.0)),
                                 palette.on_surface_variant,
                             );
                             (ng, ug)
                         };
-                        let (mut num_g, mut unit_g) = make_num_unit(val_size);
-                        if lbl_g.size().y + 1.0 + num_g.size().y > text_budget_h {
-                            val_size = (val_size * 0.84).max(10.0);
-                            (num_g, unit_g) = make_num_unit(val_size);
+                        let mut fit_size = val_size;
+                        let (mut num_g, mut unit_g) = make_num_unit(fit_size);
+                        for _ in 0..8 {
+                            if lbl_g.size().y + 1.0 + num_g.size().y <= text_budget_h
+                                && num_g.size().x + 3.0 + unit_g.size().x <= text_w
+                            {
+                                break;
+                            }
+                            if fit_size <= 10.5 {
+                                break;
+                            }
+                            fit_size = (fit_size * 0.88).max(10.0);
+                            (num_g, unit_g) = make_num_unit(fit_size);
                         }
                         let val_h = num_g.size().y.max(unit_g.size().y);
                         let total_txt_h = (lbl_g.size().y + 1.0 + val_h).min(text_budget_h);
@@ -4684,7 +4676,7 @@ fn render_stats_widget(
                         let val_y = start_y + (total_txt_h - val_h);
                         // Shared optical baseline alignment for large numeral + small unit.
                         let unit_y = val_y + (num_g.size().y - unit_g.size().y) * 0.84;
-                        let unit_x = text_rect.left() + num_g.size().x + 3.0;
+                        let unit_x = text_rect.left() + num_g.size().x + 4.0;
                         clipped.galley(pos2(text_rect.left(), start_y), lbl_g, card_muted);
                         clipped.galley(pos2(text_rect.left(), val_y), num_g, palette.primary);
                         clipped.galley(pos2(unit_x, unit_y), unit_g, palette.on_surface_variant);
@@ -4889,10 +4881,10 @@ fn render_clock_widget(
                 );
                 let (time_size, num_font) = if config.expressive_decor_type {
                     let sz = (inner.height() * 0.60).min(left_w * 0.36).clamp(28.0, 52.0);
-                    (sz, font_mono_bold(ui.ctx(), sz))
+                    (sz, font_display_round(ui.ctx(), sz))
                 } else {
                     let sz = (inner.height() * 0.48).min(left_w * 0.32).clamp(22.0, 40.0);
-                    (sz, font_mono_bold(ui.ctx(), sz))
+                    (sz, font_display_round(ui.ctx(), sz))
                 };
                 let mut job = LayoutJob::default();
                 job.append(
@@ -4908,7 +4900,7 @@ fn render_clock_widget(
                     ":",
                     0.0,
                     TextFormat {
-                        font_id: font_mono_bold(ui.ctx(), time_size * 0.88),
+                        font_id: font_display_round(ui.ctx(), time_size * 0.88),
                         color: card_muted,
                         ..Default::default()
                     },
@@ -5013,7 +5005,7 @@ fn render_clock_widget(
                             .min(max_num_w * 0.64)
                             .clamp(38.0, 56.0)
                             .min((mid_h * 0.56).max(24.0));
-                        let f = font_mono_bold(ui.ctx(), ts);
+                        let f = font_display_round(ui.ctx(), ts);
                         let hg = clipped.layout_no_wrap(hh_str, f.clone(), card_fg);
                         let mg = clipped.layout_no_wrap(mm_str, f, accent_second);
                         let line_step = (hg.size().y * 0.84).max(20.0);
@@ -5027,7 +5019,7 @@ fn render_clock_widget(
                         );
                     } else {
                         let ts = (mid_h * 0.40).clamp(18.0, 36.0);
-                        let f = font_mono_bold(ui.ctx(), ts);
+                        let f = font_display_round(ui.ctx(), ts);
                         let hg = clipped.layout_no_wrap(hh_str, f.clone(), card_fg);
                         let mg = clipped.layout_no_wrap(mm_str, f, accent_second);
                         let gap = 4.0;
@@ -5046,7 +5038,7 @@ fn render_clock_widget(
                     } else {
                         (mid_h * 0.66).min(inner.width() * 0.26).clamp(20.0, 38.0)
                     };
-                    let num_font = font_mono_bold(ui.ctx(), time_size);
+                    let num_font = font_display_round(ui.ctx(), time_size);
                     let mut job = LayoutJob::default();
                     job.append(
                         &hh_str,
@@ -5061,7 +5053,7 @@ fn render_clock_widget(
                         ":",
                         0.0,
                         TextFormat {
-                            font_id: font_mono_bold(ui.ctx(), time_size * 0.88),
+                            font_id: font_display_round(ui.ctx(), time_size * 0.88),
                             color: card_muted,
                             ..Default::default()
                         },

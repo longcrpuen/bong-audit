@@ -486,6 +486,7 @@ pub struct BongApp {
     smtc_last_pos_ms: u64,
     smtc_last_sync: Instant,
     last_screen_rect: Option<egui::Rect>,
+    last_interactive_frame: Option<Instant>,
     equalizer_active_last_frame: bool,
     last_applied_dsp: bong::config::AudioDspConfig,
     pending_toggle_mini_player: bool,
@@ -740,6 +741,7 @@ impl BongApp {
             smtc_last_pos_ms: 0,
             smtc_last_sync: now,
             last_screen_rect: None,
+            last_interactive_frame: None,
             equalizer_active_last_frame: false,
             last_applied_dsp,
             pending_toggle_mini_player: false,
@@ -5635,12 +5637,27 @@ impl BongApp {
             toast_remaining: classic.toast.remaining(now),
         });
         let seek_wait = if window_hidden { None } else { seek_wait };
-        let next_repaint = match (next_repaint, seek_wait) {
+        let mut next_repaint = match (next_repaint, seek_wait) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
+        if input_activity.pointer_moved || input_activity.active_interaction {
+            if let Some(prev) = self.last_interactive_frame {
+                let elapsed = now.saturating_duration_since(prev);
+                if elapsed < INTERACTIVE_REPAINT_CAP && !window_hidden {
+                    let rem = INTERACTIVE_REPAINT_CAP.saturating_sub(elapsed);
+                    if let Some(delay) = next_repaint.as_mut() {
+                        *delay = (*delay).max(rem);
+                    }
+                } else {
+                    self.last_interactive_frame = Some(now);
+                }
+            } else {
+                self.last_interactive_frame = Some(now);
+            }
+        }
 
         let mut win_actions = frame_out.win_actions;
         win_actions.toggle_mini_player |= std::mem::take(&mut self.pending_toggle_mini_player);
@@ -5865,6 +5882,7 @@ pub(crate) const HIDDEN_BOOKKEEPING_REPAINT: Duration = Duration::from_millis(1_
 pub(crate) const PLAYING_IDLE_REPAINT: Duration = Duration::from_millis(16);
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const POINTER_MOVE_REPAINT: Duration = Duration::from_millis(16);
+pub(crate) const INTERACTIVE_REPAINT_CAP: Duration = Duration::from_millis(16);
 
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5877,7 +5895,7 @@ pub(crate) enum FramePace {
     PlayingIdle,
     /// Pointer movement without active scroll/click/drag/key/resize (60 FPS = 16 ms).
     PointerMove,
-    /// Active interaction, scroll glide/momentum, resize, or panel/sheet transition (full monitor VSync).
+    /// Active interaction, scroll glide/momentum, resize, or panel/sheet transition (capped at <= 60 Hz = 16 ms).
     FullRate,
 }
 
@@ -5889,7 +5907,7 @@ impl FramePace {
             Self::HiddenBookkeeping => Some(HIDDEN_BOOKKEEPING_REPAINT),
             Self::PlayingIdle => Some(PLAYING_IDLE_REPAINT),
             Self::PointerMove => Some(POINTER_MOVE_REPAINT),
-            Self::FullRate => Some(Duration::ZERO),
+            Self::FullRate => Some(INTERACTIVE_REPAINT_CAP),
         }
     }
 }
@@ -5959,7 +5977,7 @@ pub(crate) fn compute_next_repaint(input: RepaintScheduleInput) -> Option<Durati
         return has_background_bookkeeping(input).then_some(HIDDEN_BOOKKEEPING_REPAINT);
     }
     if input.has_active_animation || input.active_scroll {
-        return Some(Duration::ZERO);
+        return Some(INTERACTIVE_REPAINT_CAP);
     }
     if input.equalizer_shown && input.is_playing {
         return Some(PLAYING_IDLE_REPAINT);
@@ -6503,7 +6521,7 @@ mod tests {
             Some(Duration::from_millis(16))
         );
 
-        // Active interaction (scroll/click/drag/key/resize/transition): full monitor refresh rate (VSync).
+        // Active interaction (scroll/click/drag/key/resize/transition): capped at <= 60 Hz (16 ms).
         let active_click = RepaintScheduleInput {
             is_playing: true,
             pointer_moved: true,
@@ -6511,21 +6529,21 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(compute_frame_pace(active_click), FramePace::FullRate);
-        assert_eq!(compute_frame_pace(active_click).cadence(), Some(Duration::ZERO));
+        assert_eq!(compute_frame_pace(active_click).cadence(), Some(Duration::from_millis(16)));
 
         let active_scroll = RepaintScheduleInput {
             active_scroll: true,
             ..Default::default()
         };
         assert_eq!(compute_frame_pace(active_scroll), FramePace::FullRate);
-        assert_eq!(compute_next_repaint(active_scroll), Some(Duration::ZERO));
+        assert_eq!(compute_next_repaint(active_scroll), Some(Duration::from_millis(16)));
 
         let panel_transition = RepaintScheduleInput {
             has_active_animation: true,
             ..Default::default()
         };
         assert_eq!(compute_frame_pace(panel_transition), FramePace::FullRate);
-        assert_eq!(compute_next_repaint(panel_transition), Some(Duration::ZERO));
+        assert_eq!(compute_next_repaint(panel_transition), Some(Duration::from_millis(16)));
     }
 
     #[test]

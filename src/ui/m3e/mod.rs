@@ -7,6 +7,7 @@ pub mod bento;
 pub mod color;
 pub mod controls;
 pub mod focus;
+pub mod layers;
 pub mod motion;
 pub mod settings;
 pub mod shapes;
@@ -44,13 +45,14 @@ pub use controls::{
     m3e_pill_action_button, m3e_pill_volume_slider, m3e_seekbar_with_timestamps,
     m3e_segmented_control, m3e_skeleton_rect, m3e_squircle_icon_button,
     m3e_standard_button_group, m3e_transport_button_group, m3e_utility_button_group,
-    m3e_vertical_scroll, map_seekbar_x_to_progress, paint_nav_active_shape,
+    m3e_vertical_scroll, map_seekbar_x_to_progress, paint_nav_active_shape, render_artist_link,
     standard_button_group_widths,
 };
 pub use focus::{
     FOCUS_BOTTOM_BAR_H, FocusViewOutput, FocusViewState, QUEUE_SCROLLBAR_GUTTER_PX,
     paint_vertical_edge_fade, render_focus_view,
 };
+pub use layers::{M3eLayer, enforce_m3e_layer_stack};
 pub use motion::{
     DEFAULT_EFFECTS, FAST_EFFECTS, FAST_SPATIAL, LOADING_MORPH, Spring1D, SpringSpec,
     eval_cubic_bezier,
