@@ -11,15 +11,15 @@
 use std::path::{Path, PathBuf};
 
 use bong::config::{
-    AppLanguage, M3E_SCRIM_DEFAULT, M3E_SCRIM_MAX, M3E_SCRIM_MIN, M3eBackdropDashMode,
-    M3eBackdropPreset, M3eBentoColorStrategy, M3eBlockDecorLevel, M3eColorPreset, M3eColorScheme,
-    M3eContrast, M3eFontPairing, M3eMotionPreset, M3ePlayerBarStyle, M3eSeedSource, UiFamily,
-    format_hex_rgb, parse_hex_rgb,
+    AppLanguage, M3E_CARD_RADIUS_MAX, M3E_CARD_RADIUS_MIN, M3E_SCRIM_DEFAULT, M3E_SCRIM_MAX,
+    M3E_SCRIM_MIN, M3eBackdropDashMode, M3eBackdropPreset, M3eBentoColorStrategy,
+    M3eBlockDecorLevel, M3eColorPreset, M3eColorScheme, M3eContrast, M3eFontPairing,
+    M3eMotionPreset, M3ePlayerBarStyle, M3eSeedSource, UiFamily, format_hex_rgb, parse_hex_rgb,
 };
 use egui::epaint::{Vertex, WHITE_UV};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id, Layout, Margin, Mesh,
-    Order, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2,
+    Order, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 use crate::ui::classic::preset::{AppearanceConfig, ThemeMode};
@@ -39,6 +39,7 @@ use crate::ui::m3e::controls::{
     m3e_standard_button_group, m3e_state_layer_alpha, m3e_vertical_scroll,
 };
 use crate::ui::m3e::motion::{PANEL_SLIDE, Spring1D};
+use crate::ui::m3e::shapes::{M3eShapeKind, paint_rounded_clipped_shape_rotated};
 
 const CURATED_HEX_SWATCHES: [&str; 6] = [
     "#7B68EE", "#4A8CFF", "#26B88A", "#E85B83", "#DFA63B", "#B9D89C",
@@ -64,9 +65,9 @@ fn group_inner_corner_radius() -> CornerRadius {
 pub struct M3eSettingsDrawerState {
     open_spring: Spring1D,
     swatch_cache_key: Option<([u8; 3], M3eContrast, bool)>,
-    scheme_swatches: [[Color32; 3]; 9],
+    scheme_swatches: [[Color32; 4]; 9],
     preset_swatch_cache_key: Option<(M3eColorScheme, M3eContrast, bool)>,
-    preset_swatches: [[Color32; 2]; 11],
+    preset_swatches: [[Color32; 4]; 11],
     hex_input: String,
     synced_hex: String,
     picker_h: f32,
@@ -99,9 +100,9 @@ impl Default for M3eSettingsDrawerState {
         Self {
             open_spring: Spring1D::new(0.0, PANEL_SLIDE),
             swatch_cache_key: None,
-            scheme_swatches: [[Color32::TRANSPARENT; 3]; 9],
+            scheme_swatches: [[Color32::TRANSPARENT; 4]; 9],
             preset_swatch_cache_key: None,
-            preset_swatches: [[Color32::TRANSPARENT; 2]; 11],
+            preset_swatches: [[Color32::TRANSPARENT; 4]; 11],
             hex_input: String::new(),
             synced_hex: String::new(),
             picker_h: 258.0,
@@ -137,12 +138,17 @@ impl M3eSettingsDrawerState {
         seed: [u8; 3],
         contrast: M3eContrast,
         is_dark: bool,
-    ) -> &[[Color32; 3]; 9] {
+    ) -> &[[Color32; 4]; 9] {
         let key = (seed, contrast, is_dark);
         if self.swatch_cache_key != Some(key) {
             for (idx, &scheme) in M3eColorScheme::ALL.iter().enumerate() {
                 let pal = generate_palette(seed, scheme, contrast, is_dark);
-                self.scheme_swatches[idx] = [pal.primary, pal.secondary, pal.tertiary];
+                self.scheme_swatches[idx] = [
+                    pal.surface_container,
+                    pal.primary,
+                    pal.secondary,
+                    pal.tertiary,
+                ];
             }
             self.swatch_cache_key = Some(key);
         }
@@ -154,14 +160,17 @@ impl M3eSettingsDrawerState {
         scheme: M3eColorScheme,
         contrast: M3eContrast,
         is_dark: bool,
-    ) -> &[[Color32; 2]; 11] {
+    ) -> &[[Color32; 4]; 11] {
         let key = (scheme, contrast, is_dark);
         if self.preset_swatch_cache_key != Some(key) {
             for (idx, &preset) in M3eColorPreset::ALL.iter().enumerate() {
                 let pal = palette_for_preset(preset, scheme, contrast, is_dark);
-                let seed = preset.seed_rgb();
-                self.preset_swatches[idx] =
-                    [pal.primary, Color32::from_rgb(seed[0], seed[1], seed[2])];
+                self.preset_swatches[idx] = [
+                    pal.surface_container,
+                    pal.primary,
+                    pal.secondary,
+                    pal.tertiary,
+                ];
             }
             self.preset_swatch_cache_key = Some(key);
         }
@@ -601,18 +610,24 @@ pub fn render_m3e_full_settings_view(
     let p = input.palette;
     let lang = input.lang;
 
-    let full_bottom_pad = if appearance.m3e.player_bar_style != M3ePlayerBarStyle::CleanDocked {
-        118
+    let floating_clearance = if appearance.m3e.player_bar_style != M3ePlayerBarStyle::CleanDocked {
+        136.0
     } else {
-        24
+        0.0
     };
+    let card_r_px = appearance
+        .m3e
+        .card_radius_px
+        .clamp(M3E_CARD_RADIUS_MIN, M3E_CARD_RADIUS_MAX);
+    let safe_pad_x = controls::optical_safe_pad_x(card_r_px).round() as i8;
+    let hdr_card_r = controls::corner_u8(card_r_px);
     m3e_vertical_scroll(ui, "bong_m3e_full_settings_scroll", false, |ui| {
         Frame::new()
             .inner_margin(Margin {
                 left: 22,
                 right: 22,
                 top: 8,
-                bottom: full_bottom_pad,
+                bottom: 24,
             })
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE)
@@ -622,8 +637,8 @@ pub fn render_m3e_full_settings_view(
 
                 Frame::new()
                     .fill(unorm_tint(p.surface_container_low, 0.90))
-                    .corner_radius(CornerRadius::same(24))
-                    .inner_margin(Margin::symmetric(20, 16))
+                    .corner_radius(hdr_card_r)
+                    .inner_margin(Margin::symmetric(safe_pad_x, 16))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
@@ -632,14 +647,23 @@ pub fn render_m3e_full_settings_view(
                                 .color(p.on_surface),
                         );
                         ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(tr(
-                                lang,
-                                "Tùy chỉnh màu sắc Bento, hiệu ứng nền 1+1=3, thanh phát nhạc và kiểu chữ",
-                                "Customize Bento color solver, 1+1=3 backdrop, player bar & living typography",
-                            ))
-                            .font(fonts::font_display_slant(ui.ctx(), 13.5))
-                            .color(p.on_surface_variant),
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width().min(480.0), 0.0),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(tr(
+                                            lang,
+                                            "Tùy chỉnh màu sắc Bento, hiệu ứng nền 1+1=3, thanh phát nhạc và kiểu chữ",
+                                            "Customize Bento color solver, 1+1=3 backdrop, player bar & living typography",
+                                        ))
+                                        .font(font_body(ui.ctx(), 13.5))
+                                        .color(p.on_surface_variant),
+                                    )
+                                    .wrap(),
+                                );
+                            },
                         );
                     });
 
@@ -744,6 +768,9 @@ pub fn render_m3e_full_settings_view(
                     render_group_canvas_widgets(ui, appearance, drawer_state, &input, &mut out);
                     render_group_personalization(ui, appearance, &input, &mut out);
                     render_group_ui_family(ui, appearance, drawer_state, &input, &mut out);
+                }
+                if floating_clearance > 0.0 {
+                    ui.add_space(floating_clearance);
                 }
             });
     });
@@ -879,14 +906,13 @@ fn render_group_expressive_palette(
     inspector_group(ui, p, |ui| {
         group_title(ui, p, m3e_text(lang, M3eTextKey::ExpressivePalette));
 
-        // 3-column grid prevents dot/label collisions (`Ocean Blue`) and mid-word breaks (`Monochrome`).
         let cols = 3usize;
-        let gap = 6.0;
+        let gap = 8.0;
         let avail = ui.available_width();
         let tile_w = ((avail - gap * (cols - 1) as f32) / cols as f32)
             .floor()
             .max(64.0);
-        let tile_h = 62.0;
+        let tile_h = 54.0;
         let total = M3eColorPreset::ALL.len();
         let rows = total.div_ceil(cols);
         let rounding = group_inner_corner_radius();
@@ -901,44 +927,88 @@ fn render_group_expressive_palette(
                             && appearance.m3e.color_preset == preset;
                         let (rect, resp) =
                             ui.allocate_exact_size(vec2(tile_w, tile_h), Sense::click());
-                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                        let (bg, fg) = if active {
-                            (p.primary_container, p.on_primary_container)
-                        } else {
-                            (p.surface_container_high, p.on_surface)
-                        };
-                        ui.painter().rect_filled(rect, rounding, bg);
+                        let label = m3e_color_preset_label(lang, preset);
+                        let resp = resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(label);
+
+                        let [surf_col, prim_col, sec_col, tert_col] = preset_swatches[idx];
+                        ui.painter().rect_filled(rect, rounding, surf_col);
+
+                        let r_primary = Rect::from_center_size(
+                            pos2(rect.left() + tile_w * 0.30, rect.bottom() - tile_h * 0.30),
+                            Vec2::splat(tile_h * 0.92),
+                        );
+                        let r_secondary = Rect::from_center_size(
+                            pos2(rect.right() - tile_w * 0.28, rect.top() + tile_h * 0.32),
+                            Vec2::splat(tile_h * 0.78),
+                        );
+                        let r_tertiary = Rect::from_center_size(
+                            pos2(rect.center().x + tile_w * 0.08, rect.bottom() - tile_h * 0.22),
+                            Vec2::splat(tile_h * 0.62),
+                        );
+                        paint_rounded_clipped_shape_rotated(
+                            ui.painter(),
+                            r_primary,
+                            M3eShapeKind::Cookie9,
+                            0.18,
+                            rect,
+                            rounding,
+                            prim_col,
+                        );
+                        paint_rounded_clipped_shape_rotated(
+                            ui.painter(),
+                            r_secondary,
+                            M3eShapeKind::Clover4,
+                            -0.24,
+                            rect,
+                            rounding,
+                            sec_col,
+                        );
+                        paint_rounded_clipped_shape_rotated(
+                            ui.painter(),
+                            r_tertiary,
+                            M3eShapeKind::SoftBurst,
+                            0.35,
+                            rect,
+                            rounding,
+                            tert_col,
+                        );
+
                         let state_alpha = m3e_state_layer_alpha(&resp);
                         if state_alpha > 0.0 {
-                            ui.painter()
-                                .rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
-                        }
-
-                        let [primary_col, seed_col] = preset_swatches[idx];
-                        let sc = pos2(rect.center().x, rect.top() + 19.0);
-                        ui.painter().circle_filled(sc, 9.5, seed_col);
-                        ui.painter().circle_filled(sc, 4.2, primary_col);
-                        if active {
-                            ui.painter().circle_stroke(
-                                sc,
-                                11.5,
-                                Stroke::new(1.8_f32, p.primary),
+                            ui.painter().rect_filled(
+                                rect,
+                                rounding,
+                                unorm_tint(p.on_surface, state_alpha),
                             );
                         }
 
-                        let label = m3e_color_preset_label(lang, preset);
-                        let text_clip = rect.shrink2(vec2(3.0, 2.0));
-                        let galley = ui.painter().layout(
-                            label.to_string(),
-                            font_medium(ui.ctx(), 10.5),
-                            fg,
-                            (tile_w - 6.0).max(48.0),
-                        );
-                        ui.painter().with_clip_rect(text_clip).galley(
-                            pos2(rect.center().x - galley.size().x * 0.5, rect.top() + 36.0),
-                            galley,
-                            fg,
-                        );
+                        if active {
+                            ui.painter().rect_stroke(
+                                rect,
+                                rounding,
+                                Stroke::new(2.0_f32, p.primary),
+                                StrokeKind::Inside,
+                            );
+                            let check_c = pos2(rect.right() - 13.0, rect.top() + 13.0);
+                            ui.painter().circle_filled(check_c, 8.5, p.primary);
+                            let ck_stroke = Stroke::new(1.8_f32, p.on_primary);
+                            ui.painter().line_segment(
+                                [
+                                    pos2(check_c.x - 3.6, check_c.y + 0.2),
+                                    pos2(check_c.x - 1.0, check_c.y + 2.8),
+                                ],
+                                ck_stroke,
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    pos2(check_c.x - 1.0, check_c.y + 2.8),
+                                    pos2(check_c.x + 3.8, check_c.y - 2.6),
+                                ],
+                                ck_stroke,
+                            );
+                        }
 
                         if resp.clicked()
                             && (appearance.m3e.seed_source != M3eSeedSource::Preset
@@ -1316,16 +1386,16 @@ fn render_group_corner_radius(
     let p = input.palette;
     let lang = input.lang;
     let motion = appearance.m3e.motion_preset;
-    let active_r = if (appearance.m3e.card_radius_px - 18.0).abs() < 1.5 {
-        18u8
-    } else if (appearance.m3e.card_radius_px - 36.0).abs() < 1.5 {
-        36u8
+    let active_r = if appearance.m3e.card_radius_px <= 23.0 {
+        20u8
+    } else if appearance.m3e.card_radius_px >= 30.0 {
+        32u8
     } else {
         28u8
     };
     inspector_group(ui, p, |ui| {
         group_title(ui, p, m3e_text(lang, M3eTextKey::CardCornerRadius));
-        let opts = [(18u8, "18px"), (28u8, "28px"), (36u8, "36px")];
+        let opts = [(20u8, "20px"), (28u8, "28px"), (32u8, "32px")];
         let (pick, rep) = m3e_connected_button_group(
             ui,
             "m3e_settings_card_corner_radius",
@@ -1674,7 +1744,7 @@ fn render_group_scheme_contrast_motion(
         let gap = 6.0;
         let avail = ui.available_width();
         let card_w = ((avail - gap * (cols - 1) as f32) / cols as f32).max(60.0);
-        let card_h = 48.0;
+        let card_h = 62.0;
 
         for row in 0..3 {
             ui.horizontal(|ui| {
@@ -1697,15 +1767,52 @@ fn render_group_scheme_contrast_motion(
                             ui.painter()
                                 .rect_filled(rect, rounding, unorm_tint(fg, 0.08));
                         }
-                        let dots = swatches[idx];
-                        let dot_y = rect.top() + 13.0;
-                        for (d_idx, &dot_col) in dots.iter().enumerate() {
-                            ui.painter().circle_filled(
-                                pos2(rect.center().x + (d_idx as f32 - 1.0) * 11.0, dot_y),
-                                4.0,
-                                dot_col,
-                            );
-                        }
+                        let [surf_col, prim_col, sec_col, tert_col] = swatches[idx];
+                        let tray_rect = Rect::from_min_size(
+                            pos2(rect.left() + 6.0, rect.top() + 6.0),
+                            vec2((card_w - 12.0).max(24.0), 28.0),
+                        );
+                        let tray_r = CornerRadius::same(10);
+                        ui.painter().rect_filled(tray_rect, tray_r, surf_col);
+                        let s0 = Rect::from_center_size(
+                            pos2(tray_rect.left() + tray_rect.width() * 0.28, tray_rect.center().y + 1.0),
+                            Vec2::splat(24.0),
+                        );
+                        let s1 = Rect::from_center_size(
+                            pos2(tray_rect.center().x + 2.0, tray_rect.center().y - 2.0),
+                            Vec2::splat(21.0),
+                        );
+                        let s2 = Rect::from_center_size(
+                            pos2(tray_rect.right() - tray_rect.width() * 0.24, tray_rect.center().y + 2.0),
+                            Vec2::splat(18.0),
+                        );
+                        paint_rounded_clipped_shape_rotated(
+                            ui.painter(),
+                            s0,
+                            M3eShapeKind::Cookie9,
+                            0.15,
+                            tray_rect,
+                            tray_r,
+                            prim_col,
+                        );
+                        paint_rounded_clipped_shape_rotated(
+                            ui.painter(),
+                            s1,
+                            M3eShapeKind::Clover4,
+                            -0.22,
+                            tray_rect,
+                            tray_r,
+                            sec_col,
+                        );
+                        paint_rounded_clipped_shape_rotated(
+                            ui.painter(),
+                            s2,
+                            M3eShapeKind::SoftBurst,
+                            0.30,
+                            tray_rect,
+                            tray_r,
+                            tert_col,
+                        );
                         let galley = ui.painter().layout(
                             m3e_scheme_label(lang, scheme).to_string(),
                             font_medium(ui.ctx(), 10.0),
@@ -1713,7 +1820,7 @@ fn render_group_scheme_contrast_motion(
                             (card_w - 6.0).max(28.0),
                         );
                         ui.painter().galley(
-                            pos2(rect.center().x - galley.size().x * 0.5, rect.top() + 23.0),
+                            pos2(rect.center().x - galley.size().x * 0.5, tray_rect.bottom() + 5.0),
                             galley,
                             fg,
                         );
@@ -2413,7 +2520,10 @@ mod tests {
             }
             for preset in M3eColorPreset::ALL {
                 let label = m3e_color_preset_label(lang, preset);
-                assert!(rendered.contains(label), "missing preset {label:?}");
+                assert!(
+                    !rendered.contains(label),
+                    "palette tiles must be visual-only without inner text {label:?}"
+                );
             }
         }
 
@@ -2664,11 +2774,15 @@ mod tests {
             }
         }
 
-        for swatch in ["Ocean Blue", "Monochrome"] {
-            let (_r, rows) = locate(swatch);
-            assert_eq!(rows, 1, "swatch {swatch} must stay single-line");
-        }
         let rendered = collect_rendered_text(&last_shapes);
+        assert!(
+            !rendered.contains("Ocean Blue"),
+            "palette tiles must use tooltip-only names without inner text labels"
+        );
+        for scheme_lbl in ["Expressive", "Monochrome"] {
+            let (_r, rows) = locate(scheme_lbl);
+            assert_eq!(rows, 1, "scheme label {scheme_lbl} must stay single-line");
+        }
         for bp in M3eBackdropPreset::ALL {
             assert!(rendered.contains(m3e_backdrop_preset_label(AppLanguage::En, bp)));
         }
@@ -2731,14 +2845,17 @@ mod tests {
             last_shapes = frame.shapes;
         }
 
-        fn find_mesh_bounds(shape: &Shape, target_h: f32, out: &mut Option<Rect>) {
+        fn find_mesh_bounds(shape: &Shape, target_h: f32, min_w: f32, out: &mut Option<Rect>) {
             match shape {
-                Shape::Mesh(m) if (m.calc_bounds().height() - target_h).abs() < 2.0 => {
+                Shape::Mesh(m)
+                    if (m.calc_bounds().height() - target_h).abs() < 2.0
+                        && m.calc_bounds().width() >= min_w =>
+                {
                     *out = Some(m.calc_bounds());
                 }
                 Shape::Vec(children) => {
                     for c in children {
-                        find_mesh_bounds(c, target_h, out);
+                        find_mesh_bounds(c, target_h, min_w, out);
                     }
                 }
                 _ => {}
@@ -2748,8 +2865,8 @@ mod tests {
         let mut sv_bounds = None;
         let mut hue_bounds = None;
         for cs in &last_shapes {
-            find_mesh_bounds(&cs.shape, 112.0, &mut sv_bounds);
-            find_mesh_bounds(&cs.shape, 16.0, &mut hue_bounds);
+            find_mesh_bounds(&cs.shape, 112.0, 80.0, &mut sv_bounds);
+            find_mesh_bounds(&cs.shape, 16.0, 80.0, &mut hue_bounds);
         }
         let sv_rect = sv_bounds.expect("expected 112px SV gradient mesh in Custom Color picker");
         let hue_rect = hue_bounds.expect("expected 16px Hue spectrum mesh in Custom Color picker");

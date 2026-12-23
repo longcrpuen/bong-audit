@@ -876,18 +876,46 @@ fn paint_m3e_queue_row(
                 .truncate()
                 .selectable(false),
             );
+            let art_hovered = ui.rect_contains_pointer(row_rect);
+            let link_col = if is_active {
+                palette.tertiary
+            } else {
+                palette.primary
+            };
+            let artist_col = if art_hovered || is_active {
+                unorm_tint(link_col, row_alpha)
+            } else {
+                sub_fg
+            };
             let art_resp = ui
                 .add(
                     egui::Label::new(
                         RichText::new(&track.artist)
                             .font(font_body(ui.ctx(), 11.5))
-                            .color(sub_fg),
+                            .color(artist_col),
                     )
                     .truncate()
                     .selectable(false)
                     .sense(Sense::click()),
                 )
                 .on_hover_cursor(CursorIcon::PointingHand);
+            if art_resp.hovered() || is_active {
+                let r = art_resp.rect;
+                ui.painter().line_segment(
+                    [pos2(r.left(), r.bottom() - 1.0), pos2(r.right(), r.bottom() - 1.0)],
+                    Stroke::new(
+                        1.0_f32,
+                        unorm_tint(
+                            link_col,
+                            if art_resp.hovered() {
+                                row_alpha
+                            } else {
+                                0.45 * row_alpha
+                            },
+                        ),
+                    ),
+                );
+            }
             if art_resp.clicked() {
                 artist_clicked = true;
             }
@@ -1175,14 +1203,7 @@ fn render_focus_top_bar_strip(
                                 focus_out.toggle_settings = true;
                             }
 
-                            let (div_r, _) = ui.allocate_exact_size(vec2(2.0, 20.0), Sense::empty());
-                            ui.painter().line_segment(
-                                [
-                                    pos2(div_r.center().x, div_r.top() + 2.0),
-                                    pos2(div_r.center().x, div_r.bottom() - 2.0),
-                                ],
-                                Stroke::new(1.0_f32, unorm_tint(palette.outline_variant, 0.45)),
-                            );
+                            ui.add_space(6.0);
 
                             render_window_ctrl_button(
                                 ui,

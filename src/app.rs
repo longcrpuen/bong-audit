@@ -5571,14 +5571,13 @@ impl BongApp {
             let classic = self.shell.classic_mut();
             if post_view_key != classic.last_view_key {
                 classic.last_view_key = post_view_key;
-                if !use_m3e {
-                    classic.pending_scroll_reset = true;
-                    classic.tab_changed_this_frame = true;
-                    let changed_at = ctx.input(|i| i.time);
-                    arrive::page(ctx, changed_at);
-                    classic.arrive_active = true;
-                    ctx.request_repaint();
-                }
+                classic.pending_scroll_reset = true;
+                classic.tab_changed_this_frame = true;
+                let changed_at = ctx.input(|i| i.time);
+                arrive::page(ctx, changed_at);
+                classic.arrive_active = true;
+                ctx.request_repaint();
+                let _ = use_m3e;
             }
         }
 
@@ -5863,7 +5862,7 @@ pub(crate) fn detect_input_activity(
 }
 
 pub(crate) const HIDDEN_BOOKKEEPING_REPAINT: Duration = Duration::from_millis(1_000);
-pub(crate) const PLAYING_IDLE_REPAINT: Duration = Duration::from_millis(33);
+pub(crate) const PLAYING_IDLE_REPAINT: Duration = Duration::from_millis(16);
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const POINTER_MOVE_REPAINT: Duration = Duration::from_millis(16);
 
@@ -5874,7 +5873,7 @@ pub(crate) enum FramePace {
     Idle,
     /// Minimized / hidden / occluded bookkeeping only (1 FPS = 1000 ms, 0 D3D11 draws).
     HiddenBookkeeping,
-    /// Playing idle (30 FPS = 33 ms) for smooth seekbar + slow Kawarp drift.
+    /// Playing idle (60 FPS = 16 ms) for silky-smooth Hero disc, seekbar & Kawarp drift.
     PlayingIdle,
     /// Pointer movement without active scroll/click/drag/key/resize (60 FPS = 16 ms).
     PointerMove,
@@ -6468,13 +6467,13 @@ mod tests {
         assert_eq!(compute_frame_pace(hidden_paused), FramePace::Idle);
         assert_eq!(compute_next_repaint(hidden_paused), None);
 
-        // Playing idle (with or without Kawarp drift / disc spin / equalizer): capped at 30 FPS (33 ms).
+        // Playing idle (with or without Kawarp drift / disc spin / equalizer): 60 FPS (16 ms).
         let playing = RepaintScheduleInput {
             is_playing: true,
             ..Default::default()
         };
         assert_eq!(compute_frame_pace(playing), FramePace::PlayingIdle);
-        assert_eq!(compute_next_repaint(playing), Some(Duration::from_millis(33)));
+        assert_eq!(compute_next_repaint(playing), Some(Duration::from_millis(16)));
 
         let paused_eq = RepaintScheduleInput {
             is_playing: false,
@@ -6490,7 +6489,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(compute_frame_pace(drift), FramePace::PlayingIdle);
-        assert_eq!(compute_next_repaint(drift), Some(Duration::from_millis(33)));
+        assert_eq!(compute_next_repaint(drift), Some(Duration::from_millis(16)));
 
         // Pointer movement without active scroll/click/drag/key/resize: capped to 60 FPS (16 ms).
         let pointer_only = RepaintScheduleInput {
@@ -7935,7 +7934,7 @@ mod tests {
         );
         assert!(
             !vp_delay.is_zero() && vp_delay <= Duration::from_millis(40),
-            "settled Queue Drawer equalizer must request steady ~33 ms repaints (zero 0ms leak), got {vp_delay:?}"
+            "settled Queue Drawer equalizer must request steady ~16 ms repaints (zero 0ms leak), got {vp_delay:?}"
         );
         assert_eq!(
             compute_next_repaint(RepaintScheduleInput {
@@ -7943,7 +7942,7 @@ mod tests {
                 is_playing: true,
                 ..Default::default()
             }),
-            Some(Duration::from_millis(33))
+            Some(Duration::from_millis(16))
         );
     }
 

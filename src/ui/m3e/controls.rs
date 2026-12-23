@@ -77,6 +77,32 @@ pub fn concentric_corner_radius(outer: f32, padding: f32) -> CornerRadius {
     corner_u8(concentric_radius(outer, padding))
 }
 
+/// Official M3E optical safe horizontal padding for rounded Bento/Settings cards (`20/28/32px` -> `18..20.8px`).
+#[inline]
+pub fn optical_safe_pad_x(card_radius_px: f32) -> f32 {
+    let clamped = if card_radius_px.is_finite() {
+        card_radius_px.clamp(
+            bong::config::M3E_CARD_RADIUS_MIN,
+            bong::config::M3E_CARD_RADIUS_MAX,
+        )
+    } else {
+        bong::config::M3E_CARD_RADIUS_DEFAULT
+    };
+    (clamped * 0.65).max(18.0)
+}
+
+/// Concentric tile corner radius (`(outer_r - pad).max(8.0)`) for nested M3E sub-tiles.
+#[inline]
+pub fn concentric_tile_corner_radius(outer_r: f32, padding: f32) -> CornerRadius {
+    corner_u8((outer_r - padding).max(8.0))
+}
+
+/// M3E `-11.5%` optical baseline downward `y` adjustment for inline icons beside text.
+#[inline]
+pub const fn icon_baseline_offset_y(font_size: f32) -> f32 {
+    font_size * 0.115
+}
+
 #[inline]
 fn font_medium(ctx: &egui::Context, size: f32) -> FontId {
     let has_m3e = ctx.fonts(|f| {
@@ -166,7 +192,9 @@ impl Default for MorphPlayState {
     }
 }
 
-/// M3E Play/Pause button that spring-morphs from a Pill (paused) to a Squircle (playing).
+/// M3E Play/Pause button that morphs from a pill (`paused`) to a squircle (`playing`)
+/// for `CleanDocked` bars (`0.26 * dim` squircle), or stays full pill/circle (`FloatingPill` /
+/// `ExpressiveDock`) via `m3e_pill_play_button`.
 ///
 /// Returns `(response, needs_repaint)` where `needs_repaint == false` once settled.
 pub fn m3e_morph_play_button(
@@ -176,6 +204,31 @@ pub fn m3e_morph_play_button(
     palette: &M3ePalette,
     motion: M3eMotionPreset,
     state: &mut MorphPlayState,
+) -> (Response, bool) {
+    paint_play_button_impl(ui, is_playing, size, palette, motion, state, true)
+}
+
+/// Pill/Circle-only Play/Pause button for `FloatingPill` and Split Expressive Island playbars
+/// (enforces M3E FloatingToolbar rule: zero square filled buttons inside floating pill bars).
+pub fn m3e_pill_play_button(
+    ui: &mut Ui,
+    is_playing: bool,
+    size: Vec2,
+    palette: &M3ePalette,
+    motion: M3eMotionPreset,
+    state: &mut MorphPlayState,
+) -> (Response, bool) {
+    paint_play_button_impl(ui, is_playing, size, palette, motion, state, false)
+}
+
+fn paint_play_button_impl(
+    ui: &mut Ui,
+    is_playing: bool,
+    size: Vec2,
+    palette: &M3ePalette,
+    motion: M3eMotionPreset,
+    state: &mut MorphPlayState,
+    allow_squircle_morph: bool,
 ) -> (Response, bool) {
     let (rect, mut response) = ui.allocate_exact_size(size.max(Vec2::ZERO), Sense::click());
     response = response.on_hover_cursor(CursorIcon::PointingHand);
@@ -189,9 +242,13 @@ pub fn m3e_morph_play_button(
         let draw_rect = rect.shrink(shrink);
 
         let pill_r = draw_rect.height() * 0.5;
-        let squircle_r = (draw_rect.height() * 0.26).clamp(10.0, 16.0).min(pill_r);
-        let t = state.corner_spring.value;
-        let radius = (pill_r + (squircle_r - pill_r) * t).clamp(squircle_r * 0.8, pill_r);
+        let radius = if allow_squircle_morph {
+            let squircle_r = (draw_rect.height() * 0.26).clamp(10.0, 16.0).min(pill_r);
+            let t = state.corner_spring.value;
+            (pill_r + (squircle_r - pill_r) * t).clamp(squircle_r * 0.8, pill_r)
+        } else {
+            pill_r
+        };
         let rounding = corner_u8(radius);
 
         let painter = ui.painter();
@@ -1747,8 +1804,9 @@ pub fn m3e_segmented_control<T: Copy + PartialEq>(
     (chosen, needs_repaint)
 }
 
-/// M3E tonal skeleton block pulsing gently at ~1.2 Hz between `surface_container_high` and
-/// `surface_container_highest`. Strictly paints nothing and returns `false` when `!is_loading`.
+/// M3E tonal skeleton block pulsing with a subtle diagonal top-left -> bottom-right wave
+/// between `surface_container_high` and `surface_container_highest`. Strictly paints nothing
+/// and returns `false` when `!is_loading`.
 pub fn m3e_skeleton_rect(
     ui: &Ui,
     rect: Rect,
@@ -1761,7 +1819,8 @@ pub fn m3e_skeleton_rect(
     }
 
     let t = ui.input(|i| i.time);
-    let pulse = (0.5 + 0.5 * (t * 2.4).sin()) as f32;
+    let diag = (rect.center().x + rect.center().y) * 0.0045;
+    let pulse = 0.5 + 0.5 * ((t as f32) * 3.0 - diag).sin();
     let color = mix_rgb(
         palette.surface_container_high,
         palette.surface_container_highest,
@@ -2040,7 +2099,7 @@ pub fn m3e_pill_action_button(
     resp
 }
 
-/// `18px / 28px / 36px` M3E Connected Button Group bound to `M3eConfig::card_radius_px`.
+/// `20px / 28px / 32px` M3E Connected Button Group bound to `M3eConfig::card_radius_px`.
 /// Matches `Block Decor Shapes` with `2 px` gaps, unified outer pill ends, `6 px` inner
 /// corners on unselected tonal segments (zero outline border), and full pill + `primary` on selected.
 pub fn m3e_corner_radius_chips(
@@ -2048,7 +2107,7 @@ pub fn m3e_corner_radius_chips(
     current_px: f32,
     palette: &M3ePalette,
 ) -> Option<f32> {
-    const OPTIONS: [(f32, &str); 3] = [(18.0, "18px"), (28.0, "28px"), (36.0, "36px")];
+    const OPTIONS: [(f32, &str); 3] = [(20.0, "20px"), (28.0, "28px"), (32.0, "32px")];
     let n = OPTIONS.len();
     let h = 34.0_f32;
     let total_gap = CONNECTED_BUTTON_GROUP_GAP * ((n - 1) as f32);
@@ -3688,5 +3747,19 @@ mod tests {
             }
         );
         assert_eq!(last_unselected.stroke, Stroke::NONE);
+    }
+
+    #[test]
+    fn optical_safe_pad_x_and_corner_radius_tokens_match_m3e_spec() {
+        assert!((optical_safe_pad_x(20.0) - 18.0).abs() < 0.01);
+        assert!((optical_safe_pad_x(28.0) - 18.2).abs() < 0.01);
+        assert!((optical_safe_pad_x(32.0) - 20.8).abs() < 0.01);
+        // Legacy 36.0 / 18.0 clamp cleanly to [20, 32].
+        assert!((optical_safe_pad_x(36.0) - 20.8).abs() < 0.01);
+        assert!((optical_safe_pad_x(18.0) - 18.0).abs() < 0.01);
+
+        assert_eq!(concentric_tile_corner_radius(28.0, 18.0), CornerRadius::same(10));
+        assert_eq!(concentric_tile_corner_radius(20.0, 18.0), CornerRadius::same(8));
+        assert_eq!(concentric_tile_corner_radius(32.0, 20.0), CornerRadius::same(12));
     }
 }

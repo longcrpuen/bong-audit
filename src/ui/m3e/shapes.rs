@@ -21,11 +21,12 @@ use crate::ui::color::unorm_tint;
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::motion::{LOADING_MORPH, Spring1D, SpringSpec, eval_cubic_bezier};
 
-/// Fixed vertex count for every resampled M3E polygon (`>= 160` for smooth large morph discs).
-pub const SHAPE_POINTS: usize = 160;
+/// Fixed vertex count for every resampled M3E polygon (`>= 192` for smooth large morph discs).
+pub const SHAPE_POINTS: usize = 192;
 pub const BACKDROP_MIN_GAP_PX: f32 = 28.0;
 pub const DASH_OUTER_HALO_SCALE: f32 = 1.075;
 pub const DASH_EXACT_CONTOUR_SCALE: f32 = 1.0;
+#[allow(dead_code)]
 pub const EXPRESSIVE_PLAYBAR_CREST_H: f32 = 12.0;
 
 #[cfg(test)]
@@ -231,13 +232,19 @@ impl RoundedPolygon {
                 corner_end[i] = p;
                 continue;
             }
-            let s = self
+            let raw_s = self
                 .rounding
                 .get(i)
                 .copied()
                 .unwrap_or(CornerRounding::UNROUNDED)
                 .smoothing
                 .clamp(0.0, 1.0);
+            // Scale smoothing proportionally when edge clamping shrinks cut_total so arcs stay round.
+            let s = if req_cut[i] > 1e-5 {
+                raw_s * (cut_total / req_cut[i]).clamp(0.0, 1.0)
+            } else {
+                raw_s
+            };
             let start_pt = add(p, mul(d1[i], cut_total));
             let end_pt = add(p, mul(d2[i], cut_total));
             corner_start[i] = start_pt;
@@ -1314,35 +1321,27 @@ pub fn generate_backdrop_composition(
     };
     let mut rng = SplitMix64::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ preset_salt);
 
-    // Expressive presets place intentional overlapping pairs (`1+1=3` hue intersections) around
-    // perimeter anchors while keeping the center canvas readable.
+    // Expressive presets place 3 large edge-bleeding tonal shapes with generous negative space
+    // (at most 1 contour ring); Minimal preserves strict zero-overlap spacing.
     let anchor_specs: &[(f32, f32, f32, bool, u8)] = match preset {
         M3eBackdropPreset::Editorial => &[
-            (0.03, 0.14, 0.30, false, 0),
-            (0.15, 0.08, 0.25, true, 1),
-            (0.96, 0.16, 0.28, true, 2),
-            (0.84, 0.22, 0.22, false, 3),
-            (0.87, 0.87, 0.31, false, 3),
-            (0.97, 0.92, 0.26, true, 1),
+            (0.02, 0.14, 0.36, false, 0),
+            (0.97, 0.18, 0.34, true, 1),
+            (0.92, 0.90, 0.38, false, 2),
         ],
         M3eBackdropPreset::Tension => &[
-            (0.02, 0.12, 0.29, true, 1),
-            (0.14, 0.21, 0.24, false, 3),
-            (0.98, 0.14, 0.28, false, 0),
-            (0.87, 0.21, 0.23, true, 2),
-            (0.95, 0.88, 0.30, true, 1),
-            (0.83, 0.94, 0.24, false, 0),
+            (0.02, 0.15, 0.36, true, 1),
+            (0.98, 0.18, 0.34, false, 0),
+            (0.88, 0.92, 0.37, false, 3),
         ],
         M3eBackdropPreset::Gallery => &[
-            (0.03, 0.10, 0.29, false, 0),
-            (0.15, 0.18, 0.23, true, 3),
-            (0.97, 0.12, 0.28, true, 1),
-            (0.05, 0.88, 0.30, true, 2),
-            (0.17, 0.93, 0.24, false, 0),
+            (0.02, 0.12, 0.36, false, 0),
+            (0.97, 0.16, 0.35, true, 1),
+            (0.06, 0.92, 0.36, false, 2),
         ],
         M3eBackdropPreset::Minimal => &[
-            (0.00, 0.10, 0.30, false, 0),
-            (1.00, 0.92, 0.32, true, 1),
+            (0.00, 0.10, 0.32, false, 0),
+            (1.00, 0.92, 0.34, true, 1),
         ],
         M3eBackdropPreset::Clean => &[],
     };
@@ -1391,8 +1390,8 @@ pub fn generate_backdrop_composition(
     placed
 }
 
-/// Paints bold graphic-art grid lines, overlapping `1+1=3` tonal clusters, inner highlights,
-/// 3 stepped concentric contour echoes, and integrated organic wavy accent ribbons (strictly `unorm_tint`).
+/// Paints a clean M3E editorial poster backdrop: 2-3 large, smooth, edge-bleeding tonal shapes
+/// with generous negative space and at most 1 subtle low-segment contour ring (strictly `unorm_tint`).
 pub fn paint_m3e_backdrop(
     painter: &Painter,
     viewport_rect: Rect,
@@ -1411,142 +1410,33 @@ pub fn paint_m3e_backdrop(
         return;
     }
 
-    // Layer 1: Subtle graphic canvas blueprint grid (0.08 UNORM-safe alpha).
-    if preset != M3eBackdropPreset::Minimal {
-        let grid_step = 48.0_f32;
-        let grid_stroke = Stroke::new(1.0_f32, unorm_tint(palette.outline_variant, 0.08));
-        let mut x = viewport_rect.left() + grid_step;
-        while x < viewport_rect.right() {
-            clipped.line_segment(
-                [pos2(x, viewport_rect.top()), pos2(x, viewport_rect.bottom())],
-                grid_stroke,
-            );
-            x += grid_step;
-        }
-        let mut y = viewport_rect.top() + grid_step;
-        while y < viewport_rect.bottom() {
-            clipped.line_segment(
-                [pos2(viewport_rect.left(), y), pos2(viewport_rect.right(), y)],
-                grid_stroke,
-            );
-            y += grid_step;
-        }
-    }
-
-    // Layer 2 & 3: Bold overlapping `1+1=3` shape clusters + inner highlight + 3 stepped echo rings.
     let instances = generate_backdrop_composition(viewport_rect, preset, seed);
+    let mut contour_drawn = false;
     for inst in &instances {
         let poly = rotate_polygon(inst.kind.polygon(), inst.rotation_rad);
         let static_tris = Some(inst.kind.triangles());
         let rect = Rect::from_center_size(inst.center, Vec2::splat(inst.radius * 2.0));
         let fill = match inst.tone_slot {
-            0 => unorm_tint(palette.bg_pastel, 0.34),
-            1 => unorm_tint(palette.bg_lobe, 0.31),
-            2 => unorm_tint(palette.bg_scallop, 0.28),
-            _ => unorm_tint(palette.tertiary, 0.24),
+            0 => unorm_tint(palette.bg_pastel, 0.26),
+            1 => unorm_tint(palette.bg_lobe, 0.24),
+            2 => unorm_tint(palette.bg_scallop, 0.22),
+            _ => unorm_tint(palette.tertiary, 0.18),
         };
         paint_polygon_mesh_with_tris(&clipped, rect, &poly, static_tris, None, fill, Color32::WHITE);
 
-        if inst.dashed {
-            if preset != M3eBackdropPreset::Minimal {
-                // Inner tonal highlight layer deepens the 1+1=3 overlap zone.
-                let core_rect =
-                    Rect::from_center_size(inst.center, Vec2::splat(inst.radius * 1.18));
-                paint_polygon_mesh_with_tris(
-                    &clipped,
-                    core_rect,
-                    &poly,
-                    static_tris,
-                    None,
-                    unorm_tint(palette.primary_container, 0.16),
-                    Color32::WHITE,
-                );
-            }
-            let dash_px = (inst.radius * 0.085).clamp(6.0, 10.0);
-            if preset == M3eBackdropPreset::Minimal {
-                let pts = dashed_contour_vertices(inst.center, inst.radius, &poly, dash_mode);
-                paint_dashed_closed_loop(
-                    &clipped,
-                    &pts,
-                    dash_px,
-                    dash_px,
-                    Stroke::new(1.6_f32, unorm_tint(palette.bg_dash, 0.30)),
-                );
-            } else {
-                let ring_specs: [(f32, f32, f32, bool); 3] = [
-                    (1.06, 2.0, 0.34, true),
-                    (1.12, 1.7, 0.22, false),
-                    (1.18, 1.5, 0.14, true),
-                ];
-                for (ring_scale, stroke_w, alpha, is_dashed) in ring_specs {
-                    let ring_mode = if (ring_scale - 1.06).abs() < 0.01 {
-                        dash_mode
-                    } else {
-                        M3eBackdropDashMode::ExactContour
-                    };
-                    let ring_pts = dashed_contour_vertices(
-                        inst.center,
-                        inst.radius * ring_scale,
-                        &poly,
-                        ring_mode,
-                    );
-                    let ring_col = unorm_tint(palette.bg_dash, alpha);
-                    if is_dashed {
-                        paint_dashed_closed_loop(
-                            &clipped,
-                            &ring_pts,
-                            dash_px * 0.85,
-                            dash_px * 0.85,
-                            Stroke::new(stroke_w, ring_col),
-                        );
-                    } else {
-                        let mut closed = Vec::with_capacity(SHAPE_POINTS + 1);
-                        closed.extend_from_slice(&ring_pts);
-                        closed.push(ring_pts[0]);
-                        clipped.add(Shape::line(closed, Stroke::new(stroke_w, ring_col)));
-                    }
-                }
-            }
-        }
-    }
-
-    // Layer 4: Bold organic wavy accent ribbons weaving deliberately through cluster anchors.
-    if preset != M3eBackdropPreset::Minimal && !instances.is_empty() {
-        let phase_off = ((seed & 0xFF) as f32) * 0.17;
-        let top_anchor_y = instances
-            .first()
-            .map(|inst| inst.center.y)
-            .unwrap_or(viewport_rect.top() + 96.0);
-        let bot_anchor_y = instances
-            .last()
-            .map(|inst| inst.center.y)
-            .unwrap_or(viewport_rect.bottom() - 96.0);
-        let ribbon_w = (viewport_rect.width() * 0.48).clamp(240.0, 560.0);
-        let ribbons = [
-            (
-                pos2(viewport_rect.left() - 16.0, top_anchor_y),
-                14.0_f32,
-                3.2_f32,
-                unorm_tint(palette.primary, 0.22),
-            ),
-            (
-                pos2(viewport_rect.right() - ribbon_w + 16.0, bot_anchor_y),
-                12.0_f32,
-                2.8_f32,
-                unorm_tint(palette.tertiary, 0.19),
-            ),
-        ];
-        for (idx, (origin, amp, width, col)) in ribbons.into_iter().enumerate() {
-            let steps = 64usize;
-            let mut pts = Vec::with_capacity(steps + 1);
-            for i in 0..=steps {
-                let u = i as f32 / steps as f32;
-                let x = origin.x + u * ribbon_w;
-                let env = (u * PI).sin().max(0.0).powf(0.45);
-                let y = origin.y + (u * TAU * 2.25 + phase_off + idx as f32 * 1.3).sin() * amp * env;
-                pts.push(pos2(x, y));
-            }
-            clipped.add(Shape::line(pts, Stroke::new(width, col)));
+        // Draw at most 1 subtle low-segment contour ring across the entire backdrop.
+        if inst.dashed && !contour_drawn {
+            contour_drawn = true;
+            let dash_px = (inst.radius * 0.085).clamp(8.0, 14.0);
+            let pts = dashed_contour_vertices(inst.center, inst.radius, &poly, dash_mode);
+            let low_seg: Vec<Pos2> = pts.iter().step_by(3).copied().collect();
+            paint_dashed_closed_loop(
+                &clipped,
+                &low_seg,
+                dash_px,
+                dash_px,
+                Stroke::new(1.4_f32, unorm_tint(palette.bg_dash, 0.24)),
+            );
         }
     }
 }
@@ -1612,6 +1502,68 @@ pub fn paint_rounded_artwork(
     }
 }
 
+/// Box-space `r_frac = 0.22` rounded-rect polygon matching `paint_rounded_artwork` pixel-for-pixel
+/// at rest (`t = 0.0`) so hover morph transitions start with zero scale/corner snap.
+pub(crate) fn hover_rest_rounded_rect_polygon() -> &'static ShapePolygon {
+    static REST_POLY: OnceLock<ShapePolygon> = OnceLock::new();
+    REST_POLY.get_or_init(|| {
+        let r = 0.44_f32; // 0.22 * 2.0 in [-1.0, 1.0] box coordinates
+        let inner = 1.0 - r;
+        let mut raw = Vec::with_capacity(512);
+        let push_line = |pts: &mut Vec<[f32; 2]>, a: [f32; 2], b: [f32; 2], steps: usize| {
+            for i in 0..steps {
+                let u = i as f32 / steps as f32;
+                pts.push([a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u]);
+            }
+        };
+        let push_arc = |pts: &mut Vec<[f32; 2]>, c: [f32; 2], a0: f32, a1: f32, steps: usize| {
+            for i in 0..steps {
+                let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
+                pts.push([c[0] + r * a.cos(), c[1] + r * a.sin()]);
+            }
+        };
+        push_line(&mut raw, [0.0, -1.0], [inner, -1.0], 32);
+        push_arc(&mut raw, [inner, -inner], -FRAC_PI_2, 0.0, 48);
+        push_line(&mut raw, [1.0, -inner], [1.0, inner], 64);
+        push_arc(&mut raw, [inner, inner], 0.0, FRAC_PI_2, 48);
+        push_line(&mut raw, [inner, 1.0], [-inner, 1.0], 64);
+        push_arc(&mut raw, [-inner, inner], FRAC_PI_2, PI, 48);
+        push_line(&mut raw, [-1.0, inner], [-1.0, -inner], 64);
+        push_arc(&mut raw, [-inner, -inner], PI, PI + FRAC_PI_2, 48);
+        push_line(&mut raw, [-inner, -1.0], [0.0, -1.0], 32);
+
+        let n = raw.len();
+        let mut cum = Vec::with_capacity(n + 1);
+        cum.push(0.0_f32);
+        let mut total = 0.0_f32;
+        for i in 0..n {
+            let a = raw[i];
+            let b = raw[(i + 1) % n];
+            total += (b[0] - a[0]).hypot(b[1] - a[1]);
+            cum.push(total);
+        }
+        let mut points = [[0.0_f32; 2]; SHAPE_POINTS];
+        let mut seg = 0usize;
+        for (k, dst) in points.iter_mut().enumerate() {
+            let target_s = (k as f32 / SHAPE_POINTS as f32) * total;
+            while seg + 1 < n && cum[seg + 1] < target_s {
+                seg += 1;
+            }
+            let s0 = cum[seg];
+            let s1 = cum[seg + 1];
+            let frac = if (s1 - s0) > 1e-7 {
+                ((target_s - s0) / (s1 - s0)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let a = raw[seg];
+            let b = raw[(seg + 1) % n];
+            *dst = [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac];
+        }
+        ShapePolygon { points }
+    })
+}
+
 /// Paints a square cover tile that rests in `Squircle` and spring-morphs into `target_shape`
 /// on hover with subtle scale-up and a centered `tertiary` circular play badge pop-in.
 #[allow(clippy::too_many_arguments)]
@@ -1633,7 +1585,7 @@ pub fn paint_hover_morph_tile(
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
 
     if rest_shape == M3eShapeKind::Squircle
-        && (t_clamped <= 0.01
+        && (t_clamped <= 0.002
             || target_shape == M3eShapeKind::Circle
             || target_shape == M3eShapeKind::Squircle)
     {
@@ -1654,7 +1606,12 @@ pub fn paint_hover_morph_tile(
             Color32::WHITE,
         );
     } else {
-        let poly = morph_shapes(rest_shape.polygon(), target_shape.polygon(), t);
+        let rest_poly = if rest_shape == M3eShapeKind::Squircle {
+            hover_rest_rounded_rect_polygon()
+        } else {
+            rest_shape.polygon()
+        };
+        let poly = morph_shapes(rest_poly, target_shape.polygon(), t);
         paint_morphed_artwork(
             painter,
             draw_rect,
@@ -2132,6 +2089,7 @@ fn sculpted_playbar_bot_y(bounds: Rect, x: f32, r_end: f32) -> f32 {
     }
 }
 
+#[allow(dead_code)]
 #[inline]
 pub fn is_inside_sculpted_playbar(bounds: Rect, crest_rise: f32, p: Pos2) -> bool {
     if p.x < bounds.left() || p.x > bounds.right() || p.y < bounds.top() || p.y > bounds.bottom() {
@@ -2153,6 +2111,7 @@ pub fn is_inside_sculpted_playbar(bounds: Rect, crest_rise: f32, p: Pos2) -> boo
 
 /// Builds a smooth `>= 160`-point clockwise organic sculpted contour for `ExpressiveDock`
 /// with a raised curved transport crest (`+crest_rise`), plump pill ends, and subtle base wave.
+#[allow(dead_code)]
 pub fn build_sculpted_playbar_contour(bounds: Rect, crest_rise: f32) -> Vec<Pos2> {
     let r_end = sculpted_playbar_r_end(bounds, crest_rise);
     let left_cx = bounds.left() + r_end;
@@ -2188,6 +2147,7 @@ pub fn build_sculpted_playbar_contour(bounds: Rect, crest_rise: f32) -> Vec<Pos2
     pts
 }
 
+#[allow(dead_code)]
 fn paint_feathered_contour_fill(
     painter: &Painter,
     pts: &[Pos2],
@@ -2254,6 +2214,7 @@ fn paint_feathered_contour_fill(
 
 /// Paints the custom organic sculpted `ExpressiveDock` playbar surface with a soft sculpted
 /// elevation shadow, `1.25 px` AA feathered fill, and crisp contour outline (ZERO `painter.rect`).
+#[allow(dead_code)]
 pub fn paint_sculpted_playbar_surface(
     painter: &Painter,
     bounds: Rect,
@@ -2297,6 +2258,7 @@ pub fn paint_sculpted_playbar_surface(
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct SculptedClipCacheKey {
     kind: M3eShapeKind,
@@ -2311,12 +2273,14 @@ struct SculptedClipCacheKey {
 }
 
 thread_local! {
+    #[allow(dead_code)]
     static SCULPTED_PLAYBAR_LRU: RefCell<BoundedMeshLru<SculptedClipCacheKey, 32>> =
         RefCell::new(BoundedMeshLru::new());
 }
 
 /// Paints a rotated, filled M3E `MaterialShape` clipped strictly inside the sculpted `ExpressiveDock`
 /// silhouette via a bounded 32-entry `thread_local!` LRU cache (zero per-frame bisection/ear-clip).
+#[allow(dead_code)]
 pub fn paint_sculpted_playbar_clipped_shape(
     painter: &Painter,
     shape_rect: Rect,
@@ -2661,76 +2625,27 @@ fn build_shape_polygon(kind: M3eShapeKind) -> ShapePolygon {
             )
             .sample_dense(20),
         ),
-        M3eShapeKind::Cookie4 => resample_uniform(
-            &RoundedPolygon::star(
-                4,
-                1.0,
-                0.74,
-                CornerRounding::new(0.28, 0.60),
-                CornerRounding::new(0.22, 0.55),
-            )
-            .sample_dense(20),
-        ),
-        M3eShapeKind::Cookie7 => resample_uniform(
-            &RoundedPolygon::star(
-                7,
-                1.0,
-                0.80,
-                CornerRounding::new(0.20, 0.55),
-                CornerRounding::new(0.16, 0.50),
-            )
-            .sample_dense(18),
-        ),
-        M3eShapeKind::Cookie9 => resample_uniform(
-            &RoundedPolygon::star(
-                9,
-                1.0,
-                0.82,
-                CornerRounding::new(0.17, 0.55),
-                CornerRounding::new(0.14, 0.50),
-            )
-            .sample_dense(18),
-        ),
-        M3eShapeKind::Cookie12 => resample_uniform(
-            &RoundedPolygon::star(
-                12,
-                1.0,
-                0.85,
-                CornerRounding::new(0.13, 0.55),
-                CornerRounding::new(0.11, 0.50),
-            )
-            .sample_dense(16),
-        ),
-        M3eShapeKind::Clover4 => resample_uniform(
-            &RoundedPolygon::star(
-                4,
-                1.0,
-                0.52,
-                CornerRounding::new(0.34, 0.45),
-                CornerRounding::new(0.12, 0.40),
-            )
-            .sample_dense(20),
-        ),
-        M3eShapeKind::Clover8 => resample_uniform(
-            &RoundedPolygon::star(
-                8,
-                1.0,
-                0.68,
-                CornerRounding::new(0.26, 0.60),
-                CornerRounding::new(0.16, 0.52),
-            )
-            .sample_dense(20),
-        ),
-        M3eShapeKind::SoftBurst => resample_uniform(
-            &RoundedPolygon::star(
-                10,
-                1.0,
-                0.74,
-                CornerRounding::new(0.18, 0.58),
-                CornerRounding::new(0.14, 0.52),
-            )
-            .sample_dense(20),
-        ),
+        M3eShapeKind::Cookie4 => resample_uniform(&sample_polar(|phi| {
+            0.86 + 0.12 * (4.0 * phi).cos() + 0.02 * (8.0 * phi).cos()
+        })),
+        M3eShapeKind::Cookie7 => resample_uniform(&sample_polar(|phi| {
+            0.895 + 0.093 * (7.0 * phi).cos() + 0.012 * (14.0 * phi).cos()
+        })),
+        M3eShapeKind::Cookie9 => resample_uniform(&sample_polar(|phi| {
+            0.905 + 0.085 * (9.0 * phi).cos() + 0.010 * (18.0 * phi).cos()
+        })),
+        M3eShapeKind::Cookie12 => resample_uniform(&sample_polar(|phi| {
+            0.922 + 0.070 * (12.0 * phi).cos() + 0.008 * (24.0 * phi).cos()
+        })),
+        M3eShapeKind::Clover4 => resample_uniform(&sample_polar(|phi| {
+            0.76 + 0.20 * (4.0 * phi).cos() + 0.04 * (8.0 * phi).cos()
+        })),
+        M3eShapeKind::Clover8 => resample_uniform(&sample_polar(|phi| {
+            0.835 + 0.14 * (8.0 * phi).cos() + 0.025 * (16.0 * phi).cos()
+        })),
+        M3eShapeKind::SoftBurst => {
+            resample_uniform(&sample_polar(|phi| 0.87 + 0.13 * (10.0 * phi).cos()))
+        }
         M3eShapeKind::Sunny => resample_uniform(
             &RoundedPolygon::star(
                 8,
@@ -2769,16 +2684,9 @@ fn build_shape_polygon(kind: M3eShapeKind) -> ShapePolygon {
             )
             .sample_dense(24),
         ),
-        M3eShapeKind::Flower => resample_uniform(
-            &RoundedPolygon::star(
-                6,
-                1.0,
-                0.64,
-                CornerRounding::new(0.34, 0.62),
-                CornerRounding::new(0.16, 0.48),
-            )
-            .sample_dense(22),
-        ),
+        M3eShapeKind::Flower => resample_uniform(&sample_polar(|phi| {
+            0.815 + 0.155 * (6.0 * phi).cos() + 0.03 * (12.0 * phi).cos()
+        })),
         M3eShapeKind::ClamShell => resample_uniform(&sample_polar(|phi| {
             0.80 - 0.14 * (2.0 * phi).cos() + 0.06 * (4.0 * phi).cos() + 0.03 * (6.0 * phi).cos()
         })),
@@ -2808,16 +2716,9 @@ fn build_shape_polygon(kind: M3eShapeKind) -> ShapePolygon {
             )
             .sample_dense(20),
         ),
-        M3eShapeKind::Puffy => resample_uniform(
-            &RoundedPolygon::star(
-                4,
-                1.0,
-                0.72,
-                CornerRounding::new(0.38, 0.72),
-                CornerRounding::new(0.26, 0.68),
-            )
-            .sample_dense(24),
-        ),
+        M3eShapeKind::Puffy => resample_uniform(&sample_polar(|phi| {
+            0.87 + 0.11 * (4.0 * phi).cos() + 0.02 * (8.0 * phi).cos()
+        })),
         M3eShapeKind::VerySunny => resample_uniform(
             &RoundedPolygon::star(
                 12,
@@ -2826,7 +2727,7 @@ fn build_shape_polygon(kind: M3eShapeKind) -> ShapePolygon {
                 CornerRounding::new(0.10, 0.35),
                 CornerRounding::new(0.09, 0.35),
             )
-            .sample_dense(16),
+            .sample_dense(24),
         ),
         M3eShapeKind::Square => resample_uniform(
             &RoundedPolygon::regular(
@@ -2916,53 +2817,10 @@ fn build_shape_polygon(kind: M3eShapeKind) -> ShapePolygon {
             &RoundedPolygon::regular(3, 1.0, CornerRounding::new(0.24, 0.45), -FRAC_PI_2)
                 .sample_dense(24),
         ),
-        M3eShapeKind::Cookie6Sided => resample_uniform(
-            &RoundedPolygon::star(
-                6,
-                1.0,
-                0.80,
-                CornerRounding::new(0.26, 0.65),
-                CornerRounding::new(0.22, 0.60),
-            )
-            .sample_dense(22),
-        ),
-        M3eShapeKind::Ghostish => resample_uniform(
-            &RoundedPolygon::from_vertices(
-                &[
-                    [-0.86, 0.0],
-                    [-0.82, -0.55],
-                    [-0.45, -0.92],
-                    [0.0, -1.0],
-                    [0.45, -0.92],
-                    [0.82, -0.55],
-                    [0.86, 0.0],
-                    [0.86, 0.84],
-                    [0.54, 0.62],
-                    [0.22, 0.88],
-                    [0.0, 0.62],
-                    [-0.22, 0.88],
-                    [-0.54, 0.62],
-                    [-0.86, 0.84],
-                ],
-                &[
-                    CornerRounding::new(0.28, 0.45),
-                    CornerRounding::new(0.32, 0.50),
-                    CornerRounding::new(0.34, 0.55),
-                    CornerRounding::new(0.34, 0.55),
-                    CornerRounding::new(0.34, 0.55),
-                    CornerRounding::new(0.32, 0.50),
-                    CornerRounding::new(0.28, 0.45),
-                    CornerRounding::new(0.15, 0.45),
-                    CornerRounding::new(0.15, 0.45),
-                    CornerRounding::new(0.15, 0.45),
-                    CornerRounding::new(0.15, 0.45),
-                    CornerRounding::new(0.15, 0.45),
-                    CornerRounding::new(0.15, 0.45),
-                    CornerRounding::new(0.15, 0.45),
-                ],
-            )
-            .sample_dense(16),
-        ),
+        M3eShapeKind::Cookie6Sided => resample_uniform(&sample_polar(|phi| {
+            0.885 + 0.10 * (6.0 * phi).cos() + 0.015 * (12.0 * phi).cos()
+        })),
+        M3eShapeKind::Ghostish => resample_uniform(&build_smooth_ghostish()),
         M3eShapeKind::Burst => resample_uniform(
             &RoundedPolygon::star(
                 14,
@@ -2971,26 +2829,14 @@ fn build_shape_polygon(kind: M3eShapeKind) -> ShapePolygon {
                 CornerRounding::new(0.08, 0.30),
                 CornerRounding::new(0.08, 0.30),
             )
-            .sample_dense(14),
+            .sample_dense(20),
         ),
         M3eShapeKind::Boom => resample_uniform(&build_irregular_boom(false)),
         M3eShapeKind::SoftBoom => resample_uniform(&build_irregular_boom(true)),
-        M3eShapeKind::PuffyDiamond => resample_uniform(
-            &RoundedPolygon::from_vertices(
-                &[
-                    [0.0, -1.0],
-                    [0.62, -0.58],
-                    [1.0, 0.0],
-                    [0.62, 0.58],
-                    [0.0, 1.0],
-                    [-0.62, 0.58],
-                    [-1.0, 0.0],
-                    [-0.62, -0.58],
-                ],
-                &[CornerRounding::new(0.34, 0.70); 8],
-            )
-            .sample_dense(24),
-        ),
+        M3eShapeKind::PuffyDiamond => {
+            let raw = sample_polar(|phi| 0.86 + 0.14 * (4.0 * phi).cos());
+            resample_uniform(&scale_xy(&raw, 0.88, 1.0))
+        }
         M3eShapeKind::PixelCircle => resample_uniform(&build_pixel_circle()),
         M3eShapeKind::PixelTriangle => resample_uniform(&build_pixel_triangle()),
         M3eShapeKind::Bun => resample_uniform(
@@ -3089,7 +2935,48 @@ fn build_irregular_boom(soft: bool) -> Vec<[f32; 2]> {
         vertices.push([inner_rad * a_in.cos(), inner_rad * a_in.sin()]);
         rounding.push(in_r);
     }
-    RoundedPolygon::from_vertices(&vertices, &rounding).sample_dense(16)
+    RoundedPolygon::from_vertices(&vertices, &rounding).sample_dense(24)
+}
+
+fn build_smooth_ghostish() -> Vec<[f32; 2]> {
+    let mut pts = Vec::with_capacity(1024);
+    // Smooth elliptical top dome (theta: PI -> 0, clockwise over 12 o'clock).
+    let dome_steps = 512usize;
+    for i in 0..=dome_steps {
+        let theta = PI * (1.0 - i as f32 / dome_steps as f32);
+        pts.push([0.84 * theta.cos(), -0.06 - 0.94 * theta.sin()]);
+    }
+    // Right flank down to corner fillet start.
+    let flank_steps = 64usize;
+    for i in 1..=flank_steps {
+        let u = i as f32 / flank_steps as f32;
+        pts.push([0.84, -0.06 + 0.68 * u]);
+    }
+    // Bottom-right quarter-circle fillet (0 -> PI/2).
+    let corner_steps = 48usize;
+    for i in 1..=corner_steps {
+        let a = FRAC_PI_2 * (i as f32 / corner_steps as f32);
+        pts.push([0.68 + 0.16 * a.cos(), 0.62 + 0.16 * a.sin()]);
+    }
+    // Smooth 3-lobe scalloped bottom with zero slope at both ends for C^1 join.
+    let wave_steps = 256usize;
+    for i in 1..wave_steps {
+        let u = i as f32 / wave_steps as f32;
+        let x = 0.68 - 1.36 * u;
+        let y = 0.78 - 0.11 * (1.0 - (4.0 * PI * u).cos());
+        pts.push([x, y]);
+    }
+    // Bottom-left quarter-circle fillet (PI/2 -> PI).
+    for i in 0..=corner_steps {
+        let a = FRAC_PI_2 + FRAC_PI_2 * (i as f32 / corner_steps as f32);
+        pts.push([-0.68 + 0.16 * a.cos(), 0.62 + 0.16 * a.sin()]);
+    }
+    // Left flank back up to top dome (-0.84, -0.06).
+    for i in 1..flank_steps {
+        let u = i as f32 / flank_steps as f32;
+        pts.push([-0.84, 0.62 - 0.68 * u]);
+    }
+    pts
 }
 
 fn build_pixel_circle() -> Vec<[f32; 2]> {
@@ -3248,9 +3135,9 @@ mod tests {
     use crate::ui::m3e::color::{DEFAULT_M3E_SEED, M3eColorScheme, M3eContrast, generate_palette};
 
     #[test]
-    fn all_37_shapes_have_160_finite_points_unit_radius_cw_winding_and_top_phase() {
-        const { assert!(SHAPE_POINTS >= 160) };
-        const { assert!(SHAPE_POINTS == 160) };
+    fn all_37_shapes_have_192_finite_points_unit_radius_cw_winding_and_top_phase() {
+        const { assert!(SHAPE_POINTS >= 192) };
+        const { assert!(SHAPE_POINTS == 192) };
         const { assert!(M3eShapeKind::ALL.len() == 37) };
 
         for &kind in M3eShapeKind::ALL {
@@ -3559,20 +3446,13 @@ mod tests {
                         "Non-Clean preset {preset:?} seed={seed} must emit shapes"
                     );
                     if preset != M3eBackdropPreset::Minimal {
-                        assert!(
-                            placed.len() >= 4,
-                            "Expressive preset {preset:?} must emit overlapping 1+1=3 clusters"
+                        assert_eq!(
+                            placed.len(),
+                            3,
+                            "Expressive preset {preset:?} must emit 3 large edge-bleeding shapes"
                         );
-                        let has_overlap = (0..placed.len()).any(|i| {
-                            ((i + 1)..placed.len()).any(|j| {
-                                placed[i].center.distance(placed[j].center)
-                                    < placed[i].radius + placed[j].radius
-                            })
-                        });
-                        assert!(
-                            has_overlap,
-                            "Expressive preset {preset:?} seed={seed} should include 1+1=3 overlapping pairs"
-                        );
+                    } else {
+                        assert_eq!(placed.len(), 2, "Minimal preset must emit 2 spaced shapes");
                     }
                     let min_dim = vp.width().min(vp.height());
                     for i in 0..placed.len() {
@@ -3790,6 +3670,67 @@ mod tests {
                 .any(|c| matches!(&c.shape, Shape::Mesh(m) if m.texture_id == tex_expr)),
             "active morph into expressive shape must still emit Shape::Mesh"
         );
+    }
+
+    #[test]
+    fn hover_morph_rest_continuity_matches_between_t0_and_t001() {
+        let ctx = egui::Context::default();
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let rect = Rect::from_min_size(pos2(24.0, 24.0), Vec2::splat(128.0));
+        let out_rest = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint_hover_morph_tile(
+                    ui.painter(),
+                    rect,
+                    M3eShapeKind::Squircle,
+                    M3eShapeKind::Cookie9,
+                    0.0,
+                    None,
+                    palette.secondary_container,
+                    &palette,
+                );
+            });
+        });
+        let out_start = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint_hover_morph_tile(
+                    ui.painter(),
+                    rect,
+                    M3eShapeKind::Squircle,
+                    M3eShapeKind::Cookie9,
+                    0.01,
+                    None,
+                    palette.secondary_container,
+                    &palette,
+                );
+            });
+        });
+        let r0 = out_rest
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                Shape::Rect(rs) if rs.fill == palette.secondary_container => Some(rs.rect),
+                _ => None,
+            })
+            .expect("t=0.0 RectShape");
+        let r1 = out_start
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                Shape::Mesh(m) => Some(m.calc_bounds()),
+                _ => None,
+            })
+            .expect("t=0.01 morphed Mesh");
+        // Mesh includes 1.25px feather ring; inner contour must match rest RectShape within <2.5px.
+        assert!((r0.left() - r1.left()).abs() < 2.5);
+        assert!((r0.right() - r1.right()).abs() < 2.5);
+        assert!((r0.top() - r1.top()).abs() < 2.5);
+        assert!((r0.bottom() - r1.bottom()).abs() < 2.5);
     }
 
     #[test]

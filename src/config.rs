@@ -179,8 +179,8 @@ pub const M3E_GRID_MAX_H: u8 = 12;
 pub const DEFAULT_M3E_ALBUM_SHAPE: &str = "cookie_9";
 pub const DEFAULT_M3E_BENTO_PRESET: &str = "center_stage";
 pub const M3E_CARD_RADIUS_DEFAULT: f32 = 28.0;
-pub const M3E_CARD_RADIUS_MIN: f32 = 18.0;
-pub const M3E_CARD_RADIUS_MAX: f32 = 36.0;
+pub const M3E_CARD_RADIUS_MIN: f32 = 20.0;
+pub const M3E_CARD_RADIUS_MAX: f32 = 32.0;
 
 /// Material 3 Expressive dynamic color schemes (9 variants).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -885,6 +885,28 @@ mod tests {
     }
 
     #[test]
+    fn m3e_card_radius_tokens_migrate_legacy_18_and_36() {
+        let mut cfg = M3eConfig {
+            card_radius_px: 36.0,
+            ..M3eConfig::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.card_radius_px, 32.0);
+
+        cfg.card_radius_px = 18.0;
+        cfg.sanitize();
+        assert_eq!(cfg.card_radius_px, 20.0);
+
+        cfg.card_radius_px = 28.0;
+        cfg.sanitize();
+        assert_eq!(cfg.card_radius_px, 28.0);
+
+        cfg.card_radius_px = f32::NAN;
+        cfg.sanitize();
+        assert_eq!(cfg.card_radius_px, 28.0);
+    }
+
+    #[test]
     fn m3e_config_serde_roundtrip_preserves_all_fields() {
         let cfg = M3eConfig {
             color_scheme: M3eColorScheme::FruitSalad,
@@ -907,7 +929,7 @@ mod tests {
                 h: 4,
                 visible: false,
             }],
-            card_radius_px: 36.0,
+            card_radius_px: 32.0,
             show_recent_widget: false,
             show_queue_widget: true,
             swap_columns: true,
