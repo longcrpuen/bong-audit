@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use bong::config::{
-    AppLanguage, M3E_CARD_RADIUS_MAX, M3E_CARD_RADIUS_MIN, M3eBlockDecorLevel, M3eColorPreset,
+    AppLanguage, M3E_CARD_RADIUS_MAX, M3E_CARD_RADIUS_MIN, M3eColorPreset,
     M3ePlayerBarStyle, UiFamily,
 };
 use bong::models::{
@@ -72,12 +72,45 @@ use crate::ui::window_frame::{handle_drag_response, handle_edge_resize_hit_targe
 pub const TOP_BAR_H: f32 = crate::ui::classic::chrome::TOP_BAR_HEIGHT;
 pub const SHARED_PLAYER_BAR_H: f32 = super::focus::FOCUS_BOTTOM_BAR_H;
 pub const MINI_DOCK_H: f32 = SHARED_PLAYER_BAR_H;
+pub const FLOATING_PLAYBAR_BOTTOM_INSET: f32 = 14.0;
+pub const EXPRESSIVE_PLAYBAR_H: f32 = 90.0;
+pub const FLOATING_PILL_PLAYBAR_H: f32 = 80.0;
+
+#[inline]
+pub(super) fn is_floating_player_bar(style: M3ePlayerBarStyle) -> bool {
+    !matches!(style, M3ePlayerBarStyle::CleanDocked)
+}
 
 pub(super) fn player_bar_panel_height(style: M3ePlayerBarStyle) -> f32 {
     match style {
-        M3ePlayerBarStyle::ExpressiveDock | M3ePlayerBarStyle::CleanDocked => SHARED_PLAYER_BAR_H,
-        M3ePlayerBarStyle::FloatingPill => 98.0,
+        M3ePlayerBarStyle::ExpressiveDock => EXPRESSIVE_PLAYBAR_H + FLOATING_PLAYBAR_BOTTOM_INSET + 4.0,
+        M3ePlayerBarStyle::FloatingPill => FLOATING_PILL_PLAYBAR_H + FLOATING_PLAYBAR_BOTTOM_INSET + 4.0,
+        M3ePlayerBarStyle::CleanDocked => SHARED_PLAYER_BAR_H,
     }
+}
+
+pub(super) fn floating_player_bar_scroll_clearance(style: M3ePlayerBarStyle) -> f32 {
+    match style {
+        M3ePlayerBarStyle::ExpressiveDock => 118.0,
+        M3ePlayerBarStyle::FloatingPill => 114.0,
+        M3ePlayerBarStyle::CleanDocked => 0.0,
+    }
+}
+
+pub(super) fn compute_floating_playbar_rect(avail_rect: Rect, style: M3ePlayerBarStyle) -> Rect {
+    let (max_w, bar_h) = match style {
+        M3ePlayerBarStyle::ExpressiveDock => (1140.0_f32, EXPRESSIVE_PLAYBAR_H),
+        M3ePlayerBarStyle::FloatingPill => (1060.0_f32, FLOATING_PILL_PLAYBAR_H),
+        M3ePlayerBarStyle::CleanDocked => return avail_rect,
+    };
+    let max_avail_w = (avail_rect.width() - 36.0)
+        .max(320.0)
+        .min(avail_rect.width().max(320.0));
+    let bar_w = max_avail_w.min(max_w);
+    let bottom = (avail_rect.bottom() - FLOATING_PLAYBAR_BOTTOM_INSET)
+        .max(avail_rect.top() + bar_h + 4.0);
+    let left = avail_rect.center().x - bar_w * 0.5;
+    Rect::from_min_size(pos2(left, bottom - bar_h), vec2(bar_w, bar_h))
 }
 pub const SHELF_CARD_W: f32 = 160.0;
 pub const SHELF_CARD_GAP: f32 = 16.0;
@@ -320,6 +353,8 @@ pub struct M3eShellState {
     last_settings_drawer_rect: Option<Rect>,
     last_queue_drawer_rect: Option<Rect>,
     last_mini_dock_rect: Option<Rect>,
+    #[cfg(test)]
+    last_central_panel_rect: Option<Rect>,
     discarded_vibe_pass: Option<u64>,
     global_search_debounce: Option<(Instant, String)>,
     arrive_armed: bool,
@@ -377,6 +412,8 @@ impl Default for M3eShellState {
             last_settings_drawer_rect: None,
             last_queue_drawer_rect: None,
             last_mini_dock_rect: None,
+            #[cfg(test)]
+            last_central_panel_rect: None,
             discarded_vibe_pass: None,
             global_search_debounce: None,
             arrive_armed: false,
@@ -857,9 +894,11 @@ impl M3eShellState {
             }
         }
 
-        // 5) Shared Persistent Docked Bottom Player Bar (`SHARED_PLAYER_BAR_H = 84.0`).
-        // When underlying tab is Vibe (`show_bento_post_nav`), the bar belongs strictly to the
-        // Focus sheet and slides off-screen as 1 unified surface with `y_offset`.
+        // 5) Shared Persistent Bottom Player Bar:
+        // - `CleanDocked` lives in `egui::TopBottomPanel::bottom` (`84 px` flush slab).
+        // - `ExpressiveDock` and `FloatingPill` render AFTER `CentralPanel` in a true floating
+        //   `egui::Area` (`Order::Middle`, `14 px` bottom inset) so scrollable content peeks behind/around them.
+        // - When underlying tab is Vibe (`show_bento_post_nav`), the bar belongs strictly to Focus.
         let mut shared_bar_repaint = false;
         let mut back_to_vibe_clicked = false;
         let show_bento_post_nav = self.destination == M3eDestination::Bento
@@ -868,17 +907,25 @@ impl M3eShellState {
             && !out.view_actions.close_playlist_page
             && !out.view_actions.close_artist_page;
         let bar_style = classic.appearance.m3e.player_bar_style;
+        let floating_bar = is_floating_player_bar(bar_style);
         let bar_panel_h = player_bar_panel_height(bar_style);
         let show_persistent_dock = !show_bento_post_nav;
         let vibe_attached_bar = show_bento_post_nav && focus_visible;
-        if show_persistent_dock {
+        let scroll_bottom_clearance = if show_persistent_dock {
+            floating_player_bar_scroll_clearance(bar_style)
+        } else {
+            0.0
+        };
+        if show_persistent_dock && !floating_bar {
             let dock_resp = egui::TopBottomPanel::bottom("m3e_shared_player_bar")
                 .exact_height(bar_panel_h)
                 .show_separator_line(false)
                 .frame(Frame::NONE)
                 .show(ctx, |ui| {
+                    let bar_rect = ui.max_rect();
                     let (bar_rep, go_vibe) = self.render_shared_player_bar(
                         ui,
+                        bar_rect,
                         &palette,
                         lang,
                         classic,
@@ -892,7 +939,7 @@ impl M3eShellState {
                     back_to_vibe_clicked |= go_vibe;
                 });
             self.last_mini_dock_rect = Some(dock_resp.response.rect);
-        } else if !vibe_attached_bar {
+        } else if !vibe_attached_bar && !show_persistent_dock {
             self.last_mini_dock_rect = None;
         }
 
@@ -974,6 +1021,10 @@ impl M3eShellState {
             egui::CentralPanel::default()
                 .frame(Frame::NONE)
                 .show(ctx, |ui| {
+                #[cfg(test)]
+                {
+                    self.last_central_panel_rect = Some(ui.max_rect());
+                }
                 if show_bento_now {
                     let bento_out = render_bento_canvas(
                         ui,
@@ -1061,6 +1112,7 @@ impl M3eShellState {
                                 &mut input,
                                 card_r,
                                 bar_panel_h,
+                                scroll_bottom_clearance,
                                 dt,
                                 reset_scroll,
                                 &mut full_settings_out,
@@ -1083,6 +1135,73 @@ impl M3eShellState {
                 Some(prev) => prev.min(wait),
                 None => wait,
             });
+        }
+
+        // True Floating Playbar (`ExpressiveDock` / `FloatingPill`) rendered in `Order::Middle`
+        // strictly above `CentralPanel` and below Focus/Menus/Account Popover/Settings/Toast.
+        if show_persistent_dock && floating_bar {
+            let avail_right = self
+                .last_queue_drawer_rect
+                .map_or(screen_rect.right(), |qr| qr.left());
+            let float_avail = Rect::from_min_max(
+                screen_rect.min,
+                pos2(avail_right.max(screen_rect.left() + 320.0), screen_rect.bottom()),
+            );
+            let float_rect = compute_floating_playbar_rect(float_avail, bar_style);
+            let bar_layer = LayerId::new(
+                egui::Order::Middle,
+                Id::new("m3e_shared_player_bar_floating"),
+            );
+            let mut bar_ui = egui::Ui::new(
+                ctx.clone(),
+                bar_layer.id,
+                UiBuilder::new().layer_id(bar_layer).max_rect(float_rect),
+            );
+            bar_ui.set_clip_rect(float_rect.intersect(screen_rect));
+            let (bar_rep, go_vibe) = self.render_shared_player_bar(
+                &mut bar_ui,
+                float_rect,
+                &palette,
+                lang,
+                classic,
+                dt,
+                in_focus,
+                &mut input,
+                &mut out.player_actions,
+                &mut out.view_actions,
+            );
+            shared_bar_repaint |= bar_rep;
+            back_to_vibe_clicked |= go_vibe;
+            self.last_mini_dock_rect = Some(float_rect);
+
+            if in_focus && out.view_actions.open_artist_by_name.is_some() {
+                self.focus_view_open = false;
+                if input.window_fullscreen {
+                    out.win_actions.toggle_fullscreen = true;
+                }
+                dock_or_nav_toggled = true;
+            }
+            if back_to_vibe_clicked {
+                self.focus_view_open = false;
+                if input.window_fullscreen {
+                    out.win_actions.toggle_fullscreen = true;
+                }
+                self.navigate_to(M3eDestination::Bento, classic, &input, &mut out);
+                dock_or_nav_toggled = true;
+            }
+            if std::mem::take(&mut out.player_actions.toggle_queue_drawer) {
+                self.toggle_queue_in_context(input.window_fullscreen);
+                dock_or_nav_toggled = true;
+            }
+            if std::mem::take(&mut out.player_actions.toggle_now_playing) {
+                if input.window_fullscreen {
+                    out.win_actions.toggle_fullscreen = true;
+                    self.focus_view_open = false;
+                } else {
+                    self.toggle_focus();
+                }
+                dock_or_nav_toggled = true;
+            }
         }
 
         let mut focus_sheet_repaint = false;
@@ -1135,13 +1254,15 @@ impl M3eShellState {
                 }
             }
             if vibe_attached_bar {
-                let attached_rect = Rect::from_min_size(
-                    pos2(
-                        screen_rect.left(),
-                        screen_rect.bottom() - bar_panel_h + vibe_y_offset,
-                    ),
-                    vec2(screen_rect.width().max(320.0), bar_panel_h),
-                );
+                let base_rect = if floating_bar {
+                    compute_floating_playbar_rect(screen_rect, bar_style)
+                } else {
+                    Rect::from_min_size(
+                        pos2(screen_rect.left(), screen_rect.bottom() - SHARED_PLAYER_BAR_H),
+                        vec2(screen_rect.width().max(320.0), SHARED_PLAYER_BAR_H),
+                    )
+                };
+                let attached_rect = base_rect.translate(vec2(0.0, vibe_y_offset));
                 let visible_bar = attached_rect.intersect(screen_rect);
                 if visible_bar.is_positive() {
                     let bar_layer = LayerId::new(
@@ -1156,6 +1277,7 @@ impl M3eShellState {
                     bar_ui.set_clip_rect(visible_bar);
                     let (bar_rep, _) = self.render_shared_player_bar(
                         &mut bar_ui,
+                        attached_rect,
                         &palette,
                         lang,
                         classic,
@@ -2488,6 +2610,7 @@ impl M3eShellState {
     fn render_shared_player_bar(
         &mut self,
         ui: &mut egui::Ui,
+        bar_rect: Rect,
         palette: &M3ePalette,
         lang: AppLanguage,
         classic: &ClassicShell,
@@ -2561,91 +2684,151 @@ impl M3eShellState {
         needs_repaint |= self.shared_player_bar.thumb_hover_spring.step(dt);
 
         let bar_style = classic.appearance.m3e.player_bar_style;
-        let panel_h = player_bar_panel_height(bar_style);
-        let total_w = ui.available_width().max(320.0);
-        let (panel_rect, _) = ui.allocate_exact_size(vec2(total_w, panel_h), Sense::hover());
+        let _ = ui.allocate_rect(bar_rect, Sense::hover());
 
-        let (bar_rect, bar_corner_r, bar_stroke, bar_shadow) = match bar_style {
-            M3ePlayerBarStyle::ExpressiveDock => (
-                panel_rect,
-                CornerRadius {
-                    nw: 22,
-                    ne: 22,
-                    sw: 0,
-                    se: 0,
-                },
-                Stroke::NONE,
-                Shadow::NONE,
-            ),
-            M3ePlayerBarStyle::FloatingPill => {
-                let inset_x = 18.0_f32.min((panel_rect.width() - 320.0).max(0.0) * 0.5);
-                let pill_h = 80.0_f32;
-                let pill_bottom = panel_rect.bottom() - 10.0;
-                let pill_rect = Rect::from_min_max(
-                    pos2(panel_rect.left() + inset_x, pill_bottom - pill_h),
-                    pos2(panel_rect.right() - inset_x, pill_bottom),
+        let (bar_corner_r, wing_top, pad_x) = match bar_style {
+            M3ePlayerBarStyle::ExpressiveDock => {
+                shapes::paint_sculpted_playbar_surface(
+                    ui.painter(),
+                    bar_rect,
+                    shapes::EXPRESSIVE_PLAYBAR_CREST_H,
+                    palette.surface_container_high,
+                    Stroke::new(1.0_f32, unorm_tint(palette.outline_variant, 0.44)),
+                    unorm_black(0.24),
                 );
                 (
-                    pill_rect,
-                    CornerRadius::same(28),
-                    Stroke::new(1.0_f32, unorm_tint(palette.outline_variant, 0.55)),
-                    Shadow {
-                        offset: [0, 6],
-                        blur: 18,
-                        spread: 0,
-                        color: unorm_black(0.24),
-                    },
+                    CornerRadius::same(38),
+                    bar_rect.top() + shapes::EXPRESSIVE_PLAYBAR_CREST_H,
+                    26.0_f32,
                 )
             }
-            M3ePlayerBarStyle::CleanDocked => (
-                panel_rect,
-                CornerRadius::ZERO,
-                Stroke::NONE,
-                Shadow::NONE,
-            ),
+            M3ePlayerBarStyle::FloatingPill => {
+                let cr = CornerRadius::same(
+                    (bar_rect.height() * 0.46).round().clamp(28.0, 38.0) as u8,
+                );
+                let shadow = Shadow {
+                    offset: [0, 6],
+                    blur: 18,
+                    spread: 0,
+                    color: unorm_black(0.24),
+                };
+                ui.painter()
+                    .add(egui::Shape::from(shadow.as_shape(bar_rect, cr)));
+                ui.painter().rect(
+                    bar_rect,
+                    cr,
+                    palette.surface_container_high,
+                    Stroke::new(1.0_f32, unorm_tint(palette.outline_variant, 0.55)),
+                    StrokeKind::Inside,
+                );
+                (cr, bar_rect.top(), 22.0_f32)
+            }
+            M3ePlayerBarStyle::CleanDocked => {
+                ui.painter().rect_filled(
+                    bar_rect,
+                    CornerRadius::ZERO,
+                    palette.surface_container_high,
+                );
+                (CornerRadius::ZERO, bar_rect.top(), 16.0_f32)
+            }
         };
 
-        if bar_shadow != Shadow::NONE {
-            ui.painter()
-                .add(egui::Shape::from(bar_shadow.as_shape(bar_rect, bar_corner_r)));
-        }
-        ui.painter().rect(
-            bar_rect,
-            bar_corner_r,
-            palette.surface_container_high,
-            bar_stroke,
-            StrokeKind::Inside,
-        );
-        if bar_style == M3ePlayerBarStyle::ExpressiveDock
-            && classic.appearance.m3e.block_decor_level != M3eBlockDecorLevel::Off
-        {
-            let decor_scale = match classic.appearance.m3e.block_decor_level {
-                M3eBlockDecorLevel::Off => 0.0,
-                M3eBlockDecorLevel::Subtle => 0.55,
-                M3eBlockDecorLevel::Expressive => 1.0,
-            };
-            shapes::paint_rounded_clipped_shape(
-                ui.painter(),
-                Rect::from_center_size(
-                    pos2(bar_rect.left() + 62.0, bar_rect.bottom() - 6.0),
-                    Vec2::splat(108.0),
-                ),
+        if classic.appearance.m3e.playbar_decor_shapes {
+            const PLAYBAR_DECOR_POOL: [M3eShapeKind; 10] = [
                 M3eShapeKind::SoftBurst,
-                bar_rect,
-                bar_corner_r,
-                unorm_tint(palette.primary, 0.055 * decor_scale),
-            );
-            shapes::paint_rounded_clipped_shape(
-                ui.painter(),
-                Rect::from_center_size(
-                    pos2(bar_rect.right() - 56.0, bar_rect.top() + 8.0),
-                    Vec2::splat(96.0),
-                ),
                 M3eShapeKind::Cookie9,
-                bar_rect,
-                bar_corner_r,
-                unorm_tint(palette.tertiary, 0.045 * decor_scale),
-            );
+                M3eShapeKind::Clover4,
+                M3eShapeKind::Flower,
+                M3eShapeKind::Cookie12,
+                M3eShapeKind::PuffyDiamond,
+                M3eShapeKind::Cookie6Sided,
+                M3eShapeKind::Clover8,
+                M3eShapeKind::Sunny,
+                M3eShapeKind::Cookie7,
+            ];
+            let seed = classic.appearance.m3e.backdrop_seed;
+            let k0 = PLAYBAR_DECOR_POOL[(seed as usize) % PLAYBAR_DECOR_POOL.len()];
+            let k1 = PLAYBAR_DECOR_POOL[(seed.wrapping_add(3) as usize) % PLAYBAR_DECOR_POOL.len()];
+            let k2 = PLAYBAR_DECOR_POOL[(seed.wrapping_add(7) as usize) % PLAYBAR_DECOR_POOL.len()];
+            let wing_mid_y = (wing_top + bar_rect.bottom()) * 0.5;
+            let decor_specs = [
+                (
+                    k0,
+                    Rect::from_center_size(
+                        pos2(bar_rect.left() + 68.0, bar_rect.bottom() - 8.0),
+                        Vec2::splat(98.0),
+                    ),
+                    0.22_f32,
+                    unorm_tint(palette.primary, 0.065),
+                ),
+                (
+                    k1,
+                    Rect::from_center_size(
+                        pos2(bar_rect.right() - 62.0, wing_top + 10.0),
+                        Vec2::splat(90.0),
+                    ),
+                    -0.31_f32,
+                    unorm_tint(palette.tertiary, 0.055),
+                ),
+                (
+                    k2,
+                    Rect::from_center_size(
+                        pos2(bar_rect.right() - 220.0, bar_rect.bottom() - 6.0),
+                        Vec2::splat(72.0),
+                    ),
+                    0.44_f32,
+                    unorm_tint(palette.secondary, 0.05),
+                ),
+            ];
+            for (kind, s_rect, rot, col) in decor_specs {
+                if bar_style == M3ePlayerBarStyle::ExpressiveDock {
+                    shapes::paint_sculpted_playbar_clipped_shape(
+                        ui.painter(),
+                        s_rect,
+                        kind,
+                        rot,
+                        bar_rect,
+                        shapes::EXPRESSIVE_PLAYBAR_CREST_H,
+                        col,
+                    );
+                } else {
+                    shapes::paint_rounded_clipped_shape_rotated(
+                        ui.painter(),
+                        s_rect,
+                        kind,
+                        rot,
+                        bar_rect,
+                        bar_corner_r,
+                        col,
+                    );
+                }
+            }
+            // Subtle organic wavy accent stroke clipped cleanly inside the playbar wings.
+            let wave_x0 = bar_rect.left() + 44.0;
+            let wave_x1 = (bar_rect.left() + 260.0).min(bar_rect.right() - 44.0);
+            if wave_x1 > wave_x0 + 40.0 {
+                let steps = 28usize;
+                let phase = ((seed & 0xFF) as f32) * 0.19;
+                let pts: Vec<Pos2> = (0..=steps)
+                    .map(|i| {
+                        let u = i as f32 / steps as f32;
+                        let x = wave_x0 + (wave_x1 - wave_x0) * u;
+                        let y = wing_mid_y
+                            + 24.0
+                            + (u * std::f32::consts::TAU * 2.0 + phase).sin() * 3.0;
+                        pos2(x, y)
+                    })
+                    .collect();
+                let wave_clip = ui.painter().with_clip_rect(
+                    bar_rect
+                        .shrink2(vec2(26.0, 4.0))
+                        .intersect(ui.painter().clip_rect()),
+                );
+                wave_clip.add(egui::Shape::line(
+                    pts,
+                    Stroke::new(1.8_f32, unorm_tint(palette.tertiary, 0.085)),
+                ));
+            }
         }
 
         ui.scope_builder(
@@ -2654,10 +2837,9 @@ impl M3eShellState {
                 .max_rect(bar_rect),
             |ui| {
                 ui.set_clip_rect(bar_rect.intersect(ui.clip_rect()));
-                let dock_h = bar_rect.height();
+                let wing_h = (bar_rect.bottom() - wing_top).max(60.0);
                 let bar_w = bar_rect.width();
-                let mid_y = bar_rect.center().y;
-                let pad_x = 16.0_f32;
+                let mid_y = wing_top + wing_h * 0.5;
                 let show_vol = bar_w >= 760.0;
                 let right_w = if show_vol {
                     (bar_w * 0.28)
@@ -2683,15 +2865,15 @@ impl M3eShellState {
                 let mut child_clicked = false;
 
                 let left_rect = Rect::from_min_size(
-                    pos2(bar_rect.left() + pad_x, bar_rect.top()),
-                    vec2(left_w, dock_h),
+                    pos2(bar_rect.left() + pad_x, wing_top),
+                    vec2(left_w, wing_h),
                 );
                 let right_rect = Rect::from_min_size(
                     pos2(
                         (bar_rect.right() - pad_x - right_w).max(left_rect.right() + 8.0),
-                        bar_rect.top(),
+                        wing_top,
                     ),
-                    vec2(right_w, dock_h),
+                    vec2(right_w, wing_h),
                 );
                 let left_clear = left_rect.right() + 12.0;
                 let right_clear = right_rect.left() - 12.0;
@@ -2962,8 +3144,13 @@ impl M3eShellState {
                         .max_rect(center_rect),
                     |ui| {
                         ui.set_clip_rect(center_rect.intersect(ui.clip_rect()));
+                        let top_row_top = if bar_style == M3ePlayerBarStyle::ExpressiveDock {
+                            bar_rect.top() + 8.0
+                        } else {
+                            bar_rect.top() + 7.0
+                        };
                         let top_row_rect = Rect::from_min_size(
-                            pos2(center_rect.left(), bar_rect.top() + 7.0),
+                            pos2(center_rect.left(), top_row_top),
                             vec2(center_rect.width(), 44.0),
                         );
                         ui.scope_builder(
@@ -3263,6 +3450,7 @@ impl M3eShellState {
         input: &mut ClassicFrameInput<'_>,
         card_r: CornerRadius,
         bar_panel_h: f32,
+        scroll_bottom_clearance: f32,
         dt: f32,
         reset_scroll: bool,
         full_settings_out: &mut Option<M3eSettingsOutput>,
@@ -3287,6 +3475,7 @@ impl M3eShellState {
                 input,
                 queue_open,
                 reset_scroll,
+                scroll_bottom_clearance,
                 &mut actions,
                 open_external_url,
             );
@@ -3305,6 +3494,7 @@ impl M3eShellState {
                 input,
                 queue_open,
                 reset_scroll,
+                scroll_bottom_clearance,
                 &mut actions,
                 open_external_url,
             );
@@ -3324,6 +3514,7 @@ impl M3eShellState {
                     classic,
                     queue_open,
                     reset_scroll,
+                    scroll_bottom_clearance,
                     &mut self.home_hover_tiles,
                     &mut self.home_shuffle_hover,
                     input,
@@ -3344,6 +3535,7 @@ impl M3eShellState {
                     classic,
                     queue_open,
                     reset_scroll,
+                    scroll_bottom_clearance,
                     &mut self.explore_kind_group,
                     &mut self.explore_genre_group,
                     input,
@@ -3361,6 +3553,7 @@ impl M3eShellState {
                     classic,
                     queue_open,
                     reset_scroll,
+                    scroll_bottom_clearance,
                     input,
                     &mut actions,
                     open_external_url,
@@ -3376,6 +3569,7 @@ impl M3eShellState {
                     classic,
                     queue_open,
                     reset_scroll,
+                    scroll_bottom_clearance,
                     input,
                     &mut actions,
                     open_external_url,
@@ -4152,7 +4346,11 @@ fn build_rounded_clipped_shape(
     egui::Shape::mesh(mesh)
 }
 
-fn m3e_page_content_margin(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+fn m3e_page_content_margin(
+    ui: &mut egui::Ui,
+    bottom_clearance: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
     Frame::new()
         .inner_margin(Margin {
             left: 22,
@@ -4165,6 +4363,9 @@ fn m3e_page_content_margin(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egu
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add_contents(ui);
+            if bottom_clearance > 0.0 {
+                ui.add_space(bottom_clearance);
+            }
         });
 }
 
@@ -4284,6 +4485,7 @@ fn render_home_tab(
     classic: &ClassicShell,
     queue_open: bool,
     reset_scroll: bool,
+    scroll_bottom_clearance: f32,
     hover_tiles: &mut HashMap<u64, HoverMorphTileState>,
     shuffle_hover: &mut Spring1D,
     input: &mut ClassicFrameInput<'_>,
@@ -4376,7 +4578,7 @@ fn render_home_tab(
 
     let since = crate::ui::arrive::group(ui, "m3e_home_group");
     m3e_vertical_scroll(ui, "m3e_home_scroll", reset_scroll, |ui| {
-        m3e_page_content_margin(ui, |ui| {
+        m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 16.0;
 
             // Expressive M3E Home Hero (`primary_container` tonal depth, unboxed metadata,
@@ -5383,6 +5585,7 @@ fn render_explore_tab(
     classic: &ClassicShell,
     queue_open: bool,
     reset_scroll: bool,
+    scroll_bottom_clearance: f32,
     kind_group: &mut DynamicButtonGroupState,
     genre_group: &mut DynamicButtonGroupState,
     input: &mut ClassicFrameInput<'_>,
@@ -5392,7 +5595,7 @@ fn render_explore_tab(
     let mut needs_repaint = false;
     let since = crate::ui::arrive::group(ui, "m3e_explore_group");
     m3e_vertical_scroll(ui, "m3e_explore_scroll", reset_scroll, |ui| {
-        m3e_page_content_margin(ui, |ui| {
+        m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
             crate::ui::arrive::item(ui, since, 0, crate::ui::arrive::RISE, |ui| {
@@ -5830,6 +6033,7 @@ fn render_search_tab(
     classic: &mut ClassicShell,
     queue_open: bool,
     reset_scroll: bool,
+    scroll_bottom_clearance: f32,
     input: &mut ClassicFrameInput<'_>,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
@@ -5838,7 +6042,7 @@ fn render_search_tab(
     let since = crate::ui::arrive::group(ui, "m3e_search_group");
 
     m3e_vertical_scroll(ui, "m3e_search_scroll", reset_scroll, |ui| {
-        m3e_page_content_margin(ui, |ui| {
+        m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
             // Pill Search Bar (`999 px` radius) + filter chips.
@@ -6143,13 +6347,14 @@ fn render_library_tab(
     classic: &mut ClassicShell,
     queue_open: bool,
     reset_scroll: bool,
+    scroll_bottom_clearance: f32,
     input: &mut ClassicFrameInput<'_>,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
 ) {
     let since = crate::ui::arrive::group(ui, "m3e_library_group");
     m3e_vertical_scroll(ui, "m3e_library_scroll", reset_scroll, |ui| {
-        m3e_page_content_margin(ui, |ui| {
+        m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
             let subtabs = [
@@ -6361,12 +6566,13 @@ fn render_playlist_detail_view(
     input: &mut ClassicFrameInput<'_>,
     queue_open: bool,
     reset_scroll: bool,
+    scroll_bottom_clearance: f32,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
 ) {
     let since = crate::ui::arrive::group(ui, ("m3e_pl_detail", page.playlist.id));
     m3e_vertical_scroll(ui, "m3e_pl_detail_scroll", reset_scroll, |ui| {
-        m3e_page_content_margin(ui, |ui| {
+        m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
             crate::ui::arrive::item(ui, since, 0, crate::ui::arrive::RISE, |ui| {
@@ -6473,12 +6679,13 @@ fn render_artist_detail_view(
     input: &mut ClassicFrameInput<'_>,
     queue_open: bool,
     reset_scroll: bool,
+    scroll_bottom_clearance: f32,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
 ) {
     let since = crate::ui::arrive::group(ui, ("m3e_art_detail", page.artist.id));
     m3e_vertical_scroll(ui, "m3e_art_detail_scroll", reset_scroll, |ui| {
-        m3e_page_content_margin(ui, |ui| {
+        m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
             crate::ui::arrive::item(ui, since, 0, crate::ui::arrive::RISE, |ui| {
@@ -8597,7 +8804,13 @@ mod tests {
             .last_queue_drawer_rect()
             .expect("queue drawer rect must be recorded");
         assert!(queue_rect.top() >= TOP_BAR_H - 0.5);
-        assert!(queue_rect.bottom() <= screen.bottom() - MINI_DOCK_H + 0.5);
+        assert!(queue_rect.bottom() <= screen.bottom() + 0.5);
+        if let Some(dock_rect) = h.shell.last_mini_dock_rect() {
+            assert!(
+                dock_rect.right() <= queue_rect.left() + 0.5,
+                "floating playbar {dock_rect:?} must not overlap queue drawer {queue_rect:?}"
+            );
+        }
 
         let min_pos = pos2(right_island.right() - 24.0 - 68.0, right_island.center().y);
         let win_min = h.click(&ctx, screen, min_pos, t + 0.05);
@@ -9131,7 +9344,7 @@ mod tests {
             .shell
             .last_mini_dock_rect()
             .expect("shared bar must render in Normal mode");
-        assert!((norm_rect.height() - SHARED_PLAYER_BAR_H).abs() < 1.0);
+        assert!((norm_rect.height() - EXPRESSIVE_PLAYBAR_H).abs() < 1.0);
         let norm_txt = collect_rendered_text(&norm_out.shapes);
         assert!(!norm_txt.contains("Mở Đĩa Morph"));
         assert!(!norm_txt.contains("AutoDJ"));
@@ -10561,11 +10774,12 @@ mod tests {
                 break;
             }
         }
+        let expected_top = screen.bottom() - FLOATING_PLAYBAR_BOTTOM_INSET - EXPRESSIVE_PLAYBAR_H;
         let open_bar = h
             .shell
             .last_mini_dock_rect()
             .expect("attached bottom bar must render while Vibe Focus is open");
-        assert!((open_bar.top() - (screen.bottom() - 84.0)).abs() < 1.0);
+        assert!((open_bar.top() - expected_top).abs() < 1.0);
 
         // Close Focus View: mid-close bar top must translate downward in lockstep with y_offset!
         h.shell.toggle_focus();
@@ -10573,13 +10787,13 @@ mod tests {
         let _ = h.step(&ctx, screen, t, Vec::new(), false);
         let mid_focus_t = h.shell.focus_spring.value;
         let expected_y_off = focus_unified_y_offset(screen.height(), mid_focus_t);
-        if expected_y_off < 84.0 {
+        if expected_y_off < EXPRESSIVE_PLAYBAR_H + FLOATING_PLAYBAR_BOTTOM_INSET {
             let mid_bar = h
                 .shell
                 .last_mini_dock_rect()
                 .expect("mid-close attached bar rect");
             assert!(
-                (mid_bar.top() - (screen.bottom() - 84.0 + expected_y_off)).abs() < 1.5,
+                (mid_bar.top() - (expected_top + expected_y_off)).abs() < 1.5,
                 "bar top {} did not track sheet y_offset {expected_y_off}",
                 mid_bar.top()
             );
@@ -11650,75 +11864,104 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
 
         let mut t = 0.016;
-        for (style, expected_panel_h, expected_inset_x, expected_cr) in [
-            (
-                M3ePlayerBarStyle::ExpressiveDock,
-                84.0,
-                0.0,
-                CornerRadius {
-                    nw: 22,
-                    ne: 22,
-                    sw: 0,
-                    se: 0,
-                },
-            ),
-            (
-                M3ePlayerBarStyle::FloatingPill,
-                98.0,
-                18.0,
-                CornerRadius::same(28),
-            ),
-            (M3ePlayerBarStyle::CleanDocked, 84.0, 0.0, CornerRadius::ZERO),
+        for (style, expected_h, expected_bottom_inset, max_w) in [
+            (M3ePlayerBarStyle::ExpressiveDock, EXPRESSIVE_PLAYBAR_H, FLOATING_PLAYBAR_BOTTOM_INSET, 1140.0),
+            (M3ePlayerBarStyle::FloatingPill, FLOATING_PILL_PLAYBAR_H, FLOATING_PLAYBAR_BOTTOM_INSET, 1060.0),
+            (M3ePlayerBarStyle::CleanDocked, SHARED_PLAYER_BAR_H, 0.0, 1280.0),
         ] {
             h.classic.appearance.m3e.player_bar_style = style;
+            h.classic.appearance.m3e.playbar_decor_shapes = true;
             t += 0.05;
-            let (out, _) = h.step(&ctx, screen, t, Vec::new(), false);
-            let panel_rect = h.shell.last_mini_dock_rect().expect("player bar rect");
+            let (out_on, _) = h.step(&ctx, screen, t, Vec::new(), false);
+            let bar_rect = h.shell.last_mini_dock_rect().expect("player bar rect");
             assert!(
-                (panel_rect.height() - expected_panel_h).abs() < 0.5,
-                "panel height mismatch for {style:?}"
+                (bar_rect.height() - expected_h).abs() < 0.5,
+                "bar height mismatch for {style:?}: got {}",
+                bar_rect.height()
             );
+            assert!(
+                ((screen.bottom() - bar_rect.bottom()) - expected_bottom_inset).abs() < 0.5,
+                "bottom inset mismatch for {style:?}"
+            );
+            assert!(bar_rect.width() <= max_w + 0.5);
+
             let pal = *h.shell.palette_cache.current();
-            fn find_bar_bg(
-                shape: &Shape,
-                panel: Rect,
-                fill: Color32,
-                out: &mut Option<(Rect, CornerRadius)>,
-            ) {
+            fn count_bar_meshes(shape: &Shape, bar: Rect, fill: Color32, sculpted_count: &mut usize, decor_count: &mut usize) {
                 match shape {
-                    Shape::Rect(rs)
-                        if panel.contains(rs.rect.center())
-                            && rs.fill == fill
-                            && rs.rect.width() > 900.0
-                            && rs.rect.height() >= 79.0 =>
-                    {
-                        *out = Some((rs.rect, rs.corner_radius));
+                    Shape::Mesh(m) if bar.contains(m.calc_bounds().center()) => {
+                        if m.vertices.len() >= 320 && m.vertices[0].color == fill {
+                            *sculpted_count += 1;
+                        } else if (160..=165).contains(&m.vertices.len()) && m.vertices[0].color != fill {
+                            *decor_count += 1;
+                        }
                     }
                     Shape::Vec(v) => {
                         for s in v {
-                            find_bar_bg(s, panel, fill, out);
+                            count_bar_meshes(s, bar, fill, sculpted_count, decor_count);
                         }
                     }
                     _ => {}
                 }
             }
-            let mut bg = None;
-            for cs in &out.shapes {
-                find_bar_bg(&cs.shape, panel_rect, pal.surface_container_high, &mut bg);
+            let mut sculpted = 0usize;
+            let mut decor_on = 0usize;
+            for cs in &out_on.shapes {
+                count_bar_meshes(&cs.shape, bar_rect, pal.surface_container_high, &mut sculpted, &mut decor_on);
             }
-            let (bar_rect, bar_cr) = bg.expect("player bar background rect");
-            assert_eq!(bar_cr, expected_cr, "corner radius mismatch for {style:?}");
-            assert!(
-                ((bar_rect.left() - screen.left()) - expected_inset_x).abs() < 1.0,
-                "horizontal inset mismatch for {style:?}: {:?}",
-                bar_rect
-            );
+            if style == M3ePlayerBarStyle::ExpressiveDock {
+                assert!(sculpted >= 1, "ExpressiveDock must paint custom >=160-pt sculpted Mesh");
+            } else {
+                assert_eq!(sculpted, 0);
+            }
+            assert!(decor_on >= 3, "playbar_decor_shapes=true must emit 3 clipped decor meshes on {style:?}");
+
             if style == M3ePlayerBarStyle::FloatingPill {
+                let mut pill_cr = None;
+                fn find_pill_rect(shape: &Shape, bar: Rect, fill: Color32, out: &mut Option<CornerRadius>) {
+                    match shape {
+                        Shape::Rect(rs) if bar.contains(rs.rect.center()) && rs.fill == fill && rs.rect.width() > 900.0 => {
+                            *out = Some(rs.corner_radius);
+                        }
+                        Shape::Vec(v) => v.iter().for_each(|s| find_pill_rect(s, bar, fill, out)),
+                        _ => {}
+                    }
+                }
+                for cs in &out_on.shapes {
+                    find_pill_rect(&cs.shape, bar_rect, pal.surface_container_high, &mut pill_cr);
+                }
+                let cr = pill_cr.expect("FloatingPill rect");
+                assert!(cr.nw >= 28 && cr.sw >= 28, "FloatingPill must be full pill: {cr:?}");
+            }
+
+            // CentralPanel extends down to screen.bottom() under floating styles (not cropped),
+            // whereas CleanDocked allocates an 84px bottom panel above screen.bottom().
+            let central_rect = h
+                .shell
+                .last_central_panel_rect
+                .expect("central panel rect recorded");
+            if is_floating_player_bar(style) {
                 assert!(
-                    (screen.bottom() - bar_rect.bottom() - 10.0).abs() < 1.0,
-                    "FloatingPill must lift 10px from bottom"
+                    (central_rect.bottom() - screen.bottom()).abs() < 0.5,
+                    "CentralPanel must extend to screen.bottom() under floating {style:?}, got {}",
+                    central_rect.bottom()
+                );
+            } else {
+                assert!(
+                    (central_rect.bottom() - (screen.bottom() - SHARED_PLAYER_BAR_H)).abs() < 0.5,
+                    "CleanDocked must reserve bottom panel height, got {}",
+                    central_rect.bottom()
                 );
             }
+
+            // Toggle playbar_decor_shapes = false -> 0 decor meshes across ALL 3 styles.
+            h.classic.appearance.m3e.playbar_decor_shapes = false;
+            t += 0.05;
+            let (out_off, _) = h.step(&ctx, screen, t, Vec::new(), false);
+            let mut decor_off = 0usize;
+            for cs in &out_off.shapes {
+                count_bar_meshes(&cs.shape, bar_rect, pal.surface_container_high, &mut sculpted, &mut decor_off);
+            }
+            assert_eq!(decor_off, 0, "playbar_decor_shapes=false must emit 0 decor meshes on {style:?}");
         }
     }
 

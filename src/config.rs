@@ -505,6 +505,8 @@ pub struct M3eConfig {
     pub player_bar_style: M3ePlayerBarStyle,
     #[serde(default = "default_true")]
     pub expressive_decor_type: bool,
+    #[serde(default = "default_true")]
+    pub playbar_decor_shapes: bool,
 }
 
 impl Default for M3eConfig {
@@ -542,6 +544,7 @@ impl Default for M3eConfig {
             block_decor_level: M3eBlockDecorLevel::Expressive,
             player_bar_style: M3ePlayerBarStyle::ExpressiveDock,
             expressive_decor_type: true,
+            playbar_decor_shapes: true,
         }
     }
 }
@@ -923,6 +926,7 @@ mod tests {
             block_decor_level: M3eBlockDecorLevel::Subtle,
             player_bar_style: M3ePlayerBarStyle::FloatingPill,
             expressive_decor_type: false,
+            playbar_decor_shapes: false,
         };
         let json = serde_json::to_string(&cfg).expect("serialize m3e");
         assert!(json.contains("\"fruit-salad\""));
@@ -1044,12 +1048,14 @@ mod tests {
         assert_eq!(legacy.block_decor_level, M3eBlockDecorLevel::Expressive);
         assert_eq!(legacy.player_bar_style, M3ePlayerBarStyle::ExpressiveDock);
         assert!(legacy.expressive_decor_type);
+        assert!(legacy.playbar_decor_shapes);
 
         let cfg = M3eConfig {
             bento_color_strategy: M3eBentoColorStrategy::CalmTonal,
             block_decor_level: M3eBlockDecorLevel::Subtle,
             player_bar_style: M3ePlayerBarStyle::FloatingPill,
             expressive_decor_type: false,
+            playbar_decor_shapes: false,
             ..M3eConfig::default()
         };
         let json = serde_json::to_string(&cfg).expect("serialize");
@@ -1058,5 +1064,6 @@ mod tests {
         assert_eq!(parsed.block_decor_level, M3eBlockDecorLevel::Subtle);
         assert_eq!(parsed.player_bar_style, M3ePlayerBarStyle::FloatingPill);
         assert!(!parsed.expressive_decor_type);
+        assert!(!parsed.playbar_decor_shapes);
     }
 }

@@ -1781,7 +1781,7 @@ mod tests {
     #[test]
     fn focus_disc_runs_3_layer_motion_while_playing_and_settles_to_zero_idle_on_pause() {
         let mut state = FocusViewState::default();
-        let mut moving = false;
+        let mut moving = true;
         for _ in 0..90 {
             let (_poly, kind, m) = state.disc_motion.step(
                 true,
@@ -1793,20 +1793,35 @@ mod tests {
             moving = m;
             assert_eq!(kind, shapes::M3eShapeKind::Cookie9);
         }
-        assert!(moving);
+        assert!(!moving, "calm playing must use shell ~30 FPS cadence, not high-freq repaint");
         let rot_playing = state.disc_motion.total_rotation_rad();
         assert!(rot_playing > 0.0);
 
-        // Track change advances to next expressive shape and triggers +90° burst.
-        let (_poly, next_kind, _) = state.disc_motion.step(
+        // Track change starts Phase 1 rotational wind-up BEFORE morphing, then fires SoftBurst at peak velocity.
+        let (_poly, windup_kind, windup_moving) = state.disc_motion.step(
             true,
             Some(99),
             false,
             M3eMotionPreset::Expressive,
-            0.016,
+            0.05,
         );
-        assert_eq!(next_kind, shapes::M3eShapeKind::ClamShell);
-        assert!(state.disc_motion.burst_active);
+        assert!(windup_moving);
+        assert!(state.disc_motion.burst_active && state.disc_motion.windup_active);
+        assert_eq!(windup_kind, shapes::M3eShapeKind::Cookie9);
+
+        let mut next_kind = windup_kind;
+        for _ in 0..6 {
+            let (_poly, k, m) = state.disc_motion.step(
+                true,
+                Some(99),
+                false,
+                M3eMotionPreset::Expressive,
+                0.05,
+            );
+            next_kind = k;
+            assert!(m);
+        }
+        assert_eq!(next_kind, shapes::M3eShapeKind::SoftBurst);
 
         // Pausing settles back to Squircle, freezes rotation, and reports needs_repaint == false.
         let mut pause_moving = true;

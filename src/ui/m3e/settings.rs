@@ -35,8 +35,8 @@ use crate::ui::m3e::bento;
 use crate::ui::m3e::color::{M3ePalette, generate_palette, palette_for_preset};
 use crate::ui::m3e::controls::{
     self, DynamicButtonGroupState, ExpressiveSwitchState, concentric_corner_radius,
-    concentric_radius, font_mono_bold, m3e_connected_button_group, m3e_corner_radius_chips,
-    m3e_expressive_switch, m3e_standard_button_group, m3e_state_layer_alpha, m3e_vertical_scroll,
+    concentric_radius, font_mono_bold, m3e_connected_button_group, m3e_expressive_switch,
+    m3e_standard_button_group, m3e_state_layer_alpha, m3e_vertical_scroll,
 };
 use crate::ui::m3e::motion::{PANEL_SLIDE, Spring1D};
 
@@ -82,6 +82,7 @@ pub struct M3eSettingsDrawerState {
     edit_mode_switch: ExpressiveSwitchState,
     wallpaper_switch: ExpressiveSwitchState,
     expressive_decor_type_switch: ExpressiveSwitchState,
+    playbar_decor_shapes_switch: ExpressiveSwitchState,
     ui_family_group: DynamicButtonGroupState,
     contrast_group: DynamicButtonGroupState,
     motion_group: DynamicButtonGroupState,
@@ -89,6 +90,7 @@ pub struct M3eSettingsDrawerState {
     backdrop_preset_group: DynamicButtonGroupState,
     bento_color_strategy_group: DynamicButtonGroupState,
     block_decor_group: DynamicButtonGroupState,
+    corner_radius_group: DynamicButtonGroupState,
     player_bar_style_group: DynamicButtonGroupState,
 }
 
@@ -115,6 +117,7 @@ impl Default for M3eSettingsDrawerState {
             edit_mode_switch: ExpressiveSwitchState::default(),
             wallpaper_switch: ExpressiveSwitchState::default(),
             expressive_decor_type_switch: ExpressiveSwitchState::default(),
+            playbar_decor_shapes_switch: ExpressiveSwitchState::default(),
             ui_family_group: DynamicButtonGroupState::default(),
             contrast_group: DynamicButtonGroupState::default(),
             motion_group: DynamicButtonGroupState::default(),
@@ -122,6 +125,7 @@ impl Default for M3eSettingsDrawerState {
             backdrop_preset_group: DynamicButtonGroupState::default(),
             bento_color_strategy_group: DynamicButtonGroupState::default(),
             block_decor_group: DynamicButtonGroupState::default(),
+            corner_radius_group: DynamicButtonGroupState::default(),
             player_bar_style_group: DynamicButtonGroupState::default(),
         }
     }
@@ -597,13 +601,18 @@ pub fn render_m3e_full_settings_view(
     let p = input.palette;
     let lang = input.lang;
 
+    let full_bottom_pad = if appearance.m3e.player_bar_style != M3ePlayerBarStyle::CleanDocked {
+        118
+    } else {
+        24
+    };
     m3e_vertical_scroll(ui, "bong_m3e_full_settings_scroll", false, |ui| {
         Frame::new()
             .inner_margin(Margin {
                 left: 22,
                 right: 22,
                 top: 8,
-                bottom: 24,
+                bottom: full_bottom_pad,
             })
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE)
@@ -667,7 +676,7 @@ pub fn render_m3e_full_settings_view(
                                     &input,
                                     &mut out,
                                 );
-                                render_group_corner_radius(ui, appearance, &input, &mut out);
+                                render_group_corner_radius(ui, appearance, drawer_state, &input, &mut out);
                                 render_group_seed_and_wallpaper(
                                     ui,
                                     appearance,
@@ -729,7 +738,7 @@ pub fn render_m3e_full_settings_view(
                     render_group_bento_color_strategy(ui, appearance, drawer_state, &input, &mut out);
                     render_group_backdrop_composition(ui, appearance, drawer_state, &input, &mut out);
                     render_group_block_decor(ui, appearance, drawer_state, &input, &mut out);
-                    render_group_corner_radius(ui, appearance, &input, &mut out);
+                    render_group_corner_radius(ui, appearance, drawer_state, &input, &mut out);
                     render_group_seed_and_wallpaper(ui, appearance, drawer_state, &input, &mut out);
                     render_group_scheme_contrast_motion(ui, appearance, drawer_state, &input, &mut out);
                     render_group_canvas_widgets(ui, appearance, drawer_state, &input, &mut out);
@@ -1300,16 +1309,40 @@ fn render_group_personalization(
 fn render_group_corner_radius(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
     input: &M3eSettingsInput<'_>,
     out: &mut M3eSettingsOutput,
 ) {
     let p = input.palette;
     let lang = input.lang;
+    let motion = appearance.m3e.motion_preset;
+    let active_r = if (appearance.m3e.card_radius_px - 18.0).abs() < 1.5 {
+        18u8
+    } else if (appearance.m3e.card_radius_px - 36.0).abs() < 1.5 {
+        36u8
+    } else {
+        28u8
+    };
     inspector_group(ui, p, |ui| {
         group_title(ui, p, m3e_text(lang, M3eTextKey::CardCornerRadius));
-        if let Some(next_r) = m3e_corner_radius_chips(ui, appearance.m3e.card_radius_px, p) {
-            appearance.m3e.card_radius_px = next_r;
-            out.config_changed = true;
+        let opts = [(18u8, "18px"), (28u8, "28px"), (36u8, "36px")];
+        let (pick, rep) = m3e_connected_button_group(
+            ui,
+            "m3e_settings_card_corner_radius",
+            &opts,
+            active_r,
+            34.0,
+            p,
+            motion,
+            &mut drawer_state.corner_radius_group,
+        );
+        out.needs_repaint |= rep;
+        if let Some(chosen) = pick {
+            let next_r = f32::from(chosen);
+            if (appearance.m3e.card_radius_px - next_r).abs() > 0.5 {
+                appearance.m3e.card_radius_px = next_r;
+                out.config_changed = true;
+            }
         }
     });
 }
@@ -1922,6 +1955,19 @@ fn render_group_player_and_typography(
                 appearance.m3e.player_bar_style = chosen;
                 out.config_changed = true;
             }
+        }
+
+        if switch_row(
+            ui,
+            p,
+            tr(lang, "Hình trang trí thanh phát", "Playbar Decor Shapes"),
+            appearance.m3e.playbar_decor_shapes,
+            motion,
+            &mut drawer_state.playbar_decor_shapes_switch,
+            &mut out.needs_repaint,
+        ) {
+            appearance.m3e.playbar_decor_shapes = !appearance.m3e.playbar_decor_shapes;
+            out.config_changed = true;
         }
 
         if switch_row(

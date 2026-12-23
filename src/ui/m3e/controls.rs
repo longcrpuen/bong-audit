@@ -2040,61 +2040,65 @@ pub fn m3e_pill_action_button(
     resp
 }
 
-/// `18px / 28px / 36px` Corner Radius M3E selector chips bound to `M3eConfig::card_radius_px`.
+/// `18px / 28px / 36px` M3E Connected Button Group bound to `M3eConfig::card_radius_px`.
+/// Matches `Block Decor Shapes` with `2 px` gaps, unified outer pill ends, `6 px` inner
+/// corners on unselected tonal segments (zero outline border), and full pill + `primary` on selected.
 pub fn m3e_corner_radius_chips(
     ui: &mut Ui,
     current_px: f32,
     palette: &M3ePalette,
 ) -> Option<f32> {
     const OPTIONS: [(f32, &str); 3] = [(18.0, "18px"), (28.0, "28px"), (36.0, "36px")];
+    let n = OPTIONS.len();
+    let h = 34.0_f32;
+    let total_gap = CONNECTED_BUTTON_GROUP_GAP * ((n - 1) as f32);
+    let min_w = (n as f32 * 52.0 + total_gap).max(52.0);
+    let total_w = ui.available_width().max(min_w);
+    let (outer_rect, outer_resp) = ui.allocate_exact_size(vec2(total_w, h), Sense::hover());
+
+    let seg_w = (outer_rect.width() - total_gap).max(n as f32) / (n as f32);
+    let visible = ui.is_rect_visible(outer_rect);
+    let painter = ui.painter().clone();
+    let font = font_mono_bold(ui.ctx(), 12.0);
+    let pill_r = h * 0.5;
+    let inner_r = 6.0_f32;
+
     let mut chosen = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let chip_w = ((ui.available_width() - 16.0) / 3.0).max(52.0);
-        for (val, label) in OPTIONS {
-            let selected = (current_px - val).abs() < 1.5;
-            let (bg, fg) = if selected {
-                (palette.primary, palette.on_primary)
-            } else {
-                (palette.surface_container_high, palette.on_surface)
-            };
-            let (rect, mut resp) = ui.allocate_exact_size(vec2(chip_w, 34.0), Sense::click());
-            resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-            if ui.is_rect_visible(rect) {
-                let r = if selected {
-                    corner_u8(rect.height() * 0.5)
-                } else {
-                    CornerRadius::same(12)
-                };
-                if selected {
-                    ui.painter().rect_filled(rect, r, bg);
-                } else {
-                    ui.painter().rect(
-                        rect,
-                        r,
-                        bg,
-                        Stroke::new(1.0_f32, palette.outline_variant),
-                        StrokeKind::Inside,
-                    );
-                }
-                let state_alpha = m3e_state_layer_alpha(&resp);
-                if state_alpha > 0.0 {
-                    ui.painter()
-                        .rect_filled(rect, r, unorm_tint(fg, state_alpha));
-                }
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    label,
-                    font_mono_bold(ui.ctx(), 12.0),
-                    fg,
-                );
-            }
-            if resp.clicked() && !selected {
-                chosen = Some(val);
-            }
+    let mut dx = outer_rect.left();
+    for (i, &(val, label)) in OPTIONS.iter().enumerate() {
+        let rect = Rect::from_min_size(pos2(dx, outer_rect.top()), vec2(seg_w, h));
+        dx += seg_w + CONNECTED_BUTTON_GROUP_GAP;
+        let selected = (current_px - val).abs() < 1.5;
+        let resp = ui
+            .interact(rect, outer_resp.id.with(("m3e_corner_radius_seg", i)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if resp.clicked() && !selected {
+            chosen = Some(val);
         }
-    });
+        if visible {
+            let t_sel = if selected { 1.0 } else { 0.0 };
+            let inner_morphed = inner_r + (pill_r - inner_r) * t_sel;
+            let left_r = corner_u8_val(if i == 0 { pill_r } else { inner_morphed });
+            let right_r = corner_u8_val(if i + 1 == n { pill_r } else { inner_morphed });
+            let rounding = CornerRadius {
+                nw: left_r,
+                sw: left_r,
+                ne: right_r,
+                se: right_r,
+            };
+            paint_button_group_item(
+                &painter,
+                rect,
+                rounding,
+                t_sel,
+                &resp,
+                label,
+                None,
+                &font,
+                palette,
+            );
+        }
+    }
     chosen
 }
 
@@ -3640,7 +3644,7 @@ mod tests {
         });
         assert!(has_48x44_bubble, "seekbar value bubble must be at least 48x44");
 
-        let chip_rects: Vec<_> = out
+        let mut chip_rects: Vec<_> = out
             .shapes
             .iter()
             .filter_map(|cs| match &cs.shape {
@@ -3648,16 +3652,41 @@ mod tests {
                 _ => None,
             })
             .collect();
+        chip_rects.sort_by(|a, b| a.rect.left().partial_cmp(&b.rect.left()).unwrap());
+        assert_eq!(chip_rects.len(), 3, "expected 3 connected radius segments");
+        assert!(
+            ((chip_rects[1].rect.left() - chip_rects[0].rect.right()) - CONNECTED_BUTTON_GROUP_GAP)
+                .abs()
+                < 0.5,
+            "connected corner radius segments must have 2px gap"
+        );
         let selected_chip = chip_rects
             .iter()
             .find(|r| r.fill == palette.primary)
             .expect("selected 28px chip");
         assert_eq!(selected_chip.corner_radius, CornerRadius::same(17));
-        let unselected_chip = chip_rects
-            .iter()
-            .find(|r| r.fill == palette.surface_container_high)
-            .expect("unselected chip");
-        assert_eq!(unselected_chip.corner_radius, CornerRadius::same(12));
-        assert_eq!(unselected_chip.stroke.color, palette.outline_variant);
+        let first_unselected = chip_rects[0];
+        assert_eq!(first_unselected.fill, palette.surface_container_high);
+        assert_eq!(
+            first_unselected.corner_radius,
+            CornerRadius {
+                nw: 17,
+                sw: 17,
+                ne: 6,
+                se: 6,
+            }
+        );
+        assert_eq!(first_unselected.stroke, Stroke::NONE);
+        let last_unselected = chip_rects[2];
+        assert_eq!(
+            last_unselected.corner_radius,
+            CornerRadius {
+                nw: 6,
+                sw: 6,
+                ne: 17,
+                se: 17,
+            }
+        );
+        assert_eq!(last_unselected.stroke, Stroke::NONE);
     }
 }

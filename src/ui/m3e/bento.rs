@@ -28,14 +28,14 @@ use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::vector::{IconKey, paint_icon};
 use crate::ui::color::{mix_rgb, unorm_tint};
 use crate::ui::fonts::{
-    bold, font_display_round as fonts_display_round, font_display_slant as fonts_display_slant,
+    bold, font_display_round as fonts_display_round, font_display_tall as fonts_display_tall,
     m3e_body, m3e_display, m3e_medium, m3e_semibold, medium, regular, semibold,
 };
 use crate::ui::i18n::{M3eTextKey, m3e_text};
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::controls::{
     DynamicButtonGroupState, SeekbarSpringState, SquircleToggleState, TransportGroupState,
-    concentric_corner_radius, concentric_radius, corner_u8, font_mono_bold, m3e_buffer_loader,
+    concentric_corner_radius, concentric_radius, font_mono_bold, m3e_buffer_loader,
     m3e_codec_chip, m3e_connected_button_group, m3e_expressive_seekbar, m3e_pill_action_button,
     m3e_pill_volume_slider, m3e_squircle_icon_button, m3e_transport_button_group,
     m3e_vertical_scroll,
@@ -44,7 +44,7 @@ use crate::ui::m3e::motion::{FAST_EFFECTS, FAST_SPATIAL, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes::{
     ExpressiveDiscMotion, HoverMorphTileState, M3eShapeKind, PLAYING_DISC_MORPH_SHAPES,
     ShapePolygon, paint_filled_shape, paint_hover_morph_tile, paint_morphed_artwork,
-    paint_rounded_clipped_shape, paint_shape_shadow, paint_time_of_day_emblem,
+    paint_rounded_clipped_shape_rotated, paint_shape_shadow, paint_time_of_day_emblem,
 };
 use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{
@@ -1584,8 +1584,8 @@ fn font_display_round(ctx: &egui::Context, size: f32) -> FontId {
 }
 
 #[inline]
-fn font_display_slant(ctx: &egui::Context, size: f32) -> FontId {
-    fonts_display_slant(ctx, size)
+fn font_display_tall(ctx: &egui::Context, size: f32) -> FontId {
+    fonts_display_tall(ctx, size)
 }
 
 #[inline]
@@ -1597,29 +1597,161 @@ fn block_decor_alpha(level: M3eBlockDecorLevel, base: f32) -> f32 {
     }
 }
 
+const BLOCK_DECOR_SHAPES: [M3eShapeKind; 35] = [
+    M3eShapeKind::Circle,
+    M3eShapeKind::Cookie4,
+    M3eShapeKind::Cookie7,
+    M3eShapeKind::Cookie9,
+    M3eShapeKind::Cookie12,
+    M3eShapeKind::Clover4,
+    M3eShapeKind::Clover8,
+    M3eShapeKind::SoftBurst,
+    M3eShapeKind::Sunny,
+    M3eShapeKind::Pentagon,
+    M3eShapeKind::Pill,
+    M3eShapeKind::Oval,
+    M3eShapeKind::Arch,
+    M3eShapeKind::Flower,
+    M3eShapeKind::ClamShell,
+    M3eShapeKind::Slanted,
+    M3eShapeKind::Gem,
+    M3eShapeKind::Diamond,
+    M3eShapeKind::Puffy,
+    M3eShapeKind::VerySunny,
+    M3eShapeKind::Square,
+    M3eShapeKind::Fan,
+    M3eShapeKind::Arrow,
+    M3eShapeKind::SemiCircle,
+    M3eShapeKind::Triangle,
+    M3eShapeKind::Cookie6Sided,
+    M3eShapeKind::Ghostish,
+    M3eShapeKind::Burst,
+    M3eShapeKind::Boom,
+    M3eShapeKind::SoftBoom,
+    M3eShapeKind::PuffyDiamond,
+    M3eShapeKind::PixelCircle,
+    M3eShapeKind::PixelTriangle,
+    M3eShapeKind::Bun,
+    M3eShapeKind::Heart,
+];
+
+#[inline]
+fn fnv1a_widget_seed(widget_id: &str, seed: u64) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325_u64 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for b in widget_id.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+#[inline]
+fn next_decor_u64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn next_decor_f32(state: &mut u64) -> f32 {
+    ((next_decor_u64(state) >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+/// Deterministically selects 2-3 varied `MaterialShapes` and perimeter edge anchors
+/// for a Bento card based on `(widget_id, backdrop_seed)`.
+pub(crate) fn select_seeded_block_decor_slots(
+    card_rect: Rect,
+    widget_id: &str,
+    seed: u64,
+    level: M3eBlockDecorLevel,
+) -> Vec<(M3eShapeKind, Rect, f32, usize)> {
+    if level == M3eBlockDecorLevel::Off || card_rect.width() <= 24.0 || card_rect.height() <= 24.0
+    {
+        return Vec::new();
+    }
+    let count = match level {
+        M3eBlockDecorLevel::Off => 0,
+        M3eBlockDecorLevel::Subtle => 2,
+        M3eBlockDecorLevel::Expressive => {
+            if card_rect.width() >= 220.0 && card_rect.height() >= 110.0 {
+                3
+            } else {
+                2
+            }
+        }
+    };
+    let mut rng = fnv1a_widget_seed(widget_id, seed);
+    let mut anchor_order = [0usize, 1, 2, 3, 4, 5];
+    for i in (1..anchor_order.len()).rev() {
+        let j = (next_decor_u64(&mut rng) as usize) % (i + 1);
+        anchor_order.swap(i, j);
+    }
+
+    let min_dim = card_rect.width().min(card_rect.height());
+    let mut used_shapes = [false; 35];
+    let mut out = Vec::with_capacity(count);
+    for (slot_idx, &anchor) in anchor_order.iter().enumerate().take(count) {
+        let mut s_idx = (next_decor_u64(&mut rng) as usize) % BLOCK_DECOR_SHAPES.len();
+        while used_shapes[s_idx] {
+            s_idx = (s_idx + 1) % BLOCK_DECOR_SHAPES.len();
+        }
+        used_shapes[s_idx] = true;
+        let kind = BLOCK_DECOR_SHAPES[s_idx];
+
+        let scale = 0.38 + next_decor_f32(&mut rng) * 0.22;
+        let dim = (min_dim * scale).clamp(24.0, 128.0);
+        let rot = (next_decor_f32(&mut rng) - 0.5) * 1.24;
+        let (nx, ny) = match anchor {
+            0 => (0.04, 0.06),  // TopLeft
+            1 => (0.96, 0.06),  // TopRight
+            2 => (0.04, 0.94),  // BottomLeft
+            3 => (0.96, 0.94),  // BottomRight
+            4 => (-0.02, 0.50), // MidLeft
+            _ => (1.02, 0.50),  // MidRight
+        };
+        let cx = card_rect.left() + card_rect.width() * nx;
+        let cy = card_rect.top() + card_rect.height() * ny;
+        out.push((
+            kind,
+            Rect::from_center_size(pos2(cx, cy), Vec2::splat(dim)),
+            rot,
+            slot_idx,
+        ));
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
-fn paint_block_decor_watermark(
+fn paint_seeded_block_decor(
     painter: &egui::Painter,
     card_rect: Rect,
     card_r: CornerRadius,
     level: M3eBlockDecorLevel,
-    kind: M3eShapeKind,
-    shape_rect: Rect,
-    ink: Color32,
+    widget_id: &str,
+    seed: u64,
+    inks: [Color32; 3],
     base_alpha: f32,
 ) {
-    let alpha = block_decor_alpha(level, base_alpha);
+    let base = base_alpha.clamp(0.05, 0.10);
+    let alpha = block_decor_alpha(level, base);
     if alpha <= 0.005 {
         return;
     }
-    paint_rounded_clipped_shape(
-        painter,
-        shape_rect,
-        kind,
-        card_rect,
-        card_r,
-        unorm_tint(ink, alpha),
-    );
+    let slots = select_seeded_block_decor_slots(card_rect, widget_id, seed, level);
+    for (kind, shape_rect, rot, slot_idx) in slots {
+        let slot_alpha = (alpha * (1.0 - (slot_idx as f32) * 0.14)).clamp(0.02, 0.10);
+        paint_rounded_clipped_shape_rotated(
+            painter,
+            shape_rect,
+            kind,
+            rot,
+            card_rect,
+            card_r,
+            unorm_tint(inks[slot_idx % inks.len()], slot_alpha),
+        );
+    }
 }
 
 #[inline]
@@ -1792,7 +1924,7 @@ pub fn render_bento_canvas(
                                 WIDGET_HEATMAP => render_heatmap_widget(
                                     ui,
                                     cell_rect,
-                                    config.block_decor_level,
+                                    config,
                                     bento.edit_mode,
                                     &input,
                                     card_r,
@@ -1801,7 +1933,7 @@ pub fn render_bento_canvas(
                                 WIDGET_STATS => render_stats_widget(
                                     ui,
                                     cell_rect,
-                                    config.block_decor_level,
+                                    config,
                                     bento.edit_mode,
                                     &input,
                                     card_r,
@@ -2032,7 +2164,7 @@ fn render_living_album_disc(
         config.motion_preset,
         dt,
     );
-    if art_moving || playing_live {
+    if art_moving {
         out.needs_repaint = true;
     }
     if playing_live {
@@ -2409,18 +2541,14 @@ fn render_player_card(
     }
 
     ui.painter().rect_filled(card_rect, card_r, card_fill);
-    let wm_dim = card_rect.height().min(card_rect.width()) * 0.56;
-    paint_block_decor_watermark(
+    paint_seeded_block_decor(
         ui.painter(),
         card_rect,
         card_r,
         config.block_decor_level,
-        M3eShapeKind::Cookie12,
-        Rect::from_center_size(
-            pos2(card_rect.right() - wm_dim * 0.20, card_rect.top() + wm_dim * 0.24),
-            Vec2::splat(wm_dim),
-        ),
-        palette.primary,
+        WIDGET_PLAYER_CONTROLS,
+        config.backdrop_seed,
+        [palette.primary, palette.tertiary, palette.secondary],
         0.075,
     );
     let wave_alpha = block_decor_alpha(config.block_decor_level, 0.11);
@@ -3343,11 +3471,13 @@ pub fn compute_recent_carousel_layout(
     caption_h: f32,
 ) -> (f32, f32) {
     let min_tile = 48.0_f32;
-    let max_tile = 180.0_f32;
+    let max_tile = 124.0_f32;
+    let gap = base_gap.clamp(14.0, 16.0);
+    // Size tiles so 3 complete cards + a 4th card peek (~45%) fit cleanly across the carousel.
+    let w_cap = ((avail_w - gap * 3.0) / 3.45).clamp(min_tile, max_tile);
     let h_cap = (avail_h - caption_h).clamp(min_tile, max_tile);
-    let w_cap = ((avail_w - base_gap) * 0.5).clamp(min_tile, max_tile);
-    let tile_dim = h_cap.min(w_cap.max(h_cap * 0.85)).clamp(min_tile, max_tile);
-    (tile_dim, base_gap.max(6.0))
+    let tile_dim = h_cap.min(w_cap).clamp(min_tile, max_tile);
+    (tile_dim, gap)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3370,19 +3500,15 @@ fn render_recent_recommended_card(
     let (card_fill, card_fg, card_muted) = safe_role.resolve(palette);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
 
-    let wm_dim = card_rect.height().min(card_rect.width()) * 0.62;
-    paint_block_decor_watermark(
+    paint_seeded_block_decor(
         ui.painter(),
         card_rect,
         card_r,
         config.block_decor_level,
-        M3eShapeKind::Puffy,
-        Rect::from_center_size(
-            pos2(card_rect.right() - wm_dim * 0.22, card_rect.bottom() - wm_dim * 0.20),
-            Vec2::splat(wm_dim),
-        ),
-        palette.secondary,
-        0.08,
+        WIDGET_QUICK_PICKS,
+        config.backdrop_seed,
+        [palette.secondary, palette.primary, palette.tertiary],
+        0.075,
     );
 
     let inner = card_rect.shrink2(vec2(18.0, 14.0));
@@ -3466,10 +3592,10 @@ fn render_recent_recommended_card(
                 return;
             }
 
-            let base_gap = if inner.width() < 340.0 { 8.0 } else { 12.0 };
+            let base_gap = if inner.width() >= 520.0 { 16.0 } else { 14.0 };
             let avail_rect = ui.available_rect_before_wrap();
             let avail_w = avail_rect.width().max(64.0);
-            let caption_h = 20.0;
+            let caption_h = 40.0;
             let avail_h = avail_rect.height().max(48.0 + caption_h);
             let (tile_dim, tile_gap) =
                 compute_recent_carousel_layout(avail_w, avail_h, base_gap, caption_h);
@@ -3620,8 +3746,8 @@ fn render_recent_recommended_card(
                         }
 
                         let cap_rect = Rect::from_min_max(
-                            pos2(col_rect.left(), art_rect.bottom() + 2.0),
-                            col_rect.max,
+                            pos2(col_rect.left() + 2.0, art_rect.bottom() + 8.0),
+                            pos2((col_rect.right() - 2.0).max(col_rect.left() + 22.0), col_rect.bottom()),
                         );
                         ui.scope_builder(
                             UiBuilder::new()
@@ -3629,14 +3755,27 @@ fn render_recent_recommended_card(
                                 .max_rect(cap_rect),
                             |ui| {
                                 ui.set_clip_rect(cap_rect.intersect(row_clip));
+                                ui.spacing_mut().item_spacing.y = 1.5;
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&track.title)
-                                            .font(font_medium(ui.ctx(), 11.5))
+                                            .font(font_semibold(ui.ctx(), 12.0))
                                             .color(card_fg),
                                     )
-                                    .truncate(),
+                                    .truncate()
+                                    .selectable(false),
                                 );
+                                if !track.artist.trim().is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&track.artist)
+                                                .font(font_medium(ui.ctx(), 10.5))
+                                                .color(card_muted),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    );
+                                }
                             },
                         );
                     }
@@ -3723,6 +3862,16 @@ fn render_queue_card(
     };
     let (card_fill, _, _) = safe_role.resolve(palette);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
+    paint_seeded_block_decor(
+        ui.painter(),
+        card_rect,
+        card_r,
+        config.block_decor_level,
+        WIDGET_UP_NEXT,
+        config.backdrop_seed,
+        [palette.primary, palette.secondary, palette.tertiary],
+        0.055,
+    );
     if bento.up_next_flash.value > 0.01 {
         let flash_alpha = (bento.up_next_flash.value * 0.20).clamp(0.0, 0.20);
         ui.painter()
@@ -4150,7 +4299,7 @@ fn format_stat_duration_parts(secs: u64, lang: AppLanguage) -> (String, &'static
 fn render_heatmap_widget(
     ui: &mut Ui,
     card_rect: Rect,
-    block_decor: M3eBlockDecorLevel,
+    config: &M3eConfig,
     edit_mode: bool,
     input: &BentoRenderInput<'_>,
     card_r: CornerRadius,
@@ -4159,18 +4308,14 @@ fn render_heatmap_widget(
     let palette = input.palette;
     let (card_fill, card_fg, _) = role.resolve(palette);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
-    let wm_dim = card_rect.height().min(card_rect.width()) * 0.54;
-    paint_block_decor_watermark(
+    paint_seeded_block_decor(
         ui.painter(),
         card_rect,
         card_r,
-        block_decor,
-        M3eShapeKind::Arch,
-        Rect::from_center_size(
-            pos2(card_rect.right() - wm_dim * 0.18, card_rect.bottom() - wm_dim * 0.16),
-            Vec2::splat(wm_dim),
-        ),
-        palette.primary,
+        config.block_decor_level,
+        WIDGET_HEATMAP,
+        config.backdrop_seed,
+        [palette.primary, palette.tertiary, palette.secondary],
         0.075,
     );
     let inner = card_rect.shrink2(vec2(16.0, 12.0));
@@ -4319,15 +4464,36 @@ fn render_heatmap_widget(
 fn render_stats_widget(
     ui: &mut Ui,
     card_rect: Rect,
-    block_decor: M3eBlockDecorLevel,
+    config: &M3eConfig,
     edit_mode: bool,
     input: &BentoRenderInput<'_>,
     card_r: CornerRadius,
     role: BentoSurfaceRole,
 ) {
+    let block_decor = config.block_decor_level;
     let palette = input.palette;
     let (card_fill, card_fg, card_muted) = role.resolve(palette);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
+    paint_seeded_block_decor(
+        ui.painter(),
+        card_rect,
+        card_r,
+        config.block_decor_level,
+        WIDGET_NOTE,
+        config.backdrop_seed,
+        [palette.secondary, palette.tertiary, palette.primary],
+        0.055,
+    );
+    paint_seeded_block_decor(
+        ui.painter(),
+        card_rect,
+        card_r,
+        block_decor,
+        WIDGET_STATS,
+        config.backdrop_seed,
+        [palette.primary, palette.secondary, palette.tertiary],
+        0.055,
+    );
     let inner = card_rect.shrink2(vec2(16.0, 12.0));
     let tile_r = concentric_corner_radius(f32::from(card_r.nw), 10.0);
     let edit_inset = if edit_mode { 26.0 } else { 0.0 };
@@ -4372,7 +4538,6 @@ fn render_stats_widget(
                     today_num,
                     today_unit,
                     (stats.today_seconds as f32 / 3600.0).clamp(0.15, 1.0),
-                    M3eShapeKind::Cookie9,
                     M3eShapeKind::Clover4,
                     palette.primary_container,
                     palette.on_primary_container,
@@ -4383,7 +4548,6 @@ fn render_stats_widget(
                     last7_num,
                     last7_unit,
                     (stats.last_7d_seconds as f32 / 25_200.0).clamp(0.15, 1.0),
-                    M3eShapeKind::Clover4,
                     M3eShapeKind::Cookie6Sided,
                     palette.secondary_container,
                     palette.on_secondary_container,
@@ -4394,7 +4558,6 @@ fn render_stats_widget(
                     streak_num,
                     streak_unit,
                     (stats.active_streak_days as f32 / 14.0).clamp(0.15, 1.0),
-                    M3eShapeKind::Pill,
                     M3eShapeKind::SoftBurst,
                     palette.tertiary_container,
                     palette.on_tertiary_container,
@@ -4405,8 +4568,7 @@ fn render_stats_widget(
                     stats.total_tracks.to_string(),
                     total_unit,
                     (stats.total_tracks as f32 / 100.0).clamp(0.15, 1.0),
-                    M3eShapeKind::Circle,
-                    M3eShapeKind::Pill,
+                    M3eShapeKind::Cookie9,
                     palette.primary_container,
                     palette.on_primary_container,
                     palette.primary,
@@ -4451,7 +4613,6 @@ fn render_stats_widget(
                             unit_str,
                             frac,
                             shape_kind,
-                            decor_kind,
                             badge_bg,
                             badge_fg,
                             ind_col,
@@ -4464,22 +4625,20 @@ fn render_stats_widget(
                                 tile_r,
                                 palette.surface_container_high,
                             );
-                            let wm_dim = tile_h.min(tile_w) * 0.86;
-                            paint_block_decor_watermark(
+                            paint_seeded_block_decor(
                                 ui.painter(),
                                 tile_rect,
                                 tile_r,
                                 block_decor,
-                                *decor_kind,
-                                Rect::from_center_size(
-                                    pos2(
-                                        tile_rect.right() - wm_dim * 0.16,
-                                        tile_rect.bottom() - wm_dim * 0.18,
-                                    ),
-                                    Vec2::splat(wm_dim),
-                                ),
-                                *ind_col,
-                                0.08,
+                                match idx {
+                                    0 => "stats_tile_0",
+                                    1 => "stats_tile_1",
+                                    2 => "stats_tile_2",
+                                    _ => "stats_tile_3",
+                                },
+                                config.backdrop_seed,
+                                [*ind_col, palette.secondary, palette.tertiary],
+                                0.07,
                             );
                         }
                         let text_rect = tile_rect.shrink2(vec2(10.0, pad_y));
@@ -4543,46 +4702,103 @@ fn render_stats_widget(
                             );
                             paint_filled_shape(&clipped, badge_rect, *shape_kind, *badge_bg);
                             let bc = badge_rect.center();
-                            let br = badge_dim * 0.25;
+                            let br = (badge_dim * 0.25).max(4.0);
                             match idx {
                                 0 => {
-                                    let st = Stroke::new(1.4_f32, *badge_fg);
-                                    clipped.line_segment([bc, pos2(bc.x, bc.y - br)], st);
-                                    clipped.line_segment([bc, pos2(bc.x + br * 0.8, bc.y)], st);
+                                    // Crisp rounded stopwatch / clock vector glyph.
+                                    let sw = (badge_dim * 0.075).clamp(1.6, 2.0);
+                                    let st = Stroke::new(sw, *badge_fg);
+                                    let ring_r = br * 0.88;
+                                    let clock_c = pos2(bc.x, bc.y + br * 0.08);
+                                    clipped.circle_stroke(clock_c, ring_r, st);
+                                    clipped.line_segment(
+                                        [
+                                            pos2(clock_c.x - br * 0.22, clock_c.y - ring_r - 1.6),
+                                            pos2(clock_c.x + br * 0.22, clock_c.y - ring_r - 1.6),
+                                        ],
+                                        st,
+                                    );
+                                    clipped.line_segment(
+                                        [clock_c, pos2(clock_c.x, clock_c.y - ring_r * 0.58)],
+                                        st,
+                                    );
+                                    clipped.line_segment(
+                                        [
+                                            clock_c,
+                                            pos2(clock_c.x + ring_r * 0.48, clock_c.y + ring_r * 0.18),
+                                        ],
+                                        st,
+                                    );
+                                    clipped.circle_filled(clock_c, sw * 0.6, *badge_fg);
                                 }
                                 1 => {
-                                    for (bi, bh) in [0.55_f32, 0.95, 0.72].into_iter().enumerate() {
-                                        let bx = bc.x + (bi as f32 - 1.0) * (br * 0.68);
-                                        let h = br * 1.6 * bh;
+                                    // Crisp 4-bar rounded equalizer glyph.
+                                    let bars = [0.46_f32, 0.92, 0.66, 0.80];
+                                    let span = br * 1.65;
+                                    let bar_w = (br * 0.28).clamp(1.8, 2.8);
+                                    let step = span / 3.0;
+                                    let base_y = bc.y + br * 0.78;
+                                    let max_h = br * 1.56;
+                                    let bar_r = CornerRadius::same((bar_w * 0.5).ceil() as u8);
+                                    for (bi, bh) in bars.into_iter().enumerate() {
+                                        let bx = bc.x - span * 0.5 + (bi as f32) * step;
+                                        let h = (max_h * bh).max(bar_w + 1.0);
                                         clipped.rect_filled(
                                             Rect::from_min_max(
-                                                pos2(bx - 1.2, bc.y + br * 0.7 - h),
-                                                pos2(bx + 1.2, bc.y + br * 0.7),
+                                                pos2(bx - bar_w * 0.5, base_y - h),
+                                                pos2(bx + bar_w * 0.5, base_y),
                                             ),
-                                            CornerRadius::same(1),
+                                            bar_r,
                                             *badge_fg,
                                         );
                                     }
                                 }
                                 2 => {
-                                    let pts = vec![
-                                        pos2(bc.x, bc.y - br),
-                                        pos2(bc.x + br * 0.75, bc.y),
-                                        pos2(bc.x, bc.y + br),
-                                        pos2(bc.x - br * 0.75, bc.y),
+                                    // Crisp filled M3E flame streak silhouette (triangulated fan Mesh).
+                                    let outer_pts = [
+                                        pos2(bc.x + br * 0.10, bc.y - br * 0.98),
+                                        pos2(bc.x + br * 0.54, bc.y - br * 0.36),
+                                        pos2(bc.x + br * 0.74, bc.y + br * 0.20),
+                                        pos2(bc.x + br * 0.50, bc.y + br * 0.74),
+                                        pos2(bc.x, bc.y + br * 0.92),
+                                        pos2(bc.x - br * 0.52, bc.y + br * 0.72),
+                                        pos2(bc.x - br * 0.70, bc.y + br * 0.16),
+                                        pos2(bc.x - br * 0.44, bc.y - br * 0.34),
+                                        pos2(bc.x - br * 0.16, bc.y - br * 0.14),
                                     ];
-                                    clipped.add(egui::Shape::convex_polygon(
-                                        pts,
-                                        *badge_fg,
-                                        Stroke::NONE,
-                                    ));
+                                    let mut flame = egui::Mesh::default();
+                                    let f_center = pos2(bc.x, bc.y + br * 0.22);
+                                    flame.vertices.push(egui::epaint::Vertex {
+                                        pos: f_center,
+                                        uv: egui::epaint::WHITE_UV,
+                                        color: *badge_fg,
+                                    });
+                                    for &pt in &outer_pts {
+                                        flame.vertices.push(egui::epaint::Vertex {
+                                            pos: pt,
+                                            uv: egui::epaint::WHITE_UV,
+                                            color: *badge_fg,
+                                        });
+                                    }
+                                    let n = outer_pts.len() as u32;
+                                    for k in 0..n {
+                                        flame
+                                            .indices
+                                            .extend_from_slice(&[0, 1 + k, 1 + ((k + 1) % n)]);
+                                    }
+                                    clipped.add(egui::Shape::mesh(flame));
+                                    clipped.circle_filled(
+                                        pos2(bc.x, bc.y + br * 0.42),
+                                        br * 0.26,
+                                        *badge_bg,
+                                    );
                                 }
                                 _ => {
                                     paint_icon(
                                         &clipped,
                                         IconKey::MusicNote,
                                         bc,
-                                        badge_dim * 0.48,
+                                        badge_dim * 0.50,
                                         *badge_fg,
                                     );
                                 }
@@ -4647,120 +4863,36 @@ fn clock_time_greeting(hour: u8, lang: AppLanguage) -> &'static str {
     }
 }
 
-/// Paints sculpted geometric M3E Custom Vector / Shape-Cut Numerals (`0`..=`9`).
-fn paint_m3e_vector_digit(painter: &egui::Painter, rect: Rect, digit: u8, color: Color32) {
-    let w = rect.width().max(4.0);
-    let h = rect.height().max(6.0);
-    let sw = (w * 0.27).clamp(2.4, 8.5);
-    let r = sw * 0.5;
-    let x0 = rect.left() + r;
-    let x1 = rect.right() - r;
-    let xm = rect.center().x;
-    let y0 = rect.top() + r;
-    let y1 = rect.bottom() - r;
-    let ym = rect.center().y;
-    let stroke = Stroke::new(sw, color);
-
-    let draw_polyline = |pts: &[Pos2]| {
-        if let Some(&first) = pts.first() {
-            painter.circle_filled(first, r, color);
-        }
-        if let Some(&last) = pts.last() {
-            painter.circle_filled(last, r, color);
-        }
-        for pair in pts.windows(2) {
-            painter.line_segment([pair[0], pair[1]], stroke);
-            painter.circle_filled(pair[1], r, color);
-        }
-    };
-    let draw_arc = |center: Pos2, rx: f32, ry: f32, a0: f32, a1: f32| {
-        const N: usize = 12;
-        let pts: Vec<Pos2> = (0..=N)
-            .map(|i| {
-                let a = a0 + (a1 - a0) * (i as f32 / N as f32);
-                pos2(center.x + rx * a.cos(), center.y + ry * a.sin())
-            })
-            .collect();
-        draw_polyline(&pts);
-    };
-
-    match digit {
-        0 => {
-            painter.rect_stroke(
-                rect,
-                corner_u8(w * 0.5),
-                stroke,
-                StrokeKind::Inside,
-            );
-        }
-        1 => {
-            draw_polyline(&[pos2(x0 + w * 0.10, y0 + h * 0.16), pos2(xm + w * 0.06, y0), pos2(xm + w * 0.06, y1)]);
-            draw_polyline(&[pos2(x0 + w * 0.12, y1), pos2(x1 - w * 0.08, y1)]);
-        }
-        2 => {
-            let ry = (ym - y0) * 0.85;
-            let top_c = pos2(xm, y0 + ry * 0.72);
-            draw_arc(top_c, (x1 - x0) * 0.5, ry * 0.72, std::f32::consts::PI * 1.05, std::f32::consts::TAU * 0.98);
-            draw_polyline(&[pos2(x1, top_c.y + ry * 0.15), pos2(x0, y1), pos2(x1, y1)]);
-        }
-        3 => {
-            let rx = (x1 - x0) * 0.5;
-            let ry = (ym - y0) * 0.5;
-            draw_arc(pos2(xm, y0 + ry), rx, ry, -std::f32::consts::PI * 0.88, std::f32::consts::FRAC_PI_2);
-            draw_arc(pos2(xm, y1 - ry), rx, ry, -std::f32::consts::FRAC_PI_2, std::f32::consts::PI * 0.88);
-        }
-        4 => {
-            let bar_y = ym + h * 0.06;
-            let stem_x = x1 - w * 0.14;
-            draw_polyline(&[pos2(stem_x, y0), pos2(x0, bar_y), pos2(x1, bar_y)]);
-            draw_polyline(&[pos2(stem_x, y0), pos2(stem_x, y1)]);
-        }
-        5 => {
-            let rx = (x1 - x0) * 0.5;
-            let ry = (y1 - ym) * 0.52;
-            draw_polyline(&[pos2(x1 - w * 0.04, y0), pos2(x0 + w * 0.04, y0), pos2(x0 + w * 0.04, ym - h * 0.04)]);
-            draw_arc(pos2(xm, y1 - ry), rx, ry, -std::f32::consts::PI * 0.75, std::f32::consts::PI * 0.85);
-        }
-        6 => {
-            let bowl_r = ((x1 - x0) * 0.5).min((y1 - ym) * 0.52);
-            let bowl_c = pos2(xm, y1 - bowl_r);
-            painter.circle_stroke(bowl_c, bowl_r, stroke);
-            draw_polyline(&[pos2(x1 - w * 0.14, y0), pos2(x0 + w * 0.06, ym), pos2(bowl_c.x - bowl_r, bowl_c.y)]);
-        }
-        7 => {
-            draw_polyline(&[pos2(x0, y0), pos2(x1, y0), pos2(xm - w * 0.06, y1)]);
-        }
-        8 => {
-            let rx = (x1 - x0) * 0.46;
-            let r_top = ((ym - y0) * 0.48).min(rx);
-            let r_bot = ((y1 - ym) * 0.52).min(rx * 1.04);
-            painter.circle_stroke(pos2(xm, y0 + r_top), r_top, stroke);
-            painter.circle_stroke(pos2(xm, y1 - r_bot), r_bot, stroke);
-        }
-        9 => {
-            let bowl_r = ((x1 - x0) * 0.5).min((ym - y0) * 0.52);
-            let bowl_c = pos2(xm, y0 + bowl_r);
-            painter.circle_stroke(bowl_c, bowl_r, stroke);
-            draw_polyline(&[pos2(bowl_c.x + bowl_r, bowl_c.y), pos2(x1 - w * 0.08, ym), pos2(x0 + w * 0.18, y1)]);
-        }
-        _ => {}
+/// Computes unclipped `(center, radius)` for the Clock time-of-day emblem, keeping `1.54×`
+/// concentric echo rings strictly inside `card_rect` with `>= 1.65×` edge clearance.
+pub(crate) fn compute_clock_emblem_geometry(
+    card_rect: Rect,
+    wide_horiz: bool,
+    edit_inset: f32,
+) -> (Pos2, f32) {
+    let inner = card_rect.shrink2(vec2(18.0, 14.0));
+    if wide_horiz {
+        let badge_r = (inner.height() * 0.22)
+            .clamp(12.0, 20.0)
+            .min((card_rect.height() * 0.46) / 1.65)
+            .max(8.0);
+        let inset = badge_r * 1.65;
+        let cx = (card_rect.left() + inset.max(24.0)).min(card_rect.center().x);
+        let cy = card_rect
+            .center()
+            .y
+            .clamp(card_rect.top() + inset, (card_rect.bottom() - inset).max(card_rect.top() + inset));
+        (pos2(cx, cy), badge_r)
+    } else {
+        let badge_r = (inner.height() * 0.13)
+            .clamp(10.0, 17.0)
+            .min((card_rect.height() * 0.45) / 1.65)
+            .max(8.0);
+        let inset = badge_r * 1.65;
+        let cx = (card_rect.right() - edit_inset - inset).max(card_rect.left() + inset);
+        let cy = (card_rect.top() + inset).min((card_rect.bottom() - inset).max(card_rect.top() + inset));
+        (pos2(cx, cy), badge_r)
     }
-}
-
-fn paint_m3e_vector_two_digits(
-    painter: &egui::Painter,
-    rect: Rect,
-    val: u8,
-    color: Color32,
-) {
-    let tens = (val / 10) % 10;
-    let ones = val % 10;
-    let gap = (rect.width() * 0.10).clamp(3.0, 8.0);
-    let digit_w = ((rect.width() - gap) * 0.5).max(4.0);
-    let d0 = Rect::from_min_size(rect.min, vec2(digit_w, rect.height()));
-    let d1 = Rect::from_min_size(pos2(d0.right() + gap, rect.top()), vec2(digit_w, rect.height()));
-    paint_m3e_vector_digit(painter, d0, tens, color);
-    paint_m3e_vector_digit(painter, d1, ones, color);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4789,7 +4921,7 @@ fn render_clock_widget(
         out.coarse_repaint_after = Some(Duration::from_secs(u64::from(secs_left)));
     }
 
-    let inner = card_rect.shrink2(vec2(16.0, 12.0));
+    let inner = card_rect.shrink2(vec2(18.0, 14.0));
     let edit_inset = if edit_mode { 26.0 } else { 0.0 };
     let hh_str = format!("{:02}", now.hour);
     let mm_str = format!("{:02}", now.minute);
@@ -4819,40 +4951,37 @@ fn render_clock_widget(
         }
     };
 
-    let bg_shape_dim = (card_rect.height() * 0.90).clamp(48.0, 124.0);
-    paint_block_decor_watermark(
+    paint_seeded_block_decor(
         ui.painter(),
         card_rect,
         card_r,
         config.block_decor_level,
-        M3eShapeKind::SoftBurst,
-        Rect::from_center_size(
-            pos2(card_rect.right() - bg_shape_dim * 0.16, card_rect.bottom() - bg_shape_dim * 0.16),
-            Vec2::splat(bg_shape_dim),
-        ),
-        card_fg,
-        0.09,
+        WIDGET_CLOCK,
+        config.backdrop_seed,
+        [card_fg, palette.tertiary, palette.primary],
+        0.075,
     );
 
     let wide_horiz = (placement.w >= 4 && placement.h == 2)
         || (inner.width() / inner.height().max(1.0) >= 2.1 && inner.width() >= 250.0);
 
     let paint_emblem_with_echoes = |painter: &egui::Painter, center: Pos2, radius: f32| {
+        let card_clipped = painter.with_clip_rect(card_rect.intersect(painter.clip_rect()));
         let ring_alpha = block_decor_alpha(config.block_decor_level, 0.22);
         if ring_alpha > 0.005 {
-            painter.circle_stroke(
+            card_clipped.circle_stroke(
                 center,
                 radius * 1.28,
                 Stroke::new(1.2_f32, unorm_tint(card_fg, ring_alpha)),
             );
-            painter.circle_stroke(
+            card_clipped.circle_stroke(
                 center,
                 radius * 1.54,
                 Stroke::new(1.0_f32, unorm_tint(card_fg, ring_alpha * 0.55)),
             );
         }
         paint_time_of_day_emblem(
-            painter,
+            &card_clipped,
             center,
             radius,
             now.hour,
@@ -4867,11 +4996,11 @@ fn render_clock_widget(
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
 
             if wide_horiz {
-                let badge_r = (inner.height() * 0.24).clamp(14.0, 22.0);
-                let badge_cx = inner.left() + badge_r;
-                paint_emblem_with_echoes(ui.painter(), pos2(badge_cx, inner.center().y), badge_r);
-                let time_left = badge_cx + badge_r + 14.0;
-                let left_w = ((inner.width() * 0.48).max(128.0) - (badge_r * 2.0 + 14.0)).max(74.0);
+                let (badge_center, badge_r) =
+                    compute_clock_emblem_geometry(card_rect, true, edit_inset);
+                paint_emblem_with_echoes(ui.painter(), badge_center, badge_r);
+                let time_left = (badge_center.x + badge_r * 1.54 + 12.0).max(inner.left());
+                let left_w = (inner.width() * 0.52 - (time_left - inner.left())).clamp(88.0, 260.0);
                 let left_rect = Rect::from_min_size(
                     pos2(time_left, inner.top()),
                     vec2(left_w, inner.height()),
@@ -4880,74 +5009,54 @@ fn render_clock_widget(
                     pos2(left_rect.right() + 12.0, inner.top()),
                     pos2((inner.right() - edit_inset).max(left_rect.right() + 24.0), inner.bottom()),
                 );
-                if config.expressive_decor_type {
-                    let digit_h = (inner.height() * 0.62).clamp(24.0, 52.0);
-                    let pair_w = ((left_w - 14.0) * 0.44).clamp(24.0, digit_h * 1.15);
-                    let colon_w = 10.0;
-                    let sx = left_rect.left();
-                    let sy = left_rect.center().y - digit_h * 0.5;
-                    paint_m3e_vector_two_digits(
-                        ui.painter(),
-                        Rect::from_min_size(pos2(sx, sy), vec2(pair_w, digit_h)),
-                        now.hour,
-                        card_fg,
-                    );
-                    let dot_r = (digit_h * 0.075).clamp(2.0, 4.0);
-                    let cx = sx + pair_w + colon_w * 0.5;
-                    ui.painter().circle_filled(
-                        pos2(cx, sy + digit_h * 0.34),
-                        dot_r,
-                        accent_second,
-                    );
-                    ui.painter().circle_filled(
-                        pos2(cx, sy + digit_h * 0.66),
-                        dot_r,
-                        accent_second,
-                    );
-                    paint_m3e_vector_two_digits(
-                        ui.painter(),
-                        Rect::from_min_size(pos2(sx + pair_w + colon_w, sy), vec2(pair_w, digit_h)),
-                        now.minute,
-                        accent_second,
-                    );
+                let (time_size, num_font) = if config.expressive_decor_type {
+                    let sz = (inner.height() * 0.64).min(left_w * 0.42).clamp(30.0, 56.0);
+                    (sz, font_display_tall(ui.ctx(), sz))
                 } else {
-                    let time_size = (inner.height() * 0.52).min(left_w * 0.34).clamp(22.0, 46.0);
-                    let mut job = LayoutJob::default();
-                    job.append(
-                        &hh_str,
-                        0.0,
-                        TextFormat {
-                            font_id: font_display_round(ui.ctx(), time_size),
-                            color: card_fg,
-                            ..Default::default()
-                        },
-                    );
-                    job.append(
-                        ":",
-                        0.0,
-                        TextFormat {
-                            font_id: font_display_round(ui.ctx(), time_size * 0.9),
-                            color: card_muted,
-                            ..Default::default()
-                        },
-                    );
-                    job.append(
-                        &mm_str,
-                        0.0,
-                        TextFormat {
-                            font_id: font_display_round(ui.ctx(), time_size),
-                            color: accent_second,
-                            ..Default::default()
-                        },
-                    );
-                    let g = ui.painter().layout_job(job);
-                    ui.painter()
-                        .galley(pos2(left_rect.left(), left_rect.center().y - g.size().y * 0.5), g, card_fg);
-                }
+                    let sz = (inner.height() * 0.48).min(left_w * 0.34).clamp(22.0, 42.0);
+                    (sz, font_display_round(ui.ctx(), sz))
+                };
+                let mut job = LayoutJob::default();
+                job.append(
+                    &hh_str,
+                    0.0,
+                    TextFormat {
+                        font_id: num_font.clone(),
+                        color: card_fg,
+                        ..Default::default()
+                    },
+                );
+                job.append(
+                    ":",
+                    0.0,
+                    TextFormat {
+                        font_id: font_display_round(ui.ctx(), time_size * 0.88),
+                        color: card_muted,
+                        ..Default::default()
+                    },
+                );
+                job.append(
+                    &mm_str,
+                    0.0,
+                    TextFormat {
+                        font_id: num_font,
+                        color: accent_second,
+                        ..Default::default()
+                    },
+                );
+                let g = ui.painter().layout_job(job);
+                let clipped_left =
+                    ui.painter().with_clip_rect(left_rect.intersect(ui.clip_rect()));
+                clipped_left.galley(
+                    pos2(left_rect.left(), left_rect.center().y - g.size().y * 0.5),
+                    g,
+                    card_fg,
+                );
+
                 let greet_g = ui.painter().layout_no_wrap(
                     greeting_str.to_string(),
-                    font_display_slant(ui.ctx(), 15.5),
-                    card_fg,
+                    font_semibold(ui.ctx(), 16.0),
+                    unorm_tint(card_fg, 0.92),
                 );
                 let date_g = ui.painter().layout_no_wrap(
                     date_str,
@@ -4957,97 +5066,103 @@ fn render_clock_widget(
                 let stack_h = greet_g.size().y + 4.0 + date_g.size().y;
                 let stack_y = (right_rect.center().y - stack_h * 0.5).max(right_rect.top());
                 let clipped = ui.painter().with_clip_rect(right_rect.intersect(ui.clip_rect()));
-                clipped.galley(pos2(right_rect.left(), stack_y), greet_g, card_fg);
+                clipped.galley(
+                    pos2(right_rect.left(), stack_y),
+                    greet_g,
+                    unorm_tint(card_fg, 0.92),
+                );
                 clipped.galley(
                     pos2(right_rect.left(), stack_y + stack_h - date_g.size().y),
                     date_g,
                     card_muted,
                 );
             } else {
-                let badge_r = (inner.height() * 0.14).clamp(11.0, 18.0);
+                let (badge_center, badge_r) =
+                    compute_clock_emblem_geometry(card_rect, false, edit_inset);
                 let show_emblem = inner.width() >= 130.0 && inner.height() >= 84.0;
                 if show_emblem {
-                    let badge_cx = (inner.right() - edit_inset - badge_r).max(inner.left() + badge_r);
-                    let badge_cy = inner.top() + badge_r;
-                    paint_emblem_with_echoes(ui.painter(), pos2(badge_cx, badge_cy), badge_r);
+                    paint_emblem_with_echoes(ui.painter(), badge_center, badge_r);
                 }
-                let greet_g = ui.painter().layout_no_wrap(
+                let greet_col = unorm_tint(card_fg, 0.92);
+                let greet_max_w = if show_emblem {
+                    (badge_center.x - badge_r * 1.54 - 8.0 - inner.left()).max(54.0)
+                } else {
+                    inner.width().max(54.0)
+                };
+                let greet_g = ui.painter().layout(
                     greeting_str.to_string(),
-                    font_display_slant(ui.ctx(), 12.5),
-                    card_muted,
+                    font_semibold(ui.ctx(), 15.5),
+                    greet_col,
+                    greet_max_w,
                 );
-                let date_g = ui.painter().layout_no_wrap(
+                let date_g = ui.painter().layout(
                     date_str,
-                    font_medium(ui.ctx(), 11.5),
+                    font_medium(ui.ctx(), 12.0),
                     card_muted,
+                    inner.width().max(54.0),
                 );
                 let greet_h = greet_g.size().y;
                 let date_h = date_g.size().y;
                 let stacked = inner.height() >= 132.0;
                 let clipped = ui.painter().with_clip_rect(inner.intersect(ui.clip_rect()));
-                clipped.galley(pos2(inner.left(), inner.top()), greet_g, card_muted);
+                clipped.galley(pos2(inner.left(), inner.top()), greet_g, greet_col);
 
-                let mid_top = inner.top() + greet_h + 4.0;
-                let mid_bot = (inner.bottom() - date_h - 4.0).max(mid_top + 24.0);
+                let mid_top = inner.top() + greet_h + 6.0;
+                let mid_bot = (inner.bottom() - date_h - 6.0).max(mid_top + 24.0);
                 let mid_h = (mid_bot - mid_top).max(24.0);
-                let max_num_w = (inner.width() - if show_emblem { badge_r * 2.4 } else { 0.0 }).max(48.0);
+                let max_num_w = (inner.width() - if show_emblem { badge_r * 2.2 } else { 0.0 })
+                    .max(64.0);
 
                 if stacked {
-                    let row_gap = 6.0;
-                    let each_h = ((mid_h - row_gap) * 0.5).clamp(18.0, 56.0);
-                    let pair_w = (each_h * 1.45).min(max_num_w);
-                    let start_y = mid_top + ((mid_h - (each_h * 2.0 + row_gap)) * 0.5).max(0.0);
                     if config.expressive_decor_type {
-                        paint_m3e_vector_two_digits(
-                            &clipped,
-                            Rect::from_min_size(pos2(inner.left(), start_y), vec2(pair_w, each_h)),
-                            now.hour,
-                            card_fg,
-                        );
-                        paint_m3e_vector_two_digits(
-                            &clipped,
-                            Rect::from_min_size(
-                                pos2(inner.left(), start_y + each_h + row_gap),
-                                vec2(pair_w, each_h),
-                            ),
-                            now.minute,
+                        let ts = (mid_h * 0.54)
+                            .min(max_num_w * 0.72)
+                            .clamp(42.0, 60.0)
+                            .min((mid_h * 0.58).max(26.0));
+                        let f = font_display_round(ui.ctx(), ts);
+                        let hg = clipped.layout_no_wrap(hh_str, f.clone(), card_fg);
+                        let mg = clipped.layout_no_wrap(mm_str, f, accent_second);
+                        let line_step = (hg.size().y * 0.84).max(20.0);
+                        let total_h = line_step + mg.size().y;
+                        let start_y = mid_top + ((mid_h - total_h) * 0.5).max(0.0);
+                        clipped.galley(pos2(inner.left(), start_y), hg, card_fg);
+                        clipped.galley(
+                            pos2(inner.left(), start_y + line_step),
+                            mg,
                             accent_second,
                         );
                     } else {
-                        let ts = (each_h * 0.92).clamp(18.0, 44.0);
-                        let hg = clipped.layout_no_wrap(hh_str, font_display_round(ui.ctx(), ts), card_fg);
-                        let mg = clipped.layout_no_wrap(mm_str, font_display_round(ui.ctx(), ts), accent_second);
+                        let ts = (mid_h * 0.42).clamp(18.0, 38.0);
+                        let f = font_display_round(ui.ctx(), ts);
+                        let hg = clipped.layout_no_wrap(hh_str, f.clone(), card_fg);
+                        let mg = clipped.layout_no_wrap(mm_str, f, accent_second);
+                        let gap = 4.0;
+                        let total_h = hg.size().y + gap + mg.size().y;
+                        let start_y = mid_top + ((mid_h - total_h) * 0.5).max(0.0);
                         clipped.galley(pos2(inner.left(), start_y), hg, card_fg);
-                        clipped.galley(pos2(inner.left(), start_y + each_h + row_gap), mg, accent_second);
+                        clipped.galley(
+                            pos2(inner.left(), start_y + total_h - mg.size().y),
+                            mg,
+                            accent_second,
+                        );
                     }
-                } else if config.expressive_decor_type {
-                    let digit_h = (mid_h * 0.84).clamp(20.0, 44.0);
-                    let pair_w = ((max_num_w - 10.0) * 0.44).clamp(20.0, digit_h * 1.15);
-                    let sy = mid_top + ((mid_h - digit_h) * 0.5).max(0.0);
-                    paint_m3e_vector_two_digits(
-                        &clipped,
-                        Rect::from_min_size(pos2(inner.left(), sy), vec2(pair_w, digit_h)),
-                        now.hour,
-                        card_fg,
-                    );
-                    let dot_r = (digit_h * 0.08).clamp(1.8, 3.5);
-                    let cx = inner.left() + pair_w + 5.0;
-                    clipped.circle_filled(pos2(cx, sy + digit_h * 0.34), dot_r, accent_second);
-                    clipped.circle_filled(pos2(cx, sy + digit_h * 0.66), dot_r, accent_second);
-                    paint_m3e_vector_two_digits(
-                        &clipped,
-                        Rect::from_min_size(pos2(inner.left() + pair_w + 10.0, sy), vec2(pair_w, digit_h)),
-                        now.minute,
-                        accent_second,
-                    );
                 } else {
-                    let time_size = (mid_h * 0.72).min(inner.width() * 0.28).clamp(20.0, 44.0);
+                    let time_size = if config.expressive_decor_type {
+                        (mid_h * 0.78).min(inner.width() * 0.30).clamp(24.0, 48.0)
+                    } else {
+                        (mid_h * 0.68).min(inner.width() * 0.28).clamp(20.0, 40.0)
+                    };
+                    let num_font = if config.expressive_decor_type {
+                        font_display_tall(ui.ctx(), time_size)
+                    } else {
+                        font_display_round(ui.ctx(), time_size)
+                    };
                     let mut job = LayoutJob::default();
                     job.append(
                         &hh_str,
                         0.0,
                         TextFormat {
-                            font_id: font_display_round(ui.ctx(), time_size),
+                            font_id: num_font.clone(),
                             color: card_fg,
                             ..Default::default()
                         },
@@ -5056,7 +5171,7 @@ fn render_clock_widget(
                         ":",
                         0.0,
                         TextFormat {
-                            font_id: font_display_round(ui.ctx(), time_size * 0.9),
+                            font_id: font_display_round(ui.ctx(), time_size * 0.88),
                             color: card_muted,
                             ..Default::default()
                         },
@@ -5065,7 +5180,7 @@ fn render_clock_widget(
                         &mm_str,
                         0.0,
                         TextFormat {
-                            font_id: font_display_round(ui.ctx(), time_size),
+                            font_id: num_font,
                             color: accent_second,
                             ..Default::default()
                         },
@@ -5099,6 +5214,16 @@ fn render_note_widget(
     let palette = input.palette;
     let (card_fill, card_fg, card_muted) = role.resolve(palette);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
+    paint_seeded_block_decor(
+        ui.painter(),
+        card_rect,
+        card_r,
+        config.block_decor_level,
+        WIDGET_NOTE,
+        config.backdrop_seed,
+        [palette.secondary, palette.tertiary, palette.primary],
+        0.055,
+    );
     let inner = card_rect.shrink2(vec2(14.0, 12.0));
     let note_bg_r = concentric_corner_radius(f32::from(card_r.nw), 14.0);
     let edit_inset = if bento.edit_mode { 26.0 } else { 0.0 };
@@ -5782,6 +5907,7 @@ mod tests {
 
         let mut time_secs = 0.0_f64;
         let mut last_motion = false;
+        let mut last_repaint = true;
         let mut last_shapes_out = egui::FullOutput::default();
         for _ in 0..90 {
             time_secs += 0.016;
@@ -5819,17 +5945,19 @@ mod tests {
                             },
                         );
                         last_motion = out.playing_motion_active;
+                        last_repaint = out.needs_repaint;
                     });
                 },
             );
         }
         assert!(last_motion);
+        assert!(!last_repaint, "calm playing between morph beats must use ~30 FPS cadence, not unthrottled needs_repaint");
         assert!(bento.hero_morph_spring.is_settled());
         assert!(bento.hero_rotation_rad > 0.0);
         assert_eq!(bento.hero_target_kind, Some(M3eShapeKind::Cookie9));
         assert!(collect_text(&last_shapes_out.shapes).contains("COOKIE 9 · LIVE"));
 
-        // Track change deterministically triggers morph to ClamShell and settles cleanly.
+        // Track change triggers Anticipation-Then-Morph windup then transitions to SoftBurst.
         if let Some(ref mut trk) = audio.active_track {
             trk.id = 88;
         }
@@ -5872,7 +6000,7 @@ mod tests {
                 },
             );
         }
-        assert_eq!(bento.hero_target_kind, Some(M3eShapeKind::ClamShell));
+        assert_eq!(bento.hero_target_kind, Some(M3eShapeKind::SoftBurst));
         assert!(bento.hero_morph_spring.is_settled());
 
         audio.is_playing = false;
@@ -7120,12 +7248,56 @@ mod tests {
     }
 
     #[test]
-    fn recent_recommended_wide_1_row_card_scales_tiles_to_fill_height() {
-        let (tile_dim, _gap) = compute_recent_carousel_layout(580.0, 170.0, 12.0, 20.0);
+    fn recent_recommended_wide_1_row_card_scales_tiles_for_3_complete_and_4th_peek() {
+        let (tile_dim, gap) = compute_recent_carousel_layout(580.0, 170.0, 16.0, 40.0);
         assert!(
-            tile_dim >= 120.0,
-            "wide 1-row Recent & Recommended tile_dim {tile_dim} did not scale up to balance height"
+            (104.0..=124.0).contains(&tile_dim),
+            "expected tile_dim in 104..=124 px, got {tile_dim}"
         );
+        assert!((14.0..=16.0).contains(&gap));
+        let three_full_w = 3.0 * tile_dim + 2.0 * gap;
+        assert!(three_full_w < 580.0, "3 complete tiles must fit inside 580px");
+        let four_full_w = 4.0 * tile_dim + 3.0 * gap;
+        assert!(
+            three_full_w + gap < 580.0 && 580.0 <= four_full_w + 48.0,
+            "4th tile should peek cleanly at standard carousel widths"
+        );
+        // Narrower card (~480px): strictly 3 complete tiles + 4th tile peek.
+        let (narrow_dim, narrow_gap) = compute_recent_carousel_layout(480.0, 170.0, 14.0, 40.0);
+        let narrow_3 = 3.0 * narrow_dim + 2.0 * narrow_gap;
+        let narrow_4 = 4.0 * narrow_dim + 3.0 * narrow_gap;
+        assert!(narrow_3 + narrow_gap < 480.0 && narrow_4 > 480.0);
+    }
+
+    #[test]
+    fn seeded_block_decor_selects_distinct_shapes_and_anchors_across_cards() {
+        let card = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 180.0));
+        let s1 = select_seeded_block_decor_slots(card, WIDGET_PLAYER_CONTROLS, 42, M3eBlockDecorLevel::Expressive);
+        let s2 = select_seeded_block_decor_slots(card, WIDGET_QUICK_PICKS, 42, M3eBlockDecorLevel::Expressive);
+        assert_eq!(s1.len(), 3);
+        assert_eq!(s2.len(), 3);
+        assert_ne!(
+            s1.iter().map(|x| x.0).collect::<Vec<_>>(),
+            s2.iter().map(|x| x.0).collect::<Vec<_>>(),
+            "different cards must receive varied seeded MaterialShapes"
+        );
+        let unique_kinds: HashSet<_> = s1.iter().map(|x| x.0).collect();
+        assert_eq!(unique_kinds.len(), 3, "each card must receive distinct shapes");
+    }
+
+    #[test]
+    fn clock_emblem_echo_rings_stay_strictly_inside_card_bounds() {
+        for (rect, wide) in [
+            (Rect::from_min_size(pos2(20.0, 20.0), vec2(260.0, 180.0)), false),
+            (Rect::from_min_size(pos2(20.0, 20.0), vec2(420.0, 130.0)), true),
+        ] {
+            let (c, r) = compute_clock_emblem_geometry(rect, wide, 0.0);
+            let outer_echo_r = r * 1.54;
+            assert!(c.x - outer_echo_r >= rect.left(), "left echo clipped");
+            assert!(c.x + outer_echo_r <= rect.right(), "right echo clipped");
+            assert!(c.y - outer_echo_r >= rect.top(), "top echo clipped");
+            assert!(c.y + outer_echo_r <= rect.bottom(), "bottom echo clipped");
+        }
     }
 
     #[test]
