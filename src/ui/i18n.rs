@@ -2,8 +2,8 @@
 
 pub use bong::config::{
     AppLanguage, CloseAction, M3eBackdropDashMode, M3eBackdropPreset, M3eColorPreset,
-    M3eColorScheme, M3eContrast, M3eFontPairing, M3eMotionPreset, M3eSeedSource, UiFamily,
-    localize_soundcloud_shelf_title,
+    M3eColorScheme, M3eContrast, M3eFontPairing, M3eMotionPreset, M3ePlayerBarStyle,
+    M3eSeedSource, UiFamily, localize_soundcloud_shelf_title,
 };
 
 use bong::models::{ChartKind, ExploreGenre};
@@ -178,13 +178,22 @@ pub fn m3e_ui_family_label(_lang: AppLanguage, family: UiFamily) -> &'static str
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn m3e_backdrop_preset_label(_lang: AppLanguage, preset: M3eBackdropPreset) -> &'static str {
+pub fn m3e_backdrop_preset_label(lang: AppLanguage, preset: M3eBackdropPreset) -> &'static str {
     match preset {
         M3eBackdropPreset::Editorial => "Editorial",
         M3eBackdropPreset::Tension => "Tension",
         M3eBackdropPreset::Gallery => "Gallery",
         M3eBackdropPreset::Minimal => "Minimal",
-        M3eBackdropPreset::Clean => "Clean",
+        M3eBackdropPreset::Flow => tr(lang, "Sóng lượn", "Flow"),
+    }
+}
+
+pub fn m3e_player_bar_style_label(lang: AppLanguage, style: M3ePlayerBarStyle) -> &'static str {
+    match style {
+        M3ePlayerBarStyle::ExpressiveDock => tr(lang, "Dock bo góc", "Expressive Dock"),
+        M3ePlayerBarStyle::FloatingPill => tr(lang, "Viên thuốc nổi", "Floating Pill"),
+        M3ePlayerBarStyle::CleanDocked => tr(lang, "Phẳng gọn", "Clean Docked"),
+        M3ePlayerBarStyle::SculptedWave => tr(lang, "Sóng uốn", "Sculpted Wave"),
     }
 }
 
@@ -773,6 +782,11 @@ mod tests {
                 let s = m3e_backdrop_preset_label(lang, preset);
                 assert!(!s.trim().is_empty(), "{lang:?} {preset:?} empty");
                 assert!(!contains_emoji(s), "{lang:?} {preset:?} contains emoji: {s:?}");
+            }
+            for style in M3ePlayerBarStyle::ALL {
+                let s = m3e_player_bar_style_label(lang, style);
+                assert!(!s.trim().is_empty(), "{lang:?} {style:?} empty");
+                assert!(!contains_emoji(s), "{lang:?} {style:?} contains emoji: {s:?}");
             }
             for mode in M3eBackdropDashMode::ALL {
                 let s = m3e_backdrop_dash_mode_label(lang, mode);

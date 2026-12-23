@@ -331,8 +331,9 @@ pub enum M3eBackdropPreset {
     Editorial,
     Tension,
     Gallery,
+    #[serde(alias = "clean")]
     Minimal,
-    Clean,
+    Flow,
 }
 
 impl M3eBackdropPreset {
@@ -341,7 +342,7 @@ impl M3eBackdropPreset {
         Self::Tension,
         Self::Gallery,
         Self::Minimal,
-        Self::Clean,
+        Self::Flow,
     ];
 }
 
@@ -409,10 +410,16 @@ pub enum M3ePlayerBarStyle {
     ExpressiveDock,
     FloatingPill,
     CleanDocked,
+    SculptedWave,
 }
 
 impl M3ePlayerBarStyle {
-    pub const ALL: [Self; 3] = [Self::ExpressiveDock, Self::FloatingPill, Self::CleanDocked];
+    pub const ALL: [Self; 4] = [
+        Self::ExpressiveDock,
+        Self::FloatingPill,
+        Self::CleanDocked,
+        Self::SculptedWave,
+    ];
 }
 
 /// Grid placement of a single widget in the 12x8 M3E Bento layout.
@@ -1087,5 +1094,23 @@ mod tests {
         assert_eq!(parsed.player_bar_style, M3ePlayerBarStyle::FloatingPill);
         assert!(!parsed.expressive_decor_type);
         assert!(!parsed.playbar_decor_shapes);
+
+        // Legacy `"backdrop_preset": "clean"` migrates cleanly to `Minimal`, and
+        // `"flow"` + `"sculpted-wave"` round-trip accurately.
+        let legacy_clean: M3eConfig =
+            serde_json::from_str(r#"{"backdrop_preset":"clean"}"#).expect("legacy clean");
+        assert_eq!(legacy_clean.backdrop_preset, M3eBackdropPreset::Minimal);
+
+        let v42 = M3eConfig {
+            backdrop_preset: M3eBackdropPreset::Flow,
+            player_bar_style: M3ePlayerBarStyle::SculptedWave,
+            ..M3eConfig::default()
+        };
+        let v42_json = serde_json::to_string(&v42).expect("serialize v42");
+        assert!(v42_json.contains("\"flow\""));
+        assert!(v42_json.contains("\"sculpted-wave\""));
+        let v42_parsed: M3eConfig = serde_json::from_str(&v42_json).expect("deserialize v42");
+        assert_eq!(v42_parsed.backdrop_preset, M3eBackdropPreset::Flow);
+        assert_eq!(v42_parsed.player_bar_style, M3ePlayerBarStyle::SculptedWave);
     }
 }

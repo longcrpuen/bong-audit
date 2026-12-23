@@ -305,25 +305,78 @@ impl VisibilityGate {
     }
 }
 
-/// Non-scroll UI animations (hover, `arrive::item`, fades) run at the largest integer VSync divisor
-/// of the monitor rate that stays at or below this (72 FPS on 144 Hz, 60 FPS on 60/120 Hz).
-pub(crate) const UI_TARGET_HZ: f64 = 72.0;
-/// Active 3-bar equalizer refresh target (30 FPS / 33 ms, matching `ytm-rs` `pace::repaint_after(33ms)`).
-pub(crate) const EQUALIZER_TARGET_HZ: f64 = 30.0;
-pub(crate) const EQUALIZER_FRAME_GAP: Duration = Duration::from_millis(33);
+/// Scroll input / inertial glide is capped at an exact integer VSync divisor `<= 60 Hz`.
+pub(crate) const SCROLL_TARGET_HZ: f64 = 60.0;
+/// Non-scroll UI animations (hover, `arrive::item`, fades) run at an exact integer divisor `<= 60 Hz`.
+pub(crate) const UI_TARGET_HZ: f64 = 60.0;
+/// Active Bento Hero / Focus Disc motion target (`48 FPS` on 144 Hz, `60 FPS` on 120/60 Hz).
+pub(crate) const DISC_TARGET_HZ: f64 = 60.0;
+/// Active playing seekbar/equalizer refresh target without disc motion (`24 FPS` / 42 ms).
+pub(crate) const EQUALIZER_TARGET_HZ: f64 = 24.0;
+pub(crate) const EQUALIZER_FRAME_GAP: Duration = Duration::from_millis(42);
 /// Continuous Kawarp shader-only animation target (36 FPS / ~27.78 ms exact divisor on 144 Hz,
 /// 30 FPS on 120 Hz and 60 Hz).
 pub(crate) const SHADER_TARGET_HZ: f64 = 36.0;
 /// Idle playback seekbar/time-label refresh rate when no Kawarp shader is active (250 ms gap).
 pub(crate) const SEEKBAR_TARGET_HZ: f64 = 4.0;
+/// Sub-2ms remaining gaps render directly instead of paying a WaitUntil double-sleep penalty.
+const MIN_RESCHEDULE_GAP: Duration = Duration::from_millis(2);
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(uperiod: u32) -> u32;
+    fn timeEndPeriod(uperiod: u32) -> u32;
+}
+
+/// Scoped RAII guard for Windows `timeBeginPeriod(1)` / `timeEndPeriod(1)` active ONLY while
+/// animating (`Scroll` / `Ui` / `Disc`), immediately released when `Paused`, hidden, or dropped.
+struct HighResTimer {
+    active: bool,
+}
+
+impl HighResTimer {
+    const fn new() -> Self {
+        Self { active: false }
+    }
+
+    fn set_active(&mut self, want: bool) {
+        if self.active == want {
+            return;
+        }
+        #[cfg(windows)]
+        // SAFETY: `timeBeginPeriod(1)` / `timeEndPeriod(1)` are balanced 1:1 via `self.active` and `Drop`.
+        unsafe {
+            if want {
+                let _ = timeBeginPeriod(1);
+            } else {
+                let _ = timeEndPeriod(1);
+            }
+        }
+        self.active = want;
+    }
+
+    #[cfg(test)]
+    const fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        self.set_active(false);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaceMode {
-    /// Wheel input / inertial glide: native monitor refresh rate (1:1 VSync, 144 Hz on 144 Hz).
+    /// Wheel input / inertial glide: exact integer VSync divisor `<= 60 Hz`.
     Scroll,
-    /// Hover, arrive, scrollbar fade, Now Playing open/close, click follow-up frame.
+    /// Hover, arrive, scrollbar fade, Now Playing open/close, click follow-up frame (`<= 60 Hz`).
     Ui,
-    /// Visible playing 3-bar equalizer (`30 FPS / 33 ms`, smooth without 72-144 Hz waste).
+    /// Active Hero / Focus Disc morph & rotation (`48 FPS` on 144 Hz, `60 FPS` on 120/60 Hz).
+    Disc,
+    /// Visible playing non-disc wavy seekbar / equalizer (`24 FPS / 42 ms`).
     Equalizer,
     /// Active Kawarp shader-only backdrop animation.
     Shader,
@@ -339,6 +392,7 @@ impl PaceMode {
         match self {
             Self::Scroll => "Scroll",
             Self::Ui => "Ui",
+            Self::Disc => "Disc",
             Self::Equalizer => "Equalizer",
             Self::Shader => "Shader",
             Self::Seekbar => "Seekbar",
@@ -347,9 +401,15 @@ impl PaceMode {
     }
 }
 
+#[inline]
+const fn needs_high_res_timer(mode: PaceMode, is_hidden: bool) -> bool {
+    !is_hidden && matches!(mode, PaceMode::Scroll | PaceMode::Ui | PaceMode::Disc)
+}
+
 fn select_pace_mode(
     scroll_active: bool,
     active_ui: bool,
+    disc_active: bool,
     equalizer_active: bool,
     playing_or_ambient: bool,
     had_kawarp: bool,
@@ -359,6 +419,8 @@ fn select_pace_mode(
         PaceMode::Scroll
     } else if active_ui {
         PaceMode::Ui
+    } else if disc_active && window_focused {
+        PaceMode::Disc
     } else if playing_or_ambient && had_kawarp && window_focused {
         PaceMode::Shader
     } else if equalizer_active && window_focused {
@@ -460,8 +522,9 @@ impl FramePacer {
     /// Effective frame rate for `mode` on a `monitor_hz` display.
     fn fps(monitor_hz: f64, mode: PaceMode) -> f64 {
         match mode {
-            PaceMode::Scroll => monitor_hz,
+            PaceMode::Scroll => monitor_hz / Self::divisor(monitor_hz, SCROLL_TARGET_HZ),
             PaceMode::Ui => monitor_hz / Self::divisor(monitor_hz, UI_TARGET_HZ),
+            PaceMode::Disc => monitor_hz / Self::divisor(monitor_hz, DISC_TARGET_HZ),
             PaceMode::Equalizer => EQUALIZER_TARGET_HZ,
             PaceMode::Shader => monitor_hz / Self::divisor(monitor_hz, SHADER_TARGET_HZ),
             PaceMode::Seekbar => SEEKBAR_TARGET_HZ,
@@ -516,14 +579,24 @@ impl FramePacer {
         );
         self.mode = match kind {
             DirectInputKind::Wheel => PaceMode::Scroll,
-            DirectInputKind::Discrete | DirectInputKind::Move => {
+            DirectInputKind::Discrete => {
                 if self.mode == PaceMode::Scroll {
                     PaceMode::Scroll
                 } else {
                     PaceMode::Ui
                 }
             }
+            DirectInputKind::Move => {
+                if matches!(self.mode, PaceMode::Scroll | PaceMode::Ui | PaceMode::Disc) {
+                    self.mode
+                } else {
+                    PaceMode::Ui
+                }
+            }
         };
+        if kind == DirectInputKind::Move {
+            return InputRedraw::Paced;
+        }
         self.pending_input_frame = true;
 
         let wake_from_idle = was_low_rate && !self.input_driven_frame;
@@ -579,6 +652,7 @@ struct BongShellApp {
     pending_resize: Option<(u32, u32)>,
     force_immediate_redraw: bool,
     pacer: FramePacer,
+    high_res_timer: HighResTimer,
 }
 
 fn dispatch_audio_ui_wakeup(hidden: &AtomicBool, send_repaint: impl FnOnce()) -> bool {
@@ -1006,6 +1080,7 @@ impl BongShellApp {
         self.pacer.mode = PaceMode::Paused;
         self.pacer.pending_input_frame = false;
         self.pacer.input_driven_frame = false;
+        self.high_res_timer.set_active(false);
         if let Some(ref mut rt) = self.runtime {
             rt.app.audio_engine().set_window_hidden(true);
             let should_trim = force_trim || !self.trimmed_for_idle;
@@ -1690,8 +1765,10 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                 self.pacer.refresh_from_window(&rt.window, now);
                 if !self.force_immediate_redraw {
                     if let Some(wait) = self.pacer.remaining_gap(now) {
-                        self.schedule_repaint_at(now + wait);
-                        return;
+                        if wait >= MIN_RESCHEDULE_GAP {
+                            self.schedule_repaint_at(now + wait);
+                            return;
+                        }
                     }
                 }
                 self.force_immediate_redraw = false;
@@ -1807,6 +1884,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     || rt.app.has_active_animation()
                     || (rt.app.is_backdrop_animating() && self.window_focused)
                     || immediate_ui_repaint;
+                let disc_active = rt.app.is_disc_motion_active();
                 let equalizer_active = rt.app.is_equalizer_active();
                 let playing_or_ambient = rt.app.is_shader_only_animating();
                 #[cfg(windows)]
@@ -1819,6 +1897,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                 self.pacer.mode = select_pace_mode(
                     scroll_active,
                     active_ui,
+                    disc_active,
                     equalizer_active,
                     playing_or_ambient,
                     prev_had_kawarp,
@@ -1850,6 +1929,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                         self.pacer.mode = select_pace_mode(
                             scroll_active,
                             active_ui,
+                            disc_active,
                             equalizer_active,
                             playing_or_ambient,
                             renderer.last_frame_had_kawarp(),
@@ -1859,6 +1939,10 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                         device_lost = true;
                     }
                 }
+                self.high_res_timer.set_active(needs_high_res_timer(
+                    self.pacer.mode,
+                    self.vis_gate.is_hidden,
+                ));
                 #[cfg(windows)]
                 if device_lost {
                     self.recover_d3d11_device();
@@ -1922,12 +2006,15 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     return;
                 }
             } else if !self.trimmed_for_idle {
+                self.high_res_timer.set_active(false);
                 #[cfg(windows)]
                 if let Some(ref mut renderer) = rt.renderer {
                     renderer.flush_and_trim();
                 }
                 self.trimmed_for_idle = true;
             }
+        } else {
+            self.high_res_timer.set_active(false);
         }
 
         match compute_wait_deadline(
@@ -2043,6 +2130,7 @@ fn main() {
         pending_resize: None,
         force_immediate_redraw: false,
         pacer: FramePacer::new(Instant::now()),
+        high_res_timer: HighResTimer::new(),
     };
 
     if let Err(err) = event_loop.run_app(&mut shell) {
@@ -2156,6 +2244,7 @@ mod tests {
             pending_resize: None,
             force_immediate_redraw: true,
             pacer: FramePacer::new(now),
+            high_res_timer: HighResTimer::new(),
         };
         shell.enter_hidden(true);
         assert_eq!(shell.pacer.mode, PaceMode::Paused);
@@ -2197,54 +2286,58 @@ mod tests {
 
     #[test]
     fn frame_pacer_integer_divisor_scroll_shader_seekbar_and_0fps_paused_hidden() {
-        use PaceMode::{Equalizer, Paused, Scroll, Seekbar, Shader, Ui};
-        // (monitor Hz, scroll, ui, shader, seekbar, paused)
-        for (hz, scroll, ui, shader) in [
-            (144.0, 144.0, 72.0, 36.0),
-            (120.0, 120.0, 60.0, 30.0),
-            (60.0, 60.0, 60.0, 30.0),
+        use PaceMode::{Disc, Equalizer, Paused, Scroll, Seekbar, Shader, Ui};
+        // (monitor Hz, scroll, ui, disc, shader)
+        for (hz, scroll, ui, disc, shader) in [
+            (240.0, 60.0, 60.0, 60.0, 240.0 / 7.0),
+            (144.0, 48.0, 48.0, 48.0, 36.0),
+            (120.0, 60.0, 60.0, 60.0, 30.0),
+            (60.0, 60.0, 60.0, 60.0, 30.0),
         ] {
             assert_eq!(FramePacer::fps(hz, Scroll), scroll);
+            assert!(FramePacer::fps(hz, Scroll) <= 60.0);
             assert_eq!(FramePacer::fps(hz, Ui), ui);
-            assert_eq!(FramePacer::fps(hz, Equalizer), 30.0);
+            assert!(FramePacer::fps(hz, Ui) <= 60.0);
+            assert_eq!(FramePacer::fps(hz, Disc), disc);
+            assert_eq!(FramePacer::fps(hz, Equalizer), 24.0);
             assert!((FramePacer::fps(hz, Shader) - shader).abs() < 1e-9);
             assert_eq!(FramePacer::fps(hz, Seekbar), 4.0);
             assert_eq!(FramePacer::fps(hz, Paused), 0.0);
         }
 
-        // Mode selection: Shader runs at 36 FPS (~27.78 ms) when focused + playing/ambient + Kawarp
-        // (taking precedence over 30 FPS Equalizer); Equalizer runs 30 FPS when no Kawarp is active;
-        // unfocused playback drops to Seekbar (4 FPS), and idle is Paused (0 FPS).
-        assert_eq!(select_pace_mode(true, true, true, true, true, true), Scroll);
-        assert_eq!(select_pace_mode(false, true, true, true, true, true), Ui);
-        assert_eq!(select_pace_mode(false, false, true, true, false, true), Equalizer);
-        assert_eq!(select_pace_mode(false, false, true, true, true, true), Shader);
-        assert_eq!(select_pace_mode(false, false, true, true, false, false), Seekbar);
-        assert_eq!(select_pace_mode(false, false, false, true, true, true), Shader);
-        assert_eq!(select_pace_mode(false, false, false, true, true, false), Seekbar);
-        assert_eq!(select_pace_mode(false, false, false, true, false, true), Seekbar);
-        assert_eq!(select_pace_mode(false, false, false, false, true, true), Paused);
-        assert_eq!(select_pace_mode(false, false, false, false, false, false), Paused);
+        // Mode selection: Scroll > Ui > Disc (focused) > Shader (focused) > Equalizer (focused) > Seekbar > Paused.
+        assert_eq!(select_pace_mode(true, true, true, true, true, true, true), Scroll);
+        assert_eq!(select_pace_mode(false, true, true, true, true, true, true), Ui);
+        assert_eq!(select_pace_mode(false, false, true, true, true, true, true), Disc);
+        assert_eq!(select_pace_mode(false, false, true, true, true, false, false), Seekbar);
+        assert_eq!(select_pace_mode(false, false, false, true, true, false, true), Equalizer);
+        assert_eq!(select_pace_mode(false, false, false, true, true, true, true), Shader);
+        assert_eq!(select_pace_mode(false, false, false, true, true, false, false), Seekbar);
+        assert_eq!(select_pace_mode(false, false, false, false, true, true, true), Shader);
+        assert_eq!(select_pace_mode(false, false, false, false, true, true, false), Seekbar);
+        assert_eq!(select_pace_mode(false, false, false, false, true, false, true), Seekbar);
+        assert_eq!(select_pace_mode(false, false, false, false, false, true, true), Paused);
+        assert_eq!(select_pace_mode(false, false, false, false, false, false, false), Paused);
 
         let t0 = Instant::now();
         let mut pacer = FramePacer::new(t0);
         pacer.monitor_hz = 144.0;
-        // Native 1:1 VSync on 144 Hz for Scroll (0.9x slack), exact integer-divisor periods for Ui/Shader,
-        // and steady 33 ms (30 FPS) for Equalizer.
+        // Exact integer divisors on 144 Hz: Scroll=48, Ui=48, Disc=48, Equalizer=24 (42ms), Shader=36.
         pacer.mode = Scroll;
-        assert_eq!(pacer.gap_for(Scroll), Duration::from_secs_f64(0.9 / 144.0));
+        assert_eq!(pacer.gap_for(Scroll), Duration::from_secs_f64(1.0 / 48.0));
         assert_eq!(pacer.min_ui_gap(), pacer.gap_for(Scroll));
-        assert_eq!(pacer.gap_for(Ui), Duration::from_secs_f64(1.0 / 72.0));
-        assert_eq!(pacer.gap_for(Equalizer), Duration::from_millis(33));
+        assert_eq!(pacer.gap_for(Ui), Duration::from_secs_f64(1.0 / 48.0));
+        assert_eq!(pacer.gap_for(Disc), Duration::from_secs_f64(1.0 / 48.0));
+        assert_eq!(pacer.gap_for(Equalizer), Duration::from_millis(42));
         assert_eq!(pacer.gap_for(Shader), Duration::from_secs_f64(1.0 / 36.0));
         assert_eq!(pacer.gap_for(Seekbar), Duration::from_millis(250));
 
-        // First frame runs immediately; a 1000 Hz event 1 ms later is held to the 144 FPS scroll gap.
+        // First frame runs immediately; a 1000 Hz event 1 ms later is held to the 48 FPS scroll gap (~20.83 ms).
         assert_eq!(pacer.remaining_gap(t0), None);
         pacer.mark_frame_start(t0);
         let wait = pacer.remaining_gap(t0 + Duration::from_millis(1)).unwrap();
-        assert!(wait > Duration::from_millis(5) && wait < Duration::from_millis(6));
-        assert_eq!(pacer.remaining_gap(t0 + Duration::from_millis(7)), None);
+        assert!(wait > Duration::from_millis(19) && wait < Duration::from_millis(20));
+        assert_eq!(pacer.remaining_gap(t0 + Duration::from_millis(21)), None);
 
         // In Shader mode, audio/UI wakeups must honor the 36 FPS (~27.78 ms) shader gap.
         pacer.mode = Shader;
@@ -2264,6 +2357,27 @@ mod tests {
         pacer.override_hz = Some(60.0);
         assert_eq!(pacer.gap_for(Scroll), Duration::from_secs_f64(1.0 / 60.0));
 
+        // HighResTimer activates ONLY for Scroll/Ui/Disc while visible, releasing immediately on Paused/Hidden/Drop.
+        assert!(needs_high_res_timer(Scroll, false));
+        assert!(needs_high_res_timer(Ui, false));
+        assert!(needs_high_res_timer(Disc, false));
+        assert!(!needs_high_res_timer(Equalizer, false));
+        assert!(!needs_high_res_timer(Seekbar, false));
+        assert!(!needs_high_res_timer(Paused, false));
+        assert!(!needs_high_res_timer(Disc, true));
+
+        let mut timer = HighResTimer::new();
+        assert!(!timer.is_active());
+        timer.set_active(needs_high_res_timer(Disc, false));
+        assert!(timer.is_active());
+        timer.set_active(needs_high_res_timer(Paused, false));
+        assert!(!timer.is_active());
+        timer.set_active(needs_high_res_timer(Scroll, false));
+        assert!(timer.is_active());
+        timer.set_active(needs_high_res_timer(Scroll, true));
+        assert!(!timer.is_active());
+        drop(timer);
+
         // Paused / minimized / occluded = 0 FPS: the visibility gate drops every redraw.
         let mut gate = VisibilityGate::default();
         gate.update(true, false, true, false);
@@ -2281,13 +2395,13 @@ mod tests {
 
         // Focused with Kawarp active -> Shader (36 FPS / ~27.78 ms).
         let mut window_focused = true;
-        pacer.mode = select_pace_mode(false, false, false, true, true, window_focused);
+        pacer.mode = select_pace_mode(false, false, false, false, true, true, window_focused);
         assert_eq!(pacer.mode, Shader);
         assert_eq!(FramePacer::fps(144.0, pacer.mode), 36.0);
 
         // WindowEvent::Focused(false) -> drops to Seekbar (4 FPS / 250 ms).
         window_focused = false;
-        pacer.mode = select_pace_mode(false, false, false, true, true, window_focused);
+        pacer.mode = select_pace_mode(false, false, false, false, true, true, window_focused);
         assert_eq!(pacer.mode, Seekbar);
         assert_eq!(FramePacer::fps(144.0, pacer.mode), 4.0);
         assert_eq!(pacer.gap_for(pacer.mode), Duration::from_millis(250));
@@ -2310,7 +2424,7 @@ mod tests {
         assert!(force_immediate_redraw);
 
         window_focused = true;
-        pacer.mode = select_pace_mode(false, false, false, true, true, window_focused);
+        pacer.mode = select_pace_mode(false, false, false, false, true, true, window_focused);
         assert_eq!(pacer.mode, Shader);
         assert_eq!(FramePacer::fps(144.0, pacer.mode), 36.0);
 
@@ -2333,6 +2447,7 @@ mod tests {
             pending_resize: None,
             force_immediate_redraw: true,
             pacer,
+            high_res_timer: HighResTimer::new(),
         };
         assert_eq!(
             shell.vis_gate.update(false, true, true, false),
@@ -2382,6 +2497,7 @@ mod tests {
                 pending_resize: None,
                 force_immediate_redraw: false,
                 pacer,
+                high_res_timer: HighResTimer::new(),
             }
         };
 
@@ -2400,7 +2516,7 @@ mod tests {
         assert_eq!(bg_shader.pacer.mode, Shader);
 
         // Discrete MouseInput in Equalizer/Seekbar/Shader cancels sleep deadline, promotes to Ui, wakes 0 ms.
-        for (mode, deadline) in [(PaceMode::Equalizer, 33), (Seekbar, 250), (Shader, 28)] {
+        for (mode, deadline) in [(PaceMode::Equalizer, 42), (Seekbar, 250), (Shader, 28)] {
             let mut shell = make_shell(t0, mode, deadline);
             assert!(BongShellApp::apply_direct_input(
                 &mut shell.pacer,
@@ -2414,11 +2530,11 @@ mod tests {
             assert!(shell.force_immediate_redraw);
         }
 
-        // First wake-from-idle CursorMoved in Seekbar/Shader wakes immediately (0 ms),
-        // while sustained CursorMoved 2 ms after an input frame paces at Ui (<= 72 Hz).
-        for (mode, deadline) in [(Seekbar, 250), (Shader, 28)] {
+        // CursorMoved NEVER forces InputRedraw::Immediate (neither from Paused nor Seekbar/Shader);
+        // it returns InputRedraw::Paced and honors the 48 FPS (144/3) Ui gap.
+        for (mode, deadline) in [(PaceMode::Paused, 0), (Seekbar, 250), (Shader, 28)] {
             let mut shell = make_shell(t0, mode, deadline);
-            assert!(BongShellApp::apply_direct_input(
+            assert!(!BongShellApp::apply_direct_input(
                 &mut shell.pacer,
                 &mut shell.next_repaint_at,
                 &mut shell.force_immediate_redraw,
@@ -2427,31 +2543,12 @@ mod tests {
             ));
             assert_eq!(shell.pacer.mode, Ui);
             assert_eq!(shell.next_repaint_at, None);
-            assert!(shell.force_immediate_redraw);
-
-            // Frame renders at t_5ms; select_pace_mode returns to Seekbar/Shader if nothing animates.
-            shell.force_immediate_redraw = false;
-            shell.pacer.mark_frame_start(t_5ms);
-            shell.pacer.mode = mode;
-            shell.next_repaint_at = Some(t_5ms + Duration::from_millis(deadline));
-
-            // 2 ms later: sustained CursorMoved promotes to Ui and cancels Seekbar/Shader deadline,
-            // but does NOT bypass the 72 Hz Ui gap (~11.89 ms remaining).
-            let t_7ms = t_5ms + Duration::from_millis(2);
-            assert!(!BongShellApp::apply_direct_input(
-                &mut shell.pacer,
-                &mut shell.next_repaint_at,
-                &mut shell.force_immediate_redraw,
-                DirectInputKind::Move,
-                t_7ms,
-            ));
-            assert_eq!(shell.pacer.mode, Ui);
-            assert_eq!(shell.next_repaint_at, None);
             assert!(!shell.force_immediate_redraw);
-            let ui_wait = shell.pacer.remaining_gap(t_7ms).unwrap();
-            assert!(ui_wait > Duration::from_millis(11) && ui_wait < Duration::from_millis(13));
+            let ui_wait = shell.pacer.remaining_gap(t_5ms).unwrap();
+            assert!(ui_wait > Duration::from_millis(15) && ui_wait < Duration::from_millis(17));
 
             // A discrete MouseInput (click/drag) 2 ms after CursorMoved still wakes immediately.
+            let t_7ms = t_5ms + Duration::from_millis(2);
             assert!(BongShellApp::apply_direct_input(
                 &mut shell.pacer,
                 &mut shell.next_repaint_at,
@@ -2562,6 +2659,7 @@ mod tests {
             pending_resize: None,
             force_immediate_redraw: false,
             pacer: FramePacer::new(t0),
+            high_res_timer: HighResTimer::new(),
         };
 
         // Fullscreen occlusion (not minimized): does NOT trim immediately, schedules 2s WaitUntil.
@@ -2625,15 +2723,15 @@ mod tests {
         let focused = true;
         let backdrop_animating = true;
         let active_ui = backdrop_animating && focused;
-        pacer.mode = select_pace_mode(false, active_ui, false, true, true, focused);
+        pacer.mode = select_pace_mode(false, active_ui, false, false, true, true, focused);
         assert_eq!(pacer.mode, Ui);
-        assert_eq!(FramePacer::fps(144.0, pacer.mode), 72.0);
-        assert_eq!(pacer.gap_for(pacer.mode), Duration::from_secs_f64(1.0 / 72.0));
+        assert_eq!(FramePacer::fps(144.0, pacer.mode), 48.0);
+        assert_eq!(pacer.gap_for(pacer.mode), Duration::from_secs_f64(1.0 / 48.0));
 
         // Once crossfade settles while focused playing with Kawarp: step back down to Shader (~28 ms / 36 FPS).
         let backdrop_animating = false;
         let active_ui = backdrop_animating && focused;
-        pacer.mode = select_pace_mode(false, active_ui, false, true, true, focused);
+        pacer.mode = select_pace_mode(false, active_ui, false, false, true, true, focused);
         assert_eq!(pacer.mode, Shader);
         assert_eq!(FramePacer::fps(144.0, pacer.mode), 36.0);
         let shader_gap = pacer.gap_for(pacer.mode);
@@ -2642,15 +2740,15 @@ mod tests {
             "expected ~27.78ms Shader gap on 144 Hz, got {shader_gap:?}"
         );
 
-        // Unfocused backdrop crossfade must stay game-safe at Seekbar (4 FPS / 250 ms), never 72 FPS.
+        // Unfocused backdrop crossfade must stay game-safe at Seekbar (4 FPS / 250 ms), never 48 FPS.
         let unfocused = false;
         let active_ui_unfocused = true && unfocused;
-        pacer.mode = select_pace_mode(false, active_ui_unfocused, false, true, true, unfocused);
+        pacer.mode = select_pace_mode(false, active_ui_unfocused, false, false, true, true, unfocused);
         assert_eq!(pacer.mode, Seekbar);
         assert_eq!(pacer.gap_for(pacer.mode), Duration::from_millis(250));
 
         // Paused after crossfade settles -> 0 FPS (Paused).
-        pacer.mode = select_pace_mode(false, false, false, false, true, focused);
+        pacer.mode = select_pace_mode(false, false, false, false, false, true, focused);
         assert_eq!(pacer.mode, Paused);
         assert_eq!(FramePacer::fps(144.0, pacer.mode), 0.0);
     }
@@ -2676,6 +2774,7 @@ mod tests {
             pending_resize: None,
             force_immediate_redraw: true,
             pacer: FramePacer::new(t0),
+            high_res_timer: HighResTimer::new(),
         };
 
         assert_eq!(

@@ -8,7 +8,7 @@
 use bong::config::{AppLanguage, M3eMotionPreset};
 use bong::models::Track;
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Layout, Margin, Painter, Rect,
+    Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Painter, Rect,
     Response, RichText, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
@@ -301,10 +301,12 @@ pub(super) fn render_m3e_queue_panel_body(
                 for (idx, track) in input.state.queue.iter().enumerate() {
                         let is_active = input.state.queue_index == Some(idx);
                         ui.scope(|ui| {
-                            row_drag::grip(ui, input.row_drag, list_id, idx, track, QUEUE_ROW_H);
-
                             let (row_rect, _) =
                                 ui.allocate_exact_size(vec2(row_w, QUEUE_ROW_H), Sense::hover());
+                            if !ui.is_rect_visible(row_rect) {
+                                return;
+                            }
+                            row_drag::grip_rect(ui, input.row_drag, list_id, idx, track, row_rect);
 
                             let remove_rect = if !is_active {
                                 Some(Rect::from_center_size(
@@ -597,6 +599,9 @@ fn render_m3e_related_panel_body(
                         ui.scope(|ui| {
                             let (row_rect, _) =
                                 ui.allocate_exact_size(vec2(row_w, QUEUE_ROW_H), Sense::hover());
+                            if !ui.is_rect_visible(row_rect) {
+                                return;
+                            }
                             let row_resp = ui.interact(
                                 row_rect,
                                 ui.id().with((list_id, "row", idx)),
@@ -904,38 +909,6 @@ fn paint_m3e_queue_row(
     artist_clicked
 }
 
-#[allow(dead_code)]
-#[allow(clippy::too_many_arguments)]
-pub fn render_focus_view(
-    ctx: &egui::Context,
-    palette: &M3ePalette,
-    lang: AppLanguage,
-    is_dark: bool,
-    classic: &ClassicShell,
-    dt: f32,
-    focus_t: f32,
-    settings_open: bool,
-    focus_state: &mut FocusViewState,
-    input: &mut ClassicFrameInput<'_>,
-    out: &mut ClassicFrameOutput,
-) -> FocusViewOutput {
-    render_focus_sheet_overlay(
-        ctx,
-        palette,
-        lang,
-        is_dark,
-        classic,
-        dt,
-        focus_t,
-        FOCUS_BOTTOM_BAR_H,
-        false,
-        settings_open,
-        focus_state,
-        input,
-        out,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_focus_top_bar_strip(
     ui: &mut Ui,
@@ -1237,8 +1210,8 @@ pub(super) fn focus_unified_y_offset(screen_h: f32, focus_t: f32) -> f32 {
 }
 
 /// Single unified 1-layer opaque vertical slide-up / slide-down Focus View sheet starting at `y = 0`
-/// (`[screen.top(), screen.bottom() - bottom_inset]`) so there is zero `TOP_BAR_H` seam while the
-/// Bottom Player Bar and `Order::Foreground` Settings Drawer remain topmost and clickable.
+/// (`[screen.top(), screen.bottom()]`) so nothing ever bleeds through beneath or around rounded
+/// floating playbars while `M3eLayer::Playbar` and `Order::Foreground` Settings remain topmost.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_focus_sheet_overlay(
     ctx: &egui::Context,
@@ -1249,7 +1222,6 @@ pub(super) fn render_focus_sheet_overlay(
     dt: f32,
     focus_t: f32,
     bottom_inset: f32,
-    unified_with_bottom_bar: bool,
     settings_open: bool,
     focus_state: &mut FocusViewState,
     input: &mut ClassicFrameInput<'_>,
@@ -1260,30 +1232,21 @@ pub(super) fn render_focus_sheet_overlay(
         return FocusViewOutput::default();
     }
     let screen = ctx.screen_rect();
-    let top = screen.top();
-    let stage_bottom = (screen.bottom() - bottom_inset.max(0.0)).max(top + 120.0);
-    let stage_h = (stage_bottom - top).max(120.0);
-    let bounds = if unified_with_bottom_bar {
-        screen
-    } else {
-        Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), stage_bottom))
-    };
-    if !bounds.is_positive() {
+    if !screen.is_positive() {
         return FocusViewOutput::default();
     }
-    let slide_offset = if unified_with_bottom_bar {
-        focus_unified_y_offset(screen.height(), t)
-    } else {
-        stage_h * (1.0 - t)
-    };
-    let sheet_rect = Rect::from_min_size(
+    let top = screen.top();
+    let slide_offset = focus_unified_y_offset(screen.height(), t);
+    let full_sheet_rect = Rect::from_min_size(
         pos2(screen.left(), top + slide_offset),
-        vec2(bounds.width().max(320.0), stage_h),
+        vec2(screen.width().max(320.0), screen.height().max(120.0)),
     );
-    let visible_sheet = sheet_rect.intersect(bounds);
+    let visible_sheet = full_sheet_rect.intersect(screen);
     if !visible_sheet.is_positive() {
         return FocusViewOutput::default();
     }
+    let stage_bottom = (full_sheet_rect.bottom() - bottom_inset.max(0.0))
+        .max(full_sheet_rect.top() + TOP_BAR_H + 120.0);
 
     let track = input
         .state
@@ -1299,11 +1262,7 @@ pub(super) fn render_focus_sheet_overlay(
     // Register Focus Sheet as a proper `egui::Area` on `M3eLayer::FocusSheet` so `layer_id_at`
     // resolves to this layer and child `ScrollArea`s receive mouse-wheel scroll deltas.
     M3eLayer::FocusSheet
-        .area()
-        .movable(false)
-        .fade_in(false)
-        .fixed_pos(visible_sheet.min)
-        .default_size(visible_sheet.size())
+        .fixed_area(ctx, visible_sheet)
         .constrain_to(visible_sheet)
         .show(ctx, |ui| {
             ui.set_min_size(visible_sheet.size());
@@ -1319,7 +1278,7 @@ pub(super) fn render_focus_sheet_overlay(
             );
 
             let top_bar_rect =
-                Rect::from_min_size(sheet_rect.min, vec2(sheet_rect.width(), TOP_BAR_H));
+                Rect::from_min_size(full_sheet_rect.min, vec2(full_sheet_rect.width(), TOP_BAR_H));
             crate::ui::classic::queue::child_no_advance(
                 ui,
                 UiBuilder::new()
@@ -1343,8 +1302,8 @@ pub(super) fn render_focus_sheet_overlay(
             );
 
             let stage_rect = Rect::from_min_max(
-                pos2(sheet_rect.left(), top_bar_rect.bottom()),
-                sheet_rect.max,
+                pos2(full_sheet_rect.left(), top_bar_rect.bottom()),
+                pos2(full_sheet_rect.right(), stage_bottom),
             );
             if stage_rect.is_positive() {
                 crate::ui::classic::queue::child_no_advance(

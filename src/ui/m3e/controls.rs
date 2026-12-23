@@ -4,24 +4,30 @@
 //! and strict zero-idle settle (`needs_repaint == false` whenever settled/idle).
 
 use std::f32::consts::{FRAC_PI_2, TAU};
+use std::sync::OnceLock;
 
 use bong::config::M3eMotionPreset;
+use egui::epaint::{Vertex, WHITE_UV};
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Painter, Pos2, Rect, Response,
+    Color32, CornerRadius, CursorIcon, FontFamily, FontId, Mesh, Painter, Pos2, Rect, Response,
     Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 use crate::ui::classic::vector::{IconKey, paint_icon};
 use crate::ui::color::{mix_rgb, unorm_tint};
-use crate::ui::fonts::{m3e_body, m3e_medium, m3e_mono_bold, medium, regular};
+use crate::ui::fonts::m3e_mono_bold;
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::layers::M3eLayer;
 use crate::ui::m3e::motion::{
     DEFAULT_EFFECTS, FAST_EFFECTS, FAST_SPATIAL, LOADING_MORPH, Spring1D, SpringSpec,
     eval_cubic_bezier,
 };
-use crate::ui::m3e::shapes::{M3eShapeKind, morph_shapes, paint_morphed_artwork, rotate_polygon};
+use crate::ui::m3e::shapes::{
+    CornerRounding, M3eShapeKind, RoundedPolygon, morph_shapes, paint_morphed_artwork,
+    rotate_polygon,
+};
 use crate::ui::state::format_duration_ms;
+use super::shell::{font_body, font_medium};
 
 /// Official 7-shape cycle for the M3E morphing buffer loader.
 pub const LOADER_SHAPES: [M3eShapeKind; 7] = [
@@ -102,42 +108,6 @@ pub fn concentric_tile_corner_radius(outer_r: f32, padding: f32) -> CornerRadius
 #[inline]
 pub const fn icon_baseline_offset_y(font_size: f32) -> f32 {
     font_size * 0.115
-}
-
-#[inline]
-fn font_body(ctx: &egui::Context, size: f32) -> FontId {
-    let has_m3e = ctx.fonts(|f| {
-        f.families()
-            .iter()
-            .any(|fam| *fam == FontFamily::Name("m3e_body".into()))
-    });
-    if has_m3e {
-        m3e_body(size)
-    } else {
-        regular(size)
-    }
-}
-
-#[inline]
-fn font_medium(ctx: &egui::Context, size: f32) -> FontId {
-    let has_m3e = ctx.fonts(|f| {
-        f.families()
-            .iter()
-            .any(|fam| *fam == FontFamily::Name("m3e_medium".into()))
-    });
-    if has_m3e {
-        return m3e_medium(size);
-    }
-    let has_custom = ctx.fonts(|f| {
-        f.families()
-            .iter()
-            .any(|fam| *fam == FontFamily::Name("medium".into()))
-    });
-    if has_custom {
-        medium(size)
-    } else {
-        FontId::new(size, FontFamily::Proportional)
-    }
 }
 
 #[inline]
@@ -281,6 +251,17 @@ fn paint_play_button_impl(
     (response, needs_repaint)
 }
 
+fn cached_rounded_play_triangle() -> &'static [[f32; 2]] {
+    static PLAY_TRI: OnceLock<Vec<[f32; 2]>> = OnceLock::new();
+    PLAY_TRI.get_or_init(|| {
+        let poly = RoundedPolygon::from_vertices(
+            &[[-0.38, -0.50], [0.50, 0.0], [-0.38, 0.50]],
+            &[CornerRounding::new(0.14, 0.55); 3],
+        );
+        poly.sample_dense(10)
+    })
+}
+
 fn paint_play_pause_glyph(
     painter: &Painter,
     center: Pos2,
@@ -307,16 +288,52 @@ fn paint_play_pause_glyph(
         painter.rect_filled(left, rounding, color);
         painter.rect_filled(right, rounding, color);
     } else {
-        // Optically centered play triangle (+6% horizontal offset).
-        let half_h = size * 0.5;
-        let half_w = size * 0.44;
-        let ox = size * 0.06;
-        let pts = vec![
-            pos2(center.x - half_w + ox, center.y - half_h),
-            pos2(center.x + half_w + ox, center.y),
-            pos2(center.x - half_w + ox, center.y + half_h),
-        ];
-        painter.add(Shape::convex_polygon(pts, color, egui::Stroke::NONE));
+        // Optically centered smooth rounded-corner play glyph with 0.9px AA feather ring.
+        let unit = cached_rounded_play_triangle();
+        let n = unit.len();
+        if n < 3 {
+            return;
+        }
+        let mut mesh = Mesh::default();
+        mesh.vertices.reserve(2 * n + 1);
+        mesh.indices.reserve(3 * n * 3);
+        let mut inner = Vec::with_capacity(n);
+        for &[px, py] in unit {
+            let p = pos2(center.x + px * size, center.y + py * size);
+            inner.push(p);
+            mesh.vertices.push(Vertex { pos: p, uv: WHITE_UV, color });
+        }
+        for i in 0..n {
+            let p_prev = inner[(i + n - 1) % n];
+            let p_curr = inner[i];
+            let p_next = inner[(i + 1) % n];
+            let e0 = p_curr - p_prev;
+            let e1 = p_next - p_curr;
+            let n0 = if e0.length() > 1e-6 { vec2(e0.y, -e0.x).normalized() } else { Vec2::ZERO };
+            let n1 = if e1.length() > 1e-6 { vec2(e1.y, -e1.x).normalized() } else { Vec2::ZERO };
+            let mut out_n = n0 + n1;
+            if out_n.length() > 1e-6 {
+                out_n = out_n.normalized();
+            } else {
+                out_n = (p_curr - center).normalized();
+            }
+            mesh.vertices.push(Vertex {
+                pos: p_curr + out_n * 0.9,
+                uv: WHITE_UV,
+                color: Color32::TRANSPARENT,
+            });
+        }
+        let center_idx = (2 * n) as u32;
+        mesh.vertices.push(Vertex { pos: center, uv: WHITE_UV, color });
+        let n_u = n as u32;
+        for i in 0..n_u {
+            let next = (i + 1) % n_u;
+            let oc = n_u + i;
+            let on = n_u + next;
+            mesh.indices.extend_from_slice(&[center_idx, i, next]);
+            mesh.indices.extend_from_slice(&[i, oc, on, i, on, next]);
+        }
+        painter.add(Shape::mesh(mesh));
     }
 }
 
@@ -622,7 +639,7 @@ fn m3e_expressive_seekbar_with_height(
         } else if display_progress < 0.999 && amp > 0.05 && active_w > 10.0 {
             const TAPER_PX: f32 = 6.0;
             let wave_amp = WAVY_AMPLITUDE_PX * amp;
-            let steps = ((active_w / 2.0).ceil() as usize).clamp(12, 256);
+            let steps = ((active_w / 4.5).ceil() as usize).clamp(10, 128);
             let mut pts = Vec::with_capacity(steps + 1);
             for i in 0..=steps {
                 let frac = i as f32 / steps as f32;
@@ -1041,102 +1058,6 @@ pub fn m3e_transport_button_group(
         prev: responses[0].clicked(),
         toggle_pause: responses[1].clicked(),
         next: responses[2].clicked(),
-        needs_repaint,
-    }
-}
-
-pub type UtilityGroupState = ButtonGroupState<4>;
-
-#[allow(dead_code)]
-pub struct UtilityGroupOutput {
-    pub toggle_like: bool,
-    pub toggle_shuffle: bool,
-    pub cycle_repeat: bool,
-    pub toggle_queue: bool,
-    pub needs_repaint: bool,
-}
-
-/// M3E utility button group `[Like, Shuffle, Repeat, Queue]` with `pill <-> squircle` corner
-/// morphing and spring sibling width squeeze.
-pub fn m3e_utility_button_group(
-    ui: &mut Ui,
-    states: [bool; 4],
-    repeat_one: bool,
-    height: f32,
-    palette: &M3ePalette,
-    motion: M3eMotionPreset,
-    state: &mut UtilityGroupState,
-) -> UtilityGroupOutput {
-    const GAP: f32 = 4.0;
-    let (outer_rect, draw_rects, responses, needs_repaint) = interact_button_group(
-        ui,
-        height,
-        1.12,
-        GAP,
-        states,
-        motion,
-        state,
-        "m3e_utility_group",
-    );
-
-    if ui.is_rect_visible(outer_rect) {
-        let painter = ui.painter();
-        let h = outer_rect.height();
-        let pill_r = h * 0.5;
-        let squircle_r = (h * 0.28).clamp(8.0, 12.0).min(pill_r);
-        let icon_sz = (h * 0.44).clamp(12.0, 20.0);
-
-        let icons = [
-            if states[0] {
-                IconKey::HeartFilled
-            } else {
-                IconKey::HeartOutline
-            },
-            IconKey::Shuffle,
-            if repeat_one {
-                IconKey::RepeatOne
-            } else {
-                IconKey::Repeat
-            },
-            IconKey::UpNext,
-        ];
-
-        for i in 0..4 {
-            let p = state.press_springs[i].value.clamp(0.0, 1.0);
-            let draw_rect = draw_rects[i].shrink2(vec2(0.0, p * 1.0));
-            let t_raw = state.select_springs[i].value;
-            let t_col = t_raw.clamp(0.0, 1.0);
-            let radius =
-                (pill_r + (squircle_r - pill_r) * t_raw).clamp(squircle_r * 0.8, pill_r);
-            let rounding = corner_u8(radius);
-
-            let bg = mix_rgb(
-                palette.surface_container_high,
-                palette.secondary_container,
-                t_col,
-            );
-            let fg = mix_rgb(
-                palette.on_surface_variant,
-                palette.on_secondary_container,
-                t_col,
-            );
-
-            painter.rect_filled(draw_rect, rounding, bg);
-
-            let state_alpha = m3e_state_layer_alpha(&responses[i]);
-            if state_alpha > 0.0 {
-                painter.rect_filled(draw_rect, rounding, unorm_tint(fg, state_alpha));
-            }
-
-            paint_icon(painter, icons[i], draw_rect.center(), icon_sz, fg);
-        }
-    }
-
-    UtilityGroupOutput {
-        toggle_like: responses[0].clicked(),
-        toggle_shuffle: responses[1].clicked(),
-        cycle_repeat: responses[2].clicked(),
-        toggle_queue: responses[3].clicked(),
         needs_repaint,
     }
 }
@@ -1585,6 +1506,7 @@ pub struct ExpressiveSwitchState {
 }
 
 impl ExpressiveSwitchState {
+    #[cfg(test)]
     pub fn new(on: bool, preset: M3eMotionPreset) -> Self {
         Self {
             toggle_spring: Spring1D::new(
@@ -1692,132 +1614,6 @@ pub fn m3e_expressive_switch(
     (response, needs_repaint)
 }
 
-/// Persistent spring state for `m3e_segmented_control`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SegmentedControlState {
-    pub index_spring: Spring1D,
-    synced_len: usize,
-}
-
-impl SegmentedControlState {
-    pub fn new(initial_index: usize, len: usize, preset: M3eMotionPreset) -> Self {
-        Self {
-            index_spring: Spring1D::new(initial_index as f32, SpringSpec::from_preset(preset)),
-            synced_len: len,
-        }
-    }
-
-    /// Advances the indicator spring; snaps to `active_idx` when `synced_len != len`.
-    pub fn step(
-        &mut self,
-        active_idx: usize,
-        len: usize,
-        motion: M3eMotionPreset,
-        dt_secs: f32,
-    ) -> bool {
-        let spec = SpringSpec::from_preset(motion);
-        self.index_spring.set_spec(spec);
-        if self.synced_len != len {
-            self.index_spring.snap(active_idx as f32);
-            self.synced_len = len;
-        } else {
-            self.index_spring.set_target(active_idx as f32);
-        }
-        self.index_spring.step(dt_secs)
-    }
-}
-
-impl Default for SegmentedControlState {
-    fn default() -> Self {
-        Self {
-            index_spring: Spring1D::new(0.0, SpringSpec::default()),
-            synced_len: 0,
-        }
-    }
-}
-
-/// Spring-sliding M3E segmented control pill (`surface_container` outer + `secondary_container` pill).
-pub fn m3e_segmented_control<T: Copy + PartialEq>(
-    ui: &mut Ui,
-    options: &[(T, &str)],
-    active: T,
-    palette: &M3ePalette,
-    motion: M3eMotionPreset,
-    state: &mut SegmentedControlState,
-) -> (Option<T>, bool) {
-    if options.is_empty() {
-        return (None, false);
-    }
-
-    let active_idx = options
-        .iter()
-        .position(|(val, _)| *val == active)
-        .unwrap_or(0);
-    let dt = ui.input(|i| i.stable_dt);
-    let needs_repaint = state.step(active_idx, options.len(), motion, dt);
-
-    let h = 36.0_f32;
-    let pad = 3.0_f32;
-    let n_f = options.len() as f32;
-    let total_w = ui.available_width().max(n_f * 56.0);
-    let (outer_rect, outer_resp) = ui.allocate_exact_size(vec2(total_w, h), Sense::hover());
-    let inner_rect = outer_rect.shrink(pad);
-    let seg_w = (inner_rect.width() / n_f).max(1.0);
-    let pill_r = corner_u8(inner_rect.height() * 0.5);
-
-    let visible = ui.is_rect_visible(outer_rect);
-    let painter = ui.painter();
-    if visible {
-        painter.rect_filled(outer_rect, corner_u8(h * 0.5), palette.surface_container);
-        let pos_idx = state.index_spring.value.clamp(0.0, (options.len() - 1) as f32);
-        let ind_rect = Rect::from_min_size(
-            pos2(inner_rect.left() + pos_idx * seg_w, inner_rect.top()),
-            vec2(seg_w, inner_rect.height()),
-        );
-        painter.rect_filled(ind_rect, pill_r, palette.secondary_container);
-    }
-
-    let mut chosen = None;
-    let pos_idx = state.index_spring.value.clamp(0.0, (options.len() - 1) as f32);
-    let font_id = font_medium(ui.ctx(), 12.5);
-    for (idx, (val, label)) in options.iter().enumerate() {
-        let seg_rect = Rect::from_min_size(
-            pos2(inner_rect.left() + idx as f32 * seg_w, inner_rect.top()),
-            vec2(seg_w, inner_rect.height()),
-        );
-        let resp = ui
-            .interact(seg_rect, outer_resp.id.with(("m3e_seg", idx)), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-
-        if resp.clicked() && *val != active {
-            chosen = Some(*val);
-        }
-
-        if visible {
-            let dist = (pos_idx - idx as f32).abs().clamp(0.0, 1.0);
-            let fg = mix_rgb(
-                palette.on_secondary_container,
-                palette.on_surface_variant,
-                dist,
-            );
-            let state_alpha = m3e_state_layer_alpha(&resp);
-            if state_alpha > 0.0 {
-                painter.rect_filled(seg_rect, pill_r, unorm_tint(fg, state_alpha));
-            }
-            let clipped = painter.with_clip_rect(seg_rect);
-            clipped.text(
-                seg_rect.center(),
-                Align2::CENTER_CENTER,
-                *label,
-                font_id.clone(),
-                fg,
-            );
-        }
-    }
-
-    (chosen, needs_repaint)
-}
-
 /// M3E tonal skeleton block pulsing with a subtle diagonal top-left -> bottom-right wave
 /// between `surface_container_high` and `surface_container_highest`. Strictly paints nothing
 /// and returns `false` when `!is_loading`.
@@ -1848,31 +1644,6 @@ pub fn m3e_skeleton_rect(
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(66));
     true
-}
-
-/// Paints a compact M3E tonal shape frame (`Pill`, `Squircle`, `Cookie7`, etc.)
-/// in `secondary_container` for active navigation items.
-pub fn paint_nav_active_shape(
-    painter: &Painter,
-    rect: Rect,
-    shape: M3eShapeKind,
-    palette: &M3ePalette,
-) {
-    if rect.width() <= 0.0 || rect.height() <= 0.0 {
-        return;
-    }
-    if shape == M3eShapeKind::Pill {
-        painter.rect_filled(rect, corner_u8(rect.height() * 0.5), palette.secondary_container);
-    } else {
-        paint_morphed_artwork(
-            painter,
-            rect,
-            shape.polygon(),
-            None,
-            palette.secondary_container,
-            Color32::WHITE,
-        );
-    }
 }
 
 /// Compact monospace codec/stream pill chip (`primary_container` / `on_primary_container`).
@@ -2002,51 +1773,6 @@ impl NavPillTabState {
     }
 }
 
-/// Floating pill navigation tab that spring-morphs from full pill into a `14 px` rounded
-/// rectangle with `primary` fill / `on_primary` text when active.
-pub fn m3e_nav_pill_tab(
-    ui: &mut Ui,
-    label: &str,
-    active: bool,
-    palette: &M3ePalette,
-    motion: M3eMotionPreset,
-    state: &mut NavPillTabState,
-) -> (Response, bool) {
-    let dt = ui.input(|i| i.stable_dt);
-    let needs_repaint = state.step(active, motion, dt);
-
-    let t = state.active_spring.value;
-    let t_col = t.clamp(0.0, 1.0);
-    let fg = mix_rgb(palette.on_surface_variant, palette.on_primary, t_col);
-
-    let font = font_medium(ui.ctx(), 13.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, fg);
-    let size = vec2((galley.size().x + 28.0).max(64.0), 34.0);
-    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
-    resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-
-    if ui.is_rect_visible(rect) {
-        let pill_r = rect.height() * 0.5;
-        let active_r = 14.0_f32.min(pill_r);
-        let r = (pill_r + (active_r - pill_r) * t).clamp(10.0, pill_r);
-        let rounding = corner_u8(r);
-
-        let painter = ui.painter();
-        if t_col > 0.01 {
-            painter.rect_filled(rect, rounding, unorm_tint(palette.primary, t_col));
-        }
-        let state_alpha = m3e_state_layer_alpha(&resp);
-        if state_alpha > 0.0 {
-            painter.rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
-        }
-        painter.galley(rect.center() - galley.size() * 0.5, galley, fg);
-    }
-
-    (resp, needs_repaint)
-}
-
 /// Pill-shaped navigation tab label that relies on a shared `NavIndicatorSpring`
 /// background pill while rendering UNORM-safe hover/press state layers.
 pub fn m3e_nav_pill_tab_label(
@@ -2164,7 +1890,7 @@ pub fn m3e_corner_radius_chips(
 ) -> Option<f32> {
     const OPTIONS: [(f32, &str); 3] = [(20.0, "20px"), (28.0, "28px"), (32.0, "32px")];
     let n = OPTIONS.len();
-    let h = 64.0_f32;
+    let h = 44.0_f32;
     let gap = 8.0_f32;
     let total_gap = gap * ((n - 1) as f32);
     let min_w = (n as f32 * 64.0 + total_gap).max(64.0);
@@ -2174,7 +1900,7 @@ pub fn m3e_corner_radius_chips(
     let seg_w = (outer_rect.width() - total_gap).max(n as f32) / (n as f32);
     let visible = ui.is_rect_visible(outer_rect);
     let painter = ui.painter().clone();
-    let font = font_mono_bold(ui.ctx(), 12.0);
+    let font = font_mono_bold(ui.ctx(), 12.5);
 
     let mut chosen = None;
     let mut dx = outer_rect.left();
@@ -2189,19 +1915,11 @@ pub fn m3e_corner_radius_chips(
             chosen = Some(val);
         }
         if visible {
-            let rounding = corner_u8(val.min(h * 0.5));
-            let (bg, fg, accent) = if selected {
-                (
-                    palette.primary_container,
-                    palette.on_primary_container,
-                    palette.primary,
-                )
+            let rounding = corner_u8(val);
+            let (bg, fg) = if selected {
+                (palette.primary_container, palette.on_primary_container)
             } else {
-                (
-                    palette.surface_container_high,
-                    palette.on_surface,
-                    palette.on_surface_variant,
-                )
+                (palette.surface_container_high, palette.on_surface)
             };
             painter.rect_filled(rect, rounding, bg);
             let state_alpha = m3e_state_layer_alpha(&resp);
@@ -2217,32 +1935,8 @@ pub fn m3e_corner_radius_chips(
                 );
             }
 
-            // Concentric mini-card corner preview graphic above the numeric label.
-            let mini_rect = Rect::from_center_size(
-                pos2(rect.center().x, rect.top() + 21.0),
-                vec2(28.0, 20.0),
-            );
-            let mini_r_px = (val * 0.34).clamp(4.0, 10.0);
-            let mini_r = corner_u8(mini_r_px);
-            let inner_r = concentric_corner_radius(mini_r_px, 4.0);
-            painter.rect_filled(
-                mini_rect.shrink(3.5),
-                inner_r,
-                unorm_tint(accent, if selected { 0.32 } else { 0.18 }),
-            );
-            painter.rect_stroke(
-                mini_rect,
-                mini_r,
-                Stroke::new(1.8_f32, accent),
-                StrokeKind::Inside,
-            );
-
             let galley = painter.layout_no_wrap(label.to_string(), font.clone(), fg);
-            painter.galley(
-                pos2(rect.center().x - galley.size().x * 0.5, rect.bottom() - galley.size().y - 9.0),
-                galley,
-                fg,
-            );
+            painter.galley(rect.center() - galley.size() * 0.5, galley, fg);
         }
     }
     chosen
@@ -2776,7 +2470,6 @@ mod tests {
         let ctx = egui::Context::default();
         let palette = test_palette();
         let mut t_state = TransportGroupState::new([false, true, false], M3eMotionPreset::Expressive);
-        let mut u_state = UtilityGroupState::new([true, false, false, true], M3eMotionPreset::Expressive);
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let t_out = m3e_transport_button_group(
@@ -2788,22 +2481,12 @@ mod tests {
                     &mut t_state,
                 );
                 assert!(!t_out.needs_repaint);
-                let u_out = m3e_utility_button_group(
-                    ui,
-                    [true, false, false, true],
-                    false,
-                    36.0,
-                    &palette,
-                    M3eMotionPreset::Expressive,
-                    &mut u_state,
-                );
-                assert!(!u_out.needs_repaint);
             });
         });
     }
 
     #[test]
-    fn expressive_switch_and_segmented_control_settle_to_zero_repaint() {
+    fn expressive_switch_settles_to_zero_repaint() {
         let mut sw_init = ExpressiveSwitchState::new(true, M3eMotionPreset::Standard);
         assert!(!sw_init.step(true, false, M3eMotionPreset::Standard, 1.0 / 60.0));
         assert_eq!(sw_init.toggle_spring.value, 1.0);
@@ -2822,27 +2505,8 @@ mod tests {
         assert!(sw_settled);
         assert_eq!(sw.toggle_spring.value, 0.0);
 
-        let mut seg_init = SegmentedControlState::new(1, 3, M3eMotionPreset::Standard);
-        assert!(!seg_init.step(1, 3, M3eMotionPreset::Standard, 1.0 / 60.0));
-        assert_eq!(seg_init.index_spring.value, 1.0);
-
-        let mut seg = SegmentedControlState::default();
-        assert!(!seg.step(2, 3, M3eMotionPreset::Expressive, 1.0 / 60.0));
-        assert_eq!(seg.index_spring.value, 2.0);
-
-        let mut seg_settled = false;
-        for _ in 0..180 {
-            if !seg.step(0, 3, M3eMotionPreset::Expressive, 1.0 / 60.0) {
-                seg_settled = true;
-                break;
-            }
-        }
-        assert!(seg_settled);
-        assert_eq!(seg.index_spring.value, 0.0);
-
         let ctx = egui::Context::default();
         let palette = test_palette();
-        let options = [(0_u8, "Warm"), (1_u8, "Tonal"), (2_u8, "Rice")];
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let (_, sw_repaint) = m3e_expressive_switch(
@@ -2853,16 +2517,6 @@ mod tests {
                     &mut sw,
                 );
                 assert!(!sw_repaint);
-                let (picked, seg_repaint) = m3e_segmented_control(
-                    ui,
-                    &options,
-                    0_u8,
-                    &palette,
-                    M3eMotionPreset::Expressive,
-                    &mut seg,
-                );
-                assert!(picked.is_none());
-                assert!(!seg_repaint);
             });
         });
     }
@@ -2907,29 +2561,7 @@ mod tests {
     }
 
     #[test]
-    fn nav_active_shape_renders_pill_and_expressive_badges() {
-        let ctx = egui::Context::default();
-        let palette = test_palette();
-        let out = ctx.run(egui::RawInput::default(), |ctx| {
-            let painter = ctx.layer_painter(LayerId::new(Order::Middle, Id::new("nav_badge")));
-            paint_nav_active_shape(
-                &painter,
-                Rect::from_min_size(pos2(0.0, 0.0), vec2(56.0, 32.0)),
-                M3eShapeKind::Pill,
-                &palette,
-            );
-            paint_nav_active_shape(
-                &painter,
-                Rect::from_min_size(pos2(0.0, 40.0), vec2(40.0, 40.0)),
-                M3eShapeKind::Cookie7,
-                &palette,
-            );
-        });
-        assert!(out.shapes.len() >= 2);
-    }
-
-    #[test]
-    fn nav_pill_tab_and_corner_radius_chips_settle_cleanly() {
+    fn nav_pill_tab_label_and_corner_radius_chips_settle_cleanly() {
         let ctx = egui::Context::default();
         let palette = test_palette();
         let mut tab = NavPillTabState::default();
@@ -2937,13 +2569,13 @@ mod tests {
 
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let (_r, rep) = m3e_nav_pill_tab(
+                let rep = tab.step(true, M3eMotionPreset::Expressive, 1.0 / 60.0);
+                let _r = m3e_nav_pill_tab_label(
                     ui,
                     "Đang phát",
                     true,
+                    tab.active_spring.value,
                     &palette,
-                    M3eMotionPreset::Expressive,
-                    &mut tab,
                 );
                 assert!(!rep, "first synced frame must be settled");
                 picked_radius = m3e_corner_radius_chips(ui, 28.0, &palette);
@@ -3088,52 +2720,6 @@ mod tests {
         assert!((concentric_radius(22.0, 10.0) - 12.0).abs() < f32::EPSILON);
         assert!((concentric_radius(8.0, 14.0) - 0.0).abs() < f32::EPSILON);
         assert_eq!(concentric_corner_radius(24.0, 8.0), CornerRadius::same(16));
-    }
-
-    #[test]
-    fn nav_pill_tab_active_dark_emerald_uses_on_primary_not_white() {
-        use crate::ui::m3e::color::palette_for_preset;
-        use bong::config::{M3eColorPreset, M3eColorScheme, M3eContrast};
-
-        let ctx = egui::Context::default();
-        let palette = palette_for_preset(
-            M3eColorPreset::Emerald,
-            M3eColorScheme::Expressive,
-            M3eContrast::Standard,
-            true,
-        );
-        let mut pill = NavPillTabState::default();
-
-        let out = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = m3e_nav_pill_tab(
-                    ui,
-                    "Khám phá",
-                    true,
-                    &palette,
-                    M3eMotionPreset::Expressive,
-                    &mut pill,
-                );
-            });
-        });
-
-        fn find_label_color(shape: &Shape, needle: &str) -> Option<Color32> {
-            match shape {
-                Shape::Text(ts) if ts.galley.job.text == needle => {
-                    ts.galley.job.sections.first().map(|s| s.format.color)
-                }
-                Shape::Vec(children) => children.iter().find_map(|c| find_label_color(c, needle)),
-                _ => None,
-            }
-        }
-        let ink = out
-            .shapes
-            .iter()
-            .find_map(|cs| find_label_color(&cs.shape, "Khám phá"))
-            .expect("nav pill label shape must render");
-        assert_eq!(ink, palette.on_primary);
-        assert_ne!(ink, palette.on_surface);
-        assert_ne!(ink, Color32::WHITE);
     }
 
     #[test]
@@ -3533,7 +3119,7 @@ mod tests {
             (1_u8, "Tension"),
             (2_u8, "Gallery"),
             (3_u8, "Minimal"),
-            (4_u8, "Clean"),
+            (4_u8, "Flow"),
         ];
         let mut state = DynamicButtonGroupState::default();
         // Matches 310 px M3E Studio inner group width (~260 px).
@@ -3795,7 +3381,9 @@ mod tests {
             .iter()
             .filter_map(|cs| match &cs.shape {
                 Shape::Rect(r)
-                    if (r.rect.height() - 64.0).abs() < 0.5 && r.fill != Color32::TRANSPARENT =>
+                    if (r.rect.height() - 44.0).abs() < 0.5
+                        && r.fill != Color32::TRANSPARENT
+                        && r.fill != palette.inverse_surface =>
                 {
                     Some(r)
                 }
@@ -3803,10 +3391,10 @@ mod tests {
             })
             .collect();
         chip_rects.sort_by(|a, b| a.rect.left().partial_cmp(&b.rect.left()).unwrap());
-        assert_eq!(chip_rects.len(), 3, "expected 3 corner-radius preview cards");
+        assert_eq!(chip_rects.len(), 3, "expected 3 compact corner-radius pills");
         assert!(
             ((chip_rects[1].rect.left() - chip_rects[0].rect.right()) - 8.0).abs() < 0.5,
-            "corner radius preview cards must have 8px gap"
+            "corner radius pills must have 8px gap"
         );
         assert_eq!(chip_rects[0].corner_radius, CornerRadius::same(20));
         assert_eq!(chip_rects[1].corner_radius, CornerRadius::same(28));
@@ -3839,7 +3427,7 @@ mod tests {
                 )
             })
             .count();
-        assert_eq!(mini_previews, 3, "each chip must draw a mini-card corner preview");
+        assert_eq!(mini_previews, 0, "compact corner-radius pills must not draw inner mini-boxes");
     }
 
     #[test]

@@ -205,16 +205,51 @@ impl RoundedPolygon {
             }
         }
 
-        // Clamp corner cuts per edge so adjacent corners never overlap.
-        let mut allowed_cut = req_cut.clone();
+        // Clamp round cuts first so corners stay round, then allocate remaining edge budget to smoothing.
+        let mut req_round_cut = vec![0.0_f32; n];
+        for i in 0..n {
+            let round = self.rounding.get(i).copied().unwrap_or(CornerRounding::UNROUNDED);
+            let r = round.radius.max(0.0);
+            if r > 1e-5 && alpha[i].sin() > 1e-4 && alpha[i].cos() > 1e-4 {
+                req_round_cut[i] = r / alpha[i].tan();
+            }
+        }
+        let mut allowed_round = req_round_cut.clone();
         for e in 0..n {
             let j = (e + 1) % n;
-            let sum = req_cut[e] + req_cut[j];
+            let sum = req_round_cut[e] + req_round_cut[j];
             let budget = edge_len[e] * 0.999;
             if sum > budget && sum > 1e-6 {
                 let scale = budget / sum;
-                allowed_cut[e] = allowed_cut[e].min(req_cut[e] * scale);
-                allowed_cut[j] = allowed_cut[j].min(req_cut[j] * scale);
+                allowed_round[e] = allowed_round[e].min(req_round_cut[e] * scale);
+                allowed_round[j] = allowed_round[j].min(req_round_cut[j] * scale);
+            }
+        }
+
+        let mut allowed_cut = vec![0.0_f32; n];
+        for i in 0..n {
+            let s = self
+                .rounding
+                .get(i)
+                .copied()
+                .unwrap_or(CornerRounding::UNROUNDED)
+                .smoothing
+                .clamp(0.0, 1.0);
+            allowed_cut[i] = allowed_round[i] * (1.0 + s);
+        }
+        for e in 0..n {
+            let j = (e + 1) % n;
+            let budget = edge_len[e] * 0.999;
+            let sum = allowed_cut[e] + allowed_cut[j];
+            if sum > budget && sum > 1e-6 {
+                let round_sum = allowed_round[e] + allowed_round[j];
+                let rem_budget = (budget - round_sum).max(0.0);
+                let smooth_sum = (sum - round_sum).max(1e-6);
+                let s_scale = (rem_budget / smooth_sum).clamp(0.0, 1.0);
+                allowed_cut[e] =
+                    allowed_cut[e].min(allowed_round[e] + (allowed_cut[e] - allowed_round[e]) * s_scale);
+                allowed_cut[j] =
+                    allowed_cut[j].min(allowed_round[j] + (allowed_cut[j] - allowed_round[j]) * s_scale);
             }
         }
 
@@ -224,31 +259,19 @@ impl RoundedPolygon {
 
         for i in 0..n {
             let p = self.vertices[i];
+            let cut_round = allowed_round[i];
             let cut_total = allowed_cut[i];
-            if cut_total <= 1e-5 {
+            if cut_total <= 1e-5 || cut_round <= 1e-5 {
                 corner_start[i] = p;
                 corner_end[i] = p;
                 continue;
             }
-            let raw_s = self
-                .rounding
-                .get(i)
-                .copied()
-                .unwrap_or(CornerRounding::UNROUNDED)
-                .smoothing
-                .clamp(0.0, 1.0);
-            // Scale smoothing proportionally when edge clamping shrinks cut_total so arcs stay round.
-            let s = if req_cut[i] > 1e-5 {
-                raw_s * (cut_total / req_cut[i]).clamp(0.0, 1.0)
-            } else {
-                raw_s
-            };
+            let s = ((cut_total / cut_round) - 1.0).clamp(0.0, 1.0);
             let start_pt = add(p, mul(d1[i], cut_total));
             let end_pt = add(p, mul(d2[i], cut_total));
             corner_start[i] = start_pt;
             corner_end[i] = end_pt;
 
-            let cut_round = cut_total / (1.0 + s);
             let a = alpha[i];
             let radius_eff = cut_round * a.tan();
             let t1 = add(p, mul(d1[i], cut_round));
@@ -303,11 +326,22 @@ impl RoundedPolygon {
                     }
                 };
 
+                let dist2 = |pa: [f32; 2], pb: [f32; 2]| (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
+                let sin_delta = delta.abs().sin().max(1e-4);
+
                 let q1 = intersect_lines(start_pt, mul(d1[i], -1.0), a1, mul(tan_a1, -1.0));
+                let l2_in = dist2(a1, q1);
+                let base_in = dist2(start_pt, q1);
+                let l1_in = (1.5 * l2_in * l2_in / (radius_eff * sin_delta)).min(base_in);
+                let p1_in = if base_in > 1e-5 {
+                    add(q1, mul(d1[i], l1_in))
+                } else {
+                    lerp(start_pt, q1, 0.60)
+                };
                 corner_cubics[i].push(CubicBezier {
                     p0: start_pt,
-                    p1: lerp(start_pt, q1, 0.60),
-                    p2: lerp(a1, q1, 0.60),
+                    p1: p1_in,
+                    p2: q1,
                     p3: a1,
                 });
 
@@ -322,10 +356,18 @@ impl RoundedPolygon {
                 });
 
                 let q2 = intersect_lines(a2, tan_a2, end_pt, mul(d2[i], -1.0));
+                let l2_out = dist2(a2, q2);
+                let base_out = dist2(end_pt, q2);
+                let l1_out = (1.5 * l2_out * l2_out / (radius_eff * sin_delta)).min(base_out);
+                let p2_out = if base_out > 1e-5 {
+                    add(q2, mul(d2[i], l1_out))
+                } else {
+                    lerp(end_pt, q2, 0.60)
+                };
                 corner_cubics[i].push(CubicBezier {
                     p0: a2,
-                    p1: lerp(a2, q2, 0.60),
-                    p2: lerp(end_pt, q2, 0.60),
+                    p1: q2,
+                    p2: p2_out,
                     p3: end_pt,
                 });
             }
@@ -513,22 +555,6 @@ impl M3eShapeKind {
         Self::Heart,
     ];
 
-    /// Curated album art shape subset shown in Settings.
-    pub const ALBUM_PICKER_SHAPES: &'static [Self] = &[
-        Self::Cookie9,
-        Self::Circle,
-        Self::Squircle,
-        Self::Clover4,
-        Self::Cookie6Sided,
-        Self::Cookie7,
-        Self::SoftBurst,
-        Self::Flower,
-        Self::Arch,
-        Self::SoftBoom,
-        Self::PuffyDiamond,
-        Self::Heart,
-    ];
-
     /// Display badge name used in the Living Album Disc status pill.
     #[inline]
     pub const fn badge_name(self) -> &'static str {
@@ -574,6 +600,7 @@ impl M3eShapeKind {
     }
 
     /// Canonical snake_case identifier persisted in `M3eConfig::album_shape`.
+    #[cfg(test)]
     #[inline]
     pub const fn id(self) -> &'static str {
         match self {
@@ -618,6 +645,7 @@ impl M3eShapeKind {
     }
 
     /// Parses a shape identifier case-insensitively, falling back to `Cookie9`.
+    #[cfg(test)]
     pub fn from_id(id: &str) -> Self {
         match id.trim().to_ascii_lowercase().as_str() {
             "circle" => Self::Circle,
@@ -661,20 +689,36 @@ impl M3eShapeKind {
         }
     }
 
-    /// Returns the precomputed, arc-length-uniform 160-point unit polygon for this shape.
+    /// Returns the precomputed, arc-length-uniform 192-point unit polygon for this shape.
     #[inline]
     pub fn polygon(self) -> &'static ShapePolygon {
         &cached_polygons()[self as usize]
     }
 
-    /// Returns the statically cached ear-clipped triangle index buffer for this shape.
+    /// Returns the statically cached ear-clipped triangle index buffer for the requested LOD (`48`, `96`, or `192`).
     #[inline]
-    pub fn triangles(self) -> &'static [[u32; 3]] {
-        &cached_shape_triangles()[self as usize]
+    pub fn triangles_for_lod(self, lod_pts: usize) -> &'static [[u32; 3]] {
+        match lod_pts {
+            48 => &cached_shape_triangles_48()[self as usize],
+            96 => &cached_shape_triangles_96()[self as usize],
+            _ => &cached_shape_triangles_192()[self as usize],
+        }
     }
 }
 
-/// 160-point unit polygon centered at `(0.0, 0.0)` with radius `<= 1.0`.
+/// Selects polygon vertex LOD (`48` / `96` / `192`) from the shape's pixel extent.
+#[inline]
+pub(crate) fn polygon_lod_points(max_dim_px: f32) -> usize {
+    if max_dim_px < 48.0 {
+        48
+    } else if max_dim_px < 140.0 {
+        96
+    } else {
+        SHAPE_POINTS
+    }
+}
+
+/// 192-point unit polygon centered at `(0.0, 0.0)` with radius `<= 1.0`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShapePolygon {
     pub points: [[f32; 2]; SHAPE_POINTS],
@@ -682,6 +726,7 @@ pub struct ShapePolygon {
 
 impl ShapePolygon {
     /// Signed shoelace area (`> 0` for clockwise screen-space winding where `+y` is down).
+    #[cfg(test)]
     pub fn signed_area(&self) -> f32 {
         let mut sum = 0.0_f32;
         for i in 0..SHAPE_POINTS {
@@ -692,12 +737,14 @@ impl ShapePolygon {
         0.5 * sum
     }
 
-    /// Returns `true` iff `(0.0, 0.0)` has strict clockwise radial visibility to every edge,
+    /// Returns `true` iff `(0.0, 0.0)` has strict clockwise radial visibility to every strided edge,
     /// enabling an `O(n)` center-fan triangulation fast path without ear-clipping.
-    pub fn is_origin_star_shaped(&self) -> bool {
-        for i in 0..SHAPE_POINTS {
-            let [x0, y0] = self.points[i];
-            let [x1, y1] = self.points[(i + 1) % SHAPE_POINTS];
+    pub fn is_origin_star_shaped_lod(&self, stride: usize) -> bool {
+        let step = stride.max(1);
+        let lod = SHAPE_POINTS / step;
+        for i in 0..lod {
+            let [x0, y0] = self.points[i * step];
+            let [x1, y1] = self.points[((i + 1) % lod) * step];
             if x0 * y1 - y0 * x1 <= 1e-4 {
                 return false;
             }
@@ -745,7 +792,30 @@ pub fn phase_align_polygon(from: &ShapePolygon, to: &ShapePolygon) -> ShapePolyg
     ShapePolygon { points }
 }
 
-/// Smoothly morphs between two 160-point polygons with cyclic phase alignment and zero heap allocations.
+/// Smoothly morphs between two pre-phase-aligned polygons with zero `best_cyclic_shift` search.
+#[inline]
+pub fn morph_shapes_prealigned(a: &ShapePolygon, b: &ShapePolygon, t: f32) -> ShapePolygon {
+    if !t.is_finite() {
+        return *a;
+    }
+    let t = t.clamp(-0.15, 1.15);
+    if t == 0.0 {
+        return *a;
+    }
+    if t == 1.0 {
+        return *b;
+    }
+    let mut points = [[0.0_f32; 2]; SHAPE_POINTS];
+    for (i, dst) in points.iter_mut().enumerate() {
+        let [ax, ay] = a.points[i];
+        let [bx, by] = b.points[i];
+        dst[0] = ax + (bx - ax) * t;
+        dst[1] = ay + (by - ay) * t;
+    }
+    ShapePolygon { points }
+}
+
+/// Smoothly morphs between two 192-point polygons with cyclic phase alignment and zero heap allocations.
 /// Supports spring overshoot (`t` safely clamped to `-0.15..=1.15`).
 pub fn morph_shapes(a: &ShapePolygon, b: &ShapePolygon, t: f32) -> ShapePolygon {
     if !t.is_finite() {
@@ -786,14 +856,20 @@ pub const PLAYING_DISC_MORPH_SHAPES: [M3eShapeKind; 12] = [
     M3eShapeKind::PuffyDiamond,
 ];
 
+#[inline]
+fn lerp_angle_rad(a: f32, b: f32, alpha: f32) -> f32 {
+    let diff = (b - a + PI).rem_euclid(TAU) - PI;
+    (a + diff * alpha.clamp(0.0, 1.0)).rem_euclid(TAU)
+}
+
 /// Shared M3E 3-Layer Anticipation-Then-Morph controller for Hero & Focus Album Discs:
-/// - Layer 1: Smooth continuous base rotation (`0.22 rad/s` while playing)
+/// - Layer 1: Smooth continuous base rotation (`0.62 rad/s` while playing)
 /// - Layer 2: Stepped `+90°` acceleration-then-deceleration burst (`eval_cubic_bezier(0.24, 0.0, 0.68, 0.91)`)
 ///   firing ~0.21s BEFORE the shape vertices start morphing (Anticipation-Then-Morph)
 /// - Layer 3: `SpringSpec::LOADING_MORPH` (`200 / 0.60`) phase-aligned morph triggered at peak angular velocity
 ///
-/// Separates calm continuous playing (`moving == false` for 30 FPS cadence) from active
-/// windup/burst/morph/hover (`moving == true` for smooth 60fps+), and freezes to 0.0% idle on pause.
+/// Uses phase-locked EMA `dt`, `1/120s` fixed-timestep physics substepping, and render interpolation
+/// (`prev_*`/`curr_*`), cleanly resetting `accum_secs`/`ema_dt` on pause->resume for zero jump.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExpressiveDiscMotion {
     pub morph_spring: Spring1D,
@@ -810,6 +886,13 @@ pub struct ExpressiveDiscMotion {
     pub burst_active: bool,
     pub windup_active: bool,
     pub morph_cycle_secs: f32,
+    pub ema_dt: f32,
+    pub accum_secs: f32,
+    pub was_playing: bool,
+    pub prev_rotation_rad: f32,
+    pub curr_rotation_rad: f32,
+    pub prev_morph_t: f32,
+    pub curr_morph_t: f32,
 }
 
 impl Default for ExpressiveDiscMotion {
@@ -830,6 +913,13 @@ impl Default for ExpressiveDiscMotion {
             burst_active: false,
             windup_active: false,
             morph_cycle_secs: 0.0,
+            ema_dt: 0.0,
+            accum_secs: 0.0,
+            was_playing: false,
+            prev_rotation_rad: 0.0,
+            curr_rotation_rad: 0.0,
+            prev_morph_t: 1.0,
+            curr_morph_t: 1.0,
         }
     }
 }
@@ -840,6 +930,7 @@ impl ExpressiveDiscMotion {
     const BURST_DURATION_SECS: f32 = 0.60;
     /// Peak-velocity morph trigger (~0.21s into the 0.60s +90° rotational wind-up).
     const MORPH_FIRE_PROGRESS: f32 = 0.35;
+    const FIXED_DT: f32 = 1.0 / 120.0;
 
     #[inline]
     pub fn total_rotation_rad(&self) -> f32 {
@@ -861,14 +952,69 @@ impl ExpressiveDiscMotion {
     }
 
     fn begin_phase_aligned_morph(&mut self, next_kind: M3eShapeKind, spec: SpringSpec) {
-        let current = morph_shapes(&self.from_poly, &self.to_poly, self.morph_spring.value);
+        let current = morph_shapes_prealigned(&self.from_poly, &self.to_poly, self.morph_spring.value);
         self.from_poly = current;
         self.to_poly = phase_align_polygon(&current, next_kind.polygon());
         self.morph_spring.value = 0.0;
         self.morph_spring.velocity = 0.0;
         self.morph_spring.set_spec(spec);
         self.morph_spring.set_target(1.0);
+        self.prev_morph_t = 0.0;
+        self.curr_morph_t = 0.0;
         self.target_kind = Some(next_kind);
+    }
+
+    fn step_physics(&mut self, is_playing: bool, hovered: bool, motion: M3eMotionPreset, sub_dt: f32) -> (bool, bool) {
+        if is_playing {
+            self.base_rotation_rad =
+                (self.base_rotation_rad + sub_dt * Self::BASE_ROT_RAD_PER_SEC).rem_euclid(TAU);
+
+            self.morph_cycle_secs += sub_dt;
+            if self.morph_cycle_secs >= Self::MORPH_BEAT_PERIOD_SECS {
+                self.morph_cycle_secs -= Self::MORPH_BEAT_PERIOD_SECS;
+                self.cycle_index = (self.cycle_index + 1) % PLAYING_DISC_MORPH_SHAPES.len();
+                let next_kind =
+                    PLAYING_DISC_MORPH_SHAPES[self.cycle_index % PLAYING_DISC_MORPH_SHAPES.len()];
+                self.trigger_step_burst();
+                self.pending_target_kind = Some(next_kind);
+                self.windup_active = true;
+            }
+
+            if self.burst_active {
+                self.burst_progress =
+                    (self.burst_progress + sub_dt / Self::BURST_DURATION_SECS).min(1.0);
+
+                // Phase 2 — Peak-Velocity Morph: trigger LOADING_MORPH at ~35% burst (~0.21s).
+                if self.windup_active && self.burst_progress >= Self::MORPH_FIRE_PROGRESS {
+                    self.windup_active = false;
+                    if let Some(next_kind) = self.pending_target_kind.take() {
+                        self.begin_phase_aligned_morph(next_kind, LOADING_MORPH);
+                    }
+                }
+
+                // Phase 3 — Deceleration Brake: settle cleanly onto base rotation.
+                if self.burst_progress >= 1.0 {
+                    if let Some(next_kind) = self.pending_target_kind.take() {
+                        self.windup_active = false;
+                        self.begin_phase_aligned_morph(next_kind, LOADING_MORPH);
+                    }
+                    self.burst_base_rad = (self.burst_base_rad + FRAC_PI_2).rem_euclid(TAU);
+                    self.burst_progress = 0.0;
+                    self.burst_active = false;
+                }
+            }
+        }
+
+        let active_spec = if is_playing {
+            LOADING_MORPH
+        } else {
+            SpringSpec::from_preset(motion)
+        };
+        self.morph_spring.set_spec(active_spec);
+        let morph_moving = self.morph_spring.step(sub_dt);
+        self.hover_spring.set_target(if hovered { 1.0 } else { 0.0 });
+        let hover_moving = self.hover_spring.step(sub_dt);
+        (morph_moving, hover_moving)
     }
 
     pub fn step(
@@ -879,7 +1025,7 @@ impl ExpressiveDiscMotion {
         motion: M3eMotionPreset,
         dt_secs: f32,
     ) -> (ShapePolygon, M3eShapeKind, bool) {
-        let clamped_dt = if dt_secs.is_finite() {
+        let mut raw_dt = if dt_secs.is_finite() {
             dt_secs.clamp(0.0, 0.05)
         } else {
             0.0
@@ -905,10 +1051,38 @@ impl ExpressiveDiscMotion {
             self.pending_target_kind = None;
             self.windup_active = false;
             self.last_track_id = track_id;
-        } else if is_playing {
-            self.base_rotation_rad =
-                (self.base_rotation_rad + clamped_dt * Self::BASE_ROT_RAD_PER_SEC).rem_euclid(TAU);
+            self.was_playing = is_playing;
+            self.ema_dt = 0.0;
+            self.accum_secs = 0.0;
+            let rot = self.total_rotation_rad();
+            self.prev_rotation_rad = rot;
+            self.curr_rotation_rad = rot;
+            self.prev_morph_t = 1.0;
+            self.curr_morph_t = 1.0;
+            return (
+                rotate_polygon(&poly, rot),
+                initial_kind,
+                false,
+            );
+        }
 
+        let resumed = is_playing && !self.was_playing;
+        let paused_now = !is_playing && self.was_playing;
+        if resumed || paused_now {
+            self.accum_secs = 0.0;
+            self.ema_dt = 0.0;
+            let rot = self.total_rotation_rad();
+            self.prev_rotation_rad = rot;
+            self.curr_rotation_rad = rot;
+            self.prev_morph_t = self.morph_spring.value;
+            self.curr_morph_t = self.morph_spring.value;
+            if resumed {
+                raw_dt = raw_dt.min(1.0 / 60.0);
+            }
+        }
+        self.was_playing = is_playing;
+
+        if is_playing {
             let mut start_windup_to: Option<M3eShapeKind> = None;
             if track_changed || self.last_track_id != track_id {
                 if track_changed {
@@ -920,23 +1094,12 @@ impl ExpressiveDiscMotion {
                 if self.target_kind != Some(next_kind) {
                     start_windup_to = Some(next_kind);
                 }
-            } else {
-                self.morph_cycle_secs += clamped_dt;
-                if self.morph_cycle_secs >= Self::MORPH_BEAT_PERIOD_SECS {
-                    self.morph_cycle_secs -= Self::MORPH_BEAT_PERIOD_SECS;
-                    self.cycle_index = (self.cycle_index + 1) % PLAYING_DISC_MORPH_SHAPES.len();
-                    start_windup_to = Some(
-                        PLAYING_DISC_MORPH_SHAPES
-                            [self.cycle_index % PLAYING_DISC_MORPH_SHAPES.len()],
-                    );
-                } else if self.target_kind == Some(M3eShapeKind::Squircle)
-                    && self.pending_target_kind.is_none()
-                {
-                    start_windup_to = Some(
-                        PLAYING_DISC_MORPH_SHAPES
-                            [self.cycle_index % PLAYING_DISC_MORPH_SHAPES.len()],
-                    );
-                }
+            } else if self.target_kind == Some(M3eShapeKind::Squircle)
+                && self.pending_target_kind.is_none()
+            {
+                start_windup_to = Some(
+                    PLAYING_DISC_MORPH_SHAPES[self.cycle_index % PLAYING_DISC_MORPH_SHAPES.len()],
+                );
             }
             self.last_track_id = track_id;
 
@@ -945,30 +1108,6 @@ impl ExpressiveDiscMotion {
                 self.trigger_step_burst();
                 self.pending_target_kind = Some(next_kind);
                 self.windup_active = true;
-            }
-
-            if self.burst_active {
-                self.burst_progress =
-                    (self.burst_progress + clamped_dt / Self::BURST_DURATION_SECS).min(1.0);
-
-                // Phase 2 — Peak-Velocity Morph: trigger LOADING_MORPH at ~35% burst (~0.21s).
-                if self.windup_active && self.burst_progress >= Self::MORPH_FIRE_PROGRESS {
-                    self.windup_active = false;
-                    if let Some(next_kind) = self.pending_target_kind.take() {
-                        self.begin_phase_aligned_morph(next_kind, LOADING_MORPH);
-                    }
-                }
-
-                // Phase 3 — Deceleration Brake: settle cleanly onto base rotation.
-                if self.burst_progress >= 1.0 {
-                    if let Some(next_kind) = self.pending_target_kind.take() {
-                        self.windup_active = false;
-                        self.begin_phase_aligned_morph(next_kind, LOADING_MORPH);
-                    }
-                    self.burst_base_rad = (self.burst_base_rad + FRAC_PI_2).rem_euclid(TAU);
-                    self.burst_progress = 0.0;
-                    self.burst_active = false;
-                }
             }
         } else {
             self.last_track_id = track_id;
@@ -990,19 +1129,32 @@ impl ExpressiveDiscMotion {
             }
         }
 
-        let active_spec = if is_playing {
-            LOADING_MORPH
+        self.ema_dt = if self.ema_dt <= 1e-6 {
+            raw_dt
         } else {
-            SpringSpec::from_preset(motion)
+            self.ema_dt * 0.55 + raw_dt * 0.45
         };
-        self.morph_spring.set_spec(active_spec);
-        let morph_moving = self.morph_spring.step(clamped_dt);
-        self.hover_spring.set_target(if hovered { 1.0 } else { 0.0 });
-        let hover_moving = self.hover_spring.step(clamped_dt);
+        self.accum_secs = (self.accum_secs + self.ema_dt).min(Self::FIXED_DT * 6.0);
 
-        let raw_poly = morph_shapes(&self.from_poly, &self.to_poly, self.morph_spring.value);
-        let rotated = rotate_polygon(&raw_poly, self.total_rotation_rad());
-        // High-frequency repaint only during active morph/burst/windup/hover; calm playing uses ~30 FPS cadence.
+        let mut morph_moving = !self.morph_spring.is_settled();
+        let mut hover_moving = !self.hover_spring.is_settled();
+        while self.accum_secs >= Self::FIXED_DT {
+            self.prev_rotation_rad = self.curr_rotation_rad;
+            self.prev_morph_t = self.curr_morph_t;
+            let (m_mov, h_mov) = self.step_physics(is_playing, hovered, motion, Self::FIXED_DT);
+            morph_moving = m_mov;
+            hover_moving = h_mov;
+            self.curr_rotation_rad = self.total_rotation_rad();
+            self.curr_morph_t = self.morph_spring.value;
+            self.accum_secs -= Self::FIXED_DT;
+        }
+
+        let alpha = (self.accum_secs / Self::FIXED_DT).clamp(0.0, 1.0);
+        let interp_rot = lerp_angle_rad(self.prev_rotation_rad, self.curr_rotation_rad, alpha);
+        let interp_morph_t = self.prev_morph_t + (self.curr_morph_t - self.prev_morph_t) * alpha;
+
+        let raw_poly = morph_shapes_prealigned(&self.from_poly, &self.to_poly, interp_morph_t);
+        let rotated = rotate_polygon(&raw_poly, interp_rot);
         let high_freq_moving =
             morph_moving || hover_moving || self.burst_active || self.windup_active;
         (
@@ -1011,18 +1163,6 @@ impl ExpressiveDiscMotion {
             high_freq_moving,
         )
     }
-}
-
-/// Returns the arithmetic vertex centroid of a 160-point polygon.
-pub fn polygon_centroid(poly: &ShapePolygon) -> [f32; 2] {
-    let mut sx = 0.0_f32;
-    let mut sy = 0.0_f32;
-    for &[x, y] in &poly.points {
-        sx += x;
-        sy += y;
-    }
-    let inv = 1.0 / SHAPE_POINTS as f32;
-    [sx * inv, sy * inv]
 }
 
 /// Rotates a `ShapePolygon` clockwise around `(0.0, 0.0)` by `angle_rad` without heap allocation.
@@ -1123,75 +1263,7 @@ fn push_dashed_closed_loop_shapes(
     }
 }
 
-/// Walks a closed world-space polyline and paints crisp dashed segments.
-fn paint_dashed_closed_loop(
-    painter: &Painter,
-    pts: &[Pos2],
-    dash_px: f32,
-    gap_px: f32,
-    stroke: Stroke,
-) {
-    let mut shapes = Vec::new();
-    push_dashed_closed_loop_shapes(&mut shapes, pts, dash_px, gap_px, stroke);
-    for s in shapes {
-        painter.add(s);
-    }
-}
-
-/// Paints a dashed perimeter stroke around any 160-point `ShapePolygon` inside `rect`.
-#[allow(dead_code)]
-pub fn paint_dashed_polygon_stroke(
-    painter: &Painter,
-    rect: Rect,
-    poly: &ShapePolygon,
-    dash_px: f32,
-    gap_px: f32,
-    stroke: Stroke,
-) {
-    if rect.width() <= 1.0 || rect.height() <= 1.0 {
-        return;
-    }
-    let c = rect.center();
-    let hw = rect.width() * 0.5;
-    let hh = rect.height() * 0.5;
-    let world: Vec<Pos2> = poly
-        .points
-        .iter()
-        .map(|&[x, y]| pos2(c.x + x * hw, c.y + y * hh))
-        .collect();
-    paint_dashed_closed_loop(painter, &world, dash_px, gap_px, stroke);
-}
-
-/// Paints a dashed rounded-rectangle outline (used for `Sửa & Ghim` Edit Mode).
-#[allow(dead_code)]
-pub fn paint_dashed_rect_stroke(
-    painter: &Painter,
-    rect: Rect,
-    radius: f32,
-    dash_px: f32,
-    gap_px: f32,
-    stroke: Stroke,
-) {
-    if rect.width() <= 2.0 || rect.height() <= 2.0 {
-        return;
-    }
-    let r = radius.clamp(0.0, rect.width().min(rect.height()) * 0.5);
-    let mut pts = Vec::with_capacity(64);
-    let corner_steps = 8usize;
-    let push_corner = |pts: &mut Vec<Pos2>, center: Pos2, a0: f32, a1: f32| {
-        for s in 0..=corner_steps {
-            let a = a0 + (a1 - a0) * (s as f32 / corner_steps as f32);
-            pts.push(pos2(center.x + r * a.cos(), center.y + r * a.sin()));
-        }
-    };
-    push_corner(&mut pts, pos2(rect.right() - r, rect.top() + r), -FRAC_PI_2, 0.0);
-    push_corner(&mut pts, pos2(rect.right() - r, rect.bottom() - r), 0.0, FRAC_PI_2);
-    push_corner(&mut pts, pos2(rect.left() + r, rect.bottom() - r), FRAC_PI_2, PI);
-    push_corner(&mut pts, pos2(rect.left() + r, rect.top() + r), PI, PI + FRAC_PI_2);
-    paint_dashed_closed_loop(painter, &pts, dash_px, gap_px, stroke);
-}
-
-/// A single deterministic shape placed in the Zero-Overlap M3E backdrop composition.
+/// A single deterministic shape placed in the M3E backdrop composition.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BackdropShapeInstance {
     pub kind: M3eShapeKind,
@@ -1305,18 +1377,15 @@ fn can_place_backdrop_shape(
     })
 }
 
-/// Deterministically generates M3E backdrop shapes: `Clean` emits 0 shapes, `Minimal` preserves
-/// strict `BACKDROP_MIN_GAP_PX` spacing, while expressive presets (`Editorial`, `Tension`, `Gallery`)
-/// generate intentional overlapping `1+1=3` graphic art clusters along the perimeter.
+/// Deterministically generates M3E backdrop anchor shapes: `Minimal` preserves strict
+/// `BACKDROP_MIN_GAP_PX` spacing, while expressive presets (`Editorial`, `Tension`, `Gallery`, `Flow`)
+/// pair 35–65% sweeping wave ribbons with organic perimeter accents.
 pub fn generate_backdrop_composition(
     viewport_rect: Rect,
     preset: M3eBackdropPreset,
     seed: u64,
 ) -> Vec<BackdropShapeInstance> {
-    if preset == M3eBackdropPreset::Clean
-        || viewport_rect.width() <= 1.0
-        || viewport_rect.height() <= 1.0
-    {
+    if viewport_rect.width() <= 1.0 || viewport_rect.height() <= 1.0 {
         return Vec::new();
     }
 
@@ -1330,12 +1399,12 @@ pub fn generate_backdrop_composition(
         M3eBackdropPreset::Tension => 0x5555_6666_7777_8888,
         M3eBackdropPreset::Gallery => 0x9999_AAAA_BBBB_CCCC,
         M3eBackdropPreset::Minimal => 0xDDDD_EEEE_FFFF_0000,
-        M3eBackdropPreset::Clean => 0,
+        M3eBackdropPreset::Flow => 0x2468_ACE0_1357_9BDF,
     };
     let mut rng = SplitMix64::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ preset_salt);
 
-    // Expressive presets place rich perimeter-framing tonal shapes with generous negative space
-    // (at most 1 contour ring); Minimal preserves strict zero-overlap spacing.
+    // Expressive presets place perimeter-framing tonal shapes alongside sweeping wave ribbons;
+    // Minimal preserves strict zero-overlap spacing.
     let anchor_specs: &[(f32, f32, f32, bool, u8)] = match preset {
         M3eBackdropPreset::Editorial => &[
             (0.02, 0.14, 0.36, false, 0),
@@ -1360,7 +1429,11 @@ pub fn generate_backdrop_composition(
             (0.00, 0.10, 0.32, false, 0),
             (1.00, 0.92, 0.34, true, 1),
         ],
-        M3eBackdropPreset::Clean => &[],
+        M3eBackdropPreset::Flow => &[
+            (0.05, 0.16, 0.34, true, 0),
+            (0.94, 0.82, 0.36, false, 2),
+            (0.84, 0.12, 0.28, false, 1),
+        ],
     };
 
     let flip_x = seed > 0 && (seed & 1) == 1;
@@ -1491,8 +1564,88 @@ fn hash_backdrop_palette(palette: &M3ePalette) -> (bool, u64) {
     (is_dark, h)
 }
 
-/// Paints a clean M3E editorial poster backdrop using cached pre-tessellated polygon meshes
-/// and at most 1 subtle low-segment contour ring (strictly `unorm_tint`).
+/// Builds an AA-feathered sweeping curved ribbon spanning a cubic Bézier spine with variable thickness.
+fn build_aa_wave_ribbon_shape(
+    ctrl: [Pos2; 4],
+    half_width_start: f32,
+    half_width_end: f32,
+    steps: usize,
+    fill: Color32,
+) -> Shape {
+    let steps = steps.max(12);
+    let cb = CubicBezier {
+        p0: [ctrl[0].x, ctrl[0].y],
+        p1: [ctrl[1].x, ctrl[1].y],
+        p2: [ctrl[2].x, ctrl[2].y],
+        p3: [ctrl[3].x, ctrl[3].y],
+    };
+    let mut spine = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let pt = cb.eval(i as f32 / steps as f32);
+        spine.push(pos2(pt[0], pt[1]));
+    }
+
+    let n = spine.len();
+    let mut top_in = Vec::with_capacity(n);
+    let mut bot_in = Vec::with_capacity(n);
+    let mut top_out = Vec::with_capacity(n);
+    let mut bot_out = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = i as f32 / (n - 1) as f32;
+        let prev = spine[i.saturating_sub(1)];
+        let next = spine[(i + 1).min(n - 1)];
+        let tan = next - prev;
+        let len = tan.length();
+        let normal = if len > 1e-5 {
+            vec2(-tan.y / len, tan.x / len)
+        } else {
+            vec2(0.0, -1.0)
+        };
+        let end_taper = ((t * 5.0).min(1.0) * ((1.0 - t) * 5.0).min(1.0)).clamp(0.18, 1.0);
+        let hw = (half_width_start + (half_width_end - half_width_start) * t) * end_taper;
+        top_in.push(spine[i] + normal * hw);
+        bot_in.push(spine[i] - normal * hw);
+        top_out.push(spine[i] + normal * (hw + FEATHER_PX));
+        bot_out.push(spine[i] - normal * (hw + FEATHER_PX));
+    }
+
+    // Order: [0..n) top_in, [n..2n) bot_in, [2n..3n) top_out, [3n..4n) bot_out.
+    let mut mesh = Mesh::default();
+    mesh.vertices.reserve(n * 4);
+    mesh.indices.reserve((n - 1) * 18);
+    for &p in &top_in {
+        mesh.vertices.push(Vertex { pos: p, uv: WHITE_UV, color: fill });
+    }
+    for &p in &bot_in {
+        mesh.vertices.push(Vertex { pos: p, uv: WHITE_UV, color: fill });
+    }
+    for &p in &top_out {
+        mesh.vertices.push(Vertex { pos: p, uv: WHITE_UV, color: Color32::TRANSPARENT });
+    }
+    for &p in &bot_out {
+        mesh.vertices.push(Vertex { pos: p, uv: WHITE_UV, color: Color32::TRANSPARENT });
+    }
+
+    let n_u = n as u32;
+    for i in 0..(n_u - 1) {
+        let ti0 = i;
+        let ti1 = i + 1;
+        let bi0 = n_u + i;
+        let bi1 = n_u + i + 1;
+        let to0 = 2 * n_u + i;
+        let to1 = 2 * n_u + i + 1;
+        let bo0 = 3 * n_u + i;
+        let bo1 = 3 * n_u + i + 1;
+
+        mesh.indices.extend_from_slice(&[ti0, ti1, bi1, ti0, bi1, bi0]);
+        mesh.indices.extend_from_slice(&[to0, to1, ti1, to0, ti1, ti0]);
+        mesh.indices.extend_from_slice(&[bi0, bi1, bo1, bi0, bo1, bo0]);
+    }
+    Shape::mesh(mesh)
+}
+
+/// Paints a clean M3E editorial poster backdrop using cached 35–65% sweeping curved wave ribbons,
+/// pre-tessellated organic meshes, and subtle dashed contours (strictly `unorm_tint`).
 pub fn paint_m3e_backdrop(
     painter: &Painter,
     viewport_rect: Rect,
@@ -1506,10 +1659,6 @@ pub fn paint_m3e_backdrop(
     }
     let clipped = painter.with_clip_rect(viewport_rect);
     clipped.rect_filled(viewport_rect, egui::CornerRadius::ZERO, palette.bg_base);
-
-    if preset == M3eBackdropPreset::Clean {
-        return;
-    }
 
     let (is_dark, palette_hash) = hash_backdrop_palette(palette);
     let q = |v: f32| v.round().clamp(-32768.0, 32767.0) as i32;
@@ -1528,11 +1677,120 @@ pub fn paint_m3e_backdrop(
     let shapes = BACKDROP_GEOMETRY_CACHE.with(|cell| {
         cell.borrow_mut().get_or_build(key, || {
             let instances = generate_backdrop_composition(viewport_rect, preset, seed);
-            let mut out = Vec::with_capacity(instances.len() + 16);
-            let mut contour_drawn = false;
+            let mut out = Vec::with_capacity(instances.len() + 24);
+            let w = viewport_rect.width();
+            let h = viewport_rect.height();
+            let min_dim = w.min(h);
+            let mut rng = SplitMix64::new(
+                seed.wrapping_mul(0x517C_C1B7_2722_0A95) ^ (preset as u64).wrapping_add(1),
+            );
+            let flip_x = seed > 0 && (seed & 1) == 1;
+            let flip_y = seed > 0 && (seed & 2) == 2;
+            let map_pt = |nx: f32, ny: f32| -> Pos2 {
+                let fx = if flip_x { 1.0 - nx } else { nx };
+                let fy = if flip_y { 1.0 - ny } else { ny };
+                pos2(viewport_rect.left() + fx * w, viewport_rect.top() + fy * h)
+            };
+
+            // 1) 35–65% viewport-scale sweeping curved wave ribbons across all 5 presets.
+            let j0 = if seed == 0 { 0.0 } else { rng.range(-0.07, 0.07) };
+            let j1 = if seed == 0 { 0.0 } else { rng.range(-0.07, 0.07) };
+            let wave_specs: &[(Pos2, Pos2, Pos2, Pos2, f32, f32, Color32)] = match preset {
+                M3eBackdropPreset::Flow => &[
+                    (
+                        map_pt(-0.06, 0.72 + j0),
+                        map_pt(0.28, 0.24 + j1),
+                        map_pt(0.68, 0.88 - j0),
+                        map_pt(1.06, 0.34 - j1),
+                        min_dim * 0.24,
+                        min_dim * 0.17,
+                        unorm_tint(palette.bg_pastel, 0.36),
+                    ),
+                    (
+                        map_pt(0.10, 1.04 + j1),
+                        map_pt(0.36, 0.56 - j0),
+                        map_pt(0.74, 0.42 + j1),
+                        map_pt(1.04, 0.10 - j0),
+                        min_dim * 0.14,
+                        min_dim * 0.19,
+                        unorm_tint(palette.bg_lobe, 0.28),
+                    ),
+                ],
+                M3eBackdropPreset::Editorial => &[
+                    (
+                        map_pt(-0.05, 0.82 + j0),
+                        map_pt(0.32, 0.44 - j1),
+                        map_pt(0.62, 0.92 + j0),
+                        map_pt(1.05, 0.48 - j1),
+                        min_dim * 0.22,
+                        min_dim * 0.15,
+                        unorm_tint(palette.bg_pastel, 0.32),
+                    ),
+                ],
+                M3eBackdropPreset::Tension => &[
+                    (
+                        map_pt(-0.06, 0.22 + j0),
+                        map_pt(0.34, 0.62 - j1),
+                        map_pt(0.70, 0.14 + j0),
+                        map_pt(1.06, 0.58 - j1),
+                        min_dim * 0.20,
+                        min_dim * 0.16,
+                        unorm_tint(palette.bg_lobe, 0.31),
+                    ),
+                ],
+                M3eBackdropPreset::Gallery => &[
+                    (
+                        map_pt(-0.04, 0.54 + j0),
+                        map_pt(0.28, 0.18 + j1),
+                        map_pt(0.72, 0.78 - j0),
+                        map_pt(1.05, 0.30 + j1),
+                        min_dim * 0.21,
+                        min_dim * 0.18,
+                        unorm_tint(palette.bg_scallop, 0.30),
+                    ),
+                ],
+                M3eBackdropPreset::Minimal => &[
+                    (
+                        map_pt(0.18, 1.04 + j0),
+                        map_pt(0.40, 0.62 - j1),
+                        map_pt(0.72, 0.72 + j0),
+                        map_pt(1.05, 0.36 - j1),
+                        min_dim * 0.16,
+                        min_dim * 0.12,
+                        unorm_tint(palette.bg_pastel, 0.24),
+                    ),
+                ],
+            };
+            for &(p0, p1, p2, p3, w0, w1, col) in wave_specs {
+                out.push(build_aa_wave_ribbon_shape([p0, p1, p2, p3], w0, w1, 56, col));
+            }
+
+            // 2) Sweeping dashed contour curve for Flow or anchor halo contour.
+            if preset == M3eBackdropPreset::Flow {
+                let dash_cb = CubicBezier {
+                    p0: [map_pt(0.02, 0.44 + j0).x, map_pt(0.02, 0.44 + j0).y],
+                    p1: [map_pt(0.34, 0.12 - j1).x, map_pt(0.34, 0.12 - j1).y],
+                    p2: [map_pt(0.68, 0.74 + j0).x, map_pt(0.68, 0.74 + j0).y],
+                    p3: [map_pt(0.98, 0.22 - j1).x, map_pt(0.98, 0.22 - j1).y],
+                };
+                let curve_pts: Vec<Pos2> = (0..=48)
+                    .map(|i| {
+                        let pt = dash_cb.eval(i as f32 / 48.0);
+                        pos2(pt[0], pt[1])
+                    })
+                    .collect();
+                push_dashed_closed_loop_shapes(
+                    &mut out,
+                    &curve_pts,
+                    12.0,
+                    10.0,
+                    Stroke::new(1.5_f32, unorm_tint(palette.bg_dash, 0.28)),
+                );
+            }
+
+            let mut contour_drawn = preset == M3eBackdropPreset::Flow;
             for inst in &instances {
                 let poly = rotate_polygon(inst.kind.polygon(), inst.rotation_rad);
-                let static_tris = Some(inst.kind.triangles());
                 let rect = Rect::from_center_size(inst.center, Vec2::splat(inst.radius * 2.0));
                 let fill = match inst.tone_slot {
                     0 => unorm_tint(palette.bg_pastel, 0.28),
@@ -1543,7 +1801,7 @@ pub fn paint_m3e_backdrop(
                 if let Some(shape) = build_polygon_mesh_shape(
                     rect,
                     &poly,
-                    static_tris,
+                    Some(inst.kind),
                     None,
                     fill,
                     Color32::WHITE,
@@ -1575,16 +1833,150 @@ pub fn paint_m3e_backdrop(
     }
 }
 
-/// Compatibility wrapper painting the default `Editorial` + `OuterHalo` M3E backdrop.
-pub fn paint_m3e_collage_backdrop(painter: &Painter, viewport_rect: Rect, palette: &M3ePalette) {
-    paint_m3e_backdrop(
-        painter,
-        viewport_rect,
-        palette,
-        M3eBackdropPreset::Editorial,
-        M3eBackdropDashMode::OuterHalo,
-        0,
-    );
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SculptedPlaybarCacheKey {
+    w_q: i32,
+    h_q: i32,
+    breath_q: i32,
+}
+
+thread_local! {
+    static SCULPTED_PLAYBAR_LRU: RefCell<BoundedMeshLru<SculptedPlaybarCacheKey, 32>> =
+        RefCell::new(BoundedMeshLru::new());
+}
+
+/// Paints the 4th M3E player bar silhouette (`Sculpted Wave`):
+/// a raised rounded central crest around the Play button flanked by a graceful concave waist
+/// tapering into rounded left/right pill wings, with a `1.25px` AA feather ring.
+pub fn paint_sculpted_wave_playbar(
+    painter: &Painter,
+    bar_rect: Rect,
+    fill: Color32,
+    is_playing: bool,
+    breath_phase: f32,
+) {
+    if bar_rect.width() < 120.0 || bar_rect.height() < 44.0 {
+        return;
+    }
+    let w = bar_rect.width();
+    let h = bar_rect.height();
+    let breath = if is_playing && breath_phase.is_finite() {
+        breath_phase.sin() * 2.2
+    } else {
+        0.0
+    };
+    let breath_q = if is_playing {
+        (breath * 4.0).round() as i32
+    } else {
+        0
+    };
+    let key = SculptedPlaybarCacheKey {
+        w_q: (w * 2.0).round() as i32,
+        h_q: (h * 2.0).round() as i32,
+        breath_q,
+    };
+    let quant_breath = (breath_q as f32) * 0.25;
+
+    SCULPTED_PLAYBAR_LRU.with(|cell| {
+        let mut lru = cell.borrow_mut();
+        let cached = lru.get_or_build(key, || {
+            let local_rect = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+            let cx = local_rect.center().x;
+            let wing_top = 10.0;
+            let crest_top = (2.0 + quant_breath).max(0.5);
+            let bot = h - 2.0;
+            let wing_h = (bot - wing_top).max(32.0);
+            let end_r = (wing_h * 0.48).min(36.0);
+            let crest_half_w = (w * 0.085).clamp(44.0, 74.0);
+            let waist_half_w = crest_half_w + (w * 0.055).clamp(24.0, 48.0);
+            let left_x = end_r;
+            let right_x = w - end_r;
+
+            let mut boundary: Vec<Pos2> = Vec::with_capacity(112);
+            let push_cubic = |pts: &mut Vec<Pos2>, p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, segs: usize| {
+                let cb = CubicBezier {
+                    p0: [p0.x, p0.y],
+                    p1: [p1.x, p1.y],
+                    p2: [p2.x, p2.y],
+                    p3: [p3.x, p3.y],
+                };
+                for s in 0..segs {
+                    let v = cb.eval(s as f32 / segs as f32);
+                    pts.push(pos2(v[0], v[1]));
+                }
+            };
+
+            let lw_start = pos2(left_x, wing_top);
+            let lw_waist = pos2((cx - waist_half_w).max(left_x + 12.0), wing_top + 2.5);
+            let crest_l = pos2((cx - crest_half_w * 0.55).max(lw_waist.x + 10.0), crest_top + 1.5);
+            let crest_peak = pos2(cx, crest_top);
+            let crest_r = pos2((cx + crest_half_w * 0.55).min(right_x - 22.0), crest_top + 1.5);
+            let rw_waist = pos2((cx + waist_half_w).min(right_x - 12.0), wing_top + 2.5);
+            let rw_end = pos2(right_x, wing_top);
+
+            boundary.push(lw_start);
+            push_cubic(
+                &mut boundary,
+                lw_waist,
+                pos2(lw_waist.x + 18.0, wing_top + 3.5),
+                pos2(crest_l.x - 14.0, crest_top + 2.5),
+                crest_l,
+                14,
+            );
+            push_cubic(
+                &mut boundary,
+                crest_l,
+                pos2(crest_l.x + 12.0, crest_top),
+                pos2(crest_peak.x - 14.0, crest_top),
+                crest_peak,
+                10,
+            );
+            push_cubic(
+                &mut boundary,
+                crest_peak,
+                pos2(crest_peak.x + 14.0, crest_top),
+                pos2(crest_r.x - 12.0, crest_top),
+                crest_r,
+                10,
+            );
+            push_cubic(
+                &mut boundary,
+                crest_r,
+                pos2(crest_r.x + 14.0, crest_top + 2.5),
+                pos2(rw_waist.x - 18.0, wing_top + 3.5),
+                rw_waist,
+                14,
+            );
+            boundary.push(rw_end);
+
+            let right_cap_c = pos2(right_x, (wing_top + bot) * 0.5);
+            let cap_rx = end_r;
+            let cap_ry = wing_h * 0.5;
+            for s in 1..=16 {
+                let a = -FRAC_PI_2 + PI * (s as f32 / 16.0);
+                boundary.push(pos2(right_cap_c.x + cap_rx * a.cos(), right_cap_c.y + cap_ry * a.sin()));
+            }
+
+            let bot_mid_y = bot - 1.5 - quant_breath.max(0.0) * 0.35;
+            push_cubic(
+                &mut boundary,
+                pos2(rw_waist.x, bot),
+                pos2(cx + crest_half_w * 0.6, bot_mid_y),
+                pos2(cx - crest_half_w * 0.6, bot_mid_y),
+                pos2(lw_waist.x, bot),
+                14,
+            );
+            let left_cap_c = pos2(left_x, (wing_top + bot) * 0.5);
+            for s in 0..16 {
+                let a = FRAC_PI_2 + PI * (s as f32 / 16.0);
+                boundary.push(pos2(left_cap_c.x + cap_rx * a.cos(), left_cap_c.y + cap_ry * a.sin()));
+            }
+
+            let center = pos2(cx, (crest_top + bot) * 0.52);
+            finalize_clipped_boundary(local_rect, CornerRadius::same(0), center, &boundary)
+        });
+        emit_cached_clipped_mesh(painter, bar_rect.min, cached, fill);
+    });
 }
 
 /// Persistent spring state for a hover-morphing tile (`Squircle` at rest -> `target` on hover).
@@ -1868,17 +2260,35 @@ pub(crate) fn ear_clip_triangulate(pts: &[Pos2]) -> Vec<[u32; 3]> {
     tris
 }
 
-fn cached_shape_triangles() -> &'static [Vec<[u32; 3]>; SHAPE_COUNT] {
-    static TRI_CACHE: OnceLock<[Vec<[u32; 3]>; SHAPE_COUNT]> = OnceLock::new();
-    TRI_CACHE.get_or_init(|| {
-        let mut out: [Vec<[u32; 3]>; SHAPE_COUNT] = std::array::from_fn(|_| Vec::new());
-        for &kind in M3eShapeKind::ALL {
-            let poly = kind.polygon();
-            let pts: Vec<Pos2> = poly.points.iter().map(|&[x, y]| pos2(x, y)).collect();
-            out[kind as usize] = ear_clip_triangulate(&pts);
-        }
-        out
-    })
+fn build_lod_tri_cache(lod_pts: usize) -> [Vec<[u32; 3]>; SHAPE_COUNT] {
+    let stride = (SHAPE_POINTS / lod_pts).max(1);
+    let mut out: [Vec<[u32; 3]>; SHAPE_COUNT] = std::array::from_fn(|_| Vec::new());
+    for &kind in M3eShapeKind::ALL {
+        let poly = kind.polygon();
+        let pts: Vec<Pos2> = (0..lod_pts)
+            .map(|i| {
+                let [x, y] = poly.points[i * stride];
+                pos2(x, y)
+            })
+            .collect();
+        out[kind as usize] = ear_clip_triangulate(&pts);
+    }
+    out
+}
+
+fn cached_shape_triangles_48() -> &'static [Vec<[u32; 3]>; SHAPE_COUNT] {
+    static TRI_CACHE_48: OnceLock<[Vec<[u32; 3]>; SHAPE_COUNT]> = OnceLock::new();
+    TRI_CACHE_48.get_or_init(|| build_lod_tri_cache(48))
+}
+
+fn cached_shape_triangles_96() -> &'static [Vec<[u32; 3]>; SHAPE_COUNT] {
+    static TRI_CACHE_96: OnceLock<[Vec<[u32; 3]>; SHAPE_COUNT]> = OnceLock::new();
+    TRI_CACHE_96.get_or_init(|| build_lod_tri_cache(96))
+}
+
+fn cached_shape_triangles_192() -> &'static [Vec<[u32; 3]>; SHAPE_COUNT] {
+    static TRI_CACHE_192: OnceLock<[Vec<[u32; 3]>; SHAPE_COUNT]> = OnceLock::new();
+    TRI_CACHE_192.get_or_init(|| build_lod_tri_cache(SHAPE_POINTS))
 }
 
 /// Signed distance to a rounded rectangle with per-corner radii (`<= 0.0` strictly inside).
@@ -1947,11 +2357,12 @@ struct ClippedShapeCacheKey {
     rot_q: i32,
 }
 
-type ClippedMeshParts = (Vec<[f32; 2]>, Option<[f32; 2]>, Vec<[u32; 3]>);
+type ClippedMeshParts = (Vec<[f32; 2]>, Vec<[f32; 2]>, Option<[f32; 2]>, Vec<[u32; 3]>);
 
 #[derive(Clone)]
 struct CachedClippedMesh {
     rel_pts: Vec<[f32; 2]>,
+    rel_feather_pts: Vec<[f32; 2]>,
     rel_center: Option<[f32; 2]>,
     tris: Vec<[u32; 3]>,
     last_tick: u64,
@@ -1992,11 +2403,12 @@ impl<K: Copy + Eq + std::hash::Hash, const MAX: usize> BoundedMeshLru<K, MAX> {
                 self.entries.remove(&evict_key);
             }
         }
-        let (rel_pts, rel_center, tris) = build();
+        let (rel_pts, rel_feather_pts, rel_center, tris) = build();
         self.entries.insert(
             key,
             CachedClippedMesh {
                 rel_pts,
+                rel_feather_pts,
                 rel_center,
                 tris,
                 last_tick: now_tick,
@@ -2012,26 +2424,61 @@ thread_local! {
 }
 
 fn finalize_clipped_boundary(
-    origin: Pos2,
+    clip_rect: Rect,
+    corner_radius: CornerRadius,
     center: Pos2,
     boundary: &[Pos2],
 ) -> ClippedMeshParts {
-    let star_shaped = (0..boundary.len()).all(|i| {
-        let a = boundary[i];
-        let b = boundary[(i + 1) % boundary.len()];
-        cross2d(center, a, b) > 1e-2
-    });
+    let origin = clip_rect.min;
+    let feather_bounds = clip_rect.expand(0.5);
+    let n = boundary.len();
+    let star_shaped = n >= 3
+        && (0..n).all(|i| {
+            let a = boundary[i];
+            let b = boundary[(i + 1) % n];
+            cross2d(center, a, b) > 1e-2
+        });
     let rel_pts: Vec<[f32; 2]> = boundary
         .iter()
         .map(|p| [p.x - origin.x, p.y - origin.y])
         .collect();
+    let norm_or_zero = |v: Vec2| -> Vec2 {
+        let len = v.length();
+        if len > 1e-6 { v / len } else { Vec2::ZERO }
+    };
+    let mut rel_feather_pts = Vec::with_capacity(n);
+    for i in 0..n {
+        let p_prev = boundary[(i + n - 1) % n];
+        let p_curr = boundary[i];
+        let p_next = boundary[(i + 1) % n];
+        let e0 = p_curr - p_prev;
+        let e1 = p_next - p_curr;
+        let n0 = norm_or_zero(vec2(e0.y, -e0.x));
+        let n1 = norm_or_zero(vec2(e1.y, -e1.x));
+        let mut out_n = norm_or_zero(n0 + n1);
+        if out_n == Vec2::ZERO {
+            out_n = norm_or_zero(p_curr - center);
+        }
+        let fp = clamp_inside_rounded_rect_per_corner(
+            feather_bounds,
+            corner_radius,
+            p_curr + out_n * FEATHER_PX,
+        );
+        rel_feather_pts.push([fp.x - origin.x, fp.y - origin.y]);
+    }
     if star_shaped {
-        let n = boundary.len() as u32;
-        let tris: Vec<[u32; 3]> = (0..n).map(|i| [n, i, (i + 1) % n]).collect();
-        (rel_pts, Some([center.x - origin.x, center.y - origin.y]), tris)
+        let n_u = n as u32;
+        let center_idx = 2 * n_u;
+        let tris: Vec<[u32; 3]> = (0..n_u).map(|i| [center_idx, i, (i + 1) % n_u]).collect();
+        (
+            rel_pts,
+            rel_feather_pts,
+            Some([center.x - origin.x, center.y - origin.y]),
+            tris,
+        )
     } else {
         let tris = ear_clip_triangulate(boundary);
-        (rel_pts, None, tris)
+        (rel_pts, rel_feather_pts, None, tris)
     }
 }
 
@@ -2041,18 +2488,26 @@ fn emit_cached_clipped_mesh(
     cached: &CachedClippedMesh,
     fill: Color32,
 ) {
-    if cached.tris.is_empty() {
+    if cached.tris.is_empty() || cached.rel_pts.is_empty() {
         return;
     }
+    let n = cached.rel_pts.len();
     let mut mesh = Mesh::default();
     mesh.vertices
-        .reserve(cached.rel_pts.len() + usize::from(cached.rel_center.is_some()));
-    mesh.indices.reserve(cached.tris.len() * 3);
+        .reserve(n * 2 + usize::from(cached.rel_center.is_some()));
+    mesh.indices.reserve(cached.tris.len() * 3 + n * 6);
     for &[rx, ry] in &cached.rel_pts {
         mesh.vertices.push(Vertex {
             pos: pos2(origin.x + rx, origin.y + ry),
             uv: WHITE_UV,
             color: fill,
+        });
+    }
+    for &[fx, fy] in &cached.rel_feather_pts {
+        mesh.vertices.push(Vertex {
+            pos: pos2(origin.x + fx, origin.y + fy),
+            uv: WHITE_UV,
+            color: Color32::TRANSPARENT,
         });
     }
     if let Some([cx, cy]) = cached.rel_center {
@@ -2064,6 +2519,14 @@ fn emit_cached_clipped_mesh(
     }
     for &[a, b, c] in &cached.tris {
         mesh.indices.extend_from_slice(&[a, b, c]);
+    }
+    let n_u = n as u32;
+    for i in 0..n_u {
+        let next = (i + 1) % n_u;
+        let outer_curr = n_u + i;
+        let outer_next = n_u + next;
+        mesh.indices.extend_from_slice(&[i, outer_curr, outer_next]);
+        mesh.indices.extend_from_slice(&[i, outer_next, next]);
     }
     painter.add(Shape::mesh(mesh));
 }
@@ -2089,8 +2552,11 @@ fn build_clipped_mesh_geometry(
         clamp_inside_rounded_rect_per_corner(clip_rect.shrink(1.0), corner_radius, raw_center)
     };
 
-    let mut boundary = Vec::with_capacity(SHAPE_POINTS);
-    for &[px, py] in &poly.points {
+    let lod = polygon_lod_points(shape_rect.width().max(shape_rect.height()));
+    let stride = (SHAPE_POINTS / lod).max(1);
+    let mut boundary = Vec::with_capacity(lod);
+    for i in 0..lod {
+        let [px, py] = poly.points[i * stride];
         let v = pos2(raw_center.x + px * half_w, raw_center.y + py * half_h);
         let clipped = if rounded_rect_sdf_per_corner(clip_rect, corner_radius, v) <= 0.0 {
             v
@@ -2111,7 +2577,7 @@ fn build_clipped_mesh_geometry(
         boundary.push(clipped);
     }
 
-    finalize_clipped_boundary(clip_rect.min, center, &boundary)
+    finalize_clipped_boundary(clip_rect, corner_radius, center, &boundary)
 }
 
 /// Paints a rotated, filled M3E `MaterialShape` clipped strictly inside `(card_rect, corner_radius)`
@@ -2166,32 +2632,10 @@ pub fn paint_rounded_clipped_shape_rotated(
     });
 }
 
-/// Paints a filled M3E `MaterialShape` clipped strictly inside `(card_rect, corner_radius)`
-/// using the cached SDF-clamped + star-fan / Ear-Clipped mesh (zero square corner bleed).
-#[allow(dead_code)]
-pub fn paint_rounded_clipped_shape(
-    painter: &Painter,
-    shape_rect: Rect,
-    kind: M3eShapeKind,
-    card_rect: Rect,
-    corner_radius: CornerRadius,
-    fill: Color32,
-) {
-    paint_rounded_clipped_shape_rotated(
-        painter,
-        shape_rect,
-        kind,
-        0.0,
-        card_rect,
-        corner_radius,
-        fill,
-    );
-}
-
 fn build_polygon_mesh_shape(
     rect: Rect,
     poly: &ShapePolygon,
-    precomputed_tris: Option<&[[u32; 3]]>,
+    static_kind: Option<M3eShapeKind>,
     texture_id: Option<TextureId>,
     fallback_fill: Color32,
     tint: Color32,
@@ -2203,21 +2647,24 @@ fn build_polygon_mesh_shape(
     let center = rect.center();
     let half_w = rect.width() * 0.5;
     let half_h = rect.height() * 0.5;
+    let lod = polygon_lod_points(rect.width().max(rect.height()));
+    let stride = (SHAPE_POINTS / lod).max(1);
 
     let (mut mesh, color, textured) = match texture_id {
         Some(tex) => (Mesh::with_texture(tex), tint, true),
         None => (Mesh::default(), fallback_fill, false),
     };
 
-    let use_center_fan = precomputed_tris.is_none() && poly.is_origin_star_shaped();
+    let use_center_fan = static_kind.is_none() && poly.is_origin_star_shaped_lod(stride);
     mesh.vertices
-        .reserve(2 * SHAPE_POINTS + usize::from(use_center_fan));
-    mesh.indices.reserve((3 * SHAPE_POINTS) * 3);
+        .reserve(2 * lod + usize::from(use_center_fan));
+    mesh.indices.reserve((3 * lod) * 3);
 
     let mut inner_pos = [Pos2::ZERO; SHAPE_POINTS];
     let mut inner_uv = [WHITE_UV; SHAPE_POINTS];
 
-    for (i, &[px, py]) in poly.points.iter().enumerate() {
+    for i in 0..lod {
+        let [px, py] = poly.points[i * stride];
         let pos = pos2(center.x + px * half_w, center.y + py * half_h);
         let uv = if textured {
             pos2(
@@ -2237,10 +2684,10 @@ fn build_polygon_mesh_shape(
         if len > 1e-6 { v / len } else { Vec2::ZERO }
     };
 
-    for i in 0..SHAPE_POINTS {
-        let p_prev = inner_pos[(i + SHAPE_POINTS - 1) % SHAPE_POINTS];
+    for i in 0..lod {
+        let p_prev = inner_pos[(i + lod - 1) % lod];
         let p_curr = inner_pos[i];
-        let p_next = inner_pos[(i + 1) % SHAPE_POINTS];
+        let p_next = inner_pos[(i + 1) % lod];
         let e0 = p_curr - p_prev;
         let e1 = p_next - p_curr;
         // Clockwise screen-space (+y down) outward edge normal is (dy, -dx).
@@ -2257,37 +2704,37 @@ fn build_polygon_mesh_shape(
         });
     }
 
-    if let Some(tris) = precomputed_tris {
-        for &[a, b, c] in tris {
+    if let Some(kind) = static_kind {
+        for &[a, b, c] in kind.triangles_for_lod(lod) {
             mesh.indices.extend_from_slice(&[a, b, c]);
         }
     } else if use_center_fan {
         // O(n) center-fan fast path for star-shaped/convex polygons (zero ear-clipping).
-        let center_idx = (2 * SHAPE_POINTS) as u32;
+        let center_idx = (2 * lod) as u32;
         mesh.vertices.push(Vertex {
             pos: center,
             uv: if textured { pos2(0.5, 0.5) } else { WHITE_UV },
             color,
         });
-        for i in 0..SHAPE_POINTS {
+        for i in 0..lod {
             mesh.indices.extend_from_slice(&[
                 center_idx,
                 i as u32,
-                ((i + 1) % SHAPE_POINTS) as u32,
+                ((i + 1) % lod) as u32,
             ]);
         }
     } else {
-        for [a, b, c] in ear_clip_triangulate(&inner_pos) {
+        for [a, b, c] in ear_clip_triangulate(&inner_pos[..lod]) {
             mesh.indices.extend_from_slice(&[a, b, c]);
         }
     }
 
-    for i in 0..SHAPE_POINTS {
-        let next_i = (i + 1) % SHAPE_POINTS;
+    for i in 0..lod {
+        let next_i = (i + 1) % lod;
         let curr = i as u32;
         let next = next_i as u32;
-        let outer_curr = (SHAPE_POINTS + i) as u32;
-        let outer_next = (SHAPE_POINTS + next_i) as u32;
+        let outer_curr = (lod + i) as u32;
+        let outer_next = (lod + next_i) as u32;
         mesh.indices.extend_from_slice(&[curr, outer_curr, outer_next]);
         mesh.indices.extend_from_slice(&[curr, outer_next, next]);
     }
@@ -2295,17 +2742,17 @@ fn build_polygon_mesh_shape(
     Some(Shape::mesh(mesh))
 }
 
-fn paint_polygon_mesh_with_tris(
+fn paint_polygon_mesh_with_kind(
     painter: &Painter,
     rect: Rect,
     poly: &ShapePolygon,
-    precomputed_tris: Option<&[[u32; 3]]>,
+    static_kind: Option<M3eShapeKind>,
     texture_id: Option<TextureId>,
     fallback_fill: Color32,
     tint: Color32,
 ) {
     if let Some(shape) =
-        build_polygon_mesh_shape(rect, poly, precomputed_tris, texture_id, fallback_fill, tint)
+        build_polygon_mesh_shape(rect, poly, static_kind, texture_id, fallback_fill, tint)
     {
         painter.add(shape);
     }
@@ -2321,17 +2768,17 @@ pub fn paint_morphed_artwork(
     fallback_fill: Color32,
     tint: Color32,
 ) {
-    paint_polygon_mesh_with_tris(painter, rect, poly, None, texture_id, fallback_fill, tint);
+    paint_polygon_mesh_with_kind(painter, rect, poly, None, texture_id, fallback_fill, tint);
 }
 
 /// Paints a filled M3E shape inside `rect` with `1.25 px` anti-aliased feathering using the
-/// statically cached `OnceLock` triangulation (zero per-frame ear-clipping).
+/// statically cached `OnceLock` LOD triangulation (zero per-frame ear-clipping).
 pub fn paint_filled_shape(painter: &Painter, rect: Rect, kind: M3eShapeKind, fill: Color32) {
-    paint_polygon_mesh_with_tris(
+    paint_polygon_mesh_with_kind(
         painter,
         rect,
         kind.polygon(),
-        Some(kind.triangles()),
+        Some(kind),
         None,
         fill,
         Color32::WHITE,
@@ -2382,37 +2829,58 @@ pub fn paint_time_of_day_emblem(
             r * 0.29,
             badge_fill,
         );
-        // Triangulated 4-point star sparkle via center-fan Mesh (never concave `convex_polygon`).
+        // Smooth cubic-Bézier 4-point star sparkle with AA feather ring.
         let star_c = pos2(center.x + r * 0.29, center.y - r * 0.25);
-        let sr = (r * 0.17).max(2.4);
-        let si = sr * 0.32;
-        let ring = [
+        let sr = (r * 0.20).max(2.8);
+        let si = sr * 0.24;
+        let tips = [
             pos2(star_c.x, star_c.y - sr),
-            pos2(star_c.x + si, star_c.y - si),
             pos2(star_c.x + sr, star_c.y),
-            pos2(star_c.x + si, star_c.y + si),
             pos2(star_c.x, star_c.y + sr),
-            pos2(star_c.x - si, star_c.y + si),
             pos2(star_c.x - sr, star_c.y),
-            pos2(star_c.x - si, star_c.y - si),
         ];
+        let mut ring = Vec::with_capacity(32);
+        for seg in 0..4usize {
+            let p0 = tips[seg];
+            let p3 = tips[(seg + 1) % 4];
+            let ctrl = pos2(
+                star_c.x + (if seg == 0 || seg == 1 { si } else { -si }),
+                star_c.y + (if seg == 1 || seg == 2 { si } else { -si }),
+            );
+            let cb = CubicBezier {
+                p0: [p0.x, p0.y],
+                p1: [p0.x + (ctrl.x - p0.x) * 0.72, p0.y + (ctrl.y - p0.y) * 0.72],
+                p2: [p3.x + (ctrl.x - p3.x) * 0.72, p3.y + (ctrl.y - p3.y) * 0.72],
+                p3: [p3.x, p3.y],
+            };
+            for s in 0..8usize {
+                let pt = cb.eval(s as f32 / 8.0);
+                ring.push(pos2(pt[0], pt[1]));
+            }
+        }
+        let rn = ring.len();
         let mut star_mesh = Mesh::default();
-        star_mesh.vertices.push(Vertex {
-            pos: star_c,
-            uv: WHITE_UV,
-            color: icon_color,
-        });
+        star_mesh.vertices.reserve(2 * rn + 1);
         for &pt in &ring {
+            star_mesh.vertices.push(Vertex { pos: pt, uv: WHITE_UV, color: icon_color });
+        }
+        for &pt in &ring {
+            let out_dir = (pt - star_c).normalized();
             star_mesh.vertices.push(Vertex {
-                pos: pt,
+                pos: pt + out_dir * 0.9,
                 uv: WHITE_UV,
-                color: icon_color,
+                color: Color32::TRANSPARENT,
             });
         }
-        for i in 0..8u32 {
-            star_mesh
-                .indices
-                .extend_from_slice(&[0, 1 + i, 1 + ((i + 1) % 8)]);
+        let c_idx = (2 * rn) as u32;
+        star_mesh.vertices.push(Vertex { pos: star_c, uv: WHITE_UV, color: icon_color });
+        let rn_u = rn as u32;
+        for i in 0..rn_u {
+            let next = (i + 1) % rn_u;
+            let oc = rn_u + i;
+            let on = rn_u + next;
+            star_mesh.indices.extend_from_slice(&[c_idx, i, next]);
+            star_mesh.indices.extend_from_slice(&[i, oc, on, i, on, next]);
         }
         painter.add(Shape::mesh(star_mesh));
         painter.circle_filled(
@@ -2421,14 +2889,6 @@ pub fn paint_time_of_day_emblem(
             icon_color,
         );
     }
-}
-
-/// Paints 3 purely static organic M3E background blobs (`Cookie9`, `Clover4`, `Flower`)
-/// using low-alpha `unorm_tint` tonal washes when custom wallpaper is off.
-///
-/// Zero animation, zero timers, and zero repaint requests.
-pub fn paint_static_organic_blobs(painter: &Painter, bounds: Rect, palette: &M3ePalette) {
-    paint_m3e_collage_backdrop(painter, bounds, palette);
 }
 
 fn cached_polygons() -> &'static [ShapePolygon; SHAPE_COUNT] {
@@ -3027,7 +3487,6 @@ mod tests {
         }
         assert_eq!(M3eShapeKind::from_id("unknown_shape"), M3eShapeKind::Cookie9);
         assert_eq!(M3eShapeKind::from_id(""), M3eShapeKind::Cookie9);
-        assert!(M3eShapeKind::ALBUM_PICKER_SHAPES.contains(&M3eShapeKind::Cookie9));
     }
 
     #[test]
@@ -3081,7 +3540,14 @@ mod tests {
                     palette.primary_container,
                     Color32::WHITE,
                 );
-                paint_static_organic_blobs(ui.painter(), rect, &palette);
+                paint_m3e_backdrop(
+                    ui.painter(),
+                    rect,
+                    &palette,
+                    M3eBackdropPreset::Editorial,
+                    M3eBackdropDashMode::OuterHalo,
+                    0,
+                );
             });
         });
 
@@ -3090,23 +3556,26 @@ mod tests {
         for clipped in &output.shapes {
             if let Shape::Mesh(mesh) = &clipped.shape {
                 mesh_count += 1;
-                let is_center_fan = mesh.vertices.len() == 2 * SHAPE_POINTS + 1;
-                assert!(
-                    mesh.vertices.len() == 2 * SHAPE_POINTS || is_center_fan,
-                    "unexpected vertex count {}",
-                    mesh.vertices.len()
-                );
-                let expected_indices = if is_center_fan {
-                    3 * SHAPE_POINTS * 3
-                } else {
-                    (3 * SHAPE_POINTS - 2) * 3
-                };
-                assert_eq!(mesh.indices.len(), expected_indices);
-                for v in &mesh.vertices[SHAPE_POINTS..2 * SHAPE_POINTS] {
-                    assert_eq!(v.color, Color32::TRANSPARENT);
+                for &idx in &mesh.indices {
+                    assert!((idx as usize) < mesh.vertices.len());
                 }
                 if mesh.texture_id == tex_id {
                     textured_found = true;
+                    let is_center_fan = mesh.vertices.len() == 2 * SHAPE_POINTS + 1;
+                    assert!(
+                        mesh.vertices.len() == 2 * SHAPE_POINTS || is_center_fan,
+                        "unexpected vertex count {}",
+                        mesh.vertices.len()
+                    );
+                    let expected_indices = if is_center_fan {
+                        3 * SHAPE_POINTS * 3
+                    } else {
+                        (3 * SHAPE_POINTS - 2) * 3
+                    };
+                    assert_eq!(mesh.indices.len(), expected_indices);
+                    for v in &mesh.vertices[SHAPE_POINTS..2 * SHAPE_POINTS] {
+                        assert_eq!(v.color, Color32::TRANSPARENT);
+                    }
                     for (i, v) in mesh.vertices.iter().enumerate() {
                         assert!((0.0..=1.0).contains(&v.uv.x));
                         assert!((0.0..=1.0).contains(&v.uv.y));
@@ -3128,7 +3597,7 @@ mod tests {
             }
         }
         assert!(textured_found, "expected UV-mapped textured album mesh");
-        assert!(mesh_count >= 5, "expected textured + fallback + collage meshes, got {mesh_count}");
+        assert!(mesh_count >= 5, "expected textured + fallback + backdrop meshes, got {mesh_count}");
     }
 
     #[test]
@@ -3146,7 +3615,14 @@ mod tests {
             let b = test_shapes[(idx + 1) % test_shapes.len()].polygon();
             for &t in &[0.0_f32, 0.35, 0.72, 1.0] {
                 let morphed = morph_shapes(a, b, t);
-                let [lcx, lcy] = polygon_centroid(&morphed);
+                let mut sx = 0.0_f32;
+                let mut sy = 0.0_f32;
+                for &[x, y] in &morphed.points {
+                    sx += x;
+                    sy += y;
+                }
+                let lcx = sx / SHAPE_POINTS as f32;
+                let lcy = sy / SHAPE_POINTS as f32;
                 assert!(
                     lcx.abs() < 1e-4 && lcy.abs() < 1e-4,
                     "morphed local centroid drifted: ({lcx}, {lcy})"
@@ -3182,7 +3658,14 @@ mod tests {
         let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                paint_m3e_collage_backdrop(ui.painter(), viewport, &palette);
+                paint_m3e_backdrop(
+                    ui.painter(),
+                    viewport,
+                    &palette,
+                    M3eBackdropPreset::Editorial,
+                    M3eBackdropDashMode::OuterHalo,
+                    0,
+                );
             });
         });
 
@@ -3268,19 +3751,15 @@ mod tests {
             for preset in M3eBackdropPreset::ALL {
                 for seed in 0..10u64 {
                     let placed = generate_backdrop_composition(vp, preset, seed);
-                    if preset == M3eBackdropPreset::Clean {
-                        assert!(placed.is_empty(), "Clean preset must emit 0 shapes");
-                        continue;
-                    }
                     assert!(
                         !placed.is_empty(),
-                        "Non-Clean preset {preset:?} seed={seed} must emit shapes"
+                        "Preset {preset:?} seed={seed} must emit shapes"
                     );
                     let expected_count = match preset {
                         M3eBackdropPreset::Editorial | M3eBackdropPreset::Tension => 4,
                         M3eBackdropPreset::Gallery => 5,
                         M3eBackdropPreset::Minimal => 2,
-                        M3eBackdropPreset::Clean => 0,
+                        M3eBackdropPreset::Flow => 3,
                     };
                     assert_eq!(
                         placed.len(),
@@ -3756,15 +4235,69 @@ mod tests {
             });
         });
         let has_star_mesh = out.shapes.iter().any(|c| match &c.shape {
-            Shape::Mesh(m) => m.vertices.len() == 9 && m.indices.len() == 24,
+            Shape::Mesh(m) => m.vertices.len() == 65 && m.indices.len() == 288,
             _ => false,
         });
-        assert!(has_star_mesh, "night sparkle must render as 9-vertex triangulated Mesh");
+        assert!(has_star_mesh, "night sparkle must render as 65-vertex AA-feathered cubic Mesh");
         let has_concave_path_8 = out.shapes.iter().any(|c| match &c.shape {
             Shape::Path(p) => p.points.len() == 8 && p.fill != Color32::TRANSPARENT,
             _ => false,
         });
         assert!(!has_concave_path_8, "must never pass 8-vertex concave star to convex_polygon");
+    }
+
+    #[test]
+    fn polygon_lod_mesh_integrity_across_all_shapes_and_sizes() {
+        for &kind in M3eShapeKind::ALL {
+            for size in [32.0_f32, 100.0, 260.0] {
+                let rect = Rect::from_min_size(pos2(10.0, 10.0), Vec2::splat(size));
+                let shape = build_polygon_mesh_shape(
+                    rect,
+                    kind.polygon(),
+                    Some(kind),
+                    None,
+                    Color32::WHITE,
+                    Color32::WHITE,
+                )
+                .expect("valid mesh");
+                let Shape::Mesh(mesh) = shape else {
+                    panic!("expected Shape::Mesh");
+                };
+                let expected_lod = polygon_lod_points(size);
+                assert_eq!(mesh.vertices.len(), expected_lod * 2);
+                assert!(!mesh.indices.is_empty());
+                for &idx in &mesh.indices {
+                    assert!(
+                        (idx as usize) < mesh.vertices.len(),
+                        "{kind:?} at size={size} index {idx} >= vertices.len() {}",
+                        mesh.vertices.len()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expressive_disc_motion_pause_resume_has_zero_jump() {
+        let mut disc = ExpressiveDiscMotion::default();
+        let _ = disc.step(true, Some(1), false, M3eMotionPreset::Expressive, 0.016);
+        for _ in 0..30 {
+            let _ = disc.step(true, Some(1), false, M3eMotionPreset::Expressive, 0.016);
+        }
+        // Pause and let it settle.
+        for _ in 0..90 {
+            let _ = disc.step(false, Some(1), false, M3eMotionPreset::Expressive, 0.016);
+        }
+        let rot_paused = disc.curr_rotation_rad;
+
+        // Resume with a large elapsed frame dt = 0.05s: must reset accum/ema and clamp first step
+        // so zero angular jump occurs.
+        let _ = disc.step(true, Some(1), false, M3eMotionPreset::Expressive, 0.05);
+        let delta = (disc.curr_rotation_rad - rot_paused + PI).rem_euclid(TAU) - PI;
+        assert!(
+            delta.abs() <= 0.03,
+            "pause->resume jumped by {delta} rad (expected <= 0.03 rad)"
+        );
     }
 
     #[test]

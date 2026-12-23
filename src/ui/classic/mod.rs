@@ -1038,6 +1038,10 @@ fn merge_views_actions(a: ViewsActions, b: ViewsActions, c: ViewsActions) -> Vie
             .open_playlist_detail
             .or(b.open_playlist_detail)
             .or(a.open_playlist_detail),
+        play_playlist: c
+            .play_playlist
+            .or(b.play_playlist)
+            .or(a.play_playlist),
         close_playlist_page: a.close_playlist_page || b.close_playlist_page || c.close_playlist_page,
         close_search_detail: a.close_search_detail || b.close_search_detail || c.close_search_detail,
         close_artist_page: a.close_artist_page || b.close_artist_page || c.close_artist_page,

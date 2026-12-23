@@ -184,6 +184,15 @@ enum SearchOutcome {
         playlist_id: u64,
         message: String,
     },
+    PlayPlaylistLoaded {
+        gen_id: u64,
+        playlist: PlaylistSummary,
+        tracks: Vec<Track>,
+    },
+    PlayPlaylistError {
+        gen_id: u64,
+        message: String,
+    },
     HomeFeedLoaded {
         gen_id: u64,
         quick_picks: Vec<Track>,
@@ -415,6 +424,8 @@ pub struct BongApp {
     playlist_page: Option<PlaylistPageState>,
     playlist_cancel: Option<CancellationToken>,
     playlist_req_gen: u64,
+    play_playlist_cancel: Option<CancellationToken>,
+    play_playlist_req_gen: u64,
     playlist_cache: HashMap<u64, CachedPlaylistPage>,
     playlist_cache_order: VecDeque<u64>,
     explore_state: ExploreState,
@@ -487,6 +498,7 @@ pub struct BongApp {
     smtc_last_sync: Instant,
     last_screen_rect: Option<egui::Rect>,
     last_interactive_frame: Option<Instant>,
+    disc_motion_active_last_frame: bool,
     equalizer_active_last_frame: bool,
     last_applied_dsp: bong::config::AudioDspConfig,
     pending_toggle_mini_player: bool,
@@ -670,6 +682,8 @@ impl BongApp {
             playlist_page: None,
             playlist_cancel: None,
             playlist_req_gen: 0,
+            play_playlist_cancel: None,
+            play_playlist_req_gen: 0,
             playlist_cache: HashMap::new(),
             playlist_cache_order: VecDeque::new(),
             explore_state,
@@ -742,6 +756,7 @@ impl BongApp {
             smtc_last_sync: now,
             last_screen_rect: None,
             last_interactive_frame: None,
+            disc_motion_active_last_frame: false,
             equalizer_active_last_frame: false,
             last_applied_dsp,
             pending_toggle_mini_player: false,
@@ -1057,6 +1072,10 @@ impl BongApp {
         } else {
             self.shell.classic().is_shader_only_animating() || self.was_playing_last_frame
         }
+    }
+
+    pub fn is_disc_motion_active(&self) -> bool {
+        self.disc_motion_active_last_frame
     }
 
     pub fn is_equalizer_active(&self) -> bool {
@@ -2623,6 +2642,66 @@ impl BongApp {
         ctx.request_repaint();
     }
 
+    fn cancel_pending_play_playlist(&mut self) {
+        if let Some(prev) = self.play_playlist_cancel.take() {
+            prev.cancel();
+        }
+        self.play_playlist_req_gen = self.play_playlist_req_gen.wrapping_add(1);
+    }
+
+    fn play_playlist_immediately(&mut self, ctx: &egui::Context, playlist: PlaylistSummary) {
+        self.cancel_pending_play_playlist();
+        let now = Instant::now();
+        let cached_tracks = self.playlist_cache.get(&playlist.id).and_then(|cached| {
+            (now.saturating_duration_since(cached.fetched_at) < FEED_CACHE_TTL
+                && !cached.state.tracks.is_empty())
+            .then(|| cached.state.tracks.clone())
+        });
+        if let Some(tracks) = cached_tracks {
+            self.shell.classic_mut().seek_latch.clear();
+            self.cancel_auto_vibe_refill();
+            self.auto_vibe_last_triggered = None;
+            self.engine.set_queue_and_play(tracks, 0);
+            ctx.request_repaint();
+            return;
+        }
+
+        let cancel = CancellationToken::new();
+        self.play_playlist_cancel = Some(cancel.clone());
+        let gen_id = self.play_playlist_req_gen;
+        let sc = self.sc.clone();
+        let tx = self.search_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        self.rt.spawn(async move {
+            let res = if let Some(ref urn) = playlist.system_urn {
+                sc.fetch_system_playlist(urn, &cancel).await
+            } else {
+                sc.fetch_playlist_tracks(playlist.id, &cancel)
+                    .await
+                    .map(|tracks| (playlist.clone(), tracks))
+            };
+            match res {
+                Ok((summary, tracks)) => {
+                    let _ = tx.send(SearchOutcome::PlayPlaylistLoaded {
+                        gen_id,
+                        playlist: summary,
+                        tracks,
+                    });
+                    repaint_ctx.request_repaint();
+                }
+                Err(ScError::Cancelled) => {}
+                Err(err) => {
+                    let _ = tx.send(SearchOutcome::PlayPlaylistError {
+                        gen_id,
+                        message: err.to_string(),
+                    });
+                    repaint_ctx.request_repaint();
+                }
+            }
+        });
+    }
+
     fn spawn_background_resolve_and_play(&self, ctx: &egui::Context, permalink_url: &str) {
         let url = permalink_url.to_string();
         let sc = self.sc.clone();
@@ -3429,6 +3508,52 @@ impl BongApp {
                             page.is_hydrating_more = false;
                             page.error_msg = Some(message);
                         }
+                    }
+                }
+                SearchOutcome::PlayPlaylistLoaded {
+                    gen_id,
+                    playlist,
+                    tracks,
+                } => {
+                    if gen_id != self.play_playlist_req_gen {
+                        continue;
+                    }
+                    self.play_playlist_cancel = None;
+                    let total_expected = tracks.len();
+                    let cached_state = PlaylistPageState {
+                        playlist: playlist.clone(),
+                        slots: Vec::new(),
+                        tracks: tracks.clone(),
+                        hydrated_map: HashMap::new(),
+                        total_expected,
+                        hydrated_count: total_expected,
+                        is_initial_loading: false,
+                        is_hydrating_more: false,
+                        error_msg: None,
+                        previous_nav: self.shell.classic().nav,
+                        request_gen: 0,
+                    };
+                    insert_lru_cache(
+                        &mut self.playlist_cache,
+                        &mut self.playlist_cache_order,
+                        PLAYLIST_CACHE_CAP,
+                        playlist.id,
+                        CachedPlaylistPage {
+                            fetched_at: Instant::now(),
+                            state: cached_state,
+                        },
+                    );
+                    if !tracks.is_empty() {
+                        self.shell.classic_mut().seek_latch.clear();
+                        self.cancel_auto_vibe_refill();
+                        self.auto_vibe_last_triggered = None;
+                        self.engine.set_queue_and_play(tracks, 0);
+                    }
+                }
+                SearchOutcome::PlayPlaylistError { gen_id, message } => {
+                    if gen_id == self.play_playlist_req_gen {
+                        self.play_playlist_cancel = None;
+                        self.error_msg = Some(message);
                     }
                 }
                 SearchOutcome::HomeFeedLoaded {
@@ -4544,6 +4669,7 @@ impl BongApp {
 
         if let Some((tracks, idx)) = actions.set_queue_and_play {
             self.row_drag = None;
+            self.cancel_pending_play_playlist();
             self.shell.classic_mut().seek_latch.clear();
             self.cancel_auto_vibe_refill();
             self.auto_vibe_last_triggered = None;
@@ -4594,6 +4720,7 @@ impl BongApp {
             queue_mutated = true;
         }
         if let Some(idx) = actions.play_queue_index {
+            self.cancel_pending_play_playlist();
             self.shell.classic_mut().seek_latch.clear();
             self.auto_vibe_last_triggered = None;
             self.engine.play_queue_index(idx);
@@ -4644,6 +4771,7 @@ impl BongApp {
             queue_mutated = true;
         }
         if let Some(entry) = actions.play_history_entry {
+            self.cancel_pending_play_playlist();
             self.shell.classic_mut().seek_latch.clear();
             self.auto_vibe_last_triggered = None;
             if let Some(q_idx) = state.queue.iter().position(|t| t.id == entry.track_id) {
@@ -4818,6 +4946,9 @@ impl BongApp {
         }
         if let Some(playlist) = actions.open_playlist_detail {
             self.open_playlist_page(ctx, playlist, false);
+        }
+        if let Some(playlist) = actions.play_playlist {
+            self.play_playlist_immediately(ctx, playlist);
         }
         if actions.close_playlist_page || actions.close_search_detail {
             if let Some(prev) = self.playlist_cancel.take() {
@@ -5594,11 +5725,17 @@ impl BongApp {
             || self.feed_state.is_loading_any()
             || self.account.is_busy();
         let use_m3e = self.is_m3e_active();
+        let disc_active = if use_m3e {
+            self.m3e_shell.disc_motion_active()
+        } else {
+            self.shell.classic().disc_spin_active
+        };
         let eq_shown = if use_m3e {
             self.m3e_shell.playing_motion_active()
         } else {
             equalizer_shown(ctx)
         };
+        self.disc_motion_active_last_frame = !window_hidden && disc_active && state.is_playing;
         self.equalizer_active_last_frame = !window_hidden && eq_shown && state.is_playing;
         let classic = self.shell.classic();
         let next_repaint = compute_next_repaint(RepaintScheduleInput {
@@ -5616,11 +5753,7 @@ impl BongApp {
             } else {
                 classic.bg_drift_active || classic.backdrop_animating
             },
-            disc_spin_active: if use_m3e {
-                false
-            } else {
-                classic.disc_spin_active
-            },
+            disc_spin_active: disc_active,
             skeleton_shown: skeleton_shown(ctx),
             equalizer_shown: eq_shown,
             pending_key_seek: classic.seek_latch.pending_key_seek.is_some(),
@@ -5979,11 +6112,14 @@ pub(crate) fn compute_next_repaint(input: RepaintScheduleInput) -> Option<Durati
     if input.has_active_animation || input.active_scroll {
         return Some(INTERACTIVE_REPAINT_CAP);
     }
-    if input.equalizer_shown && input.is_playing {
+    if (input.disc_spin_active && input.is_playing) || input.bg_drift_active || input.is_buffering {
         return Some(PLAYING_IDLE_REPAINT);
     }
-    if input.is_playing || input.bg_drift_active || input.disc_spin_active || input.is_buffering {
-        return Some(PLAYING_IDLE_REPAINT);
+    if input.equalizer_shown && input.is_playing {
+        return Some(Duration::from_millis(42));
+    }
+    if input.is_playing {
+        return Some(Duration::from_millis(250));
     }
     if input.pending_key_seek {
         Some(Duration::from_millis(40))
@@ -6485,13 +6621,29 @@ mod tests {
         assert_eq!(compute_frame_pace(hidden_paused), FramePace::Idle);
         assert_eq!(compute_next_repaint(hidden_paused), None);
 
-        // Playing idle (with or without Kawarp drift / disc spin / equalizer): 60 FPS (16 ms).
+        // Playing idle: Disc spin runs at 16ms (paced by PaceMode::Disc), non-disc equalizer/wave at
+        // 42ms (~24 FPS), and plain seekbar-only playing at 250ms (4 FPS).
+        let playing_disc = RepaintScheduleInput {
+            is_playing: true,
+            disc_spin_active: true,
+            ..Default::default()
+        };
+        assert_eq!(compute_frame_pace(playing_disc), FramePace::PlayingIdle);
+        assert_eq!(compute_next_repaint(playing_disc), Some(Duration::from_millis(16)));
+
+        let playing_wave = RepaintScheduleInput {
+            is_playing: true,
+            equalizer_shown: true,
+            ..Default::default()
+        };
+        assert_eq!(compute_next_repaint(playing_wave), Some(Duration::from_millis(42)));
+
         let playing = RepaintScheduleInput {
             is_playing: true,
             ..Default::default()
         };
         assert_eq!(compute_frame_pace(playing), FramePace::PlayingIdle);
-        assert_eq!(compute_next_repaint(playing), Some(Duration::from_millis(16)));
+        assert_eq!(compute_next_repaint(playing), Some(Duration::from_millis(250)));
 
         let paused_eq = RepaintScheduleInput {
             is_playing: false,
@@ -7951,8 +8103,8 @@ mod tests {
             "settled Queue Drawer must not report active scroll"
         );
         assert!(
-            !vp_delay.is_zero() && vp_delay <= Duration::from_millis(40),
-            "settled Queue Drawer equalizer must request steady ~16 ms repaints (zero 0ms leak), got {vp_delay:?}"
+            !vp_delay.is_zero() && vp_delay <= Duration::from_millis(45),
+            "settled Queue Drawer equalizer must request steady ~24 FPS repaints (zero 0ms leak), got {vp_delay:?}"
         );
         assert_eq!(
             compute_next_repaint(RepaintScheduleInput {
@@ -7960,7 +8112,7 @@ mod tests {
                 is_playing: true,
                 ..Default::default()
             }),
-            Some(Duration::from_millis(16))
+            Some(Duration::from_millis(42))
         );
     }
 
@@ -8405,5 +8557,46 @@ mod tests {
             !app.m3e_shell.is_queue_open(),
             "second Escape must close Queue drawer once Focus View is closed"
         );
+    }
+
+    #[test]
+    fn stale_async_play_playlist_does_not_override_manual_playback() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        let ctx = egui::Context::default();
+
+        let pl = bong::models::PlaylistSummary {
+            id: 501,
+            system_urn: None,
+            title: "Delayed Playlist".to_string(),
+            creator: "Tester".to_string(),
+            artwork_url: None,
+            permalink_url: String::new(),
+            track_count: 1,
+            is_album: false,
+        };
+        let delayed_track = sample_track(5001, "Delayed Track");
+        let manual_track = sample_track(5002, "Manual Track");
+
+        let stale_gen = app.play_playlist_req_gen;
+        app.cancel_pending_play_playlist();
+        let _ = app.search_tx.send(SearchOutcome::PlayPlaylistLoaded {
+            gen_id: stale_gen,
+            playlist: pl,
+            tracks: vec![delayed_track],
+        });
+        app.engine.set_queue_and_play(vec![manual_track.clone()], 0);
+        app.poll_async_results();
+        let _ = ctx;
+
+        let snap = app.engine.snapshot();
+        assert_eq!(snap.queue.first().map(|t| t.id), Some(manual_track.id));
     }
 }

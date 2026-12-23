@@ -17,20 +17,16 @@ use bong::config::{
     M3eWidgetPlacement,
 };
 use bong::db::{DailyListeningStat, ListeningStatsSnapshot, format_ymd, local_now, offset_ymd};
-use bong::models::{CrossfadeStyle, PlayHistoryEntry, RepeatMode, StreamProtocol, Track};
+use bong::models::{CrossfadeStyle, PlayHistoryEntry, StreamProtocol, Track};
 use egui::text::LayoutJob;
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Layout, Margin, Pos2, Rect,
-    Response, RichText, Sense, Stroke, StrokeKind, TextFormat, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Pos2, Rect, Response,
+    RichText, Sense, Stroke, StrokeKind, TextFormat, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::vector::{IconKey, paint_icon};
 use crate::ui::color::{mix_rgb, unorm_tint};
-use crate::ui::fonts::{
-    bold, font_display_round as fonts_display_round, m3e_body, m3e_display, m3e_medium,
-    m3e_semibold, medium, regular, semibold,
-};
 use crate::ui::i18n::{M3eTextKey, m3e_text};
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::controls::{
@@ -42,9 +38,12 @@ use crate::ui::m3e::controls::{
 };
 use crate::ui::m3e::motion::{FAST_EFFECTS, FAST_SPATIAL, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes::{
-    ExpressiveDiscMotion, HoverMorphTileState, M3eShapeKind, PLAYING_DISC_MORPH_SHAPES,
-    ShapePolygon, paint_filled_shape, paint_hover_morph_tile, paint_morphed_artwork,
-    paint_rounded_clipped_shape_rotated, paint_shape_shadow, paint_time_of_day_emblem,
+    CubicBezier, ExpressiveDiscMotion, HoverMorphTileState, M3eShapeKind, ShapePolygon,
+    paint_hover_morph_tile, paint_morphed_artwork, paint_rounded_clipped_shape_rotated,
+    paint_shape_shadow, paint_time_of_day_emblem,
+};
+use super::shell::{
+    font_body as font_regular, font_display, font_display_round, font_medium, font_semibold,
 };
 use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{
@@ -58,7 +57,7 @@ pub const BENTO_ROWS: u8 = M3E_GRID_ROWS;
 pub const BENTO_GUTTER: f32 = 14.0;
 pub const BENTO_OUTER_MARGIN_X: f32 = 24.0;
 pub const BENTO_OUTER_MARGIN_Y: f32 = 14.0;
-pub const HERO_ART_ROTATION_DEG: f32 = 0.0;
+pub const BENTO_SCROLLBAR_GUTTER_PX: f32 = 14.0;
 
 pub const WIDGET_HERO_ART: &str = "hero_art";
 pub const WIDGET_PLAYER_CONTROLS: &str = "player_controls";
@@ -134,44 +133,44 @@ impl BentoSurfaceRole {
     pub fn resolve(self, palette: &M3ePalette) -> (Color32, Color32, Color32) {
         match self {
             Self::SurfaceContainerLowest => (
-                unorm_tint(palette.surface_container_lowest, 0.88),
+                palette.surface_container_lowest,
                 palette.on_surface,
                 palette.on_surface_variant,
             ),
             Self::SurfaceContainerLow => (
-                unorm_tint(palette.surface_container_low, 0.88),
+                palette.surface_container_low,
                 palette.on_surface,
                 palette.on_surface_variant,
             ),
             Self::SurfaceContainer => (
-                unorm_tint(palette.surface_container, 0.89),
+                palette.surface_container,
                 palette.on_surface,
                 palette.on_surface_variant,
             ),
             Self::SurfaceContainerHigh => (
-                unorm_tint(palette.surface_container_high, 0.90),
+                palette.surface_container_high,
                 palette.on_surface,
                 palette.on_surface_variant,
             ),
             Self::SurfaceContainerHighest => (
-                unorm_tint(palette.surface_container_highest, 0.90),
+                palette.surface_container_highest,
                 palette.on_surface,
                 palette.on_surface_variant,
             ),
             Self::PrimaryContainer => (
-                unorm_tint(palette.primary_container, 0.92),
+                palette.primary_container,
                 palette.on_primary_container,
-                unorm_tint(palette.on_primary_container, 0.82),
+                unorm_tint(palette.on_primary_container, 0.86),
             ),
             Self::SecondaryContainer => (
-                unorm_tint(palette.secondary_container, 0.92),
+                palette.secondary_container,
                 palette.on_secondary_container,
-                unorm_tint(palette.on_secondary_container, 0.82),
+                unorm_tint(palette.on_secondary_container, 0.86),
             ),
             Self::TertiaryContainer => (
-                unorm_tint(palette.tertiary_container, 0.92),
+                palette.tertiary_container,
                 palette.on_tertiary_container,
-                unorm_tint(palette.on_tertiary_container, 0.82),
+                unorm_tint(palette.on_tertiary_container, 0.86),
             ),
         }
     }
@@ -1274,12 +1273,6 @@ pub fn try_resize_widget(
     true
 }
 
-pub fn remove_widget(widgets: &mut Vec<M3eWidgetPlacement>, id: &str) -> bool {
-    let before = widgets.len();
-    widgets.retain(|w| w.id != id);
-    widgets.len() != before
-}
-
 pub fn add_widget_from_catalog(widgets: &mut Vec<M3eWidgetPlacement>, id: &str) -> bool {
     if !ALL_WIDGET_IDS.contains(&id) {
         return false;
@@ -1555,41 +1548,8 @@ pub struct BentoRenderOutput {
     pub config_changed: bool,
     pub needs_repaint: bool,
     pub playing_motion_active: bool,
+    pub hero_disc_visible: bool,
     pub coarse_repaint_after: Option<Duration>,
-}
-
-#[inline]
-fn has_m3e_fonts(ctx: &egui::Context) -> bool {
-    ctx.fonts(|f| {
-        f.families()
-            .iter()
-            .any(|fam| *fam == FontFamily::Name("m3e_display".into()))
-    })
-}
-
-#[inline]
-fn has_custom_fonts(ctx: &egui::Context) -> bool {
-    ctx.fonts(|f| {
-        f.families()
-            .iter()
-            .any(|fam| *fam == FontFamily::Name("semibold".into()))
-    })
-}
-
-#[inline]
-fn font_display(ctx: &egui::Context, size: f32) -> FontId {
-    if has_m3e_fonts(ctx) {
-        m3e_display(size)
-    } else if has_custom_fonts(ctx) {
-        bold(size)
-    } else {
-        FontId::new(size, FontFamily::Proportional)
-    }
-}
-
-#[inline]
-fn font_display_round(ctx: &egui::Context, size: f32) -> FontId {
-    fonts_display_round(ctx, size)
 }
 
 #[inline]
@@ -1654,6 +1614,7 @@ pub(crate) fn select_seeded_block_decor_slots(
     level: M3eBlockDecorLevel,
 ) -> Vec<(M3eShapeKind, Rect, f32, usize)> {
     let min_dim = card_rect.width().min(card_rect.height());
+    let max_dim = card_rect.width().max(card_rect.height());
     if level == M3eBlockDecorLevel::Off || min_dim < 120.0 {
         return Vec::new();
     }
@@ -1668,21 +1629,22 @@ pub(crate) fn select_seeded_block_decor_slots(
     let s_idx = (next_decor_u64(&mut rng) as usize) % BLOCK_DECOR_SHAPES.len();
     let kind = BLOCK_DECOR_SHAPES[s_idx];
 
-    let scale = 0.62 + next_decor_f32(&mut rng) * 0.16;
-    let dim = (min_dim * scale).clamp(84.0, 184.0);
-    let rot = (next_decor_f32(&mut rng) - 0.5) * 0.72;
+    let scale = 0.54 + next_decor_f32(&mut rng) * 0.16;
+    let dim_w = (max_dim * scale).clamp(112.0, max_dim * 0.72);
+    let dim_h = (min_dim * (scale + 0.08)).clamp(92.0, min_dim * 0.78);
+    let rot = (next_decor_f32(&mut rng) - 0.5) * 0.64;
     let anchor = (next_decor_u64(&mut rng) as usize) % 4;
     let (nx, ny) = match anchor {
-        0 => (0.94, 0.92), // BottomRight
-        1 => (0.06, 0.92), // BottomLeft
-        2 => (0.94, 0.08), // TopRight
-        _ => (0.06, 0.08), // TopLeft
+        0 => (0.86, 0.84), // BottomRight
+        1 => (0.14, 0.84), // BottomLeft
+        2 => (0.86, 0.16), // TopRight
+        _ => (0.14, 0.16), // TopLeft
     };
     let cx = card_rect.left() + card_rect.width() * nx;
     let cy = card_rect.top() + card_rect.height() * ny;
     vec![(
         kind,
-        Rect::from_center_size(pos2(cx, cy), Vec2::splat(dim)),
+        Rect::from_center_size(pos2(cx, cy), vec2(dim_w, dim_h)),
         rot,
         0,
     )]
@@ -1699,14 +1661,14 @@ fn paint_seeded_block_decor(
     inks: [Color32; 3],
     base_alpha: f32,
 ) {
-    let base = base_alpha.clamp(0.05, 0.10);
+    let base = base_alpha.clamp(0.06, 0.11);
     let alpha = block_decor_alpha(level, base);
     if alpha <= 0.005 {
         return;
     }
     let slots = select_seeded_block_decor_slots(card_rect, widget_id, seed, level);
     for (kind, shape_rect, rot, slot_idx) in slots {
-        let slot_alpha = (alpha * (1.0 - (slot_idx as f32) * 0.14)).clamp(0.02, 0.10);
+        let primary_a = alpha.clamp(0.03, 0.11);
         paint_rounded_clipped_shape_rotated(
             painter,
             shape_rect,
@@ -1714,41 +1676,25 @@ fn paint_seeded_block_decor(
             rot,
             card_rect,
             card_r,
-            unorm_tint(inks[slot_idx % inks.len()], slot_alpha),
+            unorm_tint(inks[slot_idx % inks.len()], primary_a),
         );
-    }
-}
-
-#[inline]
-fn font_semibold(ctx: &egui::Context, size: f32) -> FontId {
-    if has_m3e_fonts(ctx) {
-        m3e_semibold(size)
-    } else if has_custom_fonts(ctx) {
-        semibold(size)
-    } else {
-        FontId::new(size, FontFamily::Proportional)
-    }
-}
-
-#[inline]
-fn font_medium(ctx: &egui::Context, size: f32) -> FontId {
-    if has_m3e_fonts(ctx) {
-        m3e_medium(size)
-    } else if has_custom_fonts(ctx) {
-        medium(size)
-    } else {
-        FontId::new(size, FontFamily::Proportional)
-    }
-}
-
-#[inline]
-fn font_regular(ctx: &egui::Context, size: f32) -> FontId {
-    if has_m3e_fonts(ctx) {
-        m3e_body(size)
-    } else if has_custom_fonts(ctx) {
-        regular(size)
-    } else {
-        FontId::new(size, FontFamily::Proportional)
+        // Secondary sweeping wave crest offset across the opposite edge for 50–70% two-tone depth.
+        let wave_rect = Rect::from_center_size(
+            pos2(
+                card_rect.center().x + (card_rect.center().x - shape_rect.center().x) * 0.45,
+                card_rect.bottom() - shape_rect.height() * 0.18,
+            ),
+            vec2(card_rect.width() * 0.68, card_rect.height() * 0.54),
+        );
+        paint_rounded_clipped_shape_rotated(
+            painter,
+            wave_rect,
+            M3eShapeKind::Arch,
+            rot * 0.5,
+            card_rect,
+            card_r,
+            unorm_tint(inks[(slot_idx + 1) % inks.len()], primary_a * 0.68),
+        );
     }
 }
 
@@ -1823,6 +1769,9 @@ pub fn render_bento_canvas(
                     continue;
                 }
                 let cell_rect = grid_cell_rect(canvas_rect, &placement);
+                if !bento.edit_mode && !ui.is_rect_visible(cell_rect) {
+                    continue;
+                }
                 let role = surface_roles
                     .get(&placement.id)
                     .copied()
@@ -2133,18 +2082,20 @@ fn render_living_album_disc(
     if art_moving {
         out.needs_repaint = true;
     }
-    if playing_live {
-        out.playing_motion_active = true;
-    }
 
     let hover_t = bento.hero_hover_t().clamp(0.0, 1.0);
     let hover_scale = 1.0 + 0.03 * bento.hero_hover_t().clamp(-0.05, 1.05);
     let disc_rect = Rect::from_center_size(disc_center, Vec2::splat(disc_dim * hover_scale));
+    let disc_visible = ui.is_rect_visible(disc_rect);
+    out.hero_disc_visible = disc_visible;
+    if playing_live && disc_visible {
+        out.playing_motion_active = true;
+    }
     if !bento.edit_mode {
         input.volume_wheel.cover(ui, disc_rect, false);
     }
 
-    if ui.is_rect_visible(disc_rect) {
+    if disc_visible {
         paint_shape_shadow(
             ui.painter(),
             disc_rect,
@@ -3908,11 +3859,14 @@ fn render_up_next_list(
 
     m3e_vertical_scroll(ui, "bento_up_next_scroll", false, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
-        let row_w = ui.available_width().max(40.0);
+        let row_w = (ui.available_width() - BENTO_SCROLLBAR_GUTTER_PX).max(40.0);
         for (idx, track) in input.audio.queue.iter().enumerate() {
             let is_active = input.audio.queue_index == Some(idx);
             let row_h = 54.0;
             let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
+            if !ui.is_rect_visible(row_rect) {
+                continue;
+            }
 
             let remove_rect = if !is_active {
                 Some(Rect::from_center_size(
@@ -4003,13 +3957,17 @@ fn render_liked_list(
 
     m3e_vertical_scroll(ui, "bento_liked_scroll", false, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
-        let row_w = ui.available_width().max(40.0);
+        let row_w = (ui.available_width() - BENTO_SCROLLBAR_GUTTER_PX).max(40.0);
         let liked_slice = &input.liked_tracks[..input.liked_tracks.len().min(120)];
         for (idx, track) in liked_slice.iter().enumerate() {
             let is_active = input.audio.active_track.as_ref().is_some_and(|t| t.id == track.id);
-            let (row_rect, row_resp) =
-                ui.allocate_exact_size(vec2(row_w, 54.0), Sense::click());
-            let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
+            let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, 54.0), Sense::hover());
+            if !ui.is_rect_visible(row_rect) {
+                continue;
+            }
+            let row_resp = ui
+                .interact(row_rect, ui.id().with(("bento_liked_row", idx)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
             if row_resp.clicked() {
                 if is_active {
                     out.player_actions.toggle_pause = true;
@@ -4205,33 +4163,34 @@ fn paint_track_thumb(
     }
 }
 
-fn format_stat_duration_parts(secs: u64, lang: AppLanguage) -> (String, &'static str) {
+fn format_stat_duration_parts(secs: u64, lang: AppLanguage) -> Vec<(String, &'static str)> {
     let mins = secs / 60;
     if mins < 60 {
-        return if secs > 0 && mins == 0 {
-            match lang {
-                AppLanguage::Vi => ("<1".to_string(), " phút"),
-                AppLanguage::En => ("<1".to_string(), "m"),
-            }
+        let num = if secs > 0 && mins == 0 {
+            "<1".to_string()
         } else {
-            match lang {
-                AppLanguage::Vi => (mins.to_string(), " phút"),
-                AppLanguage::En => (mins.to_string(), "m"),
-            }
+            mins.to_string()
         };
+        let unit = match lang {
+            AppLanguage::Vi => "phút",
+            AppLanguage::En => "m",
+        };
+        return vec![(num, unit)];
     }
     let hours = mins / 60;
     let rem_mins = mins % 60;
+    let h_unit = match lang {
+        AppLanguage::Vi => "g",
+        AppLanguage::En => "h",
+    };
+    let m_unit = match lang {
+        AppLanguage::Vi => "p",
+        AppLanguage::En => "m",
+    };
     if rem_mins == 0 {
-        match lang {
-            AppLanguage::Vi => (hours.to_string(), " giờ"),
-            AppLanguage::En => (hours.to_string(), "h"),
-        }
+        vec![(hours.to_string(), h_unit)]
     } else {
-        match lang {
-            AppLanguage::Vi => (format!("{hours}g {rem_mins}"), "p"),
-            AppLanguage::En => (format!("{hours}h {rem_mins}"), "m"),
-        }
+        vec![(hours.to_string(), h_unit), (rem_mins.to_string(), m_unit)]
     }
 }
 
@@ -4298,6 +4257,9 @@ fn render_heatmap_widget(
                 vec2(grid_w, grid_h),
             );
             let _ = ui.allocate_rect(avail_rect, Sense::hover());
+            if !ui.is_rect_visible(avail_rect) {
+                return;
+            }
 
             let stats_by_date: HashMap<&str, &DailyListeningStat> = input
                 .listening_stats
@@ -4330,6 +4292,16 @@ fn render_heatmap_widget(
                     if day_idx > today_idx {
                         continue;
                     }
+                    let cell_rect = Rect::from_min_size(
+                        pos2(
+                            grid_rect.left() + w as f32 * (cell_sz + cell_gap),
+                            grid_rect.top() + d as f32 * (cell_sz + cell_gap),
+                        ),
+                        Vec2::splat(cell_sz),
+                    );
+                    if !ui.is_rect_visible(cell_rect) {
+                        continue;
+                    }
                     let delta = -((today_idx - day_idx) as i64);
                     let ymd = offset_ymd(&today_str, delta).unwrap_or_else(|| today_str.clone());
                     let stat = stats_by_date.get(ymd.as_str()).copied();
@@ -4356,28 +4328,19 @@ fn render_heatmap_widget(
                         mix_rgb(palette.surface_container_high, palette.primary, level)
                     };
 
-                    let cell_rect = Rect::from_min_size(
-                        pos2(
-                            grid_rect.left() + w as f32 * (cell_sz + cell_gap),
-                            grid_rect.top() + d as f32 * (cell_sz + cell_gap),
-                        ),
-                        Vec2::splat(cell_sz),
-                    );
                     let resp = ui.interact(
                         cell_rect,
                         ui.id().with(("bento_heatmap_cell", w, d)),
                         Sense::hover(),
                     );
-                    if ui.is_rect_visible(cell_rect) {
-                        ui.painter().rect_filled(cell_rect, cell_r, fill);
-                        if resp.hovered() {
-                            ui.painter().rect_stroke(
-                                cell_rect,
-                                cell_r,
-                                Stroke::new(1.0_f32, palette.on_surface),
-                                StrokeKind::Inside,
-                            );
-                        }
+                    ui.painter().rect_filled(cell_rect, cell_r, fill);
+                    if resp.hovered() {
+                        ui.painter().rect_stroke(
+                            cell_rect,
+                            cell_r,
+                            Stroke::new(1.0_f32, palette.on_surface),
+                            StrokeKind::Inside,
+                        );
                     }
                     let mins = secs / 60;
                     let tip = match input.lang {
@@ -4402,7 +4365,7 @@ fn render_stats_widget(
 ) {
     let _ = config;
     let palette = input.palette;
-    let (card_fill, card_fg, card_muted) = role.resolve(palette);
+    let (card_fill, card_fg, _) = role.resolve(palette);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
     let safe_pad_x = super::controls::optical_safe_pad_x(f32::from(card_r.nw));
     let inner = card_rect.shrink2(vec2(safe_pad_x, 12.0));
@@ -4436,10 +4399,8 @@ fn render_stats_widget(
                 AppLanguage::Vi => (stats.active_streak_days.to_string(), "ngày"),
                 AppLanguage::En => (stats.active_streak_days.to_string(), "d"),
             };
-            let (today_num, today_unit) =
-                format_stat_duration_parts(stats.today_seconds, input.lang);
-            let (last7_num, last7_unit) =
-                format_stat_duration_parts(stats.last_7d_seconds, input.lang);
+            let today_parts = format_stat_duration_parts(stats.today_seconds, input.lang);
+            let last7_parts = format_stat_duration_parts(stats.last_7d_seconds, input.lang);
             let total_unit = match input.lang {
                 AppLanguage::Vi => "bài",
                 AppLanguage::En => "tracks",
@@ -4447,30 +4408,34 @@ fn render_stats_widget(
             let items = [
                 (
                     m3e_text(input.lang, M3eTextKey::StatToday),
-                    today_num,
-                    today_unit.trim_start(),
+                    today_parts,
                     (stats.today_seconds as f32 / 3600.0).clamp(0.15, 1.0),
+                    palette.primary_container,
+                    palette.on_primary_container,
                     palette.primary,
                 ),
                 (
                     m3e_text(input.lang, M3eTextKey::StatLast7Days),
-                    last7_num,
-                    last7_unit.trim_start(),
+                    last7_parts,
                     (stats.last_7d_seconds as f32 / 25_200.0).clamp(0.15, 1.0),
+                    palette.secondary_container,
+                    palette.on_secondary_container,
                     palette.secondary,
                 ),
                 (
                     m3e_text(input.lang, M3eTextKey::StatStreak),
-                    streak_num,
-                    streak_unit,
+                    vec![(streak_num, streak_unit)],
                     (stats.active_streak_days as f32 / 14.0).clamp(0.15, 1.0),
+                    palette.tertiary_container,
+                    palette.on_tertiary_container,
                     palette.tertiary,
                 ),
                 (
                     m3e_text(input.lang, M3eTextKey::StatTotalTracks),
-                    stats.total_tracks.to_string(),
-                    total_unit,
+                    vec![(stats.total_tracks.to_string(), total_unit)],
                     (stats.total_tracks as f32 / 100.0).clamp(0.15, 1.0),
+                    palette.surface_container_high,
+                    palette.on_surface,
                     palette.primary,
                 ),
             ];
@@ -4492,13 +4457,13 @@ fn render_stats_widget(
             let pad_y = (tile_h * 0.10).clamp(3.0, 10.0);
             let inner_tile_h = (tile_h - pad_y * 2.0).max(20.0);
             let show_indicator = tile_h >= 40.0;
-            let ind_reserve = if show_indicator { 8.0 } else { 0.0 };
+            let ind_reserve = if show_indicator { 10.0 } else { 0.0 };
             let text_budget_h = (inner_tile_h - ind_reserve).max(18.0);
             let show_decor_icon = tile_w >= 84.0 && inner_tile_h >= 30.0;
-            let decor_dim = (tile_h * 0.88).clamp(34.0, 76.0).min(tile_w * 0.46);
+            let decor_dim = (tile_h * 0.78).clamp(32.0, 68.0).min(tile_w * 0.42);
             let label_size = (text_budget_h * 0.24).clamp(8.5, 12.5);
             let val_size = if tile_h >= 62.0 {
-                (text_budget_h * 0.54).clamp(26.0, 34.0)
+                (text_budget_h * 0.56).clamp(26.0, 36.0)
             } else {
                 (text_budget_h * 0.48).clamp(11.0, 24.0)
             };
@@ -4511,46 +4476,98 @@ fn render_stats_widget(
                     ui.spacing_mut().item_spacing.x = gap;
                     for c in 0..cols {
                         let idx = r * cols + c;
-                        let (label, num_str, unit_str, frac, ind_col) = &items[idx];
+                        let (label, parts, frac, tile_bg, tile_fg, ind_col) = &items[idx];
+                        let tile_muted = unorm_tint(*tile_fg, 0.74);
                         let (tile_rect, _) =
                             ui.allocate_exact_size(vec2(tile_w, tile_h), Sense::hover());
-                        if ui.is_rect_visible(tile_rect) {
-                            ui.painter().rect_filled(
+                        if !ui.is_rect_visible(tile_rect) {
+                            continue;
+                        }
+                        ui.painter().rect_filled(tile_rect, tile_r, *tile_bg);
+
+                        let ind_y = (tile_rect.bottom() - pad_y - 2.0).max(tile_rect.top() + 20.0);
+                        let decor_clip_bot = if show_indicator {
+                            (ind_y - 4.5).max(tile_rect.top() + 10.0)
+                        } else {
+                            tile_rect.bottom()
+                        };
+                        let decor_clip_rect = Rect::from_min_max(
+                            tile_rect.min,
+                            pos2(tile_rect.right(), decor_clip_bot),
+                        );
+
+                        // 50–70% two-tone sweeping wave decor clipped strictly above the progress track.
+                        if config.block_decor_level != M3eBlockDecorLevel::Off {
+                            let wave_alpha = block_decor_alpha(config.block_decor_level, 0.14);
+                            let wave_clip = ui
+                                .painter()
+                                .with_clip_rect(decor_clip_rect.intersect(ui.clip_rect()));
+                            let w_rect = Rect::from_center_size(
+                                pos2(
+                                    tile_rect.right() - tile_w * 0.16,
+                                    decor_clip_bot - tile_h * 0.14,
+                                ),
+                                vec2(tile_w * 0.68, tile_h * 0.68),
+                            );
+                            paint_rounded_clipped_shape_rotated(
+                                &wave_clip,
+                                w_rect,
+                                M3eShapeKind::Arch,
+                                -0.25 + (idx as f32) * 0.18,
                                 tile_rect,
                                 tile_r,
-                                palette.surface_container_high,
+                                unorm_tint(*ind_col, wave_alpha),
+                            );
+                            let w_rect2 = Rect::from_center_size(
+                                pos2(
+                                    tile_rect.left() + tile_w * 0.62,
+                                    tile_rect.top() + tile_h * 0.18,
+                                ),
+                                vec2(tile_w * 0.56, tile_h * 0.54),
+                            );
+                            paint_rounded_clipped_shape_rotated(
+                                &wave_clip,
+                                w_rect2,
+                                M3eShapeKind::ClamShell,
+                                0.32 - (idx as f32) * 0.15,
+                                tile_rect,
+                                tile_r,
+                                unorm_tint(*tile_fg, wave_alpha * 0.55),
                             );
                         }
+
                         let clipped =
                             ui.painter().with_clip_rect(tile_rect.intersect(ui.clip_rect()));
+                        let decor_clipped = ui
+                            .painter()
+                            .with_clip_rect(decor_clip_rect.intersect(ui.clip_rect()));
 
-                        if show_decor_icon && ui.is_rect_visible(tile_rect) {
-                            let decor_col = unorm_tint(*ind_col, 0.28);
+                        if show_decor_icon {
+                            let decor_col = unorm_tint(*ind_col, 0.30);
                             let dc = pos2(
-                                tile_rect.right() - decor_dim * 0.34,
-                                tile_rect.bottom() - decor_dim * 0.34 - (if show_indicator { 4.0 } else { 0.0 }),
+                                tile_rect.right() - decor_dim * 0.36,
+                                decor_clip_bot - decor_dim * 0.42,
                             );
-                            let dr = decor_dim * 0.44;
+                            let dr = decor_dim * 0.42;
                             match idx {
                                 0 => {
-                                    // Oversized stylized Clock decor icon.
                                     let sw = (decor_dim * 0.08).clamp(2.0, 3.2);
                                     let st = Stroke::new(sw, decor_col);
                                     let ring_r = dr * 0.88;
                                     let clock_c = pos2(dc.x, dc.y + dr * 0.06);
-                                    clipped.circle_stroke(clock_c, ring_r, st);
-                                    clipped.line_segment(
+                                    decor_clipped.circle_stroke(clock_c, ring_r, st);
+                                    decor_clipped.line_segment(
                                         [
                                             pos2(clock_c.x - dr * 0.24, clock_c.y - ring_r - 2.2),
                                             pos2(clock_c.x + dr * 0.24, clock_c.y - ring_r - 2.2),
                                         ],
                                         st,
                                     );
-                                    clipped.line_segment(
+                                    decor_clipped.line_segment(
                                         [clock_c, pos2(clock_c.x, clock_c.y - ring_r * 0.58)],
                                         st,
                                     );
-                                    clipped.line_segment(
+                                    decor_clipped.line_segment(
                                         [
                                             clock_c,
                                             pos2(clock_c.x + ring_r * 0.50, clock_c.y + ring_r * 0.20),
@@ -4559,18 +4576,17 @@ fn render_stats_widget(
                                     );
                                 }
                                 1 => {
-                                    // Oversized 4-bar Equalizer decor icon.
                                     let bars = [0.46_f32, 0.94, 0.68, 0.84];
                                     let span = dr * 1.7;
                                     let bar_w = (dr * 0.30).clamp(2.8, 4.6);
                                     let step = span / 3.0;
-                                    let base_y = dc.y + dr * 0.80;
-                                    let max_h = dr * 1.60;
+                                    let base_y = dc.y + dr * 0.78;
+                                    let max_h = dr * 1.54;
                                     let bar_r = CornerRadius::same((bar_w * 0.5).ceil() as u8);
                                     for (bi, bh) in bars.into_iter().enumerate() {
                                         let bx = dc.x - span * 0.5 + (bi as f32) * step;
                                         let h = (max_h * bh).max(bar_w + 1.0);
-                                        clipped.rect_filled(
+                                        decor_clipped.rect_filled(
                                             Rect::from_min_max(
                                                 pos2(bx - bar_w * 0.5, base_y - h),
                                                 pos2(bx + bar_w * 0.5, base_y),
@@ -4581,49 +4597,51 @@ fn render_stats_widget(
                                     }
                                 }
                                 2 => {
-                                    // Oversized stylized Flame streak decor icon.
-                                    let outer_pts = [
-                                        pos2(dc.x + dr * 0.10, dc.y - dr * 0.98),
-                                        pos2(dc.x + dr * 0.54, dc.y - dr * 0.36),
-                                        pos2(dc.x + dr * 0.74, dc.y + dr * 0.20),
-                                        pos2(dc.x + dr * 0.50, dc.y + dr * 0.74),
-                                        pos2(dc.x, dc.y + dr * 0.92),
-                                        pos2(dc.x - dr * 0.52, dc.y + dr * 0.72),
-                                        pos2(dc.x - dr * 0.70, dc.y + dr * 0.16),
-                                        pos2(dc.x - dr * 0.44, dc.y - dr * 0.34),
-                                        pos2(dc.x - dr * 0.16, dc.y - dr * 0.14),
+                                    // Smooth cubic-Bézier Flame icon + smooth teardrop core cutout.
+                                    let pt = |x: f32, y: f32| [dc.x + dr * x, dc.y + dr * y];
+                                    let flame_curves = [
+                                        CubicBezier { p0: pt(0.06, -0.96), p1: pt(0.42, -0.60), p2: pt(0.76, -0.18), p3: pt(0.70, 0.26) },
+                                        CubicBezier { p0: pt(0.70, 0.26), p1: pt(0.66, 0.66), p2: pt(0.36, 0.92), p3: pt(0.0, 0.92) },
+                                        CubicBezier { p0: pt(0.0, 0.92), p1: pt(-0.38, 0.92), p2: pt(-0.68, 0.64), p3: pt(-0.70, 0.22) },
+                                        CubicBezier { p0: pt(-0.70, 0.22), p1: pt(-0.72, -0.14), p2: pt(-0.48, -0.44), p3: pt(-0.26, -0.32) },
+                                        CubicBezier { p0: pt(-0.26, -0.32), p1: pt(-0.16, -0.26), p2: pt(-0.18, -0.06), p3: pt(-0.08, -0.18) },
+                                        CubicBezier { p0: pt(-0.08, -0.18), p1: pt(-0.02, -0.44), p2: pt(-0.06, -0.76), p3: pt(0.06, -0.96) },
                                     ];
+                                    let mut outer_pts = Vec::with_capacity(48);
+                                    for cb in &flame_curves {
+                                        for s in 0..8usize {
+                                            let v = cb.eval(s as f32 / 8.0);
+                                            outer_pts.push(pos2(v[0], v[1]));
+                                        }
+                                    }
                                     let mut flame = egui::Mesh::default();
-                                    let f_center = pos2(dc.x, dc.y + dr * 0.22);
+                                    let f_center = pos2(dc.x, dc.y + dr * 0.26);
                                     flame.vertices.push(egui::epaint::Vertex {
                                         pos: f_center,
                                         uv: egui::epaint::WHITE_UV,
                                         color: decor_col,
                                     });
-                                    for &pt in &outer_pts {
+                                    for &p in &outer_pts {
                                         flame.vertices.push(egui::epaint::Vertex {
-                                            pos: pt,
+                                            pos: p,
                                             uv: egui::epaint::WHITE_UV,
                                             color: decor_col,
                                         });
                                     }
                                     let n = outer_pts.len() as u32;
                                     for k in 0..n {
-                                        flame
-                                            .indices
-                                            .extend_from_slice(&[0, 1 + k, 1 + ((k + 1) % n)]);
+                                        flame.indices.extend_from_slice(&[0, 1 + k, 1 + ((k + 1) % n)]);
                                     }
-                                    clipped.add(egui::Shape::mesh(flame));
-                                    clipped.circle_filled(
-                                        pos2(dc.x, dc.y + dr * 0.42),
-                                        dr * 0.26,
-                                        palette.surface_container_high,
+                                    decor_clipped.add(egui::Shape::mesh(flame));
+                                    decor_clipped.circle_filled(
+                                        pos2(dc.x, dc.y + dr * 0.44),
+                                        dr * 0.25,
+                                        *tile_bg,
                                     );
                                 }
                                 _ => {
-                                    // Oversized MusicNote decor icon.
                                     paint_icon(
-                                        &clipped,
+                                        &decor_clipped,
                                         IconKey::MusicNote,
                                         dc,
                                         decor_dim * 0.85,
@@ -4638,69 +4656,88 @@ fn render_stats_widget(
                         let lbl_g = ui.painter().layout(
                             (*label).to_string(),
                             font_medium(ui.ctx(), label_size),
-                            card_muted,
+                            tile_muted,
                             text_w,
                         );
-                        let make_num_unit = |sz: f32| {
-                            let ng = ui.painter().layout_no_wrap(
-                                num_str.clone(),
-                                font_display_round(ui.ctx(), sz),
-                                palette.primary,
-                            );
-                            let ug = ui.painter().layout_no_wrap(
-                                (*unit_str).to_string(),
-                                font_regular(ui.ctx(), (sz * 0.44).clamp(9.5, 14.0)),
-                                palette.on_surface_variant,
-                            );
-                            (ng, ug)
+                        let build_pair_galleys = |sz: f32| -> (Vec<(egui::Galley, egui::Galley)>, f32, f32) {
+                            let unit_sz = (sz * 0.35).clamp(8.5, 13.0);
+                            let mut total_w = 0.0_f32;
+                            let mut max_h = 0.0_f32;
+                            let mut galleys = Vec::with_capacity(parts.len());
+                            for (pi, (num, unit)) in parts.iter().enumerate() {
+                                let ng = ui.painter().layout_no_wrap(
+                                    num.clone(),
+                                    font_display_round(ui.ctx(), sz),
+                                    *tile_fg,
+                                );
+                                let ug = ui.painter().layout_no_wrap(
+                                    (*unit).to_string(),
+                                    font_medium(ui.ctx(), unit_sz),
+                                    tile_muted,
+                                );
+                                if pi > 0 {
+                                    total_w += 6.0;
+                                }
+                                total_w += ng.size().x + 2.0 + ug.size().x;
+                                max_h = max_h.max(ng.size().y).max(ug.size().y);
+                                galleys.push(((*ng).clone(), (*ug).clone()));
+                            }
+                            (galleys, total_w, max_h)
                         };
                         let mut fit_size = val_size;
-                        let (mut num_g, mut unit_g) = make_num_unit(fit_size);
+                        let (mut pair_galleys, mut pair_w, mut val_h) = build_pair_galleys(fit_size);
                         for _ in 0..8 {
-                            if lbl_g.size().y + 1.0 + num_g.size().y <= text_budget_h
-                                && num_g.size().x + 3.0 + unit_g.size().x <= text_w
-                            {
+                            if lbl_g.size().y + 1.0 + val_h <= text_budget_h && pair_w <= text_w {
                                 break;
                             }
                             if fit_size <= 10.5 {
                                 break;
                             }
                             fit_size = (fit_size * 0.88).max(10.0);
-                            (num_g, unit_g) = make_num_unit(fit_size);
+                            (pair_galleys, pair_w, val_h) = build_pair_galleys(fit_size);
                         }
-                        let val_h = num_g.size().y.max(unit_g.size().y);
                         let total_txt_h = (lbl_g.size().y + 1.0 + val_h).min(text_budget_h);
                         let content_top = text_rect.top();
                         let content_center_y = content_top + text_budget_h * 0.5;
                         let start_y = (content_center_y - total_txt_h * 0.5).max(content_top);
                         let val_y = start_y + (total_txt_h - val_h);
-                        // Shared optical baseline alignment for large numeral + small unit.
-                        let unit_y = val_y + (num_g.size().y - unit_g.size().y) * 0.84;
-                        let unit_x = text_rect.left() + num_g.size().x + 4.0;
-                        clipped.galley(pos2(text_rect.left(), start_y), lbl_g, card_muted);
-                        clipped.galley(pos2(text_rect.left(), val_y), num_g, palette.primary);
-                        clipped.galley(pos2(unit_x, unit_y), unit_g, palette.on_surface_variant);
+                        clipped.galley(pos2(text_rect.left(), start_y), lbl_g, tile_muted);
+                        let mut cur_x = text_rect.left();
+                        for (pi, (ng, ug)) in pair_galleys.into_iter().enumerate() {
+                            if pi > 0 {
+                                cur_x += 6.0;
+                            }
+                            let nw = ng.size().x;
+                            let nh = ng.size().y;
+                            let uw = ug.size().x;
+                            let uh = ug.size().y;
+                            let unit_y = val_y + (nh - uh) * 0.84;
+                            clipped.galley(pos2(cur_x, val_y), std::sync::Arc::new(ng), *tile_fg);
+                            cur_x += nw + 2.0;
+                            clipped.galley(pos2(cur_x, unit_y), std::sync::Arc::new(ug), tile_muted);
+                            cur_x += uw;
+                        }
 
                         if show_indicator {
-                            let ind_y = (text_rect.bottom() - 2.5).max(start_y + total_txt_h + 2.0);
-                            if ind_y + 1.5 <= tile_rect.bottom() - 1.5 {
+                            let track_y = (text_rect.bottom() - 2.5).max(start_y + total_txt_h + 3.0);
+                            if track_y + 1.5 <= tile_rect.bottom() - 1.5 {
                                 let track_rect = Rect::from_min_size(
-                                    pos2(text_rect.left(), ind_y - 1.5),
+                                    pos2(text_rect.left(), track_y - 1.5),
                                     vec2(text_rect.width(), 3.0),
                                 );
                                 clipped.rect_filled(
                                     track_rect,
                                     CornerRadius::same(2),
-                                    palette.surface_container_highest,
+                                    unorm_tint(*tile_fg, 0.16),
                                 );
                                 let active_w = (track_rect.width() * *frac).max(4.0);
                                 if idx < 2 && active_w >= 16.0 {
-                                    let steps = ((active_w / 2.0).ceil() as usize).clamp(8, 64);
+                                    let steps = ((active_w / 3.0).ceil() as usize).clamp(8, 48);
                                     let mut pts = Vec::with_capacity(steps + 1);
                                     for s in 0..=steps {
                                         let sx = track_rect.left()
                                             + (s as f32 / steps as f32) * active_w;
-                                        let sy = ind_y
+                                        let sy = track_y
                                             + ((sx - track_rect.left()) * 0.45).sin() * 1.25;
                                         pts.push(pos2(sx, sy));
                                     }
@@ -4725,20 +4762,6 @@ fn render_stats_widget(
             }
         },
     );
-}
-
-#[inline]
-fn clock_time_greeting(hour: u8, lang: AppLanguage) -> &'static str {
-    match (hour, lang) {
-        (0..=4 | 22..=23, AppLanguage::Vi) => "Chúc ngủ ngon",
-        (5..=11, AppLanguage::Vi) => "Chào buổi sáng",
-        (12..=17, AppLanguage::Vi) => "Chào buổi chiều",
-        (_, AppLanguage::Vi) => "Chào buổi tối",
-        (0..=4 | 22..=23, AppLanguage::En) => "Good night",
-        (5..=11, AppLanguage::En) => "Good morning",
-        (12..=17, AppLanguage::En) => "Good afternoon",
-        (_, AppLanguage::En) => "Good evening",
-    }
 }
 
 /// Computes unclipped `(center, radius)` for the Clock time-of-day emblem, keeping `1.54×`
@@ -4805,7 +4828,13 @@ fn render_clock_widget(
     let edit_inset = if edit_mode { 26.0 } else { 0.0 };
     let hh_str = format!("{:02}", now.hour);
     let mm_str = format!("{:02}", now.minute);
-    let greeting_str = clock_time_greeting(now.hour, input.lang);
+    let greeting_key = match now.hour {
+        0..=4 | 22..=23 => M3eTextKey::GoodNight,
+        5..=11 => M3eTextKey::GoodMorning,
+        12..=17 => M3eTextKey::GoodAfternoon,
+        _ => M3eTextKey::GoodEvening,
+    };
+    let greeting_str = m3e_text(input.lang, greeting_key);
     let date_str = match input.lang {
         AppLanguage::Vi => {
             const WD: [&str; 7] = [
@@ -4830,6 +4859,47 @@ fn render_clock_widget(
             format!("{wd}, {mon} {}, {:04}", now.day, now.year)
         }
     };
+
+    // Bold 50–70% organic shape poster framing behind the Hero Poster Clock.
+    if config.block_decor_level != M3eBlockDecorLevel::Off {
+        let poster_alpha = block_decor_alpha(config.block_decor_level, 0.14);
+        let poster_rect = Rect::from_center_size(
+            pos2(
+                card_rect.right() - card_rect.width() * 0.24,
+                card_rect.center().y + card_rect.height() * 0.12,
+            ),
+            vec2(card_rect.width() * 0.66, card_rect.height() * 0.72),
+        );
+        paint_rounded_clipped_shape_rotated(
+            ui.painter(),
+            poster_rect,
+            if (6..=17).contains(&now.hour) {
+                M3eShapeKind::Cookie12
+            } else {
+                M3eShapeKind::SoftBurst
+            },
+            0.18,
+            card_rect,
+            card_r,
+            unorm_tint(accent_second, poster_alpha),
+        );
+        let arch_rect = Rect::from_center_size(
+            pos2(
+                card_rect.left() + card_rect.width() * 0.28,
+                card_rect.bottom() - card_rect.height() * 0.14,
+            ),
+            vec2(card_rect.width() * 0.58, card_rect.height() * 0.54),
+        );
+        paint_rounded_clipped_shape_rotated(
+            ui.painter(),
+            arch_rect,
+            M3eShapeKind::Arch,
+            -0.22,
+            card_rect,
+            card_r,
+            unorm_tint(card_fg, poster_alpha * 0.45),
+        );
+    }
 
     let wide_horiz = (placement.w >= 4 && placement.h == 2)
         || (inner.width() / inner.height().max(1.0) >= 2.1 && inner.width() >= 250.0);
@@ -4860,6 +4930,40 @@ fn render_clock_widget(
         );
     };
 
+    let clock_ctx = ui.ctx().clone();
+    let layout_poster_time = |painter: &egui::Painter, sz: f32| {
+        let num_font = font_display_round(&clock_ctx, sz);
+        let mut job = LayoutJob::default();
+        job.append(
+            &hh_str,
+            0.0,
+            TextFormat {
+                font_id: num_font.clone(),
+                color: card_fg,
+                ..Default::default()
+            },
+        );
+        job.append(
+            ":",
+            0.0,
+            TextFormat {
+                font_id: font_display_round(&clock_ctx, sz * 0.88),
+                color: card_muted,
+                ..Default::default()
+            },
+        );
+        job.append(
+            &mm_str,
+            0.0,
+            TextFormat {
+                font_id: num_font,
+                color: accent_second,
+                ..Default::default()
+            },
+        );
+        painter.layout_job(job)
+    };
+
     ui.scope_builder(
         UiBuilder::new().id_salt("m3e_v8_clock_inner").max_rect(inner),
         |ui| {
@@ -4870,7 +4974,9 @@ fn render_clock_widget(
                     compute_clock_emblem_geometry(card_rect, true, edit_inset);
                 paint_emblem_with_echoes(&card_painter, badge_center, badge_r);
                 let time_left = (badge_center.x + badge_r * 1.54 + 12.0).max(inner.left());
-                let left_w = (inner.width() * 0.52 - (time_left - inner.left())).clamp(88.0, 260.0);
+                let right_min_w = (inner.width() * 0.24).clamp(76.0, 140.0);
+                let left_w = (inner.width() - (time_left - inner.left()) - right_min_w - 12.0)
+                    .clamp(88.0, inner.width() * 0.82);
                 let left_rect = Rect::from_min_size(
                     pos2(time_left, inner.top()),
                     vec2(left_w, inner.height()),
@@ -4879,42 +4985,19 @@ fn render_clock_widget(
                     pos2(left_rect.right() + 12.0, inner.top()),
                     pos2((inner.right() - edit_inset).max(left_rect.right() + 24.0), inner.bottom()),
                 );
-                let (time_size, num_font) = if config.expressive_decor_type {
-                    let sz = (inner.height() * 0.60).min(left_w * 0.36).clamp(28.0, 52.0);
-                    (sz, font_display_round(ui.ctx(), sz))
-                } else {
-                    let sz = (inner.height() * 0.48).min(left_w * 0.32).clamp(22.0, 40.0);
-                    (sz, font_display_round(ui.ctx(), sz))
-                };
-                let mut job = LayoutJob::default();
-                job.append(
-                    &hh_str,
-                    0.0,
-                    TextFormat {
-                        font_id: num_font.clone(),
-                        color: card_fg,
-                        ..Default::default()
-                    },
-                );
-                job.append(
-                    ":",
-                    0.0,
-                    TextFormat {
-                        font_id: font_display_round(ui.ctx(), time_size * 0.88),
-                        color: card_muted,
-                        ..Default::default()
-                    },
-                );
-                job.append(
-                    &mm_str,
-                    0.0,
-                    TextFormat {
-                        font_id: num_font,
-                        color: accent_second,
-                        ..Default::default()
-                    },
-                );
-                let g = ui.painter().layout_job(job);
+                // Scale Hero Poster Clock numerals dynamically to fill 70–85% of available width.
+                let mut time_size = (inner.height() * 0.82).clamp(28.0, 88.0);
+                let mut g = layout_poster_time(ui.painter(), time_size);
+                for _ in 0..8 {
+                    if g.size().x <= left_w * 0.94 && g.size().y <= inner.height() * 0.96 {
+                        break;
+                    }
+                    if time_size <= 22.0 {
+                        break;
+                    }
+                    time_size = (time_size * 0.88).max(20.0);
+                    g = layout_poster_time(ui.painter(), time_size);
+                }
                 let clipped_left =
                     ui.painter().with_clip_rect(left_rect.intersect(ui.clip_rect()));
                 clipped_left.galley(
@@ -4926,7 +5009,7 @@ fn render_clock_widget(
                 let greet_col = unorm_tint(card_fg, 0.92);
                 let mut greet_job = LayoutJob::simple(
                     greeting_str.to_string(),
-                    font_semibold(ui.ctx(), 15.5),
+                    font_semibold(ui.ctx(), 15.0),
                     greet_col,
                     right_rect.width().max(40.0),
                 );
@@ -4939,7 +5022,7 @@ fn render_clock_widget(
                 let greet_g = ui.painter().layout_job(greet_job);
                 let date_g = ui.painter().layout_no_wrap(
                     date_str,
-                    font_regular(ui.ctx(), 12.5),
+                    font_regular(ui.ctx(), 12.0),
                     card_muted,
                 );
                 let stack_h = greet_g.size().y + 4.0 + date_g.size().y;
@@ -4996,78 +5079,55 @@ fn render_clock_widget(
                 let mid_top = inner.top() + greet_h + 6.0;
                 let mid_bot = (inner.bottom() - date_h - 6.0).max(mid_top + 24.0);
                 let mid_h = (mid_bot - mid_top).max(24.0);
-                let max_num_w = (inner.width() - if show_emblem { badge_r * 2.2 } else { 0.0 })
-                    .max(64.0);
+                let target_poster_w = inner.width() * 0.80;
 
                 if stacked {
-                    if config.expressive_decor_type {
-                        let ts = (mid_h * 0.52)
-                            .min(max_num_w * 0.64)
-                            .clamp(38.0, 56.0)
-                            .min((mid_h * 0.56).max(24.0));
-                        let f = font_display_round(ui.ctx(), ts);
-                        let hg = clipped.layout_no_wrap(hh_str, f.clone(), card_fg);
-                        let mg = clipped.layout_no_wrap(mm_str, f, accent_second);
-                        let line_step = (hg.size().y * 0.84).max(20.0);
-                        let total_h = line_step + mg.size().y;
-                        let start_y = mid_top + ((mid_h - total_h) * 0.5).max(0.0);
-                        clipped.galley(pos2(inner.left(), start_y), hg, card_fg);
-                        clipped.galley(
-                            pos2(inner.left(), start_y + line_step),
-                            mg,
-                            accent_second,
-                        );
+                    let mut ts = if config.expressive_decor_type {
+                        (mid_h * 0.62).clamp(40.0, 96.0)
                     } else {
-                        let ts = (mid_h * 0.40).clamp(18.0, 36.0);
-                        let f = font_display_round(ui.ctx(), ts);
-                        let hg = clipped.layout_no_wrap(hh_str, f.clone(), card_fg);
-                        let mg = clipped.layout_no_wrap(mm_str, f, accent_second);
-                        let gap = 4.0;
-                        let total_h = hg.size().y + gap + mg.size().y;
-                        let start_y = mid_top + ((mid_h - total_h) * 0.5).max(0.0);
-                        clipped.galley(pos2(inner.left(), start_y), hg, card_fg);
-                        clipped.galley(
-                            pos2(inner.left(), start_y + total_h - mg.size().y),
-                            mg,
-                            accent_second,
-                        );
-                    }
-                } else {
-                    let time_size = if config.expressive_decor_type {
-                        (mid_h * 0.76).min(inner.width() * 0.28).clamp(24.0, 44.0)
-                    } else {
-                        (mid_h * 0.66).min(inner.width() * 0.26).clamp(20.0, 38.0)
+                        (mid_h * 0.46).clamp(22.0, 56.0)
                     };
-                    let num_font = font_display_round(ui.ctx(), time_size);
-                    let mut job = LayoutJob::default();
-                    job.append(
-                        &hh_str,
-                        0.0,
-                        TextFormat {
-                            font_id: num_font.clone(),
-                            color: card_fg,
-                            ..Default::default()
-                        },
+                    let (mut hg, mut mg) = (
+                        clipped.layout_no_wrap(hh_str.clone(), font_display_round(ui.ctx(), ts), card_fg),
+                        clipped.layout_no_wrap(mm_str.clone(), font_display_round(ui.ctx(), ts), accent_second),
                     );
-                    job.append(
-                        ":",
-                        0.0,
-                        TextFormat {
-                            font_id: font_display_round(ui.ctx(), time_size * 0.88),
-                            color: card_muted,
-                            ..Default::default()
-                        },
+                    for _ in 0..8 {
+                        let line_step = hg.size().y * 0.82;
+                        if hg.size().x.max(mg.size().x) <= target_poster_w
+                            && line_step + mg.size().y <= mid_h
+                        {
+                            break;
+                        }
+                        if ts <= 20.0 {
+                            break;
+                        }
+                        ts = (ts * 0.88).max(18.0);
+                        let f = font_display_round(ui.ctx(), ts);
+                        hg = clipped.layout_no_wrap(hh_str.clone(), f.clone(), card_fg);
+                        mg = clipped.layout_no_wrap(mm_str.clone(), f, accent_second);
+                    }
+                    let line_step = (hg.size().y * 0.82).max(20.0);
+                    let total_h = line_step + mg.size().y;
+                    let start_y = mid_top + ((mid_h - total_h) * 0.5).max(0.0);
+                    clipped.galley(pos2(inner.left(), start_y), hg, card_fg);
+                    clipped.galley(
+                        pos2(inner.left(), start_y + line_step),
+                        mg,
+                        accent_second,
                     );
-                    job.append(
-                        &mm_str,
-                        0.0,
-                        TextFormat {
-                            font_id: num_font,
-                            color: accent_second,
-                            ..Default::default()
-                        },
-                    );
-                    let time_g = clipped.layout_job(job);
+                } else {
+                    let mut time_size = (mid_h * 0.88).clamp(24.0, 82.0);
+                    let mut time_g = layout_poster_time(&clipped, time_size);
+                    for _ in 0..8 {
+                        if time_g.size().x <= target_poster_w && time_g.size().y <= mid_h {
+                            break;
+                        }
+                        if time_size <= 18.0 {
+                            break;
+                        }
+                        time_size = (time_size * 0.88).max(18.0);
+                        time_g = layout_poster_time(&clipped, time_size);
+                    }
                     let ty = mid_top + ((mid_h - time_g.size().y) * 0.5).max(0.0);
                     clipped.galley(pos2(inner.left(), ty), time_g, card_fg);
                 }
@@ -5657,11 +5717,11 @@ mod tests {
     }
 
     #[test]
-    fn remove_add_from_catalog_and_reset_layout_are_deterministic() {
+    fn add_from_catalog_and_reset_layout_are_deterministic() {
         let mut cfg = M3eConfig::default();
         ensure_valid_widgets(&mut cfg);
         assert_eq!(cfg.bento_widgets.len(), 4);
-        assert!(remove_widget(&mut cfg.bento_widgets, WIDGET_UP_NEXT));
+        cfg.bento_widgets.retain(|w| w.id != WIDGET_UP_NEXT);
         assert!(add_widget_from_catalog(&mut cfg.bento_widgets, WIDGET_UP_NEXT));
         reset_layout_to_preset(&mut cfg, "editorial_split");
         assert_eq!(cfg.bento_preset, "editorial_split");
@@ -5756,7 +5816,6 @@ mod tests {
 
     #[test]
     fn playing_bento_canvas_keeps_art_upright_morphs_on_track_change_and_settles_on_pause() {
-        assert_eq!(HERO_ART_ROTATION_DEG, 0.0);
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
         let palette = generate_palette(
@@ -6924,9 +6983,10 @@ mod tests {
         let rec_hints = find_text_rects(&out.shapes, "Hover to Morph");
         assert!(rec_hints.is_empty(), "Hover to Morph pill must be removed");
 
-        // 2) Up Next: row width matches optical safe padded inner width (0px scrollbar gutter subtraction).
-        let expected_inner_w =
-            up_next_rect.width() - 2.0 * crate::ui::m3e::controls::optical_safe_pad_x(28.0);
+        // 2) Up Next: row width reserves exact 14px right scrollbar gutter inside padded width.
+        let expected_inner_w = up_next_rect.width()
+            - 2.0 * crate::ui::m3e::controls::optical_safe_pad_x(28.0)
+            - BENTO_SCROLLBAR_GUTTER_PX;
         let mut up_next_row_widths = Vec::new();
         fn collect_up_next_rows(shape: &egui::Shape, up_next_rect: Rect, out: &mut Vec<f32>) {
             match shape {
@@ -6956,31 +7016,37 @@ mod tests {
         }
 
         // 3) Listening Stats at min_h = 2: zero vertical clipping of tile labels or values.
+        let tile_fills = [
+            palette.primary_container,
+            palette.secondary_container,
+            palette.tertiary_container,
+            palette.surface_container_high,
+        ];
         let mut stat_tiles = Vec::new();
-        fn collect_stat_tiles(shape: &egui::Shape, stats_rect: Rect, fill: Color32, out: &mut Vec<Rect>) {
+        fn collect_stat_tiles(
+            shape: &egui::Shape,
+            stats_rect: Rect,
+            fills: &[Color32],
+            out: &mut Vec<Rect>,
+        ) {
             match shape {
                 egui::Shape::Rect(rs)
                     if stats_rect.contains(rs.rect.center())
-                        && rs.fill == fill
+                        && fills.contains(&rs.fill)
                         && rs.rect.width() > 30.0 =>
                 {
                     out.push(rs.rect);
                 }
                 egui::Shape::Vec(v) => {
                     for s in v {
-                        collect_stat_tiles(s, stats_rect, fill, out);
+                        collect_stat_tiles(s, stats_rect, fills, out);
                     }
                 }
                 _ => {}
             }
         }
         for cs in &out.shapes {
-            collect_stat_tiles(
-                &cs.shape,
-                stats_rect,
-                palette.surface_container_high,
-                &mut stat_tiles,
-            );
+            collect_stat_tiles(&cs.shape, stats_rect, &tile_fills, &mut stat_tiles);
         }
         assert_eq!(stat_tiles.len(), 4, "expected 4 stat tiles");
         for needle in ["Today", "4", "d", "42"] {
@@ -7461,11 +7527,104 @@ mod tests {
                 },
             );
         }
-        assert!(
-            !toggle_drawer_emitted,
-            "Queue button must NOT open duplicate drawer when WIDGET_UP_NEXT is visible"
-        );
+        assert!(!toggle_drawer_emitted, "Queue button must NOT open duplicate drawer when WIDGET_UP_NEXT is visible");
         assert_eq!(bento.queue_tab(), QueueTab::UpNext);
         assert!(bento.up_next_flash_value() > 0.2);
+    }
+
+    #[test]
+    fn bento_up_next_scroll_reserves_14px_right_gutter() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let mut audio = sample_audio(false, false);
+        audio.queue = (0..18)
+            .map(|i| Track {
+                id: 500 + i,
+                title: format!("Long Queue Track {i}"),
+                artist: "Artist".into(),
+                duration_ms: 3_737_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: String::new(),
+                transcodings: Vec::new(),
+            })
+            .collect();
+        let dsp = AudioDspConfig::default();
+        let liked_ids = HashSet::new();
+        let home_feed = HomeFeedState::default();
+        let downloads = DownloadsUiState::default();
+        let stats = ListeningStatsSnapshot::default();
+        let cfg = M3eConfig::default();
+        let mut bento = BentoState::default();
+        let mut seek_wheel = SeekWheel::default();
+        let mut volume_wheel = VolumeWheel::default();
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+
+        let card_rect = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 280.0));
+        let mut dur_right_max = 0.0_f32;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(card_rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let mut input = BentoRenderInput {
+                            audio: &audio,
+                            dsp: &dsp,
+                            liked_ids: &liked_ids,
+                            liked_tracks: &[],
+                            history: &[],
+                            home_feed: &home_feed,
+                            downloads: &downloads,
+                            artwork: &mut artwork,
+                            seek_wheel: &mut seek_wheel,
+                            volume_wheel: &mut volume_wheel,
+                            wheel_target_ms: None,
+                            queue_drawer_open: false,
+                            palette: &palette,
+                            lang: AppLanguage::En,
+                            is_dark: true,
+                            arrive_active: false,
+                            listening_stats: &stats,
+                            window_visible_unminimized: true,
+                        };
+                        let mut out_b = BentoRenderOutput::default();
+                        render_queue_card(
+                            ui,
+                            card_rect,
+                            &cfg,
+                            &mut bento,
+                            &mut input,
+                            CornerRadius::same(28),
+                            BentoSurfaceRole::SurfaceContainerLow,
+                            &mut out_b,
+                        );
+                    });
+            },
+        );
+        for cs in &out.shapes {
+            if let egui::Shape::Text(ts) = &cs.shape {
+                if ts.galley.text() == "1:02:17" {
+                    dur_right_max = dur_right_max.max(ts.pos.x + ts.galley.size().x);
+                }
+            }
+        }
+        assert!(dur_right_max > 0.0, "expected rendered 1:02:17 duration label");
+        let safe_pad_x = crate::ui::m3e::controls::optical_safe_pad_x(28.0);
+        let inner_right = card_rect.right() - safe_pad_x;
+        assert!(
+            inner_right - dur_right_max >= BENTO_SCROLLBAR_GUTTER_PX + 10.0,
+            "duration right {dur_right_max} violated 14px gutter against inner_right {inner_right}"
+        );
     }
 }

@@ -4,16 +4,14 @@
 //! MUST obtain its `LayerId`, `Area`, or `Painter` from `M3eLayer` and call
 //! `enforce_m3e_layer_stack(ctx)` once per frame.
 
-use egui::{Context, Id, LayerId, Order, Painter};
+use egui::{Context, Id, LayerId, Order, Painter, Rect};
 
 /// Single source-of-truth layer stack in strictly ascending z-order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum M3eLayer {
     Backdrop,
-    ContentPanels,
-    FloatingPlaybar,
     FocusSheet,
-    FocusPlaybar,
+    Playbar,
     DrawerScrim,
     SideDrawer,
     WindowChrome,
@@ -23,12 +21,11 @@ pub enum M3eLayer {
 
 impl M3eLayer {
     /// All M3E layers in strictly ascending paint order (bottommost -> topmost).
-    pub const ALL: [Self; 10] = [
+    #[cfg(test)]
+    pub const ALL: [Self; 8] = [
         Self::Backdrop,
-        Self::ContentPanels,
-        Self::FloatingPlaybar,
         Self::FocusSheet,
-        Self::FocusPlaybar,
+        Self::Playbar,
         Self::DrawerScrim,
         Self::SideDrawer,
         Self::WindowChrome,
@@ -39,8 +36,8 @@ impl M3eLayer {
     #[inline]
     pub const fn order(self) -> Order {
         match self {
-            Self::Backdrop | Self::ContentPanels => Order::Background,
-            Self::FloatingPlaybar | Self::FocusSheet | Self::FocusPlaybar => Order::Middle,
+            Self::Backdrop => Order::Background,
+            Self::FocusSheet | Self::Playbar => Order::Middle,
             Self::DrawerScrim | Self::SideDrawer | Self::WindowChrome => Order::Foreground,
             Self::PopoverAndMenu | Self::TooltipBubble => Order::Tooltip,
         }
@@ -50,10 +47,8 @@ impl M3eLayer {
     pub fn id(self) -> Id {
         let key = match self {
             Self::Backdrop => "m3e_layer_backdrop",
-            Self::ContentPanels => "m3e_layer_content_panels",
-            Self::FloatingPlaybar => "m3e_layer_floating_playbar",
             Self::FocusSheet => "m3e_layer_focus_sheet",
-            Self::FocusPlaybar => "m3e_layer_focus_playbar",
+            Self::Playbar => "m3e_layer_playbar",
             Self::DrawerScrim => "m3e_layer_drawer_scrim",
             Self::SideDrawer => "m3e_layer_side_drawer",
             Self::WindowChrome => "m3e_layer_window_chrome",
@@ -76,6 +71,31 @@ impl M3eLayer {
         egui::Area::new(self.id()).order(self.order())
     }
 
+    /// Fixed-bounds `Area` that guarantees Frame 1 visibility without triggering an invisible
+    /// `egui::Area` auto-sizing pass (`Area::show` hides content whenever `AreaState` is absent).
+    pub fn fixed_area(self, ctx: &Context, rect: Rect) -> egui::Area {
+        let id = self.id();
+        let pos = rect.min;
+        let size = rect.size();
+        if ctx.memory(|m| m.area_rect(id).is_none()) {
+            self.area()
+                .movable(false)
+                .fade_in(false)
+                .constrain(false)
+                .fixed_pos(pos)
+                .default_size(size)
+                .show(ctx, |ui| {
+                    ui.set_min_size(size);
+                });
+        }
+        self.area()
+            .movable(false)
+            .fade_in(false)
+            .constrain(false)
+            .fixed_pos(pos)
+            .default_size(size)
+    }
+
     #[inline]
     pub fn area_with(self, id: Id) -> egui::Area {
         egui::Area::new(id).order(self.order())
@@ -92,8 +112,8 @@ impl M3eLayer {
 ///
 /// Only promotes layers that actually painted shapes in the current frame so closed drawers or
 /// sheets never stay artificially marked visible:
-/// - `Order::Background`: `Backdrop` < `ContentPanels` < active egui panels
-/// - `Order::Middle`: `FloatingPlaybar` < `FocusSheet` < `FocusPlaybar`
+/// - `Order::Background`: `Backdrop` < active egui panels
+/// - `Order::Middle`: `FocusSheet` < `Playbar`
 /// - `Order::Foreground`: `DrawerScrim` < `SideDrawer` < `WindowChrome`
 /// - `Order::Tooltip`: `PopoverAndMenu` (and dynamic `area_with` menus) < `TooltipBubble`
 pub fn enforce_m3e_layer_stack(ctx: &Context) {
@@ -101,47 +121,29 @@ pub fn enforce_m3e_layer_stack(ctx: &Context) {
     let visible = ctx.memory(|m| m.areas().visible_layer_ids());
 
     let bg_backdrop = M3eLayer::Backdrop.layer_id();
-    let bg_panels = M3eLayer::ContentPanels.layer_id();
     let extra_bg_panels: Vec<LayerId> = visible
         .iter()
         .copied()
-        .filter(|id| {
-            id.order == Order::Background
-                && *id != bg_backdrop
-                && *id != bg_panels
-                && has_paint(*id)
-        })
+        .filter(|id| id.order == Order::Background && *id != bg_backdrop && has_paint(*id))
         .collect();
 
-    // Background: keep Backdrop at bottom; promote ContentPanels + active egui panels above it.
-    let panels_painted = has_paint(bg_panels);
-    if panels_painted {
-        ctx.move_to_top(bg_panels);
-    }
+    // Background: keep Backdrop at bottom; promote active egui panels above it.
     for panel in extra_bg_panels {
         ctx.move_to_top(panel);
-        if panels_painted {
-            ctx.set_sublayer(bg_panels, panel);
-        }
     }
 
-    // Middle: FloatingPlaybar (bottom) < FocusSheet < FocusPlaybar.
-    let floating_playbar = M3eLayer::FloatingPlaybar.layer_id();
+    // Middle: FocusSheet (bottom) < Playbar (top).
     let focus_sheet = M3eLayer::FocusSheet.layer_id();
-    let focus_playbar = M3eLayer::FocusPlaybar.layer_id();
-    let has_floating_playbar = has_paint(floating_playbar);
+    let playbar = M3eLayer::Playbar.layer_id();
     let has_focus_sheet = has_paint(focus_sheet);
-    let has_focus_playbar = has_paint(focus_playbar);
-    if has_floating_playbar && !visible.contains(&floating_playbar) {
-        ctx.move_to_top(floating_playbar);
-    }
+    let has_playbar = has_paint(playbar);
     if has_focus_sheet {
         ctx.move_to_top(focus_sheet);
     }
-    if has_focus_playbar {
-        ctx.move_to_top(focus_playbar);
+    if has_playbar {
+        ctx.move_to_top(playbar);
         if has_focus_sheet {
-            ctx.set_sublayer(focus_sheet, focus_playbar);
+            ctx.set_sublayer(focus_sheet, playbar);
         }
     }
 

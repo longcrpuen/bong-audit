@@ -8,12 +8,11 @@ use std::collections::BTreeMap;
 use egui::Color32;
 
 pub use bong::config::{
-    DEFAULT_M3E_SEED, DEFAULT_M3E_SEED_HEX, M3eColorPreset, M3eColorScheme, M3eContrast,
-    M3eSeedSource, format_hex_rgb, parse_hex_rgb,
+    DEFAULT_M3E_SEED, M3eColorPreset, M3eColorScheme, M3eContrast, M3eSeedSource, parse_hex_rgb,
 };
 
 use crate::ui::artwork::{oklch_to_color, rgb_to_oklch};
-use crate::ui::color::{relative_luminance, unorm_ink, unorm_tint, wcag_contrast};
+use crate::ui::color::{relative_luminance, wcag_contrast};
 
 const MAX_SAMPLES: f64 = 4096.0;
 const KMEANS_MAX_CLUSTERS: usize = 16;
@@ -78,26 +77,6 @@ pub struct M3ePalette {
     pub bg_doodle_2: Color32,
 }
 
-impl M3ePalette {
-    /// Returns a UNORM-safe premultiplied scrim tint for wallpaper dimming or modals.
-    #[inline]
-    pub fn scrim_tint(&self, alpha: f32) -> Color32 {
-        unorm_tint(self.scrim, alpha)
-    }
-
-    /// Returns a UNORM-safe premultiplied state layer (hover/press/focus overlay) for `color`.
-    #[inline]
-    pub fn state_layer(color: Color32, alpha: f32) -> Color32 {
-        unorm_tint(color, alpha)
-    }
-
-    /// Returns a UNORM-safe premultiplied neutral ink overlay (`unorm_black` on Light, `unorm_white` on Dark).
-    #[inline]
-    pub fn neutral_state_layer(is_dark: bool, alpha: f32) -> Color32 {
-        unorm_ink(!is_dark, alpha)
-    }
-}
-
 /// Pure WCAG 2.1 contrast ratio (`1.0..=21.0`) between two opaque sRGB colors.
 #[inline]
 pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
@@ -158,14 +137,14 @@ impl ColorSpec2025 {
             };
             match role {
                 SurfaceRole2025::SurfaceContainerLowest => (4.0 - shift * 0.5, 0.80),
-                SurfaceRole2025::BgBase => (7.0 - shift * 0.5, 0.88),
+                SurfaceRole2025::BgBase => (6.0 - shift * 0.5, 0.88),
                 SurfaceRole2025::SurfaceDim => (8.0 - shift * 0.5, 0.92),
                 SurfaceRole2025::Surface => (10.0 - shift * 0.5, 1.00),
-                SurfaceRole2025::SurfaceContainerLow => (13.0 - shift * 0.75, 1.12),
-                SurfaceRole2025::SurfaceContainer => (16.0 - shift * 1.0, 1.25),
-                SurfaceRole2025::SurfaceContainerHigh => (21.0 - shift * 1.25, 1.42),
-                SurfaceRole2025::SurfaceContainerHighest => (26.0 - shift * 1.5, 1.56),
-                SurfaceRole2025::SurfaceBright => (32.0 - shift * 2.0, 1.65),
+                SurfaceRole2025::SurfaceContainerLow => (14.0 - shift * 0.75, 1.15),
+                SurfaceRole2025::SurfaceContainer => (18.0 - shift * 1.0, 1.30),
+                SurfaceRole2025::SurfaceContainerHigh => (23.0 - shift * 1.25, 1.48),
+                SurfaceRole2025::SurfaceContainerHighest => (29.0 - shift * 1.5, 1.60),
+                SurfaceRole2025::SurfaceBright => (34.0 - shift * 2.0, 1.65),
             }
         } else {
             let shift = match contrast {
@@ -175,14 +154,13 @@ impl ColorSpec2025 {
             };
             match role {
                 SurfaceRole2025::SurfaceContainerLowest => (100.0, 0.0),
-                SurfaceRole2025::SurfaceContainerLow => (98.0 + shift * 0.5, 0.25),
-                SurfaceRole2025::Surface | SurfaceRole2025::SurfaceContainer => {
-                    (96.0 + shift * 0.5, 0.45)
-                }
-                SurfaceRole2025::SurfaceContainerHigh => (94.0 + shift * 0.5, 0.75),
-                SurfaceRole2025::SurfaceContainerHighest => (92.0 + shift * 0.5, 0.95),
-                SurfaceRole2025::SurfaceDim => (90.0 + shift * 0.5, 1.10),
-                SurfaceRole2025::BgBase => (94.0 + shift * 0.5, 1.15),
+                SurfaceRole2025::SurfaceContainerLow => (97.0 + shift * 0.4, 0.35),
+                SurfaceRole2025::Surface => (94.5 + shift * 0.4, 0.55),
+                SurfaceRole2025::SurfaceContainer => (92.0 + shift * 0.4, 0.72),
+                SurfaceRole2025::SurfaceContainerHigh => (88.5 + shift * 0.4, 0.92),
+                SurfaceRole2025::SurfaceContainerHighest => (84.5 + shift * 0.4, 1.10),
+                SurfaceRole2025::SurfaceDim => (82.0 + shift * 0.4, 1.18),
+                SurfaceRole2025::BgBase => (91.0 + shift * 0.4, 1.15),
                 SurfaceRole2025::SurfaceBright => (100.0, 0.0),
             }
         }
@@ -503,9 +481,9 @@ fn scheme_spec(seed: [u8; 3], scheme: M3eColorScheme) -> SchemeSpec {
             secondary_c: 0.145,
             tertiary_h: rot(240.0),
             tertiary_c: 0.165,
-            neutral_h: 0.0,
-            neutral_c: 0.0,
-            neutral_var_c: 0.0,
+            neutral_h: seed_h,
+            neutral_c: 0.026,
+            neutral_var_c: 0.036,
             error_c: 0.165,
         },
         M3eColorScheme::FruitSalad => SchemeSpec {
@@ -649,7 +627,7 @@ pub fn generate_palette(
     };
 
     let (base_surf_c, surf_h) = match scheme {
-        M3eColorScheme::Monochrome | M3eColorScheme::Rainbow => (0.0_f32, 0.0_f32),
+        M3eColorScheme::Monochrome => (0.0_f32, 0.0_f32),
         M3eColorScheme::Neutral => (
             if is_dark {
                 spec.neutral_c.max(0.014)
@@ -682,10 +660,13 @@ pub fn generate_palette(
                 M3eColorScheme::Fidelity => {
                     if is_dark { 0.048 } else { 0.022 }
                 }
+                M3eColorScheme::Rainbow => {
+                    if is_dark { 0.048 } else { 0.036 }
+                }
                 M3eColorScheme::TonalSpot => {
                     if is_dark { 0.040 } else { 0.014 }
                 }
-                M3eColorScheme::Rainbow | M3eColorScheme::Neutral | M3eColorScheme::Monochrome => 0.0,
+                M3eColorScheme::Neutral | M3eColorScheme::Monochrome => 0.0,
             };
             let c = if is_olive {
                 (raw_c * 0.78).max(0.036)
@@ -1404,23 +1385,6 @@ mod tests {
     }
 
     #[test]
-    fn unorm_overlay_helpers_produce_linear_premultiplied_alpha() {
-        let p = generate_palette(
-            DEFAULT_M3E_SEED,
-            M3eColorScheme::Expressive,
-            M3eContrast::Standard,
-            true,
-        );
-        assert_eq!(p.scrim_tint(0.55).to_array(), [0, 0, 0, 140]);
-        assert_eq!(
-            M3ePalette::state_layer(Color32::from_rgb(200, 100, 50), 0.5).to_array(),
-            [100, 50, 25, 128]
-        );
-        assert_eq!(M3ePalette::neutral_state_layer(true, 0.06).to_array(), [15, 15, 15, 15]);
-        assert_eq!(M3ePalette::neutral_state_layer(false, 0.06).to_array(), [0, 0, 0, 15]);
-    }
-
-    #[test]
     fn presets_produce_11_distinct_palettes_with_chromatic_surfaces_and_collage_tokens() {
         for scheme in M3eColorScheme::ALL {
             if scheme == M3eColorScheme::Monochrome {
@@ -1465,8 +1429,8 @@ mod tests {
                             assert!(sc < 0.01, "Monochrome preset surface should be zero chroma, got {sc:.4}");
                         } else if scheme == M3eColorScheme::Rainbow {
                             assert!(
-                                sc < 0.01,
-                                "Rainbow preset surface must be achromatic, got {sc:.4} for preset={preset:?}"
+                                sc > 0.015,
+                                "Rainbow preset surface must retain genuine hue tint (> 0.015), got {sc:.4} for preset={preset:?} dark={is_dark}"
                             );
                         } else if is_dark && scheme != M3eColorScheme::Neutral {
                             assert!(
@@ -1738,7 +1702,7 @@ mod tests {
 
         assert_eq!(
             [t_lowest, t_bg, t_dim, t_surf, t_low, t_mid, t_high, t_highest, t_bright],
-            [4.0, 7.0, 8.0, 10.0, 13.0, 16.0, 21.0, 26.0, 32.0]
+            [4.0, 6.0, 8.0, 10.0, 14.0, 18.0, 23.0, 29.0, 34.0]
         );
         assert!(t_highest - t_lowest >= 18.0);
         assert!(
@@ -1809,7 +1773,7 @@ mod tests {
                     rainbow.primary.g(),
                     rainbow.primary.b(),
                 );
-                assert!(r_sc < 0.01, "Rainbow surface must be achromatic, got {r_sc:.4}");
+                assert!(r_sc > 0.015, "Rainbow surface must retain primary-hue tint (> 0.015), got {r_sc:.4}");
                 assert!(r_pc >= 0.08, "Rainbow primary must stay vivid, got {r_pc:.4}");
 
                 let mono = generate_palette(

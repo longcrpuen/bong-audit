@@ -815,6 +815,7 @@ pub struct ViewsActions {
     pub open_artist_detail: Option<ArtistSummary>,
     pub open_artist_by_name: Option<(String, String)>,
     pub open_playlist_detail: Option<PlaylistSummary>,
+    pub play_playlist: Option<PlaylistSummary>,
     pub close_playlist_page: bool,
     pub close_search_detail: bool,
     pub close_artist_page: bool,

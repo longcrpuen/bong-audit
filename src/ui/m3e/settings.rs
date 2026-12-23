@@ -8,6 +8,7 @@
 //!   3. `Bo góc thẻ (Corner Radius)`: `18px` / `28px` / `36px` chips bound live to `card_radius_px`
 //! - Strictly D3D11 UNORM-safe (`unorm_*`), zero blur, zero-idle settle (`needs_repaint == false`).
 
+use std::f32::consts::{FRAC_PI_2, PI};
 use std::path::{Path, PathBuf};
 
 use bong::config::{
@@ -18,8 +19,8 @@ use bong::config::{
 };
 use egui::epaint::{Vertex, WHITE_UV};
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id, Layout, Margin, Mesh,
-    Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Mesh, Pos2, Rect,
+    RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 use crate::ui::classic::preset::{AppearanceConfig, ThemeMode};
@@ -28,8 +29,8 @@ use crate::ui::color::{unorm_black, unorm_tint};
 use crate::ui::fonts;
 use crate::ui::i18n::{
     M3eTextKey, m3e_backdrop_preset_label, m3e_color_preset_label, m3e_contrast_label,
-    m3e_font_pairing_label, m3e_motion_preset_label, m3e_scheme_label, m3e_seed_source_label,
-    m3e_text, m3e_ui_family_label, tr,
+    m3e_font_pairing_label, m3e_motion_preset_label, m3e_player_bar_style_label,
+    m3e_scheme_label, m3e_seed_source_label, m3e_text, m3e_ui_family_label, tr,
 };
 use crate::ui::m3e::bento;
 use crate::ui::m3e::color::{M3ePalette, generate_palette, palette_for_preset};
@@ -41,6 +42,7 @@ use crate::ui::m3e::controls::{
 use crate::ui::m3e::layers::{M3eLayer, enforce_m3e_layer_stack};
 use crate::ui::m3e::motion::{PANEL_SLIDE, Spring1D};
 use crate::ui::m3e::shapes::{M3eShapeKind, paint_rounded_clipped_shape_rotated};
+use super::shell::{font_body, font_medium, font_semibold};
 
 const CURATED_HEX_SWATCHES: [&str; 6] = [
     "#7B68EE", "#4A8CFF", "#26B88A", "#E85B83", "#DFA63B", "#B9D89C",
@@ -92,7 +94,6 @@ pub struct M3eSettingsDrawerState {
     backdrop_preset_group: DynamicButtonGroupState,
     bento_color_strategy_group: DynamicButtonGroupState,
     block_decor_group: DynamicButtonGroupState,
-    player_bar_style_group: DynamicButtonGroupState,
 }
 
 impl Default for M3eSettingsDrawerState {
@@ -126,7 +127,6 @@ impl Default for M3eSettingsDrawerState {
             backdrop_preset_group: DynamicButtonGroupState::default(),
             bento_color_strategy_group: DynamicButtonGroupState::default(),
             block_decor_group: DynamicButtonGroupState::default(),
-            player_bar_style_group: DynamicButtonGroupState::default(),
         }
     }
 }
@@ -372,59 +372,6 @@ pub fn compute_drawer_bounds(
     (scrim_rect, sheet_rect)
 }
 
-#[inline]
-fn mono_font(ctx: &egui::Context, size: f32) -> FontId {
-    font_mono_bold(ctx, size)
-}
-
-#[inline]
-fn has_m3e_fonts(ctx: &egui::Context) -> bool {
-    ctx.fonts(|f| {
-        f.families()
-            .iter()
-            .any(|fam| *fam == FontFamily::Name("m3e_semibold".into()))
-    })
-}
-
-#[inline]
-fn has_custom_fonts(ctx: &egui::Context) -> bool {
-    ctx.fonts(|f| {
-        f.families()
-            .iter()
-            .any(|fam| *fam == FontFamily::Name("semibold".into()))
-    })
-}
-
-fn font_semibold(ctx: &egui::Context, size: f32) -> FontId {
-    if has_m3e_fonts(ctx) {
-        fonts::m3e_semibold(size)
-    } else if has_custom_fonts(ctx) {
-        fonts::semibold(size)
-    } else {
-        FontId::new(size, FontFamily::Proportional)
-    }
-}
-
-fn font_medium(ctx: &egui::Context, size: f32) -> FontId {
-    if has_m3e_fonts(ctx) {
-        fonts::m3e_medium(size)
-    } else if has_custom_fonts(ctx) {
-        fonts::medium(size)
-    } else {
-        FontId::new(size, FontFamily::Proportional)
-    }
-}
-
-fn font_body(ctx: &egui::Context, size: f32) -> FontId {
-    if has_m3e_fonts(ctx) {
-        fonts::m3e_body(size)
-    } else if has_custom_fonts(ctx) {
-        fonts::regular(size)
-    } else {
-        FontId::new(size, FontFamily::Proportional)
-    }
-}
-
 /// Renders the spring-animated right slide-in `M3E Studio` Inspector on `Order::Foreground`.
 ///
 /// When `open == false` and the slide spring is settled at `0.0`, returns immediately with zero shapes.
@@ -570,6 +517,13 @@ pub fn render_m3e_settings_drawer(
                                     &input,
                                     &mut out,
                                 );
+                                render_group_color_scheme(
+                                    ui,
+                                    appearance,
+                                    drawer_state,
+                                    &input,
+                                    &mut out,
+                                );
                                 render_group_font_pairing(ui, appearance, &input, &mut out);
                                 render_group_bento_color_strategy(
                                     ui,
@@ -685,6 +639,20 @@ pub fn render_m3e_full_settings_view(
                                     &input,
                                     &mut out,
                                 );
+                                render_group_color_scheme(
+                                    ui,
+                                    appearance,
+                                    drawer_state,
+                                    &input,
+                                    &mut out,
+                                );
+                                render_group_seed_and_wallpaper(
+                                    ui,
+                                    appearance,
+                                    drawer_state,
+                                    &input,
+                                    &mut out,
+                                );
                                 render_group_backdrop_composition(
                                     ui,
                                     appearance,
@@ -699,14 +667,7 @@ pub fn render_m3e_full_settings_view(
                                     &input,
                                     &mut out,
                                 );
-                                render_group_corner_radius(ui, appearance, drawer_state, &input, &mut out);
-                                render_group_seed_and_wallpaper(
-                                    ui,
-                                    appearance,
-                                    drawer_state,
-                                    &input,
-                                    &mut out,
-                                );
+                                render_group_corner_radius(ui, appearance, &input, &mut out);
                             },
                         );
                         ui.allocate_ui_with_layout(
@@ -729,7 +690,7 @@ pub fn render_m3e_full_settings_view(
                                     &input,
                                     &mut out,
                                 );
-                                render_group_scheme_contrast_motion(
+                                render_group_contrast_and_motion(
                                     ui,
                                     appearance,
                                     drawer_state,
@@ -757,13 +718,14 @@ pub fn render_m3e_full_settings_view(
                 } else {
                     ui.spacing_mut().item_spacing.y = 12.0;
                     render_group_expressive_palette(ui, appearance, drawer_state, &input, &mut out);
+                    render_group_color_scheme(ui, appearance, drawer_state, &input, &mut out);
                     render_group_player_and_typography(ui, appearance, drawer_state, &input, &mut out);
                     render_group_bento_color_strategy(ui, appearance, drawer_state, &input, &mut out);
                     render_group_backdrop_composition(ui, appearance, drawer_state, &input, &mut out);
                     render_group_block_decor(ui, appearance, drawer_state, &input, &mut out);
-                    render_group_corner_radius(ui, appearance, drawer_state, &input, &mut out);
+                    render_group_corner_radius(ui, appearance, &input, &mut out);
                     render_group_seed_and_wallpaper(ui, appearance, drawer_state, &input, &mut out);
-                    render_group_scheme_contrast_motion(ui, appearance, drawer_state, &input, &mut out);
+                    render_group_contrast_and_motion(ui, appearance, drawer_state, &input, &mut out);
                     render_group_canvas_widgets(ui, appearance, drawer_state, &input, &mut out);
                     render_group_personalization(ui, appearance, &input, &mut out);
                     render_group_ui_family(ui, appearance, drawer_state, &input, &mut out);
@@ -992,7 +954,7 @@ fn render_group_expressive_palette(
         let tile_w = ((avail - gap * (cols - 1) as f32) / cols as f32)
             .floor()
             .max(64.0);
-        let tile_h = 54.0;
+        let tile_h = (tile_w * 0.62).clamp(48.0, 58.0);
         let total = M3eColorPreset::ALL.len();
         let rows = total.div_ceil(cols);
         let rounding = group_inner_corner_radius();
@@ -1012,60 +974,62 @@ fn render_group_expressive_palette(
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text(label);
 
-                        let [surf_col, prim_col, sec_col, tert_col] = preset_swatches[idx];
-                        ui.painter().rect_filled(rect, rounding, surf_col);
+                        if ui.is_rect_visible(rect) {
+                            let [surf_col, prim_col, sec_col, tert_col] = preset_swatches[idx];
+                            ui.painter().rect_filled(rect, rounding, surf_col);
 
-                        let comp = &PALETTE_TILE_COMPOSITIONS[idx % PALETTE_TILE_COMPOSITIONS.len()];
-                        let slot_cols = [prim_col, sec_col, tert_col];
-                        for (s_idx, slot) in comp.0.iter().enumerate() {
-                            let s_rect = Rect::from_center_size(
-                                pos2(rect.left() + tile_w * slot.nx, rect.top() + tile_h * slot.ny),
-                                Vec2::splat(tile_h * slot.scale),
-                            );
-                            paint_rounded_clipped_shape_rotated(
-                                ui.painter(),
-                                s_rect,
-                                slot.kind,
-                                slot.rot,
-                                rect,
-                                rounding,
-                                slot_cols[s_idx],
-                            );
-                        }
+                            let comp = &PALETTE_TILE_COMPOSITIONS[idx % PALETTE_TILE_COMPOSITIONS.len()];
+                            let slot_cols = [prim_col, sec_col, tert_col];
+                            for (s_idx, slot) in comp.0.iter().enumerate() {
+                                let s_rect = Rect::from_center_size(
+                                    pos2(rect.left() + tile_w * slot.nx, rect.top() + tile_h * slot.ny),
+                                    Vec2::splat(tile_h * slot.scale),
+                                );
+                                paint_rounded_clipped_shape_rotated(
+                                    ui.painter(),
+                                    s_rect,
+                                    slot.kind,
+                                    slot.rot,
+                                    rect,
+                                    rounding,
+                                    slot_cols[s_idx],
+                                );
+                            }
 
-                        let state_alpha = m3e_state_layer_alpha(&resp);
-                        if state_alpha > 0.0 {
-                            ui.painter().rect_filled(
-                                rect,
-                                rounding,
-                                unorm_tint(p.on_surface, state_alpha),
-                            );
-                        }
+                            let state_alpha = m3e_state_layer_alpha(&resp);
+                            if state_alpha > 0.0 {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    rounding,
+                                    unorm_tint(p.on_surface, state_alpha),
+                                );
+                            }
 
-                        if active {
-                            ui.painter().rect_stroke(
-                                rect,
-                                rounding,
-                                Stroke::new(2.0_f32, p.primary),
-                                StrokeKind::Inside,
-                            );
-                            let check_c = pos2(rect.right() - 13.0, rect.top() + 13.0);
-                            ui.painter().circle_filled(check_c, 8.5, p.primary);
-                            let ck_stroke = Stroke::new(1.8_f32, p.on_primary);
-                            ui.painter().line_segment(
-                                [
-                                    pos2(check_c.x - 3.6, check_c.y + 0.2),
-                                    pos2(check_c.x - 1.0, check_c.y + 2.8),
-                                ],
-                                ck_stroke,
-                            );
-                            ui.painter().line_segment(
-                                [
-                                    pos2(check_c.x - 1.0, check_c.y + 2.8),
-                                    pos2(check_c.x + 3.8, check_c.y - 2.6),
-                                ],
-                                ck_stroke,
-                            );
+                            if active {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    rounding,
+                                    Stroke::new(2.0_f32, p.primary),
+                                    StrokeKind::Inside,
+                                );
+                                let check_c = pos2(rect.right() - 13.0, rect.top() + 13.0);
+                                ui.painter().circle_filled(check_c, 8.5, p.primary);
+                                let ck_stroke = Stroke::new(1.8_f32, p.on_primary);
+                                ui.painter().line_segment(
+                                    [
+                                        pos2(check_c.x - 3.6, check_c.y + 0.2),
+                                        pos2(check_c.x - 1.0, check_c.y + 2.8),
+                                    ],
+                                    ck_stroke,
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        pos2(check_c.x - 1.0, check_c.y + 2.8),
+                                        pos2(check_c.x + 3.8, check_c.y - 2.6),
+                                    ],
+                                    ck_stroke,
+                                );
+                            }
                         }
 
                         if resp.clicked()
@@ -1133,38 +1097,36 @@ fn render_group_backdrop_composition(
             }
         }
 
-        if appearance.m3e.backdrop_preset != M3eBackdropPreset::Clean {
-            ui.label(
-                RichText::new(m3e_text(lang, M3eTextKey::DashedStrokeMode))
-                    .font(font_medium(ui.ctx(), 12.0))
-                    .color(p.on_surface_variant),
-            );
-            let dash_opts = [
-                (
-                    M3eBackdropDashMode::OuterHalo,
-                    tr(lang, "Vòng ngoài", "Outer Ring"),
-                ),
-                (
-                    M3eBackdropDashMode::ExactContour,
-                    tr(lang, "Viền sát", "Tight Outline"),
-                ),
-            ];
-            let (d_pick, d_rep) = m3e_connected_button_group(
-                ui,
-                "m3e_settings_dash_mode",
-                &dash_opts,
-                appearance.m3e.backdrop_dash_mode,
-                34.0,
-                p,
-                motion,
-                &mut drawer_state.dash_mode_group,
-            );
-            out.needs_repaint |= d_rep;
-            if let Some(chosen) = d_pick {
-                if appearance.m3e.backdrop_dash_mode != chosen {
-                    appearance.m3e.backdrop_dash_mode = chosen;
-                    out.config_changed = true;
-                }
+        ui.label(
+            RichText::new(m3e_text(lang, M3eTextKey::DashedStrokeMode))
+                .font(font_medium(ui.ctx(), 12.0))
+                .color(p.on_surface_variant),
+        );
+        let dash_opts = [
+            (
+                M3eBackdropDashMode::OuterHalo,
+                tr(lang, "Vòng ngoài", "Outer Ring"),
+            ),
+            (
+                M3eBackdropDashMode::ExactContour,
+                tr(lang, "Viền sát", "Tight Outline"),
+            ),
+        ];
+        let (d_pick, d_rep) = m3e_connected_button_group(
+            ui,
+            "m3e_settings_dash_mode",
+            &dash_opts,
+            appearance.m3e.backdrop_dash_mode,
+            34.0,
+            p,
+            motion,
+            &mut drawer_state.dash_mode_group,
+        );
+        out.needs_repaint |= d_rep;
+        if let Some(chosen) = d_pick {
+            if appearance.m3e.backdrop_dash_mode != chosen {
+                appearance.m3e.backdrop_dash_mode = chosen;
+                out.config_changed = true;
             }
         }
 
@@ -1456,7 +1418,6 @@ fn render_group_personalization(
 fn render_group_corner_radius(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
-    _drawer_state: &mut M3eSettingsDrawerState,
     input: &M3eSettingsInput<'_>,
     out: &mut M3eSettingsOutput,
 ) {
@@ -1619,7 +1580,7 @@ fn render_group_seed_and_wallpaper(
                     .show(ui, |ui| {
                         let edit = egui::TextEdit::singleline(&mut drawer_state.hex_input)
                             .id(Id::new("bong_m3e_custom_hex_input"))
-                            .font(mono_font(ui.ctx(), 12.0))
+                            .font(font_mono_bold(ui.ctx(), 12.0))
                             .frame(false)
                             .text_color(if parsed_input.is_some() {
                                 p.on_surface
@@ -1648,7 +1609,7 @@ fn render_group_seed_and_wallpaper(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("H {ok_h:.0}° · C {ok_c:.2} · L {ok_l:.2}"))
-                            .font(mono_font(ui.ctx(), 10.5))
+                            .font(font_mono_bold(ui.ctx(), 10.5))
                             .color(p.on_surface_variant),
                     );
                 });
@@ -1769,7 +1730,7 @@ fn render_group_seed_and_wallpaper(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("{:.0}%", scrim * 100.0))
-                            .font(mono_font(ui.ctx(), 11.5))
+                            .font(font_mono_bold(ui.ctx(), 11.5))
                             .color(p.on_surface),
                     );
                 });
@@ -1784,7 +1745,53 @@ fn render_group_seed_and_wallpaper(
     });
 }
 
-fn render_group_scheme_contrast_motion(
+/// Paints an anti-aliased 3-slice circular color wheel (`top: primary`, `bottom-left: secondary`,
+/// `bottom-right: tertiary`) with a `1.1px` transparent perimeter feather ring.
+fn paint_aa_color_wheel(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    top_col: Color32,
+    bl_col: Color32,
+    br_col: Color32,
+) {
+    let r = radius.max(4.0);
+    let r_out = r + 1.1;
+    let paint_wedge = |a0: f32, a1: f32, steps: usize, col: Color32| {
+        let mut mesh = Mesh::default();
+        mesh.vertices.reserve(1 + (steps + 1) * 2);
+        mesh.indices.reserve(steps * 9);
+        mesh.vertices.push(Vertex { pos: center, uv: WHITE_UV, color: col });
+        for i in 0..=steps {
+            let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
+            let (sa, ca) = a.sin_cos();
+            mesh.vertices.push(Vertex {
+                pos: pos2(center.x + r * ca, center.y + r * sa),
+                uv: WHITE_UV,
+                color: col,
+            });
+            mesh.vertices.push(Vertex {
+                pos: pos2(center.x + r_out * ca, center.y + r_out * sa),
+                uv: WHITE_UV,
+                color: Color32::TRANSPARENT,
+            });
+        }
+        for i in 0..(steps as u32) {
+            let in0 = 1 + i * 2;
+            let out0 = in0 + 1;
+            let in1 = in0 + 2;
+            let out1 = in1 + 1;
+            mesh.indices.extend_from_slice(&[0, in0, in1]);
+            mesh.indices.extend_from_slice(&[in0, out0, out1, in0, out1, in1]);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+    };
+    paint_wedge(-PI, 0.0, 24, top_col);
+    paint_wedge(0.0, FRAC_PI_2, 12, br_col);
+    paint_wedge(FRAC_PI_2, PI, 12, bl_col);
+}
+
+fn render_group_color_scheme(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
     drawer_state: &mut M3eSettingsDrawerState,
@@ -1793,7 +1800,6 @@ fn render_group_scheme_contrast_motion(
 ) {
     let p = input.palette;
     let lang = input.lang;
-    let motion = appearance.m3e.motion_preset;
     let swatches = *drawer_state.swatches_for(input.seed, appearance.m3e.contrast, input.is_dark);
 
     inspector_group(ui, p, |ui| {
@@ -1814,74 +1820,55 @@ fn render_group_scheme_contrast_motion(
                         let (rect, resp) =
                             ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
                         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                        let rounding = group_inner_corner_radius();
-                        let (bg, fg) = if active {
-                            (p.secondary_container, p.on_secondary_container)
-                        } else {
-                            (p.surface_container_high, p.on_surface)
-                        };
-                        ui.painter().rect_filled(rect, rounding, bg);
-                        if resp.hovered() {
-                            ui.painter()
-                                .rect_filled(rect, rounding, unorm_tint(fg, 0.08));
+                        if ui.is_rect_visible(rect) {
+                            let rounding = group_inner_corner_radius();
+                            let [surf_col, prim_col, sec_col, tert_col] = swatches[idx];
+                            let (bg, fg) = if active {
+                                (p.secondary_container, p.on_secondary_container)
+                            } else {
+                                (p.surface_container_high, p.on_surface)
+                            };
+                            ui.painter().rect_filled(rect, rounding, bg);
+                            let tray_rect = Rect::from_min_size(
+                                pos2(rect.left() + 6.0, rect.top() + 5.0),
+                                vec2((card_w - 12.0).max(24.0), 36.0),
+                            );
+                            let tray_r = CornerRadius::same(10);
+                            ui.painter().rect_filled(tray_rect, tray_r, surf_col);
+                            let wheel_r = (tray_rect.height() * 0.40).clamp(11.0, 15.0);
+                            paint_aa_color_wheel(
+                                ui.painter(),
+                                tray_rect.center(),
+                                wheel_r,
+                                prim_col,
+                                sec_col,
+                                tert_col,
+                            );
+                            let state_alpha = m3e_state_layer_alpha(&resp);
+                            if state_alpha > 0.0 {
+                                ui.painter()
+                                    .rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
+                            }
+                            if active {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    rounding,
+                                    Stroke::new(2.0_f32, p.primary),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            let galley = ui.painter().layout(
+                                m3e_scheme_label(lang, scheme).to_string(),
+                                font_medium(ui.ctx(), 10.0),
+                                fg,
+                                (card_w - 6.0).max(28.0),
+                            );
+                            ui.painter().galley(
+                                pos2(rect.center().x - galley.size().x * 0.5, tray_rect.bottom() + 4.0),
+                                galley,
+                                fg,
+                            );
                         }
-                        let [surf_col, prim_col, sec_col, tert_col] = swatches[idx];
-                        let tray_rect = Rect::from_min_size(
-                            pos2(rect.left() + 6.0, rect.top() + 6.0),
-                            vec2((card_w - 12.0).max(24.0), 34.0),
-                        );
-                        let tray_r = CornerRadius::same(10);
-                        ui.painter().rect_filled(tray_rect, tray_r, surf_col);
-                        let s0 = Rect::from_center_size(
-                            pos2(tray_rect.left() + tray_rect.width() * 0.25, tray_rect.center().y + 3.0),
-                            Vec2::splat(28.0),
-                        );
-                        let s1 = Rect::from_center_size(
-                            pos2(tray_rect.center().x + 2.0, tray_rect.center().y - 3.0),
-                            Vec2::splat(24.0),
-                        );
-                        let s2 = Rect::from_center_size(
-                            pos2(tray_rect.right() - tray_rect.width() * 0.22, tray_rect.center().y + 4.0),
-                            Vec2::splat(20.0),
-                        );
-                        paint_rounded_clipped_shape_rotated(
-                            ui.painter(),
-                            s0,
-                            M3eShapeKind::Cookie9,
-                            0.15,
-                            tray_rect,
-                            tray_r,
-                            prim_col,
-                        );
-                        paint_rounded_clipped_shape_rotated(
-                            ui.painter(),
-                            s1,
-                            M3eShapeKind::Clover4,
-                            -0.22,
-                            tray_rect,
-                            tray_r,
-                            sec_col,
-                        );
-                        paint_rounded_clipped_shape_rotated(
-                            ui.painter(),
-                            s2,
-                            M3eShapeKind::SoftBurst,
-                            0.30,
-                            tray_rect,
-                            tray_r,
-                            tert_col,
-                        );
-                        let galley = ui.painter().layout(
-                            m3e_scheme_label(lang, scheme).to_string(),
-                            font_medium(ui.ctx(), 10.0),
-                            fg,
-                            (card_w - 6.0).max(28.0),
-                        );
-                        ui.painter().galley(
-                            pos2(rect.center().x - galley.size().x * 0.5, tray_rect.bottom() + 5.0),
-                            galley,
-                            fg,
-                        );
                         if resp.clicked() && appearance.m3e.color_scheme != scheme {
                             appearance.m3e.color_scheme = scheme;
                             out.config_changed = true;
@@ -1890,7 +1877,21 @@ fn render_group_scheme_contrast_motion(
                 }
             });
         }
+    });
+}
 
+fn render_group_contrast_and_motion(
+    ui: &mut Ui,
+    appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
+    input: &M3eSettingsInput<'_>,
+    out: &mut M3eSettingsOutput,
+) {
+    let p = input.palette;
+    let lang = input.lang;
+    let motion = appearance.m3e.motion_preset;
+
+    inspector_group(ui, p, |ui| {
         group_title(ui, p, m3e_text(lang, M3eTextKey::Contrast));
         let c_opts = [
             (
@@ -2099,27 +2100,59 @@ fn render_group_player_and_typography(
     let motion = appearance.m3e.motion_preset;
     inspector_group(ui, p, |ui| {
         group_title(ui, p, tr(lang, "Thanh phát nhạc & Kiểu chữ", "Player Bar & Typography"));
-        let bar_opts = [
-            (M3ePlayerBarStyle::ExpressiveDock, tr(lang, "Dock bo góc", "Expressive Dock")),
-            (M3ePlayerBarStyle::FloatingPill, tr(lang, "Viên thuốc nổi", "Floating Pill")),
-            (M3ePlayerBarStyle::CleanDocked, tr(lang, "Phẳng gọn", "Clean Docked")),
-        ];
-        let (pick, rep) = m3e_connected_button_group(
-            ui,
-            "m3e_settings_player_bar_style",
-            &bar_opts,
-            appearance.m3e.player_bar_style,
-            34.0,
-            p,
-            motion,
-            &mut drawer_state.player_bar_style_group,
-        );
-        out.needs_repaint |= rep;
-        if let Some(chosen) = pick {
-            if appearance.m3e.player_bar_style != chosen {
-                appearance.m3e.player_bar_style = chosen;
-                out.config_changed = true;
-            }
+        let gap = 6.0_f32;
+        let btn_w = ((ui.available_width() - gap) * 0.5).floor().max(80.0);
+        let btn_h = 34.0_f32;
+        let pill_r = CornerRadius::same(17);
+        for row in 0..2 {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for col in 0..2 {
+                    let style = M3ePlayerBarStyle::ALL[row * 2 + col];
+                    let active = appearance.m3e.player_bar_style == style;
+                    let (rect, resp) =
+                        ui.allocate_exact_size(vec2(btn_w, btn_h), Sense::click());
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    let (bg, fg) = if active {
+                        (p.primary, p.on_primary)
+                    } else {
+                        (p.surface_container_high, p.on_surface)
+                    };
+                    if ui.is_rect_visible(rect) {
+                        ui.painter().rect_filled(rect, pill_r, bg);
+                        let st_alpha = m3e_state_layer_alpha(&resp);
+                        if st_alpha > 0.0 {
+                            ui.painter()
+                                .rect_filled(rect, pill_r, unorm_tint(fg, st_alpha));
+                        }
+                        let mut job = egui::text::LayoutJob::simple(
+                            m3e_player_bar_style_label(lang, style).to_string(),
+                            font_medium(ui.ctx(), 12.0),
+                            fg,
+                            (btn_w - 16.0).max(24.0),
+                        );
+                        job.wrap = egui::text::TextWrapping {
+                            max_width: (btn_w - 16.0).max(24.0),
+                            max_rows: 1,
+                            break_anywhere: false,
+                            overflow_character: Some('…'),
+                        };
+                        let galley = ui.painter().layout_job(job);
+                        ui.painter().galley(
+                            pos2(
+                                rect.center().x - galley.size().x * 0.5,
+                                rect.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            fg,
+                        );
+                    }
+                    if resp.clicked() && !active {
+                        appearance.m3e.player_bar_style = style;
+                        out.config_changed = true;
+                    }
+                }
+            });
         }
 
         if switch_row(
@@ -2578,10 +2611,18 @@ mod tests {
             }
             for preset in M3eColorPreset::ALL {
                 let label = m3e_color_preset_label(lang, preset);
-                assert!(
-                    !rendered.contains(label),
-                    "palette tiles must be visual-only without inner text {label:?}"
-                );
+                if preset == M3eColorPreset::Monochrome {
+                    // Shared string with M3eColorScheme::Monochrome rendered in Color Scheme row.
+                    assert!(
+                        rendered.matches(label).count() <= 1,
+                        "palette tiles must stay tooltip-only without duplicating {label:?}"
+                    );
+                } else {
+                    assert!(
+                        !rendered.contains(label),
+                        "palette tiles must be visual-only without inner text {label:?}"
+                    );
+                }
             }
         }
 
@@ -2847,6 +2888,7 @@ mod tests {
         assert!(rendered.contains("Expressive Dock"));
         assert!(rendered.contains("Floating Pill"));
         assert!(rendered.contains("Clean Docked"));
+        assert!(rendered.contains("Sculpted Wave"));
         assert!(rendered.contains("Block Decor Shapes"));
         assert!(rendered.contains("Sample wallpaper error"));
     }
