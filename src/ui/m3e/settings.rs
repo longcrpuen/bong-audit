@@ -8,7 +8,6 @@
 //!   3. `Bo góc thẻ (Corner Radius)`: `18px` / `28px` / `36px` chips bound live to `card_radius_px`
 //! - Strictly D3D11 UNORM-safe (`unorm_*`), zero blur, zero-idle settle (`needs_repaint == false`).
 
-use std::f32::consts::{FRAC_PI_2, PI};
 use std::path::{Path, PathBuf};
 
 use bong::config::{
@@ -19,7 +18,7 @@ use bong::config::{
 };
 use egui::epaint::{Vertex, WHITE_UV};
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Mesh, Pos2, Rect,
+    Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Mesh, Rect,
     RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
@@ -40,7 +39,7 @@ use crate::ui::m3e::controls::{
     m3e_standard_button_group, m3e_state_layer_alpha, m3e_vertical_scroll,
 };
 use crate::ui::m3e::layers::{M3eLayer, enforce_m3e_layer_stack};
-use crate::ui::m3e::motion::{PANEL_SLIDE, Spring1D};
+use crate::ui::m3e::motion::{PANEL_SLIDE, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes::{M3eShapeKind, paint_rounded_clipped_shape_rotated};
 use super::shell::{font_body, font_medium, font_semibold};
 
@@ -94,6 +93,8 @@ pub struct M3eSettingsDrawerState {
     backdrop_preset_group: DynamicButtonGroupState,
     bento_color_strategy_group: DynamicButtonGroupState,
     block_decor_group: DynamicButtonGroupState,
+    scheme_swatch_springs: [Spring1D; 9],
+    scheme_swatch_seeded: bool,
 }
 
 impl Default for M3eSettingsDrawerState {
@@ -127,6 +128,10 @@ impl Default for M3eSettingsDrawerState {
             backdrop_preset_group: DynamicButtonGroupState::default(),
             bento_color_strategy_group: DynamicButtonGroupState::default(),
             block_decor_group: DynamicButtonGroupState::default(),
+            scheme_swatch_springs: std::array::from_fn(|_| {
+                Spring1D::new(0.0, SpringSpec::from_preset(M3eMotionPreset::Expressive))
+            }),
+            scheme_swatch_seeded: false,
         }
     }
 }
@@ -861,71 +866,71 @@ struct PaletteShapeSlot {
 struct PaletteTileComp([PaletteShapeSlot; 3]);
 
 const PALETTE_TILE_COMPOSITIONS: [PaletteTileComp; 11] = [
-    // 0: Indigo — bottom-left oversized Cookie9 + top-right Clover4 + center-right SoftBurst
+    // 0: Indigo
     PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie9, nx: 0.24, ny: 0.78, scale: 0.98, rot: 0.16 },
-        PaletteShapeSlot { kind: M3eShapeKind::Clover4, nx: 0.74, ny: 0.30, scale: 0.74, rot: -0.26 },
-        PaletteShapeSlot { kind: M3eShapeKind::SoftBurst, nx: 0.56, ny: 0.74, scale: 0.58, rot: 0.38 },
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie9, nx: 0.21, ny: 0.52, scale: 0.50, rot: 0.14 },
+        PaletteShapeSlot { kind: M3eShapeKind::Clover4, nx: 0.52, ny: 0.48, scale: 0.44, rot: -0.22 },
+        PaletteShapeSlot { kind: M3eShapeKind::SoftBurst, nx: 0.81, ny: 0.54, scale: 0.42, rot: 0.28 },
     ]),
-    // 1: OceanBlue — top-left Clover8 + bottom-right Arch + mid Pill
+    // 1: OceanBlue
     PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Clover8, nx: 0.22, ny: 0.24, scale: 0.96, rot: 0.22 },
-        PaletteShapeSlot { kind: M3eShapeKind::Arch, nx: 0.76, ny: 0.72, scale: 0.76, rot: -0.18 },
-        PaletteShapeSlot { kind: M3eShapeKind::Pill, nx: 0.46, ny: 0.62, scale: 0.60, rot: 0.52 },
+        PaletteShapeSlot { kind: M3eShapeKind::Clover8, nx: 0.21, ny: 0.48, scale: 0.50, rot: 0.18 },
+        PaletteShapeSlot { kind: M3eShapeKind::Arch, nx: 0.52, ny: 0.54, scale: 0.44, rot: -0.14 },
+        PaletteShapeSlot { kind: M3eShapeKind::Pill, nx: 0.81, ny: 0.48, scale: 0.42, rot: 0.36 },
     ]),
-    // 2: Emerald — bottom-right Flower + top-left Cookie4 + center PuffyDiamond
+    // 2: Emerald
     PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Flower, nx: 0.80, ny: 0.78, scale: 1.00, rot: -0.14 },
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie4, nx: 0.26, ny: 0.32, scale: 0.72, rot: 0.28 },
-        PaletteShapeSlot { kind: M3eShapeKind::PuffyDiamond, nx: 0.50, ny: 0.68, scale: 0.56, rot: -0.40 },
+        PaletteShapeSlot { kind: M3eShapeKind::Flower, nx: 0.21, ny: 0.54, scale: 0.50, rot: -0.14 },
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie4, nx: 0.52, ny: 0.48, scale: 0.44, rot: 0.22 },
+        PaletteShapeSlot { kind: M3eShapeKind::PuffyDiamond, nx: 0.81, ny: 0.52, scale: 0.42, rot: -0.28 },
     ]),
-    // 3: Coral — top-right Sunny + bottom-left ClamShell + mid Cookie7
+    // 3: Coral
     PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Sunny, nx: 0.78, ny: 0.24, scale: 0.98, rot: 0.12 },
-        PaletteShapeSlot { kind: M3eShapeKind::ClamShell, nx: 0.24, ny: 0.74, scale: 0.74, rot: -0.22 },
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie7, nx: 0.54, ny: 0.52, scale: 0.58, rot: 0.34 },
+        PaletteShapeSlot { kind: M3eShapeKind::Sunny, nx: 0.21, ny: 0.48, scale: 0.50, rot: 0.12 },
+        PaletteShapeSlot { kind: M3eShapeKind::ClamShell, nx: 0.52, ny: 0.54, scale: 0.44, rot: -0.18 },
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie7, nx: 0.81, ny: 0.48, scale: 0.42, rot: 0.26 },
     ]),
-    // 4: Sage — top-left Puffy + bottom-right Cookie12 + mid Oval
+    // 4: Sage
     PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Puffy, nx: 0.20, ny: 0.28, scale: 0.96, rot: -0.20 },
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie12, nx: 0.74, ny: 0.74, scale: 0.76, rot: 0.25 },
-        PaletteShapeSlot { kind: M3eShapeKind::Oval, nx: 0.56, ny: 0.32, scale: 0.56, rot: -0.45 },
+        PaletteShapeSlot { kind: M3eShapeKind::Puffy, nx: 0.21, ny: 0.52, scale: 0.48, rot: -0.16 },
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie12, nx: 0.52, ny: 0.48, scale: 0.46, rot: 0.20 },
+        PaletteShapeSlot { kind: M3eShapeKind::Oval, nx: 0.81, ny: 0.52, scale: 0.42, rot: -0.32 },
     ]),
-    // 5: Teal — bottom-left Cookie6Sided + top-right Ghostish + center Pentagon
+    // 5: Teal
     PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie6Sided, nx: 0.26, ny: 0.80, scale: 0.98, rot: 0.30 },
-        PaletteShapeSlot { kind: M3eShapeKind::Ghostish, nx: 0.78, ny: 0.30, scale: 0.72, rot: -0.16 },
-        PaletteShapeSlot { kind: M3eShapeKind::Pentagon, nx: 0.48, ny: 0.38, scale: 0.54, rot: 0.22 },
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie6Sided, nx: 0.21, ny: 0.52, scale: 0.50, rot: 0.24 },
+        PaletteShapeSlot { kind: M3eShapeKind::Ghostish, nx: 0.52, ny: 0.48, scale: 0.44, rot: -0.14 },
+        PaletteShapeSlot { kind: M3eShapeKind::Pentagon, nx: 0.81, ny: 0.52, scale: 0.42, rot: 0.18 },
     ]),
-    // 6: Rose — top-right Flower + bottom-left Heart/Pill + mid SoftBurst
+    // 6: Rose
     PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Flower, nx: 0.78, ny: 0.22, scale: 0.96, rot: -0.28 },
-        PaletteShapeSlot { kind: M3eShapeKind::PuffyDiamond, nx: 0.24, ny: 0.72, scale: 0.74, rot: 0.24 },
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie9, nx: 0.62, ny: 0.76, scale: 0.58, rot: -0.18 },
+        PaletteShapeSlot { kind: M3eShapeKind::Flower, nx: 0.21, ny: 0.48, scale: 0.50, rot: -0.20 },
+        PaletteShapeSlot { kind: M3eShapeKind::PuffyDiamond, nx: 0.52, ny: 0.54, scale: 0.44, rot: 0.20 },
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie9, nx: 0.81, ny: 0.48, scale: 0.42, rot: -0.16 },
     ]),
-    // 7: Terracotta — bottom-right Arch + top-left Sunny + mid Clover4
+    // 7: Terracotta
     PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Arch, nx: 0.78, ny: 0.80, scale: 0.98, rot: 0.14 },
-        PaletteShapeSlot { kind: M3eShapeKind::Sunny, nx: 0.24, ny: 0.28, scale: 0.72, rot: -0.32 },
-        PaletteShapeSlot { kind: M3eShapeKind::Clover4, nx: 0.52, ny: 0.58, scale: 0.58, rot: 0.42 },
+        PaletteShapeSlot { kind: M3eShapeKind::Arch, nx: 0.21, ny: 0.54, scale: 0.50, rot: 0.12 },
+        PaletteShapeSlot { kind: M3eShapeKind::Sunny, nx: 0.52, ny: 0.48, scale: 0.44, rot: -0.24 },
+        PaletteShapeSlot { kind: M3eShapeKind::Clover4, nx: 0.81, ny: 0.52, scale: 0.42, rot: 0.30 },
     ]),
-    // 8: Honey — top-left Cookie12 + bottom-right Clover8 + mid Pill
+    // 8: Honey
     PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie12, nx: 0.22, ny: 0.22, scale: 0.96, rot: 0.18 },
-        PaletteShapeSlot { kind: M3eShapeKind::Clover8, nx: 0.72, ny: 0.74, scale: 0.74, rot: -0.20 },
-        PaletteShapeSlot { kind: M3eShapeKind::ClamShell, nx: 0.66, ny: 0.28, scale: 0.56, rot: 0.28 },
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie12, nx: 0.21, ny: 0.48, scale: 0.50, rot: 0.16 },
+        PaletteShapeSlot { kind: M3eShapeKind::Clover8, nx: 0.52, ny: 0.54, scale: 0.44, rot: -0.18 },
+        PaletteShapeSlot { kind: M3eShapeKind::ClamShell, nx: 0.81, ny: 0.48, scale: 0.42, rot: 0.22 },
     ]),
-    // 9: Lavender — bottom-left SoftBurst + top-right Cookie7 + mid Puffy
+    // 9: Lavender
     PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::SoftBurst, nx: 0.22, ny: 0.78, scale: 0.98, rot: -0.24 },
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie7, nx: 0.76, ny: 0.28, scale: 0.72, rot: 0.26 },
-        PaletteShapeSlot { kind: M3eShapeKind::Puffy, nx: 0.46, ny: 0.48, scale: 0.58, rot: -0.36 },
+        PaletteShapeSlot { kind: M3eShapeKind::SoftBurst, nx: 0.21, ny: 0.52, scale: 0.50, rot: -0.20 },
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie7, nx: 0.52, ny: 0.48, scale: 0.44, rot: 0.22 },
+        PaletteShapeSlot { kind: M3eShapeKind::Puffy, nx: 0.81, ny: 0.52, scale: 0.42, rot: -0.26 },
     ]),
-    // 10: Monochrome — bottom-right Squircle/Oval + top-left Cookie4 + mid Cookie6Sided
+    // 10: Monochrome
     PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie4, nx: 0.78, ny: 0.76, scale: 0.96, rot: 0.22 },
-        PaletteShapeSlot { kind: M3eShapeKind::Oval, nx: 0.24, ny: 0.28, scale: 0.74, rot: -0.42 },
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie6Sided, nx: 0.44, ny: 0.68, scale: 0.56, rot: 0.16 },
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie4, nx: 0.21, ny: 0.52, scale: 0.48, rot: 0.18 },
+        PaletteShapeSlot { kind: M3eShapeKind::Oval, nx: 0.52, ny: 0.48, scale: 0.42, rot: -0.28 },
+        PaletteShapeSlot { kind: M3eShapeKind::Cookie6Sided, nx: 0.81, ny: 0.52, scale: 0.42, rot: 0.14 },
     ]),
 ];
 
@@ -1745,50 +1750,51 @@ fn render_group_seed_and_wallpaper(
     });
 }
 
-/// Paints an anti-aliased 3-slice circular color wheel (`top: primary`, `bottom-left: secondary`,
-/// `bottom-right: tertiary`) with a `1.1px` transparent perimeter feather ring.
-fn paint_aa_color_wheel(
+/// Maps each of the 9 `M3eColorScheme` variants to a distinct M3E organic `RoundedPolygon` silhouette.
+const fn scheme_swatch_shape(scheme: M3eColorScheme) -> M3eShapeKind {
+    match scheme {
+        M3eColorScheme::Expressive => M3eShapeKind::SoftBurst,
+        M3eColorScheme::Vibrant => M3eShapeKind::Sunny,
+        M3eColorScheme::TonalSpot => M3eShapeKind::Cookie9,
+        M3eColorScheme::Fidelity => M3eShapeKind::Gem,
+        M3eColorScheme::Content => M3eShapeKind::Clover4,
+        M3eColorScheme::Rainbow => M3eShapeKind::Flower,
+        M3eColorScheme::FruitSalad => M3eShapeKind::PuffyDiamond,
+        M3eColorScheme::Neutral => M3eShapeKind::Cookie6Sided,
+        M3eColorScheme::Monochrome => M3eShapeKind::Circle,
+    }
+}
+
+/// Paints a concentric 3-tone AA M3E Organic Shape Swatch (`secondary` outer body,
+/// `primary` inner core, `tertiary` center dot) strictly clipped to `tray_rect`.
+#[allow(clippy::too_many_arguments)]
+fn paint_organic_scheme_swatch(
     painter: &egui::Painter,
-    center: Pos2,
-    radius: f32,
-    top_col: Color32,
-    bl_col: Color32,
-    br_col: Color32,
+    tray_rect: Rect,
+    tray_r: CornerRadius,
+    kind: M3eShapeKind,
+    prim_col: Color32,
+    sec_col: Color32,
+    tert_col: Color32,
+    active_t: f32,
 ) {
-    let r = radius.max(4.0);
-    let r_out = r + 1.1;
-    let paint_wedge = |a0: f32, a1: f32, steps: usize, col: Color32| {
-        let mut mesh = Mesh::default();
-        mesh.vertices.reserve(1 + (steps + 1) * 2);
-        mesh.indices.reserve(steps * 9);
-        mesh.vertices.push(Vertex { pos: center, uv: WHITE_UV, color: col });
-        for i in 0..=steps {
-            let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
-            let (sa, ca) = a.sin_cos();
-            mesh.vertices.push(Vertex {
-                pos: pos2(center.x + r * ca, center.y + r * sa),
-                uv: WHITE_UV,
-                color: col,
-            });
-            mesh.vertices.push(Vertex {
-                pos: pos2(center.x + r_out * ca, center.y + r_out * sa),
-                uv: WHITE_UV,
-                color: Color32::TRANSPARENT,
-            });
-        }
-        for i in 0..(steps as u32) {
-            let in0 = 1 + i * 2;
-            let out0 = in0 + 1;
-            let in1 = in0 + 2;
-            let out1 = in1 + 1;
-            mesh.indices.extend_from_slice(&[0, in0, in1]);
-            mesh.indices.extend_from_slice(&[in0, out0, out1, in0, out1, in1]);
-        }
-        painter.add(egui::Shape::mesh(mesh));
-    };
-    paint_wedge(-PI, 0.0, 24, top_col);
-    paint_wedge(0.0, FRAC_PI_2, 12, br_col);
-    paint_wedge(FRAC_PI_2, PI, 12, bl_col);
+    let center = tray_rect.center();
+    let base_dim = (tray_rect.height() * 0.78).clamp(22.0, 30.0);
+    let scale = 1.0 + 0.08 * active_t;
+    let rot = 0.26 * active_t;
+    let outer_rect = Rect::from_center_size(center, Vec2::splat(base_dim * scale));
+    let inner_rect = Rect::from_center_size(center, Vec2::splat(base_dim * 0.62 * scale));
+    paint_rounded_clipped_shape_rotated(painter, outer_rect, kind, rot, tray_rect, tray_r, sec_col);
+    paint_rounded_clipped_shape_rotated(
+        painter,
+        inner_rect,
+        kind,
+        -rot * 0.5,
+        tray_rect,
+        tray_r,
+        prim_col,
+    );
+    painter.circle_filled(center, (base_dim * 0.145 * scale).clamp(3.2, 5.2), tert_col);
 }
 
 fn render_group_color_scheme(
@@ -1800,7 +1806,22 @@ fn render_group_color_scheme(
 ) {
     let p = input.palette;
     let lang = input.lang;
+    let motion = appearance.m3e.motion_preset;
+    let dt = ui.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.05);
     let swatches = *drawer_state.swatches_for(input.seed, appearance.m3e.contrast, input.is_dark);
+
+    if !drawer_state.scheme_swatch_seeded {
+        for (idx, &scheme) in M3eColorScheme::ALL.iter().enumerate() {
+            let init = if appearance.m3e.color_scheme == scheme {
+                1.0
+            } else {
+                0.0
+            };
+            drawer_state.scheme_swatch_springs[idx] =
+                Spring1D::new(init, SpringSpec::from_preset(motion));
+        }
+        drawer_state.scheme_swatch_seeded = true;
+    }
 
     inspector_group(ui, p, |ui| {
         group_title(ui, p, m3e_text(lang, M3eTextKey::ColorScheme));
@@ -1817,6 +1838,12 @@ fn render_group_color_scheme(
                     let idx = row * cols + col;
                     if let Some(&scheme) = M3eColorScheme::ALL.get(idx) {
                         let active = appearance.m3e.color_scheme == scheme;
+                        let spring = &mut drawer_state.scheme_swatch_springs[idx];
+                        spring.set_spec(SpringSpec::from_preset(motion));
+                        spring.set_target(if active { 1.0 } else { 0.0 });
+                        out.needs_repaint |= spring.step(dt);
+                        let active_t = spring.value.clamp(0.0, 1.15);
+
                         let (rect, resp) =
                             ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
                         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -1835,14 +1862,15 @@ fn render_group_color_scheme(
                             );
                             let tray_r = CornerRadius::same(10);
                             ui.painter().rect_filled(tray_rect, tray_r, surf_col);
-                            let wheel_r = (tray_rect.height() * 0.40).clamp(11.0, 15.0);
-                            paint_aa_color_wheel(
+                            paint_organic_scheme_swatch(
                                 ui.painter(),
-                                tray_rect.center(),
-                                wheel_r,
+                                tray_rect,
+                                tray_r,
+                                scheme_swatch_shape(scheme),
                                 prim_col,
                                 sec_col,
                                 tert_col,
+                                active_t,
                             );
                             let state_alpha = m3e_state_layer_alpha(&resp);
                             if state_alpha > 0.0 {
@@ -2624,6 +2652,14 @@ mod tests {
                     );
                 }
             }
+            let mut seen_shapes = std::collections::HashSet::new();
+            for scheme in M3eColorScheme::ALL {
+                assert!(
+                    seen_shapes.insert(scheme_swatch_shape(scheme)),
+                    "every color scheme must map to a distinct M3E organic swatch shape: {scheme:?}"
+                );
+            }
+            assert_eq!(seen_shapes.len(), M3eColorScheme::ALL.len());
         }
 
         // Clicking scrim to the left of the drawer closes it.

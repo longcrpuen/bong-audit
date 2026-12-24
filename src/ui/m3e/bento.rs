@@ -24,11 +24,11 @@ use egui::{
     RichText, Sense, Stroke, StrokeKind, TextFormat, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
-use crate::ui::artwork::ArtworkCache;
+use crate::ui::artwork::{ArtworkCache, oklch_to_color, rgb_to_oklch};
 use crate::ui::classic::vector::{IconKey, paint_icon};
 use crate::ui::color::{mix_rgb, unorm_tint};
 use crate::ui::i18n::{M3eTextKey, m3e_text};
-use crate::ui::m3e::color::M3ePalette;
+use crate::ui::m3e::color::{M3ePalette, contrast_ratio};
 use crate::ui::m3e::controls::{
     DynamicButtonGroupState, SeekbarSpringState, SquircleToggleState, TransportGroupState,
     concentric_corner_radius, concentric_radius, font_mono_bold, m3e_buffer_loader,
@@ -38,9 +38,9 @@ use crate::ui::m3e::controls::{
 };
 use crate::ui::m3e::motion::{FAST_EFFECTS, FAST_SPATIAL, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes::{
-    CubicBezier, ExpressiveDiscMotion, HoverMorphTileState, M3eShapeKind, ShapePolygon,
+    ExpressiveDiscMotion, HoverMorphTileState, M3eShapeKind, ShapePolygon,
     paint_hover_morph_tile, paint_morphed_artwork, paint_rounded_clipped_shape_rotated,
-    paint_shape_shadow, paint_time_of_day_emblem,
+    paint_shape_shadow, paint_submerged_card_wave, paint_time_of_day_emblem,
 };
 use super::shell::{
     font_body as font_regular, font_display, font_display_round, font_medium, font_semibold,
@@ -217,8 +217,8 @@ fn candidate_roles_for_widget(
         ],
         WIDGET_CLOCK => match strategy {
             M3eBentoColorStrategy::Balanced => &[
-                TertiaryContainer,
                 SecondaryContainer,
+                PrimaryContainer,
                 SurfaceContainerHigh,
                 SurfaceContainer,
                 SurfaceContainerLow,
@@ -227,7 +227,6 @@ fn candidate_roles_for_widget(
             ],
             M3eBentoColorStrategy::Expressive => &[
                 PrimaryContainer,
-                TertiaryContainer,
                 SecondaryContainer,
                 SurfaceContainerHigh,
                 SurfaceContainer,
@@ -244,24 +243,24 @@ fn candidate_roles_for_widget(
         },
         WIDGET_STATS => match strategy {
             M3eBentoColorStrategy::Balanced => &[
-                SurfaceContainer,
                 SurfaceContainerLow,
+                SurfaceContainer,
                 SurfaceContainerHigh,
                 SecondaryContainer,
                 SurfaceContainerHighest,
                 SurfaceContainerLowest,
             ],
             M3eBentoColorStrategy::Expressive => &[
-                SecondaryContainer,
-                TertiaryContainer,
-                SurfaceContainerHigh,
                 SurfaceContainer,
                 SurfaceContainerLow,
+                SecondaryContainer,
+                SurfaceContainerHigh,
                 SurfaceContainerHighest,
+                SurfaceContainerLowest,
             ],
             M3eBentoColorStrategy::CalmTonal => &[
-                SurfaceContainer,
                 SurfaceContainerLow,
+                SurfaceContainer,
                 SurfaceContainerHigh,
                 SurfaceContainerLowest,
                 SurfaceContainerHighest,
@@ -1678,23 +1677,6 @@ fn paint_seeded_block_decor(
             card_r,
             unorm_tint(inks[slot_idx % inks.len()], primary_a),
         );
-        // Secondary sweeping wave crest offset across the opposite edge for 50–70% two-tone depth.
-        let wave_rect = Rect::from_center_size(
-            pos2(
-                card_rect.center().x + (card_rect.center().x - shape_rect.center().x) * 0.45,
-                card_rect.bottom() - shape_rect.height() * 0.18,
-            ),
-            vec2(card_rect.width() * 0.68, card_rect.height() * 0.54),
-        );
-        paint_rounded_clipped_shape_rotated(
-            painter,
-            wave_rect,
-            M3eShapeKind::Arch,
-            rot * 0.5,
-            card_rect,
-            card_r,
-            unorm_tint(inks[(slot_idx + 1) % inks.len()], primary_a * 0.68),
-        );
     }
 }
 
@@ -2159,8 +2141,8 @@ fn render_living_album_disc(
         let (badge_text, badge_bg, badge_fg) = if is_playing {
             (
                 format!("{} · LIVE", target_kind.badge_name()),
-                input.palette.tertiary,
-                input.palette.on_tertiary,
+                input.palette.primary,
+                input.palette.on_primary,
             )
         } else {
             (
@@ -4028,7 +4010,7 @@ fn paint_queue_track_row(
     let rounding = concentric_corner_radius(outer_r, 14.0);
     let thumb_rounding = concentric_corner_radius(concentric_radius(outer_r, 14.0), 4.0);
     let row_bg = if is_active {
-        palette.secondary_container
+        palette.primary_container
     } else if hovered {
         unorm_tint(palette.on_surface, 0.08)
     } else {
@@ -4039,12 +4021,12 @@ fn paint_queue_track_row(
     }
 
     let title_fg = if is_active {
-        palette.on_secondary_container
+        palette.on_primary_container
     } else {
         palette.on_surface
     };
     let sub_fg = if is_active {
-        palette.on_secondary_container
+        unorm_tint(palette.on_primary_container, 0.84)
     } else {
         palette.on_surface_variant
     };
@@ -4354,6 +4336,78 @@ fn render_heatmap_widget(
     );
 }
 
+/// Computes 4 harmonious stepped tonal fills `(tile_bg, tile_fg, wave_back, wave_front)`
+/// within the active primary hue family, differentiating adjacent tiles via clear
+/// Lightness + Chroma steps rather than opposing hues.
+pub(crate) fn stats_tile_tones(
+    palette: &M3ePalette,
+    is_dark: bool,
+) -> [(Color32, Color32, Color32, Color32); 4] {
+    let (_pl, raw_c, raw_h) = rgb_to_oklch(
+        palette.primary.r(),
+        palette.primary.g(),
+        palette.primary.b(),
+    );
+    let is_mono = !raw_c.is_finite() || raw_c < 0.012;
+    let base_h = if !is_mono && raw_h.is_finite() {
+        raw_h.rem_euclid(360.0)
+    } else {
+        0.0
+    };
+    let base_c = if is_mono { 0.0 } else { raw_c.clamp(0.04, 0.22) };
+
+    // (L_tile, C_ratio, L_wave_delta) ordered so every adjacent 2x2 or 4x1 neighbor steps cleanly.
+    let steps: [(f32, f32, f32); 4] = if is_dark {
+        [
+            (0.41, 0.82, -0.075), // Today: bold primary tonal anchor
+            (0.33, 0.60, 0.070),  // Last 7d: rich mid-deep step
+            (0.37, 0.44, -0.065), // Streak: airy soft-chroma mid-high step
+            (0.27, 0.30, 0.065),  // Total tracks: grounded quiet tonal anchor
+        ]
+    } else {
+        [
+            (0.86, 0.56, -0.055), // Today: saturated pastel hero
+            (0.91, 0.40, -0.048), // Last 7d: bright airy mid pastel
+            (0.88, 0.28, -0.048), // Streak: soft mist tint
+            (0.94, 0.18, -0.045), // Total tracks: crisp light tonal step
+        ]
+    };
+
+    let pick_fg = |bg: Color32| {
+        let preferred = if is_dark {
+            palette.on_primary_container
+        } else {
+            palette.on_surface
+        };
+        if contrast_ratio(preferred, bg) >= 4.5 {
+            preferred
+        } else if contrast_ratio(palette.on_surface, bg) >= 4.5 {
+            palette.on_surface
+        } else if contrast_ratio(Color32::WHITE, bg) >= contrast_ratio(Color32::BLACK, bg) {
+            Color32::WHITE
+        } else {
+            Color32::BLACK
+        }
+    };
+
+    std::array::from_fn(|i| {
+        let (l, c_mul, wave_dl) = steps[i];
+        let c = if is_mono {
+            0.0
+        } else {
+            (base_c * c_mul).clamp(0.014, if is_dark { 0.135 } else { 0.095 })
+        };
+        let bg = oklch_to_color(l, c, base_h);
+        let fg = pick_fg(bg);
+        let wave_c = if is_mono { 0.0 } else { (c * 1.18).min(0.15) };
+        let w_back_rgb = oklch_to_color((l + wave_dl * 0.72).clamp(0.14, 0.96), wave_c, base_h);
+        let w_front_rgb = oklch_to_color((l + wave_dl * 1.25).clamp(0.10, 0.94), wave_c, base_h);
+        let wave_back = unorm_tint(w_back_rgb, if is_dark { 0.44 } else { 0.48 });
+        let wave_front = unorm_tint(w_front_rgb, if is_dark { 0.62 } else { 0.64 });
+        (bg, fg, wave_back, wave_front)
+    })
+}
+
 fn render_stats_widget(
     ui: &mut Ui,
     card_rect: Rect,
@@ -4363,7 +4417,6 @@ fn render_stats_widget(
     card_r: CornerRadius,
     role: BentoSurfaceRole,
 ) {
-    let _ = config;
     let palette = input.palette;
     let (card_fill, card_fg, _) = role.resolve(palette);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
@@ -4371,6 +4424,7 @@ fn render_stats_widget(
     let inner = card_rect.shrink2(vec2(safe_pad_x, 12.0));
     let tile_r = super::controls::concentric_tile_corner_radius(f32::from(card_r.nw), 10.0);
     let edit_inset = if edit_mode { 26.0 } else { 0.0 };
+    let tones = stats_tile_tones(palette, input.is_dark);
 
     ui.scope_builder(
         UiBuilder::new().id_salt("m3e_v8_stats_inner").max_rect(inner),
@@ -4406,37 +4460,12 @@ fn render_stats_widget(
                 AppLanguage::En => "tracks",
             };
             let items = [
-                (
-                    m3e_text(input.lang, M3eTextKey::StatToday),
-                    today_parts,
-                    (stats.today_seconds as f32 / 3600.0).clamp(0.15, 1.0),
-                    palette.primary_container,
-                    palette.on_primary_container,
-                    palette.primary,
-                ),
-                (
-                    m3e_text(input.lang, M3eTextKey::StatLast7Days),
-                    last7_parts,
-                    (stats.last_7d_seconds as f32 / 25_200.0).clamp(0.15, 1.0),
-                    palette.secondary_container,
-                    palette.on_secondary_container,
-                    palette.secondary,
-                ),
-                (
-                    m3e_text(input.lang, M3eTextKey::StatStreak),
-                    vec![(streak_num, streak_unit)],
-                    (stats.active_streak_days as f32 / 14.0).clamp(0.15, 1.0),
-                    palette.tertiary_container,
-                    palette.on_tertiary_container,
-                    palette.tertiary,
-                ),
+                (m3e_text(input.lang, M3eTextKey::StatToday), today_parts),
+                (m3e_text(input.lang, M3eTextKey::StatLast7Days), last7_parts),
+                (m3e_text(input.lang, M3eTextKey::StatStreak), vec![(streak_num, streak_unit)]),
                 (
                     m3e_text(input.lang, M3eTextKey::StatTotalTracks),
                     vec![(stats.total_tracks.to_string(), total_unit)],
-                    (stats.total_tracks as f32 / 100.0).clamp(0.15, 1.0),
-                    palette.surface_container_high,
-                    palette.on_surface,
-                    palette.primary,
                 ),
             ];
 
@@ -4454,16 +4483,11 @@ fn render_stats_widget(
             let gap = 8.0_f32;
             let tile_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(40.0);
             let tile_h = ((avail_h - gap * (rows as f32 - 1.0)) / rows as f32).max(28.0);
-            let pad_y = (tile_h * 0.10).clamp(3.0, 10.0);
-            let inner_tile_h = (tile_h - pad_y * 2.0).max(20.0);
-            let show_indicator = tile_h >= 40.0;
-            let ind_reserve = if show_indicator { 10.0 } else { 0.0 };
-            let text_budget_h = (inner_tile_h - ind_reserve).max(18.0);
-            let show_decor_icon = tile_w >= 84.0 && inner_tile_h >= 30.0;
-            let decor_dim = (tile_h * 0.78).clamp(32.0, 68.0).min(tile_w * 0.42);
+            let pad_y = (tile_h * 0.11).clamp(4.0, 10.0);
+            let text_budget_h = (tile_h - pad_y * 2.0).max(18.0);
             let label_size = (text_budget_h * 0.24).clamp(8.5, 12.5);
             let val_size = if tile_h >= 62.0 {
-                (text_budget_h * 0.56).clamp(26.0, 36.0)
+                (text_budget_h * 0.56).clamp(26.0, 38.0)
             } else {
                 (text_budget_h * 0.48).clamp(11.0, 24.0)
             };
@@ -4476,181 +4500,30 @@ fn render_stats_widget(
                     ui.spacing_mut().item_spacing.x = gap;
                     for c in 0..cols {
                         let idx = r * cols + c;
-                        let (label, parts, frac, tile_bg, tile_fg, ind_col) = &items[idx];
-                        let tile_muted = unorm_tint(*tile_fg, 0.74);
+                        let (label, parts) = &items[idx];
+                        let (tile_bg, tile_fg, wave_back, wave_front) = tones[idx];
+                        let tile_muted = unorm_tint(tile_fg, 0.76);
                         let (tile_rect, _) =
                             ui.allocate_exact_size(vec2(tile_w, tile_h), Sense::hover());
                         if !ui.is_rect_visible(tile_rect) {
                             continue;
                         }
-                        ui.painter().rect_filled(tile_rect, tile_r, *tile_bg);
+                        ui.painter().rect_filled(tile_rect, tile_r, tile_bg);
 
-                        let ind_y = (tile_rect.bottom() - pad_y - 2.0).max(tile_rect.top() + 20.0);
-                        let decor_clip_bot = if show_indicator {
-                            (ind_y - 4.5).max(tile_rect.top() + 10.0)
-                        } else {
-                            tile_rect.bottom()
-                        };
-                        let decor_clip_rect = Rect::from_min_max(
-                            tile_rect.min,
-                            pos2(tile_rect.right(), decor_clip_bot),
-                        );
-
-                        // 50–70% two-tone sweeping wave decor clipped strictly above the progress track.
+                        // Single clean submerged two-tone organic wave filling 50–70% of tile background.
                         if config.block_decor_level != M3eBlockDecorLevel::Off {
-                            let wave_alpha = block_decor_alpha(config.block_decor_level, 0.14);
-                            let wave_clip = ui
-                                .painter()
-                                .with_clip_rect(decor_clip_rect.intersect(ui.clip_rect()));
-                            let w_rect = Rect::from_center_size(
-                                pos2(
-                                    tile_rect.right() - tile_w * 0.16,
-                                    decor_clip_bot - tile_h * 0.14,
-                                ),
-                                vec2(tile_w * 0.68, tile_h * 0.68),
-                            );
-                            paint_rounded_clipped_shape_rotated(
-                                &wave_clip,
-                                w_rect,
-                                M3eShapeKind::Arch,
-                                -0.25 + (idx as f32) * 0.18,
+                            paint_submerged_card_wave(
+                                ui.painter(),
                                 tile_rect,
                                 tile_r,
-                                unorm_tint(*ind_col, wave_alpha),
-                            );
-                            let w_rect2 = Rect::from_center_size(
-                                pos2(
-                                    tile_rect.left() + tile_w * 0.62,
-                                    tile_rect.top() + tile_h * 0.18,
-                                ),
-                                vec2(tile_w * 0.56, tile_h * 0.54),
-                            );
-                            paint_rounded_clipped_shape_rotated(
-                                &wave_clip,
-                                w_rect2,
-                                M3eShapeKind::ClamShell,
-                                0.32 - (idx as f32) * 0.15,
-                                tile_rect,
-                                tile_r,
-                                unorm_tint(*tile_fg, wave_alpha * 0.55),
+                                idx as u8,
+                                wave_back,
+                                wave_front,
                             );
                         }
 
                         let clipped =
                             ui.painter().with_clip_rect(tile_rect.intersect(ui.clip_rect()));
-                        let decor_clipped = ui
-                            .painter()
-                            .with_clip_rect(decor_clip_rect.intersect(ui.clip_rect()));
-
-                        if show_decor_icon {
-                            let decor_col = unorm_tint(*ind_col, 0.30);
-                            let dc = pos2(
-                                tile_rect.right() - decor_dim * 0.36,
-                                decor_clip_bot - decor_dim * 0.42,
-                            );
-                            let dr = decor_dim * 0.42;
-                            match idx {
-                                0 => {
-                                    let sw = (decor_dim * 0.08).clamp(2.0, 3.2);
-                                    let st = Stroke::new(sw, decor_col);
-                                    let ring_r = dr * 0.88;
-                                    let clock_c = pos2(dc.x, dc.y + dr * 0.06);
-                                    decor_clipped.circle_stroke(clock_c, ring_r, st);
-                                    decor_clipped.line_segment(
-                                        [
-                                            pos2(clock_c.x - dr * 0.24, clock_c.y - ring_r - 2.2),
-                                            pos2(clock_c.x + dr * 0.24, clock_c.y - ring_r - 2.2),
-                                        ],
-                                        st,
-                                    );
-                                    decor_clipped.line_segment(
-                                        [clock_c, pos2(clock_c.x, clock_c.y - ring_r * 0.58)],
-                                        st,
-                                    );
-                                    decor_clipped.line_segment(
-                                        [
-                                            clock_c,
-                                            pos2(clock_c.x + ring_r * 0.50, clock_c.y + ring_r * 0.20),
-                                        ],
-                                        st,
-                                    );
-                                }
-                                1 => {
-                                    let bars = [0.46_f32, 0.94, 0.68, 0.84];
-                                    let span = dr * 1.7;
-                                    let bar_w = (dr * 0.30).clamp(2.8, 4.6);
-                                    let step = span / 3.0;
-                                    let base_y = dc.y + dr * 0.78;
-                                    let max_h = dr * 1.54;
-                                    let bar_r = CornerRadius::same((bar_w * 0.5).ceil() as u8);
-                                    for (bi, bh) in bars.into_iter().enumerate() {
-                                        let bx = dc.x - span * 0.5 + (bi as f32) * step;
-                                        let h = (max_h * bh).max(bar_w + 1.0);
-                                        decor_clipped.rect_filled(
-                                            Rect::from_min_max(
-                                                pos2(bx - bar_w * 0.5, base_y - h),
-                                                pos2(bx + bar_w * 0.5, base_y),
-                                            ),
-                                            bar_r,
-                                            decor_col,
-                                        );
-                                    }
-                                }
-                                2 => {
-                                    // Smooth cubic-Bézier Flame icon + smooth teardrop core cutout.
-                                    let pt = |x: f32, y: f32| [dc.x + dr * x, dc.y + dr * y];
-                                    let flame_curves = [
-                                        CubicBezier { p0: pt(0.06, -0.96), p1: pt(0.42, -0.60), p2: pt(0.76, -0.18), p3: pt(0.70, 0.26) },
-                                        CubicBezier { p0: pt(0.70, 0.26), p1: pt(0.66, 0.66), p2: pt(0.36, 0.92), p3: pt(0.0, 0.92) },
-                                        CubicBezier { p0: pt(0.0, 0.92), p1: pt(-0.38, 0.92), p2: pt(-0.68, 0.64), p3: pt(-0.70, 0.22) },
-                                        CubicBezier { p0: pt(-0.70, 0.22), p1: pt(-0.72, -0.14), p2: pt(-0.48, -0.44), p3: pt(-0.26, -0.32) },
-                                        CubicBezier { p0: pt(-0.26, -0.32), p1: pt(-0.16, -0.26), p2: pt(-0.18, -0.06), p3: pt(-0.08, -0.18) },
-                                        CubicBezier { p0: pt(-0.08, -0.18), p1: pt(-0.02, -0.44), p2: pt(-0.06, -0.76), p3: pt(0.06, -0.96) },
-                                    ];
-                                    let mut outer_pts = Vec::with_capacity(48);
-                                    for cb in &flame_curves {
-                                        for s in 0..8usize {
-                                            let v = cb.eval(s as f32 / 8.0);
-                                            outer_pts.push(pos2(v[0], v[1]));
-                                        }
-                                    }
-                                    let mut flame = egui::Mesh::default();
-                                    let f_center = pos2(dc.x, dc.y + dr * 0.26);
-                                    flame.vertices.push(egui::epaint::Vertex {
-                                        pos: f_center,
-                                        uv: egui::epaint::WHITE_UV,
-                                        color: decor_col,
-                                    });
-                                    for &p in &outer_pts {
-                                        flame.vertices.push(egui::epaint::Vertex {
-                                            pos: p,
-                                            uv: egui::epaint::WHITE_UV,
-                                            color: decor_col,
-                                        });
-                                    }
-                                    let n = outer_pts.len() as u32;
-                                    for k in 0..n {
-                                        flame.indices.extend_from_slice(&[0, 1 + k, 1 + ((k + 1) % n)]);
-                                    }
-                                    decor_clipped.add(egui::Shape::mesh(flame));
-                                    decor_clipped.circle_filled(
-                                        pos2(dc.x, dc.y + dr * 0.44),
-                                        dr * 0.25,
-                                        *tile_bg,
-                                    );
-                                }
-                                _ => {
-                                    paint_icon(
-                                        &decor_clipped,
-                                        IconKey::MusicNote,
-                                        dc,
-                                        decor_dim * 0.85,
-                                        decor_col,
-                                    );
-                                }
-                            }
-                        }
-
                         let text_rect = tile_rect.shrink2(vec2(12.0, pad_y));
                         let text_w = text_rect.width().max(24.0);
                         let lbl_g = ui.painter().layout(
@@ -4660,7 +4533,7 @@ fn render_stats_widget(
                             text_w,
                         );
                         let build_pair_galleys = |sz: f32| -> (Vec<(egui::Galley, egui::Galley)>, f32, f32) {
-                            let unit_sz = (sz * 0.35).clamp(8.5, 13.0);
+                            let unit_sz = (sz * 0.35).clamp(8.5, 13.5);
                             let mut total_w = 0.0_f32;
                             let mut max_h = 0.0_f32;
                             let mut galleys = Vec::with_capacity(parts.len());
@@ -4668,7 +4541,7 @@ fn render_stats_widget(
                                 let ng = ui.painter().layout_no_wrap(
                                     num.clone(),
                                     font_display_round(ui.ctx(), sz),
-                                    *tile_fg,
+                                    tile_fg,
                                 );
                                 let ug = ui.painter().layout_no_wrap(
                                     (*unit).to_string(),
@@ -4712,50 +4585,10 @@ fn render_stats_widget(
                             let uw = ug.size().x;
                             let uh = ug.size().y;
                             let unit_y = val_y + (nh - uh) * 0.84;
-                            clipped.galley(pos2(cur_x, val_y), std::sync::Arc::new(ng), *tile_fg);
+                            clipped.galley(pos2(cur_x, val_y), std::sync::Arc::new(ng), tile_fg);
                             cur_x += nw + 2.0;
                             clipped.galley(pos2(cur_x, unit_y), std::sync::Arc::new(ug), tile_muted);
                             cur_x += uw;
-                        }
-
-                        if show_indicator {
-                            let track_y = (text_rect.bottom() - 2.5).max(start_y + total_txt_h + 3.0);
-                            if track_y + 1.5 <= tile_rect.bottom() - 1.5 {
-                                let track_rect = Rect::from_min_size(
-                                    pos2(text_rect.left(), track_y - 1.5),
-                                    vec2(text_rect.width(), 3.0),
-                                );
-                                clipped.rect_filled(
-                                    track_rect,
-                                    CornerRadius::same(2),
-                                    unorm_tint(*tile_fg, 0.16),
-                                );
-                                let active_w = (track_rect.width() * *frac).max(4.0);
-                                if idx < 2 && active_w >= 16.0 {
-                                    let steps = ((active_w / 3.0).ceil() as usize).clamp(8, 48);
-                                    let mut pts = Vec::with_capacity(steps + 1);
-                                    for s in 0..=steps {
-                                        let sx = track_rect.left()
-                                            + (s as f32 / steps as f32) * active_w;
-                                        let sy = track_y
-                                            + ((sx - track_rect.left()) * 0.45).sin() * 1.25;
-                                        pts.push(pos2(sx, sy));
-                                    }
-                                    clipped.add(egui::Shape::line(
-                                        pts,
-                                        Stroke::new(2.0_f32, *ind_col),
-                                    ));
-                                } else {
-                                    clipped.rect_filled(
-                                        Rect::from_min_size(
-                                            track_rect.min,
-                                            vec2(active_w, 3.0),
-                                        ),
-                                        CornerRadius::same(2),
-                                        *ind_col,
-                                    );
-                                }
-                            }
                         }
                     }
                 });
@@ -4811,9 +4644,10 @@ fn render_clock_widget(
 ) {
     let palette = input.palette;
     let (card_fill, card_fg, card_muted) = role.resolve(palette);
-    let accent_second = match role {
-        BentoSurfaceRole::PrimaryContainer => palette.tertiary,
-        _ => palette.primary,
+    let accent_second = if contrast_ratio(palette.primary, card_fill) >= 3.2 {
+        palette.primary
+    } else {
+        card_fg
     };
     ui.painter().rect_filled(card_rect, card_r, card_fill);
 
@@ -4860,73 +4694,37 @@ fn render_clock_widget(
         }
     };
 
-    // Bold 50–70% organic shape poster framing behind the Hero Poster Clock.
+    // Single soft submerged two-tone lower wave matching the active harmonious palette.
     if config.block_decor_level != M3eBlockDecorLevel::Off {
-        let poster_alpha = block_decor_alpha(config.block_decor_level, 0.14);
-        let poster_rect = Rect::from_center_size(
-            pos2(
-                card_rect.right() - card_rect.width() * 0.24,
-                card_rect.center().y + card_rect.height() * 0.12,
-            ),
-            vec2(card_rect.width() * 0.66, card_rect.height() * 0.72),
-        );
-        paint_rounded_clipped_shape_rotated(
+        let wave_a = block_decor_alpha(config.block_decor_level, 0.18);
+        paint_submerged_card_wave(
             ui.painter(),
-            poster_rect,
-            if (6..=17).contains(&now.hour) {
-                M3eShapeKind::Cookie12
-            } else {
-                M3eShapeKind::SoftBurst
-            },
-            0.18,
             card_rect,
             card_r,
-            unorm_tint(accent_second, poster_alpha),
-        );
-        let arch_rect = Rect::from_center_size(
-            pos2(
-                card_rect.left() + card_rect.width() * 0.28,
-                card_rect.bottom() - card_rect.height() * 0.14,
-            ),
-            vec2(card_rect.width() * 0.58, card_rect.height() * 0.54),
-        );
-        paint_rounded_clipped_shape_rotated(
-            ui.painter(),
-            arch_rect,
-            M3eShapeKind::Arch,
-            -0.22,
-            card_rect,
-            card_r,
-            unorm_tint(card_fg, poster_alpha * 0.45),
+            4,
+            unorm_tint(palette.primary, wave_a * 0.72),
+            unorm_tint(palette.primary, wave_a * 1.12),
         );
     }
 
     let wide_horiz = (placement.w >= 4 && placement.h == 2)
         || (inner.width() / inner.height().max(1.0) >= 2.1 && inner.width() >= 250.0);
 
+    let (badge_fill, badge_icon) = if contrast_ratio(palette.primary, card_fill) >= 1.6 {
+        (palette.primary, palette.on_primary)
+    } else {
+        (palette.primary_container, palette.on_primary_container)
+    };
     let card_painter = ui.painter().clone();
-    let paint_emblem_with_echoes = |painter: &egui::Painter, center: Pos2, radius: f32| {
+    let paint_solid_emblem = |painter: &egui::Painter, center: Pos2, radius: f32| {
         let card_clipped = painter.with_clip_rect(card_rect.intersect(painter.clip_rect()));
-        let ring_alpha = block_decor_alpha(config.block_decor_level, 0.22);
-        if ring_alpha > 0.005 {
-            card_clipped.circle_stroke(
-                center,
-                radius * 1.28,
-                Stroke::new(1.2_f32, unorm_tint(card_fg, ring_alpha)),
-            );
-            card_clipped.circle_stroke(
-                center,
-                radius * 1.54,
-                Stroke::new(1.0_f32, unorm_tint(card_fg, ring_alpha * 0.55)),
-            );
-        }
         paint_time_of_day_emblem(
             &card_clipped,
             center,
             radius,
             now.hour,
-            palette.primary,
-            palette.on_primary,
+            badge_fill,
+            badge_icon,
         );
     };
 
@@ -4947,8 +4745,8 @@ fn render_clock_widget(
             ":",
             0.0,
             TextFormat {
-                font_id: font_display_round(&clock_ctx, sz * 0.88),
-                color: card_muted,
+                font_id: font_display_round(&clock_ctx, sz * 0.84),
+                color: unorm_tint(card_fg, 0.50),
                 ..Default::default()
             },
         );
@@ -4964,6 +4762,44 @@ fn render_clock_widget(
         painter.layout_job(job)
     };
 
+    let paint_date_pill = |painter: &egui::Painter,
+                           origin: Pos2,
+                           max_w: f32,
+                           text: &str|
+     -> f32 {
+        let pill_fg = card_fg;
+        let mut job = LayoutJob::simple(
+            text.to_string(),
+            font_medium(&clock_ctx, 11.0),
+            pill_fg,
+            (max_w - 18.0).max(36.0),
+        );
+        job.wrap = egui::text::TextWrapping {
+            max_width: (max_w - 18.0).max(36.0),
+            max_rows: 1,
+            break_anywhere: false,
+            overflow_character: Some('…'),
+        };
+        let g = painter.layout_job(job);
+        let pill_h = (g.size().y + 8.0).clamp(20.0, 24.0);
+        let pill_w = (g.size().x + 18.0).min(max_w.max(44.0));
+        let pill_rect = Rect::from_min_size(origin, vec2(pill_w, pill_h));
+        painter.rect_filled(
+            pill_rect,
+            CornerRadius::same((pill_h * 0.5).ceil() as u8),
+            unorm_tint(card_fg, 0.11),
+        );
+        painter.galley(
+            pos2(
+                pill_rect.left() + 9.0,
+                pill_rect.center().y - g.size().y * 0.5,
+            ),
+            g,
+            pill_fg,
+        );
+        pill_h
+    };
+
     ui.scope_builder(
         UiBuilder::new().id_salt("m3e_v8_clock_inner").max_rect(inner),
         |ui| {
@@ -4972,11 +4808,11 @@ fn render_clock_widget(
             if wide_horiz {
                 let (badge_center, badge_r) =
                     compute_clock_emblem_geometry(card_rect, true, edit_inset);
-                paint_emblem_with_echoes(&card_painter, badge_center, badge_r);
-                let time_left = (badge_center.x + badge_r * 1.54 + 12.0).max(inner.left());
-                let right_min_w = (inner.width() * 0.24).clamp(76.0, 140.0);
+                paint_solid_emblem(&card_painter, badge_center, badge_r);
+                let time_left = (badge_center.x + badge_r * 1.35 + 12.0).max(inner.left());
+                let right_min_w = (inner.width() * 0.28).clamp(92.0, 168.0);
                 let left_w = (inner.width() - (time_left - inner.left()) - right_min_w - 12.0)
-                    .clamp(88.0, inner.width() * 0.82);
+                    .clamp(88.0, inner.width() * 0.78);
                 let left_rect = Rect::from_min_size(
                     pos2(time_left, inner.top()),
                     vec2(left_w, inner.height()),
@@ -4985,11 +4821,10 @@ fn render_clock_widget(
                     pos2(left_rect.right() + 12.0, inner.top()),
                     pos2((inner.right() - edit_inset).max(left_rect.right() + 24.0), inner.bottom()),
                 );
-                // Scale Hero Poster Clock numerals dynamically to fill 70–85% of available width.
-                let mut time_size = (inner.height() * 0.82).clamp(28.0, 88.0);
+                let mut time_size = (inner.height() * 0.80).clamp(28.0, 86.0);
                 let mut g = layout_poster_time(ui.painter(), time_size);
                 for _ in 0..8 {
-                    if g.size().x <= left_w * 0.94 && g.size().y <= inner.height() * 0.96 {
+                    if g.size().x <= left_w * 0.94 && g.size().y <= inner.height() * 0.94 {
                         break;
                     }
                     if time_size <= 22.0 {
@@ -5009,7 +4844,7 @@ fn render_clock_widget(
                 let greet_col = unorm_tint(card_fg, 0.92);
                 let mut greet_job = LayoutJob::simple(
                     greeting_str.to_string(),
-                    font_semibold(ui.ctx(), 15.0),
+                    font_semibold(ui.ctx(), 14.5),
                     greet_col,
                     right_rect.width().max(40.0),
                 );
@@ -5020,80 +4855,80 @@ fn render_clock_widget(
                     overflow_character: Some('…'),
                 };
                 let greet_g = ui.painter().layout_job(greet_job);
-                let date_g = ui.painter().layout_no_wrap(
-                    date_str,
-                    font_regular(ui.ctx(), 12.0),
-                    card_muted,
-                );
-                let stack_h = greet_g.size().y + 4.0 + date_g.size().y;
+                let pill_h = 22.0_f32;
+                let stack_h = pill_h + 6.0 + greet_g.size().y;
                 let stack_y = (right_rect.center().y - stack_h * 0.5).max(right_rect.top());
                 let clipped = ui.painter().with_clip_rect(right_rect.intersect(ui.clip_rect()));
+                let actual_pill_h =
+                    paint_date_pill(&clipped, pos2(right_rect.left(), stack_y), right_rect.width(), &date_str);
                 clipped.galley(
-                    pos2(right_rect.left(), stack_y),
+                    pos2(right_rect.left(), stack_y + actual_pill_h + 6.0),
                     greet_g,
                     greet_col,
-                );
-                clipped.galley(
-                    pos2(right_rect.left(), stack_y + stack_h - date_g.size().y),
-                    date_g,
-                    card_muted,
                 );
             } else {
                 let (badge_center, badge_r) =
                     compute_clock_emblem_geometry(card_rect, false, edit_inset);
-                let show_emblem = inner.width() >= 130.0 && inner.height() >= 84.0;
+                let show_emblem = inner.width() >= 120.0 && inner.height() >= 84.0;
                 if show_emblem {
-                    paint_emblem_with_echoes(&card_painter, badge_center, badge_r);
+                    paint_solid_emblem(&card_painter, badge_center, badge_r);
                 }
-                let greet_col = unorm_tint(card_fg, 0.92);
-                let greet_max_w = if show_emblem {
-                    (badge_center.x - badge_r * 1.54 - 8.0 - inner.left()).max(54.0)
+                let clipped = ui.painter().with_clip_rect(inner.intersect(ui.clip_rect()));
+
+                // Top-left: Full-rounded date pill.
+                let pill_max_w = if show_emblem {
+                    (badge_center.x - badge_r * 1.15 - 8.0 - inner.left()).max(54.0)
                 } else {
-                    inner.width().max(54.0)
+                    (inner.width() - edit_inset).max(54.0)
                 };
+                let pill_h = paint_date_pill(&clipped, inner.min, pill_max_w, &date_str);
+
+                // Bottom-left: single-line greeting.
+                let greet_col = card_muted;
                 let mut greet_job = LayoutJob::simple(
                     greeting_str.to_string(),
-                    font_semibold(ui.ctx(), 14.5),
+                    font_semibold(ui.ctx(), 12.5),
                     greet_col,
-                    greet_max_w,
+                    inner.width().max(54.0),
                 );
                 greet_job.wrap = egui::text::TextWrapping {
-                    max_width: greet_max_w,
+                    max_width: inner.width().max(54.0),
                     max_rows: 1,
                     break_anywhere: false,
                     overflow_character: Some('…'),
                 };
-                let greet_g = ui.painter().layout_job(greet_job);
-                let date_g = ui.painter().layout(
-                    date_str,
-                    font_regular(ui.ctx(), 12.0),
-                    card_muted,
-                    inner.width().max(54.0),
-                );
+                let greet_g = clipped.layout_job(greet_job);
                 let greet_h = greet_g.size().y;
-                let date_h = date_g.size().y;
-                let stacked = inner.height() >= 132.0;
-                let clipped = ui.painter().with_clip_rect(inner.intersect(ui.clip_rect()));
-                clipped.galley(pos2(inner.left(), inner.top()), greet_g, greet_col);
 
-                let mid_top = inner.top() + greet_h + 6.0;
-                let mid_bot = (inner.bottom() - date_h - 6.0).max(mid_top + 24.0);
-                let mid_h = (mid_bot - mid_top).max(24.0);
-                let target_poster_w = inner.width() * 0.80;
+                let mid_top = inner.top() + pill_h + 6.0;
+                let mid_bot = (inner.bottom() - greet_h - 4.0).max(mid_top + 28.0);
+                let mid_h = (mid_bot - mid_top).max(28.0);
+                let stacked = inner.height() >= 118.0;
 
                 if stacked {
+                    // Cute Bubble-Stack: HH upper-left (+ soft `:`), MM playfully staggered lower-right.
                     let mut ts = if config.expressive_decor_type {
-                        (mid_h * 0.62).clamp(40.0, 96.0)
+                        (mid_h * 0.64).clamp(36.0, 92.0)
                     } else {
-                        (mid_h * 0.46).clamp(22.0, 56.0)
+                        (mid_h * 0.52).clamp(24.0, 64.0)
                     };
-                    let (mut hg, mut mg) = (
-                        clipped.layout_no_wrap(hh_str.clone(), font_display_round(ui.ctx(), ts), card_fg),
-                        clipped.layout_no_wrap(mm_str.clone(), font_display_round(ui.ctx(), ts), accent_second),
-                    );
+                    let layout_bubble = |sz: f32| {
+                        let f = font_display_round(ui.ctx(), sz);
+                        let hg = clipped.layout_no_wrap(hh_str.clone(), f.clone(), card_fg);
+                        let cg = clipped.layout_no_wrap(
+                            ":".to_string(),
+                            font_display_round(ui.ctx(), sz * 0.78),
+                            unorm_tint(card_fg, 0.48),
+                        );
+                        let mg = clipped.layout_no_wrap(mm_str.clone(), f, accent_second);
+                        (hg, cg, mg)
+                    };
+                    let (mut hg, mut cg, mut mg) = layout_bubble(ts);
                     for _ in 0..8 {
-                        let line_step = hg.size().y * 0.82;
-                        if hg.size().x.max(mg.size().x) <= target_poster_w
+                        let line_step = hg.size().y * 0.76;
+                        let top_w = hg.size().x + cg.size().x + 4.0;
+                        if top_w <= inner.width() * 0.86
+                            && mg.size().x <= inner.width() * 0.84
                             && line_step + mg.size().y <= mid_h
                         {
                             break;
@@ -5102,24 +4937,26 @@ fn render_clock_widget(
                             break;
                         }
                         ts = (ts * 0.88).max(18.0);
-                        let f = font_display_round(ui.ctx(), ts);
-                        hg = clipped.layout_no_wrap(hh_str.clone(), f.clone(), card_fg);
-                        mg = clipped.layout_no_wrap(mm_str.clone(), f, accent_second);
+                        (hg, cg, mg) = layout_bubble(ts);
                     }
-                    let line_step = (hg.size().y * 0.82).max(20.0);
+                    let line_step = (hg.size().y * 0.76).max(20.0);
                     let total_h = line_step + mg.size().y;
-                    let start_y = mid_top + ((mid_h - total_h) * 0.5).max(0.0);
-                    clipped.galley(pos2(inner.left(), start_y), hg, card_fg);
-                    clipped.galley(
-                        pos2(inner.left(), start_y + line_step),
-                        mg,
-                        accent_second,
-                    );
+                    let start_y = mid_top + ((mid_h - total_h) * 0.46).max(0.0);
+                    let hh_x = inner.left() + (inner.width() * 0.03).min(6.0);
+                    let colon_x = hh_x + hg.size().x + 2.0;
+                    let colon_y = start_y + (hg.size().y - cg.size().y) * 0.44;
+                    // Stagger MM playfully to the right so the card feels balanced and full.
+                    let mm_x = (inner.right() - mg.size().x - (inner.width() * 0.03).min(6.0))
+                        .max(inner.left() + (inner.width() - mg.size().x) * 0.55);
+
+                    clipped.galley(pos2(hh_x, start_y), hg, card_fg);
+                    clipped.galley(pos2(colon_x, colon_y), cg, unorm_tint(card_fg, 0.48));
+                    clipped.galley(pos2(mm_x, start_y + line_step), mg, accent_second);
                 } else {
-                    let mut time_size = (mid_h * 0.88).clamp(24.0, 82.0);
+                    let mut time_size = (mid_h * 0.88).clamp(22.0, 78.0);
                     let mut time_g = layout_poster_time(&clipped, time_size);
                     for _ in 0..8 {
-                        if time_g.size().x <= target_poster_w && time_g.size().y <= mid_h {
+                        if time_g.size().x <= inner.width() * 0.92 && time_g.size().y <= mid_h {
                             break;
                         }
                         if time_size <= 18.0 {
@@ -5133,9 +4970,9 @@ fn render_clock_widget(
                 }
 
                 clipped.galley(
-                    pos2(inner.left(), (inner.bottom() - date_h).max(inner.top())),
-                    date_g,
-                    card_muted,
+                    pos2(inner.left(), (inner.bottom() - greet_h).max(inner.top())),
+                    greet_g,
+                    greet_col,
                 );
             }
         },
@@ -7015,40 +6852,54 @@ mod tests {
             );
         }
 
-        // 3) Listening Stats at min_h = 2: zero vertical clipping of tile labels or values.
-        let tile_fills = [
-            palette.primary_container,
-            palette.secondary_container,
-            palette.tertiary_container,
-            palette.surface_container_high,
-        ];
+        // 3) Listening Stats at min_h = 2: zero vertical clipping of tile labels or values,
+        //    and 4 harmonious same-hue stepped tonal fills with zero progress bars.
+        let tones = stats_tile_tones(&palette, true);
+        let tile_fills = [tones[0].0, tones[1].0, tones[2].0, tones[3].0];
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                assert_ne!(tile_fills[i], tile_fills[j], "adjacent stats tiles must differ in L+C");
+            }
+        }
         let mut stat_tiles = Vec::new();
+        let mut progress_bars_in_stats = 0usize;
         fn collect_stat_tiles(
             shape: &egui::Shape,
             stats_rect: Rect,
             fills: &[Color32],
             out: &mut Vec<Rect>,
+            progress_bars: &mut usize,
         ) {
             match shape {
-                egui::Shape::Rect(rs)
-                    if stats_rect.contains(rs.rect.center())
-                        && fills.contains(&rs.fill)
-                        && rs.rect.width() > 30.0 =>
-                {
-                    out.push(rs.rect);
+                egui::Shape::Rect(rs) if stats_rect.contains(rs.rect.center()) => {
+                    if fills.contains(&rs.fill) && rs.rect.width() > 30.0 {
+                        out.push(rs.rect);
+                    } else if (rs.rect.height() - 3.0).abs() < 0.5 && rs.rect.width() > 16.0 {
+                        *progress_bars += 1;
+                    }
                 }
                 egui::Shape::Vec(v) => {
                     for s in v {
-                        collect_stat_tiles(s, stats_rect, fills, out);
+                        collect_stat_tiles(s, stats_rect, fills, out, progress_bars);
                     }
                 }
                 _ => {}
             }
         }
         for cs in &out.shapes {
-            collect_stat_tiles(&cs.shape, stats_rect, &tile_fills, &mut stat_tiles);
+            collect_stat_tiles(
+                &cs.shape,
+                stats_rect,
+                &tile_fills,
+                &mut stat_tiles,
+                &mut progress_bars_in_stats,
+            );
         }
         assert_eq!(stat_tiles.len(), 4, "expected 4 stat tiles");
+        assert_eq!(
+            progress_bars_in_stats, 0,
+            "Listening Stats must not render bottom progress bars"
+        );
         for needle in ["Today", "4", "d", "42"] {
             let rects = find_text_rects(&out.shapes, needle);
             let r = rects
@@ -7293,19 +7144,35 @@ mod tests {
                     );
                 });
             });
-            // Greeting stays strictly on 1 single line, and no echo circle exceeds card_rect.
+            // Greeting stays strictly on 1 single line, zero wireframe echo circles around badge,
+            // and Cute Bubble-Stack staggers HH upper-left and MM lower-right.
+            let mut two_digit_pos: Vec<Pos2> = Vec::new();
             for cs in &out.shapes {
                 if let egui::Shape::Text(ts) = &cs.shape {
                     let txt = ts.galley.text();
                     if txt.starts_with("Good ") {
                         assert_eq!(ts.galley.rows.len(), 1, "greeting wrapped: {txt:?}");
                     }
+                    if txt.len() == 2 && txt.chars().all(|c| c.is_ascii_digit()) {
+                        two_digit_pos.push(ts.pos);
+                    }
                 }
                 if let egui::Shape::Circle(c) = &cs.shape {
                     if card_rect.contains(c.center) {
-                        assert!(c.center.x + c.radius <= card_rect.right() + 0.5);
+                        assert_eq!(
+                            c.stroke,
+                            Stroke::NONE,
+                            "Clock badge must not draw thin wireframe echo rings"
+                        );
                     }
                 }
+            }
+            if two_digit_pos.len() == 2 {
+                assert!(
+                    two_digit_pos[1].x > two_digit_pos[0].x + 12.0
+                        && two_digit_pos[1].y > two_digit_pos[0].y + 12.0,
+                    "Bubble-Stack MM must stagger lower-right of HH: {two_digit_pos:?}"
+                );
             }
         }
     }
@@ -7353,9 +7220,33 @@ mod tests {
         }
         let bal = solve_bento_surface_roles(&custom_all_visible, M3eBentoColorStrategy::Balanced);
         assert_eq!(bal[WIDGET_PLAYER_CONTROLS], BentoSurfaceRole::SurfaceContainerHigh);
-        assert_eq!(bal[WIDGET_CLOCK], BentoSurfaceRole::TertiaryContainer);
+        assert_eq!(bal[WIDGET_CLOCK], BentoSurfaceRole::SecondaryContainer);
         let expr = solve_bento_surface_roles(&custom_all_visible, M3eBentoColorStrategy::Expressive);
         assert_eq!(expr[WIDGET_CLOCK], BentoSurfaceRole::PrimaryContainer);
+
+        // Verify 4 Listening Stats tiles stay in the same primary hue family with WCAG >= 4.5.
+        for is_dark in [true, false] {
+            let p = generate_palette(
+                DEFAULT_M3E_SEED,
+                M3eColorScheme::Expressive,
+                M3eContrast::Standard,
+                is_dark,
+            );
+            let (_pl, _pc, prim_h) = rgb_to_oklch(p.primary.r(), p.primary.g(), p.primary.b());
+            let tones = stats_tile_tones(&p, is_dark);
+            for (bg, fg, _, _) in tones {
+                assert!(
+                    contrast_ratio(fg, bg) >= 4.5,
+                    "stats tile text contrast < 4.5 (dark={is_dark})"
+                );
+                let (_l, _c, h) = rgb_to_oklch(bg.r(), bg.g(), bg.b());
+                let diff = ((h - prim_h + 540.0).rem_euclid(360.0) - 180.0).abs();
+                assert!(
+                    diff <= 14.0,
+                    "stats tile hue drifted {diff:.1} deg from primary hue family (dark={is_dark})"
+                );
+            }
+        }
     }
 
     #[test]

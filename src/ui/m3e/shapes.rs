@@ -1377,9 +1377,8 @@ fn can_place_backdrop_shape(
     })
 }
 
-/// Deterministically generates M3E backdrop anchor shapes: `Minimal` preserves strict
-/// `BACKDROP_MIN_GAP_PX` spacing, while expressive presets (`Editorial`, `Tension`, `Gallery`, `Flow`)
-/// pair 35–65% sweeping wave ribbons with organic perimeter accents.
+/// Deterministically generates M3E backdrop anchor shapes with strict `BACKDROP_MIN_GAP_PX`
+/// zero-overlap spacing across all 5 presets, pairing cleanly with 35–65% sweeping wave ribbons.
 pub fn generate_backdrop_composition(
     viewport_rect: Rect,
     preset: M3eBackdropPreset,
@@ -1392,7 +1391,7 @@ pub fn generate_backdrop_composition(
     let w = viewport_rect.width();
     let h = viewport_rect.height();
     let min_dim = w.min(h);
-    let enforce_zero_overlap = preset == M3eBackdropPreset::Minimal;
+    let enforce_zero_overlap = true;
 
     let preset_salt: u64 = match preset {
         M3eBackdropPreset::Editorial => 0x1111_2222_3333_4444,
@@ -1403,36 +1402,35 @@ pub fn generate_backdrop_composition(
     };
     let mut rng = SplitMix64::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ preset_salt);
 
-    // Expressive presets place perimeter-framing tonal shapes alongside sweeping wave ribbons;
-    // Minimal preserves strict zero-overlap spacing.
+    // Non-overlapping oversized perimeter anchors paired with sweeping 35–65% wave ribbons.
     let anchor_specs: &[(f32, f32, f32, bool, u8)] = match preset {
         M3eBackdropPreset::Editorial => &[
-            (0.02, 0.14, 0.36, false, 0),
-            (0.97, 0.18, 0.34, true, 1),
-            (0.92, 0.90, 0.38, false, 2),
-            (0.14, 0.88, 0.25, false, 3),
+            (0.02, 0.10, 0.28, false, 0),
+            (0.98, 0.12, 0.27, true, 1),
+            (0.95, 0.90, 0.29, false, 2),
+            (0.08, 0.90, 0.24, false, 0),
         ],
         M3eBackdropPreset::Tension => &[
-            (0.02, 0.15, 0.37, true, 1),
-            (0.98, 0.16, 0.35, false, 0),
-            (0.88, 0.92, 0.38, false, 3),
-            (0.10, 0.84, 0.27, false, 2),
+            (0.02, 0.11, 0.28, true, 1),
+            (0.98, 0.12, 0.27, false, 0),
+            (0.92, 0.92, 0.29, false, 2),
+            (0.07, 0.89, 0.25, false, 1),
         ],
         M3eBackdropPreset::Gallery => &[
-            (0.02, 0.12, 0.35, false, 0),
-            (0.97, 0.16, 0.34, true, 1),
-            (0.06, 0.92, 0.35, false, 2),
-            (0.94, 0.88, 0.33, false, 3),
-            (0.52, 0.04, 0.22, false, 0),
+            (0.01, 0.12, 0.25, false, 0),
+            (0.99, 0.14, 0.25, true, 1),
+            (0.04, 0.92, 0.26, false, 2),
+            (0.96, 0.90, 0.25, false, 0),
+            (0.50, 0.02, 0.19, false, 1),
         ],
         M3eBackdropPreset::Minimal => &[
-            (0.00, 0.10, 0.32, false, 0),
-            (1.00, 0.92, 0.34, true, 1),
+            (0.00, 0.10, 0.30, false, 0),
+            (1.00, 0.92, 0.32, true, 1),
         ],
         M3eBackdropPreset::Flow => &[
-            (0.05, 0.16, 0.34, true, 0),
-            (0.94, 0.82, 0.36, false, 2),
-            (0.84, 0.12, 0.28, false, 1),
+            (0.03, 0.12, 0.28, true, 0),
+            (0.96, 0.88, 0.30, false, 2),
+            (0.92, 0.10, 0.25, false, 1),
         ],
     };
 
@@ -1692,80 +1690,107 @@ pub fn paint_m3e_backdrop(
                 pos2(viewport_rect.left() + fx * w, viewport_rect.top() + fy * h)
             };
 
-            // 1) 35–65% viewport-scale sweeping curved wave ribbons across all 5 presets.
-            let j0 = if seed == 0 { 0.0 } else { rng.range(-0.07, 0.07) };
-            let j1 = if seed == 0 { 0.0 } else { rng.range(-0.07, 0.07) };
+            // 1) Clean sweeping oversized organic ribbons (35–65% viewport coverage) with clear tonal depth.
+            let j0 = if seed == 0 { 0.0 } else { rng.range(-0.05, 0.05) };
+            let j1 = if seed == 0 { 0.0 } else { rng.range(-0.05, 0.05) };
             let wave_specs: &[(Pos2, Pos2, Pos2, Pos2, f32, f32, Color32)] = match preset {
                 M3eBackdropPreset::Flow => &[
                     (
-                        map_pt(-0.06, 0.72 + j0),
-                        map_pt(0.28, 0.24 + j1),
-                        map_pt(0.68, 0.88 - j0),
-                        map_pt(1.06, 0.34 - j1),
-                        min_dim * 0.24,
-                        min_dim * 0.17,
-                        unorm_tint(palette.bg_pastel, 0.36),
+                        map_pt(-0.08, 0.76 + j0),
+                        map_pt(0.28, 0.20 + j1),
+                        map_pt(0.68, 0.86 - j0),
+                        map_pt(1.08, 0.30 - j1),
+                        min_dim * 0.29,
+                        min_dim * 0.21,
+                        unorm_tint(palette.bg_pastel, 0.46),
                     ),
                     (
-                        map_pt(0.10, 1.04 + j1),
+                        map_pt(0.06, 1.06 + j1),
                         map_pt(0.36, 0.56 - j0),
-                        map_pt(0.74, 0.42 + j1),
-                        map_pt(1.04, 0.10 - j0),
-                        min_dim * 0.14,
-                        min_dim * 0.19,
-                        unorm_tint(palette.bg_lobe, 0.28),
+                        map_pt(0.74, 0.40 + j1),
+                        map_pt(1.08, 0.08 - j0),
+                        min_dim * 0.18,
+                        min_dim * 0.22,
+                        unorm_tint(palette.bg_lobe, 0.36),
                     ),
                 ],
                 M3eBackdropPreset::Editorial => &[
                     (
-                        map_pt(-0.05, 0.82 + j0),
-                        map_pt(0.32, 0.44 - j1),
-                        map_pt(0.62, 0.92 + j0),
-                        map_pt(1.05, 0.48 - j1),
-                        min_dim * 0.22,
+                        map_pt(-0.08, 0.84 + j0),
+                        map_pt(0.30, 0.42 - j1),
+                        map_pt(0.64, 0.92 + j0),
+                        map_pt(1.08, 0.46 - j1),
+                        min_dim * 0.28,
+                        min_dim * 0.19,
+                        unorm_tint(palette.bg_pastel, 0.44),
+                    ),
+                    (
+                        map_pt(-0.06, 0.30 - j1),
+                        map_pt(0.38, 0.08 + j0),
+                        map_pt(0.74, 0.38 - j1),
+                        map_pt(1.08, 0.14 + j0),
+                        min_dim * 0.17,
                         min_dim * 0.15,
-                        unorm_tint(palette.bg_pastel, 0.32),
+                        unorm_tint(palette.bg_scallop, 0.34),
                     ),
                 ],
                 M3eBackdropPreset::Tension => &[
                     (
-                        map_pt(-0.06, 0.22 + j0),
-                        map_pt(0.34, 0.62 - j1),
-                        map_pt(0.70, 0.14 + j0),
-                        map_pt(1.06, 0.58 - j1),
+                        map_pt(-0.08, 0.20 + j0),
+                        map_pt(0.32, 0.68 - j1),
+                        map_pt(0.70, 0.12 + j0),
+                        map_pt(1.08, 0.62 - j1),
+                        min_dim * 0.26,
                         min_dim * 0.20,
+                        unorm_tint(palette.bg_lobe, 0.44),
+                    ),
+                    (
+                        map_pt(-0.06, 0.96 - j1),
+                        map_pt(0.42, 0.72 + j0),
+                        map_pt(0.76, 0.98 - j1),
+                        map_pt(1.08, 0.74 + j0),
                         min_dim * 0.16,
-                        unorm_tint(palette.bg_lobe, 0.31),
+                        min_dim * 0.18,
+                        unorm_tint(palette.bg_pastel, 0.34),
                     ),
                 ],
                 M3eBackdropPreset::Gallery => &[
                     (
-                        map_pt(-0.04, 0.54 + j0),
-                        map_pt(0.28, 0.18 + j1),
-                        map_pt(0.72, 0.78 - j0),
-                        map_pt(1.05, 0.30 + j1),
-                        min_dim * 0.21,
-                        min_dim * 0.18,
-                        unorm_tint(palette.bg_scallop, 0.30),
+                        map_pt(-0.08, 0.56 + j0),
+                        map_pt(0.28, 0.16 + j1),
+                        map_pt(0.72, 0.80 - j0),
+                        map_pt(1.08, 0.28 + j1),
+                        min_dim * 0.27,
+                        min_dim * 0.22,
+                        unorm_tint(palette.bg_scallop, 0.42),
+                    ),
+                    (
+                        map_pt(0.08, 1.04 - j0),
+                        map_pt(0.44, 0.66 + j1),
+                        map_pt(0.78, 0.56 - j0),
+                        map_pt(1.08, 0.82 + j1),
+                        min_dim * 0.16,
+                        min_dim * 0.19,
+                        unorm_tint(palette.bg_lobe, 0.34),
                     ),
                 ],
                 M3eBackdropPreset::Minimal => &[
                     (
-                        map_pt(0.18, 1.04 + j0),
-                        map_pt(0.40, 0.62 - j1),
-                        map_pt(0.72, 0.72 + j0),
-                        map_pt(1.05, 0.36 - j1),
-                        min_dim * 0.16,
-                        min_dim * 0.12,
-                        unorm_tint(palette.bg_pastel, 0.24),
+                        map_pt(0.10, 1.06 + j0),
+                        map_pt(0.38, 0.58 - j1),
+                        map_pt(0.72, 0.74 + j0),
+                        map_pt(1.08, 0.32 - j1),
+                        min_dim * 0.22,
+                        min_dim * 0.17,
+                        unorm_tint(palette.bg_pastel, 0.34),
                     ),
                 ],
             };
             for &(p0, p1, p2, p3, w0, w1, col) in wave_specs {
-                out.push(build_aa_wave_ribbon_shape([p0, p1, p2, p3], w0, w1, 56, col));
+                out.push(build_aa_wave_ribbon_shape([p0, p1, p2, p3], w0, w1, 64, col));
             }
 
-            // 2) Sweeping dashed contour curve for Flow or anchor halo contour.
+            // 2) Soft dashed accent ribbon curve for Flow (or single subtle perimeter contour).
             if preset == M3eBackdropPreset::Flow {
                 let dash_cb = CubicBezier {
                     p0: [map_pt(0.02, 0.44 + j0).x, map_pt(0.02, 0.44 + j0).y],
@@ -1784,7 +1809,7 @@ pub fn paint_m3e_backdrop(
                     &curve_pts,
                     12.0,
                     10.0,
-                    Stroke::new(1.5_f32, unorm_tint(palette.bg_dash, 0.28)),
+                    Stroke::new(1.5_f32, unorm_tint(palette.bg_dash, 0.30)),
                 );
             }
 
@@ -1793,10 +1818,9 @@ pub fn paint_m3e_backdrop(
                 let poly = rotate_polygon(inst.kind.polygon(), inst.rotation_rad);
                 let rect = Rect::from_center_size(inst.center, Vec2::splat(inst.radius * 2.0));
                 let fill = match inst.tone_slot {
-                    0 => unorm_tint(palette.bg_pastel, 0.28),
-                    1 => unorm_tint(palette.bg_lobe, 0.25),
-                    2 => unorm_tint(palette.bg_scallop, 0.23),
-                    _ => unorm_tint(palette.tertiary, 0.20),
+                    0 => unorm_tint(palette.bg_pastel, 0.32),
+                    1 => unorm_tint(palette.bg_lobe, 0.29),
+                    _ => unorm_tint(palette.bg_scallop, 0.27),
                 };
                 if let Some(shape) = build_polygon_mesh_shape(
                     rect,
@@ -1820,7 +1844,7 @@ pub fn paint_m3e_backdrop(
                         &low_seg,
                         dash_px,
                         dash_px,
-                        Stroke::new(1.4_f32, unorm_tint(palette.bg_dash, 0.24)),
+                        Stroke::new(1.4_f32, unorm_tint(palette.bg_dash, 0.26)),
                     );
                 }
             }
@@ -1830,6 +1854,168 @@ pub fn paint_m3e_backdrop(
 
     for shape in shapes {
         clipped.add(shape);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SubmergedWaveCacheKey {
+    w_q: i32,
+    h_q: i32,
+    cr_nw: u8,
+    cr_ne: u8,
+    cr_sw: u8,
+    cr_se: u8,
+    variant: u8,
+    layer: u8,
+}
+
+thread_local! {
+    static SUBMERGED_WAVE_LRU: RefCell<BoundedMeshLru<SubmergedWaveCacheKey, 64>> =
+        RefCell::new(BoundedMeshLru::new());
+}
+
+/// Evaluates normalized top-edge Y (`0.0 = top`, `1.0 = bottom`) of a smooth cubic-Bézier
+/// submerged wave crest across `u` in `0.0..=1.0`.
+fn submerged_wave_crest_y(variant: u8, layer: u8, u: f32) -> f32 {
+    let shift = if layer == 0 { 0.0_f32 } else { 0.11_f32 };
+    let (y0, y1, y2, y3) = match variant % 5 {
+        // Variant 0 (Today): sweeping upward crest toward right (54–68% submerged).
+        0 => (0.56, 0.48, 0.26, 0.34),
+        // Variant 1 (Last 7d): gentle rolling double-shoulder wave.
+        1 => (0.36, 0.62, 0.26, 0.44),
+        // Variant 2 (Streak): high left shoulder tapering smoothly right.
+        2 => (0.32, 0.28, 0.56, 0.58),
+        // Variant 3 (Total tracks): centered calm organic dome.
+        3 => (0.56, 0.24, 0.24, 0.56),
+        // Variant 4 (Clock): soft lower-half horizon cradling Bubble-Stack digits.
+        _ => (0.62, 0.48, 0.66, 0.50),
+    };
+    let cb = CubicBezier {
+        p0: [0.0, (y0 + shift).clamp(0.18, 0.88)],
+        p1: [0.34, (y1 + shift).clamp(0.18, 0.88)],
+        p2: [0.66, (y2 + shift).clamp(0.18, 0.88)],
+        p3: [1.0, (y3 + shift).clamp(0.18, 0.88)],
+    };
+    cb.eval(u.clamp(0.0, 1.0))[1]
+}
+
+fn build_submerged_wave_mesh(
+    w: f32,
+    h: f32,
+    corner_radius: CornerRadius,
+    variant: u8,
+    layer: u8,
+) -> ClippedMeshParts {
+    let local_rect = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+    let clip_rect = local_rect.shrink(0.5);
+    let segs = 40usize;
+    let mut raw = Vec::with_capacity(segs + 24);
+    let mut max_crest_y = clip_rect.top();
+    for i in 0..=segs {
+        let u = i as f32 / segs as f32;
+        let x = clip_rect.left() + clip_rect.width() * u;
+        let y = clip_rect.top() + clip_rect.height() * submerged_wave_crest_y(variant, layer, u);
+        max_crest_y = max_crest_y.max(y);
+        raw.push(pos2(x, y));
+    }
+    let first_crest_y = raw[0].y;
+    let last_crest_y = raw[raw.len() - 1].y;
+    // Trace bottom-right and bottom-left rounded corners only below the crest endpoints
+    // so short tiles with large corner radii never fold upward.
+    let r_se = f32::from(corner_radius.se)
+        .min(clip_rect.width() * 0.5)
+        .min(clip_rect.height() * 0.5);
+    let r_sw = f32::from(corner_radius.sw)
+        .min(clip_rect.width() * 0.5)
+        .min(clip_rect.height() * 0.5);
+    let se_c = pos2(clip_rect.right() - r_se, clip_rect.bottom() - r_se);
+    let se_start_a = if r_se > 1e-3 && last_crest_y > se_c.y {
+        ((last_crest_y - se_c.y) / r_se).clamp(0.0, 1.0).asin()
+    } else {
+        0.0
+    };
+    for s in 0..=8 {
+        let a = se_start_a + (FRAC_PI_2 - se_start_a) * (s as f32 / 8.0);
+        raw.push(pos2(se_c.x + r_se * a.cos(), se_c.y + r_se * a.sin()));
+    }
+    let sw_c = pos2(clip_rect.left() + r_sw, clip_rect.bottom() - r_sw);
+    let sw_end_a = if r_sw > 1e-3 && first_crest_y > sw_c.y {
+        PI - ((first_crest_y - sw_c.y) / r_sw).clamp(0.0, 1.0).asin()
+    } else {
+        PI
+    };
+    for s in 0..=8 {
+        let a = FRAC_PI_2 + (sw_end_a - FRAC_PI_2) * (s as f32 / 8.0);
+        raw.push(pos2(sw_c.x + r_sw * a.cos(), sw_c.y + r_sw * a.sin()));
+    }
+    // Keep fan center strictly inside the lower wave body and clip_rect.
+    let center_y = ((max_crest_y + clip_rect.bottom()) * 0.5)
+        .clamp(clip_rect.top() + 2.0, clip_rect.bottom() - 2.0);
+    let center = pos2(clip_rect.center().x, center_y);
+    let mut boundary = Vec::with_capacity(raw.len());
+    for pt in raw {
+        if rounded_rect_sdf_per_corner(clip_rect, corner_radius, pt) <= 0.0 {
+            boundary.push(pt);
+        } else {
+            let mut lo = 0.0_f32;
+            let mut hi = 1.0_f32;
+            for _ in 0..10 {
+                let mid = 0.5 * (lo + hi);
+                let probe = center + (pt - center) * mid;
+                if rounded_rect_sdf_per_corner(clip_rect, corner_radius, probe) <= 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            boundary.push(center + (pt - center) * lo);
+        }
+    }
+    finalize_clipped_boundary(clip_rect, corner_radius, center, &boundary)
+}
+
+/// Paints a single clean two-tone submerged organic wave filling the lower `50–70%` of `card_rect`,
+/// strictly clipped to `corner_radius` with `1.25px` AA feathering and LRU mesh caching.
+pub fn paint_submerged_card_wave(
+    painter: &Painter,
+    card_rect: Rect,
+    corner_radius: CornerRadius,
+    variant: u8,
+    back_fill: Color32,
+    front_fill: Color32,
+) {
+    if card_rect.width() <= 6.0 || card_rect.height() <= 6.0 {
+        return;
+    }
+    let w_q = (card_rect.width() * 2.0).round() as i32;
+    let h_q = (card_rect.height() * 2.0).round() as i32;
+    for (layer, fill) in [(0_u8, back_fill), (1_u8, front_fill)] {
+        if fill == Color32::TRANSPARENT {
+            continue;
+        }
+        let key = SubmergedWaveCacheKey {
+            w_q,
+            h_q,
+            cr_nw: corner_radius.nw,
+            cr_ne: corner_radius.ne,
+            cr_sw: corner_radius.sw,
+            cr_se: corner_radius.se,
+            variant: variant % 5,
+            layer,
+        };
+        SUBMERGED_WAVE_LRU.with(|cell| {
+            let mut lru = cell.borrow_mut();
+            let cached = lru.get_or_build(key, || {
+                build_submerged_wave_mesh(
+                    card_rect.width(),
+                    card_rect.height(),
+                    corner_radius,
+                    variant,
+                    layer,
+                )
+            });
+            emit_cached_clipped_mesh(painter, card_rect.min, cached, fill);
+        });
     }
 }
 
@@ -1845,9 +2031,56 @@ thread_local! {
         RefCell::new(BoundedMeshLru::new());
 }
 
+/// Symmetric Infinity Ribbon vertical inset from top/bottom at local `x` in `0..=w`
+/// (`breath` in px, positive breathes slightly inward).
+fn infinity_ribbon_inset(w: f32, h: f32, x: f32, breath: f32) -> f32 {
+    let cx = w * 0.5;
+    let dx = (x - cx).abs();
+    let wing_inset = (h * 0.068).clamp(4.5, 7.0);
+    let waist_inset = (h * 0.128).clamp(8.5, 12.5);
+    let swell_inset = (1.2 + breath.max(0.0) * 0.55).clamp(1.0, 3.2);
+    let wing_h = (h - 2.0 * wing_inset).max(32.0);
+    let end_r = (wing_h * 0.5).min(38.0);
+    let max_body_dx = (cx - end_r).max(40.0);
+
+    // Broad central swell safely enclosing all 5 transport controls, gently pinching at the zone seam.
+    let pinch_dx = (w * 0.255).clamp(172.0, 290.0).min(max_body_dx * 0.72);
+    let shoulder_dx = (pinch_dx + (max_body_dx - pinch_dx) * 0.55).min(max_body_dx);
+
+    let smoothstep = |t: f32| {
+        let u = t.clamp(0.0, 1.0);
+        u * u * (3.0 - 2.0 * u)
+    };
+    if dx <= pinch_dx {
+        // Central swell -> symmetric pinch waist (wide plateau over ±135px, smooth transition to pinch).
+        let plateau_dx = (pinch_dx * 0.56).min(148.0);
+        if dx <= plateau_dx {
+            let t = smoothstep(dx / plateau_dx.max(1.0));
+            swell_inset + (swell_inset + 1.4 - swell_inset) * t
+        } else {
+            let t = smoothstep((dx - plateau_dx) / (pinch_dx - plateau_dx).max(1.0));
+            (swell_inset + 1.4) + (waist_inset - (swell_inset + 1.4)) * t
+        }
+    } else if dx <= shoulder_dx {
+        let t = smoothstep((dx - pinch_dx) / (shoulder_dx - pinch_dx).max(1.0));
+        waist_inset + (wing_inset - waist_inset) * t
+    } else {
+        wing_inset
+    }
+}
+
+/// Returns `(top_y, bottom_y)` of the symmetric Infinity Ribbon silhouette in local `bar_rect`
+/// coordinates at local horizontal offset `x` (resting `breath = 0.0`).
+#[cfg(test)]
+pub fn sculpted_wave_bounds_at(w: f32, h: f32, x: f32) -> (f32, f32) {
+    let inset = infinity_ribbon_inset(w, h, x, 0.0);
+    (inset, (h - inset).max(inset + 1.0))
+}
+
 /// Paints the 4th M3E player bar silhouette (`Sculpted Wave`):
-/// a raised rounded central crest around the Play button flanked by a graceful concave waist
-/// tapering into rounded left/right pill wings, with a `1.25px` AA feather ring.
+/// a symmetric top-and-bottom **Infinity Ribbon** with continuous cubic Bézier contours that
+/// gently pinch between Left Track | Center Transport | Right Seek/Vol zones and swell broadly
+/// around the entire 5-button center transport cluster, with a `1.25px` AA feather ring.
 pub fn paint_sculpted_wave_playbar(
     painter: &Painter,
     bar_rect: Rect,
@@ -1861,7 +2094,7 @@ pub fn paint_sculpted_wave_playbar(
     let w = bar_rect.width();
     let h = bar_rect.height();
     let breath = if is_playing && breath_phase.is_finite() {
-        breath_phase.sin() * 2.2
+        (breath_phase.sin() * 0.5 + 0.5) * 2.0
     } else {
         0.0
     };
@@ -1882,97 +2115,48 @@ pub fn paint_sculpted_wave_playbar(
         let cached = lru.get_or_build(key, || {
             let local_rect = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
             let cx = local_rect.center().x;
-            let wing_top = 10.0;
-            let crest_top = (2.0 + quant_breath).max(0.5);
-            let bot = h - 2.0;
-            let wing_h = (bot - wing_top).max(32.0);
-            let end_r = (wing_h * 0.48).min(36.0);
-            let crest_half_w = (w * 0.085).clamp(44.0, 74.0);
-            let waist_half_w = crest_half_w + (w * 0.055).clamp(24.0, 48.0);
+            let wing_inset = (h * 0.068).clamp(4.5, 7.0);
+            let wing_h = (h - 2.0 * wing_inset).max(32.0);
+            let end_r = (wing_h * 0.5).min(38.0);
             let left_x = end_r;
             let right_x = w - end_r;
 
-            let mut boundary: Vec<Pos2> = Vec::with_capacity(112);
-            let push_cubic = |pts: &mut Vec<Pos2>, p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, segs: usize| {
-                let cb = CubicBezier {
-                    p0: [p0.x, p0.y],
-                    p1: [p1.x, p1.y],
-                    p2: [p2.x, p2.y],
-                    p3: [p3.x, p3.y],
-                };
-                for s in 0..segs {
-                    let v = cb.eval(s as f32 / segs as f32);
-                    pts.push(pos2(v[0], v[1]));
-                }
-            };
+            let body_segs = 72usize;
+            let cap_segs = 18usize;
+            let mut boundary: Vec<Pos2> = Vec::with_capacity(body_segs * 2 + cap_segs * 2 + 4);
 
-            let lw_start = pos2(left_x, wing_top);
-            let lw_waist = pos2((cx - waist_half_w).max(left_x + 12.0), wing_top + 2.5);
-            let crest_l = pos2((cx - crest_half_w * 0.55).max(lw_waist.x + 10.0), crest_top + 1.5);
-            let crest_peak = pos2(cx, crest_top);
-            let crest_r = pos2((cx + crest_half_w * 0.55).min(right_x - 22.0), crest_top + 1.5);
-            let rw_waist = pos2((cx + waist_half_w).min(right_x - 12.0), wing_top + 2.5);
-            let rw_end = pos2(right_x, wing_top);
+            // Top contour: left wing -> left pinch -> broad center swell -> right pinch -> right wing.
+            for s in 0..=body_segs {
+                let u = s as f32 / body_segs as f32;
+                let x = left_x + (right_x - left_x) * u;
+                let top_y = infinity_ribbon_inset(w, h, x, quant_breath);
+                boundary.push(pos2(x, top_y));
+            }
 
-            boundary.push(lw_start);
-            push_cubic(
-                &mut boundary,
-                lw_waist,
-                pos2(lw_waist.x + 18.0, wing_top + 3.5),
-                pos2(crest_l.x - 14.0, crest_top + 2.5),
-                crest_l,
-                14,
-            );
-            push_cubic(
-                &mut boundary,
-                crest_l,
-                pos2(crest_l.x + 12.0, crest_top),
-                pos2(crest_peak.x - 14.0, crest_top),
-                crest_peak,
-                10,
-            );
-            push_cubic(
-                &mut boundary,
-                crest_peak,
-                pos2(crest_peak.x + 14.0, crest_top),
-                pos2(crest_r.x - 12.0, crest_top),
-                crest_r,
-                10,
-            );
-            push_cubic(
-                &mut boundary,
-                crest_r,
-                pos2(crest_r.x + 14.0, crest_top + 2.5),
-                pos2(rw_waist.x - 18.0, wing_top + 3.5),
-                rw_waist,
-                14,
-            );
-            boundary.push(rw_end);
-
-            let right_cap_c = pos2(right_x, (wing_top + bot) * 0.5);
+            // Right semicircular cap centered on mid_y.
+            let mid_y = h * 0.5;
             let cap_rx = end_r;
             let cap_ry = wing_h * 0.5;
-            for s in 1..=16 {
-                let a = -FRAC_PI_2 + PI * (s as f32 / 16.0);
-                boundary.push(pos2(right_cap_c.x + cap_rx * a.cos(), right_cap_c.y + cap_ry * a.sin()));
+            for s in 1..cap_segs {
+                let a = -FRAC_PI_2 + PI * (s as f32 / cap_segs as f32);
+                boundary.push(pos2(right_x + cap_rx * a.cos(), mid_y + cap_ry * a.sin()));
             }
 
-            let bot_mid_y = bot - 1.5 - quant_breath.max(0.0) * 0.35;
-            push_cubic(
-                &mut boundary,
-                pos2(rw_waist.x, bot),
-                pos2(cx + crest_half_w * 0.6, bot_mid_y),
-                pos2(cx - crest_half_w * 0.6, bot_mid_y),
-                pos2(lw_waist.x, bot),
-                14,
-            );
-            let left_cap_c = pos2(left_x, (wing_top + bot) * 0.5);
-            for s in 0..16 {
-                let a = FRAC_PI_2 + PI * (s as f32 / 16.0);
-                boundary.push(pos2(left_cap_c.x + cap_rx * a.cos(), left_cap_c.y + cap_ry * a.sin()));
+            // Bottom contour: exact mirror of top contour right-to-left.
+            for s in 0..=body_segs {
+                let u = 1.0 - (s as f32 / body_segs as f32);
+                let x = left_x + (right_x - left_x) * u;
+                let bot_y = h - infinity_ribbon_inset(w, h, x, quant_breath);
+                boundary.push(pos2(x, bot_y));
             }
 
-            let center = pos2(cx, (crest_top + bot) * 0.52);
+            // Left semicircular cap centered on mid_y.
+            for s in 1..cap_segs {
+                let a = FRAC_PI_2 + PI * (s as f32 / cap_segs as f32);
+                boundary.push(pos2(left_x + cap_rx * a.cos(), mid_y + cap_ry * a.sin()));
+            }
+
+            let center = pos2(cx, mid_y);
             finalize_clipped_boundary(local_rect, CornerRadius::same(0), center, &boundary)
         });
         emit_cached_clipped_mesh(painter, bar_rect.min, cached, fill);
@@ -3774,17 +3958,15 @@ mod tests {
                             placed[i].radius
                         );
                         assert!(placed[i].radius.is_finite() && placed[i].radius > 0.0);
-                        if preset == M3eBackdropPreset::Minimal {
-                            for j in (i + 1)..placed.len() {
-                                let dist = placed[i].center.distance(placed[j].center);
-                                let min_req =
-                                    placed[i].radius + placed[j].radius + BACKDROP_MIN_GAP_PX;
-                                assert!(
-                                    dist >= min_req,
-                                    "Overlap in Minimal seed={seed} vp={:?}: shape {i} & {j} dist={dist:.2} < min_req={min_req:.2}",
-                                    vp.size()
-                                );
-                            }
+                        for j in (i + 1)..placed.len() {
+                            let dist = placed[i].center.distance(placed[j].center);
+                            let min_req =
+                                placed[i].radius + placed[j].radius + BACKDROP_MIN_GAP_PX;
+                            assert!(
+                                dist >= min_req,
+                                "Overlap in {preset:?} seed={seed} vp={:?}: shape {i} & {j} dist={dist:.2} < min_req={min_req:.2}",
+                                vp.size()
+                            );
                         }
 
                         let poly = rotate_polygon(
@@ -4342,5 +4524,47 @@ mod tests {
             format!("{f3:?}"),
             "changing backdrop_seed must produce a distinct cached backdrop geometry"
         );
+    }
+
+    #[test]
+    fn sculpted_wave_infinity_ribbon_is_symmetric_and_encloses_all_5_transport_controls() {
+        let w = 1120.0_f32;
+        let h = 90.0_f32;
+        let cx = w * 0.5;
+        for dx in [0.0_f32, 60.0, 122.0, 220.0, 285.0, 420.0] {
+            let (tl, bl) = sculpted_wave_bounds_at(w, h, cx - dx);
+            let (tr, br) = sculpted_wave_bounds_at(w, h, cx + dx);
+            assert!((tl - tr).abs() < 1e-4, "left/right top asymmetry at dx={dx}");
+            assert!((bl - br).abs() < 1e-4, "left/right bottom asymmetry at dx={dx}");
+            assert!(
+                ((tl + bl) * 0.5 - h * 0.5).abs() < 1e-4,
+                "top/bottom asymmetry around mid_y at dx={dx}: top={tl}, bot={bl}"
+            );
+        }
+
+        // Center swell must be taller than the zone-seam pinch waist, and every transport
+        // button (Shuffle..Repeat spanning ±122px) + seek row (8px..82px) sits safely inside.
+        let (c_top, c_bot) = sculpted_wave_bounds_at(w, h, cx);
+        let (shuf_top, shuf_bot) = sculpted_wave_bounds_at(w, h, cx - 122.0);
+        let (pinch_top, pinch_bot) = sculpted_wave_bounds_at(w, h, cx - w * 0.255);
+        assert!((c_bot - c_top) > (pinch_bot - pinch_top) + 12.0, "expected distinct pinch waist");
+        assert!(shuf_top <= 4.0 && shuf_bot >= h - 4.0, "Shuffle/Repeat must fit inside central swell: top={shuf_top}, bot={shuf_bot}");
+        assert!(8.0 - shuf_top >= 4.0 && shuf_bot - (h - 8.0) >= 4.0, "expected >= 4px margin around transport controls");
+
+        // Verify submerged card wave stays strictly bounded and valid even on short rounded tiles.
+        for (tw, th, r) in [(84.0_f32, 30.0_f32, 18_u8), (180.0, 96.0, 22), (260.0, 180.0, 32)] {
+            let cr = CornerRadius::same(r);
+            for variant in 0..5u8 {
+                for layer in 0..2u8 {
+                    let (rel_pts, _feather, _center, tris) =
+                        build_submerged_wave_mesh(tw, th, cr, variant, layer);
+                    assert!(!tris.is_empty());
+                    for &[px, py] in &rel_pts {
+                        assert!(px.is_finite() && py.is_finite());
+                        assert!((0.0..=tw).contains(&px) && (0.0..=th).contains(&py));
+                    }
+                }
+            }
+        }
     }
 }

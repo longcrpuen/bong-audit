@@ -415,13 +415,13 @@ fn scheme_spec(seed: [u8; 3], scheme: M3eColorScheme) -> SchemeSpec {
 
     match scheme {
         M3eColorScheme::Expressive => SchemeSpec {
-            primary_h: rot(18.0),
+            primary_h: rot(6.0),
             primary_c: 0.138,
-            secondary_h: rot(135.0),
-            secondary_c: 0.108,
-            tertiary_h: rot(255.0),
-            tertiary_c: 0.132,
-            neutral_h: rot(18.0),
+            secondary_h: rot(24.0),
+            secondary_c: 0.098,
+            tertiary_h: rot(338.0),
+            tertiary_c: 0.124,
+            neutral_h: rot(4.0),
             neutral_c: 0.014,
             neutral_var_c: 0.022,
             error_c: 0.165,
@@ -1548,6 +1548,20 @@ mod tests {
                 assert!(
                     pc <= cap,
                     "Expressive primary chroma {pc:.4} exceeded {cap} for seed={seed:?} dark={is_dark}"
+                );
+
+                // Analogous tonal harmony: secondary & tertiary stay close to seed hue (zero triadic clash).
+                let (_sl2, _sc2, sh) = rgb_to_oklch(p.secondary.r(), p.secondary.g(), p.secondary.b());
+                let (_tl, _tc, th) = rgb_to_oklch(p.tertiary.r(), p.tertiary.g(), p.tertiary.b());
+                let sec_signed = (sh - seed_h + 540.0).rem_euclid(360.0) - 180.0;
+                let tert_signed = (th - seed_h + 540.0).rem_euclid(360.0) - 180.0;
+                assert!(
+                    (12.0..=38.0).contains(&sec_signed),
+                    "Expressive secondary hue offset {sec_signed:.1} deg out of analogous band for seed={seed:?} dark={is_dark}"
+                );
+                assert!(
+                    (-34.0..=-10.0).contains(&tert_signed),
+                    "Expressive tertiary hue offset {tert_signed:.1} deg out of analogous band for seed={seed:?} dark={is_dark}"
                 );
             }
         }

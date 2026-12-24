@@ -2335,7 +2335,7 @@ impl M3eShellState {
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .on_hover_text(i18n::m3e_text(lang, M3eTextKey::EditAndPin));
                                 let (bg, fg) = if self.bento_state.edit_mode {
-                                    (palette.tertiary, palette.on_tertiary)
+                                    (palette.primary, palette.on_primary)
                                 } else {
                                     (palette.surface_container_high, palette.on_surface)
                                 };
@@ -2360,8 +2360,8 @@ impl M3eShellState {
                                     ui,
                                     i18n::m3e_text(lang, M3eTextKey::EditAndPin),
                                     self.bento_state.edit_mode,
-                                    palette.tertiary,
-                                    palette.on_tertiary,
+                                    palette.primary,
+                                    palette.on_primary,
                                     palette.surface_container_high,
                                     palette.on_surface,
                                     32.0,
@@ -2667,7 +2667,9 @@ impl M3eShellState {
             }
         };
 
-        if classic.appearance.m3e.playbar_decor_shapes {
+        if classic.appearance.m3e.playbar_decor_shapes
+            && bar_style != M3ePlayerBarStyle::SculptedWave
+        {
             const PLAYBAR_DECOR_POOL: [M3eShapeKind; 10] = [
                 M3eShapeKind::SoftBurst,
                 M3eShapeKind::Cookie9,
@@ -3111,18 +3113,34 @@ impl M3eShellState {
                 );
 
                 // Center zone (mathematically centered on bar_rect.center().x):
-                // Top row (44 px): Shuffle (38) · 10 · Prev (40) · 10 · Play (44) · 10 · Next (40) · 10 · Repeat (38)
-                // Bottom row (22 px, 4 px gap): `m3e_seekbar_with_timestamps`.
+                // Top row (44 px): Shuffle (40) · 10 · Prev (40) · 10 · Play (44) · 10 · Next (40) · 10 · Repeat (40)
+                // Bottom row (22–24 px): `m3e_seekbar_with_timestamps`, optically centered inside the ribbon swell.
                 ui.scope_builder(
                     UiBuilder::new()
                         .id_salt("m3e_shared_bar_center")
                         .max_rect(center_rect),
                     |ui| {
                         ui.set_clip_rect(center_rect.intersect(ui.clip_rect()));
-                        let top_row_top = bar_rect.top() + 7.0;
+                        let transport_h = 44.0_f32;
+                        let seek_gap = if bar_style == M3ePlayerBarStyle::SculptedWave {
+                            6.0_f32
+                        } else {
+                            4.0_f32
+                        };
+                        let seek_h = if bar_style == M3ePlayerBarStyle::SculptedWave {
+                            24.0_f32
+                        } else {
+                            22.0_f32
+                        };
+                        let stack_h = transport_h + seek_gap + seek_h;
+                        let top_row_top = if bar_style == M3ePlayerBarStyle::SculptedWave {
+                            (bar_rect.center().y - stack_h * 0.5).max(bar_rect.top() + 6.0)
+                        } else {
+                            bar_rect.top() + 7.0
+                        };
                         let top_row_rect = Rect::from_min_size(
                             pos2(center_rect.left(), top_row_top),
-                            vec2(center_rect.width(), 44.0),
+                            vec2(center_rect.width(), transport_h),
                         );
                         ui.scope_builder(
                             UiBuilder::new()
@@ -3268,8 +3286,8 @@ impl M3eShellState {
                         );
 
                         let seek_row_rect = Rect::from_min_size(
-                            pos2(center_rect.left(), top_row_rect.bottom() + 4.0),
-                            vec2(center_rect.width(), 22.0),
+                            pos2(center_rect.left(), top_row_rect.bottom() + seek_gap),
+                            vec2(center_rect.width(), seek_h),
                         );
                         ui.scope_builder(
                             UiBuilder::new()
@@ -5094,11 +5112,7 @@ fn render_home_single_tracks_grid(
                                 .truncate()
                                 .selectable(false),
                             );
-                            let link_col = if is_active {
-                                palette.tertiary
-                            } else {
-                                palette.primary
-                            };
+                            let link_col = palette.primary;
                             let art_hovered = ui.rect_contains_pointer(text_rect);
                             let art_col = if art_hovered || is_active {
                                 unorm_tint(link_col, row_alpha)
@@ -5784,11 +5798,7 @@ fn render_explore_tab(
                                                     )
                                                     .truncate(),
                                                 );
-                                                let link_col = if is_active {
-                                                    palette.tertiary
-                                                } else {
-                                                    palette.primary
-                                                };
+                                                let link_col = palette.primary;
                                                 let art_col = if ui.rect_contains_pointer(text_rect)
                                                     || is_active
                                                 {
@@ -6040,10 +6050,10 @@ fn render_search_tab(
                                         ui,
                                         i18n::tr(lang, "Phát ngay", "Play"),
                                         true,
-                                        palette.tertiary,
-                                        palette.on_tertiary,
-                                        palette.tertiary,
-                                        palette.on_tertiary,
+                                        palette.primary,
+                                        palette.on_primary,
+                                        palette.primary,
+                                        palette.on_primary,
                                         38.0,
                                     )
                                     .clicked()
@@ -6507,10 +6517,10 @@ fn render_playlist_detail_view(
                                         ui,
                                         play_all_lbl,
                                         true,
-                                        palette.tertiary,
-                                        palette.on_tertiary,
-                                        palette.tertiary,
-                                        palette.on_tertiary,
+                                        palette.primary,
+                                        palette.on_primary,
+                                        palette.primary,
+                                        palette.on_primary,
                                         36.0,
                                     )
                                     .clicked()
@@ -6855,11 +6865,7 @@ fn render_spacious_track_rows(
                     .truncate()
                     .selectable(false),
                 );
-                let link_col = if is_active {
-                    palette.tertiary
-                } else {
-                    palette.primary
-                };
+                let link_col = palette.primary;
                 let art_col = if ui.rect_contains_pointer(text_rect) || is_active {
                     unorm_tint(link_col, row_alpha)
                 } else {
@@ -11929,7 +11935,17 @@ mod tests {
             for cs in &out_on.shapes {
                 count_bar_meshes(&cs.shape, bar_rect, &decor_colors, &mut decor_on);
             }
-            assert!(decor_on >= 3, "playbar_decor_shapes=true must emit 3 clipped decor meshes on {style:?}");
+            if style == M3ePlayerBarStyle::SculptedWave {
+                assert_eq!(
+                    decor_on, 0,
+                    "SculptedWave must emit 0 rectangular playbar_decor_shapes so nothing protrudes outside the Infinity Ribbon"
+                );
+            } else {
+                assert!(
+                    decor_on >= 3,
+                    "playbar_decor_shapes=true must emit 3 clipped decor meshes on {style:?}"
+                );
+            }
 
             if style == M3ePlayerBarStyle::ExpressiveDock {
                 let mut islands = Vec::new();

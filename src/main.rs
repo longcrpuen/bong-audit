@@ -305,8 +305,9 @@ impl VisibilityGate {
     }
 }
 
-/// Scroll input / inertial glide is capped at an exact integer VSync divisor `<= 60 Hz`.
-pub(crate) const SCROLL_TARGET_HZ: f64 = 60.0;
+/// Scroll input / inertial glide uses an exact integer VSync divisor `<= 85 Hz`
+/// (`72 FPS` on 144 Hz, `82.5 FPS` on 165 Hz, `60 FPS` on 120/60 Hz).
+pub(crate) const SCROLL_TARGET_HZ: f64 = 85.0;
 /// Non-scroll UI animations (hover, `arrive::item`, fades) run at an exact integer divisor `<= 60 Hz`.
 pub(crate) const UI_TARGET_HZ: f64 = 60.0;
 /// Active Bento Hero / Focus Disc motion target (`48 FPS` on 144 Hz, `60 FPS` on 120/60 Hz).
@@ -2289,13 +2290,14 @@ mod tests {
         use PaceMode::{Disc, Equalizer, Paused, Scroll, Seekbar, Shader, Ui};
         // (monitor Hz, scroll, ui, disc, shader)
         for (hz, scroll, ui, disc, shader) in [
-            (240.0, 60.0, 60.0, 60.0, 240.0 / 7.0),
-            (144.0, 48.0, 48.0, 48.0, 36.0),
+            (240.0, 80.0, 60.0, 60.0, 240.0 / 7.0),
+            (165.0, 82.5, 55.0, 55.0, 33.0),
+            (144.0, 72.0, 48.0, 48.0, 36.0),
             (120.0, 60.0, 60.0, 60.0, 30.0),
             (60.0, 60.0, 60.0, 60.0, 30.0),
         ] {
             assert_eq!(FramePacer::fps(hz, Scroll), scroll);
-            assert!(FramePacer::fps(hz, Scroll) <= 60.0);
+            assert!(FramePacer::fps(hz, Scroll) <= 90.0);
             assert_eq!(FramePacer::fps(hz, Ui), ui);
             assert!(FramePacer::fps(hz, Ui) <= 60.0);
             assert_eq!(FramePacer::fps(hz, Disc), disc);
@@ -2322,9 +2324,9 @@ mod tests {
         let t0 = Instant::now();
         let mut pacer = FramePacer::new(t0);
         pacer.monitor_hz = 144.0;
-        // Exact integer divisors on 144 Hz: Scroll=48, Ui=48, Disc=48, Equalizer=24 (42ms), Shader=36.
+        // Exact integer divisors on 144 Hz: Scroll=72, Ui=48, Disc=48, Equalizer=24 (42ms), Shader=36.
         pacer.mode = Scroll;
-        assert_eq!(pacer.gap_for(Scroll), Duration::from_secs_f64(1.0 / 48.0));
+        assert_eq!(pacer.gap_for(Scroll), Duration::from_secs_f64(1.0 / 72.0));
         assert_eq!(pacer.min_ui_gap(), pacer.gap_for(Scroll));
         assert_eq!(pacer.gap_for(Ui), Duration::from_secs_f64(1.0 / 48.0));
         assert_eq!(pacer.gap_for(Disc), Duration::from_secs_f64(1.0 / 48.0));
@@ -2332,12 +2334,12 @@ mod tests {
         assert_eq!(pacer.gap_for(Shader), Duration::from_secs_f64(1.0 / 36.0));
         assert_eq!(pacer.gap_for(Seekbar), Duration::from_millis(250));
 
-        // First frame runs immediately; a 1000 Hz event 1 ms later is held to the 48 FPS scroll gap (~20.83 ms).
+        // First frame runs immediately; a 1000 Hz event 1 ms later is held to the 72 FPS scroll gap (~13.89 ms).
         assert_eq!(pacer.remaining_gap(t0), None);
         pacer.mark_frame_start(t0);
         let wait = pacer.remaining_gap(t0 + Duration::from_millis(1)).unwrap();
-        assert!(wait > Duration::from_millis(19) && wait < Duration::from_millis(20));
-        assert_eq!(pacer.remaining_gap(t0 + Duration::from_millis(21)), None);
+        assert!(wait > Duration::from_millis(12) && wait < Duration::from_millis(13));
+        assert_eq!(pacer.remaining_gap(t0 + Duration::from_millis(14)), None);
 
         // In Shader mode, audio/UI wakeups must honor the 36 FPS (~27.78 ms) shader gap.
         pacer.mode = Shader;
