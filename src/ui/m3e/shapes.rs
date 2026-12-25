@@ -1873,7 +1873,6 @@ pub(super) enum SubmergedShape {
     Streak,
     Tracks,
     Heatmap,
-    Clock,
     Note,
 }
 
@@ -2094,15 +2093,6 @@ fn build_submerged_mesh(
                 size.y,
                 rounding,
                 [0.48, 0.71, 0.18, 0.36],
-                layer,
-            );
-        }
-        Clock => {
-            return build_submerged_wave_mesh(
-                size.x,
-                size.y,
-                rounding,
-                [0.62, 0.48, 0.66, 0.50],
                 layer,
             );
         }
@@ -4909,7 +4899,7 @@ mod tests {
             assert!((inset_subj.width() - inset_subj.height()).abs() < 1e-3, "inset subject must lock 1:1 aspect ratio");
             assert!((base_subj.center() - inset_subj.center()).length() < 1e-3, "inset layer must stay concentric");
             assert!(base_subj.right() > rect.right() && base_subj.bottom() > rect.bottom(), "subject must bleed past bottom-right");
-            for shape in [SubmergedShape::Today, SubmergedShape::Week, SubmergedShape::Streak, SubmergedShape::Tracks, SubmergedShape::Heatmap, SubmergedShape::Clock, SubmergedShape::Note] {
+            for shape in [SubmergedShape::Today, SubmergedShape::Week, SubmergedShape::Streak, SubmergedShape::Tracks, SubmergedShape::Heatmap, SubmergedShape::Note] {
                 for layer in 0..2u8 {
                     let (rel_pts, feather, center, tris) = build_submerged_mesh(size, cr, shape, layer);
                     assert!(!tris.is_empty());

@@ -456,6 +456,20 @@ const fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClockStyle {
+    #[default]
+    Pixel2x2,
+    TiltedPill,
+    CondensedSplit,
+    LeafCookie12,
+    KineticWedge,
+    OrbitalBead,
+    ChronoEq,
+    DualChamber,
+}
+
 /// Persisted Material 3 Expressive shell preferences stored under `"m3e"` in `config.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -503,6 +517,8 @@ pub struct M3eConfig {
     #[serde(default)]
     pub show_clock_widget: bool,
     #[serde(default)]
+    pub clock_style: ClockStyle,
+    #[serde(default)]
     pub show_note_widget: bool,
     #[serde(default)]
     pub bento_color_strategy: M3eBentoColorStrategy,
@@ -546,6 +562,7 @@ impl Default for M3eConfig {
             show_heatmap_widget: false,
             show_stats_widget: false,
             show_clock_widget: false,
+            clock_style: ClockStyle::Pixel2x2,
             show_note_widget: false,
             bento_color_strategy: M3eBentoColorStrategy::Balanced,
             block_decor_level: M3eBlockDecorLevel::Expressive,
@@ -950,6 +967,7 @@ mod tests {
             show_heatmap_widget: true,
             show_stats_widget: true,
             show_clock_widget: false,
+            clock_style: ClockStyle::KineticWedge,
             show_note_widget: true,
             bento_color_strategy: M3eBentoColorStrategy::Expressive,
             block_decor_level: M3eBlockDecorLevel::Subtle,

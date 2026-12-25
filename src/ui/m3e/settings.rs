@@ -43,11 +43,11 @@ use crate::ui::m3e::controls::{
     m3e_standard_button_group, m3e_state_layer_alpha, m3e_vertical_scroll,
 };
 use crate::ui::m3e::layers::{M3eLayer, enforce_m3e_layer_stack};
-use crate::ui::m3e::motion::{PANEL_SLIDE, Spring1D, SpringSpec};
-use crate::ui::m3e::shapes::{M3eShapeKind, paint_rounded_clipped_shape_rotated};
+use crate::ui::m3e::motion::{PANEL_SLIDE, Spring1D};
+use super::{clock, studio_swatches};
 use crate::ui::state::{AccountUiState, DownloadsUiState, ViewsActions};
 use crate::ui::volume_wheel;
-use super::shell::{font_body, font_medium, font_semibold};
+use super::shell::{font_body, font_display, font_medium, font_semibold};
 
 const CURATED_HEX_SWATCHES: [&str; 6] = [
     "#7B68EE", "#4A8CFF", "#26B88A", "#E85B83", "#DFA63B", "#B9D89C",
@@ -83,9 +83,9 @@ pub enum M3eSettingsTab {
 pub struct M3eSettingsDrawerState {
     pub active_tab: M3eSettingsTab,
     open_spring: Spring1D,
-    swatch_cache_key: Option<([u8; 3], M3eContrast, bool)>,
+    swatch_cache_key: Option<([u8; 3], M3eContrast)>,
     scheme_swatches: [[Color32; 4]; 9],
-    preset_swatch_cache_key: Option<(M3eContrast, bool)>,
+    preset_swatch_cache_key: Option<M3eContrast>,
     preset_swatches: [[Color32; 4]; 11],
     hex_input: String,
     synced_hex: String,
@@ -123,8 +123,8 @@ pub struct M3eSettingsDrawerState {
     volume_step_group: DynamicButtonGroupState,
     language_group: DynamicButtonGroupState,
     close_action_group: DynamicButtonGroupState,
-    scheme_swatch_springs: [Spring1D; 9],
-    scheme_swatch_seeded: bool,
+    scheme_meshes: [studio_swatches::SwatchMesh; 9],
+    palette_meshes: [studio_swatches::SwatchMesh; PALETTE_PRESETS.len()],
 }
 
 impl Default for M3eSettingsDrawerState {
@@ -172,10 +172,8 @@ impl Default for M3eSettingsDrawerState {
             volume_step_group: DynamicButtonGroupState::default(),
             language_group: DynamicButtonGroupState::default(),
             close_action_group: DynamicButtonGroupState::default(),
-            scheme_swatch_springs: std::array::from_fn(|_| {
-                Spring1D::new(0.0, SpringSpec::from_preset(M3eMotionPreset::Expressive))
-            }),
-            scheme_swatch_seeded: false,
+            scheme_meshes: Default::default(),
+            palette_meshes: Default::default(),
         }
     }
 }
@@ -185,12 +183,11 @@ impl M3eSettingsDrawerState {
         &mut self,
         seed: [u8; 3],
         contrast: M3eContrast,
-        is_dark: bool,
     ) -> &[[Color32; 4]; 9] {
-        let key = (seed, contrast, is_dark);
+        let key = (seed, contrast);
         if self.swatch_cache_key != Some(key) {
             for (idx, &scheme) in M3eColorScheme::ALL.iter().enumerate() {
-                let pal = generate_palette(seed, scheme, contrast, is_dark);
+                let pal = generate_palette(seed, scheme, contrast, true);
                 self.scheme_swatches[idx] = [
                     pal.surface_container,
                     pal.primary,
@@ -206,21 +203,19 @@ impl M3eSettingsDrawerState {
     fn preset_swatches_for(
         &mut self,
         contrast: M3eContrast,
-        is_dark: bool,
     ) -> &[[Color32; 4]; 11] {
-        let key = (contrast, is_dark);
-        if self.preset_swatch_cache_key != Some(key) {
-            for (idx, &preset) in M3eColorPreset::ALL.iter().enumerate() {
+        if self.preset_swatch_cache_key != Some(contrast) {
+            for (idx, &preset) in PALETTE_PRESETS.iter().enumerate() {
                 let pal =
-                    palette_for_preset(preset, M3eColorScheme::Expressive, contrast, is_dark);
+                    palette_for_preset(preset, M3eColorScheme::Expressive, contrast, true);
                 self.preset_swatches[idx] = [
-                    pal.surface_container,
+                    pal.bg_base,
+                    pal.primary_container,
                     pal.primary,
-                    pal.secondary,
-                    pal.tertiary,
+                    if preset == M3eColorPreset::Monochrome { Color32::WHITE } else { pal.tertiary },
                 ];
             }
-            self.preset_swatch_cache_key = Some(key);
+            self.preset_swatch_cache_key = Some(contrast);
         }
         &self.preset_swatches
     }
@@ -597,6 +592,7 @@ pub fn render_m3e_settings_drawer(
                                     &mut out,
                                 );
                                 render_group_font_pairing(ui, appearance, &input, &mut out);
+                                render_group_clock_styles(ui, appearance, &input, &mut out);
                                 render_group_bento_color_strategy(
                                     ui,
                                     appearance,
@@ -821,6 +817,7 @@ pub fn render_m3e_full_settings_view(
                                             &input,
                                             &mut out,
                                         );
+                                        render_group_clock_styles(ui, appearance, &input, &mut out);
                                         render_group_personalization(
                                             ui,
                                             appearance,
@@ -875,6 +872,7 @@ pub fn render_m3e_full_settings_view(
                                 &mut out,
                             );
                             render_group_corner_radius(ui, appearance, &input, &mut out);
+                            render_group_clock_styles(ui, appearance, &input, &mut out);
                             render_group_seed_and_wallpaper(
                                 ui,
                                 appearance,
@@ -1052,87 +1050,31 @@ fn switch_row(
     toggled
 }
 
-#[derive(Clone, Copy)]
-struct PaletteShapeSlot {
-    kind: M3eShapeKind,
-    nx: f32,
-    ny: f32,
-    scale: f32,
-    rot: f32,
-}
-
-#[derive(Clone, Copy)]
-struct PaletteTileComp([PaletteShapeSlot; 3]);
-
-const PALETTE_TILE_COMPOSITIONS: [PaletteTileComp; 11] = [
-    // 0: Indigo
-    PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie9, nx: 0.21, ny: 0.52, scale: 0.50, rot: 0.14 },
-        PaletteShapeSlot { kind: M3eShapeKind::Clover4, nx: 0.52, ny: 0.48, scale: 0.44, rot: -0.22 },
-        PaletteShapeSlot { kind: M3eShapeKind::SoftBurst, nx: 0.81, ny: 0.54, scale: 0.42, rot: 0.28 },
-    ]),
-    // 1: OceanBlue
-    PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Clover8, nx: 0.21, ny: 0.48, scale: 0.50, rot: 0.18 },
-        PaletteShapeSlot { kind: M3eShapeKind::Arch, nx: 0.52, ny: 0.54, scale: 0.44, rot: -0.14 },
-        PaletteShapeSlot { kind: M3eShapeKind::Pill, nx: 0.81, ny: 0.48, scale: 0.42, rot: 0.36 },
-    ]),
-    // 2: Emerald
-    PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Flower, nx: 0.21, ny: 0.54, scale: 0.50, rot: -0.14 },
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie4, nx: 0.52, ny: 0.48, scale: 0.44, rot: 0.22 },
-        PaletteShapeSlot { kind: M3eShapeKind::PuffyDiamond, nx: 0.81, ny: 0.52, scale: 0.42, rot: -0.28 },
-    ]),
-    // 3: Coral
-    PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Sunny, nx: 0.21, ny: 0.48, scale: 0.50, rot: 0.12 },
-        PaletteShapeSlot { kind: M3eShapeKind::ClamShell, nx: 0.52, ny: 0.54, scale: 0.44, rot: -0.18 },
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie7, nx: 0.81, ny: 0.48, scale: 0.42, rot: 0.26 },
-    ]),
-    // 4: Sage
-    PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Puffy, nx: 0.21, ny: 0.52, scale: 0.48, rot: -0.16 },
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie12, nx: 0.52, ny: 0.48, scale: 0.46, rot: 0.20 },
-        PaletteShapeSlot { kind: M3eShapeKind::Oval, nx: 0.81, ny: 0.52, scale: 0.42, rot: -0.32 },
-    ]),
-    // 5: Teal
-    PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie6Sided, nx: 0.21, ny: 0.52, scale: 0.50, rot: 0.24 },
-        PaletteShapeSlot { kind: M3eShapeKind::Ghostish, nx: 0.52, ny: 0.48, scale: 0.44, rot: -0.14 },
-        PaletteShapeSlot { kind: M3eShapeKind::Pentagon, nx: 0.81, ny: 0.52, scale: 0.42, rot: 0.18 },
-    ]),
-    // 6: Rose
-    PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Flower, nx: 0.21, ny: 0.48, scale: 0.50, rot: -0.20 },
-        PaletteShapeSlot { kind: M3eShapeKind::PuffyDiamond, nx: 0.52, ny: 0.54, scale: 0.44, rot: 0.20 },
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie9, nx: 0.81, ny: 0.48, scale: 0.42, rot: -0.16 },
-    ]),
-    // 7: Terracotta
-    PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Arch, nx: 0.21, ny: 0.54, scale: 0.50, rot: 0.12 },
-        PaletteShapeSlot { kind: M3eShapeKind::Sunny, nx: 0.52, ny: 0.48, scale: 0.44, rot: -0.24 },
-        PaletteShapeSlot { kind: M3eShapeKind::Clover4, nx: 0.81, ny: 0.52, scale: 0.42, rot: 0.30 },
-    ]),
-    // 8: Honey
-    PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie12, nx: 0.21, ny: 0.48, scale: 0.50, rot: 0.16 },
-        PaletteShapeSlot { kind: M3eShapeKind::Clover8, nx: 0.52, ny: 0.54, scale: 0.44, rot: -0.18 },
-        PaletteShapeSlot { kind: M3eShapeKind::ClamShell, nx: 0.81, ny: 0.48, scale: 0.42, rot: 0.22 },
-    ]),
-    // 9: Lavender
-    PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::SoftBurst, nx: 0.21, ny: 0.52, scale: 0.50, rot: -0.20 },
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie7, nx: 0.52, ny: 0.48, scale: 0.44, rot: 0.22 },
-        PaletteShapeSlot { kind: M3eShapeKind::Puffy, nx: 0.81, ny: 0.52, scale: 0.42, rot: -0.26 },
-    ]),
-    // 10: Monochrome
-    PaletteTileComp([
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie4, nx: 0.21, ny: 0.52, scale: 0.48, rot: 0.18 },
-        PaletteShapeSlot { kind: M3eShapeKind::Oval, nx: 0.52, ny: 0.48, scale: 0.42, rot: -0.28 },
-        PaletteShapeSlot { kind: M3eShapeKind::Cookie6Sided, nx: 0.81, ny: 0.52, scale: 0.42, rot: 0.14 },
-    ]),
+const PALETTE_PRESETS: [M3eColorPreset; 11] = [
+    M3eColorPreset::Indigo,
+    M3eColorPreset::Emerald,
+    M3eColorPreset::Coral,
+    M3eColorPreset::OceanBlue,
+    M3eColorPreset::Honey,
+    M3eColorPreset::Monochrome,
+    M3eColorPreset::Sage,
+    M3eColorPreset::Teal,
+    M3eColorPreset::Rose,
+    M3eColorPreset::Terracotta,
+    M3eColorPreset::Lavender,
 ];
 
+fn swatch_label(ui: &Ui, text: &str, width: f32) -> std::sync::Arc<egui::Galley> {
+    let layout = |size| {
+        ui.painter().layout_no_wrap(text.to_owned(), font_display(ui.ctx(), size), Color32::WHITE)
+    };
+    let label = layout(13.5);
+    if label.size().x > width {
+        layout(13.5 * width / label.size().x)
+    } else {
+        label
+    }
+}
 fn render_group_expressive_palette(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
@@ -1143,10 +1085,7 @@ fn render_group_expressive_palette(
     let p = input.palette;
     let lang = input.lang;
     let motion = appearance.m3e.motion_preset;
-    let preset_swatches = *drawer_state.preset_swatches_for(
-        appearance.m3e.contrast,
-        input.is_dark,
-    );
+    let preset_swatches = *drawer_state.preset_swatches_for(appearance.m3e.contrast);
 
     inspector_group(ui, p, |ui| {
         group_title(ui, p, m3e_text(lang, M3eTextKey::ExpressivePalette));
@@ -1158,16 +1097,16 @@ fn render_group_expressive_palette(
             .floor()
             .max(64.0);
         let tile_h = (tile_w * 0.62).clamp(48.0, 58.0);
-        let total = M3eColorPreset::ALL.len();
+        let total = PALETTE_PRESETS.len();
         let rows = total.div_ceil(cols);
-        let rounding = group_inner_corner_radius();
+        let rounding = CornerRadius::same(20);
 
         for row in 0..rows {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for col in 0..cols {
                     let idx = row * cols + col;
-                    if let Some(&preset) = M3eColorPreset::ALL.get(idx) {
+                    if let Some(&preset) = PALETTE_PRESETS.get(idx) {
                         let active = appearance.m3e.seed_source == M3eSeedSource::Preset
                             && appearance.m3e.color_preset == preset;
                         let (rect, resp) =
@@ -1178,60 +1117,33 @@ fn render_group_expressive_palette(
                             .on_hover_text(label);
 
                         if ui.is_rect_visible(rect) {
-                            let [surf_col, prim_col, sec_col, tert_col] = preset_swatches[idx];
-                            ui.painter().rect_filled(rect, rounding, surf_col);
-
-                            let comp = &PALETTE_TILE_COMPOSITIONS[idx % PALETTE_TILE_COMPOSITIONS.len()];
-                            let slot_cols = [prim_col, sec_col, tert_col];
-                            for (s_idx, slot) in comp.0.iter().enumerate() {
-                                let s_rect = Rect::from_center_size(
-                                    pos2(rect.left() + tile_w * slot.nx, rect.top() + tile_h * slot.ny),
-                                    Vec2::splat(tile_h * slot.scale),
-                                );
-                                paint_rounded_clipped_shape_rotated(
-                                    ui.painter(),
-                                    s_rect,
-                                    slot.kind,
-                                    slot.rot,
-                                    rect,
-                                    rounding,
-                                    slot_cols[s_idx],
-                                );
-                            }
-
+                            let tones = preset_swatches[idx];
+                            ui.painter().rect_filled(rect, rounding, tones[0]);
+                            drawer_state.palette_meshes[idx].paint(ui.painter(), rect, tones, None, |size| {
+                                studio_swatches::palette_mesh(size, idx, tones)
+                            });
                             let state_alpha = m3e_state_layer_alpha(&resp);
                             if state_alpha > 0.0 {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    rounding,
-                                    unorm_tint(p.on_surface, state_alpha),
-                                );
+                                ui.painter().rect_filled(rect, rounding, unorm_tint(Color32::WHITE, state_alpha));
                             }
 
+                            let galley = swatch_label(ui, label, (rect.width() - 22.0).max(1.0));
+                            let label_pos = pos2(rect.left() + 11.0, rect.bottom() - 8.0 - galley.size().y);
+                            ui.painter().galley_with_override_text_color(
+                                label_pos + vec2(0.0, 1.0),
+                                galley.clone(),
+                                unorm_black(0.70),
+                            );
+                            ui.painter().galley(label_pos, galley, Color32::WHITE);
+
                             if active {
-                                ui.painter().rect_stroke(
-                                    rect,
-                                    rounding,
-                                    Stroke::new(2.0_f32, p.primary),
-                                    StrokeKind::Inside,
-                                );
-                                let check_c = pos2(rect.right() - 13.0, rect.top() + 13.0);
-                                ui.painter().circle_filled(check_c, 8.5, p.primary);
-                                let ck_stroke = Stroke::new(1.8_f32, p.on_primary);
-                                ui.painter().line_segment(
-                                    [
-                                        pos2(check_c.x - 3.6, check_c.y + 0.2),
-                                        pos2(check_c.x - 1.0, check_c.y + 2.8),
-                                    ],
-                                    ck_stroke,
-                                );
-                                ui.painter().line_segment(
-                                    [
-                                        pos2(check_c.x - 1.0, check_c.y + 2.8),
-                                        pos2(check_c.x + 3.8, check_c.y - 2.6),
-                                    ],
-                                    ck_stroke,
-                                );
+                                ui.painter().rect_stroke(rect, rounding, Stroke::new(2.5_f32, Color32::WHITE), StrokeKind::Inside);
+                                let check = pos2(rect.right() - 14.0, rect.top() + 14.0);
+                                ui.painter().circle_filled(check, 8.5, Color32::WHITE);
+                                ui.painter().add(Shape::line(
+                                    vec![check + vec2(-3.6, 0.2), check + vec2(-1.0, 2.8), check + vec2(3.8, -2.6)],
+                                    Stroke::new(1.8_f32, tones[0]),
+                                ));
                             }
                         }
 
@@ -1948,53 +1860,6 @@ fn render_group_seed_and_wallpaper(
     });
 }
 
-/// Maps each of the 9 `M3eColorScheme` variants to a distinct M3E organic `RoundedPolygon` silhouette.
-const fn scheme_swatch_shape(scheme: M3eColorScheme) -> M3eShapeKind {
-    match scheme {
-        M3eColorScheme::Expressive => M3eShapeKind::SoftBurst,
-        M3eColorScheme::Vibrant => M3eShapeKind::Sunny,
-        M3eColorScheme::TonalSpot => M3eShapeKind::Cookie9,
-        M3eColorScheme::Fidelity => M3eShapeKind::Gem,
-        M3eColorScheme::Content => M3eShapeKind::Clover4,
-        M3eColorScheme::Rainbow => M3eShapeKind::Flower,
-        M3eColorScheme::FruitSalad => M3eShapeKind::PuffyDiamond,
-        M3eColorScheme::Neutral => M3eShapeKind::Cookie6Sided,
-        M3eColorScheme::Monochrome => M3eShapeKind::Circle,
-    }
-}
-
-/// Paints a concentric 3-tone AA M3E Organic Shape Swatch (`secondary` outer body,
-/// `primary` inner core, `tertiary` center dot) strictly clipped to `tray_rect`.
-#[allow(clippy::too_many_arguments)]
-fn paint_organic_scheme_swatch(
-    painter: &egui::Painter,
-    tray_rect: Rect,
-    tray_r: CornerRadius,
-    kind: M3eShapeKind,
-    prim_col: Color32,
-    sec_col: Color32,
-    tert_col: Color32,
-    active_t: f32,
-) {
-    let center = tray_rect.center();
-    let base_dim = (tray_rect.height() * 0.78).clamp(22.0, 30.0);
-    let scale = 1.0 + 0.08 * active_t;
-    let rot = 0.26 * active_t;
-    let outer_rect = Rect::from_center_size(center, Vec2::splat(base_dim * scale));
-    let inner_rect = Rect::from_center_size(center, Vec2::splat(base_dim * 0.62 * scale));
-    paint_rounded_clipped_shape_rotated(painter, outer_rect, kind, rot, tray_rect, tray_r, sec_col);
-    paint_rounded_clipped_shape_rotated(
-        painter,
-        inner_rect,
-        kind,
-        -rot * 0.5,
-        tray_rect,
-        tray_r,
-        prim_col,
-    );
-    painter.circle_filled(center, (base_dim * 0.145 * scale).clamp(3.2, 5.2), tert_col);
-}
-
 fn render_group_color_scheme(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
@@ -2002,103 +1867,43 @@ fn render_group_color_scheme(
     input: &M3eSettingsInput<'_>,
     out: &mut M3eSettingsOutput,
 ) {
-    let p = input.palette;
-    let lang = input.lang;
-    let motion = appearance.m3e.motion_preset;
-    let dt = ui.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.05);
-    let swatches = *drawer_state.swatches_for(input.seed, appearance.m3e.contrast, input.is_dark);
-
-    if !drawer_state.scheme_swatch_seeded {
-        for (idx, &scheme) in M3eColorScheme::ALL.iter().enumerate() {
-            let init = if appearance.m3e.color_scheme == scheme {
-                1.0
-            } else {
-                0.0
-            };
-            drawer_state.scheme_swatch_springs[idx] =
-                Spring1D::new(init, SpringSpec::from_preset(motion));
-        }
-        drawer_state.scheme_swatch_seeded = true;
-    }
-
-    inspector_group(ui, p, |ui| {
-        group_title(ui, p, m3e_text(lang, M3eTextKey::ColorScheme));
-        let cols = 3usize;
+    let swatches = *drawer_state.swatches_for(input.seed, appearance.m3e.contrast);
+    inspector_group(ui, input.palette, |ui| {
+        group_title(ui, input.palette, m3e_text(input.lang, M3eTextKey::ColorScheme));
         let gap = 6.0;
-        let avail = ui.available_width();
-        let card_w = ((avail - gap * (cols - 1) as f32) / cols as f32).max(60.0);
-        let card_h = 68.0;
-
-        for row in 0..3 {
+        let card_w = ((ui.available_width() - gap * 2.0) / 3.0).max(1.0);
+        let rounding = CornerRadius::same(22);
+        for (row, schemes) in M3eColorScheme::ALL.as_chunks::<3>().0.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                for col in 0..cols {
-                    let idx = row * cols + col;
-                    if let Some(&scheme) = M3eColorScheme::ALL.get(idx) {
-                        let active = appearance.m3e.color_scheme == scheme;
-                        let spring = &mut drawer_state.scheme_swatch_springs[idx];
-                        spring.set_spec(SpringSpec::from_preset(motion));
-                        spring.set_target(if active { 1.0 } else { 0.0 });
-                        out.needs_repaint |= spring.step(dt);
-                        let active_t = spring.value.clamp(0.0, 1.15);
-
-                        let (rect, resp) =
-                            ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
-                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                        if ui.is_rect_visible(rect) {
-                            let rounding = group_inner_corner_radius();
-                            let [surf_col, prim_col, sec_col, tert_col] = swatches[idx];
-                            let (bg, fg) = if active {
-                                (p.secondary_container, p.on_secondary_container)
-                            } else {
-                                (p.surface_container_high, p.on_surface)
-                            };
-                            ui.painter().rect_filled(rect, rounding, bg);
-                            let tray_rect = Rect::from_min_size(
-                                pos2(rect.left() + 6.0, rect.top() + 5.0),
-                                vec2((card_w - 12.0).max(24.0), 36.0),
-                            );
-                            let tray_r = CornerRadius::same(10);
-                            ui.painter().rect_filled(tray_rect, tray_r, surf_col);
-                            paint_organic_scheme_swatch(
-                                ui.painter(),
-                                tray_rect,
-                                tray_r,
-                                scheme_swatch_shape(scheme),
-                                prim_col,
-                                sec_col,
-                                tert_col,
-                                active_t,
-                            );
-                            let state_alpha = m3e_state_layer_alpha(&resp);
-                            if state_alpha > 0.0 {
-                                ui.painter()
-                                    .rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
-                            }
-                            if active {
-                                ui.painter().rect_stroke(
-                                    rect,
-                                    rounding,
-                                    Stroke::new(2.0_f32, p.primary),
-                                    StrokeKind::Inside,
-                                );
-                            }
-                            let galley = ui.painter().layout(
-                                m3e_scheme_label(lang, scheme).to_string(),
-                                font_medium(ui.ctx(), 10.0),
-                                fg,
-                                (card_w - 6.0).max(28.0),
-                            );
-                            ui.painter().galley(
-                                pos2(rect.center().x - galley.size().x * 0.5, tray_rect.bottom() + 4.0),
-                                galley,
-                                fg,
-                            );
+                for (col, &scheme) in schemes.iter().enumerate() {
+                    let idx = row * 3 + col;
+                    let active = appearance.m3e.color_scheme == scheme;
+                    let name = m3e_scheme_label(input.lang, scheme);
+                    let (rect, response) = ui.allocate_exact_size(vec2(card_w, 88.0), Sense::click());
+                    let response = response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(name);
+                    if ui.is_rect_visible(rect) {
+                        let tones = swatches[idx];
+                        let galley = swatch_label(ui, name, (rect.width() - 24.0).max(1.0));
+                        let label_top = rect.height() - 12.0 - galley.size().y;
+                        let label_pos = rect.min + vec2(14.0, label_top);
+                        let label_top_right = pos2(14.0 + galley.size().x, label_top);
+                        ui.painter().rect_filled(rect, rounding, tones[0]);
+                        drawer_state.scheme_meshes[idx].paint(ui.painter(), rect, tones, Some(label_top_right), |size| {
+                            studio_swatches::scheme_mesh(size, label_top_right, idx, tones)
+                        });
+                        let state_alpha = m3e_state_layer_alpha(&response);
+                        if state_alpha > 0.0 {
+                            ui.painter().rect_filled(rect, rounding, unorm_tint(Color32::WHITE, state_alpha));
                         }
-                        if resp.clicked() && appearance.m3e.color_scheme != scheme {
-                            appearance.m3e.color_scheme = scheme;
-                            out.config_changed = true;
+                        ui.painter().galley(label_pos, galley, Color32::WHITE);
+                        if active {
+                            ui.painter().rect_stroke(rect, rounding, Stroke::new(2.5_f32, Color32::WHITE), StrokeKind::Inside);
                         }
+                    }
+                    if response.clicked() && !active {
+                        appearance.m3e.color_scheme = scheme;
+                        out.config_changed = true;
                     }
                 }
             });
@@ -2106,6 +1911,58 @@ fn render_group_color_scheme(
     });
 }
 
+fn render_group_clock_styles(
+    ui: &mut Ui,
+    appearance: &mut AppearanceConfig,
+    input: &M3eSettingsInput<'_>,
+    out: &mut M3eSettingsOutput,
+) {
+    inspector_group(ui, input.palette, |ui| {
+        group_title(ui, input.palette, tr(input.lang, "Kiểu đồng hồ", "Clock Style"));
+        let time = clock::ClockTime::now();
+        let palette = input.palette;
+        let gap = 8.0;
+        let cols = if ui.available_width() >= 480.0 { 4 } else { 2 };
+        let width = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).max(1.0);
+        let mut next_repaint = None::<std::time::Duration>;
+        for row in clock::STYLES.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &style in row {
+                    let selected = appearance.m3e.clock_style == style;
+                    let name = clock::label(style);
+                    let (rect, response) = ui.allocate_exact_size(vec2(width, 96.0), Sense::click());
+                    let response = response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(name);
+                    if ui.is_rect_visible(rect) {
+                        let rounding = CornerRadius::same(20);
+                        ui.painter().rect_filled(rect, rounding, palette.surface);
+                        let preview = Rect::from_min_max(rect.min + vec2(7.0, 6.0), rect.max - vec2(7.0, 22.0));
+                        clock::paint(ui.painter(), preview, style, time, palette, input.lang);
+                        ui.painter().text(
+                            pos2(rect.center().x, rect.bottom() - 7.0),
+                            egui::Align2::CENTER_BOTTOM,
+                            name,
+                            font_semibold(ui.ctx(), 10.0),
+                            palette.on_surface,
+                        );
+                        if selected {
+                            ui.painter().rect_stroke(rect, rounding, Stroke::new(2.0_f32, palette.primary), StrokeKind::Inside);
+                        }
+                        let delay = time.next_repaint(style);
+                        next_repaint = Some(next_repaint.map_or(delay, |previous| previous.min(delay)));
+                    }
+                    if response.clicked() && !selected {
+                        appearance.m3e.clock_style = style;
+                        out.config_changed = true;
+                    }
+                }
+            });
+        }
+        if let Some(delay) = next_repaint.filter(|_| ui.input(|i| i.viewport().minimized != Some(true))) {
+            ui.ctx().request_repaint_after(delay);
+        }
+    });
+}
 fn render_group_contrast_and_motion(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
@@ -4054,29 +3911,8 @@ mod tests {
             for fp in M3eFontPairing::ALL {
                 assert!(rendered.contains(m3e_font_pairing_label(lang, fp)));
             }
-            for preset in M3eColorPreset::ALL {
-                let label = m3e_color_preset_label(lang, preset);
-                if preset == M3eColorPreset::Monochrome {
-                    // Shared string with M3eColorScheme::Monochrome rendered in Color Scheme row.
-                    assert!(
-                        rendered.matches(label).count() <= 1,
-                        "palette tiles must stay tooltip-only without duplicating {label:?}"
-                    );
-                } else {
-                    assert!(
-                        !rendered.contains(label),
-                        "palette tiles must be visual-only without inner text {label:?}"
-                    );
-                }
-            }
-            let mut seen_shapes = std::collections::HashSet::new();
-            for scheme in M3eColorScheme::ALL {
-                assert!(
-                    seen_shapes.insert(scheme_swatch_shape(scheme)),
-                    "every color scheme must map to a distinct M3E organic swatch shape: {scheme:?}"
-                );
-            }
-            assert_eq!(seen_shapes.len(), M3eColorScheme::ALL.len());
+            assert!(rendered.contains(m3e_color_preset_label(lang, M3eColorPreset::Coral)));
+            assert!(rendered.contains(m3e_scheme_label(lang, M3eColorScheme::Vibrant)));
         }
 
         // Clicking scrim to the left of the drawer closes it.
@@ -4341,8 +4177,8 @@ mod tests {
 
         let rendered = collect_rendered_text(&last_shapes);
         assert!(
-            !rendered.contains("Ocean Blue"),
-            "palette tiles must use tooltip-only names without inner text labels"
+            rendered.contains("Ocean Blue"),
+            "palette tiles must show palette names"
         );
         for scheme_lbl in ["Expressive", "Monochrome"] {
             let (_r, rows) = locate(scheme_lbl);
@@ -4542,16 +4378,16 @@ mod tests {
     #[test]
     fn preset_swatches_keep_distinct_expressive_identities_independent_of_active_scheme() {
         let mut state = M3eSettingsDrawerState::default();
-        let swatches = *state.preset_swatches_for(M3eContrast::Standard, true);
-        let indigo_idx = M3eColorPreset::ALL
+        let swatches = *state.preset_swatches_for(M3eContrast::Standard);
+        let indigo_idx = PALETTE_PRESETS
             .iter()
             .position(|&p| p == M3eColorPreset::Indigo)
             .unwrap();
-        let coral_idx = M3eColorPreset::ALL
+        let coral_idx = PALETTE_PRESETS
             .iter()
             .position(|&p| p == M3eColorPreset::Coral)
             .unwrap();
-        let mono_idx = M3eColorPreset::ALL
+        let mono_idx = PALETTE_PRESETS
             .iter()
             .position(|&p| p == M3eColorPreset::Monochrome)
             .unwrap();
