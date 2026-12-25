@@ -439,6 +439,8 @@ pub fn compute_drawer_bounds(
     (scrim_rect, sheet_rect)
 }
 
+pub(super) const SETTINGS_DRAWER_OPEN_KEY: &str = "bong_m3e_settings_drawer_open_frame";
+
 /// Renders the spring-animated right slide-in `M3E Studio` Inspector on `Order::Foreground`.
 ///
 /// When `open == false` and the slide spring is settled at `0.0`, returns immediately with zero shapes.
@@ -449,6 +451,7 @@ pub fn render_m3e_settings_drawer(
     drawer_state: &mut M3eSettingsDrawerState,
     input: M3eSettingsInput<'_>,
 ) -> M3eSettingsOutput {
+    ctx.data_mut(|d| d.insert_temp(Id::new(SETTINGS_DRAWER_OPEN_KEY), open));
     let mut out = M3eSettingsOutput::default();
 
     let dt = ctx.input(|i| i.stable_dt);
@@ -1119,7 +1122,7 @@ fn render_group_expressive_palette(
                         if ui.is_rect_visible(rect) {
                             let tones = preset_swatches[idx];
                             ui.painter().rect_filled(rect, rounding, tones[0]);
-                            drawer_state.palette_meshes[idx].paint(ui.painter(), rect, tones, None, |size| {
+                            drawer_state.palette_meshes[idx].paint(ui.painter(), rect, tones, |size| {
                                 studio_swatches::palette_mesh(size, idx, tones)
                             });
                             let state_alpha = m3e_state_layer_alpha(&resp);
@@ -1871,31 +1874,42 @@ fn render_group_color_scheme(
     inspector_group(ui, input.palette, |ui| {
         group_title(ui, input.palette, m3e_text(input.lang, M3eTextKey::ColorScheme));
         let gap = 6.0;
-        let card_w = ((ui.available_width() - gap * 2.0) / 3.0).max(1.0);
+        let avail_w = ui.available_width();
+        let narrow = avail_w < 340.0;
+        let cols = if narrow { 2 } else { 3 };
+        let card_w = ((avail_w - gap * (cols - 1) as f32) / cols as f32).max(1.0);
+        let card_h = if narrow {
+            (card_w / 1.9).clamp(76.0, 84.0)
+        } else {
+            88.0
+        };
         let rounding = CornerRadius::same(22);
-        for (row, schemes) in M3eColorScheme::ALL.as_chunks::<3>().0.iter().enumerate() {
+        for (row, schemes) in M3eColorScheme::ALL.chunks(cols).enumerate() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for (col, &scheme) in schemes.iter().enumerate() {
-                    let idx = row * 3 + col;
+                    let idx = row * cols + col;
                     let active = appearance.m3e.color_scheme == scheme;
                     let name = m3e_scheme_label(input.lang, scheme);
-                    let (rect, response) = ui.allocate_exact_size(vec2(card_w, 88.0), Sense::click());
+                    let (rect, response) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
                     let response = response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(name);
                     if ui.is_rect_visible(rect) {
                         let tones = swatches[idx];
-                        let galley = swatch_label(ui, name, (rect.width() - 24.0).max(1.0));
-                        let label_top = rect.height() - 12.0 - galley.size().y;
-                        let label_pos = rect.min + vec2(14.0, label_top);
-                        let label_top_right = pos2(14.0 + galley.size().x, label_top);
+                        let galley = swatch_label(ui, name, (rect.width() - 28.0).max(1.0));
+                        let label_pos = pos2(rect.left() + 14.0, rect.bottom() - 12.0 - galley.size().y);
                         ui.painter().rect_filled(rect, rounding, tones[0]);
-                        drawer_state.scheme_meshes[idx].paint(ui.painter(), rect, tones, Some(label_top_right), |size| {
-                            studio_swatches::scheme_mesh(size, label_top_right, idx, tones)
+                        drawer_state.scheme_meshes[idx].paint(ui.painter(), rect, tones, |size| {
+                            studio_swatches::scheme_mesh(size, idx, tones)
                         });
                         let state_alpha = m3e_state_layer_alpha(&response);
                         if state_alpha > 0.0 {
                             ui.painter().rect_filled(rect, rounding, unorm_tint(Color32::WHITE, state_alpha));
                         }
+                        ui.painter().galley_with_override_text_color(
+                            label_pos + vec2(0.0, 1.0),
+                            galley.clone(),
+                            unorm_black(0.50),
+                        );
                         ui.painter().galley(label_pos, galley, Color32::WHITE);
                         if active {
                             ui.painter().rect_stroke(rect, rounding, Stroke::new(2.5_f32, Color32::WHITE), StrokeKind::Inside);
@@ -1931,18 +1945,26 @@ fn render_group_clock_styles(
                 for &style in row {
                     let selected = appearance.m3e.clock_style == style;
                     let name = clock::label(style);
-                    let (rect, response) = ui.allocate_exact_size(vec2(width, 96.0), Sense::click());
+                    let (rect, response) = ui.allocate_exact_size(vec2(width, 112.0), Sense::click());
                     let response = response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(name);
                     if ui.is_rect_visible(rect) {
                         let rounding = CornerRadius::same(20);
-                        ui.painter().rect_filled(rect, rounding, palette.surface);
-                        let preview = Rect::from_min_max(rect.min + vec2(7.0, 6.0), rect.max - vec2(7.0, 22.0));
-                        clock::paint(ui.painter(), preview, style, time, palette, input.lang);
+                        ui.painter().rect_filled(rect, rounding, palette.surface_container_low);
+                        let preview = Rect::from_min_max(rect.min + vec2(6.0, 6.0), rect.max - vec2(6.0, 22.0));
+                        clock::paint_preview(
+                            ui.painter(),
+                            preview,
+                            CornerRadius::same(14),
+                            style,
+                            time,
+                            palette,
+                            input.lang,
+                        );
                         ui.painter().text(
-                            pos2(rect.center().x, rect.bottom() - 7.0),
+                            pos2(rect.center().x, rect.bottom() - 6.0),
                             egui::Align2::CENTER_BOTTOM,
                             name,
-                            font_semibold(ui.ctx(), 10.0),
+                            font_semibold(ui.ctx(), 10.5),
                             palette.on_surface,
                         );
                         if selected {

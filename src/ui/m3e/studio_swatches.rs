@@ -7,14 +7,14 @@ use egui::{pos2, vec2, Color32, Mesh, Painter, Pos2, Rect, Shape, Vec2};
 use crate::ui::color::unorm_tint;
 
 use super::art_geometry::{
-    arc, clip_half_plane, radial_wave, rotate, rounded_rect, rounded_vertices, sample_path,
+    arc, radial_wave, rotate, rounded_rect, rounded_vertices, sample_path,
     PathSegment::{Cubic as C, Line as L},
     Polygon,
 };
 
 #[derive(Default)]
 pub(super) struct SwatchMesh {
-    key: Option<(Vec2, [Color32; 4], Option<Pos2>)>,
+    key: Option<(Vec2, [Color32; 4])>,
     local: Mesh,
 }
 
@@ -24,10 +24,9 @@ impl SwatchMesh {
         painter: &Painter,
         rect: Rect,
         tones: [Color32; 4],
-        label_top_right: Option<Pos2>,
         build: impl FnOnce(Vec2) -> Mesh,
     ) {
-        let key = (rect.size(), tones, label_top_right);
+        let key = (rect.size(), tones);
         if self.key != Some(key) {
             self.local = build(rect.size());
             self.key = Some(key);
@@ -437,7 +436,6 @@ fn collages() -> &'static [Vec<(Polygon, usize)>; 9] {
 
 pub(super) fn scheme_mesh(
     size: Vec2,
-    label_top_right: Pos2,
     index: usize,
     [bg, primary, secondary, tertiary]: [Color32; 4],
 ) -> Mesh {
@@ -499,14 +497,9 @@ pub(super) fn scheme_mesh(
         ],
     };
     let rect = Rect::from_min_size(Pos2::ZERO, size);
-    let rounded = rounded_rect(rect, [22.0; 4]);
-    let mut clip = Vec::with_capacity(rounded.len() + 1);
-    // Keep the entire name clear by cutting the diagonal through the top-right of its padded ink box.
-    let label_corner = label_top_right + vec2(3.0, -3.0);
-    let top_left = pos2(0.0, label_corner.y - 14.0);
-    clip_half_plane(&rounded, label_corner, top_left, &mut clip);
-    let scale = (size.x / 260.0).max(size.y / 88.0);
-    let offset = vec2(size.x - 260.0 * scale, (size.y - 88.0 * scale) * 0.5);
+    let clip = rounded_rect(rect, [22.0; 4]);
+    let scale = size.y / 88.0;
+    let offset = vec2(size.x - 260.0 * scale, 0.0);
     let mut mesh = Mesh::default();
     for (shape, tone) in &collages()[index] {
         mesh.append(shape.mesh(|p| p * scale + offset, &clip, tones[*tone]));
@@ -517,10 +510,15 @@ pub(super) fn scheme_mesh(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::m3e::art_geometry::AA_FEATHER_PX;
 
     fn assert_triangulated(mesh: &Mesh) {
         assert!(mesh.is_valid() && !mesh.indices.is_empty());
         assert!(mesh.vertices.iter().all(|v| v.pos.is_finite()));
+        assert!(
+            mesh.vertices.iter().any(|v| v.color == Color32::TRANSPARENT),
+            "expected AA feather skirt vertices"
+        );
         assert!(mesh.triangles().all(|[a, b, c]| {
             let a = mesh.vertices[a as usize].pos;
             let b = mesh.vertices[b as usize].pos;
@@ -538,31 +536,57 @@ mod tests {
         ] {
             assert_triangulated(&shape.mesh(|p| p, &[], Color32::WHITE));
         }
+        let card = Rect::from_min_size(Pos2::ZERO, vec2(111., 54.));
         for (i, waves) in palette_waves().iter().enumerate() {
             for wave in waves {
                 assert_triangulated(&wave.shape.mesh(|p| p, &[], Color32::WHITE));
             }
-            let clipped = palette_mesh(vec2(111., 54.), i, [Color32::WHITE; 4]);
+            let clipped = palette_mesh(card.size(), i, [Color32::WHITE; 4]);
             assert_triangulated(&clipped);
             assert!(clipped.vertices.iter().all(|v| {
-                super::super::shapes::rounded_rect_sdf_per_corner(
-                    Rect::from_min_size(Pos2::ZERO, vec2(111., 54.)),
+                let sdf = super::super::shapes::rounded_rect_sdf_per_corner(
+                    card,
                     egui::CornerRadius::same(20),
                     v.pos,
-                ) <= 0.01
+                );
+                if v.color == Color32::TRANSPARENT {
+                    sdf <= AA_FEATHER_PX * 2.0 + 0.05
+                } else {
+                    sdf <= 0.01
+                }
             }));
         }
     }
 
     #[test]
-    fn scheme_collages_stay_out_of_the_label_box_at_narrow_and_wide_sizes() {
-        for width in [84.0_f32, 127., 260.] {
-            let label = Rect::from_min_max(pos2(14., 62.), pos2(width.min(106.) - 8., 76.));
+    fn scheme_collages_clip_only_to_rounded_rect_without_diagonal_cut() {
+        for size in [vec2(156., 80.), vec2(260., 88.)] {
+            let card = Rect::from_min_size(Pos2::ZERO, size);
             for i in 0..9 {
-                let mesh = scheme_mesh(vec2(width, 88.), label.right_top(), i, [Color32::WHITE; 4]);
+                let mesh = scheme_mesh(size, i, [Color32::WHITE; 4]);
                 assert_triangulated(&mesh);
-                assert!(mesh.vertices.iter().all(|v| !label.contains(v.pos)));
+                assert!(mesh.vertices.iter().all(|v| {
+                    let sdf = super::super::shapes::rounded_rect_sdf_per_corner(
+                        card,
+                        egui::CornerRadius::same(22),
+                        v.pos,
+                    );
+                    if v.color == Color32::TRANSPARENT {
+                        sdf <= AA_FEATHER_PX * 2.0 + 0.05
+                    } else {
+                        sdf <= 0.01
+                    }
+                }));
             }
         }
+        // Rainbow (index 5) sweeps across the lower-center without any straight diagonal knife-cut.
+        let rainbow = scheme_mesh(vec2(260., 88.), 5, [Color32::WHITE; 4]);
+        assert!(
+            rainbow
+                .vertices
+                .iter()
+                .any(|v| v.color != Color32::TRANSPARENT && v.pos.x < 145.0 && v.pos.y > 70.0),
+            "Rainbow arcs should not be sliced by a diagonal half-plane cut"
+        );
     }
 }
