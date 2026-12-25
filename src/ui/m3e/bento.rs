@@ -300,11 +300,11 @@ fn candidate_roles_for_widget(
         },
         WIDGET_NOTE => match strategy {
             M3eBentoColorStrategy::Balanced => &[
+                TertiaryContainer,
                 SecondaryContainer,
                 SurfaceContainerLow,
                 SurfaceContainer,
                 SurfaceContainerHigh,
-                TertiaryContainer,
                 SurfaceContainerHighest,
                 SurfaceContainerLowest,
             ],
@@ -452,8 +452,8 @@ pub fn widget_bounds(id: &str) -> WidgetBounds {
             max_h: BENTO_ROWS,
         },
         WIDGET_HEATMAP => WidgetBounds {
-            min_w: 4,
-            min_h: 2,
+            min_w: 2,
+            min_h: 1,
             max_w: BENTO_COLS,
             max_h: BENTO_ROWS,
         },
@@ -944,7 +944,7 @@ pub fn move_widget_clamped(p: &M3eWidgetPlacement, d_col: i32, d_row: i32) -> M3
     }
 }
 
-#[derive(Debug, Clone, Copy, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ResizeHandle {
     Left,
     Right,
@@ -1053,6 +1053,32 @@ fn resize_widget_anchored(
 #[cfg(test)]
 fn resize_widget_clamped(p: &M3eWidgetPlacement, d_w: i32, d_h: i32) -> M3eWidgetPlacement {
     resize_widget_anchored(p, ResizeHandle::BottomRight, d_w, d_h)
+}
+
+const RESIZE_HANDLE_PROXIMITY_PX: f32 = 28.0;
+
+/// Selects at most one resize handle to show: the active dragged handle (if any),
+/// otherwise the single closest edge/corner handle within proximity of `pointer`.
+fn closest_visible_resize_handle(
+    rect: Rect,
+    pointer: Pos2,
+    active_drag_handle: Option<ResizeHandle>,
+) -> Option<ResizeHandle> {
+    if let Some(drag_h) = active_drag_handle {
+        return Some(drag_h);
+    }
+    let mut best: Option<(ResizeHandle, f32)> = None;
+    for handle in ResizeHandle::ALL {
+        let hit = handle.hit_rect(rect);
+        let center_dist = (pointer - handle.grip_center(rect)).length();
+        let edge_dist = (pointer - hit.clamp(pointer)).length();
+        if (edge_dist <= 8.0 || center_dist <= RESIZE_HANDLE_PROXIMITY_PX)
+            && best.is_none_or(|(_, best_d)| center_dist < best_d)
+        {
+            best = Some((handle, center_dist));
+        }
+    }
+    best.map(|(h, _)| h)
 }
 
 fn paint_resize_grip(ui: &Ui, center: Pos2, cursor: CursorIcon, active: bool, palette: &M3ePalette) {
@@ -2319,8 +2345,8 @@ fn render_living_album_disc(
         let (badge_text, badge_bg, badge_fg) = if is_playing {
             (
                 format!("{} · LIVE", target_kind.badge_name()),
-                input.palette.primary,
-                input.palette.on_primary,
+                input.palette.tertiary_container,
+                input.palette.on_tertiary_container,
             )
         } else {
             (
@@ -2843,12 +2869,20 @@ fn render_player_card(
                         ui.set_clip_rect(band_rect.intersect(ui.clip_rect()));
                         ui.spacing_mut().item_spacing.y = 2.0;
                         bento.seekbar.bubble_below = true;
+                        let mut seek_palette = *palette;
+                        if contrast_ratio(palette.tertiary, card_fill) >= 3.0 {
+                            seek_palette.primary = palette.tertiary;
+                            seek_palette.on_primary = palette.on_tertiary;
+                        } else if contrast_ratio(palette.secondary, card_fill) >= 3.0 {
+                            seek_palette.primary = palette.secondary;
+                            seek_palette.on_primary = palette.on_secondary;
+                        }
                         let seek_out = m3e_expressive_seekbar(
                             ui,
                             progress,
                             duration_secs,
                             input.audio.is_playing,
-                            palette,
+                            &seek_palette,
                             config.motion_preset,
                             &mut bento.seekbar,
                         );
@@ -3643,13 +3677,13 @@ fn render_recent_recommended_card(
                             Sense::click(),
                         )
                         .on_hover_cursor(CursorIcon::PointingHand);
-                    let bg = if resp.hovered() {
-                        palette.surface_container_highest
+                    let (bg, arrow_fg) = if resp.hovered() {
+                        (palette.secondary_container, palette.on_secondary_container)
                     } else {
-                        palette.surface_container_high
+                        (palette.surface_container_high, card_fg)
                     };
                     ui.painter().circle_filled(ar.center(), 13.0, bg);
-                    paint_icon(ui.painter(), icon, ar.center(), 12.0, card_fg);
+                    paint_icon(ui.painter(), icon, ar.center(), 12.0, arrow_fg);
                     if resp.clicked() {
                         header_page_delta += dir;
                     }
@@ -3900,17 +3934,22 @@ fn render_queue_card(
     bento: &mut BentoState,
     input: &mut BentoRenderInput<'_>,
     card_r: CornerRadius,
-    _role: BentoSurfaceRole,
+    role: BentoSurfaceRole,
     out: &mut BentoRenderOutput,
 ) {
     let palette = input.palette;
-    let card_fill = palette.surface_container;
+    let safe_role = if role.is_accent_container() {
+        BentoSurfaceRole::SurfaceContainer
+    } else {
+        role
+    };
+    let (card_fill, _, _) = safe_role.resolve(palette);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
     let fade_fill = if bento.up_next_flash.value > 0.01 {
         let flash_alpha = (bento.up_next_flash.value * 0.20).clamp(0.0, 0.20);
         ui.painter()
-            .rect_filled(card_rect, card_r, unorm_tint(palette.primary, flash_alpha));
-        mix_rgb(card_fill, palette.primary, flash_alpha)
+            .rect_filled(card_rect, card_r, unorm_tint(palette.secondary, flash_alpha));
+        mix_rgb(card_fill, palette.secondary, flash_alpha)
     } else {
         card_fill
     };
@@ -4215,7 +4254,7 @@ fn paint_queue_track_row(
     let rounding = concentric_corner_radius(outer_r, 14.0);
     let thumb_rounding = concentric_corner_radius(concentric_radius(outer_r, 14.0), 4.0);
     let row_bg = if is_active {
-        palette.primary_container
+        palette.secondary_container
     } else if hovered {
         unorm_tint(palette.on_surface, 0.08)
     } else {
@@ -4226,12 +4265,12 @@ fn paint_queue_track_row(
     }
 
     let title_fg = if is_active {
-        palette.on_primary_container
+        palette.on_secondary_container
     } else {
         palette.on_surface
     };
     let sub_fg = if is_active {
-        unorm_tint(palette.on_primary_container, 0.84)
+        unorm_tint(palette.on_secondary_container, 0.84)
     } else {
         palette.on_surface_variant
     };
@@ -4391,6 +4430,25 @@ fn format_stat_duration_parts(secs: u64, lang: AppLanguage) -> Vec<(String, &'st
     }
 }
 
+const HEATMAP_MIN_CELL_PX: f32 = 10.0;
+const HEATMAP_MIN_WEEKS: usize = 16;
+
+/// Computes readable heatmap cell size (`>= 10.0 px`), gap, and week column count
+/// so narrow tiles scroll horizontally instead of crushing cells unreadable.
+fn heatmap_grid_metrics(avail_w: f32, avail_h: f32) -> (Vec2, f32, usize) {
+    let cell_gap = (avail_h * 0.025).clamp(2.0, 4.0);
+    let cell_h = ((avail_h - cell_gap * 6.0) / 7.0).clamp(HEATMAP_MIN_CELL_PX, 24.0);
+    let min_cell_w = cell_h.max(HEATMAP_MIN_CELL_PX);
+    let fit_weeks = (((avail_w + cell_gap) / (min_cell_w + cell_gap)).floor() as usize).max(1);
+    let weeks = fit_weeks.clamp(HEATMAP_MIN_WEEKS, 52);
+    let cell_w = if fit_weeks >= HEATMAP_MIN_WEEKS {
+        ((avail_w - cell_gap * (weeks - 1) as f32) / weeks as f32).max(HEATMAP_MIN_CELL_PX)
+    } else {
+        min_cell_w
+    };
+    (vec2(cell_w, cell_h), cell_gap, weeks)
+}
+
 fn render_heatmap_widget(
     ui: &mut Ui,
     card_rect: Rect,
@@ -4414,8 +4472,10 @@ fn render_heatmap_widget(
             unorm_tint(card_fg, alpha * 0.80),
         );
     }
-    let safe_pad_x = super::controls::optical_safe_pad_x(f32::from(card_r.nw));
-    let inner = card_rect.shrink2(vec2(safe_pad_x, 12.0));
+    let safe_pad_x = super::controls::optical_safe_pad_x(f32::from(card_r.nw))
+        .min((card_rect.width() * 0.10).max(8.0));
+    let pad_y = if card_rect.height() < 110.0 { 6.0 } else { 12.0 };
+    let inner = card_rect.shrink2(vec2(safe_pad_x, pad_y));
     let edit_inset = if edit_mode { 26.0 } else { 0.0 };
 
     ui.scope_builder(
@@ -4423,10 +4483,14 @@ fn render_heatmap_widget(
         |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(m3e_text(input.lang, M3eTextKey::WidgetHeatmap))
-                        .font(font_semibold(ui.ctx(), 14.5))
-                        .color(card_fg),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(m3e_text(input.lang, M3eTextKey::WidgetHeatmap))
+                            .font(font_semibold(ui.ctx(), 14.0))
+                            .color(card_fg),
+                    )
+                    .truncate()
+                    .selectable(false),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if edit_inset > 0.0 {
@@ -4436,30 +4500,47 @@ fn render_heatmap_widget(
                         AppLanguage::Vi => format!("{} ngày liên tiếp", input.listening_stats.active_streak_days),
                         AppLanguage::En => format!("{}d streak", input.listening_stats.active_streak_days),
                     };
-                    ui.label(
-                        RichText::new(badge)
-                            .font(font_mono_bold(ui.ctx(), 11.0))
-                            .color(card_fg),
+                    let badge_g = ui.painter().layout_no_wrap(
+                        badge,
+                        font_mono_bold(ui.ctx(), 10.5),
+                        palette.on_tertiary_container,
+                    );
+                    let pill_sz = badge_g.size() + vec2(12.0, 4.0);
+                    let (pill_rect, _) = ui.allocate_exact_size(pill_sz, Sense::hover());
+                    ui.painter().rect_filled(
+                        pill_rect,
+                        CornerRadius::same((pill_sz.y * 0.5).round() as u8),
+                        palette.tertiary_container,
+                    );
+                    ui.painter().galley(
+                        pill_rect.center() - badge_g.size() * 0.5,
+                        badge_g,
+                        palette.on_tertiary_container,
                     );
                 });
             });
 
-            ui.add_space(6.0);
+            ui.add_space(if card_rect.height() < 110.0 { 3.0 } else { 6.0 });
 
             let avail_rect = ui.available_rect_before_wrap();
-            if avail_rect.width() < 32.0 || avail_rect.height() < 21.0 || !ui.is_rect_visible(avail_rect) {
+            if avail_rect.width() < 24.0 || avail_rect.height() < 16.0 || !ui.is_rect_visible(avail_rect) {
                 return;
             }
-            let cell_gap = (avail_rect.height() * 0.025).clamp(2.0, 4.0);
-            let cell_h = (avail_rect.height() - cell_gap * 6.0) / 7.0;
-            let stride = cell_h.clamp(8.0, 26.0) + cell_gap;
-            let weeks = (((avail_rect.width() + cell_gap) / stride).round() as usize).clamp(8, 52);
-            let cell_w = (avail_rect.width() - cell_gap * (weeks - 1) as f32) / weeks as f32;
-            let cell_size = vec2(cell_w, cell_h);
+            let (cell_size, cell_gap, weeks) =
+                heatmap_grid_metrics(avail_rect.width(), avail_rect.height());
             let cell_r = CornerRadius::same((cell_size.min_elem() * 0.25).round().min(5.0) as u8);
             let empty = mix_rgb(card_fill, card_fg, 0.14);
             let unavailable = unorm_tint(card_fg, 0.06);
-            let _ = ui.allocate_rect(avail_rect, Sense::hover());
+            let mid_accent = if contrast_ratio(palette.secondary, card_fill) >= 2.2 {
+                palette.secondary
+            } else {
+                palette.primary
+            };
+            let high_accent = if contrast_ratio(palette.tertiary, card_fill) >= 2.2 {
+                palette.tertiary
+            } else {
+                palette.primary
+            };
 
             let stats_by_date: HashMap<&str, &DailyListeningStat> = input
                 .listening_stats
@@ -4487,75 +4568,90 @@ fn render_heatmap_widget(
             // The application refreshes this snapshot with a 112-day lookback.
             let first_known_date = offset_ymd(&today_str, -112).unwrap_or_else(|| today_str.clone());
 
-            for w in 0..weeks {
-                for d in 0..7_usize {
-                    let day_idx = w * 7 + d;
-                    if day_idx > today_idx {
-                        continue;
-                    }
-                    let cell_rect = Rect::from_min_size(
-                        pos2(
-                            avail_rect.left() + w as f32 * (cell_w + cell_gap),
-                            avail_rect.top() + d as f32 * (cell_h + cell_gap),
-                        ),
-                        cell_size,
-                    );
-                    if !ui.is_rect_visible(cell_rect) {
-                        continue;
-                    }
-                    let delta = -((today_idx - day_idx) as i64);
-                    let ymd = offset_ymd(&today_str, delta).unwrap_or_else(|| today_str.clone());
-                    let stat = stats_by_date.get(ymd.as_str()).copied();
-                    let secs = stat.map_or(0, |s| s.play_seconds);
-                    let tracks = stat.map_or(0, |s| s.tracks_played);
+            let content_w = weeks as f32 * cell_size.x + (weeks - 1) as f32 * cell_gap;
+            let content_h = 7.0 * cell_size.y + 6.0 * cell_gap;
 
-                    let level = if secs == 0 {
-                        0.0
-                    } else {
-                        let ratio = (secs as f32) / (max_secs as f32);
-                        if ratio <= 0.25 {
-                            0.30
-                        } else if ratio <= 0.55 {
-                            0.55
-                        } else if ratio <= 0.80 {
-                            0.78
-                        } else {
-                            1.0
+            egui::ScrollArea::horizontal()
+                .id_salt("bento_heatmap_hscroll")
+                .stick_to_right(true)
+                .auto_shrink([false, false])
+                .max_width(avail_rect.width())
+                .max_height(avail_rect.height())
+                .show(ui, |ui| {
+                    let (grid_rect, _) =
+                        ui.allocate_exact_size(vec2(content_w, content_h), Sense::hover());
+                    for w in 0..weeks {
+                        for d in 0..7_usize {
+                            let day_idx = w * 7 + d;
+                            if day_idx > today_idx {
+                                continue;
+                            }
+                            let cell_rect = Rect::from_min_size(
+                                pos2(
+                                    grid_rect.left() + w as f32 * (cell_size.x + cell_gap),
+                                    grid_rect.top() + d as f32 * (cell_size.y + cell_gap),
+                                ),
+                                cell_size,
+                            );
+                            if !ui.is_rect_visible(cell_rect) {
+                                continue;
+                            }
+                            let delta = -((today_idx - day_idx) as i64);
+                            let ymd =
+                                offset_ymd(&today_str, delta).unwrap_or_else(|| today_str.clone());
+                            let stat = stats_by_date.get(ymd.as_str()).copied();
+                            let secs = stat.map_or(0, |s| s.play_seconds);
+                            let tracks = stat.map_or(0, |s| s.tracks_played);
+
+                            let ratio = if secs == 0 {
+                                0.0
+                            } else {
+                                (secs as f32) / (max_secs as f32)
+                            };
+                            let known = stat.is_some() || ymd >= first_known_date;
+                            let fill = if !known {
+                                unavailable
+                            } else if secs == 0 {
+                                empty
+                            } else if ratio <= 0.25 {
+                                mix_rgb(empty, mid_accent, 0.36)
+                            } else if ratio <= 0.55 {
+                                mix_rgb(empty, mid_accent, 0.68)
+                            } else if ratio <= 0.80 {
+                                mix_rgb(mid_accent, high_accent, 0.55)
+                            } else {
+                                high_accent
+                            };
+
+                            let resp = ui.interact(
+                                cell_rect,
+                                ui.id().with(("bento_heatmap_cell", w, d)),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(cell_rect, cell_r, fill);
+                            if resp.hovered() {
+                                ui.painter().rect_stroke(
+                                    cell_rect,
+                                    cell_r,
+                                    Stroke::new(1.0_f32, palette.on_surface),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            let mins = secs / 60;
+                            let tip = match (input.lang, known) {
+                                (AppLanguage::Vi, true) => {
+                                    format!("{ymd} · {mins} phút · {tracks} bài")
+                                }
+                                (AppLanguage::En, true) => {
+                                    format!("{ymd} · {mins} min · {tracks} tracks")
+                                }
+                                (AppLanguage::Vi, false) => format!("{ymd} · Không có dữ liệu"),
+                                (AppLanguage::En, false) => format!("{ymd} · History unavailable"),
+                            };
+                            resp.on_hover_text(tip);
                         }
-                    };
-                    let known = stat.is_some() || ymd >= first_known_date;
-                    let fill = if !known {
-                        unavailable
-                    } else if level <= 0.0 {
-                        empty
-                    } else {
-                        mix_rgb(empty, palette.primary, level)
-                    };
-
-                    let resp = ui.interact(
-                        cell_rect,
-                        ui.id().with(("bento_heatmap_cell", w, d)),
-                        Sense::hover(),
-                    );
-                    ui.painter().rect_filled(cell_rect, cell_r, fill);
-                    if resp.hovered() {
-                        ui.painter().rect_stroke(
-                            cell_rect,
-                            cell_r,
-                            Stroke::new(1.0_f32, palette.on_surface),
-                            StrokeKind::Inside,
-                        );
                     }
-                    let mins = secs / 60;
-                    let tip = match (input.lang, known) {
-                        (AppLanguage::Vi, true) => format!("{ymd} · {mins} phút · {tracks} bài"),
-                        (AppLanguage::En, true) => format!("{ymd} · {mins} min · {tracks} tracks"),
-                        (AppLanguage::Vi, false) => format!("{ymd} · Không có dữ liệu"),
-                        (AppLanguage::En, false) => format!("{ymd} · History unavailable"),
-                    };
-                    resp.on_hover_text(tip);
-                }
-            }
+                });
         },
     );
 }
@@ -4664,10 +4760,105 @@ fn stats_tile_labels(lang: AppLanguage, inner_width: f32) -> [&'static str; 4] {
     .map(|key| m3e_text(lang, key))
 }
 
+/// Picks a subtle tonal backdrop decor fill that stays visually crisp while strictly
+/// preserving `>= 4.5:1` contrast under `tile_fg`.
+fn stats_tile_decor_fill(tile_bg: Color32, tile_fg: Color32, is_dark: bool) -> Color32 {
+    let target_pole = if is_dark { Color32::WHITE } else { Color32::BLACK };
+    for factor in [0.15_f32, 0.11, 0.08, 0.05] {
+        let candidate = mix_rgb(tile_bg, tile_fg, factor);
+        if contrast_ratio(tile_fg, candidate) >= 4.5 {
+            return candidate;
+        }
+    }
+    let alt = mix_rgb(tile_bg, target_pole, 0.08);
+    if contrast_ratio(tile_fg, alt) >= 4.5 {
+        alt
+    } else {
+        mix_rgb(tile_bg, if is_dark { Color32::BLACK } else { Color32::WHITE }, 0.10)
+    }
+}
+
+/// Paints a large-scale M3E organic tonal decorative backdrop covering ~50–70% of a Listening
+/// Stats card, clipped to `tile_r` with 1px `add_aa_fringe` feathering and zero text collision.
+fn paint_stats_tile_organic_decor(
+    painter: &egui::Painter,
+    tile_rect: Rect,
+    tile_r: CornerRadius,
+    idx: usize,
+    tile_bg: Color32,
+    tile_fg: Color32,
+    is_dark: bool,
+) {
+    use super::art_geometry::{radial_wave, rounded_rect, sample_path, PathSegment::Cubic, Polygon};
+    if tile_rect.width() < 28.0 || tile_rect.height() < 24.0 {
+        return;
+    }
+    let w = tile_rect.width();
+    let h = tile_rect.height();
+    let span = w.max(h);
+    let radii = [
+        f32::from(tile_r.nw),
+        f32::from(tile_r.ne),
+        f32::from(tile_r.se),
+        f32::from(tile_r.sw),
+    ];
+    let clip = rounded_rect(tile_rect, radii);
+    let fill = stats_tile_decor_fill(tile_bg, tile_fg, is_dark);
+
+    let shape = match idx % 4 {
+        0 => {
+            // Today: large 8-lobe Cookie anchored bottom-right (~60% backdrop coverage)
+            let c = pos2(tile_rect.right() - w * 0.24, tile_rect.bottom() - h * 0.24);
+            radial_wave(c, span * 0.56, span * 0.055, 8, 18.0)
+        }
+        1 => {
+            // Last 7 days: sweeping smooth cubic organic wave-blob covering ~62% of card
+            let x0 = tile_rect.left();
+            let y0 = tile_rect.top();
+            Polygon::new(sample_path(
+                [x0 + w * 0.22, y0 + h * 1.05],
+                &[
+                    Cubic(
+                        [x0 + w * 0.18, y0 + h * 0.52],
+                        [x0 + w * 0.42, y0 + h * 0.24],
+                        [x0 + w * 0.68, y0 + h * 0.14],
+                    ),
+                    Cubic(
+                        [x0 + w * 0.88, y0 + h * 0.06],
+                        [x0 + w * 1.06, y0 + h * 0.18],
+                        [x0 + w * 1.06, y0 + h * 0.48],
+                    ),
+                    Cubic(
+                        [x0 + w * 1.06, y0 + h * 0.82],
+                        [x0 + w * 0.96, y0 + h * 1.06],
+                        [x0 + w * 0.66, y0 + h * 1.06],
+                    ),
+                    Cubic(
+                        [x0 + w * 0.46, y0 + h * 1.06],
+                        [x0 + w * 0.28, y0 + h * 1.06],
+                        [x0 + w * 0.22, y0 + h * 1.05],
+                    ),
+                ],
+            ))
+        }
+        2 => {
+            // Streak: large 12-lobe SoftBurst anchored right-bottom (~64% backdrop coverage)
+            let c = pos2(tile_rect.right() - w * 0.22, tile_rect.bottom() - h * 0.22);
+            radial_wave(c, span * 0.58, span * 0.065, 12, 0.0)
+        }
+        _ => {
+            // Tracks: large rotated 4-lobe Clover anchored right-bottom (~60% backdrop coverage)
+            let c = pos2(tile_rect.right() - w * 0.26, tile_rect.bottom() - h * 0.26);
+            radial_wave(c, span * 0.54, span * 0.095, 4, 34.0)
+        }
+    };
+    painter.add(Shape::mesh(shape.mesh(|p| p, &clip, fill)));
+}
+
 fn render_stats_widget(
     ui: &mut Ui,
     card_rect: Rect,
-    _config: &M3eConfig,
+    config: &M3eConfig,
     edit_mode: bool,
     input: &BentoRenderInput<'_>,
     card_r: CornerRadius,
@@ -4780,6 +4971,17 @@ fn render_stats_widget(
                             continue;
                         }
                         ui.painter().rect_filled(tile_rect, tile_r, tile_bg);
+                        if config.block_decor_level != M3eBlockDecorLevel::Off {
+                            paint_stats_tile_organic_decor(
+                                ui.painter(),
+                                tile_rect,
+                                tile_r,
+                                idx,
+                                tile_bg,
+                                tile_fg,
+                                input.is_dark,
+                            );
+                        }
                         if idx == 3 {
                             ui.painter().rect_stroke(
                                 tile_rect,
@@ -4933,35 +5135,47 @@ fn render_clock_widget(
     edit_mode: bool,
     input: &BentoRenderInput<'_>,
     card_r: CornerRadius,
-    _role: BentoSurfaceRole,
+    role: BentoSurfaceRole,
 ) -> Option<Duration> {
     let palette = input.palette;
     let style = config.clock_style;
     let frameless = clock::is_frameless(style);
+    let landscape = clock::is_landscape_layout(card_rect);
     let now = clock::ClockTime::now();
     let dt = now.date_time();
     let painter = ui.painter().with_clip_rect(card_rect.intersect(ui.clip_rect()));
 
-    let inks = clock::paint_card_surface(&painter, card_rect, card_r, style, palette);
+    let inks = clock::paint_card_surface(&painter, card_rect, card_r, style, palette, role);
     if frameless && edit_mode {
         paint_dashed_guide_rect(&painter, card_rect.shrink(1.0), unorm_tint(palette.outline, 0.50));
     }
 
-    let show_chrome = card_rect.height() >= 150.0 && card_rect.width() >= 110.0;
+    let show_chrome = card_rect.height() >= 132.0 && card_rect.width() >= 110.0;
     let face_rect = if show_chrome {
         let pad_x = if frameless {
-            6.0
+            8.0
         } else {
-            super::controls::optical_safe_pad_x(f32::from(card_r.nw)).clamp(10.0, 18.0)
+            let concentric = (f32::from(card_r.nw) * 0.65).max(18.0);
+            concentric.min((card_rect.width() * 0.14).max(10.0))
         };
-        let pad_y = if frameless { 4.0 } else { 10.0 };
+        let pad_y = if frameless {
+            4.0
+        } else if landscape {
+            8.0
+        } else {
+            10.0
+        };
         let inner = card_rect.shrink2(vec2(pad_x, pad_y));
         let edit_inset = if edit_mode { 28.0 } else { 0.0 };
         let header_right = inner.right() - edit_inset;
         let header_width = (header_right - inner.left()).max(0.0);
-        let emblem_r = (inner.height().min(inner.width()) * 0.085).clamp(11.0, 15.0);
+        let emblem_r = if landscape {
+            (inner.height() * 0.075).clamp(10.0, 13.5)
+        } else {
+            (inner.height().min(inner.width()) * 0.085).clamp(11.0, 15.0)
+        };
         let show_emblem = header_width >= 88.0;
-        let header_h = 20.0_f32;
+        let header_h = if landscape { 18.0_f32 } else { 20.0_f32 };
         let top_row_h = if show_emblem {
             header_h.max(emblem_r * 2.0)
         } else {
@@ -5020,11 +5234,12 @@ fn render_clock_widget(
         let greeting_pad = if inks.greeting_pill_bg.is_some() { 14.0 } else { 0.0 };
         let greeting_g = painter.layout_job(single_line_job(
             greeting_str,
-            font_semibold(ui.ctx(), 12.0),
+            font_semibold(ui.ctx(), if landscape { 11.0 } else { 12.0 }),
             inks.greeting_fg,
             (inner.width() - greeting_pad).max(20.0),
         ));
-        let greeting_h = greeting_g.size().y + if inks.greeting_pill_bg.is_some() { 4.0 } else { 0.0 };
+        let greeting_h =
+            greeting_g.size().y + if inks.greeting_pill_bg.is_some() { 4.0 } else { 0.0 };
         let greeting_top = inner.bottom() - greeting_h;
         if let Some(pill_bg) = inks.greeting_pill_bg {
             let pill_w = (greeting_g.size().x + 14.0).min(inner.width());
@@ -5039,7 +5254,7 @@ fn render_clock_widget(
                 inks.greeting_fg,
             );
         } else {
-            let gx = if frameless {
+            let gx = if frameless && !landscape {
                 inner.center().x - greeting_g.size().x * 0.5
             } else {
                 inner.left()
@@ -5047,12 +5262,16 @@ fn render_clock_widget(
             painter.galley(pos2(gx, greeting_top), greeting_g, inks.greeting_fg);
         }
 
+        let gap_y = if landscape { 2.0 } else { 4.0 };
         let center_area = Rect::from_min_max(
-            pos2(inner.left(), inner.top() + top_row_h + 4.0),
-            pos2(inner.right(), (greeting_top - 4.0).max(inner.top() + top_row_h + 4.0)),
+            pos2(inner.left(), inner.top() + top_row_h + gap_y),
+            pos2(
+                inner.right(),
+                (greeting_top - gap_y).max(inner.top() + top_row_h + gap_y),
+            ),
         );
         if frameless {
-            center_area.shrink2(vec2(center_area.width() * 0.04, center_area.height() * 0.04))
+            center_area.shrink2(vec2(center_area.width() * 0.03, center_area.height() * 0.03))
         } else {
             center_area
         }
@@ -5068,7 +5287,16 @@ fn render_clock_widget(
         card_rect.shrink2(vec2(px, py))
     };
 
-    clock::paint_face(&painter, face_rect, style, now, palette, input.lang, !show_chrome);
+    clock::paint_face(
+        &painter,
+        face_rect,
+        style,
+        now,
+        palette,
+        input.lang,
+        !show_chrome,
+        role,
+    );
 
     (face_rect.is_positive() && input.window_visible_unminimized)
         .then(|| now.next_repaint(style))
@@ -5258,8 +5486,9 @@ fn render_note_widget(
         );
     }
     let accent = [
-        palette.primary,
-        palette.on_primary_container,
+        palette.tertiary,
+        palette.on_tertiary_container,
+        palette.secondary,
         palette.on_surface,
         card_fg,
     ]
@@ -5693,6 +5922,21 @@ fn render_dot_grid_edit_overlays(
                 .on_hover_cursor(CursorIcon::PointingHand)
         });
 
+        let active_drag_handle = match &bento.edit_drag {
+            Some(EditDrag::Resize {
+                widget_idx, handle, ..
+            }) if *widget_idx == idx => Some(*handle),
+            _ => None,
+        };
+        let visible_handle = if focused_resize_idx == Some(idx) {
+            if let Some(drag_h) = active_drag_handle {
+                Some(drag_h)
+            } else {
+                pointer_local.and_then(|ptr| closest_visible_resize_handle(rect, ptr, None))
+            }
+        } else {
+            None
+        };
         let show_grips = focused_resize_idx == Some(idx);
         let active_outline = show_grips
             || body_resp.hovered()
@@ -5727,7 +5971,7 @@ fn render_dot_grid_edit_overlays(
         }
 
         for (handle, hit_rect, response) in handles {
-            if show_grips {
+            if visible_handle == Some(handle) {
                 paint_resize_grip(
                     ui,
                     handle.grip_center(rect),
@@ -7745,29 +7989,49 @@ mod tests {
                     );
                 });
             });
-            let digit_meshes: Vec<&egui::Mesh> = out
+            // Wave UI-2c.2p: zero stretched glyph-texture meshes; instead Condensed Split pairs
+            // real DisplayWide / DisplayUltraTall text hours with smooth AA cubic vector minutes.
+            let stretched_glyph_meshes: usize = out
+                .shapes
+                .iter()
+                .filter(|cs| match &cs.shape {
+                    egui::Shape::Mesh(m) => {
+                        m.vertices.iter().any(|v| v.uv != egui::epaint::WHITE_UV)
+                    }
+                    _ => false,
+                })
+                .count();
+            assert_eq!(
+                stretched_glyph_meshes, 0,
+                "CondensedSplit must never stretch glyph bitmaps via textured meshes for size={size:?}"
+            );
+            let vector_digit_meshes: Vec<&egui::Mesh> = out
                 .shapes
                 .iter()
                 .filter_map(|cs| match &cs.shape {
                     egui::Shape::Mesh(m)
-                        if m.texture_id == egui::TextureId::default()
-                            && m.vertices.iter().any(|v| v.uv != egui::epaint::WHITE_UV) =>
+                        if m.vertices.iter().any(|v| v.color == Color32::TRANSPARENT)
+                            && m.vertices.iter().any(|v| v.color != Color32::TRANSPARENT) =>
                     {
                         Some(m.as_ref())
                     }
                     _ => None,
                 })
                 .collect();
-            assert_eq!(digit_meshes.len(), 2, "expected 2 digit meshes for size={size:?}");
-            for m in digit_meshes {
-                assert!(!m.vertices.is_empty());
-                assert!(
-                    m.vertices.iter().all(|v| (0.0..=1.0).contains(&v.uv.x) && (0.0..=1.0).contains(&v.uv.y)),
-                    "digit mesh UVs must be normalized in [0, 1] for size={size:?}"
-                );
-                assert!(m.vertices.iter().any(|v| v.uv.x > 0.0 || v.uv.y > 0.0));
-                assert!(m.vertices.iter().any(|v| v.color != Color32::TRANSPARENT));
-            }
+            assert!(
+                vector_digit_meshes.len() >= 2,
+                "expected at least 2 smooth AA vector minute meshes for size={size:?}, got {}",
+                vector_digit_meshes.len()
+            );
+            let text_shapes: usize = out
+                .shapes
+                .iter()
+                .filter(|cs| matches!(cs.shape, egui::Shape::Text(_)))
+                .count();
+            assert!(
+                text_shapes >= 2,
+                "expected real Google Sans Flex Display hour + AM/PM text shapes for size={size:?}"
+            );
         }
     }
 
@@ -8578,8 +8842,8 @@ mod tests {
         );
         assert!(collect_grips(&frame_away.shapes).is_empty(), "must not paint grips when no widget is hovered");
 
-        // 2) Pointer hovering widget 0: exactly 8 grips aligned strictly on rect0 borders & corners.
-        let frame_hover = ctx.run(
+        // 2) Pointer at tile center (far from all edges/corners): zero grips painted.
+        let frame_center = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
                 events: vec![egui::Event::PointerMoved(rect0.center())],
@@ -8591,17 +8855,42 @@ mod tests {
                 });
             },
         );
-        let grips = collect_grips(&frame_hover.shapes);
-        assert_eq!(grips.len(), 8, "only the single hovered tile should paint 8 resize grips");
+        assert!(
+            collect_grips(&frame_center.shapes).is_empty(),
+            "hovering the center of a tile must hide all 8 resize handles"
+        );
+
+        // 3) Per-handle proximity hover: moving near each handle reveals at most 1 matching grip.
         for handle in ResizeHandle::ALL {
             let expected = handle.grip_center(rect0);
+            let probe = expected.lerp(rect0.center(), 0.05);
+            let frame_handle = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(probe)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_dot_grid_edit_overlays(ui, canvas, CornerRadius::same(24), &mut cfg, &mut bento, &palette, &mut out);
+                    });
+                },
+            );
+            let grips = collect_grips(&frame_handle.shapes);
+            assert_eq!(
+                grips.len(),
+                1,
+                "per-handle proximity hover near {handle:?} must reveal exactly 1 handle, got {}",
+                grips.len()
+            );
             assert!(
-                grips.iter().any(|&c| (c - expected).length() < 0.1),
-                "missing aligned grip at {expected:?} for {handle:?}"
+                (grips[0] - expected).length() < 0.1,
+                "expected single grip at {expected:?} for {handle:?}, got {:?}",
+                grips[0]
             );
         }
 
-        // 3) Key::Escape exits Edit Mode cleanly and cancels any active drag/resize preview.
+        // 4) Key::Escape exits Edit Mode cleanly and cancels any active drag/resize preview.
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
         let audio = sample_audio(false, false);
@@ -8697,5 +8986,68 @@ mod tests {
         }
         assert!(!saw_top_fade, "must skip top fade when scroll_offset.y == 0.0");
         assert!(saw_bottom_fade, "must paint 18px bottom fade when content overflows below viewport");
+    }
+
+    #[test]
+    fn multi_role_bento_emits_distinct_primary_secondary_tertiary_for_rainbow_and_fruit_salad() {
+        let all_widgets = vec![
+            placement(WIDGET_HERO_ART, 0, 0, 4, 4),
+            placement(WIDGET_PLAYER_CONTROLS, 0, 4, 5, 4),
+            placement(WIDGET_QUICK_PICKS, 4, 0, 4, 2),
+            placement(WIDGET_CLOCK, 4, 2, 4, 2),
+            placement(WIDGET_UP_NEXT, 8, 0, 4, 5),
+            placement(WIDGET_STATS, 5, 4, 3, 4),
+            placement(WIDGET_HEATMAP, 8, 5, 4, 2),
+            placement(WIDGET_NOTE, 8, 7, 4, 1),
+        ];
+        let bal = solve_bento_surface_roles(&all_widgets, M3eBentoColorStrategy::Balanced);
+        assert_eq!(bal[WIDGET_CLOCK], BentoSurfaceRole::SecondaryContainer);
+        assert_eq!(bal[WIDGET_NOTE], BentoSurfaceRole::TertiaryContainer);
+
+        for scheme in [M3eColorScheme::Rainbow, M3eColorScheme::FruitSalad] {
+            for is_dark in [true, false] {
+                let p = generate_palette([110, 92, 224], scheme, M3eContrast::Standard, is_dark);
+                let clock_bg = bal[WIDGET_CLOCK].resolve(&p).0;
+                let note_bg = bal[WIDGET_NOTE].resolve(&p).0;
+                let stats_tones = stats_tile_tones(&p, is_dark);
+                let primary_bg = stats_tones[0].0;
+                assert_ne!(
+                    primary_bg, clock_bg,
+                    "{scheme:?} (dark={is_dark}): primary and secondary roles must be distinct"
+                );
+                assert_ne!(
+                    clock_bg, note_bg,
+                    "{scheme:?} (dark={is_dark}): secondary and tertiary roles must be distinct"
+                );
+                assert_ne!(
+                    primary_bg, note_bg,
+                    "{scheme:?} (dark={is_dark}): primary and tertiary roles must be distinct"
+                );
+                for (bg, fg) in stats_tones {
+                    let decor = stats_tile_decor_fill(bg, fg, is_dark);
+                    assert_ne!(decor, bg, "stats organic decor must be visibly distinct from tile bg");
+                    assert!(
+                        contrast_ratio(fg, decor) >= 4.5,
+                        "stats text contrast over organic decor must remain >= 4.5 for {scheme:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn heatmap_has_lower_min_span_and_enforces_ten_px_cell_floor() {
+        let bounds = widget_bounds(WIDGET_HEATMAP);
+        assert!(bounds.min_w <= 2, "heatmap min_w should allow small resizing, got {}", bounds.min_w);
+        assert!(bounds.min_h <= 1, "heatmap min_h should allow small resizing, got {}", bounds.min_h);
+
+        for (w, h) in [(90.0_f32, 60.0_f32), (140.0, 90.0), (420.0, 140.0)] {
+            let (cell, _gap, weeks) = heatmap_grid_metrics(w, h);
+            assert!(
+                cell.x >= HEATMAP_MIN_CELL_PX && cell.y >= HEATMAP_MIN_CELL_PX,
+                "heatmap cell {cell:?} fell below 10px floor for ({w}, {h})"
+            );
+            assert!(weeks >= HEATMAP_MIN_WEEKS);
+        }
     }
 }

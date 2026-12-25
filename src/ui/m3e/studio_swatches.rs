@@ -11,19 +11,28 @@ use super::art_geometry::{
     PathSegment::{Cubic as C, Line as L},
     Polygon,
 };
+use super::color::M3ePalette;
 
-#[derive(Default)]
-pub(super) struct SwatchMesh {
-    key: Option<(Vec2, [Color32; 4])>,
+pub(super) struct SwatchMesh<const N: usize> {
+    key: Option<(Vec2, [Color32; N])>,
     local: Mesh,
 }
 
-impl SwatchMesh {
+impl<const N: usize> Default for SwatchMesh<N> {
+    fn default() -> Self {
+        Self {
+            key: None,
+            local: Mesh::default(),
+        }
+    }
+}
+
+impl<const N: usize> SwatchMesh<N> {
     pub(super) fn paint(
         &mut self,
         painter: &Painter,
         rect: Rect,
-        tones: [Color32; 4],
+        tones: [Color32; N],
         build: impl FnOnce(Vec2) -> Mesh,
     ) {
         let key = (rect.size(), tones);
@@ -338,7 +347,10 @@ fn leaf(min: Pos2, max: Pos2, radii: [f32; 4]) -> Polygon {
     Polygon::fan(rounded_rect(rect, radii), rect.center())
 }
 
-// Tone slots are background, primary, secondary, tertiary, followed by scheme-specific accents.
+// Tone slots map directly to 6 distinct real M3E tonal layers per scheme:
+// 0 = surface_container_lowest (card base / cutout),
+// 1 = primary_container, 2 = secondary_container, 3 = tertiary_container,
+// 4 = primary, 5 = tertiary.
 fn collages() -> &'static [Vec<(Polygon, usize)>; 9] {
     static COLLAGES: OnceLock<[Vec<(Polygon, usize)>; 9]> = OnceLock::new();
     COLLAGES.get_or_init(|| {
@@ -351,39 +363,44 @@ fn collages() -> &'static [Vec<(Polygon, usize)>; 9] {
         let half = |x, y, r, deg| semi(pos2(x, y), r, deg);
         let circle = |x, y, r| radial(x, y, r, 0.0, 1, 0.0);
         [
+            // 0: Expressive
             vec![
                 (radial(244., 46., 56., 7.5, 8, 12.), 2),
                 (radial(176., 22., 36., 6.5, 4, 24.), 1),
                 (half(124., 2., 36., 165.), 3),
-                (round(176., 46., 66., 28., 14., -22.), 3),
+                (round(176., 46., 66., 28., 14., -22.), 5),
                 (circle(176., 22., 13.), 0),
-                (circle(216., 22., 11.), 1),
+                (circle(216., 22., 11.), 4),
             ],
+            // 1: Vibrant
             vec![
                 (radial(252., 8., 72., 8., 14, 0.), 1),
                 (poly(186., 36., 38., 5, -18.), 3),
                 (poly(128., 14., 30., 6, 14.), 2),
-                (poly(230., 74., 34., 4, 45.), 2),
-                (burst(154., 58., 20., 12., 5, 22.), 1),
+                (poly(230., 74., 34., 4, 45.), 5),
+                (burst(154., 58., 20., 12., 5, 22.), 4),
             ],
+            // 2: Tonal Spot
             vec![
                 (circle(244., 44., 62.), 2),
                 (circle(196., 26., 42.), 1),
                 (circle(142., 16., 30.), 3),
-                (circle(208., 66., 32.), 3),
-                (circle(196., 26., 18.), 2),
+                (circle(208., 66., 32.), 5),
+                (circle(196., 26., 18.), 4),
                 (circle(142., 16., 11.), 0),
             ],
+            // 3: Fidelity
             vec![
                 (radial(244., 46., 54., 4.8, 8, 22.), 2),
-                (round(112., 14., 66., 26., 13., 24.), 2),
+                (round(112., 14., 66., 26., 13., 24.), 3),
                 (poly(122., 10., 28., 4, 45.), 1),
-                (radial(160., 48., 22., 5., 4, 22.), 3),
+                (radial(160., 48., 22., 5., 4, 22.), 5),
                 (poly(194., 32., 34., 4, 45.), 1),
-                (circle(194., 32., 15.), 3),
-                (circle(224., 72., 22.), 4),
+                (circle(194., 32., 15.), 4),
+                (circle(224., 72., 22.), 5),
                 (circle(194., 32., 6.5), 0),
             ],
+            // 4: Content
             vec![
                 (
                     leaf(pos2(150., 22.), pos2(268., 94.), [32., 32., 0., 32.]),
@@ -394,35 +411,40 @@ fn collages() -> &'static [Vec<(Polygon, usize)>; 9] {
                     leaf(pos2(98., -8.), pos2(188., 48.), [24., 0., 24., 24.]),
                     3,
                 ),
-                (circle(178., 54., 20.), 4),
-                (circle(226., 26., 10.), 0),
+                (circle(178., 54., 20.), 5),
+                (circle(226., 26., 14.), 4),
+                (circle(226., 26., 7.), 0),
             ],
+            // 5: Rainbow
             vec![
                 (half(234., 88., 112., -16.), 1),
                 (half(234., 88., 88., -16.), 2),
                 (half(234., 88., 64., -16.), 3),
                 (half(234., 88., 42., -16.), 4),
-                (radial(124., 14., 28., 6., 6, 10.), 4),
+                (radial(124., 14., 28., 6., 6, 10.), 5),
                 (radial(234., 88., 22., 4., 8, 0.), 5),
             ],
+            // 6: Fruit Salad
             vec![
                 (radial(248., 50., 54., 6., 10, 6.), 1),
-                (half(114., 6., 36., 156.), 4),
+                (half(114., 6., 36., 156.), 3),
                 (radial(146., 34., 22., 5.5, 4, 22.), 2),
-                (circle(184., 18., 26.), 3),
-                (round(162., 50., 68., 24., 12., 20.), 4),
-                (poly(236., 16., 26., 3, -18.), 5),
-                (circle(216., 44., 15.), 6),
-                (burst(184., 18., 9., 5., 4, 0.), 5),
+                (circle(184., 18., 26.), 4),
+                (round(162., 50., 68., 24., 12., 20.), 5),
+                (poly(236., 16., 26., 3, -18.), 4),
+                (circle(216., 44., 15.), 3),
+                (burst(184., 18., 9., 5., 4, 0.), 0),
             ],
+            // 7: Neutral
             vec![
                 (arch(pos2(244., 52.), vec2(62., 92.), -12.), 2),
                 (radial(188., 36., 36., 3.2, 12, 0.), 1),
                 (half(124., 2., 36., 162.), 3),
-                (radial(218., 72., 26., 4.5, 4, 20.), 3),
+                (radial(218., 72., 26., 4.5, 4, 20.), 5),
                 (circle(154., 34., 17.), 4),
                 (circle(188., 36., 9.), 0),
             ],
+            // 8: Monochrome
             vec![
                 (round(196., -18., 80., 80., 18., 24.), 2),
                 (round(142., 10., 62., 62., 16., 45.), 1),
@@ -434,74 +456,44 @@ fn collages() -> &'static [Vec<(Polygon, usize)>; 9] {
     })
 }
 
-pub(super) fn scheme_mesh(
-    size: Vec2,
-    index: usize,
-    [bg, primary, secondary, tertiary]: [Color32; 4],
-) -> Mesh {
-    let rgb = Color32::from_rgb;
-    let tones = match M3eColorScheme::ALL[index] {
-        M3eColorScheme::Rainbow => [
-            bg,
-            rgb(108, 153, 247),
-            rgb(120, 220, 181),
-            rgb(253, 207, 103),
-            rgb(247, 128, 120),
-            Color32::WHITE,
-            tertiary,
-        ],
-        M3eColorScheme::FruitSalad => [
-            bg,
-            primary,
-            secondary,
-            rgb(216, 123, 189),
-            rgb(190, 223, 115),
-            rgb(255, 192, 86),
-            rgb(255, 169, 137),
-        ],
-        M3eColorScheme::Content => [
-            bg,
-            primary,
-            secondary,
-            tertiary,
-            rgb(153, 222, 190),
-            primary,
-            secondary,
-        ],
-        M3eColorScheme::Neutral => [
-            bg,
-            primary,
-            secondary,
-            tertiary,
-            rgb(166, 157, 148),
-            primary,
-            secondary,
-        ],
+/// Returns 6 distinct real tonal layers for each M3E color scheme swatch preview:
+/// `[surface_container_lowest, primary_container, secondary_container, tertiary_container, primary, tertiary]`
+/// (with stepped grayscale roles for `Monochrome`).
+pub(super) fn scheme_swatch_tones(scheme: M3eColorScheme, pal: &M3ePalette) -> [Color32; 6] {
+    match scheme {
         M3eColorScheme::Monochrome => [
-            bg,
-            primary,
-            secondary,
-            tertiary,
-            Color32::BLACK,
-            Color32::WHITE,
-            secondary,
+            pal.surface_container_lowest,
+            pal.surface_container_high,
+            pal.surface_container_highest,
+            pal.outline,
+            pal.primary,
+            pal.on_surface,
         ],
         _ => [
-            bg,
-            primary,
-            secondary,
-            tertiary,
-            rgb(246, 199, 104),
-            primary,
-            secondary,
+            pal.surface_container_lowest,
+            pal.primary_container,
+            pal.secondary_container,
+            pal.tertiary_container,
+            pal.primary,
+            pal.tertiary,
         ],
-    };
+    }
+}
+
+/// Clamps collage artwork scale to both card width and height so graphic clusters remain
+/// anchored on the right without left-overflow colliding with scheme labels.
+#[inline]
+pub(super) fn scheme_swatch_scale(size: Vec2) -> f32 {
+    (size.x / 260.0).min(size.y / 88.0)
+}
+
+pub(super) fn scheme_mesh(size: Vec2, index: usize, tones: [Color32; 6]) -> Mesh {
     let rect = Rect::from_min_size(Pos2::ZERO, size);
     let clip = rounded_rect(rect, [22.0; 4]);
-    let scale = size.y / 88.0;
-    let offset = vec2(size.x - 260.0 * scale, 0.0);
+    let scale = scheme_swatch_scale(size);
+    let offset = vec2(size.x - 260.0 * scale, (size.y - 88.0 * scale) * 0.5);
     let mut mesh = Mesh::default();
-    for (shape, tone) in &collages()[index] {
+    for (shape, tone) in &collages()[index % M3eColorScheme::ALL.len()] {
         mesh.append(shape.mesh(|p| p * scale + offset, &clip, tones[*tone]));
     }
     mesh
@@ -559,11 +551,36 @@ mod tests {
     }
 
     #[test]
-    fn scheme_collages_clip_only_to_rounded_rect_without_diagonal_cut() {
-        for size in [vec2(156., 80.), vec2(260., 88.)] {
+    fn scheme_collages_clamp_scale_and_use_six_distinct_tonal_layers_across_all_schemes() {
+        use std::collections::HashSet;
+        use bong::config::M3eContrast;
+        let seed = [110, 92, 224];
+        for size in [vec2(140., 80.), vec2(156., 80.), vec2(260., 88.)] {
+            let scale = scheme_swatch_scale(size);
+            assert!(
+                scale <= (size.x / 260.0).min(size.y / 88.0) + 1e-6,
+                "scale {scale} exceeded min(w/260, h/88) for {size:?}"
+            );
+            assert!(
+                size.x - 260.0 * scale >= -1e-4,
+                "offset.x must stay non-negative (no left overflow) for {size:?}"
+            );
             let card = Rect::from_min_size(Pos2::ZERO, size);
-            for i in 0..9 {
-                let mesh = scheme_mesh(size, i, [Color32::WHITE; 4]);
+            for (i, &scheme) in M3eColorScheme::ALL.iter().enumerate() {
+                let pal = super::super::color::generate_palette(
+                    seed,
+                    scheme,
+                    M3eContrast::Standard,
+                    true,
+                );
+                let tones = scheme_swatch_tones(scheme, &pal);
+                let unique: HashSet<Color32> = tones.into_iter().collect();
+                assert_eq!(
+                    unique.len(),
+                    6,
+                    "{scheme:?} must expose 6 distinct real tonal layers, got {tones:?}"
+                );
+                let mesh = scheme_mesh(size, i, tones);
                 assert_triangulated(&mesh);
                 assert!(mesh.vertices.iter().all(|v| {
                     let sdf = super::super::shapes::rounded_rect_sdf_per_corner(
@@ -580,7 +597,17 @@ mod tests {
             }
         }
         // Rainbow (index 5) sweeps across the lower-center without any straight diagonal knife-cut.
-        let rainbow = scheme_mesh(vec2(260., 88.), 5, [Color32::WHITE; 4]);
+        let pal = super::super::color::generate_palette(
+            seed,
+            M3eColorScheme::Rainbow,
+            M3eContrast::Standard,
+            true,
+        );
+        let rainbow = scheme_mesh(
+            vec2(260., 88.),
+            5,
+            scheme_swatch_tones(M3eColorScheme::Rainbow, &pal),
+        );
         assert!(
             rainbow
                 .vertices

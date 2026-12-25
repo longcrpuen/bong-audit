@@ -58,6 +58,16 @@ static GSF_DISPLAY_TALL: &[u8] =
     include_bytes!("../../assets/fonts/GoogleSansFlex-DisplayTall.ttf");
 static GSF_DISPLAY_SLANT: &[u8] =
     include_bytes!("../../assets/fonts/GoogleSansFlex-DisplaySlant.ttf");
+static GSF_DISPLAY_WIDE: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-DisplayWide.ttf");
+static GSF_DISPLAY_ULTRA_TALL: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-DisplayUltraTall.ttf");
+static GSF_DISPLAY_BLACK_ROUND: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-DisplayBlackRound.ttf");
+static GSF_DISPLAY_LIGHT: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-DisplayLight.ttf");
+static GSF_DISPLAY_SLANT_BOLD: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-DisplaySlantBold.ttf");
 static GSC_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/GoogleSansCode-Medium.ttf");
 static GSC_BOLD: &[u8] = include_bytes!("../../assets/fonts/GoogleSansCode-Bold.ttf");
 static LUCIDE: &[u8] = include_bytes!("../../assets/fonts/lucide.ttf");
@@ -129,6 +139,31 @@ pub fn m3e_display_slant(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("m3e_display_slant".into()))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_display_wide(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_display_wide".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_display_ultra_tall(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_display_ultra_tall".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_display_black_round(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_display_black_round".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_display_light(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_display_light".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_display_slant_bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_display_slant_bold".into()))
+}
+
 #[inline]
 fn resolve_m3e_display_axis(ctx: &egui::Context, family_name: &'static str, size: f32) -> FontId {
     let has_fam = ctx.fonts(|f| {
@@ -175,6 +210,36 @@ pub fn font_display_tall(ctx: &egui::Context, size: f32) -> FontId {
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn font_display_slant(ctx: &egui::Context, size: f32) -> FontId {
     resolve_m3e_display_axis(ctx, "m3e_display_slant", size)
+}
+
+/// Context-aware `GoogleSansFlex-DisplayWide` (`wdth=150, wght=800, ROND=50`) font helper.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn font_display_wide(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_display_wide", size)
+}
+
+/// Context-aware `GoogleSansFlex-DisplayUltraTall` (`wdth=50, wght=800`) font helper.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn font_display_ultra_tall(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_display_ultra_tall", size)
+}
+
+/// Context-aware `GoogleSansFlex-DisplayBlackRound` (`ROND=100, wght=900`) font helper.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn font_display_black_round(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_display_black_round", size)
+}
+
+/// Context-aware `GoogleSansFlex-DisplayLight` (`wght=250, wdth=100`) font helper.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn font_display_light(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_display_light", size)
+}
+
+/// Context-aware `GoogleSansFlex-DisplaySlantBold` (`slnt=-10, wght=800`) font helper.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn font_display_slant_bold(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_display_slant_bold", size)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -516,6 +581,11 @@ pub fn build_m3e_font_definitions(all_bold: bool, pairing: M3eFontPairing) -> Fo
     let gsf_display_round = "gsf_display_round".to_owned();
     let gsf_display_tall = "gsf_display_tall".to_owned();
     let gsf_display_slant = "gsf_display_slant".to_owned();
+    let gsf_display_wide = "gsf_display_wide".to_owned();
+    let gsf_display_ultra_tall = "gsf_display_ultra_tall".to_owned();
+    let gsf_display_black_round = "gsf_display_black_round".to_owned();
+    let gsf_display_light = "gsf_display_light".to_owned();
+    let gsf_display_slant_bold = "gsf_display_slant_bold".to_owned();
     let gsc_medium = "gsc_medium".to_owned();
     let gsc_bold = "gsc_bold".to_owned();
 
@@ -527,6 +597,11 @@ pub fn build_m3e_font_definitions(all_bold: bool, pairing: M3eFontPairing) -> Fo
         (&gsf_display_round, GSF_DISPLAY_ROUND),
         (&gsf_display_tall, GSF_DISPLAY_TALL),
         (&gsf_display_slant, GSF_DISPLAY_SLANT),
+        (&gsf_display_wide, GSF_DISPLAY_WIDE),
+        (&gsf_display_ultra_tall, GSF_DISPLAY_ULTRA_TALL),
+        (&gsf_display_black_round, GSF_DISPLAY_BLACK_ROUND),
+        (&gsf_display_light, GSF_DISPLAY_LIGHT),
+        (&gsf_display_slant_bold, GSF_DISPLAY_SLANT_BOLD),
         (&gsc_medium, GSC_MEDIUM),
         (&gsc_bold, GSC_BOLD),
     ] {
@@ -567,6 +642,46 @@ pub fn build_m3e_font_definitions(all_bold: bool, pairing: M3eFontPairing) -> Fo
         "m3e_display_slant",
         vec![
             gsf_display_slant.clone(),
+            "inter_extrabold".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_display_wide",
+        vec![
+            gsf_display_wide,
+            "inter_extrabold".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_display_ultra_tall",
+        vec![
+            gsf_display_ultra_tall,
+            "inter_extrabold".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_display_black_round",
+        vec![
+            gsf_display_black_round,
+            "inter_extrabold".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_display_light",
+        vec![
+            gsf_display_light,
+            "inter_light".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_display_slant_bold",
+        vec![
+            gsf_display_slant_bold,
             "inter_extrabold".to_owned(),
             "inter_regular".to_owned(),
         ],
@@ -1025,24 +1140,32 @@ mod tests {
         let ctx = egui::Context::default();
         for pairing in M3eFontPairing::ALL {
             let defs = build_m3e_font_definitions(false, pairing);
-            assert_eq!(
-                defs.families[&FontFamily::Name("m3e_display_tall".into())][0],
-                "gsf_display_tall"
-            );
-            assert_eq!(
-                defs.families[&FontFamily::Name("m3e_display_slant".into())][0],
-                "gsf_display_slant"
-            );
-            assert_eq!(
-                defs.families[&FontFamily::Name("m3e_display_round".into())][0],
-                "gsf_display_round"
-            );
+            for (fam, head) in [
+                ("m3e_display_tall", "gsf_display_tall"),
+                ("m3e_display_slant", "gsf_display_slant"),
+                ("m3e_display_round", "gsf_display_round"),
+                ("m3e_display_wide", "gsf_display_wide"),
+                ("m3e_display_ultra_tall", "gsf_display_ultra_tall"),
+                ("m3e_display_black_round", "gsf_display_black_round"),
+                ("m3e_display_light", "gsf_display_light"),
+                ("m3e_display_slant_bold", "gsf_display_slant_bold"),
+            ] {
+                assert_eq!(
+                    defs.families[&FontFamily::Name(fam.into())][0],
+                    head
+                );
+            }
         }
         install_m3e_fonts(&ctx, false, M3eFontPairing::Rounded);
         let _ = ctx.run(Default::default(), |ctx| {
             assert_eq!(font_display_round(ctx, 24.0), m3e_display_round(24.0));
             assert_eq!(font_display_tall(ctx, 24.0), m3e_display_tall(24.0));
             assert_eq!(font_display_slant(ctx, 24.0), m3e_display_slant(24.0));
+            assert_eq!(font_display_wide(ctx, 24.0), m3e_display_wide(24.0));
+            assert_eq!(font_display_ultra_tall(ctx, 24.0), m3e_display_ultra_tall(24.0));
+            assert_eq!(font_display_black_round(ctx, 24.0), m3e_display_black_round(24.0));
+            assert_eq!(font_display_light(ctx, 24.0), m3e_display_light(24.0));
+            assert_eq!(font_display_slant_bold(ctx, 24.0), m3e_display_slant_bold(24.0));
         });
     }
 
@@ -1079,6 +1202,11 @@ mod tests {
             ("GoogleSansFlex-DisplayRound", GSF_DISPLAY_ROUND, true),
             ("GoogleSansFlex-DisplayTall", GSF_DISPLAY_TALL, false),
             ("GoogleSansFlex-DisplaySlant", GSF_DISPLAY_SLANT, true),
+            ("GoogleSansFlex-DisplayWide", GSF_DISPLAY_WIDE, true),
+            ("GoogleSansFlex-DisplayUltraTall", GSF_DISPLAY_ULTRA_TALL, true),
+            ("GoogleSansFlex-DisplayBlackRound", GSF_DISPLAY_BLACK_ROUND, true),
+            ("GoogleSansFlex-DisplayLight", GSF_DISPLAY_LIGHT, true),
+            ("GoogleSansFlex-DisplaySlantBold", GSF_DISPLAY_SLANT_BOLD, true),
             ("GoogleSansCode-Medium", GSC_MEDIUM, true),
             ("GoogleSansCode-Bold", GSC_BOLD, true),
         ];

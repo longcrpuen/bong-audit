@@ -84,7 +84,7 @@ pub struct M3eSettingsDrawerState {
     pub active_tab: M3eSettingsTab,
     open_spring: Spring1D,
     swatch_cache_key: Option<([u8; 3], M3eContrast)>,
-    scheme_swatches: [[Color32; 4]; 9],
+    scheme_swatches: [[Color32; 6]; 9],
     preset_swatch_cache_key: Option<M3eContrast>,
     preset_swatches: [[Color32; 4]; 11],
     hex_input: String,
@@ -123,8 +123,8 @@ pub struct M3eSettingsDrawerState {
     volume_step_group: DynamicButtonGroupState,
     language_group: DynamicButtonGroupState,
     close_action_group: DynamicButtonGroupState,
-    scheme_meshes: [studio_swatches::SwatchMesh; 9],
-    palette_meshes: [studio_swatches::SwatchMesh; PALETTE_PRESETS.len()],
+    scheme_meshes: [studio_swatches::SwatchMesh<6>; 9],
+    palette_meshes: [studio_swatches::SwatchMesh<4>; PALETTE_PRESETS.len()],
 }
 
 impl Default for M3eSettingsDrawerState {
@@ -133,7 +133,7 @@ impl Default for M3eSettingsDrawerState {
             active_tab: M3eSettingsTab::default(),
             open_spring: Spring1D::new(0.0, PANEL_SLIDE),
             swatch_cache_key: None,
-            scheme_swatches: [[Color32::TRANSPARENT; 4]; 9],
+            scheme_swatches: [[Color32::TRANSPARENT; 6]; 9],
             preset_swatch_cache_key: None,
             preset_swatches: [[Color32::TRANSPARENT; 4]; 11],
             hex_input: String::new(),
@@ -183,17 +183,12 @@ impl M3eSettingsDrawerState {
         &mut self,
         seed: [u8; 3],
         contrast: M3eContrast,
-    ) -> &[[Color32; 4]; 9] {
+    ) -> &[[Color32; 6]; 9] {
         let key = (seed, contrast);
         if self.swatch_cache_key != Some(key) {
             for (idx, &scheme) in M3eColorScheme::ALL.iter().enumerate() {
                 let pal = generate_palette(seed, scheme, contrast, true);
-                self.scheme_swatches[idx] = [
-                    pal.surface_container,
-                    pal.primary,
-                    pal.secondary,
-                    pal.tertiary,
-                ];
+                self.scheme_swatches[idx] = studio_swatches::scheme_swatch_tones(scheme, &pal);
             }
             self.swatch_cache_key = Some(key);
         }
