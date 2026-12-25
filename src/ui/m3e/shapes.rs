@@ -3135,57 +3135,167 @@ pub fn paint_time_of_day_emblem(
 
     match TimeOfDay::from_hour(hour) {
         TimeOfDay::Morning => {
-            let horizon_y = center.y + r * 0.28;
-            let sun_c = pos2(center.x, horizon_y - r * 0.06);
+            let horizon_y = center.y + r * 0.38;
+            let sun_c = pos2(center.x, horizon_y - r * 0.17);
             let glow_dome: Vec<Pos2> = (0..=24)
                 .map(|step| {
                     let (s, c) = (PI + PI * step as f32 / 24.0).sin_cos();
-                    sun_c + vec2(c * r * 0.62, s * r * 0.62)
+                    sun_c + vec2(c * r * 0.54, s * r * 0.54)
                 })
                 .collect();
             painter.add(Shape::convex_polygon(
                 glow_dome,
-                unorm_tint(icon_color, 0.28),
+                unorm_tint(icon_color, 0.24),
                 Stroke::NONE,
             ));
             let dome: Vec<Pos2> = (0..=24)
                 .map(|step| {
                     let (s, c) = (PI + PI * step as f32 / 24.0).sin_cos();
-                    sun_c + vec2(c * r * 0.42, s * r * 0.42)
+                    sun_c + vec2(c * r * 0.38, s * r * 0.38)
                 })
                 .collect();
             painter.add(Shape::convex_polygon(dome, icon_color, Stroke::NONE));
             let bar = Rect::from_center_size(
-                pos2(center.x, horizon_y + r * 0.10),
-                vec2(r * 1.44, r * 0.17),
+                pos2(center.x, horizon_y),
+                vec2(r * 1.44, r * 0.16),
             );
             painter.rect_filled(bar, bar.height() * 0.5, icon_color);
+            let ray_col = unorm_tint(icon_color, 0.78);
+            let ray_hw = (r * 0.075).max(1.1);
+            for deg in [-48.0_f32, 0.0, 48.0] {
+                let (s, c) = (-FRAC_PI_2 + deg.to_radians()).sin_cos();
+                let dir = vec2(c, s);
+                paint_rounded_capsule(
+                    painter,
+                    sun_c + dir * (r * 0.64),
+                    sun_c + dir * (r * 0.84),
+                    ray_hw,
+                    ray_col,
+                );
+            }
         }
         TimeOfDay::Midday => {
             paint_filled_shape(
                 painter,
-                Rect::from_center_size(center, Vec2::splat(r * 1.64)),
+                Rect::from_center_size(center, Vec2::splat(r * 1.72)),
                 M3eShapeKind::Sunny,
-                unorm_tint(icon_color, 0.34),
+                unorm_tint(icon_color, 0.32),
             );
-            painter.circle_filled(center, r * 0.46, icon_color);
+            painter.circle_filled(center, r * 0.51, icon_color);
+            painter.circle_filled(
+                center + vec2(-r * 0.17, -r * 0.17),
+                (r * 0.12).max(1.4),
+                unorm_tint(Color32::WHITE, 0.24),
+            );
         }
         TimeOfDay::Evening => {
             painter.circle_filled(
-                center + vec2(-r * 0.18, -r * 0.16),
-                r * 0.40,
-                unorm_tint(icon_color, 0.45),
+                center + vec2(r * 0.28, -r * 0.24),
+                r * 0.38,
+                unorm_tint(icon_color, 0.46),
             );
             let base_pill = Rect::from_center_size(
-                center + vec2(r * 0.08, r * 0.24),
-                vec2(r * 1.24, r * 0.38),
+                center + vec2(-r * 0.06, r * 0.26),
+                vec2(r * 1.24, r * 0.36),
             );
             painter.rect_filled(base_pill, base_pill.height() * 0.5, icon_color);
-            painter.circle_filled(center + vec2(-r * 0.12, r * 0.06), r * 0.28, icon_color);
-            painter.circle_filled(center + vec2(r * 0.26, r * 0.10), r * 0.22, icon_color);
+            painter.circle_filled(center + vec2(-r * 0.36, r * 0.12), r * 0.24, icon_color);
+            painter.circle_filled(center + vec2(-r * 0.04, -r * 0.02), r * 0.32, icon_color);
+            painter.circle_filled(center + vec2(r * 0.28, r * 0.14), r * 0.22, icon_color);
         }
         TimeOfDay::Night => paint_night_emblem(painter, center, r, icon_color),
     }
+}
+
+fn paint_rounded_capsule(
+    painter: &Painter,
+    a: Pos2,
+    b: Pos2,
+    half_w: f32,
+    color: Color32,
+) {
+    let d = b - a;
+    let len = d.length();
+    if len <= 1e-3 || half_w <= 0.1 {
+        return;
+    }
+    let base_ang = d.y.atan2(d.x);
+    let mut pts = Vec::with_capacity(18);
+    for step in 0..=8 {
+        let ang = base_ang - FRAC_PI_2 + PI * (step as f32 / 8.0);
+        let (s, c) = ang.sin_cos();
+        pts.push(b + vec2(c * half_w, s * half_w));
+    }
+    for step in 0..=8 {
+        let ang = base_ang + FRAC_PI_2 + PI * (step as f32 / 8.0);
+        let (s, c) = ang.sin_cos();
+        pts.push(a + vec2(c * half_w, s * half_w));
+    }
+    painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+fn paint_four_point_star(painter: &Painter, star_c: Pos2, sr: f32, star_color: Color32) {
+    let si = sr * 0.24;
+    let tips = [
+        pos2(star_c.x, star_c.y - sr),
+        pos2(star_c.x + sr, star_c.y),
+        pos2(star_c.x, star_c.y + sr),
+        pos2(star_c.x - sr, star_c.y),
+    ];
+    let mut ring = Vec::with_capacity(32);
+    for seg in 0..4usize {
+        let p0 = tips[seg];
+        let p3 = tips[(seg + 1) % 4];
+        let ctrl = pos2(
+            star_c.x + (if seg == 0 || seg == 1 { si } else { -si }),
+            star_c.y + (if seg == 1 || seg == 2 { si } else { -si }),
+        );
+        let cb = CubicBezier {
+            p0: [p0.x, p0.y],
+            p1: [p0.x + (ctrl.x - p0.x) * 0.72, p0.y + (ctrl.y - p0.y) * 0.72],
+            p2: [p3.x + (ctrl.x - p3.x) * 0.72, p3.y + (ctrl.y - p3.y) * 0.72],
+            p3: [p3.x, p3.y],
+        };
+        for s in 0..8usize {
+            let pt = cb.eval(s as f32 / 8.0);
+            ring.push(pos2(pt[0], pt[1]));
+        }
+    }
+    let rn = ring.len();
+    let mut star_mesh = Mesh::default();
+    star_mesh.vertices.reserve(2 * rn + 1);
+    for &pt in &ring {
+        star_mesh.vertices.push(Vertex {
+            pos: pt,
+            uv: WHITE_UV,
+            color: star_color,
+        });
+    }
+    for &pt in &ring {
+        let out_dir = (pt - star_c).normalized();
+        star_mesh.vertices.push(Vertex {
+            pos: pt + out_dir * 0.9,
+            uv: WHITE_UV,
+            color: Color32::TRANSPARENT,
+        });
+    }
+    let c_idx = (2 * rn) as u32;
+    star_mesh.vertices.push(Vertex {
+        pos: star_c,
+        uv: WHITE_UV,
+        color: star_color,
+    });
+    let rn_u = rn as u32;
+    for i in 0..rn_u {
+        let next = (i + 1) % rn_u;
+        let oc = rn_u + i;
+        let on = rn_u + next;
+        star_mesh.indices.extend_from_slice(&[c_idx, i, next]);
+        star_mesh
+            .indices
+            .extend_from_slice(&[i, oc, on, i, on, next]);
+    }
+    painter.add(Shape::mesh(star_mesh));
 }
 
 fn paint_night_emblem(painter: &Painter, center: Pos2, r: f32, icon_color: Color32) {
@@ -3256,71 +3366,19 @@ fn paint_night_emblem(painter: &Painter, center: Pos2, r: f32, icon_color: Color
         painter.add(Shape::mesh(moon_mesh));
     }
 
-    // Smooth cubic-Bézier 4-point star sparkle with AA feather ring.
-    let star_c = pos2(center.x + r * 0.38, center.y - r * 0.30);
-    let sr = (r * 0.25).max(3.0);
-    let si = sr * 0.24;
-    let star_color = unorm_tint(icon_color, 0.72);
-    let tips = [
-        pos2(star_c.x, star_c.y - sr),
-        pos2(star_c.x + sr, star_c.y),
-        pos2(star_c.x, star_c.y + sr),
-        pos2(star_c.x - sr, star_c.y),
-    ];
-    let mut ring = Vec::with_capacity(32);
-    for seg in 0..4usize {
-        let p0 = tips[seg];
-        let p3 = tips[(seg + 1) % 4];
-        let ctrl = pos2(
-            star_c.x + (if seg == 0 || seg == 1 { si } else { -si }),
-            star_c.y + (if seg == 1 || seg == 2 { si } else { -si }),
-        );
-        let cb = CubicBezier {
-            p0: [p0.x, p0.y],
-            p1: [p0.x + (ctrl.x - p0.x) * 0.72, p0.y + (ctrl.y - p0.y) * 0.72],
-            p2: [p3.x + (ctrl.x - p3.x) * 0.72, p3.y + (ctrl.y - p3.y) * 0.72],
-            p3: [p3.x, p3.y],
-        };
-        for s in 0..8usize {
-            let pt = cb.eval(s as f32 / 8.0);
-            ring.push(pos2(pt[0], pt[1]));
-        }
-    }
-    let rn = ring.len();
-    let mut star_mesh = Mesh::default();
-    star_mesh.vertices.reserve(2 * rn + 1);
-    for &pt in &ring {
-        star_mesh.vertices.push(Vertex {
-            pos: pt,
-            uv: WHITE_UV,
-            color: star_color,
-        });
-    }
-    for &pt in &ring {
-        let out_dir = (pt - star_c).normalized();
-        star_mesh.vertices.push(Vertex {
-            pos: pt + out_dir * 0.9,
-            uv: WHITE_UV,
-            color: Color32::TRANSPARENT,
-        });
-    }
-    let c_idx = (2 * rn) as u32;
-    star_mesh.vertices.push(Vertex {
-        pos: star_c,
-        uv: WHITE_UV,
-        color: star_color,
-    });
-    let rn_u = rn as u32;
-    for i in 0..rn_u {
-        let next = (i + 1) % rn_u;
-        let oc = rn_u + i;
-        let on = rn_u + next;
-        star_mesh.indices.extend_from_slice(&[c_idx, i, next]);
-        star_mesh
-            .indices
-            .extend_from_slice(&[i, oc, on, i, on, next]);
-    }
-    painter.add(Shape::mesh(star_mesh));
+    // Smooth cubic-Bézier 4-point star sparkles with AA feather ring.
+    paint_four_point_star(
+        painter,
+        pos2(center.x + r * 0.38, center.y - r * 0.30),
+        (r * 0.25).max(3.0),
+        unorm_tint(icon_color, 0.82),
+    );
+    paint_four_point_star(
+        painter,
+        pos2(center.x + r * 0.56, center.y + r * 0.14),
+        (r * 0.13).max(2.0),
+        unorm_tint(icon_color, 0.48),
+    );
 }
 
 fn cached_polygons() -> &'static [ShapePolygon; SHAPE_COUNT] {
@@ -4657,7 +4715,7 @@ mod tests {
         }
         let ctx = egui::Context::default();
         let mut emblems = Vec::new();
-        for (hour, min_shapes) in [(5, 3), (11, 2), (17, 4), (21, 2)] {
+        for (hour, min_shapes) in [(5, 6), (11, 3), (17, 5), (21, 3)] {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     paint_time_of_day_emblem(ui.painter(), pos2(50.0, 50.0), 17.0, hour, Color32::BLUE, Color32::WHITE);
@@ -4704,11 +4762,12 @@ mod tests {
                 );
             });
         });
-        let has_star_mesh = out.shapes.iter().any(|c| match &c.shape {
-            Shape::Mesh(m) => m.vertices.len() == 65 && m.indices.len() == 288,
-            _ => false,
-        });
-        assert!(has_star_mesh, "night sparkle must render as 65-vertex AA-feathered cubic Mesh");
+        let star_meshes = out
+            .shapes
+            .iter()
+            .filter(|c| matches!(&c.shape, Shape::Mesh(m) if m.vertices.len() == 65 && m.indices.len() == 288))
+            .count();
+        assert_eq!(star_meshes, 2, "night sparkles must render as 2 65-vertex AA-feathered cubic Meshes");
         let has_concave_path_8 = out.shapes.iter().any(|c| match &c.shape {
             Shape::Path(p) => p.points.len() == 8 && p.fill != Color32::TRANSPARENT,
             _ => false,

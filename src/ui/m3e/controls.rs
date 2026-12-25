@@ -550,6 +550,12 @@ pub fn m3e_expressive_seekbar(
     )
 }
 
+#[inline]
+fn seekbar_wavy_stroke_width(amp: f32) -> f32 {
+    let a = amp.clamp(0.0, 1.0);
+    SEEKBAR_TRACK_HEIGHT + (WAVY_STROKE_PX - SEEKBAR_TRACK_HEIGHT) * a
+}
+
 #[allow(clippy::too_many_arguments)]
 fn m3e_expressive_seekbar_with_height(
     ui: &mut Ui,
@@ -637,9 +643,10 @@ fn m3e_expressive_seekbar_with_height(
         let amp = state.wave_amp_spring.value.clamp(0.0, 1.0) * edge_env;
         if display_progress <= 0.001 {
             // `.empty`: skip active fill cleanly.
-        } else if display_progress < 0.999 && amp > 0.05 && active_w > 10.0 {
+        } else if display_progress < 0.999 && amp > 0.004 && active_w > 10.0 {
             const TAPER_PX: f32 = 6.0;
             let wave_amp = WAVY_AMPLITUDE_PX * amp;
+            let stroke_w = seekbar_wavy_stroke_width(amp);
             let steps = ((active_w / 4.5).ceil() as usize).clamp(10, 128);
             let mut pts = Vec::with_capacity(steps + 1);
             for i in 0..=steps {
@@ -652,8 +659,8 @@ fn m3e_expressive_seekbar_with_height(
                 let y = center_y + phase.sin() * wave_amp * taper;
                 pts.push(pos2(x, y));
             }
-            painter.add(Shape::line(pts, Stroke::new(WAVY_STROKE_PX, palette.primary)));
-            let cap_r = WAVY_STROKE_PX * 0.5;
+            painter.add(Shape::line(pts, Stroke::new(stroke_w, palette.primary)));
+            let cap_r = stroke_w * 0.5;
             painter.circle_filled(pos2(track_left, center_y), cap_r, palette.primary);
             painter.circle_filled(pos2(active_right, center_y), cap_r, palette.primary);
         } else if active_right > track_left + 0.5 {
@@ -3530,5 +3537,92 @@ mod tests {
         assert_eq!(concentric_tile_corner_radius(28.0, 18.0), CornerRadius::same(10));
         assert_eq!(concentric_tile_corner_radius(20.0, 18.0), CornerRadius::same(8));
         assert_eq!(concentric_tile_corner_radius(32.0, 20.0), CornerRadius::same(12));
+    }
+
+    #[test]
+    fn wavy_seekbar_interpolates_stroke_width_continuously_and_settles_idle() {
+        assert_eq!(seekbar_wavy_stroke_width(0.0), SEEKBAR_TRACK_HEIGHT);
+        assert!((seekbar_wavy_stroke_width(0.5) - 6.0).abs() < 1e-5);
+        assert_eq!(seekbar_wavy_stroke_width(1.0), WAVY_STROKE_PX);
+
+        let ctx = egui::Context::default();
+        let palette = test_palette();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 80.0));
+
+        // At amp = 0.5 and 1.0, active wavy path stroke width must equal interpolated stroke_w.
+        for (amp, expected_w) in [(0.5_f32, 6.0_f32), (1.0_f32, WAVY_STROKE_PX)] {
+            let mut state = SeekbarSpringState::new();
+            state.wave_amp_spring.snap(amp);
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(0.016),
+                    predicted_dt: 0.0,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = m3e_expressive_seekbar(
+                            ui,
+                            0.5,
+                            180.0,
+                            true,
+                            &palette,
+                            M3eMotionPreset::Expressive,
+                            &mut state,
+                        );
+                    });
+                },
+            );
+            let expected_after_step = seekbar_wavy_stroke_width(state.wave_amp_spring.value);
+            let wave_stroke = out.shapes.iter().find_map(|cs| match &cs.shape {
+                Shape::Path(p)
+                    if p.points.len() >= 10
+                        && p.stroke.color == egui::epaint::ColorMode::Solid(palette.primary) =>
+                {
+                    Some(p.stroke.width)
+                }
+                _ => None,
+            });
+            let got = wave_stroke.unwrap_or_else(|| panic!("expected wavy path at amp={amp}"));
+            assert!(
+                (got - expected_after_step).abs() < 1e-4 && (got - expected_w).abs() < 0.2,
+                "amp={amp}: expected stroke_w={expected_after_step} (near {expected_w}), got {got}"
+            );
+        }
+
+        // At amp = 0.0 paused, renders flat 8px active bar and settles with needs_repaint == false.
+        let mut paused_state = SeekbarSpringState::new();
+        paused_state.wave_amp_spring.snap(0.0);
+        let mut paused_repaint = true;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.5),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paused_repaint = m3e_expressive_seekbar(
+                        ui,
+                        0.5,
+                        180.0,
+                        false,
+                        &palette,
+                        M3eMotionPreset::Expressive,
+                        &mut paused_state,
+                    )
+                    .needs_repaint;
+                });
+            },
+        );
+        assert!(!paused_repaint, "paused settled seekbar must report needs_repaint == false");
+        let flat_active = out.shapes.iter().any(|cs| match &cs.shape {
+            Shape::Rect(r) => {
+                r.fill == palette.primary && (r.rect.height() - SEEKBAR_TRACK_HEIGHT).abs() < 0.2
+            }
+            _ => false,
+        });
+        assert!(flat_active, "paused seekbar must render flat 8px active bar");
     }
 }

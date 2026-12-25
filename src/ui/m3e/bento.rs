@@ -27,7 +27,7 @@ use egui::{
 use crate::ui::artwork::{ArtworkCache, oklch_to_color, rgb_to_oklch};
 use crate::ui::classic::vector::{IconKey, paint_icon};
 use crate::ui::color::{mix_rgb, unorm_tint};
-use crate::ui::fonts::{font_display_slant, font_display_tall};
+use crate::ui::fonts::font_display_slant;
 use crate::ui::i18n::{M3eTextKey, m3e_text};
 use crate::ui::m3e::color::{M3ePalette, contrast_ratio};
 use crate::ui::m3e::controls::{
@@ -3838,8 +3838,8 @@ fn render_queue_card(
             ui.add_space(10.0);
 
             match bento.queue_tab {
-                QueueTab::UpNext => render_up_next_list(ui, input, card_r, out),
-                QueueTab::Liked => render_liked_list(ui, input, card_r, out),
+                QueueTab::UpNext => render_up_next_list(ui, input, card_r, card_fill, out),
+                QueueTab::Liked => render_liked_list(ui, input, card_r, card_fill, out),
             }
         },
     );
@@ -3849,6 +3849,7 @@ fn render_up_next_list(
     ui: &mut Ui,
     input: &mut BentoRenderInput<'_>,
     card_r: CornerRadius,
+    card_fill: Color32,
     out: &mut BentoRenderOutput,
 ) {
     let palette = input.palette;
@@ -3863,7 +3864,7 @@ fn render_up_next_list(
         return;
     }
 
-    m3e_vertical_scroll(ui, "bento_up_next_scroll", false, |ui| {
+    let scroll_out = m3e_vertical_scroll(ui, "bento_up_next_scroll", false, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
         let row_w = (ui.available_width() - BENTO_SCROLLBAR_GUTTER_PX).max(40.0);
         for (idx, track) in input.audio.queue.iter().enumerate() {
@@ -3925,7 +3926,7 @@ fn render_up_next_list(
             let row_hovered = row_resp.hovered()
                 || menu_active
                 || remove_resp.as_ref().is_some_and(Response::hovered);
-            paint_queue_track_row(
+            out.needs_repaint |= paint_queue_track_row(
                 ui,
                 row_rect,
                 track,
@@ -3941,12 +3942,38 @@ fn render_up_next_list(
         }
         ui.add_space(12.0);
     });
+    let inner_r = scroll_out.inner_rect;
+    let fade_w = (inner_r.width() - BENTO_SCROLLBAR_GUTTER_PX).max(40.0);
+    let fade_bounds = Rect::from_min_size(inner_r.min, vec2(fade_w, inner_r.height()));
+    let fade_painter = ui.painter().with_clip_rect(fade_bounds.intersect(ui.clip_rect()));
+    if scroll_out.state.offset.y > 1.0 {
+        let top_h = 18.0_f32.min(fade_bounds.height());
+        super::focus::paint_vertical_edge_fade(
+            &fade_painter,
+            Rect::from_min_size(fade_bounds.min, vec2(fade_bounds.width(), top_h)),
+            card_fill,
+            true,
+        );
+    }
+    if scroll_out.state.offset.y + inner_r.height() < scroll_out.content_size.y - 1.0 {
+        let bot_h = 22.0_f32.min(fade_bounds.height());
+        super::focus::paint_vertical_edge_fade(
+            &fade_painter,
+            Rect::from_min_size(
+                pos2(fade_bounds.left(), fade_bounds.bottom() - bot_h),
+                vec2(fade_bounds.width(), bot_h),
+            ),
+            card_fill,
+            false,
+        );
+    }
 }
 
 fn render_liked_list(
     ui: &mut Ui,
     input: &mut BentoRenderInput<'_>,
     card_r: CornerRadius,
+    card_fill: Color32,
     out: &mut BentoRenderOutput,
 ) {
     let palette = input.palette;
@@ -3961,7 +3988,7 @@ fn render_liked_list(
         return;
     }
 
-    m3e_vertical_scroll(ui, "bento_liked_scroll", false, |ui| {
+    let scroll_out = m3e_vertical_scroll(ui, "bento_liked_scroll", false, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
         let row_w = (ui.available_width() - BENTO_SCROLLBAR_GUTTER_PX).max(40.0);
         let liked_slice = &input.liked_tracks[..input.liked_tracks.len().min(120)];
@@ -3995,7 +4022,7 @@ fn render_liked_list(
                 &mut out.view_actions,
                 &mut out.player_actions.open_external_url,
             );
-            paint_queue_track_row(
+            out.needs_repaint |= paint_queue_track_row(
                 ui,
                 row_rect,
                 track,
@@ -4011,6 +4038,31 @@ fn render_liked_list(
         }
         ui.add_space(12.0);
     });
+    let inner_r = scroll_out.inner_rect;
+    let fade_w = (inner_r.width() - BENTO_SCROLLBAR_GUTTER_PX).max(40.0);
+    let fade_bounds = Rect::from_min_size(inner_r.min, vec2(fade_w, inner_r.height()));
+    let fade_painter = ui.painter().with_clip_rect(fade_bounds.intersect(ui.clip_rect()));
+    if scroll_out.state.offset.y > 1.0 {
+        let top_h = 18.0_f32.min(fade_bounds.height());
+        super::focus::paint_vertical_edge_fade(
+            &fade_painter,
+            Rect::from_min_size(fade_bounds.min, vec2(fade_bounds.width(), top_h)),
+            card_fill,
+            true,
+        );
+    }
+    if scroll_out.state.offset.y + inner_r.height() < scroll_out.content_size.y - 1.0 {
+        let bot_h = 22.0_f32.min(fade_bounds.height());
+        super::focus::paint_vertical_edge_fade(
+            &fade_painter,
+            Rect::from_min_size(
+                pos2(fade_bounds.left(), fade_bounds.bottom() - bot_h),
+                vec2(fade_bounds.width(), bot_h),
+            ),
+            card_fill,
+            false,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4026,9 +4078,9 @@ fn paint_queue_track_row(
     artwork: &mut ArtworkCache,
     palette: &M3ePalette,
     id_salt: (&str, usize),
-) {
+) -> bool {
     if !ui.is_rect_visible(row_rect) {
-        return;
+        return false;
     }
     let outer_r = f32::from(card_r.nw);
     let rounding = concentric_corner_radius(outer_r, 14.0);
@@ -4069,6 +4121,10 @@ fn paint_queue_track_row(
     );
 
     let show_remove = hovered && remove_rect.is_some() && !is_active;
+    let rm_t = ui
+        .ctx()
+        .animate_bool_with_time(ui.id().with(("bento_rm_fade", id_salt)), show_remove, 0.14)
+        .clamp(0.0, 1.0);
     let dur_right = row_rect.right() - 12.0;
     let dur_str = format_duration_ms(track.duration_ms);
     let dur_galley = ui
@@ -4076,27 +4132,32 @@ fn paint_queue_track_row(
         .layout_no_wrap(dur_str, font_mono_bold(ui.ctx(), 11.5), sub_fg);
     let right_col_w = dur_galley.size().x.max(28.0);
     let right_slot_left = (dur_right - right_col_w - 10.0).max(thumb_rect.right() + 30.0);
-    if show_remove {
+    if rm_t < 0.98 {
+        let dur_col = unorm_tint(sub_fg, 1.0 - rm_t);
+        let dur_x = (dur_right - dur_galley.size().x).max(thumb_rect.right() + 40.0);
+        ui.painter().galley(
+            pos2(dur_x, row_rect.center().y - dur_galley.size().y * 0.5),
+            dur_galley,
+            dur_col,
+        );
+    }
+    if rm_t > 0.02 {
         if let (Some(rr), Some(r_resp)) = (remove_rect, remove_resp) {
             if r_resp.hovered() {
-                ui.painter()
-                    .circle_filled(rr.center(), 11.0, unorm_tint(palette.on_surface, 0.10));
+                ui.painter().circle_filled(
+                    rr.center(),
+                    11.0,
+                    unorm_tint(palette.on_surface, 0.10 * rm_t),
+                );
             }
             paint_icon(
                 ui.painter(),
                 IconKey::Close,
                 rr.center(),
                 10.5,
-                palette.on_surface_variant,
+                unorm_tint(palette.on_surface_variant, rm_t),
             );
         }
-    } else {
-        let dur_x = (dur_right - dur_galley.size().x).max(thumb_rect.right() + 40.0);
-        ui.painter().galley(
-            pos2(dur_x, row_rect.center().y - dur_galley.size().y * 0.5),
-            dur_galley,
-            sub_fg,
-        );
     }
 
     let text_left = thumb_rect.right() + 12.0;
@@ -4134,6 +4195,7 @@ fn paint_queue_track_row(
             );
         },
     );
+    rm_t > 0.005 && rm_t < 0.995
 }
 
 fn paint_track_thumb(
@@ -4887,31 +4949,30 @@ fn render_clock_widget(
     if card_rect.width() / card_rect.height() >= 1.25 {
         let zone_w = digits.width() * 0.90;
         let zone_h = digits.height() * 0.88;
-        let colon_w = (zone_h * 0.17).clamp(7.0, 18.0);
+        let colon_w = (zone_h * 0.16).clamp(7.0, 18.0);
         let colon_gap = (zone_w * 0.025).clamp(2.5, 8.0);
         let pair_w = (zone_w - colon_w - colon_gap * 2.0).max(8.0);
-        let hh_slot = vec2(pair_w * 0.46, zone_h);
-        let mm_slot = vec2(pair_w * 0.54, zone_h * 0.92);
+        let slot = vec2(pair_w * 0.5, zone_h);
 
-        let hh = fit_clock_text(vec2(hh_slot.x, hh_slot.y * 0.84), |size| {
-            painter.layout_no_wrap(hh_str.clone(), font_display_tall(ui.ctx(), size), card_fg)
+        let hh = fit_clock_text(slot, |size| {
+            painter.layout_no_wrap(hh_str.clone(), font_display_round(ui.ctx(), size), card_fg)
         });
-        let mm = fit_clock_text(vec2(mm_slot.x * 0.82, mm_slot.y), |size| {
+        let mm = fit_clock_text(slot, |size| {
             painter.layout_no_wrap(mm_str.clone(), font_display_round(ui.ctx(), size), accent)
         });
 
-        let hh_target = vec2(
-            (hh.mesh_bounds.width() * 1.04).min(hh_slot.x),
-            hh_slot.y,
-        );
-        let mm_target = vec2(
-            (mm.mesh_bounds.width() * 1.24).min(mm_slot.x),
-            mm_slot.y,
-        );
-        let (hh_sx, hh_sy) = stretched_galley_scales(hh.mesh_bounds.size(), hh_target);
-        let (mm_sx, mm_sy) = stretched_galley_scales(mm.mesh_bounds.size(), mm_target);
-        let hh_out = vec2(hh.mesh_bounds.width() * hh_sx, hh.mesh_bounds.height() * hh_sy);
-        let mm_out = vec2(mm.mesh_bounds.width() * mm_sx, mm.mesh_bounds.height() * mm_sy);
+        let shared_h = hh
+            .mesh_bounds
+            .height()
+            .min(mm.mesh_bounds.height())
+            .min(slot.y)
+            .max(1.0);
+        let hh_scale = (shared_h / hh.mesh_bounds.height().max(1.0))
+            .min(slot.x / hh.mesh_bounds.width().max(1.0));
+        let mm_scale = (shared_h / mm.mesh_bounds.height().max(1.0))
+            .min(slot.x / mm.mesh_bounds.width().max(1.0));
+        let hh_out = vec2(hh.mesh_bounds.width() * hh_scale, hh.mesh_bounds.height() * hh_scale);
+        let mm_out = vec2(mm.mesh_bounds.width() * mm_scale, mm.mesh_bounds.height() * mm_scale);
 
         let total_w = hh_out.x + colon_gap + colon_w + colon_gap + mm_out.x;
         let start_x = digits.center().x - total_w * 0.5;
@@ -4927,8 +4988,8 @@ fn render_clock_widget(
 
         let _ = paint_stretched_galley(ui.ctx(), &painter, &hh, hh_rect, card_fg);
         let colon_col = unorm_tint(card_fg, 0.62);
-        let dot_r = (zone_h * 0.085).clamp(2.2, 7.2);
-        let dot_off_y = zone_h * 0.19;
+        let dot_r = (shared_h * 0.088).clamp(2.2, 7.2);
+        let dot_off_y = shared_h * 0.20;
         painter.circle_filled(pos2(colon_cx, digits.center().y - dot_off_y), dot_r, colon_col);
         paint_filled_shape(
             &painter,
@@ -4943,37 +5004,42 @@ fn render_clock_widget(
     } else {
         let gap = (digits.height() * 0.03).clamp(2.0, 6.0);
         let avail_h = (digits.height() - gap).max(2.0);
-        let hh_slot = vec2(digits.width() * 0.90, avail_h * 0.46);
-        let mm_slot = vec2(digits.width() * 0.84, avail_h * 0.54);
+        let slot = vec2(digits.width() * 0.88, avail_h * 0.5);
 
-        let hours = fit_clock_text(vec2(hh_slot.x * 0.82, hh_slot.y), |size| {
+        let hours = fit_clock_text(slot, |size| {
             painter.layout_no_wrap(hh_str.clone(), font_display_round(ui.ctx(), size), card_fg)
         });
-        let minutes = fit_clock_text(vec2(mm_slot.x, mm_slot.y * 0.82), |size| {
+        let minutes = fit_clock_text(slot, |size| {
             let font = if config.expressive_decor_type {
                 font_display_slant(ui.ctx(), size)
             } else {
-                font_display_tall(ui.ctx(), size)
+                font_display_round(ui.ctx(), size)
             };
             painter.layout_no_wrap(mm_str.clone(), font, accent)
         });
 
-        let hh_target = vec2(
-            (hours.mesh_bounds.width() * 1.22).min(hh_slot.x),
-            hours.mesh_bounds.height().min(hh_slot.y),
+        let shared_h = hours
+            .mesh_bounds
+            .height()
+            .min(minutes.mesh_bounds.height())
+            .min(slot.y)
+            .max(1.0);
+        let hh_scale = (shared_h / hours.mesh_bounds.height().max(1.0))
+            .min(slot.x / hours.mesh_bounds.width().max(1.0));
+        let mm_scale = (shared_h / minutes.mesh_bounds.height().max(1.0))
+            .min(slot.x / minutes.mesh_bounds.width().max(1.0));
+        let hh_out = vec2(
+            hours.mesh_bounds.width() * hh_scale,
+            hours.mesh_bounds.height() * hh_scale,
         );
-        let mm_target = vec2(
-            minutes.mesh_bounds.width().min(mm_slot.x),
-            (minutes.mesh_bounds.height() * 1.22).min(mm_slot.y),
+        let mm_out = vec2(
+            minutes.mesh_bounds.width() * mm_scale,
+            minutes.mesh_bounds.height() * mm_scale,
         );
-        let (hh_sx, hh_sy) = stretched_galley_scales(hours.mesh_bounds.size(), hh_target);
-        let (mm_sx, mm_sy) = stretched_galley_scales(minutes.mesh_bounds.size(), mm_target);
-        let hh_out = vec2(hours.mesh_bounds.width() * hh_sx, hours.mesh_bounds.height() * hh_sy);
-        let mm_out = vec2(minutes.mesh_bounds.width() * mm_sx, minutes.mesh_bounds.height() * mm_sy);
 
         let stack_h = hh_out.y + gap + mm_out.y;
         let top = digits.center().y - stack_h * 0.5;
-        let shift = ((digits.width() - hh_out.x.max(mm_out.x)).max(0.0) * 0.16).min(6.0);
+        let shift = ((digits.width() - hh_out.x.max(mm_out.x)).max(0.0) * 0.10).min(4.0);
         let hh_rect = Rect::from_center_size(
             pos2(digits.center().x - shift, top + hh_out.y * 0.5),
             hh_out,
@@ -5007,14 +5073,87 @@ fn parse_note_line(line: &str) -> NoteLineKind<'_> {
             checked: false,
             body,
         }
-    } else if let Some(body) = line.strip_prefix("- ") {
-        NoteLineKind::Checklist {
-            checked: false,
-            body,
-        }
     } else {
         NoteLineKind::Plain(line)
     }
+}
+
+fn char_index_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(b, _)| b)
+}
+
+fn line_start_before(s: &str, byte_idx: usize) -> usize {
+    s[..byte_idx].rfind('\n').map_or(0, |i| i + 1)
+}
+
+fn apply_note_auto_bullet_prefix(text: &mut String, cursor_char: usize) -> Option<usize> {
+    let cursor_byte = char_index_to_byte(text, cursor_char);
+    let line_start = line_start_before(text, cursor_byte);
+    let prefix = &text[line_start..cursor_byte];
+    if prefix != "- " && prefix != "* " {
+        return None;
+    }
+    let line_end = text[cursor_byte..]
+        .find('\n')
+        .map_or(text.len(), |i| cursor_byte + i);
+    let rest = &text[cursor_byte..line_end];
+    if prefix == "- "
+        && (rest.starts_with("[ ] ") || rest.starts_with("[x] ") || rest.starts_with("[X] "))
+    {
+        return None;
+    }
+    text.replace_range(line_start..cursor_byte, "\u{2022} ");
+    Some(cursor_char)
+}
+
+fn apply_note_bullet_enter(
+    text: &mut String,
+    cursor_char: usize,
+    shift_held: bool,
+) -> Option<usize> {
+    if shift_held {
+        return None;
+    }
+    let cursor_byte = char_index_to_byte(text, cursor_char);
+    let before_nl = text[..cursor_byte].strip_suffix('\n')?;
+    let prev_line_start = line_start_before(text, before_nl.len());
+    let prev_line = text[prev_line_start..before_nl.len()]
+        .strip_suffix('\r')
+        .unwrap_or(&text[prev_line_start..before_nl.len()]);
+    let body = prev_line.strip_prefix("\u{2022} ")?;
+    if !body.trim().is_empty() {
+        text.insert_str(cursor_byte, "\u{2022} ");
+        Some(cursor_char + 2)
+    } else {
+        let start_char = text[..prev_line_start].chars().count();
+        text.replace_range(prev_line_start..cursor_byte, "");
+        Some(start_char)
+    }
+}
+
+fn apply_note_bullet_backspace(
+    prev_text: &str,
+    prev_cursor_char: usize,
+    text: &mut String,
+    cursor_char: usize,
+) -> Option<usize> {
+    if prev_cursor_char != cursor_char + 1 {
+        return None;
+    }
+    let prev_cursor_byte = char_index_to_byte(prev_text, prev_cursor_char);
+    let prev_line_start = line_start_before(prev_text, prev_cursor_byte);
+    if &prev_text[prev_line_start..prev_cursor_byte] != "\u{2022} " {
+        return None;
+    }
+    let cursor_byte = char_index_to_byte(text, cursor_char);
+    let line_start = line_start_before(text, cursor_byte);
+    if &text[line_start..cursor_byte] != "\u{2022}" {
+        return None;
+    }
+    text.replace_range(line_start..cursor_byte, "");
+    Some(cursor_char.saturating_sub(1))
 }
 
 fn toggle_note_checklist_line(text: &mut String, target_line: usize) -> bool {
@@ -5033,9 +5172,6 @@ fn toggle_note_checklist_line(text: &mut String, target_line: usize) -> bool {
                 changed = true;
                 format!("- [ ] {body}{cr}")
             } else if let Some(body) = content.strip_prefix("- [ ] ") {
-                changed = true;
-                format!("- [x] {body}{cr}")
-            } else if let Some(body) = content.strip_prefix("- ") {
                 changed = true;
                 format!("- [x] {body}{cr}")
             } else {
@@ -5319,25 +5455,90 @@ fn render_note_widget(
                             }
                         }
                     } else {
-                        let resp = ui.add_sized(
-                            body_rect.size(),
-                            egui::TextEdit::multiline(&mut config.custom_note_text)
-                                .id(edit_id)
-                                .frame(false)
-                                .margin(Margin::ZERO)
-                                .desired_rows(1)
-                                .font(note_font)
-                                .text_color(card_fg)
-                                .hint_text(RichText::new(hint).color(hint_col)),
-                        );
+                        let (enter_pressed, shift_held, backspace_pressed) = if has_focus {
+                            ui.input(|i| {
+                                let mut enter = false;
+                                let mut shift = i.modifiers.shift;
+                                let mut bs = false;
+                                for ev in &i.events {
+                                    if let egui::Event::Key {
+                                        key,
+                                        pressed: true,
+                                        modifiers,
+                                        ..
+                                    } = ev
+                                    {
+                                        match key {
+                                            egui::Key::Enter => {
+                                                enter = true;
+                                                shift |= modifiers.shift;
+                                            }
+                                            egui::Key::Backspace => bs = true,
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                (enter, shift, bs)
+                            })
+                        } else {
+                            (false, false, false)
+                        };
+                        let prev_text = config.custom_note_text.clone();
+                        let prev_single_cursor = egui::TextEdit::load_state(ui.ctx(), edit_id)
+                            .and_then(|s| s.cursor.char_range())
+                            .filter(|r| r.primary == r.secondary)
+                            .map(|r| r.primary.index);
+                        let mut output = egui::TextEdit::multiline(&mut config.custom_note_text)
+                            .id(edit_id)
+                            .frame(false)
+                            .margin(Margin::ZERO)
+                            .desired_rows(1)
+                            .desired_width(body_rect.width())
+                            .min_size(body_rect.size())
+                            .font(note_font)
+                            .text_color(card_fg)
+                            .hint_text(RichText::new(hint).color(hint_col))
+                            .show(ui);
                         if req_edit {
-                            resp.request_focus();
+                            output.response.request_focus();
                             ui.data_mut(|d| d.remove::<bool>(req_edit_key));
                         }
-                        if resp.changed() {
+                        if output.response.changed() {
                             out.config_changed = true;
+                            if let Some(range) =
+                                output.state.cursor.char_range().filter(|r| r.primary == r.secondary)
+                            {
+                                let cur = range.primary.index;
+                                let next_cursor = if enter_pressed {
+                                    apply_note_bullet_enter(
+                                        &mut config.custom_note_text,
+                                        cur,
+                                        shift_held,
+                                    )
+                                } else if backspace_pressed {
+                                    prev_single_cursor.and_then(|prev_cur| {
+                                        apply_note_bullet_backspace(
+                                            &prev_text,
+                                            prev_cur,
+                                            &mut config.custom_note_text,
+                                            cur,
+                                        )
+                                    })
+                                } else {
+                                    apply_note_auto_bullet_prefix(&mut config.custom_note_text, cur)
+                                };
+                                if let Some(next_c) = next_cursor {
+                                    output.state.cursor.set_char_range(Some(
+                                        egui::text::CCursorRange::one(
+                                            egui::text::CCursor::new(next_c),
+                                        ),
+                                    ));
+                                    output.state.store(ui.ctx(), edit_id);
+                                    out.needs_repaint = true;
+                                }
+                            }
                         }
-                        show_counter_now = resp.has_focus() && reserve_counter;
+                        show_counter_now = output.response.has_focus() && reserve_counter;
                     }
                 },
             );
@@ -6626,13 +6827,20 @@ mod tests {
             );
         }
 
-        // Hover row 1 (non-active) -> its timestamp disappears (only 3 left) and × renders.
+        // Hover row 1 (non-active) and advance past the 0.14s crossfade -> timestamp hides and × renders.
         let row1_pos = titles[1].center();
-        let out_hov = run_frame(
+        let _ = run_frame(
             &mut bento,
             &mut seek_wheel,
             &mut volume_wheel,
             0.032,
+            vec![egui::Event::PointerMoved(row1_pos)],
+        );
+        let out_hov = run_frame(
+            &mut bento,
+            &mut seek_wheel,
+            &mut volume_wheel,
+            0.25,
             vec![egui::Event::PointerMoved(row1_pos)],
         );
         let durs_hov: Vec<Rect> = collect_text_rects(&out_hov.shapes, "03:00")
@@ -7470,6 +7678,12 @@ mod tests {
                     digits[1].left() > digits[0].right(),
                     "landscape MM must sit cleanly right of HH + colon"
                 );
+                assert!(
+                    (digits[0].height() - digits[1].height()).abs() <= 1.5,
+                    "landscape HH ({:.2}) and MM ({:.2}) cap-heights must match",
+                    digits[0].height(),
+                    digits[1].height()
+                );
             } else {
                 assert!(
                     digits[1].top() > digits[0].bottom(),
@@ -8102,5 +8316,64 @@ mod tests {
             inner_right - dur_right_max >= BENTO_SCROLLBAR_GUTTER_PX + 10.0,
             "duration right {dur_right_max} violated 14px gutter against inner_right {inner_right}"
         );
+        let has_edge_fade_mesh = out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Mesh(m) => {
+                m.vertices.len() == 4
+                    && m.vertices.iter().any(|v| v.color == Color32::TRANSPARENT)
+                    && m.vertices.iter().any(|v| v.color != Color32::TRANSPARENT)
+            }
+            _ => false,
+        });
+        assert!(has_edge_fade_mesh, "overflowing Vibe Queue must paint vertical edge-fade gradient");
+    }
+
+    #[test]
+    fn note_auto_bullet_helpers_handle_prefix_enter_shift_enter_and_backspace() {
+        // `- ` -> `• `
+        let mut dash = "- ".to_string();
+        assert_eq!(apply_note_auto_bullet_prefix(&mut dash, 2), Some(2));
+        assert_eq!(dash, "\u{2022} ");
+
+        // `* ` -> `• `
+        let mut star = "* ".to_string();
+        assert_eq!(apply_note_auto_bullet_prefix(&mut star, 2), Some(2));
+        assert_eq!(star, "\u{2022} ");
+
+        // Existing checklist prefix `- [ ] ` is preserved and not converted.
+        let mut checklist = "- [ ] task".to_string();
+        assert_eq!(apply_note_auto_bullet_prefix(&mut checklist, 2), None);
+        assert_eq!(checklist, "- [ ] task");
+
+        // Enter on non-empty bullet line inserts `\n• ` continuation.
+        let mut cont = "\u{2022} First item\n".to_string();
+        let after_nl = cont.chars().count();
+        assert_eq!(apply_note_bullet_enter(&mut cont, after_nl, false), Some(after_nl + 2));
+        assert_eq!(cont, "\u{2022} First item\n\u{2022} ");
+
+        // Enter on empty bullet line exits bullet formatting cleanly.
+        let mut empty_exit = "\u{2022} First\n\u{2022} \n".to_string();
+        let exit_cur = empty_exit.chars().count();
+        assert_eq!(
+            apply_note_bullet_enter(&mut empty_exit, exit_cur, false),
+            Some("\u{2022} First\n".chars().count())
+        );
+        assert_eq!(empty_exit, "\u{2022} First\n");
+
+        // Shift+Enter leaves plain newline without inserting a bullet.
+        let mut shift_nl = "\u{2022} First item\n".to_string();
+        let shift_cur = shift_nl.chars().count();
+        assert_eq!(apply_note_bullet_enter(&mut shift_nl, shift_cur, true), None);
+        assert_eq!(shift_nl, "\u{2022} First item\n");
+
+        // Backspace on `• ` removes bullet prefix cleanly; non-prefix backspace is ignored.
+        let prev = "\u{2022} ".to_string();
+        let mut bs = "\u{2022}".to_string();
+        assert_eq!(apply_note_bullet_backspace(&prev, 2, &mut bs, 1), Some(0));
+        assert_eq!(bs, "");
+
+        let prev_body = "\u{2022} hi".to_string();
+        let mut bs_body = "\u{2022} h".to_string();
+        assert_eq!(apply_note_bullet_backspace(&prev_body, 4, &mut bs_body, 3), None);
+        assert_eq!(bs_body, "\u{2022} h");
     }
 }

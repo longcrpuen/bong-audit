@@ -10,27 +10,30 @@
 
 use std::path::{Path, PathBuf};
 
+use bong::audio::{ProcessMemoryMb, eq};
 use bong::config::{
-    AppLanguage, M3E_CARD_RADIUS_MAX, M3E_CARD_RADIUS_MIN, M3E_SCRIM_DEFAULT, M3E_SCRIM_MAX,
-    M3E_SCRIM_MIN, M3eBackdropDashMode, M3eBackdropPreset, M3eBentoColorStrategy,
+    AppLanguage, CloseAction, M3E_CARD_RADIUS_MAX, M3E_CARD_RADIUS_MIN, M3E_SCRIM_DEFAULT,
+    M3E_SCRIM_MAX, M3E_SCRIM_MIN, M3eBackdropDashMode, M3eBackdropPreset, M3eBentoColorStrategy,
     M3eBlockDecorLevel, M3eColorPreset, M3eColorScheme, M3eContrast, M3eFontPairing,
     M3eMotionPreset, M3ePlayerBarStyle, M3eSeedSource, UiFamily, format_hex_rgb, parse_hex_rgb,
 };
-use bong::models::{CrossfadeStyle, MAX_CROSSFADE_MS};
+use bong::models::{CrossfadeStyle, MAX_CROSSFADE_MS, format_bytes_human};
 use egui::epaint::{Vertex, WHITE_UV};
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Mesh, Rect,
-    RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Mesh, Pos2, Rect,
+    RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
+use crate::cache;
 use crate::ui::classic::preset::{AppearanceConfig, ThemeMode};
 use crate::ui::classic::vector::{self, IconKey};
 use crate::ui::color::{unorm_black, unorm_tint};
 use crate::ui::fonts;
 use crate::ui::i18n::{
-    M3eTextKey, m3e_backdrop_preset_label, m3e_color_preset_label, m3e_contrast_label,
-    m3e_font_pairing_label, m3e_motion_preset_label, m3e_player_bar_style_label,
-    m3e_scheme_label, m3e_seed_source_label, m3e_text, m3e_ui_family_label, tr,
+    M3eTextKey, close_action_label, m3e_backdrop_preset_label, m3e_color_preset_label,
+    m3e_contrast_label, m3e_font_pairing_label, m3e_motion_preset_label,
+    m3e_player_bar_style_label, m3e_scheme_label, m3e_seed_source_label, m3e_text,
+    m3e_ui_family_label, tr,
 };
 use crate::ui::m3e::bento;
 use crate::ui::m3e::color::{M3ePalette, generate_palette, palette_for_preset};
@@ -42,6 +45,8 @@ use crate::ui::m3e::controls::{
 use crate::ui::m3e::layers::{M3eLayer, enforce_m3e_layer_stack};
 use crate::ui::m3e::motion::{PANEL_SLIDE, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes::{M3eShapeKind, paint_rounded_clipped_shape_rotated};
+use crate::ui::state::{AccountUiState, DownloadsUiState, ViewsActions};
+use crate::ui::volume_wheel;
 use super::shell::{font_body, font_medium, font_semibold};
 
 const CURATED_HEX_SWATCHES: [&str; 6] = [
@@ -64,8 +69,19 @@ fn group_inner_corner_radius() -> CornerRadius {
     concentric_corner_radius(group_outer_radius_px(), GROUP_PAD_PX)
 }
 
+/// Active tab inside the 4-tab M3E Full Settings view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum M3eSettingsTab {
+    #[default]
+    Studio,
+    Audio,
+    Equalizer,
+    System,
+}
+
 /// Persistent UI state for the spring-animated `M3E Studio` Inspector panel.
 pub struct M3eSettingsDrawerState {
+    pub active_tab: M3eSettingsTab,
     open_spring: Spring1D,
     swatch_cache_key: Option<([u8; 3], M3eContrast, bool)>,
     scheme_swatches: [[Color32; 4]; 9],
@@ -87,6 +103,7 @@ pub struct M3eSettingsDrawerState {
     wallpaper_switch: ExpressiveSwitchState,
     expressive_decor_type_switch: ExpressiveSwitchState,
     playbar_decor_shapes_switch: ExpressiveSwitchState,
+    settings_tab_group: DynamicButtonGroupState,
     ui_family_group: DynamicButtonGroupState,
     contrast_group: DynamicButtonGroupState,
     motion_group: DynamicButtonGroupState,
@@ -96,6 +113,16 @@ pub struct M3eSettingsDrawerState {
     block_decor_group: DynamicButtonGroupState,
     crossfade_style_group: DynamicButtonGroupState,
     instant_pause_switch: ExpressiveSwitchState,
+    auto_radio_switch: ExpressiveSwitchState,
+    dynamic_loudness_switch: ExpressiveSwitchState,
+    late_night_switch: ExpressiveSwitchState,
+    peak_limiter_switch: ExpressiveSwitchState,
+    eq_enabled_switch: ExpressiveSwitchState,
+    eq_no_clip_switch: ExpressiveSwitchState,
+    taskbar_thumbbar_switch: ExpressiveSwitchState,
+    volume_step_group: DynamicButtonGroupState,
+    language_group: DynamicButtonGroupState,
+    close_action_group: DynamicButtonGroupState,
     scheme_swatch_springs: [Spring1D; 9],
     scheme_swatch_seeded: bool,
 }
@@ -103,6 +130,7 @@ pub struct M3eSettingsDrawerState {
 impl Default for M3eSettingsDrawerState {
     fn default() -> Self {
         Self {
+            active_tab: M3eSettingsTab::default(),
             open_spring: Spring1D::new(0.0, PANEL_SLIDE),
             swatch_cache_key: None,
             scheme_swatches: [[Color32::TRANSPARENT; 4]; 9],
@@ -124,6 +152,7 @@ impl Default for M3eSettingsDrawerState {
             wallpaper_switch: ExpressiveSwitchState::default(),
             expressive_decor_type_switch: ExpressiveSwitchState::default(),
             playbar_decor_shapes_switch: ExpressiveSwitchState::default(),
+            settings_tab_group: DynamicButtonGroupState::default(),
             ui_family_group: DynamicButtonGroupState::default(),
             contrast_group: DynamicButtonGroupState::default(),
             motion_group: DynamicButtonGroupState::default(),
@@ -133,6 +162,16 @@ impl Default for M3eSettingsDrawerState {
             block_decor_group: DynamicButtonGroupState::default(),
             crossfade_style_group: DynamicButtonGroupState::default(),
             instant_pause_switch: ExpressiveSwitchState::default(),
+            auto_radio_switch: ExpressiveSwitchState::default(),
+            dynamic_loudness_switch: ExpressiveSwitchState::default(),
+            late_night_switch: ExpressiveSwitchState::default(),
+            peak_limiter_switch: ExpressiveSwitchState::default(),
+            eq_enabled_switch: ExpressiveSwitchState::default(),
+            eq_no_clip_switch: ExpressiveSwitchState::default(),
+            taskbar_thumbbar_switch: ExpressiveSwitchState::default(),
+            volume_step_group: DynamicButtonGroupState::default(),
+            language_group: DynamicButtonGroupState::default(),
+            close_action_group: DynamicButtonGroupState::default(),
             scheme_swatch_springs: std::array::from_fn(|_| {
                 Spring1D::new(0.0, SpringSpec::from_preset(M3eMotionPreset::Expressive))
             }),
@@ -350,6 +389,20 @@ pub struct M3eSettingsInput<'a> {
     pub instant_pause: bool,
 }
 
+/// Extra runtime state wired into the 4-tab M3E Full Settings view (`Audio`, `Equalizer`, `System`).
+pub struct M3eFullSettingsExtras<'a> {
+    pub volume: f32,
+    pub auto_radio_enabled: bool,
+    pub generation_id: u64,
+    pub active_voices: usize,
+    pub ram: ProcessMemoryMb,
+    pub gpu_adapter_name: &'a str,
+    pub storage: Option<(&'a mut cache::Storage, &'a Path, &'a mut Option<String>)>,
+    pub downloads: Option<&'a mut DownloadsUiState>,
+    pub account: Option<&'a mut AccountUiState>,
+    pub actions: &'a mut ViewsActions,
+}
+
 /// Actions emitted by the settings drawer during a frame.
 #[derive(Default)]
 pub struct M3eSettingsOutput {
@@ -362,7 +415,10 @@ pub struct M3eSettingsOutput {
     pub switch_to_classic: bool,
     pub set_crossfade_ms: Option<u32>,
     pub set_crossfade_style: Option<CrossfadeStyle>,
+    pub set_volume: Option<f32>,
+    pub set_auto_radio_enabled: Option<bool>,
     pub set_instant_pause: Option<bool>,
+    pub save_dsp_config: bool,
     pub needs_repaint: bool,
     pub drawer_rect: Option<Rect>,
     pub scrim_rect: Option<Rect>,
@@ -555,13 +611,21 @@ pub fn render_m3e_settings_drawer(
                                     &input,
                                     &mut out,
                                 );
-                                render_group_audio_and_crossfade(
+                                if tonal_pill_button(
                                     ui,
-                                    appearance,
-                                    drawer_state,
-                                    &input,
-                                    &mut out,
-                                );
+                                    tr(
+                                        input.lang,
+                                        "Âm thanh & Equalizer →",
+                                        "Audio & Equalizer →",
+                                    ),
+                                    true,
+                                    input.palette.secondary_container,
+                                    input.palette.on_secondary_container,
+                                    vec2(full_btn_w, 36.0),
+                                ) {
+                                    drawer_state.active_tab = M3eSettingsTab::Audio;
+                                    out.open_full_settings = true;
+                                }
                             });
                     });
                 });
@@ -573,18 +637,20 @@ pub fn render_m3e_settings_drawer(
     out
 }
 
-/// Renders the dedicated 2-column desktop Full Settings view (`Appearance & Backdrop`,
-/// `Player & Typography`, `Canvas & System`).
+/// Renders the dedicated 4-tab desktop Full Settings view
+/// (`M3E Studio` | `Audio` | `Equalizer` | `System`).
 pub fn render_m3e_full_settings_view(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
     drawer_state: &mut M3eSettingsDrawerState,
     input: M3eSettingsInput<'_>,
+    mut extras: Option<M3eFullSettingsExtras<'_>>,
 ) -> M3eSettingsOutput {
     let mut out = M3eSettingsOutput::default();
     drawer_state.sync_hex_from_config(&appearance.m3e.custom_seed_hex);
     let p = input.palette;
     let lang = input.lang;
+    let motion = appearance.m3e.motion_preset;
 
     let floating_clearance = if appearance.m3e.player_bar_style != M3ePlayerBarStyle::CleanDocked {
         136.0
@@ -624,15 +690,15 @@ pub fn render_m3e_full_settings_view(
                         );
                         ui.add_space(2.0);
                         ui.allocate_ui_with_layout(
-                            vec2(ui.available_width().min(480.0), 0.0),
+                            vec2(ui.available_width().min(540.0), 0.0),
                             Layout::top_down(Align::LEFT),
                             |ui| {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(tr(
                                             lang,
-                                            "Tùy chỉnh màu sắc Bento, hiệu ứng nền 1+1=3, thanh phát nhạc và kiểu chữ",
-                                            "Customize Bento color solver, 1+1=3 backdrop, player bar & living typography",
+                                            "Tùy chỉnh giao diện Bento, âm thanh, equalizer 10 băng tần và hệ thống",
+                                            "Customize Bento studio, audio playback, 10-band equalizer & system",
                                         ))
                                         .font(font_body(ui.ctx(), 13.5))
                                         .color(p.on_surface_variant),
@@ -641,125 +707,232 @@ pub fn render_m3e_full_settings_view(
                                 );
                             },
                         );
+                        ui.add_space(10.0);
+                        let tab_opts = [
+                            (M3eSettingsTab::Studio, "M3E Studio"),
+                            (M3eSettingsTab::Audio, tr(lang, "Âm thanh", "Audio")),
+                            (M3eSettingsTab::Equalizer, "Equalizer"),
+                            (M3eSettingsTab::System, tr(lang, "Hệ thống", "System")),
+                        ];
+                        let (picked_tab, tab_rep) = m3e_connected_button_group(
+                            ui,
+                            "m3e_full_settings_tabs",
+                            &tab_opts,
+                            drawer_state.active_tab,
+                            38.0,
+                            p,
+                            motion,
+                            &mut drawer_state.settings_tab_group,
+                        );
+                        out.needs_repaint |= tab_rep;
+                        if let Some(next_tab) = picked_tab {
+                            drawer_state.active_tab = next_tab;
+                        }
                     });
 
                 let avail_w = ui.available_width().max(260.0);
                 let col_gap = 16.0;
-                if avail_w >= 760.0 {
-                    let col_w = ((avail_w - col_gap) * 0.5).floor();
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = col_gap;
-                        ui.allocate_ui_with_layout(
-                            vec2(col_w, 0.0),
-                            Layout::top_down(Align::LEFT),
-                            |ui| {
-                                ui.set_width(col_w);
-                                ui.spacing_mut().item_spacing.y = 12.0;
-                                render_group_expressive_palette(
-                                    ui,
-                                    appearance,
-                                    drawer_state,
-                                    &input,
-                                    &mut out,
+                match drawer_state.active_tab {
+                    M3eSettingsTab::Studio => {
+                        if avail_w >= 760.0 {
+                            let col_w = ((avail_w - col_gap) * 0.5).floor();
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = col_gap;
+                                ui.allocate_ui_with_layout(
+                                    vec2(col_w, 0.0),
+                                    Layout::top_down(Align::LEFT),
+                                    |ui| {
+                                        ui.set_width(col_w);
+                                        ui.spacing_mut().item_spacing.y = 12.0;
+                                        render_group_expressive_palette(
+                                            ui,
+                                            appearance,
+                                            drawer_state,
+                                            &input,
+                                            &mut out,
+                                        );
+                                        render_group_color_scheme(
+                                            ui,
+                                            appearance,
+                                            drawer_state,
+                                            &input,
+                                            &mut out,
+                                        );
+                                        render_group_seed_and_wallpaper(
+                                            ui,
+                                            appearance,
+                                            drawer_state,
+                                            &input,
+                                            &mut out,
+                                        );
+                                        render_group_backdrop_composition(
+                                            ui,
+                                            appearance,
+                                            drawer_state,
+                                            &input,
+                                            &mut out,
+                                        );
+                                        render_group_block_decor(
+                                            ui,
+                                            appearance,
+                                            drawer_state,
+                                            &input,
+                                            &mut out,
+                                        );
+                                        render_group_corner_radius(
+                                            ui,
+                                            appearance,
+                                            &input,
+                                            &mut out,
+                                        );
+                                    },
                                 );
-                                render_group_color_scheme(
-                                    ui,
-                                    appearance,
-                                    drawer_state,
-                                    &input,
-                                    &mut out,
+                                ui.allocate_ui_with_layout(
+                                    vec2(col_w, 0.0),
+                                    Layout::top_down(Align::LEFT),
+                                    |ui| {
+                                        ui.set_width(col_w);
+                                        ui.spacing_mut().item_spacing.y = 12.0;
+                                        render_group_player_and_typography(
+                                            ui,
+                                            appearance,
+                                            drawer_state,
+                                            &input,
+                                            &mut out,
+                                        );
+                                        render_group_bento_color_strategy(
+                                            ui,
+                                            appearance,
+                                            drawer_state,
+                                            &input,
+                                            &mut out,
+                                        );
+                                        render_group_contrast_and_motion(
+                                            ui,
+                                            appearance,
+                                            drawer_state,
+                                            &input,
+                                            &mut out,
+                                        );
+                                        render_group_canvas_widgets(
+                                            ui,
+                                            appearance,
+                                            drawer_state,
+                                            &input,
+                                            &mut out,
+                                        );
+                                        render_group_personalization(
+                                            ui,
+                                            appearance,
+                                            &input,
+                                            &mut out,
+                                        );
+                                    },
                                 );
-                                render_group_seed_and_wallpaper(
-                                    ui,
-                                    appearance,
-                                    drawer_state,
-                                    &input,
-                                    &mut out,
-                                );
-                                render_group_backdrop_composition(
-                                    ui,
-                                    appearance,
-                                    drawer_state,
-                                    &input,
-                                    &mut out,
-                                );
-                                render_group_block_decor(
-                                    ui,
-                                    appearance,
-                                    drawer_state,
-                                    &input,
-                                    &mut out,
-                                );
-                                render_group_corner_radius(ui, appearance, &input, &mut out);
-                            },
+                            });
+                        } else {
+                            ui.spacing_mut().item_spacing.y = 12.0;
+                            render_group_expressive_palette(
+                                ui,
+                                appearance,
+                                drawer_state,
+                                &input,
+                                &mut out,
+                            );
+                            render_group_color_scheme(
+                                ui,
+                                appearance,
+                                drawer_state,
+                                &input,
+                                &mut out,
+                            );
+                            render_group_player_and_typography(
+                                ui,
+                                appearance,
+                                drawer_state,
+                                &input,
+                                &mut out,
+                            );
+                            render_group_bento_color_strategy(
+                                ui,
+                                appearance,
+                                drawer_state,
+                                &input,
+                                &mut out,
+                            );
+                            render_group_backdrop_composition(
+                                ui,
+                                appearance,
+                                drawer_state,
+                                &input,
+                                &mut out,
+                            );
+                            render_group_block_decor(
+                                ui,
+                                appearance,
+                                drawer_state,
+                                &input,
+                                &mut out,
+                            );
+                            render_group_corner_radius(ui, appearance, &input, &mut out);
+                            render_group_seed_and_wallpaper(
+                                ui,
+                                appearance,
+                                drawer_state,
+                                &input,
+                                &mut out,
+                            );
+                            render_group_contrast_and_motion(
+                                ui,
+                                appearance,
+                                drawer_state,
+                                &input,
+                                &mut out,
+                            );
+                            render_group_canvas_widgets(
+                                ui,
+                                appearance,
+                                drawer_state,
+                                &input,
+                                &mut out,
+                            );
+                            render_group_personalization(ui, appearance, &input, &mut out);
+                        }
+                    }
+                    M3eSettingsTab::Audio => {
+                        render_settings_audio_tab(
+                            ui,
+                            avail_w,
+                            col_gap,
+                            appearance,
+                            drawer_state,
+                            &input,
+                            extras.as_mut(),
+                            &mut out,
                         );
-                        ui.allocate_ui_with_layout(
-                            vec2(col_w, 0.0),
-                            Layout::top_down(Align::LEFT),
-                            |ui| {
-                                ui.set_width(col_w);
-                                ui.spacing_mut().item_spacing.y = 12.0;
-                                render_group_player_and_typography(
-                                    ui,
-                                    appearance,
-                                    drawer_state,
-                                    &input,
-                                    &mut out,
-                                );
-                                render_group_audio_and_crossfade(
-                                    ui,
-                                    appearance,
-                                    drawer_state,
-                                    &input,
-                                    &mut out,
-                                );
-                                render_group_bento_color_strategy(
-                                    ui,
-                                    appearance,
-                                    drawer_state,
-                                    &input,
-                                    &mut out,
-                                );
-                                render_group_contrast_and_motion(
-                                    ui,
-                                    appearance,
-                                    drawer_state,
-                                    &input,
-                                    &mut out,
-                                );
-                                render_group_canvas_widgets(
-                                    ui,
-                                    appearance,
-                                    drawer_state,
-                                    &input,
-                                    &mut out,
-                                );
-                                render_group_personalization(ui, appearance, &input, &mut out);
-                                render_group_ui_family(
-                                    ui,
-                                    appearance,
-                                    drawer_state,
-                                    &input,
-                                    &mut out,
-                                );
-                            },
+                    }
+                    M3eSettingsTab::Equalizer => {
+                        render_settings_equalizer_tab(
+                            ui,
+                            appearance,
+                            drawer_state,
+                            &input,
+                            extras.as_mut(),
+                            &mut out,
                         );
-                    });
-                } else {
-                    ui.spacing_mut().item_spacing.y = 12.0;
-                    render_group_expressive_palette(ui, appearance, drawer_state, &input, &mut out);
-                    render_group_color_scheme(ui, appearance, drawer_state, &input, &mut out);
-                    render_group_player_and_typography(ui, appearance, drawer_state, &input, &mut out);
-                    render_group_audio_and_crossfade(ui, appearance, drawer_state, &input, &mut out);
-                    render_group_bento_color_strategy(ui, appearance, drawer_state, &input, &mut out);
-                    render_group_backdrop_composition(ui, appearance, drawer_state, &input, &mut out);
-                    render_group_block_decor(ui, appearance, drawer_state, &input, &mut out);
-                    render_group_corner_radius(ui, appearance, &input, &mut out);
-                    render_group_seed_and_wallpaper(ui, appearance, drawer_state, &input, &mut out);
-                    render_group_contrast_and_motion(ui, appearance, drawer_state, &input, &mut out);
-                    render_group_canvas_widgets(ui, appearance, drawer_state, &input, &mut out);
-                    render_group_personalization(ui, appearance, &input, &mut out);
-                    render_group_ui_family(ui, appearance, drawer_state, &input, &mut out);
+                    }
+                    M3eSettingsTab::System => {
+                        render_settings_system_tab(
+                            ui,
+                            avail_w,
+                            col_gap,
+                            appearance,
+                            drawer_state,
+                            &input,
+                            extras.as_mut(),
+                            &mut out,
+                        );
+                    }
                 }
                 if floating_clearance > 0.0 {
                     ui.add_space(floating_clearance);
@@ -2237,26 +2410,105 @@ fn render_group_player_and_typography(
     render_group_font_pairing(ui, appearance, input, out);
 }
 
-fn render_group_audio_and_crossfade(
+const EQ_BAND_LABELS: [&str; 10] = [
+    "31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
+];
+
+fn format_crossfade_ms(ms: u32) -> String {
+    if ms < 1_000 {
+        format!("{ms} ms")
+    } else {
+        format!("{:.1}s", (ms as f32) / 1_000.0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_settings_audio_tab(
     ui: &mut Ui,
-    appearance: &AppearanceConfig,
+    avail_w: f32,
+    col_gap: f32,
+    appearance: &mut AppearanceConfig,
     drawer_state: &mut M3eSettingsDrawerState,
     input: &M3eSettingsInput<'_>,
+    mut extras: Option<&mut M3eFullSettingsExtras<'_>>,
+    out: &mut M3eSettingsOutput,
+) {
+    if avail_w >= 760.0 {
+        let col_w = ((avail_w - col_gap) * 0.5).floor();
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = col_gap;
+            ui.allocate_ui_with_layout(
+                vec2(col_w, 0.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_width(col_w);
+                    render_audio_playback_group(
+                        ui,
+                        appearance,
+                        drawer_state,
+                        input,
+                        extras.as_deref_mut(),
+                        out,
+                    );
+                },
+            );
+            ui.allocate_ui_with_layout(
+                vec2(col_w, 0.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_width(col_w);
+                    render_audio_dsp_group(
+                        ui,
+                        appearance,
+                        drawer_state,
+                        input,
+                        extras.as_deref_mut(),
+                        out,
+                    );
+                },
+            );
+        });
+    } else {
+        ui.spacing_mut().item_spacing.y = 12.0;
+        render_audio_playback_group(
+            ui,
+            appearance,
+            drawer_state,
+            input,
+            extras.as_deref_mut(),
+            out,
+        );
+        render_audio_dsp_group(
+            ui,
+            appearance,
+            drawer_state,
+            input,
+            extras,
+            out,
+        );
+    }
+}
+
+fn render_audio_playback_group(
+    ui: &mut Ui,
+    appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
+    input: &M3eSettingsInput<'_>,
+    mut extras: Option<&mut M3eFullSettingsExtras<'_>>,
     out: &mut M3eSettingsOutput,
 ) {
     let p = input.palette;
     let lang = input.lang;
     let motion = appearance.m3e.motion_preset;
+    let volume = extras.as_deref().map_or(1.0, |e| e.volume);
+    let auto_radio = extras.as_deref().is_some_and(|e| e.auto_radio_enabled);
+
     inspector_group(ui, p, |ui| {
-        group_title(
-            ui,
-            p,
-            tr(lang, "Âm thanh & Chuyển bài", "Audio & Crossfade"),
-        );
+        group_title(ui, p, tr(lang, "Phát lại & Chuyển bài", "Playback & Crossfade"));
 
         let style_opts = [
-            (CrossfadeStyle::Smooth, "Smooth"),
             (CrossfadeStyle::AutoDj, "AutoDJ"),
+            (CrossfadeStyle::Smooth, "Smooth"),
             (CrossfadeStyle::Linear, "Linear"),
         ];
         let (picked_style, seg_rep) = m3e_connected_button_group(
@@ -2273,8 +2525,21 @@ fn render_group_audio_and_crossfade(
         if let Some(chosen) = picked_style {
             if chosen != input.crossfade_style {
                 out.set_crossfade_style = Some(chosen);
+                if let Some(e) = extras.as_deref_mut() {
+                    e.actions.set_crossfade_style = Some(chosen);
+                }
             }
         }
+        let curve_hint = match input.crossfade_style {
+            CrossfadeStyle::AutoDj => "Auto DJ · LR4 230 Hz",
+            CrossfadeStyle::Smooth => tr(lang, "S-Curve êm dịu", "Soft S-Curve fade"),
+            CrossfadeStyle::Linear => tr(lang, "Tuyến tính đều", "Linear crossfade"),
+        };
+        ui.label(
+            RichText::new(curve_hint)
+                .font(font_body(ui.ctx(), 11.5))
+                .color(p.on_surface_variant),
+        );
 
         let display_ms = input.crossfade_ms.min(MAX_CROSSFADE_MS);
         ui.horizontal(|ui| {
@@ -2285,24 +2550,62 @@ fn render_group_audio_and_crossfade(
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    RichText::new(format!("{:.1}s", display_ms as f32 / 1000.0))
+                    RichText::new(format_crossfade_ms(display_ms))
                         .font(font_mono_bold(ui.ctx(), 11.5))
                         .color(p.primary),
                 );
             });
         });
-        if let Some(raw_ms) = render_tonal_slider(
-            ui,
-            p,
-            display_ms as f32,
-            0.0,
-            MAX_CROSSFADE_MS as f32,
-        ) {
+        if let Some(raw_ms) =
+            render_tonal_slider(ui, p, display_ms as f32, 0.0, MAX_CROSSFADE_MS as f32)
+        {
             let snapped = ((raw_ms / 500.0).round() as u32)
                 .saturating_mul(500)
                 .min(MAX_CROSSFADE_MS);
             if snapped != display_ms {
                 out.set_crossfade_ms = Some(snapped);
+                if let Some(e) = extras.as_deref_mut() {
+                    e.actions.set_crossfade_ms = Some(snapped);
+                }
+            }
+        }
+
+        let vol_pct = (volume * 100.0).round().clamp(0.0, 100.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tr(lang, "Âm lượng tổng", "Master Volume"))
+                    .font(font_medium(ui.ctx(), 12.5))
+                    .color(p.on_surface),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{vol_pct:.0}%"))
+                        .font(font_mono_bold(ui.ctx(), 11.5))
+                        .color(p.on_surface),
+                );
+            });
+        });
+        if let Some(next_pct) = render_tonal_slider(ui, p, vol_pct, 0.0, 100.0) {
+            let next_vol = (next_pct / 100.0).clamp(0.0, 1.0);
+            out.set_volume = Some(next_vol);
+            if let Some(e) = extras.as_deref_mut() {
+                e.actions.set_volume = Some(next_vol);
+            }
+        }
+
+        if switch_row(
+            ui,
+            p,
+            tr(lang, "Tự phát bài tương tự", "Autoplay similar songs"),
+            auto_radio,
+            motion,
+            &mut drawer_state.auto_radio_switch,
+            &mut out.needs_repaint,
+        ) {
+            let next = !auto_radio;
+            out.set_auto_radio_enabled = Some(next);
+            if let Some(e) = extras.as_deref_mut() {
+                e.actions.set_auto_radio_enabled = Some(next);
             }
         }
 
@@ -2315,24 +2618,529 @@ fn render_group_audio_and_crossfade(
             &mut drawer_state.instant_pause_switch,
             &mut out.needs_repaint,
         ) {
-            out.set_instant_pause = Some(!input.instant_pause);
+            let next = !input.instant_pause;
+            out.set_instant_pause = Some(next);
+            if let Some(e) = extras {
+                e.actions.set_instant_pause = Some(next);
+            }
+        }
+
+        ui.label(
+            RichText::new(tr(lang, "Bước âm lượng (cuộn chuột)", "Volume step (wheel)"))
+                .font(font_medium(ui.ctx(), 12.5))
+                .color(p.on_surface),
+        );
+        let step_opts: Vec<(u32, String)> = volume_wheel::STEPS
+            .iter()
+            .map(|&s| (s, format!("{s}%")))
+            .collect();
+        let step_refs: Vec<(u32, &str)> = step_opts
+            .iter()
+            .map(|(s, lbl)| (*s, lbl.as_str()))
+            .collect();
+        let (picked_step, step_rep) = m3e_connected_button_group(
+            ui,
+            "m3e_settings_volume_step",
+            &step_refs,
+            appearance.volume_step,
+            34.0,
+            p,
+            motion,
+            &mut drawer_state.volume_step_group,
+        );
+        out.needs_repaint |= step_rep;
+        if let Some(chosen) = picked_step {
+            if appearance.volume_step != chosen {
+                appearance.volume_step = chosen;
+                out.config_changed = true;
+            }
         }
     });
 }
 
-fn render_group_ui_family(
+fn render_audio_dsp_group(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
     drawer_state: &mut M3eSettingsDrawerState,
     input: &M3eSettingsInput<'_>,
+    mut extras: Option<&mut M3eFullSettingsExtras<'_>>,
     out: &mut M3eSettingsOutput,
 ) {
     let p = input.palette;
     let lang = input.lang;
     let motion = appearance.m3e.motion_preset;
     inspector_group(ui, p, |ui| {
-        group_title(ui, p, m3e_text(lang, M3eTextKey::UiFamily));
-        let opts = [
+        group_title(
+            ui,
+            p,
+            tr(lang, "Xử lý âm thanh (DSP)", "Audio Processing (DSP)"),
+        );
+
+        if switch_row(
+            ui,
+            p,
+            "Dynamic Loudness (ISO 226)",
+            appearance.audio_dsp.dynamic_loudness,
+            motion,
+            &mut drawer_state.dynamic_loudness_switch,
+            &mut out.needs_repaint,
+        ) {
+            appearance.audio_dsp.dynamic_loudness = !appearance.audio_dsp.dynamic_loudness;
+            out.save_dsp_config = true;
+            if let Some(e) = extras.as_deref_mut() {
+                e.actions.save_dsp_config = true;
+            }
+        }
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "Tự động bù âm trầm và âm cao theo chuẩn ISO 226 ở âm lượng nhỏ.",
+                "Automatically compensate bass and treble per ISO 226 at low volume.",
+            ))
+            .font(font_body(ui.ctx(), 11.5))
+            .color(p.on_surface_variant),
+        );
+
+        if switch_row(
+            ui,
+            p,
+            tr(lang, "Chế độ ban đêm (Late Night)", "Late Night Mode"),
+            appearance.audio_dsp.late_night,
+            motion,
+            &mut drawer_state.late_night_switch,
+            &mut out.needs_repaint,
+        ) {
+            appearance.audio_dsp.late_night = !appearance.audio_dsp.late_night;
+            out.save_dsp_config = true;
+            if let Some(e) = extras.as_deref_mut() {
+                e.actions.save_dsp_config = true;
+            }
+        }
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "Nén dải động nhẹ, làm dịu đỉnh lớn để nghe thoải mái về đêm.",
+                "Gentle dynamic compression to tame loud peaks for late-night listening.",
+            ))
+            .font(font_body(ui.ctx(), 11.5))
+            .color(p.on_surface_variant),
+        );
+
+        if switch_row(
+            ui,
+            p,
+            tr(lang, "Giới hạn đỉnh (Peak Limiter)", "Peak Limiter"),
+            appearance.audio_dsp.peak_limiter,
+            motion,
+            &mut drawer_state.peak_limiter_switch,
+            &mut out.needs_repaint,
+        ) {
+            appearance.audio_dsp.peak_limiter = !appearance.audio_dsp.peak_limiter;
+            out.save_dsp_config = true;
+            if let Some(e) = extras {
+                e.actions.save_dsp_config = true;
+            }
+        }
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "Giới hạn đỉnh -1 dBFS nhìn trước 2 ms chống méo tiếng.",
+                "2 ms lookahead -1 dBFS peak limiter to prevent clipping.",
+            ))
+            .font(font_body(ui.ctx(), 11.5))
+            .color(p.on_surface_variant),
+        );
+    });
+}
+
+fn render_settings_equalizer_tab(
+    ui: &mut Ui,
+    appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
+    input: &M3eSettingsInput<'_>,
+    mut extras: Option<&mut M3eFullSettingsExtras<'_>>,
+    out: &mut M3eSettingsOutput,
+) {
+    let p = input.palette;
+    let lang = input.lang;
+    let motion = appearance.m3e.motion_preset;
+    let mut mark_dsp_dirty = || {
+        out.save_dsp_config = true;
+        if let Some(e) = extras.as_deref_mut() {
+            e.actions.save_dsp_config = true;
+        }
+    };
+
+    inspector_group(ui, p, |ui| {
+        group_title(
+            ui,
+            p,
+            tr(lang, "Equalizer 10 băng tần", "10-Band Equalizer"),
+        );
+
+        if switch_row(
+            ui,
+            p,
+            tr(lang, "Bật Equalizer 10 băng tần", "Enable 10-Band Equalizer"),
+            appearance.audio_dsp.eq_enabled,
+            motion,
+            &mut drawer_state.eq_enabled_switch,
+            &mut out.needs_repaint,
+        ) {
+            appearance.audio_dsp.eq_enabled = !appearance.audio_dsp.eq_enabled;
+            mark_dsp_dirty();
+        }
+        if switch_row(
+            ui,
+            p,
+            tr(lang, "Chống rè (Headroom)", "Anti-Clip Headroom"),
+            appearance.audio_dsp.eq_no_clip,
+            motion,
+            &mut drawer_state.eq_no_clip_switch,
+            &mut out.needs_repaint,
+        ) {
+            appearance.audio_dsp.eq_no_clip = !appearance.audio_dsp.eq_no_clip;
+            mark_dsp_dirty();
+        }
+
+        let active_preset = eq::preset_name(&appearance.audio_dsp.eq_gains);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for &(name, preset_gains) in &eq::PRESETS {
+                let selected = active_preset == Some(name);
+                let fill = if selected {
+                    p.primary
+                } else {
+                    p.surface_container_high
+                };
+                let fg = if selected {
+                    p.on_primary
+                } else {
+                    p.on_surface
+                };
+                let w = (ui
+                    .painter()
+                    .layout_no_wrap(name.to_string(), font_medium(ui.ctx(), 11.5), fg)
+                    .size()
+                    .x
+                    + 22.0)
+                    .max(54.0);
+                if tonal_pill_button(ui, name, true, fill, fg, vec2(w, 30.0)) {
+                    appearance.audio_dsp.eq_gains = preset_gains;
+                    if preset_gains.iter().any(|&g| g != 0.0) {
+                        appearance.audio_dsp.eq_enabled = true;
+                    }
+                    mark_dsp_dirty();
+                }
+            }
+            let is_flat = appearance.audio_dsp.eq_gains == [0.0; 10];
+            if tonal_pill_button(
+                ui,
+                "Reset",
+                !is_flat,
+                p.secondary_container,
+                p.on_secondary_container,
+                vec2(64.0, 30.0),
+            ) {
+                appearance.audio_dsp.eq_gains = [0.0; 10];
+                mark_dsp_dirty();
+            }
+        });
+
+        render_m3e_eq_response_curve(
+            ui,
+            p,
+            &appearance.audio_dsp.eq_gains,
+            appearance.audio_dsp.eq_enabled,
+        );
+        if render_m3e_eq_band_sliders(ui, p, &mut appearance.audio_dsp.eq_gains, appearance.audio_dsp.eq_enabled) {
+            mark_dsp_dirty();
+        }
+    });
+}
+
+fn render_m3e_eq_response_curve(
+    ui: &mut Ui,
+    palette: &M3ePalette,
+    gains: &eq::Gains,
+    enabled: bool,
+) {
+    let w = ui.available_width().max(120.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 88.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(12), palette.surface_container_high);
+
+    let inner = rect.shrink2(vec2(10.0, 8.0));
+    let mid_y = inner.center().y;
+    painter.line_segment(
+        [pos2(inner.left(), mid_y), pos2(inner.right(), mid_y)],
+        Stroke::new(1.0_f32, unorm_tint(palette.on_surface_variant, 0.25)),
+    );
+
+    let curve = eq::response(gains);
+    const SAMPLES: usize = 60;
+    let f_min = 20.0_f32;
+    let f_ratio = 20_000.0_f32 / f_min;
+    let half_h = inner.height() * 0.5;
+    let mut pts: Vec<Pos2> = Vec::with_capacity(SAMPLES);
+    for i in 0..SAMPLES {
+        let t = i as f32 / (SAMPLES - 1) as f32;
+        let freq = f_min * f_ratio.powf(t);
+        let db = curve(freq).clamp(-14.0, 14.0);
+        pts.push(pos2(
+            inner.left() + t * inner.width(),
+            mid_y - (db / 14.0) * half_h,
+        ));
+    }
+    let line_col = if enabled {
+        palette.primary
+    } else {
+        unorm_tint(palette.on_surface_variant, 0.40)
+    };
+    painter.add(Shape::line(pts, Stroke::new(2.0_f32, line_col)));
+
+    let lbl_col = unorm_tint(palette.on_surface_variant, 0.65);
+    painter.text(
+        pos2(inner.left() + 2.0, inner.top() + 5.0),
+        egui::Align2::LEFT_CENTER,
+        "+12",
+        font_mono_bold(ui.ctx(), 9.0),
+        lbl_col,
+    );
+    painter.text(
+        pos2(inner.left() + 2.0, inner.bottom() - 5.0),
+        egui::Align2::LEFT_CENTER,
+        "-12",
+        font_mono_bold(ui.ctx(), 9.0),
+        lbl_col,
+    );
+}
+
+fn render_m3e_eq_band_sliders(
+    ui: &mut Ui,
+    palette: &M3ePalette,
+    gains: &mut eq::Gains,
+    enabled: bool,
+) -> bool {
+    let mut dirty = false;
+    let total_w = ui.available_width().max(200.0);
+    let col_w = total_w / 10.0;
+    let total_h = 184.0_f32;
+    let (full_rect, _) = ui.allocate_exact_size(vec2(total_w, total_h), Sense::hover());
+    let track_top = full_rect.top() + 20.0;
+    let track_bottom = full_rect.bottom() - 22.0;
+    let track_h = (track_bottom - track_top).max(20.0);
+    let mid_y = (track_top + track_bottom) * 0.5;
+
+    for (i, label) in EQ_BAND_LABELS.iter().enumerate() {
+        let col_left = full_rect.left() + (i as f32) * col_w;
+        let col_rect = Rect::from_min_max(
+            pos2(col_left, full_rect.top()),
+            pos2(col_left + col_w, full_rect.bottom()),
+        );
+        let hit_rect = Rect::from_min_max(
+            pos2(col_left + 1.0, track_top - 6.0),
+            pos2(col_left + col_w - 1.0, track_bottom + 6.0),
+        );
+        let resp = ui
+            .interact(
+                hit_rect,
+                Id::new(("bong_m3e_eq_band", i)),
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+
+        if resp.double_clicked() {
+            gains[i] = 0.0;
+            dirty = true;
+        } else if resp.dragged() || resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let norm = ((track_bottom - pos.y) / track_h).clamp(0.0, 1.0);
+                let raw_db = (norm * 2.0 - 1.0) * eq::MAX_DB;
+                let snapped = ((raw_db * 2.0).round() * 0.5).clamp(-eq::MAX_DB, eq::MAX_DB);
+                if (gains[i] - snapped).abs() > f32::EPSILON {
+                    gains[i] = snapped;
+                    dirty = true;
+                }
+            }
+            if resp.clicked() {
+                dirty = true;
+            }
+        }
+        if resp.drag_stopped() {
+            dirty = true;
+        }
+
+        let gain = gains[i].clamp(-eq::MAX_DB, eq::MAX_DB);
+        let norm = (gain + eq::MAX_DB) / (2.0 * eq::MAX_DB);
+        let cx = col_rect.center().x;
+        let knob_y = track_bottom - norm * track_h;
+        let painter = ui.painter();
+
+        let val_text = if gain.abs() < 0.05 {
+            "0".to_string()
+        } else if gain.fract().abs() < 0.05 {
+            format!("{gain:+.0}")
+        } else {
+            format!("{gain:+.1}")
+        };
+        let val_col = if enabled && gain.abs() >= 0.05 {
+            palette.primary
+        } else {
+            palette.on_surface_variant
+        };
+        painter.text(
+            pos2(cx, full_rect.top() + 8.0),
+            egui::Align2::CENTER_CENTER,
+            val_text,
+            font_mono_bold(ui.ctx(), 9.5),
+            val_col,
+        );
+
+        let track_rect =
+            Rect::from_min_max(pos2(cx - 2.0, track_top), pos2(cx + 2.0, track_bottom));
+        painter.rect_filled(track_rect, CornerRadius::same(2), palette.surface_container_highest);
+        painter.line_segment(
+            [pos2(cx - 5.0, mid_y), pos2(cx + 5.0, mid_y)],
+            Stroke::new(1.0_f32, unorm_tint(palette.on_surface_variant, 0.30)),
+        );
+
+        let active_col = if enabled {
+            palette.primary
+        } else {
+            unorm_tint(palette.on_surface_variant, 0.45)
+        };
+        if (knob_y - mid_y).abs() > 0.5 {
+            let active_rect = Rect::from_min_max(
+                pos2(cx - 2.0, knob_y.min(mid_y)),
+                pos2(cx + 2.0, knob_y.max(mid_y)),
+            );
+            painter.rect_filled(active_rect, CornerRadius::same(2), active_col);
+        }
+
+        let knob_r = if resp.hovered() || resp.dragged() {
+            7.5
+        } else {
+            6.0
+        };
+        painter.circle_filled(pos2(cx, knob_y), knob_r, active_col);
+        painter.circle_filled(pos2(cx, knob_y), 2.2, palette.on_primary);
+
+        painter.text(
+            pos2(cx, full_rect.bottom() - 8.0),
+            egui::Align2::CENTER_CENTER,
+            *label,
+            font_mono_bold(ui.ctx(), 9.5),
+            palette.on_surface_variant,
+        );
+    }
+    dirty
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_settings_system_tab(
+    ui: &mut Ui,
+    avail_w: f32,
+    col_gap: f32,
+    appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
+    input: &M3eSettingsInput<'_>,
+    mut extras: Option<&mut M3eFullSettingsExtras<'_>>,
+    out: &mut M3eSettingsOutput,
+) {
+    if avail_w >= 760.0 {
+        let col_w = ((avail_w - col_gap) * 0.5).floor();
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = col_gap;
+            ui.allocate_ui_with_layout(
+                vec2(col_w, 0.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_width(col_w);
+                    ui.spacing_mut().item_spacing.y = 12.0;
+                    render_system_language_and_shell_group(
+                        ui,
+                        appearance,
+                        drawer_state,
+                        input,
+                        extras.as_deref_mut(),
+                        out,
+                    );
+                    render_system_storage_group(ui, input, extras.as_deref_mut());
+                    render_system_downloads_group(ui, input, extras.as_deref_mut());
+                },
+            );
+            ui.allocate_ui_with_layout(
+                vec2(col_w, 0.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_width(col_w);
+                    ui.spacing_mut().item_spacing.y = 12.0;
+                    render_system_window_group(ui, appearance, drawer_state, input, out);
+                    render_system_account_group(ui, input, extras.as_deref_mut());
+                    render_system_info_group(ui, appearance, input, extras.as_deref());
+                },
+            );
+        });
+    } else {
+        ui.spacing_mut().item_spacing.y = 12.0;
+        render_system_language_and_shell_group(
+            ui,
+            appearance,
+            drawer_state,
+            input,
+            extras.as_deref_mut(),
+            out,
+        );
+        render_system_storage_group(ui, input, extras.as_deref_mut());
+        render_system_downloads_group(ui, input, extras.as_deref_mut());
+        render_system_window_group(ui, appearance, drawer_state, input, out);
+        render_system_account_group(ui, input, extras.as_deref_mut());
+        render_system_info_group(ui, appearance, input, extras.as_deref());
+    }
+}
+
+fn render_system_language_and_shell_group(
+    ui: &mut Ui,
+    appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
+    input: &M3eSettingsInput<'_>,
+    extras: Option<&mut M3eFullSettingsExtras<'_>>,
+    out: &mut M3eSettingsOutput,
+) {
+    let p = input.palette;
+    let lang = input.lang;
+    let motion = appearance.m3e.motion_preset;
+    inspector_group(ui, p, |ui| {
+        group_title(ui, p, tr(lang, "Ngôn ngữ & Giao diện", "Language & Interface"));
+        let lang_opts = [
+            (AppLanguage::Vi, "Tiếng Việt"),
+            (AppLanguage::En, "English"),
+        ];
+        let (picked_lang, lang_rep) = m3e_connected_button_group(
+            ui,
+            "m3e_settings_language",
+            &lang_opts,
+            appearance.language,
+            34.0,
+            p,
+            motion,
+            &mut drawer_state.language_group,
+        );
+        out.needs_repaint |= lang_rep;
+        if let Some(chosen) = picked_lang {
+            if appearance.language != chosen {
+                appearance.language = chosen;
+                out.config_changed = true;
+            }
+        }
+
+        ui.label(
+            RichText::new(m3e_text(lang, M3eTextKey::UiFamily))
+                .font(font_medium(ui.ctx(), 12.5))
+                .color(p.on_surface),
+        );
+        let fam_opts = [
             (
                 UiFamily::Classic,
                 m3e_ui_family_label(lang, UiFamily::Classic),
@@ -2342,18 +3150,18 @@ fn render_group_ui_family(
                 m3e_ui_family_label(lang, UiFamily::M3eExpressive),
             ),
         ];
-        let (picked, seg_rep) = m3e_connected_button_group(
+        let (picked_fam, fam_rep) = m3e_connected_button_group(
             ui,
             "m3e_settings_ui_family",
-            &opts,
+            &fam_opts,
             appearance.ui_family,
             34.0,
             p,
             motion,
             &mut drawer_state.ui_family_group,
         );
-        out.needs_repaint |= seg_rep;
-        if let Some(chosen) = picked {
+        out.needs_repaint |= fam_rep;
+        if let Some(chosen) = picked_fam {
             match chosen {
                 UiFamily::Classic => {
                     appearance.ui_family = UiFamily::Classic;
@@ -2368,6 +3176,501 @@ fn render_group_ui_family(
                 }
             }
         }
+
+        if switch_row(
+            ui,
+            p,
+            tr(lang, "Nút điều khiển trên Taskbar", "Taskbar playback buttons"),
+            appearance.audio_dsp.taskbar_thumbbar,
+            motion,
+            &mut drawer_state.taskbar_thumbbar_switch,
+            &mut out.needs_repaint,
+        ) {
+            appearance.audio_dsp.taskbar_thumbbar = !appearance.audio_dsp.taskbar_thumbbar;
+            out.save_dsp_config = true;
+            if let Some(e) = extras {
+                e.actions.save_dsp_config = true;
+            }
+        }
+    });
+}
+
+fn render_system_storage_group(
+    ui: &mut Ui,
+    input: &M3eSettingsInput<'_>,
+    mut extras: Option<&mut M3eFullSettingsExtras<'_>>,
+) {
+    let p = input.palette;
+    let lang = input.lang;
+    inspector_group(ui, p, |ui| {
+        group_title(ui, p, tr(lang, "Lưu trữ & Bộ nhớ đệm", "Storage & Cache"));
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "Ảnh bìa và dữ liệu tạm (thumbs, http_cache, stream_cache) có thể tải lại; thư viện và cài đặt được giữ nguyên.",
+                "Thumbnails and temporary caches can be redownloaded; library and settings are kept.",
+            ))
+            .font(font_body(ui.ctx(), 11.5))
+            .color(p.on_surface_variant),
+        );
+
+        let mut clear_clicked = false;
+        let (size_label, clearing, status_text) = if let Some(ref mut e) = extras {
+            if let Some((st, dir, status)) = e.storage.as_mut() {
+                let now_secs = ui.input(|i| i.time);
+                let sz = st.size(ui.ctx(), dir, now_secs);
+                if let Some(freed) = st.take_freed() {
+                    **status = Some(format!(
+                        "{} {}",
+                        tr(lang, "Đã giải phóng", "Freed"),
+                        cache::size_text(freed)
+                    ));
+                }
+                let text = sz.map_or_else(
+                    || tr(lang, "Đang tính...", "Calculating...").to_owned(),
+                    cache::size_text,
+                );
+                let clr = st.clearing();
+                let st_msg = status.as_deref().map(str::to_owned);
+                (text, clr, st_msg)
+            } else {
+                ("0 MB".to_owned(), false, None)
+            }
+        } else {
+            ("0 MB".to_owned(), false, None)
+        };
+
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(size_label)
+                        .font(font_mono_bold(ui.ctx(), 13.5))
+                        .color(p.primary),
+                );
+                if let Some(ref msg) = status_text {
+                    ui.label(
+                        RichText::new(msg)
+                            .font(font_body(ui.ctx(), 11.5))
+                            .color(p.on_surface_variant),
+                    );
+                }
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let btn_label = if clearing {
+                    tr(lang, "Đang xóa...", "Clearing...")
+                } else {
+                    tr(lang, "Xóa bộ nhớ đệm", "Clear cache")
+                };
+                let btn_w = (ui
+                    .painter()
+                    .layout_no_wrap(btn_label.to_string(), font_medium(ui.ctx(), 11.5), p.on_secondary_container)
+                    .size()
+                    .x
+                    + 26.0)
+                    .max(108.0);
+                if tonal_pill_button(
+                    ui,
+                    btn_label,
+                    !clearing,
+                    p.secondary_container,
+                    p.on_secondary_container,
+                    vec2(btn_w, 34.0),
+                ) {
+                    clear_clicked = true;
+                }
+            });
+        });
+
+        if clear_clicked {
+            if let Some(e) = extras {
+                e.actions.clear_cache = true;
+            }
+        }
+    });
+}
+
+fn render_system_downloads_group(
+    ui: &mut Ui,
+    input: &M3eSettingsInput<'_>,
+    extras: Option<&mut M3eFullSettingsExtras<'_>>,
+) {
+    let Some(e) = extras else {
+        return;
+    };
+    let Some(dl) = e.downloads.as_deref_mut() else {
+        return;
+    };
+    let p = input.palette;
+    let lang = input.lang;
+    inspector_group(ui, p, |ui| {
+        group_title(ui, p, tr(lang, "Tải xuống ngoại tuyến", "Offline Downloads"));
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tr(lang, "Nhạc đã tải xuống", "Downloaded music"))
+                    .font(font_medium(ui.ctx(), 12.5))
+                    .color(p.on_surface),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} {} • {}",
+                        dl.items.len(),
+                        tr(lang, "bài", "tracks"),
+                        format_bytes_human(dl.total_bytes)
+                    ))
+                    .font(font_mono_bold(ui.ctx(), 12.0))
+                    .color(p.primary),
+                );
+            });
+        });
+        let dir_str = dl.downloads_dir.display().to_string();
+        ui.add(
+            egui::Label::new(
+                RichText::new(&dir_str)
+                    .font(font_body(ui.ctx(), 11.5))
+                    .color(p.on_surface_variant),
+            )
+            .truncate(),
+        )
+        .on_hover_text(&dir_str);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            if tonal_pill_button(
+                ui,
+                tr(lang, "Mở thư mục", "Open folder"),
+                true,
+                p.secondary_container,
+                p.on_secondary_container,
+                vec2(116.0, 32.0),
+            ) {
+                e.actions.open_downloads_dir = true;
+            }
+            let has_any = !dl.items.is_empty() || !dl.active.is_empty();
+            if dl.confirm_clear_all {
+                if tonal_pill_button(
+                    ui,
+                    tr(lang, "Xác nhận xóa?", "Confirm delete?"),
+                    true,
+                    p.error,
+                    p.on_error,
+                    vec2(126.0, 32.0),
+                ) {
+                    dl.confirm_clear_all = false;
+                    e.actions.clear_all_downloads = true;
+                }
+                if tonal_pill_button(
+                    ui,
+                    tr(lang, "Hủy", "Cancel"),
+                    true,
+                    p.surface_container_high,
+                    p.on_surface,
+                    vec2(68.0, 32.0),
+                ) {
+                    dl.confirm_clear_all = false;
+                }
+            } else if tonal_pill_button(
+                ui,
+                tr(lang, "Xóa tất cả", "Clear all"),
+                has_any,
+                p.error_container,
+                p.on_error_container,
+                vec2(106.0, 32.0),
+            ) {
+                dl.confirm_clear_all = true;
+            }
+        });
+    });
+}
+
+fn render_system_window_group(
+    ui: &mut Ui,
+    appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
+    input: &M3eSettingsInput<'_>,
+    out: &mut M3eSettingsOutput,
+) {
+    let p = input.palette;
+    let lang = input.lang;
+    let motion = appearance.m3e.motion_preset;
+    inspector_group(ui, p, |ui| {
+        group_title(
+            ui,
+            p,
+            tr(lang, "Cửa sổ & Khay hệ thống", "Window & System Tray"),
+        );
+        ui.label(
+            RichText::new(tr(lang, "Khi bấm nút đóng (×)", "When closing window (×)"))
+                .font(font_medium(ui.ctx(), 12.5))
+                .color(p.on_surface),
+        );
+        let opts: Vec<(CloseAction, &str)> = CloseAction::ALL
+            .iter()
+            .map(|&a| (a, close_action_label(lang, a)))
+            .collect();
+        let (picked, rep) = m3e_connected_button_group(
+            ui,
+            "m3e_settings_close_action",
+            &opts,
+            appearance.system.close_action,
+            34.0,
+            p,
+            motion,
+            &mut drawer_state.close_action_group,
+        );
+        out.needs_repaint |= rep;
+        if let Some(chosen) = picked {
+            if appearance.system.close_action != chosen {
+                appearance.system.close_action = chosen;
+                out.config_changed = true;
+            }
+        }
+        let desc = match appearance.system.close_action {
+            CloseAction::MinimizeToTray => tr(
+                lang,
+                "Ẩn Bông xuống khay hệ thống và tiếp tục phát nhạc.",
+                "Hide Bông to the system tray while playback continues.",
+            ),
+            CloseAction::SwitchToMiniPlayer => tr(
+                lang,
+                "Thu gọn thành cửa sổ Mini Player nổi và tiếp tục phát nhạc.",
+                "Switch to the floating Mini Player while playback continues.",
+            ),
+            CloseAction::Exit => tr(
+                lang,
+                "Thoát hẳn Bông và dừng phát nhạc.",
+                "Quit Bông completely and stop playback.",
+            ),
+        };
+        ui.label(
+            RichText::new(desc)
+                .font(font_body(ui.ctx(), 11.5))
+                .color(p.on_surface_variant),
+        );
+    });
+}
+
+fn render_system_account_group(
+    ui: &mut Ui,
+    input: &M3eSettingsInput<'_>,
+    extras: Option<&mut M3eFullSettingsExtras<'_>>,
+) {
+    let Some(e) = extras else {
+        return;
+    };
+    let Some(account) = e.account.as_deref_mut() else {
+        return;
+    };
+    let p = input.palette;
+    let lang = input.lang;
+    inspector_group(ui, p, |ui| {
+        group_title(ui, p, tr(lang, "Tài khoản SoundCloud", "SoundCloud Account"));
+        if let Some(prof) = account.profile.clone() {
+            ui.label(
+                RichText::new(prof.display_name())
+                    .font(font_semibold(ui.ctx(), 14.0))
+                    .color(p.on_surface),
+            );
+            let sub = if !prof.permalink.trim().is_empty() {
+                format!(
+                    "@{} · {} {} · {} {}",
+                    prof.permalink,
+                    prof.followers_count,
+                    tr(lang, "người theo dõi", "followers"),
+                    prof.playlist_count,
+                    tr(lang, "playlist", "playlists"),
+                )
+            } else {
+                format!(
+                    "{} {} · {} {}",
+                    prof.followers_count,
+                    tr(lang, "người theo dõi", "followers"),
+                    prof.playlist_count,
+                    tr(lang, "playlist", "playlists"),
+                )
+            };
+            ui.label(
+                RichText::new(sub)
+                    .font(font_body(ui.ctx(), 11.5))
+                    .color(p.on_surface_variant),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                if tonal_pill_button(
+                    ui,
+                    tr(lang, "Hồ sơ của tôi", "My profile"),
+                    true,
+                    p.secondary_container,
+                    p.on_secondary_container,
+                    vec2(108.0, 32.0),
+                ) {
+                    e.actions.open_my_profile = true;
+                }
+                let sync_lbl = if account.is_syncing {
+                    tr(lang, "Đang đồng bộ...", "Syncing...")
+                } else {
+                    tr(lang, "Đồng bộ lại", "Sync now")
+                };
+                if tonal_pill_button(
+                    ui,
+                    sync_lbl,
+                    !account.is_syncing,
+                    p.surface_container_high,
+                    p.on_surface,
+                    vec2(108.0, 32.0),
+                ) {
+                    e.actions.sync_account = true;
+                }
+                if tonal_pill_button(
+                    ui,
+                    tr(lang, "Đăng xuất", "Sign out"),
+                    true,
+                    p.error_container,
+                    p.on_error_container,
+                    vec2(92.0, 32.0),
+                ) {
+                    e.actions.sign_out = true;
+                }
+            });
+        } else {
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "Đăng nhập để đồng bộ Bài hát đã thích, Bảng tin và Playlist cá nhân.",
+                    "Sign in to sync your Liked tracks, Feed, and personal Playlists.",
+                ))
+                .font(font_body(ui.ctx(), 11.5))
+                .color(p.on_surface_variant),
+            );
+            let busy = account.is_signing_in || account.is_loading_profile;
+            let cta = if account.is_signing_in {
+                tr(lang, "Đang mở đăng nhập...", "Opening sign-in...")
+            } else if account.is_loading_profile {
+                tr(lang, "Đang tải hồ sơ...", "Loading profile...")
+            } else {
+                tr(lang, "Đăng nhập SoundCloud", "Sign in to SoundCloud")
+            };
+            let btn_w = ui.available_width().max(160.0);
+            if tonal_pill_button(ui, cta, !busy, p.primary, p.on_primary, vec2(btn_w, 34.0)) {
+                e.actions.start_signin_webview = true;
+            }
+            let toggle_lbl = if account.manual_token_open {
+                tr(lang, "Ẩn nhập oauth_token thủ công", "Hide manual oauth_token")
+            } else {
+                tr(lang, "Nhập oauth_token thủ công", "Enter oauth_token manually")
+            };
+            if ui
+                .add(
+                    egui::Label::new(
+                        RichText::new(toggle_lbl)
+                            .font(font_medium(ui.ctx(), 11.5))
+                            .color(p.primary),
+                    )
+                    .sense(Sense::click()),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                account.manual_token_open = !account.manual_token_open;
+            }
+            if account.manual_token_open {
+                Frame::new()
+                    .fill(p.surface_container_high)
+                    .corner_radius(group_inner_corner_radius())
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::TextEdit::singleline(&mut account.manual_token_input)
+                                .password(true)
+                                .hint_text(tr(
+                                    lang,
+                                    "Dán cookie oauth_token...",
+                                    "Paste oauth_token cookie...",
+                                ))
+                                .font(font_body(ui.ctx(), 12.0))
+                                .frame(false)
+                                .desired_width(ui.available_width().max(120.0)),
+                        );
+                    });
+                if tonal_pill_button(
+                    ui,
+                    tr(lang, "Xác nhận", "Confirm"),
+                    !account.manual_token_input.trim().is_empty(),
+                    p.secondary_container,
+                    p.on_secondary_container,
+                    vec2(104.0, 32.0),
+                ) {
+                    e.actions.submit_manual_token =
+                        Some(account.manual_token_input.trim().to_string());
+                    account.manual_token_input.clear();
+                }
+            }
+        }
+        if let Some(ref err) = account.status_error {
+            ui.label(
+                RichText::new(err)
+                    .font(font_body(ui.ctx(), 11.5))
+                    .color(p.error),
+            );
+        }
+    });
+}
+
+fn render_system_info_group(
+    ui: &mut Ui,
+    appearance: &AppearanceConfig,
+    input: &M3eSettingsInput<'_>,
+    extras: Option<&M3eFullSettingsExtras<'_>>,
+) {
+    let p = input.palette;
+    let lang = input.lang;
+    let (ram, gpu, gen_id, voices) = extras.map_or(
+        (ProcessMemoryMb::default(), "Unknown GPU", 0_u64, 0_usize),
+        |e| (e.ram, e.gpu_adapter_name, e.generation_id, e.active_voices),
+    );
+    inspector_group(ui, p, |ui| {
+        group_title(
+            ui,
+            p,
+            tr(lang, "Thông tin ứng dụng & Hệ thống", "App & System Info"),
+        );
+        ui.label(
+            RichText::new(format!("Bông v{}", env!("CARGO_PKG_VERSION")))
+                .font(font_semibold(ui.ctx(), 14.0))
+                .color(p.on_surface),
+        );
+        ui.label(
+            RichText::new(format!(
+                "{}: {}  |  Scheme: {}  |  Font: {}",
+                tr(lang, "Giao diện", "Shell"),
+                m3e_ui_family_label(lang, appearance.ui_family),
+                m3e_scheme_label(lang, appearance.m3e.color_scheme),
+                m3e_font_pairing_label(lang, appearance.m3e.font_pairing),
+            ))
+            .font(font_body(ui.ctx(), 11.5))
+            .color(p.on_surface_variant),
+        );
+        ui.label(
+            RichText::new(format!("GPU Adapter (D3D11): {gpu}"))
+                .font(font_mono_bold(ui.ctx(), 11.5))
+                .color(p.on_surface),
+        );
+        ui.label(
+            RichText::new(format!(
+                "RAM PrivateWS: {:.1} MB  |  WS: {:.1} MB  |  Commit: {:.1} MB",
+                ram.private_working_set_mb, ram.working_set_mb, ram.private_commit_mb
+            ))
+            .font(font_mono_bold(ui.ctx(), 11.5))
+            .color(p.primary),
+        );
+        ui.label(
+            RichText::new(format!(
+                "Engine generation_id: {gen_id}  |  active_voices: {voices}"
+            ))
+            .font(font_mono_bold(ui.ctx(), 11.5))
+            .color(p.on_surface_variant),
+        );
     });
 }
 
@@ -2981,6 +4284,7 @@ mod tests {
                                 crossfade_style: CrossfadeStyle::Smooth,
                                 instant_pause: false,
                             },
+                            None,
                         );
                     });
                 },
@@ -3103,6 +4407,7 @@ mod tests {
                                 crossfade_style: CrossfadeStyle::Smooth,
                                 instant_pause: false,
                             },
+                            None,
                         );
                     });
                 },
@@ -3174,6 +4479,7 @@ mod tests {
                                 crossfade_style: CrossfadeStyle::Smooth,
                                 instant_pause: false,
                             },
+                            None,
                         );
                         sv_changed |= out.config_changed;
                     });
@@ -3222,6 +4528,7 @@ mod tests {
                                 crossfade_style: CrossfadeStyle::Smooth,
                                 instant_pause: false,
                             },
+                            None,
                         );
                         hue_changed |= out.config_changed;
                     });
@@ -3270,7 +4577,10 @@ mod tests {
             ui_family: UiFamily::M3eExpressive,
             ..Default::default()
         };
-        let mut drawer_state = M3eSettingsDrawerState::default();
+        let mut drawer_state = M3eSettingsDrawerState {
+            active_tab: M3eSettingsTab::Audio,
+            ..Default::default()
+        };
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 2600.0));
         let make_input = || M3eSettingsInput {
             palette: &palette,
@@ -3305,6 +4615,7 @@ mod tests {
                             &mut appearance,
                             &mut drawer_state,
                             make_input(),
+                            None,
                         );
                     });
                 },
@@ -3363,11 +4674,15 @@ mod tests {
                                 &mut appearance,
                                 &mut drawer_state,
                                 make_input(),
+                                None,
                             );
                             agg.set_crossfade_style =
                                 agg.set_crossfade_style.or(out.set_crossfade_style);
                             agg.set_crossfade_ms = agg.set_crossfade_ms.or(out.set_crossfade_ms);
                             agg.set_instant_pause = agg.set_instant_pause.or(out.set_instant_pause);
+                            agg.set_auto_radio_enabled =
+                                agg.set_auto_radio_enabled.or(out.set_auto_radio_enabled);
+                            agg.save_dsp_config |= out.save_dsp_config;
                         });
                     },
                 );
@@ -3418,7 +4733,24 @@ mod tests {
         let pause_out = click(switch_click);
         assert_eq!(pause_out.set_instant_pause, Some(true));
 
-        // Also confirm the Quick Studio drawer renders the group and settles cleanly.
+        let auto_label = locate("Autoplay similar songs");
+        let mut auto_sw_rect = None;
+        for cs in &last_shapes {
+            find_switch_rect(&cs.shape, auto_label.center().y, &mut auto_sw_rect);
+        }
+        let auto_out = click(auto_sw_rect.expect("auto radio switch").center());
+        assert_eq!(auto_out.set_auto_radio_enabled, Some(true));
+
+        let late_label = locate("Late Night Mode");
+        let mut late_sw_rect = None;
+        for cs in &last_shapes {
+            find_switch_rect(&cs.shape, late_label.center().y, &mut late_sw_rect);
+        }
+        let dsp_out = click(late_sw_rect.expect("late night switch").center());
+        assert!(dsp_out.save_dsp_config);
+        assert!(appearance.audio_dsp.late_night);
+
+        // Quick Studio drawer shows compact shortcut link to Audio & Equalizer.
         let mut drawer_out = M3eSettingsOutput::default();
         let mut drawer_shapes = Vec::new();
         for _ in 0..80 {
@@ -3441,7 +4773,293 @@ mod tests {
             );
             drawer_shapes = frame.shapes;
         }
-        assert!(!drawer_out.needs_repaint, "drawer with audio group must settle cleanly");
-        assert!(collect_rendered_text(&drawer_shapes).contains("Audio & Crossfade"));
+        assert!(!drawer_out.needs_repaint, "drawer must settle cleanly");
+        assert!(collect_rendered_text(&drawer_shapes).contains("Audio & Equalizer"));
+    }
+
+    #[test]
+    fn full_settings_four_tabs_switch_emit_actions_and_settle_idle() {
+        let ctx = egui::Context::default();
+        fonts::configure_vietnamese_fonts(&ctx);
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let appearance = AppearanceConfig {
+            ui_family: UiFamily::M3eExpressive,
+            ..Default::default()
+        };
+        let drawer_state = M3eSettingsDrawerState::default();
+        let storage = cache::Storage::default();
+        let cache_status = None;
+        let downloads = DownloadsUiState::default();
+        let account = AccountUiState::default();
+        let temp_dir = std::env::temp_dir().join("bong-m3e-settings-4tab-test");
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 2600.0));
+        let time = 0.0_f64;
+
+        let make_input = || M3eSettingsInput {
+            palette: &palette,
+            seed: DEFAULT_M3E_SEED,
+            lang: AppLanguage::En,
+            is_dark: true,
+            edit_mode: false,
+            wallpaper_loading: false,
+            wallpaper_error: None,
+            top_inset: crate::ui::m3e::shell::TOP_BAR_H,
+            bottom_inset: 0.0,
+            crossfade_ms: 2500,
+            crossfade_style: CrossfadeStyle::Smooth,
+            instant_pause: false,
+        };
+
+        let find_text = |shapes: &[egui::epaint::ClippedShape], needle: &str| -> Option<Rect> {
+            fn walk(shape: &Shape, needle: &str, out: &mut Option<Rect>) {
+                if out.is_some() {
+                    return;
+                }
+                match shape {
+                    Shape::Text(ts) if ts.galley.job.text == needle => {
+                        *out = Some(Rect::from_min_size(ts.pos, ts.galley.size()));
+                    }
+                    Shape::Vec(children) => {
+                        for c in children {
+                            walk(c, needle, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut hit = None;
+            for cs in shapes {
+                walk(&cs.shape, needle, &mut hit);
+            }
+            hit
+        };
+
+        // Cycle through all 4 tabs via segmented tab bar and verify settled idle state.
+        struct Harness {
+            appearance: AppearanceConfig,
+            drawer_state: M3eSettingsDrawerState,
+            storage: cache::Storage,
+            cache_status: Option<String>,
+            downloads: DownloadsUiState,
+            account: AccountUiState,
+            temp_dir: PathBuf,
+            time: f64,
+        }
+        impl Harness {
+            fn step_frame(
+                &mut self,
+                ctx: &egui::Context,
+                screen: Rect,
+                palette: &M3ePalette,
+                events: Vec<egui::Event>,
+            ) -> (Vec<egui::epaint::ClippedShape>, M3eSettingsOutput, ViewsActions) {
+                self.time += 0.016;
+                let mut out = M3eSettingsOutput::default();
+                let mut actions = ViewsActions::default();
+                let frame = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(self.time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            out = render_m3e_full_settings_view(
+                                ui,
+                                &mut self.appearance,
+                                &mut self.drawer_state,
+                                M3eSettingsInput {
+                                    palette,
+                                    seed: DEFAULT_M3E_SEED,
+                                    lang: AppLanguage::En,
+                                    is_dark: true,
+                                    edit_mode: false,
+                                    wallpaper_loading: false,
+                                    wallpaper_error: None,
+                                    top_inset: crate::ui::m3e::shell::TOP_BAR_H,
+                                    bottom_inset: 0.0,
+                                    crossfade_ms: 2500,
+                                    crossfade_style: CrossfadeStyle::Smooth,
+                                    instant_pause: false,
+                                },
+                                Some(M3eFullSettingsExtras {
+                                    volume: 0.8,
+                                    auto_radio_enabled: true,
+                                    generation_id: 7,
+                                    active_voices: 1,
+                                    ram: ProcessMemoryMb {
+                                        private_working_set_mb: 42.5,
+                                        working_set_mb: 68.0,
+                                        private_commit_mb: 55.2,
+                                    },
+                                    gpu_adapter_name: "TestD3D11Adapter",
+                                    storage: Some((
+                                        &mut self.storage,
+                                        &self.temp_dir,
+                                        &mut self.cache_status,
+                                    )),
+                                    downloads: Some(&mut self.downloads),
+                                    account: Some(&mut self.account),
+                                    actions: &mut actions,
+                                }),
+                            );
+                        });
+                    },
+                );
+                (frame.shapes, out, actions)
+            }
+
+            fn settle(
+                &mut self,
+                ctx: &egui::Context,
+                screen: Rect,
+                palette: &M3ePalette,
+                expected_needle: &str,
+            ) -> Vec<egui::epaint::ClippedShape> {
+                let mut shapes = Vec::new();
+                let mut out = M3eSettingsOutput::default();
+                for _ in 0..80 {
+                    let (s, o, _) = self.step_frame(ctx, screen, palette, Vec::new());
+                    shapes = s;
+                    out = o;
+                }
+                assert!(!out.needs_repaint, "tab {expected_needle} must settle idle");
+                let text = collect_rendered_text(&shapes);
+                assert!(
+                    text.contains(expected_needle),
+                    "expected {expected_needle:?} in tab {:?}",
+                    self.drawer_state.active_tab
+                );
+                shapes
+            }
+
+            fn click_at(
+                &mut self,
+                ctx: &egui::Context,
+                screen: Rect,
+                palette: &M3ePalette,
+                pos: egui::Pos2,
+            ) -> (M3eSettingsOutput, ViewsActions) {
+                let mut agg_out = M3eSettingsOutput::default();
+                let mut agg_actions = ViewsActions::default();
+                for pressed in [true, false] {
+                    let (_, out, actions) = self.step_frame(
+                        ctx,
+                        screen,
+                        palette,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                    agg_out.config_changed |= out.config_changed;
+                    agg_out.save_dsp_config |= out.save_dsp_config;
+                    agg_actions.save_dsp_config |= actions.save_dsp_config;
+                    agg_actions.clear_cache |= actions.clear_cache;
+                }
+                (agg_out, agg_actions)
+            }
+        }
+
+        let mut h = Harness {
+            appearance,
+            drawer_state,
+            storage,
+            cache_status,
+            downloads,
+            account,
+            temp_dir,
+            time,
+        };
+
+        // 1. Studio tab
+        let studio_shapes = h.settle(&ctx, screen, &palette, "Block Decor Shapes");
+        // Switch -> Audio
+        let _ = h.click_at(
+            &ctx,
+            screen,
+            &palette,
+            find_text(&studio_shapes, "Audio").expect("Audio tab").center(),
+        );
+        assert_eq!(h.drawer_state.active_tab, M3eSettingsTab::Audio);
+        let audio_shapes = h.settle(&ctx, screen, &palette, "Playback & Crossfade");
+
+        // Switch -> Equalizer
+        let _ = h.click_at(
+            &ctx,
+            screen,
+            &palette,
+            find_text(&audio_shapes, "Equalizer").expect("EQ tab").center(),
+        );
+        assert_eq!(h.drawer_state.active_tab, M3eSettingsTab::Equalizer);
+        let eq_shapes = h.settle(&ctx, screen, &palette, "10-Band Equalizer");
+        let preset_name = eq::PRESETS[1].0;
+        let (eq_out, eq_actions) = h.click_at(
+            &ctx,
+            screen,
+            &palette,
+            find_text(&eq_shapes, preset_name)
+                .expect("EQ preset chip")
+                .center(),
+        );
+        assert!(eq_out.save_dsp_config && eq_actions.save_dsp_config);
+        assert_eq!(h.appearance.audio_dsp.eq_gains, eq::PRESETS[1].1);
+
+        // Reset EQ back to flat
+        let eq_shapes2 = h.settle(&ctx, screen, &palette, "Reset");
+        let (rst_out, rst_actions) = h.click_at(
+            &ctx,
+            screen,
+            &palette,
+            find_text(&eq_shapes2, "Reset")
+                .expect("EQ reset button")
+                .center(),
+        );
+        assert!(rst_out.save_dsp_config && rst_actions.save_dsp_config);
+        assert_eq!(h.appearance.audio_dsp.eq_gains, [0.0; 10]);
+
+        // Switch -> System
+        let _ = h.click_at(
+            &ctx,
+            screen,
+            &palette,
+            find_text(&eq_shapes2, "System").expect("System tab").center(),
+        );
+        assert_eq!(h.drawer_state.active_tab, M3eSettingsTab::System);
+        let sys_shapes = h.settle(&ctx, screen, &palette, "TestD3D11Adapter");
+        assert!(collect_rendered_text(&sys_shapes).contains("42.5 MB"));
+
+        let (lang_out, _) = h.click_at(
+            &ctx,
+            screen,
+            &palette,
+            find_text(&sys_shapes, "English")
+                .expect("English language option")
+                .center(),
+        );
+        assert!(lang_out.config_changed);
+        assert_eq!(h.appearance.language, AppLanguage::En);
+
+        let (_, cache_actions) = h.click_at(
+            &ctx,
+            screen,
+            &palette,
+            find_text(&sys_shapes, "Clear cache")
+                .expect("Clear cache button")
+                .center(),
+        );
+        assert!(cache_actions.clear_cache);
+        let _ = make_input;
     }
 }

@@ -55,8 +55,8 @@ use crate::ui::m3e::focus::{
 use crate::ui::m3e::layers::{self, M3eLayer};
 use crate::ui::m3e::motion::{FAST_SPATIAL, PANEL_SLIDE, Spring1D, SpringSpec};
 use crate::ui::m3e::settings::{
-    M3eSettingsDrawerState, M3eSettingsInput, M3eSettingsOutput, pick_wallpaper_file_native,
-    render_m3e_full_settings_view, render_m3e_settings_drawer,
+    M3eFullSettingsExtras, M3eSettingsDrawerState, M3eSettingsInput, M3eSettingsOutput,
+    pick_wallpaper_file_native, render_m3e_full_settings_view, render_m3e_settings_drawer,
 };
 use crate::ui::m3e::shapes::{
     self, HoverMorphTileState, M3eShapeKind, paint_hover_morph_tile,
@@ -1782,8 +1782,20 @@ impl M3eShellState {
         if let Some(style) = settings_out.set_crossfade_style {
             out.view_actions.set_crossfade_style = Some(style);
         }
+        if let Some(vol) = settings_out.set_volume {
+            out.view_actions.set_volume = Some(vol);
+        }
+        if let Some(auto_radio) = settings_out.set_auto_radio_enabled {
+            out.view_actions.set_auto_radio_enabled = Some(auto_radio);
+        }
         if let Some(instant) = settings_out.set_instant_pause {
             out.view_actions.set_instant_pause = Some(instant);
+        }
+        if settings_out.save_dsp_config {
+            out.view_actions.save_dsp_config = true;
+        }
+        if classic.theme.lang != classic.appearance.language {
+            classic.theme.lang = classic.appearance.language;
         }
 
         let switched_to_classic =
@@ -3607,6 +3619,22 @@ impl M3eShellState {
                         crossfade_style: input.state.crossfade_style,
                         instant_pause: input.state.instant_pause,
                     },
+                    Some(M3eFullSettingsExtras {
+                        volume: input.state.volume,
+                        auto_radio_enabled: input.state.auto_radio_enabled,
+                        generation_id: input.state.generation_id,
+                        active_voices: input.state.active_voices,
+                        ram: input.ram,
+                        gpu_adapter_name: input.gpu_adapter_name,
+                        storage: Some((
+                            input.cache_storage,
+                            input.data_dir,
+                            &mut classic.cache_status,
+                        )),
+                        downloads: Some(input.downloads),
+                        account: Some(input.account),
+                        actions: &mut actions,
+                    }),
                 );
                 hover_repaint |= full_out.needs_repaint;
                 *full_settings_out = Some(full_out);
