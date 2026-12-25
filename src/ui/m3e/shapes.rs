@@ -10,8 +10,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use std::sync::OnceLock;
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bong::config::{M3eBackdropDashMode, M3eBackdropPreset, M3eMotionPreset};
 use egui::epaint::{Vertex, WHITE_UV};
@@ -28,16 +26,18 @@ pub const DASH_OUTER_HALO_SCALE: f32 = 1.075;
 pub const DASH_EXACT_CONTOUR_SCALE: f32 = 1.0;
 
 #[cfg(test)]
-static EAR_CLIP_CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static EAR_CLIP_CALL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 pub(crate) fn ear_clip_call_count() -> usize {
-    EAR_CLIP_CALL_COUNT.load(Ordering::Relaxed)
+    EAR_CLIP_CALL_COUNT.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
 pub(crate) fn reset_ear_clip_call_count() {
-    EAR_CLIP_CALL_COUNT.store(0, Ordering::Relaxed);
+    EAR_CLIP_CALL_COUNT.with(|c| c.set(0));
 }
 
 const DENSE_SAMPLES: usize = 2048;
@@ -2502,7 +2502,7 @@ fn point_in_cw_triangle(p: Pos2, a: Pos2, b: Pos2, c: Pos2, eps: f32) -> bool {
 /// Handles concave silhouettes (`Heart`, `Arrow`, `Ghostish`, `Bun`, `Fan`) with zero folding.
 pub(crate) fn ear_clip_triangulate(pts: &[Pos2]) -> Vec<[u32; 3]> {
     #[cfg(test)]
-    EAR_CLIP_CALL_COUNT.fetch_add(1, Ordering::Relaxed);
+    EAR_CLIP_CALL_COUNT.with(|c| c.set(c.get() + 1));
 
     let n = pts.len();
     if n < 3 {
@@ -3122,91 +3122,67 @@ impl TimeOfDay {
     }
 }
 
-fn paint_capsule_ray(painter: &Painter, a: Pos2, b: Pos2, radius: f32, fill: Color32) {
-    let dir = (b - a).normalized();
-    if dir == Vec2::ZERO {
-        painter.circle_filled(a, radius, fill);
-        return;
-    }
-    let base_a = dir.y.atan2(dir.x);
-    let mut pts = Vec::with_capacity(14);
-    for step in 0..=6 {
-        let ang = base_a - FRAC_PI_2 + PI * (step as f32 / 6.0);
-        let (s, c) = ang.sin_cos();
-        pts.push(b + vec2(c, s) * radius);
-    }
-    for step in 0..=6 {
-        let ang = base_a + FRAC_PI_2 + PI * (step as f32 / 6.0);
-        let (s, c) = ang.sin_cos();
-        pts.push(a + vec2(c, s) * radius);
-    }
-    painter.add(Shape::convex_polygon(pts, fill, Stroke::NONE));
-}
-
-/// Paints the four clean filled M3E time-of-day weather emblems on a subtle tonal backing.
+/// Paints the four clean floating 2-tone M3E time-of-day weather emblems (zero halo, zero blur).
 pub fn paint_time_of_day_emblem(
     painter: &Painter,
     center: Pos2,
     radius: f32,
     hour: u8,
-    badge_fill: Color32,
+    _badge_fill: Color32,
     icon_color: Color32,
 ) {
     let r = radius.max(8.0);
-    painter.circle_filled(center, r, unorm_tint(badge_fill, 0.16));
 
     match TimeOfDay::from_hour(hour) {
         TimeOfDay::Morning => {
-            let horizon_y = center.y + r * 0.22;
-            let sun_c = pos2(center.x, horizon_y - r * 0.04);
+            let horizon_y = center.y + r * 0.28;
+            let sun_c = pos2(center.x, horizon_y - r * 0.06);
+            let glow_dome: Vec<Pos2> = (0..=24)
+                .map(|step| {
+                    let (s, c) = (PI + PI * step as f32 / 24.0).sin_cos();
+                    sun_c + vec2(c * r * 0.62, s * r * 0.62)
+                })
+                .collect();
+            painter.add(Shape::convex_polygon(
+                glow_dome,
+                unorm_tint(icon_color, 0.28),
+                Stroke::NONE,
+            ));
             let dome: Vec<Pos2> = (0..=24)
                 .map(|step| {
                     let (s, c) = (PI + PI * step as f32 / 24.0).sin_cos();
-                    sun_c + vec2(c * r * 0.34, s * r * 0.34)
+                    sun_c + vec2(c * r * 0.42, s * r * 0.42)
                 })
                 .collect();
             painter.add(Shape::convex_polygon(dome, icon_color, Stroke::NONE));
             let bar = Rect::from_center_size(
                 pos2(center.x, horizon_y + r * 0.10),
-                vec2(r * 1.12, r * 0.14),
+                vec2(r * 1.44, r * 0.17),
             );
             painter.rect_filled(bar, bar.height() * 0.5, icon_color);
-            for ang in [-FRAC_PI_2 - 0.62, -FRAC_PI_2, -FRAC_PI_2 + 0.62] {
-                let (s, c) = ang.sin_cos();
-                let dir = vec2(c, s);
-                paint_capsule_ray(
-                    painter,
-                    sun_c + dir * (r * 0.46),
-                    sun_c + dir * (r * 0.65),
-                    r * 0.068,
-                    icon_color,
-                );
-            }
         }
         TimeOfDay::Midday => {
-            painter.circle_filled(center, r * 0.42, icon_color);
-            for idx in 0..8 {
-                let (s, c) = (idx as f32 * TAU / 8.0).sin_cos();
-                let dir = vec2(c, s);
-                paint_capsule_ray(
-                    painter,
-                    center + dir * (r * 0.58),
-                    center + dir * (r * 0.74),
-                    r * 0.072,
-                    icon_color,
-                );
-            }
+            paint_filled_shape(
+                painter,
+                Rect::from_center_size(center, Vec2::splat(r * 1.64)),
+                M3eShapeKind::Sunny,
+                unorm_tint(icon_color, 0.34),
+            );
+            painter.circle_filled(center, r * 0.46, icon_color);
         }
         TimeOfDay::Evening => {
-            let sun_col = unorm_tint(icon_color, 0.72);
-            painter.circle_filled(center + vec2(-r * 0.14, -r * 0.14), r * 0.34, sun_col);
+            painter.circle_filled(
+                center + vec2(-r * 0.18, -r * 0.16),
+                r * 0.40,
+                unorm_tint(icon_color, 0.45),
+            );
             let base_pill = Rect::from_center_size(
-                center + vec2(r * 0.06, r * 0.22),
-                vec2(r * 1.06, r * 0.34),
+                center + vec2(r * 0.08, r * 0.24),
+                vec2(r * 1.24, r * 0.38),
             );
             painter.rect_filled(base_pill, base_pill.height() * 0.5, icon_color);
-            painter.circle_filled(center + vec2(-r * 0.10, r * 0.07), r * 0.24, icon_color);
-            painter.circle_filled(center + vec2(r * 0.22, r * 0.10), r * 0.20, icon_color);
+            painter.circle_filled(center + vec2(-r * 0.12, r * 0.06), r * 0.28, icon_color);
+            painter.circle_filled(center + vec2(r * 0.26, r * 0.10), r * 0.22, icon_color);
         }
         TimeOfDay::Night => paint_night_emblem(painter, center, r, icon_color),
     }
@@ -3214,8 +3190,8 @@ pub fn paint_time_of_day_emblem(
 
 fn paint_night_emblem(painter: &Painter, center: Pos2, r: f32, icon_color: Color32) {
     // True concave crescent polygon (zero background cutout circle / halo artifacts).
-    let moon_c = pos2(center.x - r * 0.08, center.y + r * 0.04);
-    let outer_r = r * 0.48;
+    let moon_c = pos2(center.x - r * 0.10, center.y + r * 0.04);
+    let outer_r = r * 0.54;
     let inner_r = outer_r * 0.80;
     let d = outer_r * 0.50;
     let ix = (outer_r * outer_r + d * d - inner_r * inner_r) / (2.0 * d);
@@ -3281,9 +3257,10 @@ fn paint_night_emblem(painter: &Painter, center: Pos2, r: f32, icon_color: Color
     }
 
     // Smooth cubic-Bézier 4-point star sparkle with AA feather ring.
-    let star_c = pos2(center.x + r * 0.34, center.y - r * 0.28);
-    let sr = (r * 0.22).max(2.8);
+    let star_c = pos2(center.x + r * 0.38, center.y - r * 0.30);
+    let sr = (r * 0.25).max(3.0);
     let si = sr * 0.24;
+    let star_color = unorm_tint(icon_color, 0.72);
     let tips = [
         pos2(star_c.x, star_c.y - sr),
         pos2(star_c.x + sr, star_c.y),
@@ -3316,7 +3293,7 @@ fn paint_night_emblem(painter: &Painter, center: Pos2, r: f32, icon_color: Color
         star_mesh.vertices.push(Vertex {
             pos: pt,
             uv: WHITE_UV,
-            color: icon_color,
+            color: star_color,
         });
     }
     for &pt in &ring {
@@ -3331,7 +3308,7 @@ fn paint_night_emblem(painter: &Painter, center: Pos2, r: f32, icon_color: Color
     star_mesh.vertices.push(Vertex {
         pos: star_c,
         uv: WHITE_UV,
-        color: icon_color,
+        color: star_color,
     });
     let rn_u = rn as u32;
     for i in 0..rn_u {
@@ -4680,7 +4657,7 @@ mod tests {
         }
         let ctx = egui::Context::default();
         let mut emblems = Vec::new();
-        for (hour, min_shapes) in [(5, 6), (11, 10), (17, 5), (21, 3)] {
+        for (hour, min_shapes) in [(5, 3), (11, 2), (17, 4), (21, 2)] {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     paint_time_of_day_emblem(ui.painter(), pos2(50.0, 50.0), 17.0, hour, Color32::BLUE, Color32::WHITE);
@@ -4693,6 +4670,14 @@ mod tests {
                 emblem.len()
             );
             assert!(emblem.iter().all(|shape| !matches!(shape, Shape::LineSegment { .. })));
+            let halo_color = unorm_tint(Color32::BLUE, 0.16);
+            assert!(
+                emblem.iter().all(|shape| !matches!(
+                    shape,
+                    Shape::Circle(c) if (c.radius - 17.0).abs() < 0.1 && c.fill == halo_color
+                )),
+                "hour={hour}: must not draw outer circular halo"
+            );
             assert!(!emblems.contains(&emblem));
             emblems.push(emblem);
         }

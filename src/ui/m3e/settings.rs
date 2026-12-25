@@ -16,6 +16,7 @@ use bong::config::{
     M3eBlockDecorLevel, M3eColorPreset, M3eColorScheme, M3eContrast, M3eFontPairing,
     M3eMotionPreset, M3ePlayerBarStyle, M3eSeedSource, UiFamily, format_hex_rgb, parse_hex_rgb,
 };
+use bong::models::{CrossfadeStyle, MAX_CROSSFADE_MS};
 use egui::epaint::{Vertex, WHITE_UV};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Mesh, Rect,
@@ -93,6 +94,8 @@ pub struct M3eSettingsDrawerState {
     backdrop_preset_group: DynamicButtonGroupState,
     bento_color_strategy_group: DynamicButtonGroupState,
     block_decor_group: DynamicButtonGroupState,
+    crossfade_style_group: DynamicButtonGroupState,
+    instant_pause_switch: ExpressiveSwitchState,
     scheme_swatch_springs: [Spring1D; 9],
     scheme_swatch_seeded: bool,
 }
@@ -128,6 +131,8 @@ impl Default for M3eSettingsDrawerState {
             backdrop_preset_group: DynamicButtonGroupState::default(),
             bento_color_strategy_group: DynamicButtonGroupState::default(),
             block_decor_group: DynamicButtonGroupState::default(),
+            crossfade_style_group: DynamicButtonGroupState::default(),
+            instant_pause_switch: ExpressiveSwitchState::default(),
             scheme_swatch_springs: std::array::from_fn(|_| {
                 Spring1D::new(0.0, SpringSpec::from_preset(M3eMotionPreset::Expressive))
             }),
@@ -340,6 +345,9 @@ pub struct M3eSettingsInput<'a> {
     pub wallpaper_error: Option<&'a str>,
     pub top_inset: f32,
     pub bottom_inset: f32,
+    pub crossfade_ms: u32,
+    pub crossfade_style: CrossfadeStyle,
+    pub instant_pause: bool,
 }
 
 /// Actions emitted by the settings drawer during a frame.
@@ -352,6 +360,9 @@ pub struct M3eSettingsOutput {
     pub clear_wallpaper: bool,
     pub toggle_edit_mode: bool,
     pub switch_to_classic: bool,
+    pub set_crossfade_ms: Option<u32>,
+    pub set_crossfade_style: Option<CrossfadeStyle>,
+    pub set_instant_pause: Option<bool>,
     pub needs_repaint: bool,
     pub drawer_rect: Option<Rect>,
     pub scrim_rect: Option<Rect>,
@@ -544,6 +555,13 @@ pub fn render_m3e_settings_drawer(
                                     &input,
                                     &mut out,
                                 );
+                                render_group_audio_and_crossfade(
+                                    ui,
+                                    appearance,
+                                    drawer_state,
+                                    &input,
+                                    &mut out,
+                                );
                             });
                     });
                 });
@@ -688,6 +706,13 @@ pub fn render_m3e_full_settings_view(
                                     &input,
                                     &mut out,
                                 );
+                                render_group_audio_and_crossfade(
+                                    ui,
+                                    appearance,
+                                    drawer_state,
+                                    &input,
+                                    &mut out,
+                                );
                                 render_group_bento_color_strategy(
                                     ui,
                                     appearance,
@@ -725,6 +750,7 @@ pub fn render_m3e_full_settings_view(
                     render_group_expressive_palette(ui, appearance, drawer_state, &input, &mut out);
                     render_group_color_scheme(ui, appearance, drawer_state, &input, &mut out);
                     render_group_player_and_typography(ui, appearance, drawer_state, &input, &mut out);
+                    render_group_audio_and_crossfade(ui, appearance, drawer_state, &input, &mut out);
                     render_group_bento_color_strategy(ui, appearance, drawer_state, &input, &mut out);
                     render_group_backdrop_composition(ui, appearance, drawer_state, &input, &mut out);
                     render_group_block_decor(ui, appearance, drawer_state, &input, &mut out);
@@ -2211,6 +2237,89 @@ fn render_group_player_and_typography(
     render_group_font_pairing(ui, appearance, input, out);
 }
 
+fn render_group_audio_and_crossfade(
+    ui: &mut Ui,
+    appearance: &AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
+    input: &M3eSettingsInput<'_>,
+    out: &mut M3eSettingsOutput,
+) {
+    let p = input.palette;
+    let lang = input.lang;
+    let motion = appearance.m3e.motion_preset;
+    inspector_group(ui, p, |ui| {
+        group_title(
+            ui,
+            p,
+            tr(lang, "Âm thanh & Chuyển bài", "Audio & Crossfade"),
+        );
+
+        let style_opts = [
+            (CrossfadeStyle::Smooth, "Smooth"),
+            (CrossfadeStyle::AutoDj, "AutoDJ"),
+            (CrossfadeStyle::Linear, "Linear"),
+        ];
+        let (picked_style, seg_rep) = m3e_connected_button_group(
+            ui,
+            "m3e_settings_crossfade_style",
+            &style_opts,
+            input.crossfade_style,
+            34.0,
+            p,
+            motion,
+            &mut drawer_state.crossfade_style_group,
+        );
+        out.needs_repaint |= seg_rep;
+        if let Some(chosen) = picked_style {
+            if chosen != input.crossfade_style {
+                out.set_crossfade_style = Some(chosen);
+            }
+        }
+
+        let display_ms = input.crossfade_ms.min(MAX_CROSSFADE_MS);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tr(lang, "Thời lượng chuyển bài", "Crossfade Duration"))
+                    .font(font_medium(ui.ctx(), 12.5))
+                    .color(p.on_surface),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{:.1}s", display_ms as f32 / 1000.0))
+                        .font(font_mono_bold(ui.ctx(), 11.5))
+                        .color(p.primary),
+                );
+            });
+        });
+        if let Some(raw_ms) = render_tonal_slider(
+            ui,
+            p,
+            display_ms as f32,
+            0.0,
+            MAX_CROSSFADE_MS as f32,
+        ) {
+            let snapped = ((raw_ms / 500.0).round() as u32)
+                .saturating_mul(500)
+                .min(MAX_CROSSFADE_MS);
+            if snapped != display_ms {
+                out.set_crossfade_ms = Some(snapped);
+            }
+        }
+
+        if switch_row(
+            ui,
+            p,
+            tr(lang, "Tạm dừng tức thì", "Instant Pause"),
+            input.instant_pause,
+            motion,
+            &mut drawer_state.instant_pause_switch,
+            &mut out.needs_repaint,
+        ) {
+            out.set_instant_pause = Some(!input.instant_pause);
+        }
+    });
+}
+
 fn render_group_ui_family(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
@@ -2576,6 +2685,9 @@ mod tests {
                     wallpaper_error: None,
                     top_inset: crate::ui::m3e::shell::TOP_BAR_H,
                     bottom_inset: 0.0,
+                    crossfade_ms: 2500,
+                    crossfade_style: CrossfadeStyle::Smooth,
+                    instant_pause: false,
                 },
             );
         });
@@ -2611,6 +2723,9 @@ mod tests {
                                 wallpaper_error: Some("Sample wallpaper error"),
                                 top_inset: crate::ui::m3e::shell::TOP_BAR_H,
                                 bottom_inset: 100.0,
+                                crossfade_ms: 2500,
+                                crossfade_style: CrossfadeStyle::Smooth,
+                                instant_pause: false,
                             },
                         );
                     },
@@ -2694,6 +2809,9 @@ mod tests {
                         wallpaper_error: None,
                         top_inset: crate::ui::m3e::shell::TOP_BAR_H,
                         bottom_inset: 100.0,
+                        crossfade_ms: 2500,
+                        crossfade_style: CrossfadeStyle::Smooth,
+                        instant_pause: false,
                     },
                 );
             });
@@ -2742,6 +2860,9 @@ mod tests {
                             wallpaper_error: None,
                             top_inset: crate::ui::m3e::shell::TOP_BAR_H,
                             bottom_inset: 84.0,
+                            crossfade_ms: 2500,
+                            crossfade_style: CrossfadeStyle::Smooth,
+                            instant_pause: false,
                         },
                     );
                 },
@@ -2801,6 +2922,9 @@ mod tests {
                             wallpaper_error: None,
                             top_inset: crate::ui::m3e::shell::TOP_BAR_H,
                             bottom_inset: 84.0,
+                            crossfade_ms: 2500,
+                            crossfade_style: CrossfadeStyle::Smooth,
+                            instant_pause: false,
                         },
                     );
                     clicked_out.open_full_settings |= out.open_full_settings;
@@ -2853,6 +2977,9 @@ mod tests {
                                 wallpaper_error: Some("Sample wallpaper error"),
                                 top_inset: crate::ui::m3e::shell::TOP_BAR_H,
                                 bottom_inset: 100.0,
+                                crossfade_ms: 2500,
+                                crossfade_style: CrossfadeStyle::Smooth,
+                                instant_pause: false,
                             },
                         );
                     });
@@ -2972,6 +3099,9 @@ mod tests {
                                 wallpaper_error: None,
                                 top_inset: crate::ui::m3e::shell::TOP_BAR_H,
                                 bottom_inset: 0.0,
+                                crossfade_ms: 2500,
+                                crossfade_style: CrossfadeStyle::Smooth,
+                                instant_pause: false,
                             },
                         );
                     });
@@ -3040,6 +3170,9 @@ mod tests {
                                 wallpaper_error: None,
                                 top_inset: crate::ui::m3e::shell::TOP_BAR_H,
                                 bottom_inset: 0.0,
+                                crossfade_ms: 2500,
+                                crossfade_style: CrossfadeStyle::Smooth,
+                                instant_pause: false,
                             },
                         );
                         sv_changed |= out.config_changed;
@@ -3085,6 +3218,9 @@ mod tests {
                                 wallpaper_error: None,
                                 top_inset: crate::ui::m3e::shell::TOP_BAR_H,
                                 bottom_inset: 0.0,
+                                crossfade_ms: 2500,
+                                crossfade_style: CrossfadeStyle::Smooth,
+                                instant_pause: false,
                             },
                         );
                         hue_changed |= out.config_changed;
@@ -3118,5 +3254,194 @@ mod tests {
             mono_prim.r().abs_diff(mono_prim.g()) <= 2 && mono_prim.g().abs_diff(mono_prim.b()) <= 2,
             "Monochrome preset swatch must remain achromatic: {mono_prim:?}"
         );
+    }
+
+    #[test]
+    fn audio_and_crossfade_group_emits_all_three_actions_and_settles_idle() {
+        let ctx = egui::Context::default();
+        fonts::configure_vietnamese_fonts(&ctx);
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let mut appearance = AppearanceConfig {
+            ui_family: UiFamily::M3eExpressive,
+            ..Default::default()
+        };
+        let mut drawer_state = M3eSettingsDrawerState::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 2600.0));
+        let make_input = || M3eSettingsInput {
+            palette: &palette,
+            seed: DEFAULT_M3E_SEED,
+            lang: AppLanguage::En,
+            is_dark: true,
+            edit_mode: false,
+            wallpaper_loading: false,
+            wallpaper_error: None,
+            top_inset: crate::ui::m3e::shell::TOP_BAR_H,
+            bottom_inset: 0.0,
+            crossfade_ms: 2500,
+            crossfade_style: CrossfadeStyle::Smooth,
+            instant_pause: false,
+        };
+
+        let mut last_shapes = Vec::new();
+        let mut settled_out = M3eSettingsOutput::default();
+        let mut time = 0.0_f64;
+        for _ in 0..80 {
+            time += 0.016;
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        settled_out = render_m3e_full_settings_view(
+                            ui,
+                            &mut appearance,
+                            &mut drawer_state,
+                            make_input(),
+                        );
+                    });
+                },
+            );
+            last_shapes = frame.shapes;
+        }
+        assert!(!settled_out.needs_repaint, "audio settings must settle with zero idle repaint");
+        assert!(settled_out.set_crossfade_ms.is_none());
+        assert!(settled_out.set_crossfade_style.is_none());
+        assert!(settled_out.set_instant_pause.is_none());
+
+        fn find_label_rect(shape: &Shape, needle: &str, out: &mut Option<Rect>) {
+            match shape {
+                Shape::Text(ts) if ts.galley.job.text == needle => {
+                    *out = Some(Rect::from_min_size(ts.pos, ts.galley.size()));
+                }
+                Shape::Vec(children) => {
+                    for c in children {
+                        find_label_rect(c, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let locate = |needle: &str| -> Rect {
+            let mut hit = None;
+            for cs in &last_shapes {
+                find_label_rect(&cs.shape, needle, &mut hit);
+            }
+            hit.unwrap_or_else(|| panic!("expected label {needle:?} in full settings view"))
+        };
+
+        let mut click = |pos: egui::Pos2| -> M3eSettingsOutput {
+            let mut agg = M3eSettingsOutput::default();
+            for pressed in [true, false] {
+                time += 0.016;
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(time),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let out = render_m3e_full_settings_view(
+                                ui,
+                                &mut appearance,
+                                &mut drawer_state,
+                                make_input(),
+                            );
+                            agg.set_crossfade_style =
+                                agg.set_crossfade_style.or(out.set_crossfade_style);
+                            agg.set_crossfade_ms = agg.set_crossfade_ms.or(out.set_crossfade_ms);
+                            agg.set_instant_pause = agg.set_instant_pause.or(out.set_instant_pause);
+                        });
+                    },
+                );
+            }
+            agg
+        };
+
+        let autodj_rect = locate("AutoDJ");
+        let style_out = click(autodj_rect.center());
+        assert_eq!(style_out.set_crossfade_style, Some(CrossfadeStyle::AutoDj));
+
+        let dur_label = locate("Crossfade Duration");
+        let readout_label = locate("2.5s");
+        let slider_click = pos2(
+            (dur_label.left() + readout_label.right()) * 0.5,
+            dur_label.bottom() + 22.0,
+        );
+        let ms_out = click(slider_click);
+        let picked_ms = ms_out.set_crossfade_ms.expect("clicking slider must emit set_crossfade_ms");
+        assert_eq!(picked_ms % 500, 0);
+        assert!(picked_ms <= MAX_CROSSFADE_MS && picked_ms != 2500);
+
+        let pause_label = locate("Instant Pause");
+        fn find_switch_rect(shape: &Shape, target_y: f32, out: &mut Option<Rect>) {
+            match shape {
+                Shape::Rect(r)
+                    if (r.rect.width() - 52.0).abs() < 0.5
+                        && (r.rect.height() - 32.0).abs() < 0.5
+                        && (r.rect.center().y - target_y).abs() < 16.0 =>
+                {
+                    *out = Some(r.rect);
+                }
+                Shape::Vec(children) => {
+                    for c in children {
+                        find_switch_rect(c, target_y, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut switch_rect = None;
+        for cs in &last_shapes {
+            find_switch_rect(&cs.shape, pause_label.center().y, &mut switch_rect);
+        }
+        let switch_click = switch_rect
+            .expect("expected 52x32 Instant Pause switch next to label")
+            .center();
+        let pause_out = click(switch_click);
+        assert_eq!(pause_out.set_instant_pause, Some(true));
+
+        // Also confirm the Quick Studio drawer renders the group and settles cleanly.
+        let mut drawer_out = M3eSettingsOutput::default();
+        let mut drawer_shapes = Vec::new();
+        for _ in 0..80 {
+            time += 0.016;
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    drawer_out = render_m3e_settings_drawer(
+                        ctx,
+                        true,
+                        &mut appearance,
+                        &mut drawer_state,
+                        make_input(),
+                    );
+                },
+            );
+            drawer_shapes = frame.shapes;
+        }
+        assert!(!drawer_out.needs_repaint, "drawer with audio group must settle cleanly");
+        assert!(collect_rendered_text(&drawer_shapes).contains("Audio & Crossfade"));
     }
 }

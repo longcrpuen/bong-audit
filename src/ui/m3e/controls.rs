@@ -429,7 +429,7 @@ impl SeekbarSpringState {
         Self {
             handle_width_spring: Spring1D::new(SEEKBAR_HANDLE_REST_W, FAST_SPATIAL),
             bubble_spring: Spring1D::new(0.0, FAST_EFFECTS),
-            wave_amp_spring: Spring1D::new(0.0, DEFAULT_EFFECTS),
+            wave_amp_spring: Spring1D::new(0.0, SpringSpec::new(220.0, 0.92)),
             wave_phase: 0.0,
             drag_progress: None,
             bubble_below: false,
@@ -460,9 +460,10 @@ impl SeekbarSpringState {
         let bubble = self.bubble_spring.step(dt_secs);
         let wave_amp = self.wave_amp_spring.step(dt_secs);
 
-        if wave_active && self.wave_amp_spring.value > 0.01 && dt_secs.is_finite() && dt_secs > 0.0
-        {
-            self.wave_phase = (self.wave_phase + dt_secs.clamp(0.0, 0.05) * 4.2).rem_euclid(TAU);
+        if self.wave_amp_spring.value > 0.005 && dt_secs.is_finite() && dt_secs > 0.0 {
+            self.wave_phase = (self.wave_phase
+                + dt_secs.clamp(0.0, 0.05) * 4.2 * self.wave_amp_spring.value.clamp(0.0, 1.0))
+                .rem_euclid(TAU);
         }
 
         handle || bubble || wave_amp
@@ -1881,14 +1882,18 @@ pub fn render_artist_link(
 }
 
 /// `20px / 28px / 32px` visual corner-radius preview cards bound to `M3eConfig::card_radius_px`.
-/// Each option rounds its own outer corners to the exact radius (`20 / 28 / 32 px`) and renders
-/// a concentric mini-card corner graphic above the numeric label.
+/// Each chip keeps its stored config value (`20 / 28 / 32 px`) while mapping its rendered
+/// preview radius to distinct steps (`8 / 14 / 22 px`) on the `44 px` height.
 pub fn m3e_corner_radius_chips(
     ui: &mut Ui,
     current_px: f32,
     palette: &M3ePalette,
 ) -> Option<f32> {
-    const OPTIONS: [(f32, &str); 3] = [(20.0, "20px"), (28.0, "28px"), (32.0, "32px")];
+    const OPTIONS: [(f32, f32, &str); 3] = [
+        (20.0, 8.0, "20px"),
+        (28.0, 14.0, "28px"),
+        (32.0, 22.0, "32px"),
+    ];
     let n = OPTIONS.len();
     let h = 44.0_f32;
     let gap = 8.0_f32;
@@ -1904,7 +1909,7 @@ pub fn m3e_corner_radius_chips(
 
     let mut chosen = None;
     let mut dx = outer_rect.left();
-    for (i, &(val, label)) in OPTIONS.iter().enumerate() {
+    for (i, &(val, preview_r, label)) in OPTIONS.iter().enumerate() {
         let rect = Rect::from_min_size(pos2(dx, outer_rect.top()), vec2(seg_w, h));
         dx += seg_w + gap;
         let selected = (current_px - val).abs() < 1.5;
@@ -1915,7 +1920,7 @@ pub fn m3e_corner_radius_chips(
             chosen = Some(val);
         }
         if visible {
-            let rounding = corner_u8(val);
+            let rounding = corner_u8(preview_r);
             let (bg, fg) = if selected {
                 (palette.primary_container, palette.on_primary_container)
             } else {
@@ -2419,6 +2424,45 @@ mod tests {
     }
 
     #[test]
+    fn seekbar_wave_coasts_smoothly_on_pause_and_settles_to_zero_repaint() {
+        let mut state = SeekbarSpringState::new();
+        state.wave_amp_spring.snap(1.0);
+        let dt = 1.0 / 60.0;
+
+        let p0 = state.wave_phase;
+        let rep_early = state.step(false, false, false, dt);
+        assert!(rep_early);
+        let early_delta = state.wave_phase - p0;
+        let early_amp = state.wave_amp_spring.value;
+        assert!(early_delta > 0.0, "wave_phase must coast forward immediately on pause");
+        assert!(early_amp < 1.0 && early_amp > 0.85, "expected smooth coast-down, got {early_amp}");
+
+        for _ in 0..14 {
+            state.step(false, false, false, dt);
+        }
+        let p_mid = state.wave_phase;
+        state.step(false, false, false, dt);
+        let late_delta = (state.wave_phase - p_mid).rem_euclid(TAU);
+        assert!(
+            late_delta > 0.0 && late_delta < early_delta,
+            "coast velocity must decelerate smoothly: early={early_delta}, late={late_delta}"
+        );
+
+        let mut settled = false;
+        for _ in 0..120 {
+            if !state.step(false, false, false, dt) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "paused coasting seekbar must settle to needs_repaint == false");
+        assert_eq!(state.wave_amp_spring.value, 0.0);
+        let settled_phase = state.wave_phase;
+        assert!(!state.step(false, false, false, dt));
+        assert_eq!(state.wave_phase, settled_phase, "phase must freeze once settled");
+    }
+
+    #[test]
     fn button_group_width_sum_invariant_and_zero_idle_settle() {
         let mut state: ButtonGroupState<4> = ButtonGroupState::default();
         // First step with !synced must snap select_springs and report false.
@@ -2583,6 +2627,50 @@ mod tests {
         });
         assert!(picked_radius.is_none());
         assert!((tab.active_spring.value - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn corner_radius_chips_render_distinct_ascending_preview_radii() {
+        let ctx = egui::Context::default();
+        let palette = test_palette();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 120.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = m3e_corner_radius_chips(ui, 28.0, &palette);
+                });
+            },
+        );
+        let mut fills: Vec<(f32, u8)> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                Shape::Rect(r) if (r.rect.height() - 44.0).abs() < 0.5 && r.stroke == Stroke::NONE => {
+                    Some((r.rect.left(), r.corner_radius.nw))
+                }
+                _ => None,
+            })
+            .collect();
+        fills.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(fills.len(), 3, "expected 3 chip fill rects");
+        let [(_, r0), (_, r1), (_, r2)] = [fills[0], fills[1], fills[2]];
+        assert!(r0 < r1 && r1 < r2 && r2 <= 22, "radii must strictly ascend <= 22: {r0}, {r1}, {r2}");
+        assert_eq!((r0, r1, r2), (8, 14, 22));
+
+        let selected_stroke_r = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                Shape::Rect(r) if (r.rect.height() - 44.0).abs() < 0.5 && r.stroke.width > 0.0 => {
+                    Some(r.corner_radius.nw)
+                }
+                _ => None,
+            })
+            .expect("selected 28px chip must draw outline stroke");
+        assert_eq!(selected_stroke_r, r1);
     }
 
     #[test]
@@ -3396,20 +3484,20 @@ mod tests {
             ((chip_rects[1].rect.left() - chip_rects[0].rect.right()) - 8.0).abs() < 0.5,
             "corner radius pills must have 8px gap"
         );
-        assert_eq!(chip_rects[0].corner_radius, CornerRadius::same(20));
-        assert_eq!(chip_rects[1].corner_radius, CornerRadius::same(28));
-        assert_eq!(chip_rects[2].corner_radius, CornerRadius::same(32));
+        assert_eq!(chip_rects[0].corner_radius, CornerRadius::same(8));
+        assert_eq!(chip_rects[1].corner_radius, CornerRadius::same(14));
+        assert_eq!(chip_rects[2].corner_radius, CornerRadius::same(22));
         let selected_chip = chip_rects
             .iter()
             .find(|r| r.fill == palette.primary_container)
             .expect("selected 28px chip");
-        assert_eq!(selected_chip.corner_radius, CornerRadius::same(28));
+        assert_eq!(selected_chip.corner_radius, CornerRadius::same(14));
         assert!(
             out.shapes.iter().any(|cs| matches!(
                 &cs.shape,
                 Shape::Rect(r)
                     if r.rect == selected_chip.rect
-                        && r.corner_radius == CornerRadius::same(28)
+                        && r.corner_radius == CornerRadius::same(14)
                         && r.stroke == Stroke::new(2.0_f32, palette.primary)
             )),
             "selected 28px chip must draw 2px primary border"

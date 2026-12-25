@@ -4654,11 +4654,17 @@ fn stretched_galley_scales(src: Vec2, target: Vec2) -> (f32, f32) {
 }
 
 fn paint_stretched_galley(
+    ctx: &egui::Context,
     painter: &egui::Painter,
     galley: &egui::Galley,
     target_rect: Rect,
     color: Color32,
 ) -> Rect {
+    let [tex_w, tex_h] = ctx.fonts(|f| f.font_image_size());
+    if tex_w == 0 || tex_h == 0 {
+        return Rect::NOTHING;
+    }
+    let (tex_w, tex_h) = (tex_w as f32, tex_h as f32);
     let src = galley.mesh_bounds;
     if !src.is_positive()
         || src.width() <= 0.5
@@ -4687,7 +4693,7 @@ fn paint_stretched_galley(
                     dst_rect.left() + (v.pos.x - src.left()) * sx,
                     dst_rect.top() + (v.pos.y - src.top()) * sy,
                 ),
-                uv: v.uv,
+                uv: pos2(v.uv.x / tex_w, v.uv.y / tex_h),
                 color: if v.color == Color32::TRANSPARENT {
                     Color32::TRANSPARENT
                 } else {
@@ -4919,7 +4925,7 @@ fn render_clock_widget(
             mm_out,
         );
 
-        let _ = paint_stretched_galley(&painter, &hh, hh_rect, card_fg);
+        let _ = paint_stretched_galley(ui.ctx(), &painter, &hh, hh_rect, card_fg);
         let colon_col = unorm_tint(card_fg, 0.62);
         let dot_r = (zone_h * 0.085).clamp(2.2, 7.2);
         let dot_off_y = zone_h * 0.19;
@@ -4933,7 +4939,7 @@ fn render_clock_widget(
             M3eShapeKind::PuffyDiamond,
             colon_col,
         );
-        let _ = paint_stretched_galley(&painter, &mm, mm_rect, accent);
+        let _ = paint_stretched_galley(ui.ctx(), &painter, &mm, mm_rect, accent);
     } else {
         let gap = (digits.height() * 0.03).clamp(2.0, 6.0);
         let avail_h = (digits.height() - gap).max(2.0);
@@ -4976,10 +4982,74 @@ fn render_clock_widget(
             pos2(digits.center().x + shift, top + hh_out.y + gap + mm_out.y * 0.5),
             mm_out,
         );
-        let _ = paint_stretched_galley(&painter, &hours, hh_rect, card_fg);
-        let _ = paint_stretched_galley(&painter, &minutes, mm_rect, accent);
+        let _ = paint_stretched_galley(ui.ctx(), &painter, &hours, hh_rect, card_fg);
+        let _ = paint_stretched_galley(ui.ctx(), &painter, &minutes, mm_rect, accent);
     }
     repaint_after
+}
+
+enum NoteLineKind<'a> {
+    Plain(&'a str),
+    Checklist { checked: bool, body: &'a str },
+}
+
+fn parse_note_line(line: &str) -> NoteLineKind<'_> {
+    if let Some(body) = line
+        .strip_prefix("- [x] ")
+        .or_else(|| line.strip_prefix("- [X] "))
+    {
+        NoteLineKind::Checklist {
+            checked: true,
+            body,
+        }
+    } else if let Some(body) = line.strip_prefix("- [ ] ") {
+        NoteLineKind::Checklist {
+            checked: false,
+            body,
+        }
+    } else if let Some(body) = line.strip_prefix("- ") {
+        NoteLineKind::Checklist {
+            checked: false,
+            body,
+        }
+    } else {
+        NoteLineKind::Plain(line)
+    }
+}
+
+fn toggle_note_checklist_line(text: &mut String, target_line: usize) -> bool {
+    let mut changed = false;
+    let mut lines: Vec<String> = Vec::new();
+    for (idx, raw) in text.split('\n').enumerate() {
+        if idx == target_line {
+            let (content, cr) = match raw.strip_suffix('\r') {
+                Some(s) => (s, "\r"),
+                None => (raw, ""),
+            };
+            let updated = if let Some(body) = content
+                .strip_prefix("- [x] ")
+                .or_else(|| content.strip_prefix("- [X] "))
+            {
+                changed = true;
+                format!("- [ ] {body}{cr}")
+            } else if let Some(body) = content.strip_prefix("- [ ] ") {
+                changed = true;
+                format!("- [x] {body}{cr}")
+            } else if let Some(body) = content.strip_prefix("- ") {
+                changed = true;
+                format!("- [x] {body}{cr}")
+            } else {
+                raw.to_string()
+            };
+            lines.push(updated);
+        } else {
+            lines.push(raw.to_string());
+        }
+    }
+    if changed {
+        *text = lines.join("\n");
+    }
+    changed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5001,7 +5071,7 @@ fn render_note_widget(
     let edit_inset = if bento.edit_mode { 26.0 } else { 0.0 };
     let hint = m3e_text(input.lang, M3eTextKey::CustomNotePlaceholder);
     let chars = config.custom_note_text.chars().count();
-    let counter = match input.lang {
+    let counter_text = match input.lang {
         AppLanguage::Vi => format!("{chars} ký tự"),
         AppLanguage::En => format!("{chars} chars"),
     };
@@ -5021,6 +5091,22 @@ fn render_note_widget(
             unorm_tint(tone, wash),
         );
     }
+    let accent = [
+        palette.primary,
+        palette.on_primary_container,
+        palette.on_surface,
+        card_fg,
+    ]
+    .into_iter()
+    .find(|&c| contrast_ratio(c, card_fill) >= 3.0)
+    .unwrap_or(card_fg);
+    let check_ink = if contrast_ratio(Color32::WHITE, accent) >= contrast_ratio(Color32::BLACK, accent)
+    {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    };
+    let hint_col = unorm_tint(card_fg, 0.56);
 
     ui.scope_builder(
         UiBuilder::new()
@@ -5028,22 +5114,36 @@ fn render_note_widget(
             .max_rect(inner),
         |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
-            let counter =
+            let edit_id = ui.make_persistent_id("bento_custom_note_edit");
+            let req_edit_key = edit_id.with("req_edit");
+            let has_checklist = config.custom_note_text.split('\n').any(|l| {
+                matches!(
+                    parse_note_line(l.strip_suffix('\r').unwrap_or(l)),
+                    NoteLineKind::Checklist { .. }
+                )
+            });
+            let req_edit = ui.data(|d| d.get_temp::<bool>(req_edit_key).unwrap_or(false));
+            let has_focus = ui.memory(|m| m.has_focus(edit_id));
+            let editing = !bento.edit_mode && (has_focus || req_edit || !has_checklist);
+
+            let counter_galley =
                 ui.painter()
-                    .layout_no_wrap(counter, font_mono_bold(ui.ctx(), 10.0), card_fg);
+                    .layout_no_wrap(counter_text, font_mono_bold(ui.ctx(), 10.0), hint_col);
             let header_width = (inner.width() - edit_inset).max(0.0);
-            let show_counter = header_width >= counter.size().x + 80.0;
-            let title_width = header_width
-                - if show_counter {
-                    counter.size().x + 8.0
-                } else {
-                    0.0
-                };
+            let reserve_counter = header_width >= counter_galley.size().x + 80.0;
+            let show_edit_btn = !bento.edit_mode && !editing && has_checklist && header_width >= 100.0;
+            let title_reserve = if show_edit_btn {
+                48.0
+            } else if editing && has_focus && reserve_counter {
+                counter_galley.size().x + 8.0
+            } else {
+                0.0
+            };
             let title = ui.painter().layout_job(single_line_job(
                 m3e_text(input.lang, M3eTextKey::CustomNote),
                 font_semibold(ui.ctx(), 14.5),
                 card_fg,
-                title_width,
+                (header_width - title_reserve).max(0.0),
             ));
             let header = Rect::from_min_size(inner.min, vec2(header_width, 24.0));
             ui.painter().galley(
@@ -5051,44 +5151,72 @@ fn render_note_widget(
                 title,
                 card_fg,
             );
-            if show_counter {
-                ui.painter().galley(
-                    pos2(
-                        header.right() - counter.size().x,
-                        header.center().y - counter.size().y * 0.5,
-                    ),
-                    counter,
+            let mut want_edit = false;
+            if show_edit_btn {
+                let edit_lbl = match input.lang {
+                    AppLanguage::Vi => "Sửa",
+                    AppLanguage::En => "Edit",
+                };
+                let edit_g = ui.painter().layout_no_wrap(
+                    edit_lbl.to_string(),
+                    font_medium(ui.ctx(), 10.5),
                     card_fg,
                 );
+                let pill_w = (edit_g.size().x + 14.0).max(36.0);
+                let pill_rect = Rect::from_min_size(
+                    pos2(header.right() - pill_w, header.center().y - 10.0),
+                    vec2(pill_w, 20.0),
+                );
+                let pill_resp = ui
+                    .interact(pill_rect, edit_id.with("edit_btn"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                let fill_alpha = if pill_resp.hovered() { 0.16 } else { 0.08 };
+                ui.painter()
+                    .rect_filled(pill_rect, CornerRadius::same(10), unorm_tint(card_fg, fill_alpha));
+                ui.painter().galley(
+                    pill_rect.center() - edit_g.size() * 0.5,
+                    edit_g,
+                    card_fg,
+                );
+                if pill_resp.clicked() {
+                    want_edit = true;
+                }
             }
+
             let text_inner =
                 Rect::from_min_max(pos2(inner.left(), header.bottom() + 8.0), inner.max);
             if text_inner.width() < 24.0 || text_inner.height() < 16.0 {
                 return;
             }
-            let line_height = 24.0;
-            let rule = Stroke::new(1.0_f32, unorm_tint(card_fg, 0.06));
-            let mut y = text_inner.top() + line_height;
-            while y < text_inner.bottom() {
-                ui.painter().hline(text_inner.x_range(), y, rule);
-                y += line_height;
+            let bar_rect = Rect::from_min_max(
+                pos2(text_inner.left(), text_inner.top() + 2.0),
+                pos2(
+                    text_inner.left() + 3.0,
+                    (text_inner.bottom() - 2.0).max(text_inner.top() + 2.0),
+                ),
+            );
+            ui.painter()
+                .rect_filled(bar_rect, CornerRadius::same(2), unorm_tint(accent, 0.72));
+
+            let body_rect = Rect::from_min_max(
+                pos2(text_inner.left() + 12.0, text_inner.top()),
+                text_inner.max,
+            );
+            if body_rect.width() < 16.0 || body_rect.height() < 16.0 {
+                return;
             }
+
+            let mut show_counter_now = false;
+            let mut toggle_idx: Option<usize> = None;
 
             ui.scope_builder(
                 UiBuilder::new()
                     .id_salt("m3e_v8_note_body")
-                    .max_rect(text_inner)
+                    .max_rect(body_rect)
                     .layout(Layout::top_down(Align::Min)),
                 |ui| {
-                    ui.set_clip_rect(text_inner.intersect(ui.clip_rect()));
+                    ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
                     let note_font = font_regular(ui.ctx(), 13.0);
-                    let hint_col = unorm_tint(card_fg, 0.56);
-                    let make_job = |text: &str, width, col| {
-                        let mut job =
-                            LayoutJob::simple(text.into(), note_font.clone(), col, width);
-                        job.sections[0].format.line_height = Some(line_height);
-                        job
-                    };
                     if bento.edit_mode {
                         let is_empty = config.custom_note_text.trim().is_empty();
                         let (preview_txt, preview_col) = if is_empty {
@@ -5097,31 +5225,143 @@ fn render_note_widget(
                             (config.custom_note_text.as_str(), card_fg)
                         };
                         ui.add(
-                            egui::Label::new(make_job(preview_txt, text_inner.width(), preview_col))
-                                .selectable(false),
+                            egui::Label::new(
+                                RichText::new(preview_txt)
+                                    .font(note_font)
+                                    .color(preview_col),
+                            )
+                            .selectable(false)
+                            .wrap(),
                         );
+                    } else if !editing {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        for (idx, raw) in config.custom_note_text.split('\n').enumerate() {
+                            let line = raw.strip_suffix('\r').unwrap_or(raw);
+                            match parse_note_line(line) {
+                                NoteLineKind::Checklist { checked, body } => {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let (cb_rect, cb_resp) = ui.allocate_exact_size(
+                                            vec2(18.0, 18.0),
+                                            Sense::click(),
+                                        );
+                                        let cb_resp = cb_resp
+                                            .on_hover_cursor(CursorIcon::PointingHand);
+                                        let center = cb_rect.center();
+                                        let radius = 7.0;
+                                        if checked {
+                                            ui.painter().circle_filled(center, radius, accent);
+                                            let pts = vec![
+                                                center + vec2(-3.0, 0.2),
+                                                center + vec2(-0.8, 2.4),
+                                                center + vec2(3.3, -2.3),
+                                            ];
+                                            ui.painter().add(Shape::line(
+                                                pts,
+                                                Stroke::new(1.6_f32, check_ink),
+                                            ));
+                                        } else {
+                                            let hover_a =
+                                                if cb_resp.hovered() { 0.88 } else { 0.56 };
+                                            ui.painter().circle_stroke(
+                                                center,
+                                                radius,
+                                                Stroke::new(1.5_f32, unorm_tint(card_fg, hover_a)),
+                                            );
+                                        }
+                                        if cb_resp.clicked() {
+                                            toggle_idx = Some(idx);
+                                        }
+                                        let mut rt = RichText::new(body)
+                                            .font(note_font.clone())
+                                            .color(if checked { hint_col } else { card_fg });
+                                        if checked {
+                                            rt = rt.strikethrough();
+                                        }
+                                        let txt_resp = ui.add(
+                                            egui::Label::new(rt)
+                                                .selectable(false)
+                                                .wrap()
+                                                .sense(Sense::click()),
+                                        );
+                                        if txt_resp.on_hover_cursor(CursorIcon::Text).clicked() {
+                                            want_edit = true;
+                                        }
+                                    });
+                                }
+                                NoteLineKind::Plain(plain) => {
+                                    let display = if plain.is_empty() { " " } else { plain };
+                                    let resp = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(display)
+                                                .font(note_font.clone())
+                                                .color(card_fg),
+                                        )
+                                        .selectable(false)
+                                        .wrap()
+                                        .sense(Sense::click()),
+                                    );
+                                    if resp.on_hover_cursor(CursorIcon::Text).clicked() {
+                                        want_edit = true;
+                                    }
+                                }
+                            }
+                        }
+                        let rem_h = ui.available_height();
+                        if rem_h > 4.0 {
+                            let (rem_rect, _) =
+                                ui.allocate_exact_size(vec2(ui.available_width().max(8.0), rem_h), Sense::hover());
+                            let rem_resp = ui
+                                .interact(rem_rect, edit_id.with("empty_click"), Sense::click())
+                                .on_hover_cursor(CursorIcon::Text);
+                            if rem_resp.clicked() {
+                                want_edit = true;
+                            }
+                        }
                     } else {
-                        let mut layouter = |ui: &Ui, text: &str, width| {
-                            ui.fonts(|fonts| fonts.layout_job(make_job(text, width, card_fg)))
-                        };
                         let resp = ui.add_sized(
-                            text_inner.size(),
+                            body_rect.size(),
                             egui::TextEdit::multiline(&mut config.custom_note_text)
-                                .id_salt("bento_custom_note_edit")
+                                .id(edit_id)
                                 .frame(false)
                                 .margin(Margin::ZERO)
                                 .desired_rows(1)
-                                .layouter(&mut layouter)
-                                .font(note_font.clone())
+                                .font(note_font)
                                 .text_color(card_fg)
                                 .hint_text(RichText::new(hint).color(hint_col)),
                         );
+                        if req_edit {
+                            resp.request_focus();
+                            ui.data_mut(|d| d.remove::<bool>(req_edit_key));
+                        }
                         if resp.changed() {
                             out.config_changed = true;
                         }
+                        show_counter_now = resp.has_focus() && reserve_counter;
                     }
                 },
             );
+
+            if show_counter_now {
+                ui.painter().galley(
+                    pos2(
+                        header.right() - counter_galley.size().x,
+                        header.center().y - counter_galley.size().y * 0.5,
+                    ),
+                    counter_galley,
+                    hint_col,
+                );
+            }
+
+            if let Some(idx) = toggle_idx {
+                if toggle_note_checklist_line(&mut config.custom_note_text, idx) {
+                    out.config_changed = true;
+                }
+            } else if want_edit {
+                ui.data_mut(|d| d.insert_temp(req_edit_key, true));
+                ui.memory_mut(|m| m.request_focus(edit_id));
+                out.needs_repaint = true;
+            }
         },
     );
 }
@@ -7242,6 +7482,265 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn clock_stretched_galley_emits_normalized_uvs_for_landscape_and_portrait() {
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let cfg = M3eConfig::default();
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let audio = sample_audio(false, false);
+        let dsp = AudioDspConfig::default();
+        let liked_ids = HashSet::new();
+        let feed = HomeFeedState::default();
+        let downloads = DownloadsUiState::default();
+        let stats = ListeningStatsSnapshot::default();
+        let mut seek_wheel = SeekWheel::default();
+        let mut volume_wheel = VolumeWheel::default();
+
+        for size in [vec2(320.0, 140.0), vec2(180.0, 260.0)] {
+            let ctx = egui::Context::default();
+            configure_vietnamese_fonts(&ctx);
+            let card_rect = Rect::from_min_size(pos2(24.0, 24.0), size);
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let input = BentoRenderInput {
+                        audio: &audio,
+                        dsp: &dsp,
+                        liked_ids: &liked_ids,
+                        liked_tracks: &[],
+                        history: &[],
+                        home_feed: &feed,
+                        downloads: &downloads,
+                        listening_stats: &stats,
+                        window_visible_unminimized: true,
+                        artwork: &mut artwork,
+                        seek_wheel: &mut seek_wheel,
+                        volume_wheel: &mut volume_wheel,
+                        wheel_target_ms: None,
+                        queue_drawer_open: false,
+                        palette: &palette,
+                        lang: AppLanguage::En,
+                        is_dark: true,
+                        arrive_active: false,
+                    };
+                    let _ = render_clock_widget(
+                        ui,
+                        card_rect,
+                        &cfg,
+                        false,
+                        &input,
+                        CornerRadius::same(24),
+                        BentoSurfaceRole::TertiaryContainer,
+                    );
+                });
+            });
+            let digit_meshes: Vec<&Mesh> = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Mesh(m)
+                        if m.texture_id == egui::TextureId::default()
+                            && m.vertices.iter().any(|v| v.uv != egui::epaint::WHITE_UV) =>
+                    {
+                        Some(m.as_ref())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(digit_meshes.len(), 2, "expected 2 digit meshes for size={size:?}");
+            for m in digit_meshes {
+                assert!(!m.vertices.is_empty());
+                assert!(
+                    m.vertices.iter().all(|v| (0.0..=1.0).contains(&v.uv.x) && (0.0..=1.0).contains(&v.uv.y)),
+                    "digit mesh UVs must be normalized in [0, 1] for size={size:?}"
+                );
+                assert!(m.vertices.iter().any(|v| v.uv.x > 0.0 || v.uv.y > 0.0));
+                assert!(m.vertices.iter().any(|v| v.color != Color32::TRANSPARENT));
+            }
+        }
+    }
+
+    #[test]
+    fn note_widget_hides_counter_when_unfocused_has_no_ruled_lines_and_toggles_checklist() {
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let audio = sample_audio(false, false);
+        let dsp = AudioDspConfig::default();
+        let liked_ids = HashSet::new();
+        let feed = HomeFeedState::default();
+        let downloads = DownloadsUiState::default();
+        let stats = ListeningStatsSnapshot::default();
+        let mut seek_wheel = SeekWheel::default();
+        let mut volume_wheel = VolumeWheel::default();
+
+        let mut render_note = |ctx: &egui::Context,
+                               cfg: &mut M3eConfig,
+                               bento: &BentoState,
+                               events: Vec<egui::Event>|
+         -> (egui::FullOutput, BentoRenderOutput) {
+            let card_rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(280.0, 180.0));
+            let mut note_out = BentoRenderOutput::default();
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let input = BentoRenderInput {
+                            audio: &audio,
+                            dsp: &dsp,
+                            liked_ids: &liked_ids,
+                            liked_tracks: &[],
+                            history: &[],
+                            home_feed: &feed,
+                            downloads: &downloads,
+                            listening_stats: &stats,
+                            window_visible_unminimized: true,
+                            artwork: &mut artwork,
+                            seek_wheel: &mut seek_wheel,
+                            volume_wheel: &mut volume_wheel,
+                            wheel_target_ms: None,
+                            queue_drawer_open: false,
+                            palette: &palette,
+                            lang: AppLanguage::En,
+                            is_dark: true,
+                            arrive_active: false,
+                        };
+                        render_note_widget(
+                            ui,
+                            card_rect,
+                            cfg,
+                            bento,
+                            &input,
+                            CornerRadius::same(24),
+                            BentoSurfaceRole::SurfaceContainerHigh,
+                            &mut note_out,
+                        );
+                    });
+                },
+            );
+            (frame, note_out)
+        };
+
+        let collect_text = |shapes: &[egui::epaint::ClippedShape]| -> String {
+            let mut s = String::new();
+            for cs in shapes {
+                if let egui::Shape::Text(ts) = &cs.shape {
+                    s.push_str(ts.galley.text());
+                    s.push('\n');
+                }
+            }
+            s
+        };
+
+        // (a) + (b): Plain note unfocused hides counter and emits no horizontal ruled lines.
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let mut cfg = M3eConfig {
+            custom_note_text: "Hello world".to_string(),
+            ..M3eConfig::default()
+        };
+        let bento = BentoState::default();
+        let (frame, _) = render_note(&ctx, &mut cfg, &bento, vec![]);
+        assert!(
+            frame.shapes.iter().all(|cs| !matches!(cs.shape, egui::Shape::LineSegment { .. })),
+            "note widget must not render ruled notebook hlines"
+        );
+        assert!(!collect_text(&frame.shapes).contains("chars"), "counter must stay hidden when unfocused");
+
+        // Focusing the text edit by clicking inside the note body shows the character counter.
+        let body_click = pos2(120.0, 100.0);
+        let mut focused_frame = frame;
+        for pressed in [true, false] {
+            let (f, _) = render_note(
+                &ctx,
+                &mut cfg,
+                &bento,
+                vec![
+                    egui::Event::PointerMoved(body_click),
+                    egui::Event::PointerButton {
+                        pos: body_click,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            focused_frame = f;
+        }
+        assert!(
+            collect_text(&focused_frame.shapes).contains("11 chars"),
+            "counter must appear while actively editing"
+        );
+
+        // (c): Checklist view toggles `- [ ] ` <-> `- [x] ` when clicking circular checkbox.
+        let ctx_cl = egui::Context::default();
+        configure_vietnamese_fonts(&ctx_cl);
+        let mut cfg_cl = M3eConfig {
+            custom_note_text: "- [ ] First item\n- [x] Second item".to_string(),
+            ..M3eConfig::default()
+        };
+        let (cl_frame, _) = render_note(&ctx_cl, &mut cfg_cl, &bento, vec![]);
+        let checkbox_center = cl_frame
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Circle(c) if (c.radius - 7.0).abs() < 0.2 => Some(c.center),
+                _ => None,
+            })
+            .expect("expected circular checkbox for unchecked checklist item");
+        let mut toggled = false;
+        for pressed in [true, false] {
+            let (_, out) = render_note(
+                &ctx_cl,
+                &mut cfg_cl,
+                &bento,
+                vec![
+                    egui::Event::PointerMoved(checkbox_center),
+                    egui::Event::PointerButton {
+                        pos: checkbox_center,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            toggled |= out.config_changed;
+        }
+        assert!(toggled, "clicking checklist checkbox must mark config_changed");
+        assert!(
+            cfg_cl.custom_note_text.starts_with("- [x] First item"),
+            "expected first item toggled to checked, got {:?}",
+            cfg_cl.custom_note_text
+        );
+
+        // (d): Edit mode with empty note renders placeholder cleanly.
+        let mut cfg_empty = M3eConfig {
+            custom_note_text: String::new(),
+            ..M3eConfig::default()
+        };
+        let bento_edit = BentoState {
+            edit_mode: true,
+            ..BentoState::default()
+        };
+        let (edit_frame, _) = render_note(&ctx_cl, &mut cfg_empty, &bento_edit, vec![]);
+        let expected_hint = m3e_text(AppLanguage::En, M3eTextKey::CustomNotePlaceholder);
+        assert!(collect_text(&edit_frame.shapes).contains(expected_hint));
     }
 
     #[test]

@@ -1296,6 +1296,9 @@ impl M3eShellState {
                 wallpaper_error: wp_err_str,
                 top_inset: TOP_BAR_H,
                 bottom_inset: drawer_bottom_inset,
+                crossfade_ms: input.state.crossfade_ms,
+                crossfade_style: input.state.crossfade_style,
+                instant_pause: input.state.instant_pause,
             },
         );
         self.last_settings_drawer_rect = settings_out.drawer_rect;
@@ -1772,6 +1775,15 @@ impl M3eShellState {
             classic.appearance.m3e.wallpaper_path = None;
             classic.appearance.m3e.cached_wallpaper_seed = None;
             *config_changed = true;
+        }
+        if let Some(ms) = settings_out.set_crossfade_ms {
+            out.view_actions.set_crossfade_ms = Some(ms);
+        }
+        if let Some(style) = settings_out.set_crossfade_style {
+            out.view_actions.set_crossfade_style = Some(style);
+        }
+        if let Some(instant) = settings_out.set_instant_pause {
+            out.view_actions.set_instant_pause = Some(instant);
         }
 
         let switched_to_classic =
@@ -3591,6 +3603,9 @@ impl M3eShellState {
                         wallpaper_error: wp_err_str,
                         top_inset: TOP_BAR_H,
                         bottom_inset: bar_panel_h,
+                        crossfade_ms: input.state.crossfade_ms,
+                        crossfade_style: input.state.crossfade_style,
+                        instant_pause: input.state.instant_pause,
                     },
                 );
                 hover_repaint |= full_out.needs_repaint;
