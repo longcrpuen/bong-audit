@@ -4450,7 +4450,7 @@ fn render_home_tab(
     {
         if seen_singles.insert(trk.id) {
             single_tracks.push(trk.clone());
-            if single_tracks.len() >= 6 {
+            if single_tracks.len() >= 12 {
                 break;
             }
         }
@@ -4564,7 +4564,7 @@ fn render_home_tab(
                                             19.0,
                                             local_dt.hour,
                                             palette.primary,
-                                            palette.on_primary,
+                                            palette.on_primary_container,
                                         );
                                         ui.label(
                                             RichText::new(format!("{hero_clock} · {hero_date}"))
@@ -5277,7 +5277,11 @@ fn render_m3e_shelf_card(
                     Sense::click(),
                 )
                 .on_hover_cursor(CursorIcon::PointingHand);
-            let hovered = art_resp.hovered() || text_resp.hovered();
+            let hovered = if plays_playlist {
+                art_resp.hovered()
+            } else {
+                art_resp.hovered() || text_resp.hovered()
+            };
             let st = hover_tiles.entry(tile_key).or_default();
             needs_repaint |= st.step(hovered, motion, dt);
 
@@ -5292,17 +5296,7 @@ fn render_m3e_shelf_card(
                 palette.secondary_container,
                 palette,
             );
-            if plays_playlist && hovered {
-                let center = art_rect.center();
-                ui.painter().circle_filled(center, 18.0, palette.primary);
-                vector::paint_icon(
-                    ui.painter(),
-                    IconKey::Play,
-                    center + vec2(1.0, 0.0),
-                    16.0,
-                    palette.on_primary,
-                );
-            } else if tex_id.is_none() && st.hover_spring.value < 0.2 {
+            if tex_id.is_none() && st.hover_spring.value < 0.2 {
                 vector::paint_icon(
                     ui.painter(),
                     fallback_icon,
@@ -7226,8 +7220,8 @@ fn render_two_column_track_skeleton(ui: &mut egui::Ui, palette: &M3ePalette) {
             );
 
             let chip_r = Rect::from_center_size(
-                pos2((cell.right() - 42.0).max(thumb_r.right() + 48.0), cell.center().y),
-                vec2(68.0, 22.0),
+                pos2((cell.right() - 32.0).max(thumb_r.right() + 38.0), cell.center().y),
+                vec2(48.0, 22.0),
             );
             controls::m3e_skeleton_rect(
                 ui,
@@ -9581,7 +9575,7 @@ mod tests {
                     Shape::Rect(rs) => {
                         if (rs.rect.width() - 42.0).abs() < 0.5 && (rs.rect.height() - 42.0).abs() < 0.5 {
                             thumbs.push(rs.rect);
-                        } else if (rs.rect.width() - 68.0).abs() < 0.5 && (rs.rect.height() - 22.0).abs() < 0.5 {
+                        } else if (rs.rect.width() - 48.0).abs() < 0.5 && (rs.rect.height() - 22.0).abs() < 0.5 {
                             chips.push(rs.rect);
                         } else if (rs.rect.width() - 22.0).abs() < 0.5 && (rs.rect.height() - 18.0).abs() < 0.5 {
                             ranks.push(rs.rect);

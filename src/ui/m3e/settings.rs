@@ -68,7 +68,7 @@ pub struct M3eSettingsDrawerState {
     open_spring: Spring1D,
     swatch_cache_key: Option<([u8; 3], M3eContrast, bool)>,
     scheme_swatches: [[Color32; 4]; 9],
-    preset_swatch_cache_key: Option<(M3eColorScheme, M3eContrast, bool)>,
+    preset_swatch_cache_key: Option<(M3eContrast, bool)>,
     preset_swatches: [[Color32; 4]; 11],
     hex_input: String,
     synced_hex: String,
@@ -161,14 +161,14 @@ impl M3eSettingsDrawerState {
 
     fn preset_swatches_for(
         &mut self,
-        scheme: M3eColorScheme,
         contrast: M3eContrast,
         is_dark: bool,
     ) -> &[[Color32; 4]; 11] {
-        let key = (scheme, contrast, is_dark);
+        let key = (contrast, is_dark);
         if self.preset_swatch_cache_key != Some(key) {
             for (idx, &preset) in M3eColorPreset::ALL.iter().enumerate() {
-                let pal = palette_for_preset(preset, scheme, contrast, is_dark);
+                let pal =
+                    palette_for_preset(preset, M3eColorScheme::Expressive, contrast, is_dark);
                 self.preset_swatches[idx] = [
                     pal.surface_container,
                     pal.primary,
@@ -945,7 +945,6 @@ fn render_group_expressive_palette(
     let lang = input.lang;
     let motion = appearance.m3e.motion_preset;
     let preset_swatches = *drawer_state.preset_swatches_for(
-        appearance.m3e.color_scheme,
         appearance.m3e.contrast,
         input.is_dark,
     );
@@ -3095,5 +3094,29 @@ mod tests {
         }
         assert!(hue_changed, "clicking Hue bar must emit config_changed == true");
         assert_ne!(appearance.m3e.custom_seed_hex, after_sv_hex);
+    }
+
+    #[test]
+    fn preset_swatches_keep_distinct_expressive_identities_independent_of_active_scheme() {
+        let mut state = M3eSettingsDrawerState::default();
+        let swatches = *state.preset_swatches_for(M3eContrast::Standard, true);
+        let indigo_idx = M3eColorPreset::ALL
+            .iter()
+            .position(|&p| p == M3eColorPreset::Indigo)
+            .unwrap();
+        let coral_idx = M3eColorPreset::ALL
+            .iter()
+            .position(|&p| p == M3eColorPreset::Coral)
+            .unwrap();
+        let mono_idx = M3eColorPreset::ALL
+            .iter()
+            .position(|&p| p == M3eColorPreset::Monochrome)
+            .unwrap();
+        assert_ne!(swatches[indigo_idx][1], swatches[coral_idx][1]);
+        let mono_prim = swatches[mono_idx][1];
+        assert!(
+            mono_prim.r().abs_diff(mono_prim.g()) <= 2 && mono_prim.g().abs_diff(mono_prim.b()) <= 2,
+            "Monochrome preset swatch must remain achromatic: {mono_prim:?}"
+        );
     }
 }

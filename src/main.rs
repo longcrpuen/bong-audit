@@ -371,7 +371,7 @@ impl Drop for HighResTimer {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaceMode {
-    /// Wheel input / inertial glide: exact integer VSync divisor `<= 60 Hz`.
+    /// Wheel input / inertial glide: exact integer VSync divisor `<= 85 Hz`.
     Scroll,
     /// Hover, arrive, scrollbar fade, Now Playing open/close, click follow-up frame (`<= 85 Hz`).
     Ui,

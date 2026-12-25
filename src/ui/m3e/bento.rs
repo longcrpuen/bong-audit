@@ -20,8 +20,8 @@ use bong::db::{DailyListeningStat, ListeningStatsSnapshot, format_ymd, local_now
 use bong::models::{CrossfadeStyle, PlayHistoryEntry, StreamProtocol, Track};
 use egui::text::LayoutJob;
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Pos2, Rect, Response,
-    RichText, Sense, Stroke, StrokeKind, TextFormat, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Mesh, Pos2, Rect, Response,
+    RichText, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
 use crate::ui::artwork::{ArtworkCache, oklch_to_color, rgb_to_oklch};
@@ -40,8 +40,9 @@ use crate::ui::m3e::controls::{
 use crate::ui::m3e::motion::{FAST_EFFECTS, FAST_SPATIAL, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes::{
     ExpressiveDiscMotion, HoverMorphTileState, M3eShapeKind, ShapePolygon, SubmergedShape, TimeOfDay,
-    paint_hover_morph_tile, paint_morphed_artwork, paint_rounded_clipped_shape_rotated,
-    paint_shape_shadow, paint_submerged_shape, paint_time_of_day_emblem,
+    paint_filled_shape, paint_hover_morph_tile, paint_morphed_artwork,
+    paint_rounded_clipped_shape_rotated, paint_shape_shadow, paint_submerged_shape,
+    paint_time_of_day_emblem,
 };
 use super::shell::{
     font_body as font_regular, font_display, font_display_round, font_medium, font_semibold,
@@ -4567,11 +4568,12 @@ fn render_stats_widget(
 
                         let clipped =
                             ui.painter().with_clip_rect(tile_rect.intersect(ui.clip_rect()));
+                        let tile_muted = unorm_tint(tile_fg, 0.76);
                         let text_rect = tile_rect.shrink2(vec2(pad_x, pad_y));
                         let lbl_g = clipped.layout_job(single_line_job(
                             labels[idx],
                             font_medium(ui.ctx(), label_size),
-                            tile_fg,
+                            tile_muted,
                             text_w,
                         ));
                         let build_pair_galleys = |sz: f32| -> (Vec<(egui::Galley, egui::Galley)>, f32, f32) {
@@ -4588,7 +4590,7 @@ fn render_stats_widget(
                                 let ug = ui.painter().layout_no_wrap(
                                     (*unit).to_string(),
                                     font_medium(ui.ctx(), unit_sz),
-                                    tile_fg,
+                                    tile_muted,
                                 );
                                 if pi > 0 {
                                     total_w += 6.0;
@@ -4616,7 +4618,7 @@ fn render_stats_widget(
                         let content_center_y = content_top + text_budget_h * 0.5;
                         let start_y = (content_center_y - total_txt_h * 0.5).max(content_top);
                         let val_y = start_y + (total_txt_h - val_h);
-                        clipped.galley(pos2(text_rect.left(), start_y), lbl_g, tile_fg);
+                        clipped.galley(pos2(text_rect.left(), start_y), lbl_g, tile_muted);
                         let mut cur_x = text_rect.left();
                         for (pi, (ng, ug)) in pair_galleys.into_iter().enumerate() {
                             if pi > 0 {
@@ -4629,7 +4631,7 @@ fn render_stats_widget(
                             let unit_y = val_y + (nh - uh) * 0.84;
                             clipped.galley(pos2(cur_x, val_y), std::sync::Arc::new(ng), tile_fg);
                             cur_x += nw + 2.0;
-                            clipped.galley(pos2(cur_x, unit_y), std::sync::Arc::new(ug), tile_fg);
+                            clipped.galley(pos2(cur_x, unit_y), std::sync::Arc::new(ug), tile_muted);
                             cur_x += uw;
                         }
                     }
@@ -4637,6 +4639,65 @@ fn render_stats_widget(
             }
         },
     );
+}
+
+const CLOCK_STRETCH_MIN: f32 = 0.78;
+const CLOCK_STRETCH_MAX: f32 = 1.32;
+
+fn stretched_galley_scales(src: Vec2, target: Vec2) -> (f32, f32) {
+    let sx = (target.x / src.x.max(1.0)).clamp(CLOCK_STRETCH_MIN, CLOCK_STRETCH_MAX);
+    let sy = (target.y / src.y.max(1.0)).clamp(CLOCK_STRETCH_MIN, CLOCK_STRETCH_MAX);
+    let guard = (target.x / (src.x.max(1.0) * sx))
+        .min(target.y / (src.y.max(1.0) * sy))
+        .min(1.0);
+    (sx * guard, sy * guard)
+}
+
+fn paint_stretched_galley(
+    painter: &egui::Painter,
+    galley: &egui::Galley,
+    target_rect: Rect,
+    color: Color32,
+) -> Rect {
+    let src = galley.mesh_bounds;
+    if !src.is_positive()
+        || src.width() <= 0.5
+        || src.height() <= 0.5
+        || target_rect.width() <= 0.5
+        || target_rect.height() <= 0.5
+    {
+        return Rect::NOTHING;
+    }
+    let (sx, sy) = stretched_galley_scales(src.size(), target_rect.size());
+    let dst_rect = Rect::from_center_size(
+        target_rect.center(),
+        vec2(src.width() * sx, src.height() * sy),
+    );
+    for row in &galley.rows {
+        let row_mesh = &row.visuals.mesh;
+        if row_mesh.indices.is_empty() || row_mesh.vertices.is_empty() {
+            continue;
+        }
+        let mut mesh = Mesh::with_texture(row_mesh.texture_id);
+        mesh.vertices.reserve(row_mesh.vertices.len());
+        mesh.indices.extend_from_slice(&row_mesh.indices);
+        for v in &row_mesh.vertices {
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: pos2(
+                    dst_rect.left() + (v.pos.x - src.left()) * sx,
+                    dst_rect.top() + (v.pos.y - src.top()) * sy,
+                ),
+                uv: v.uv,
+                color: if v.color == Color32::TRANSPARENT {
+                    Color32::TRANSPARENT
+                } else {
+                    color
+                },
+            });
+        }
+        painter.add(Shape::mesh(mesh));
+    }
+    dst_rect
 }
 
 fn fit_clock_text(
@@ -4745,14 +4806,20 @@ fn render_clock_widget(
 
     let painter = ui.painter().with_clip_rect(inner.intersect(ui.clip_rect()));
     let compact = inner.height() < 62.0;
-    let header_height = if compact { 18.0 } else { 24.0 };
+    let header_height: f32 = if compact { 18.0 } else { 24.0 };
     let show_emblem = !compact && inner.width() - edit_inset >= 94.0;
+    let emblem_r = (inner.height().min(inner.width()) * 0.11).clamp(14.0, 20.0);
+    let top_row_h = if show_emblem {
+        header_height.max(emblem_r * 2.0)
+    } else {
+        header_height
+    };
     let header_right = inner.right() - edit_inset;
     let header_width = header_right - inner.left();
     let date_width = if compact {
         header_width * 0.54
     } else {
-        header_width - if show_emblem { 32.0 } else { 0.0 }
+        header_width - if show_emblem { emblem_r * 2.0 + 8.0 } else { 0.0 }
     };
     if date_width >= 28.0 {
         let date = painter.layout_job(single_line_job(
@@ -4761,7 +4828,11 @@ fn render_clock_widget(
             card_fg,
             date_width - 16.0,
         ));
-        let rect = Rect::from_min_size(inner.min, vec2(date.size().x + 16.0, header_height));
+        let date_top = inner.top() + (top_row_h - header_height) * 0.5;
+        let rect = Rect::from_min_size(
+            pos2(inner.left(), date_top),
+            vec2(date.size().x + 16.0, header_height),
+        );
         let fill = mix_rgb(card_fill, card_fg, 0.08);
         let fill = if contrast_ratio(fill, card_fg) >= 4.5 {
             fill
@@ -4778,11 +4849,11 @@ fn render_clock_widget(
     if show_emblem {
         paint_time_of_day_emblem(
             &painter,
-            pos2(header_right - 12.0, inner.top() + 12.0),
-            11.0,
+            pos2(header_right - emblem_r, inner.top() + top_row_h * 0.5),
+            emblem_r,
             now.hour,
-            palette.primary,
-            palette.on_primary,
+            accent,
+            accent,
         );
     }
 
@@ -4801,45 +4872,78 @@ fn render_clock_widget(
     painter.galley(greeting_pos, greeting, card_fg);
 
     let digits = Rect::from_min_max(
-        pos2(inner.left(), inner.top() + header_height + 2.0),
+        pos2(inner.left(), inner.top() + top_row_h + 2.0),
         pos2(inner.right(), if compact { inner.bottom() } else { greeting_pos.y - 4.0 }),
     );
     if digits.height() <= 2.0 {
         return repaint_after;
     }
     if card_rect.width() / card_rect.height() >= 1.25 {
-        let fit = fit_clock_text(vec2(digits.width() * 0.98, digits.height()), |size| {
-            let mut job = LayoutJob::default();
-            job.append(
-                &hh_str,
-                0.0,
-                TextFormat::simple(font_display_tall(ui.ctx(), size), card_fg),
-            );
-            job.append(
-                ":",
-                size * 0.025,
-                TextFormat::simple(font_display_round(ui.ctx(), size * 0.83), card_fg),
-            );
-            job.append(
-                &mm_str,
-                size * 0.025,
-                TextFormat::simple(font_display_round(ui.ctx(), size), accent),
-            );
-            painter.layout_job(job)
+        let zone_w = digits.width() * 0.90;
+        let zone_h = digits.height() * 0.88;
+        let colon_w = (zone_h * 0.17).clamp(7.0, 18.0);
+        let colon_gap = (zone_w * 0.025).clamp(2.5, 8.0);
+        let pair_w = (zone_w - colon_w - colon_gap * 2.0).max(8.0);
+        let hh_slot = vec2(pair_w * 0.46, zone_h);
+        let mm_slot = vec2(pair_w * 0.54, zone_h * 0.92);
+
+        let hh = fit_clock_text(vec2(hh_slot.x, hh_slot.y * 0.84), |size| {
+            painter.layout_no_wrap(hh_str.clone(), font_display_tall(ui.ctx(), size), card_fg)
         });
-        painter.galley(
-            digits.center() - fit.mesh_bounds.center().to_vec2(),
-            fit,
-            card_fg,
+        let mm = fit_clock_text(vec2(mm_slot.x * 0.82, mm_slot.y), |size| {
+            painter.layout_no_wrap(mm_str.clone(), font_display_round(ui.ctx(), size), accent)
+        });
+
+        let hh_target = vec2(
+            (hh.mesh_bounds.width() * 1.04).min(hh_slot.x),
+            hh_slot.y,
         );
+        let mm_target = vec2(
+            (mm.mesh_bounds.width() * 1.24).min(mm_slot.x),
+            mm_slot.y,
+        );
+        let (hh_sx, hh_sy) = stretched_galley_scales(hh.mesh_bounds.size(), hh_target);
+        let (mm_sx, mm_sy) = stretched_galley_scales(mm.mesh_bounds.size(), mm_target);
+        let hh_out = vec2(hh.mesh_bounds.width() * hh_sx, hh.mesh_bounds.height() * hh_sy);
+        let mm_out = vec2(mm.mesh_bounds.width() * mm_sx, mm.mesh_bounds.height() * mm_sy);
+
+        let total_w = hh_out.x + colon_gap + colon_w + colon_gap + mm_out.x;
+        let start_x = digits.center().x - total_w * 0.5;
+        let hh_rect = Rect::from_min_size(
+            pos2(start_x, digits.center().y - hh_out.y * 0.5),
+            hh_out,
+        );
+        let colon_cx = hh_rect.right() + colon_gap + colon_w * 0.5;
+        let mm_rect = Rect::from_min_size(
+            pos2(colon_cx + colon_w * 0.5 + colon_gap, digits.center().y - mm_out.y * 0.5),
+            mm_out,
+        );
+
+        let _ = paint_stretched_galley(&painter, &hh, hh_rect, card_fg);
+        let colon_col = unorm_tint(card_fg, 0.62);
+        let dot_r = (zone_h * 0.085).clamp(2.2, 7.2);
+        let dot_off_y = zone_h * 0.19;
+        painter.circle_filled(pos2(colon_cx, digits.center().y - dot_off_y), dot_r, colon_col);
+        paint_filled_shape(
+            &painter,
+            Rect::from_center_size(
+                pos2(colon_cx, digits.center().y + dot_off_y),
+                Vec2::splat(dot_r * 2.25),
+            ),
+            M3eShapeKind::PuffyDiamond,
+            colon_col,
+        );
+        let _ = paint_stretched_galley(&painter, &mm, mm_rect, accent);
     } else {
-        let gap = (digits.height() * 0.035).clamp(2.0, 8.0);
-        let width = (card_rect.width() * 0.84).min(digits.width());
-        let bounds = vec2(width, ((digits.height() - gap) * 0.5).max(1.0));
-        let hours = fit_clock_text(bounds, |size| {
+        let gap = (digits.height() * 0.03).clamp(2.0, 6.0);
+        let avail_h = (digits.height() - gap).max(2.0);
+        let hh_slot = vec2(digits.width() * 0.90, avail_h * 0.46);
+        let mm_slot = vec2(digits.width() * 0.84, avail_h * 0.54);
+
+        let hours = fit_clock_text(vec2(hh_slot.x * 0.82, hh_slot.y), |size| {
             painter.layout_no_wrap(hh_str.clone(), font_display_round(ui.ctx(), size), card_fg)
         });
-        let minutes = fit_clock_text(bounds, |size| {
+        let minutes = fit_clock_text(vec2(mm_slot.x, mm_slot.y * 0.82), |size| {
             let font = if config.expressive_decor_type {
                 font_display_slant(ui.ctx(), size)
             } else {
@@ -4847,18 +4951,33 @@ fn render_clock_widget(
             };
             painter.layout_no_wrap(mm_str.clone(), font, accent)
         });
-        let stack_h = hours.mesh_bounds.height() + gap + minutes.mesh_bounds.height();
+
+        let hh_target = vec2(
+            (hours.mesh_bounds.width() * 1.22).min(hh_slot.x),
+            hours.mesh_bounds.height().min(hh_slot.y),
+        );
+        let mm_target = vec2(
+            minutes.mesh_bounds.width().min(mm_slot.x),
+            (minutes.mesh_bounds.height() * 1.22).min(mm_slot.y),
+        );
+        let (hh_sx, hh_sy) = stretched_galley_scales(hours.mesh_bounds.size(), hh_target);
+        let (mm_sx, mm_sy) = stretched_galley_scales(minutes.mesh_bounds.size(), mm_target);
+        let hh_out = vec2(hours.mesh_bounds.width() * hh_sx, hours.mesh_bounds.height() * hh_sy);
+        let mm_out = vec2(minutes.mesh_bounds.width() * mm_sx, minutes.mesh_bounds.height() * mm_sy);
+
+        let stack_h = hh_out.y + gap + mm_out.y;
         let top = digits.center().y - stack_h * 0.5;
-        let hours_pos = pos2(
-            digits.center().x - hours.mesh_bounds.center().x,
-            top - hours.mesh_bounds.top(),
+        let shift = ((digits.width() - hh_out.x.max(mm_out.x)).max(0.0) * 0.16).min(6.0);
+        let hh_rect = Rect::from_center_size(
+            pos2(digits.center().x - shift, top + hh_out.y * 0.5),
+            hh_out,
         );
-        let minutes_pos = pos2(
-            digits.center().x - minutes.mesh_bounds.center().x,
-            top + hours.mesh_bounds.height() + gap - minutes.mesh_bounds.top(),
+        let mm_rect = Rect::from_center_size(
+            pos2(digits.center().x + shift, top + hh_out.y + gap + mm_out.y * 0.5),
+            mm_out,
         );
-        painter.galley(hours_pos, hours, card_fg);
-        painter.galley(minutes_pos, minutes, accent);
+        let _ = paint_stretched_galley(&painter, &hours, hh_rect, card_fg);
+        let _ = paint_stretched_galley(&painter, &minutes, mm_rect, accent);
     }
     repaint_after
 }
@@ -4963,25 +5082,27 @@ fn render_note_widget(
                 |ui| {
                     ui.set_clip_rect(text_inner.intersect(ui.clip_rect()));
                     let note_font = font_regular(ui.ctx(), 13.0);
-                    let make_job = |text: &str, width| {
+                    let hint_col = unorm_tint(card_fg, 0.56);
+                    let make_job = |text: &str, width, col| {
                         let mut job =
-                            LayoutJob::simple(text.into(), note_font.clone(), card_fg, width);
+                            LayoutJob::simple(text.into(), note_font.clone(), col, width);
                         job.sections[0].format.line_height = Some(line_height);
                         job
                     };
                     if bento.edit_mode {
-                        let preview_txt = if config.custom_note_text.trim().is_empty() {
-                            hint
+                        let is_empty = config.custom_note_text.trim().is_empty();
+                        let (preview_txt, preview_col) = if is_empty {
+                            (hint, hint_col)
                         } else {
-                            config.custom_note_text.as_str()
+                            (config.custom_note_text.as_str(), card_fg)
                         };
                         ui.add(
-                            egui::Label::new(make_job(preview_txt, text_inner.width()))
+                            egui::Label::new(make_job(preview_txt, text_inner.width(), preview_col))
                                 .selectable(false),
                         );
                     } else {
                         let mut layouter = |ui: &Ui, text: &str, width| {
-                            ui.fonts(|fonts| fonts.layout_job(make_job(text, width)))
+                            ui.fonts(|fonts| fonts.layout_job(make_job(text, width, card_fg)))
                         };
                         let resp = ui.add_sized(
                             text_inner.size(),
@@ -4993,7 +5114,7 @@ fn render_note_widget(
                                 .layouter(&mut layouter)
                                 .font(note_font.clone())
                                 .text_color(card_fg)
-                                .hint_text(RichText::new(hint).color(card_fg)),
+                                .hint_text(RichText::new(hint).color(hint_col)),
                         );
                         if resp.changed() {
                             out.config_changed = true;
@@ -7076,11 +7197,20 @@ mod tests {
                         assert_eq!(ts.galley.rows.len(), 1, "greeting wrapped: {txt:?}");
                         greeting_seen = true;
                     }
-                    if txt.len() == 5 && txt.as_bytes()[2] == b':' ||
-                        txt.len() == 2 && txt.chars().all(|c| c.is_ascii_digit()) {
-                        let ink = ts.galley.mesh_bounds.translate(ts.pos.to_vec2());
-                        assert!(cs.clip_rect.expand(1.0).contains_rect(ink));
-                        digits.push(ink);
+                }
+                if let egui::Shape::Mesh(m) = &cs.shape {
+                    if m.texture_id == egui::TextureId::default()
+                        && m.vertices.iter().any(|v| v.uv != egui::epaint::WHITE_UV)
+                    {
+                        let ink = m.calc_bounds();
+                        if card_rect.contains_rect(ink) {
+                            assert!(
+                                cs.clip_rect.expand(1.0).contains_rect(ink),
+                                "sculpted clock mesh {ink:?} escaped clip {:?}",
+                                cs.clip_rect
+                            );
+                            digits.push(ink);
+                        }
                     }
                 }
                 if let egui::Shape::Circle(c) = &cs.shape {
@@ -7094,12 +7224,22 @@ mod tests {
                 }
             }
             assert!(greeting_seen);
+            assert_eq!(digits.len(), 2, "expected HH and MM sculpted digit meshes for size={size:?}");
             if wide {
-                assert_eq!(digits.len(), 1);
+                assert!(
+                    digits[1].left() > digits[0].right(),
+                    "landscape MM must sit cleanly right of HH + colon"
+                );
             } else {
-                assert_eq!(digits.len(), 2);
-                assert!(digits[1].top() > digits[0].bottom());
-                assert!((digits[1].center().x - digits[0].center().x).abs() < 1.0);
+                assert!(
+                    digits[1].top() > digits[0].bottom(),
+                    "portrait MM must sit cleanly below HH"
+                );
+                let gap = digits[1].top() - digits[0].bottom();
+                assert!(
+                    (1.5..=6.5).contains(&gap),
+                    "portrait stack gap expected 2..=6px, got {gap:.2}"
+                );
             }
         }
     }

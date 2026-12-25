@@ -475,17 +475,16 @@ fn scheme_spec(seed: [u8; 3], scheme: M3eColorScheme) -> SchemeSpec {
             error_c: 0.165,
         },
         M3eColorScheme::Rainbow => {
-            // Keep the cobalt, armor red and amber anchors while retaining preset variation.
-            let hue_shift = (seed_h / 360.0 - 0.5) * 12.0;
+            // Rotate the Gundam triadic armor anchors around seed_h (Indigo/Blue -> Cobalt/Red/Amber).
             let chroma_shift = (seed_c - 0.14).clamp(-0.14, 0.14) * 0.16;
             SchemeSpec {
-                primary_h: 255.0 + hue_shift,
+                primary_h: seed_h,
                 primary_c: 0.180 + chroma_shift,
-                secondary_h: 22.0 + hue_shift,
+                secondary_h: rot(127.0),
                 secondary_c: 0.175 + chroma_shift,
-                tertiary_h: 82.0 + hue_shift,
+                tertiary_h: rot(187.0),
                 tertiary_c: 0.145 + chroma_shift,
-                neutral_h: 255.0,
+                neutral_h: seed_h,
                 neutral_c: 0.040,
                 neutral_var_c: 0.032,
                 error_c: 0.165,
@@ -1851,29 +1850,74 @@ mod tests {
 
     #[test]
     fn rainbow_uses_cobalt_red_and_amber_with_contrasting_armor_surfaces() {
+        let cobalt_seed = M3eColorPreset::OceanBlue.seed_rgb();
+        let (_, _, seed_h) = rgb_to_oklch(cobalt_seed[0], cobalt_seed[1], cobalt_seed[2]);
+        let hue_dist = |a: f32, b: f32| {
+            let d = (a - b).abs().rem_euclid(360.0);
+            d.min(360.0 - d)
+        };
         for is_dark in [true, false] {
             for contrast in M3eContrast::ALL {
-                let p = generate_palette(DEFAULT_M3E_SEED, M3eColorScheme::Rainbow, contrast, is_dark);
+                let p = generate_palette(cobalt_seed, M3eColorScheme::Rainbow, contrast, is_dark);
                 let (lightness, _, hue) = rgb_to_oklch(p.surface.r(), p.surface.g(), p.surface.b());
                 if is_dark {
-                    assert!((240.0..=270.0).contains(&hue) && lightness < 0.30);
+                    assert!((240.0..=275.0).contains(&hue) && lightness < 0.30);
                 } else {
                     assert!((65.0..=105.0).contains(&hue) && lightness > 0.90);
                 }
                 for (accent, ink, container, container_ink, target) in [
-                    (p.primary, p.on_primary, p.primary_container, p.on_primary_container, 255.0),
-                    (p.secondary, p.on_secondary, p.secondary_container, p.on_secondary_container, 22.0),
-                    (p.tertiary, p.on_tertiary, p.tertiary_container, p.on_tertiary_container, 82.0),
+                    (p.primary, p.on_primary, p.primary_container, p.on_primary_container, seed_h),
+                    (p.secondary, p.on_secondary, p.secondary_container, p.on_secondary_container, (seed_h + 127.0).rem_euclid(360.0)),
+                    (p.tertiary, p.on_tertiary, p.tertiary_container, p.on_tertiary_container, (seed_h + 187.0).rem_euclid(360.0)),
                 ] {
                     let (_, chroma, hue) = rgb_to_oklch(container.r(), container.g(), container.b());
                     assert!(
-                        (hue - target).abs() < 14.0 && chroma > 0.045,
-                        "Rainbow {contrast:?}, dark={is_dark}: expected hue near {target}, got {hue:.1} at chroma {chroma:.3}"
+                        hue_dist(hue, target) < 14.0 && chroma > 0.045,
+                        "Rainbow {contrast:?}, dark={is_dark}: expected hue near {target:.1}, got {hue:.1} at chroma {chroma:.3}"
                     );
                     assert!(contrast_ratio(ink, accent) >= contrast_floor(contrast));
                     assert!(contrast_ratio(container_ink, container) >= contrast_floor(contrast));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rainbow_produces_distinct_primary_hues_across_presets() {
+        let hue_dist = |a: f32, b: f32| {
+            let d = (a - b).abs().rem_euclid(360.0);
+            d.min(360.0 - d)
+        };
+        for is_dark in [true, false] {
+            let indigo = palette_for_preset(
+                M3eColorPreset::Indigo,
+                M3eColorScheme::Rainbow,
+                M3eContrast::Standard,
+                is_dark,
+            );
+            let emerald = palette_for_preset(
+                M3eColorPreset::Emerald,
+                M3eColorScheme::Rainbow,
+                M3eContrast::Standard,
+                is_dark,
+            );
+            let coral = palette_for_preset(
+                M3eColorPreset::Coral,
+                M3eColorScheme::Rainbow,
+                M3eContrast::Standard,
+                is_dark,
+            );
+            let (_, _, h_indigo) = rgb_to_oklch(indigo.primary.r(), indigo.primary.g(), indigo.primary.b());
+            let (_, _, h_emerald) = rgb_to_oklch(emerald.primary.r(), emerald.primary.g(), emerald.primary.b());
+            let (_, _, h_coral) = rgb_to_oklch(coral.primary.r(), coral.primary.g(), coral.primary.b());
+            assert!(
+                hue_dist(h_indigo, h_emerald) > 50.0,
+                "Rainbow Indigo ({h_indigo:.1}) and Emerald ({h_emerald:.1}) must have distinct primary hues"
+            );
+            assert!(
+                hue_dist(h_indigo, h_coral) > 50.0,
+                "Rainbow Indigo ({h_indigo:.1}) and Coral ({h_coral:.1}) must have distinct primary hues"
+            );
         }
     }
 }

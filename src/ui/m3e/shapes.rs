@@ -17,7 +17,7 @@ use bong::config::{M3eBackdropDashMode, M3eBackdropPreset, M3eMotionPreset};
 use egui::epaint::{Vertex, WHITE_UV};
 use egui::{Color32, CornerRadius, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureId, Vec2, pos2, vec2};
 
-use crate::ui::color::{mix_rgb, unorm_tint};
+use crate::ui::color::unorm_tint;
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::motion::{LOADING_MORPH, Spring1D, SpringSpec, eval_cubic_bezier};
 
@@ -1971,6 +1971,21 @@ fn build_submerged_wave_mesh(
     finalize_clipped_boundary(clip_rect, corner_radius, center, &boundary)
 }
 
+fn submerged_subject_rect(rect: Rect, inset: bool) -> Rect {
+    // Lock 1:1 square aspect ratio anchored off-corner for bottom-right bleed.
+    let side = rect
+        .height()
+        .max(rect.width() * 0.72)
+        .clamp(rect.height() * 0.88, rect.height() * 1.28);
+    let origin = pos2(rect.right() - side * 0.76, rect.bottom() - side * 0.82);
+    let subject = Rect::from_min_size(origin, Vec2::splat(side));
+    if inset {
+        Rect::from_center_size(subject.center(), Vec2::splat(side * 0.80))
+    } else {
+        subject
+    }
+}
+
 fn build_submerged_subject_mesh(
     rect: Rect,
     rounding: CornerRadius,
@@ -1978,16 +1993,7 @@ fn build_submerged_subject_mesh(
     curves: &[[[f32; 2]; 3]],
     inset: bool,
 ) -> ClippedMeshParts {
-    // Stretch with the tile while keeping compact silhouettes recognizable.
-    let size = vec2(
-        rect.width().min(rect.height() * 2.15),
-        rect.height().min(rect.width() * 1.8),
-    );
-    let mut subject = Rect::from_min_size(rect.right_bottom() - size, size);
-    if inset {
-        let size = subject.size() * 0.80;
-        subject = Rect::from_min_size(subject.right_bottom() - size, size);
-    }
+    let subject = submerged_subject_rect(rect, inset);
     let inner = rect.shrink(0.5);
     let mut boundary = Vec::with_capacity(curves.len() * 8);
     let mut p0 = start;
@@ -2006,7 +2012,8 @@ fn build_submerged_subject_mesh(
         }
         p0 = p3;
     }
-    finalize_clipped_boundary(inner, rounding, subject.center(), &boundary)
+    let center = clamp_inside_rounded_rect_per_corner(inner, rounding, subject.center());
+    finalize_clipped_boundary(inner, rounding, center, &boundary)
 }
 
 fn build_submerged_mesh(
@@ -2402,7 +2409,7 @@ pub(crate) fn hover_rest_rounded_rect_polygon() -> &'static ShapePolygon {
 }
 
 /// Paints a square cover tile that rests in `Squircle` and spring-morphs into `target_shape`
-/// on hover with subtle scale-up and a centered `tertiary` circular play badge pop-in.
+/// on hover with subtle scale-up and a centered `primary` circular play badge pop-in.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_hover_morph_tile(
     painter: &Painter,
@@ -2462,8 +2469,8 @@ pub fn paint_hover_morph_tile(
     if t_clamped > 0.04 {
         let dim = draw_rect.width().min(draw_rect.height());
         let badge_r = (dim * 0.21).clamp(11.0, 22.0) * (0.65 + 0.35 * t_clamped);
-        let badge_bg = unorm_tint(palette.tertiary, 0.94 * t_clamped);
-        let badge_fg = unorm_tint(palette.on_tertiary, t_clamped);
+        let badge_bg = unorm_tint(palette.primary, 0.94 * t_clamped);
+        let badge_fg = unorm_tint(palette.on_primary, t_clamped);
         painter.circle_filled(draw_rect.center(), badge_r, badge_bg);
 
         let tri_r = badge_r * 0.44;
@@ -3115,7 +3122,28 @@ impl TimeOfDay {
     }
 }
 
-/// Paints the four time-of-day badges with filled M3E geometry.
+fn paint_capsule_ray(painter: &Painter, a: Pos2, b: Pos2, radius: f32, fill: Color32) {
+    let dir = (b - a).normalized();
+    if dir == Vec2::ZERO {
+        painter.circle_filled(a, radius, fill);
+        return;
+    }
+    let base_a = dir.y.atan2(dir.x);
+    let mut pts = Vec::with_capacity(14);
+    for step in 0..=6 {
+        let ang = base_a - FRAC_PI_2 + PI * (step as f32 / 6.0);
+        let (s, c) = ang.sin_cos();
+        pts.push(b + vec2(c, s) * radius);
+    }
+    for step in 0..=6 {
+        let ang = base_a + FRAC_PI_2 + PI * (step as f32 / 6.0);
+        let (s, c) = ang.sin_cos();
+        pts.push(a + vec2(c, s) * radius);
+    }
+    painter.add(Shape::convex_polygon(pts, fill, Stroke::NONE));
+}
+
+/// Paints the four clean filled M3E time-of-day weather emblems on a subtle tonal backing.
 pub fn paint_time_of_day_emblem(
     painter: &Painter,
     center: Pos2,
@@ -3125,68 +3153,136 @@ pub fn paint_time_of_day_emblem(
     icon_color: Color32,
 ) {
     let r = radius.max(8.0);
-    let badge_rect = Rect::from_center_size(center, Vec2::splat(r * 2.0));
-    let period = TimeOfDay::from_hour(hour);
-    let kind = match period {
-        TimeOfDay::Morning => M3eShapeKind::Cookie9,
-        TimeOfDay::Midday => M3eShapeKind::Cookie12,
-        TimeOfDay::Evening => M3eShapeKind::PuffyDiamond,
-        TimeOfDay::Night => M3eShapeKind::SoftBurst,
-    };
-    paint_filled_shape(painter, badge_rect, kind, badge_fill);
+    painter.circle_filled(center, r, unorm_tint(badge_fill, 0.16));
 
-    match period {
+    match TimeOfDay::from_hour(hour) {
         TimeOfDay::Morning => {
-            let horizon = center + vec2(0.0, r * 0.14);
-            let dome = (0..=24)
+            let horizon_y = center.y + r * 0.22;
+            let sun_c = pos2(center.x, horizon_y - r * 0.04);
+            let dome: Vec<Pos2> = (0..=24)
                 .map(|step| {
                     let (s, c) = (PI + PI * step as f32 / 24.0).sin_cos();
-                    horizon + vec2(c * r * 0.34, s * r * 0.46)
+                    sun_c + vec2(c * r * 0.34, s * r * 0.34)
                 })
                 .collect();
             painter.add(Shape::convex_polygon(dome, icon_color, Stroke::NONE));
-            let pill = Rect::from_center_size(horizon + vec2(0.0, r * 0.15), vec2(r, r * 0.13));
-            painter.rect_filled(pill, pill.height() * 0.5, icon_color);
+            let bar = Rect::from_center_size(
+                pos2(center.x, horizon_y + r * 0.10),
+                vec2(r * 1.12, r * 0.14),
+            );
+            painter.rect_filled(bar, bar.height() * 0.5, icon_color);
+            for ang in [-FRAC_PI_2 - 0.62, -FRAC_PI_2, -FRAC_PI_2 + 0.62] {
+                let (s, c) = ang.sin_cos();
+                let dir = vec2(c, s);
+                paint_capsule_ray(
+                    painter,
+                    sun_c + dir * (r * 0.46),
+                    sun_c + dir * (r * 0.65),
+                    r * 0.068,
+                    icon_color,
+                );
+            }
         }
         TimeOfDay::Midday => {
-            paint_filled_shape(
-                painter,
-                Rect::from_center_size(center, Vec2::splat(r * 1.14)),
-                M3eShapeKind::Sunny,
-                icon_color,
-            );
-            let warm_core = mix_rgb(badge_fill, Color32::from_rgb(255, 190, 79), 0.55);
-            painter.circle_filled(center, r * 0.24, warm_core);
+            painter.circle_filled(center, r * 0.42, icon_color);
+            for idx in 0..8 {
+                let (s, c) = (idx as f32 * TAU / 8.0).sin_cos();
+                let dir = vec2(c, s);
+                paint_capsule_ray(
+                    painter,
+                    center + dir * (r * 0.58),
+                    center + dir * (r * 0.74),
+                    r * 0.072,
+                    icon_color,
+                );
+            }
         }
         TimeOfDay::Evening => {
-            painter.circle_filled(center - vec2(r * 0.06, r * 0.13), r * 0.35, icon_color);
-            let cloud = mix_rgb(badge_fill, icon_color, 0.58);
-            let pill =
-                Rect::from_center_size(center + vec2(0.0, r * 0.24), vec2(r * 1.09, r * 0.28));
-            painter.rect_filled(pill, pill.height() * 0.5, cloud);
-            painter.circle_filled(center + vec2(r * 0.17, r * 0.15), r * 0.21, cloud);
+            let sun_col = unorm_tint(icon_color, 0.72);
+            painter.circle_filled(center + vec2(-r * 0.14, -r * 0.14), r * 0.34, sun_col);
+            let base_pill = Rect::from_center_size(
+                center + vec2(r * 0.06, r * 0.22),
+                vec2(r * 1.06, r * 0.34),
+            );
+            painter.rect_filled(base_pill, base_pill.height() * 0.5, icon_color);
+            painter.circle_filled(center + vec2(-r * 0.10, r * 0.07), r * 0.24, icon_color);
+            painter.circle_filled(center + vec2(r * 0.22, r * 0.10), r * 0.20, icon_color);
         }
-        TimeOfDay::Night => paint_night_emblem(painter, center, r, badge_fill, icon_color),
+        TimeOfDay::Night => paint_night_emblem(painter, center, r, icon_color),
     }
 }
 
-fn paint_night_emblem(
-    painter: &Painter,
-    center: Pos2,
-    r: f32,
-    badge_fill: Color32,
-    icon_color: Color32,
-) {
-    let moon_c = pos2(center.x - r * 0.07, center.y + r * 0.04);
-    painter.circle_filled(moon_c, r * 0.36, icon_color);
-    painter.circle_filled(
-        pos2(moon_c.x + r * 0.17, moon_c.y - r * 0.13),
-        r * 0.29,
-        badge_fill,
-    );
+fn paint_night_emblem(painter: &Painter, center: Pos2, r: f32, icon_color: Color32) {
+    // True concave crescent polygon (zero background cutout circle / halo artifacts).
+    let moon_c = pos2(center.x - r * 0.08, center.y + r * 0.04);
+    let outer_r = r * 0.48;
+    let inner_r = outer_r * 0.80;
+    let d = outer_r * 0.50;
+    let ix = (outer_r * outer_r + d * d - inner_r * inner_r) / (2.0 * d);
+    let iy = (outer_r * outer_r - ix * ix).max(0.0).sqrt();
+    let a0 = iy.atan2(ix);
+    let b_top = (-iy).atan2(ix - d);
+    let b_bot = iy.atan2(ix - d) - TAU;
+    let (st, ct) = (-0.68_f32).sin_cos();
+    let xform = |lx: f32, ly: f32| pos2(moon_c.x + lx * ct - ly * st, moon_c.y + lx * st + ly * ct);
+
+    let mut crescent = Vec::with_capacity(36);
+    for step in 0..=20 {
+        let ang = a0 + (TAU - 2.0 * a0) * (step as f32 / 20.0);
+        let (s, c) = ang.sin_cos();
+        crescent.push(xform(c * outer_r, s * outer_r));
+    }
+    for step in 1..16 {
+        let ang = b_top + (b_bot - b_top) * (step as f32 / 16.0);
+        let (s, c) = ang.sin_cos();
+        crescent.push(xform(d + c * inner_r, s * inner_r));
+    }
+    let tris = ear_clip_triangulate(&crescent);
+    let cn = crescent.len();
+    if !tris.is_empty() && cn >= 3 {
+        let mut moon_mesh = Mesh::default();
+        moon_mesh.vertices.reserve(2 * cn);
+        moon_mesh.indices.reserve(tris.len() * 3 + cn * 6);
+        for &pt in &crescent {
+            moon_mesh.vertices.push(Vertex {
+                pos: pt,
+                uv: WHITE_UV,
+                color: icon_color,
+            });
+        }
+        for i in 0..cn {
+            let p_prev = crescent[(i + cn - 1) % cn];
+            let p_curr = crescent[i];
+            let p_next = crescent[(i + 1) % cn];
+            let e0 = p_curr - p_prev;
+            let e1 = p_next - p_curr;
+            let n0 = vec2(e0.y, -e0.x).normalized();
+            let n1 = vec2(e1.y, -e1.x).normalized();
+            let out_n = (n0 + n1).normalized();
+            moon_mesh.vertices.push(Vertex {
+                pos: p_curr + out_n * 0.75,
+                uv: WHITE_UV,
+                color: Color32::TRANSPARENT,
+            });
+        }
+        for &[a, b, c] in &tris {
+            moon_mesh.indices.extend_from_slice(&[a, b, c]);
+        }
+        let cn_u = cn as u32;
+        for i in 0..cn_u {
+            let next = (i + 1) % cn_u;
+            let oc = cn_u + i;
+            let on = cn_u + next;
+            moon_mesh
+                .indices
+                .extend_from_slice(&[i, oc, on, i, on, next]);
+        }
+        painter.add(Shape::mesh(moon_mesh));
+    }
+
     // Smooth cubic-Bézier 4-point star sparkle with AA feather ring.
-    let star_c = pos2(center.x + r * 0.29, center.y - r * 0.25);
-    let sr = (r * 0.20).max(2.8);
+    let star_c = pos2(center.x + r * 0.34, center.y - r * 0.28);
+    let sr = (r * 0.22).max(2.8);
     let si = sr * 0.24;
     let tips = [
         pos2(star_c.x, star_c.y - sr),
@@ -4584,14 +4680,18 @@ mod tests {
         }
         let ctx = egui::Context::default();
         let mut emblems = Vec::new();
-        for hour in [5, 11, 17, 21] {
+        for (hour, min_shapes) in [(5, 6), (11, 10), (17, 5), (21, 3)] {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     paint_time_of_day_emblem(ui.painter(), pos2(50.0, 50.0), 17.0, hour, Color32::BLUE, Color32::WHITE);
                 });
             });
             let emblem: Vec<_> = output.shapes.into_iter().skip(1).map(|s| s.shape).collect();
-            assert!(emblem.len() >= 3);
+            assert!(
+                emblem.len() >= min_shapes,
+                "hour={hour}: expected >= {min_shapes} filled shapes, got {}",
+                emblem.len()
+            );
             assert!(emblem.iter().all(|shape| !matches!(shape, Shape::LineSegment { .. })));
             assert!(!emblems.contains(&emblem));
             emblems.push(emblem);
@@ -4754,11 +4854,17 @@ mod tests {
         assert!(shuf_top <= 4.0 && shuf_bot >= h - 4.0, "Shuffle/Repeat must fit inside central swell: top={shuf_top}, bot={shuf_bot}");
         assert!(8.0 - shuf_top >= 4.0 && shuf_bot - (h - 8.0) >= 4.0, "expected >= 4px margin around transport controls");
 
-        // Verify both solid and feather vertices stay clipped on short rounded tiles.
-        for (tw, th, r) in [(84.0_f32, 30.0_f32, 18_u8), (180.0, 96.0, 22), (260.0, 180.0, 32)] {
+        // Verify both solid and feather vertices stay clipped on short/narrow/wide rounded tiles.
+        for (tw, th, r) in [(84.0_f32, 30.0_f32, 18_u8), (96.0, 180.0, 22), (180.0, 96.0, 22), (260.0, 180.0, 32)] {
             let cr = CornerRadius::same(r);
             let size = vec2(tw, th);
             let rect = Rect::from_min_size(Pos2::ZERO, size);
+            let base_subj = submerged_subject_rect(rect, false);
+            let inset_subj = submerged_subject_rect(rect, true);
+            assert!((base_subj.width() - base_subj.height()).abs() < 1e-3, "subject must lock 1:1 aspect ratio");
+            assert!((inset_subj.width() - inset_subj.height()).abs() < 1e-3, "inset subject must lock 1:1 aspect ratio");
+            assert!((base_subj.center() - inset_subj.center()).length() < 1e-3, "inset layer must stay concentric");
+            assert!(base_subj.right() > rect.right() && base_subj.bottom() > rect.bottom(), "subject must bleed past bottom-right");
             for shape in [SubmergedShape::Today, SubmergedShape::Week, SubmergedShape::Streak, SubmergedShape::Tracks, SubmergedShape::Heatmap, SubmergedShape::Clock, SubmergedShape::Note] {
                 for layer in 0..2u8 {
                     let (rel_pts, feather, center, tris) = build_submerged_mesh(size, cr, shape, layer);
