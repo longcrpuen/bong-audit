@@ -16,7 +16,7 @@ use bong::config::{
     M3ePlayerBarStyle, UiFamily,
 };
 use bong::models::{
-    ArtistSummary, ChartKind, EXPLORE_GENRES, PlaylistSummary, RepeatMode, StreamProtocol, Track,
+    ArtistSummary, ChartKind, EXPLORE_GENRES, PlaylistSummary, RepeatMode, Track,
 };
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id, Layout,
@@ -5233,7 +5233,7 @@ fn render_m3e_shelf_card(
     hover_tiles: &mut HashMap<u64, HoverMorphTileState>,
     artwork: &mut ArtworkCache,
     drag_source: Option<(&mut Option<crate::ui::row_drag::RowDrag>, Id, usize, &Track)>,
-    show_play_overlay: bool,
+    plays_playlist: bool,
 ) -> (bool, Option<ShelfCardOutput>) {
     let mut needs_repaint = false;
     let mut card_out = None;
@@ -5292,24 +5292,23 @@ fn render_m3e_shelf_card(
                 palette.secondary_container,
                 palette,
             );
-            if tex_id.is_none() && st.hover_spring.value < 0.2 {
+            if plays_playlist && hovered {
+                let center = art_rect.center();
+                ui.painter().circle_filled(center, 18.0, palette.primary);
+                vector::paint_icon(
+                    ui.painter(),
+                    IconKey::Play,
+                    center + vec2(1.0, 0.0),
+                    16.0,
+                    palette.on_primary,
+                );
+            } else if tex_id.is_none() && st.hover_spring.value < 0.2 {
                 vector::paint_icon(
                     ui.painter(),
                     fallback_icon,
                     art_rect.center(),
                     22.0,
                     palette.on_secondary_container,
-                );
-            }
-            if show_play_overlay && art_resp.hovered() {
-                let badge_c = pos2(art_rect.right() - 22.0, art_rect.bottom() - 22.0);
-                ui.painter().circle_filled(badge_c, 16.0, palette.primary);
-                vector::paint_icon(
-                    ui.painter(),
-                    IconKey::Play,
-                    badge_c + vec2(1.0, 0.0),
-                    14.0,
-                    palette.on_primary,
                 );
             }
 
@@ -5731,11 +5730,7 @@ fn render_explore_tab(
                                             row_alpha,
                                         );
 
-                                        let chip_txt = format!(
-                                            "{} · {}",
-                                            short_track_codec(track),
-                                            format_duration_ms(track.duration_ms)
-                                        );
+                                        let chip_txt = format_duration_ms(track.duration_ms);
                                         let chip_fg = unorm_tint(
                                             palette.on_primary_container,
                                             row_alpha,
@@ -7134,31 +7129,6 @@ fn paint_simple_thumb_alpha(
             16.0,
             unorm_tint(palette.on_surface_variant, alpha),
         );
-    }
-}
-
-fn short_track_codec(track: &Track) -> &'static str {
-    if track.transcodings.iter().any(|t| {
-        t.mime_type.to_ascii_lowercase().contains("opus")
-            || t.preset
-                .as_deref()
-                .is_some_and(|p| p.to_ascii_lowercase().contains("opus"))
-    }) {
-        "OPUS"
-    } else if track
-        .transcodings
-        .iter()
-        .any(|t| t.mime_type.to_ascii_lowercase().contains("mpeg"))
-    {
-        "MP3"
-    } else if track
-        .transcodings
-        .iter()
-        .any(|t| t.protocol == StreamProtocol::Hls)
-    {
-        "HLS"
-    } else {
-        "AAC"
     }
 }
 

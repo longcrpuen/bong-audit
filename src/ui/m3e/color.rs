@@ -474,18 +474,23 @@ fn scheme_spec(seed: [u8; 3], scheme: M3eColorScheme) -> SchemeSpec {
             neutral_var_c: (seed_c * 0.22).clamp(0.015, 0.032),
             error_c: 0.165,
         },
-        M3eColorScheme::Rainbow => SchemeSpec {
-            primary_h: seed_h,
-            primary_c: 0.175,
-            secondary_h: rot(120.0),
-            secondary_c: 0.145,
-            tertiary_h: rot(240.0),
-            tertiary_c: 0.165,
-            neutral_h: seed_h,
-            neutral_c: 0.026,
-            neutral_var_c: 0.036,
-            error_c: 0.165,
-        },
+        M3eColorScheme::Rainbow => {
+            // Keep the cobalt, armor red and amber anchors while retaining preset variation.
+            let hue_shift = (seed_h / 360.0 - 0.5) * 12.0;
+            let chroma_shift = (seed_c - 0.14).clamp(-0.14, 0.14) * 0.16;
+            SchemeSpec {
+                primary_h: 255.0 + hue_shift,
+                primary_c: 0.180 + chroma_shift,
+                secondary_h: 22.0 + hue_shift,
+                secondary_c: 0.175 + chroma_shift,
+                tertiary_h: 82.0 + hue_shift,
+                tertiary_c: 0.145 + chroma_shift,
+                neutral_h: 255.0,
+                neutral_c: 0.040,
+                neutral_var_c: 0.032,
+                error_c: 0.165,
+            }
+        }
         M3eColorScheme::FruitSalad => SchemeSpec {
             primary_h: rot(310.0),
             primary_c: 0.170,
@@ -628,6 +633,7 @@ pub fn generate_palette(
 
     let (base_surf_c, surf_h) = match scheme {
         M3eColorScheme::Monochrome => (0.0_f32, 0.0_f32),
+        M3eColorScheme::Rainbow if !is_dark => (0.031, 85.0),
         M3eColorScheme::Neutral => (
             if is_dark {
                 spec.neutral_c.max(0.014)
@@ -660,9 +666,7 @@ pub fn generate_palette(
                 M3eColorScheme::Fidelity => {
                     if is_dark { 0.048 } else { 0.022 }
                 }
-                M3eColorScheme::Rainbow => {
-                    if is_dark { 0.048 } else { 0.036 }
-                }
+                M3eColorScheme::Rainbow => spec.neutral_c,
                 M3eColorScheme::TonalSpot => {
                     if is_dark { 0.040 } else { 0.014 }
                 }
@@ -768,7 +772,7 @@ pub fn generate_palette(
     );
 
     let build_accent_group =
-        |h: f32, c: f32, dark_cont_tone: f32, dark_cont_c_mul: f32| -> (Color32, Color32, Color32, Color32) {
+        |h: f32, c: f32, dark_cont_tone: f32, dark_cont_c_mul: f32, armor: bool| -> (Color32, Color32, Color32, Color32) {
             let c = c.max(0.0);
             if is_dark {
                 let role_l = (0.80 + accent_shift).min(0.93);
@@ -805,8 +809,14 @@ pub fn generate_palette(
                     true,
                 );
 
-                let cont_l = (0.89 + container_shift * 0.55).min(0.96);
-                let container = make_bg_with_headroom(cont_l, c * 0.50, h, false, min_ratio);
+                let cont_l = if armor {
+                    // Keep high-contrast tints far enough from white to retain their hue and chroma.
+                    0.86 + container_shift * 0.32
+                } else {
+                    (0.89 + container_shift * 0.55).min(0.96)
+                };
+                let cont_c = c * if armor { 0.65 } else { 0.50 };
+                let container = make_bg_with_headroom(cont_l, cont_c, h, false, min_ratio);
                 let on_container = ensure_contrast_against(
                     (0.22 - container_shift).max(0.06),
                     c * 0.65,
@@ -824,29 +834,35 @@ pub fn generate_palette(
         M3eContrast::Medium => 2.0_f32,
         M3eContrast::High => 4.0_f32,
     };
+    let armor = scheme == M3eColorScheme::Rainbow;
+    let armor_tone_lift = if armor { 6.0 } else { 0.0 };
     let (primary, on_primary, primary_container, on_primary_container) = build_accent_group(
         spec.primary_h,
         spec.primary_c,
-        (32.0 - cont_tone_shift).max(28.0),
+        (32.0 - cont_tone_shift).max(28.0) + armor_tone_lift,
         0.92,
+        armor,
     );
     let (secondary, on_secondary, secondary_container, on_secondary_container) = build_accent_group(
         spec.secondary_h,
         spec.secondary_c,
-        (27.0 - cont_tone_shift * 0.75).max(24.0),
+        (27.0 - cont_tone_shift * 0.75).max(24.0) + armor_tone_lift,
         0.88,
+        armor,
     );
     let (tertiary, on_tertiary, tertiary_container, on_tertiary_container) = build_accent_group(
         spec.tertiary_h,
         spec.tertiary_c,
-        (28.0 - cont_tone_shift).max(24.0),
+        (28.0 - cont_tone_shift).max(24.0) + armor_tone_lift,
         0.85,
+        armor,
     );
     let (error, on_error, error_container, on_error_container) = build_accent_group(
         ERROR_HUE_DEG,
         spec.error_c,
         (28.0 - cont_tone_shift).max(24.0),
         0.85,
+        false,
     );
 
     let outline = oklch_to_color(
@@ -1787,7 +1803,7 @@ mod tests {
                     rainbow.primary.g(),
                     rainbow.primary.b(),
                 );
-                assert!(r_sc > 0.015, "Rainbow surface must retain primary-hue tint (> 0.015), got {r_sc:.4}");
+                assert!(r_sc > 0.015, "Rainbow surface must retain its armor tint, got {r_sc:.4}");
                 assert!(r_pc >= 0.08, "Rainbow primary must stay vivid, got {r_pc:.4}");
 
                 let mono = generate_palette(
@@ -1829,6 +1845,34 @@ mod tests {
                     v_sc > t_sc && t_sc > n_sc,
                     "expected Vibrant ({v_sc:.4}) > TonalSpot ({t_sc:.4}) > Neutral ({n_sc:.4}) surface chroma for seed={seed:?} dark={is_dark}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn rainbow_uses_cobalt_red_and_amber_with_contrasting_armor_surfaces() {
+        for is_dark in [true, false] {
+            for contrast in M3eContrast::ALL {
+                let p = generate_palette(DEFAULT_M3E_SEED, M3eColorScheme::Rainbow, contrast, is_dark);
+                let (lightness, _, hue) = rgb_to_oklch(p.surface.r(), p.surface.g(), p.surface.b());
+                if is_dark {
+                    assert!((240.0..=270.0).contains(&hue) && lightness < 0.30);
+                } else {
+                    assert!((65.0..=105.0).contains(&hue) && lightness > 0.90);
+                }
+                for (accent, ink, container, container_ink, target) in [
+                    (p.primary, p.on_primary, p.primary_container, p.on_primary_container, 255.0),
+                    (p.secondary, p.on_secondary, p.secondary_container, p.on_secondary_container, 22.0),
+                    (p.tertiary, p.on_tertiary, p.tertiary_container, p.on_tertiary_container, 82.0),
+                ] {
+                    let (_, chroma, hue) = rgb_to_oklch(container.r(), container.g(), container.b());
+                    assert!(
+                        (hue - target).abs() < 14.0 && chroma > 0.045,
+                        "Rainbow {contrast:?}, dark={is_dark}: expected hue near {target}, got {hue:.1} at chroma {chroma:.3}"
+                    );
+                    assert!(contrast_ratio(ink, accent) >= contrast_floor(contrast));
+                    assert!(contrast_ratio(container_ink, container) >= contrast_floor(contrast));
+                }
             }
         }
     }

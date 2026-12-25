@@ -17,7 +17,7 @@ use bong::config::{M3eBackdropDashMode, M3eBackdropPreset, M3eMotionPreset};
 use egui::epaint::{Vertex, WHITE_UV};
 use egui::{Color32, CornerRadius, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureId, Vec2, pos2, vec2};
 
-use crate::ui::color::unorm_tint;
+use crate::ui::color::{mix_rgb, unorm_tint};
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::motion::{LOADING_MORPH, Spring1D, SpringSpec, eval_cubic_bezier};
 
@@ -1858,38 +1858,35 @@ pub fn paint_m3e_backdrop(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct SubmergedWaveCacheKey {
-    w_q: i32,
-    h_q: i32,
-    cr_nw: u8,
-    cr_ne: u8,
-    cr_sw: u8,
-    cr_se: u8,
-    variant: u8,
+struct SubmergedCacheKey {
+    width: u32,
+    height: u32,
+    rounding: CornerRadius,
+    shape: SubmergedShape,
     layer: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum SubmergedShape {
+    Today,
+    Week,
+    Streak,
+    Tracks,
+    Heatmap,
+    Clock,
+    Note,
+}
+
 thread_local! {
-    static SUBMERGED_WAVE_LRU: RefCell<BoundedMeshLru<SubmergedWaveCacheKey, 64>> =
+    static SUBMERGED_LRU: RefCell<BoundedMeshLru<SubmergedCacheKey, 64>> =
         RefCell::new(BoundedMeshLru::new());
 }
 
 /// Evaluates normalized top-edge Y (`0.0 = top`, `1.0 = bottom`) of a smooth cubic-Bézier
 /// submerged wave crest across `u` in `0.0..=1.0`.
-fn submerged_wave_crest_y(variant: u8, layer: u8, u: f32) -> f32 {
+fn submerged_wave_crest_y(crest: [f32; 4], layer: u8, u: f32) -> f32 {
     let shift = if layer == 0 { 0.0_f32 } else { 0.11_f32 };
-    let (y0, y1, y2, y3) = match variant % 5 {
-        // Variant 0 (Today): sweeping upward crest toward right (54–68% submerged).
-        0 => (0.56, 0.48, 0.26, 0.34),
-        // Variant 1 (Last 7d): gentle rolling double-shoulder wave.
-        1 => (0.36, 0.62, 0.26, 0.44),
-        // Variant 2 (Streak): high left shoulder tapering smoothly right.
-        2 => (0.32, 0.28, 0.56, 0.58),
-        // Variant 3 (Total tracks): centered calm organic dome.
-        3 => (0.56, 0.24, 0.24, 0.56),
-        // Variant 4 (Clock): soft lower-half horizon cradling Bubble-Stack digits.
-        _ => (0.62, 0.48, 0.66, 0.50),
-    };
+    let [y0, y1, y2, y3] = crest;
     let cb = CubicBezier {
         p0: [0.0, (y0 + shift).clamp(0.18, 0.88)],
         p1: [0.34, (y1 + shift).clamp(0.18, 0.88)],
@@ -1903,7 +1900,7 @@ fn build_submerged_wave_mesh(
     w: f32,
     h: f32,
     corner_radius: CornerRadius,
-    variant: u8,
+    crest: [f32; 4],
     layer: u8,
 ) -> ClippedMeshParts {
     let local_rect = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
@@ -1914,7 +1911,7 @@ fn build_submerged_wave_mesh(
     for i in 0..=segs {
         let u = i as f32 / segs as f32;
         let x = clip_rect.left() + clip_rect.width() * u;
-        let y = clip_rect.top() + clip_rect.height() * submerged_wave_crest_y(variant, layer, u);
+        let y = clip_rect.top() + clip_rect.height() * submerged_wave_crest_y(crest, layer, u);
         max_crest_y = max_crest_y.max(y);
         raw.push(pos2(x, y));
     }
@@ -1974,45 +1971,175 @@ fn build_submerged_wave_mesh(
     finalize_clipped_boundary(clip_rect, corner_radius, center, &boundary)
 }
 
-/// Paints a single clean two-tone submerged organic wave filling the lower `50–70%` of `card_rect`,
-/// strictly clipped to `corner_radius` with `1.25px` AA feathering and LRU mesh caching.
-pub fn paint_submerged_card_wave(
+fn build_submerged_subject_mesh(
+    rect: Rect,
+    rounding: CornerRadius,
+    start: [f32; 2],
+    curves: &[[[f32; 2]; 3]],
+    inset: bool,
+) -> ClippedMeshParts {
+    // Stretch with the tile while keeping compact silhouettes recognizable.
+    let size = vec2(
+        rect.width().min(rect.height() * 2.15),
+        rect.height().min(rect.width() * 1.8),
+    );
+    let mut subject = Rect::from_min_size(rect.right_bottom() - size, size);
+    if inset {
+        let size = subject.size() * 0.80;
+        subject = Rect::from_min_size(subject.right_bottom() - size, size);
+    }
+    let inner = rect.shrink(0.5);
+    let mut boundary = Vec::with_capacity(curves.len() * 8);
+    let mut p0 = start;
+    for &[p1, p2, p3] in curves {
+        let curve = CubicBezier { p0, p1, p2, p3 };
+        for step in 0..8 {
+            let [x, y] = curve.eval(step as f32 / 8.0);
+            let point = subject.min + subject.size() * vec2(x, y);
+            boundary.push(
+                if rounded_rect_sdf_per_corner(inner, rounding, point) <= 0.0 {
+                    point
+                } else {
+                    clamp_inside_rounded_rect_per_corner(inner, rounding, point)
+                },
+            );
+        }
+        p0 = p3;
+    }
+    finalize_clipped_boundary(inner, rounding, subject.center(), &boundary)
+}
+
+fn build_submerged_mesh(
+    size: Vec2,
+    rounding: CornerRadius,
+    shape: SubmergedShape,
+    layer: u8,
+) -> ClippedMeshParts {
+    use SubmergedShape::*;
+    let (start, curves): (_, &[_]) = match shape {
+        Today if layer == 0 => (
+            [0.55, 0.06],
+            &[
+                [[0.83, 0.06], [1.03, 0.28], [1.03, 0.55]],
+                [[1.03, 0.82], [0.83, 1.04], [0.55, 1.04]],
+                [[0.27, 1.04], [0.07, 0.82], [0.07, 0.55]],
+                [[0.07, 0.28], [0.27, 0.06], [0.55, 0.06]],
+            ],
+        ),
+        Today => (
+            [0.49, 0.30],
+            &[
+                [[0.49, 0.21], [0.62, 0.21], [0.62, 0.30]],
+                [[0.62, 0.39], [0.62, 0.45], [0.62, 0.49]],
+                [[0.67, 0.51], [0.74, 0.56], [0.80, 0.60]],
+                [[0.88, 0.65], [0.81, 0.76], [0.73, 0.71]],
+                [[0.66, 0.67], [0.59, 0.63], [0.54, 0.60]],
+                [[0.50, 0.57], [0.49, 0.54], [0.49, 0.50]],
+                [[0.49, 0.43], [0.49, 0.37], [0.49, 0.30]],
+            ],
+        ),
+        Week => (
+            [0.05, 0.68],
+            &[
+                [[0.05, 0.43], [0.12, 0.42], [0.20, 0.42]],
+                [[0.29, 0.42], [0.29, 0.60], [0.34, 0.60]],
+                [[0.43, 0.60], [0.31, 0.05], [0.53, 0.05]],
+                [[0.74, 0.05], [0.62, 0.57], [0.70, 0.57]],
+                [[0.76, 0.57], [0.73, 0.30], [0.87, 0.30]],
+                [[1.02, 0.30], [1.03, 0.49], [1.03, 0.64]],
+                [[1.03, 0.89], [0.91, 1.03], [0.78, 0.98]],
+                [[0.68, 0.94], [0.68, 0.81], [0.63, 0.81]],
+                [[0.57, 0.81], [0.57, 1.02], [0.43, 1.02]],
+                [[0.32, 1.02], [0.32, 0.81], [0.26, 0.81]],
+                [[0.20, 0.81], [0.24, 0.94], [0.15, 0.93]],
+                [[0.08, 0.92], [0.05, 0.81], [0.05, 0.68]],
+            ],
+        ),
+        Streak => (
+            [0.71, 0.06],
+            &[
+                [[0.76, 0.03], [0.74, 0.14], [0.77, 0.22]],
+                [[0.83, 0.41], [1.02, 0.53], [1.02, 0.74]],
+                [[1.02, 0.93], [0.84, 1.04], [0.56, 1.04]],
+                [[0.29, 1.04], [0.09, 0.96], [0.09, 0.75]],
+                [[0.09, 0.62], [0.22, 0.42], [0.31, 0.37]],
+                [[0.42, 0.30], [0.25, 0.58], [0.40, 0.55]],
+                [[0.51, 0.53], [0.46, 0.22], [0.71, 0.06]],
+            ],
+        ),
+        Tracks => (
+            [0.53, 0.13],
+            &[
+                [[0.53, 0.02], [0.65, 0.01], [0.72, 0.08]],
+                [[0.80, 0.16], [0.89, 0.22], [0.98, 0.25]],
+                [[1.07, 0.28], [1.05, 0.44], [0.94, 0.43]],
+                [[0.86, 0.42], [0.77, 0.38], [0.71, 0.34]],
+                [[0.71, 0.51], [0.71, 0.66], [0.71, 0.77]],
+                [[0.71, 0.94], [0.53, 1.04], [0.32, 1.04]],
+                [[0.12, 1.04], [0.04, 0.96], [0.04, 0.82]],
+                [[0.04, 0.65], [0.26, 0.54], [0.53, 0.59]],
+                [[0.53, 0.47], [0.53, 0.27], [0.53, 0.13]],
+            ],
+        ),
+        Heatmap => {
+            return build_submerged_wave_mesh(
+                size.x,
+                size.y,
+                rounding,
+                [0.48, 0.71, 0.18, 0.36],
+                layer,
+            );
+        }
+        Clock => {
+            return build_submerged_wave_mesh(
+                size.x,
+                size.y,
+                rounding,
+                [0.62, 0.48, 0.66, 0.50],
+                layer,
+            );
+        }
+        Note => {
+            return build_submerged_wave_mesh(
+                size.x,
+                size.y,
+                rounding,
+                [0.88, 0.98, 0.88, 0.25],
+                layer,
+            );
+        }
+    };
+    let rect = Rect::from_min_size(Pos2::ZERO, size);
+    build_submerged_subject_mesh(rect, rounding, start, curves, layer == 1 && shape != Today)
+}
+
+/// Paints a two-tone watermark with rounded-rectangle SDF clipping and cached AA geometry.
+pub(super) fn paint_submerged_shape(
     painter: &Painter,
     card_rect: Rect,
     corner_radius: CornerRadius,
-    variant: u8,
+    shape: SubmergedShape,
     back_fill: Color32,
     front_fill: Color32,
 ) {
     if card_rect.width() <= 6.0 || card_rect.height() <= 6.0 {
         return;
     }
-    let w_q = (card_rect.width() * 2.0).round() as i32;
-    let h_q = (card_rect.height() * 2.0).round() as i32;
     for (layer, fill) in [(0_u8, back_fill), (1_u8, front_fill)] {
         if fill == Color32::TRANSPARENT {
             continue;
         }
-        let key = SubmergedWaveCacheKey {
-            w_q,
-            h_q,
-            cr_nw: corner_radius.nw,
-            cr_ne: corner_radius.ne,
-            cr_sw: corner_radius.sw,
-            cr_se: corner_radius.se,
-            variant: variant % 5,
+        let key = SubmergedCacheKey {
+            width: card_rect.width().to_bits(),
+            height: card_rect.height().to_bits(),
+            rounding: corner_radius,
+            shape,
             layer,
         };
-        SUBMERGED_WAVE_LRU.with(|cell| {
+        SUBMERGED_LRU.with(|cell| {
             let mut lru = cell.borrow_mut();
             let cached = lru.get_or_build(key, || {
-                build_submerged_wave_mesh(
-                    card_rect.width(),
-                    card_rect.height(),
-                    corner_radius,
-                    variant,
-                    layer,
-                )
+                build_submerged_mesh(card_rect.size(), corner_radius, shape, layer)
             });
             emit_cached_clipped_mesh(painter, card_rect.min, cached, fill);
         });
@@ -2969,8 +3096,26 @@ pub fn paint_filled_shape(painter: &Painter, rect: Rect, kind: M3eShapeKind, fil
     );
 }
 
-/// Paints an M3E expressive time-of-day badge (`Cookie12` + vector sun for 06:00..=17:59,
-/// `SoftBurst` + crescent moon & triangulated 4-point star for evening/night) using strictly UNORM-safe opaque colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TimeOfDay {
+    Morning,
+    Midday,
+    Evening,
+    Night,
+}
+
+impl TimeOfDay {
+    pub(super) fn from_hour(hour: u8) -> Self {
+        match hour {
+            5..=10 => Self::Morning,
+            11..=16 => Self::Midday,
+            17..=20 => Self::Evening,
+            _ => Self::Night,
+        }
+    }
+}
+
+/// Paints the four time-of-day badges with filled M3E geometry.
 pub fn paint_time_of_day_emblem(
     painter: &Painter,
     center: Pos2,
@@ -2981,98 +3126,128 @@ pub fn paint_time_of_day_emblem(
 ) {
     let r = radius.max(8.0);
     let badge_rect = Rect::from_center_size(center, Vec2::splat(r * 2.0));
-    let is_day = (6..=17).contains(&hour);
-    let kind = if is_day {
-        M3eShapeKind::Cookie12
-    } else {
-        M3eShapeKind::SoftBurst
+    let period = TimeOfDay::from_hour(hour);
+    let kind = match period {
+        TimeOfDay::Morning => M3eShapeKind::Cookie9,
+        TimeOfDay::Midday => M3eShapeKind::Cookie12,
+        TimeOfDay::Evening => M3eShapeKind::PuffyDiamond,
+        TimeOfDay::Night => M3eShapeKind::SoftBurst,
     };
     paint_filled_shape(painter, badge_rect, kind, badge_fill);
 
-    if is_day {
-        painter.circle_filled(center, r * 0.24, icon_color);
-        let ray_stroke = Stroke::new((r * 0.09).clamp(1.4, 2.4), icon_color);
-        let inner = r * 0.36;
-        let outer = r * 0.54;
-        for i in 0..8 {
-            let ang = (i as f32) * (TAU / 8.0);
-            let (s, c) = ang.sin_cos();
-            painter.line_segment(
-                [
-                    pos2(center.x + c * inner, center.y + s * inner),
-                    pos2(center.x + c * outer, center.y + s * outer),
-                ],
-                ray_stroke,
+    match period {
+        TimeOfDay::Morning => {
+            let horizon = center + vec2(0.0, r * 0.14);
+            let dome = (0..=24)
+                .map(|step| {
+                    let (s, c) = (PI + PI * step as f32 / 24.0).sin_cos();
+                    horizon + vec2(c * r * 0.34, s * r * 0.46)
+                })
+                .collect();
+            painter.add(Shape::convex_polygon(dome, icon_color, Stroke::NONE));
+            let pill = Rect::from_center_size(horizon + vec2(0.0, r * 0.15), vec2(r, r * 0.13));
+            painter.rect_filled(pill, pill.height() * 0.5, icon_color);
+        }
+        TimeOfDay::Midday => {
+            paint_filled_shape(
+                painter,
+                Rect::from_center_size(center, Vec2::splat(r * 1.14)),
+                M3eShapeKind::Sunny,
+                icon_color,
             );
+            let warm_core = mix_rgb(badge_fill, Color32::from_rgb(255, 190, 79), 0.55);
+            painter.circle_filled(center, r * 0.24, warm_core);
         }
-    } else {
-        let moon_c = pos2(center.x - r * 0.07, center.y + r * 0.04);
-        painter.circle_filled(moon_c, r * 0.36, icon_color);
-        painter.circle_filled(
-            pos2(moon_c.x + r * 0.17, moon_c.y - r * 0.13),
-            r * 0.29,
-            badge_fill,
-        );
-        // Smooth cubic-Bézier 4-point star sparkle with AA feather ring.
-        let star_c = pos2(center.x + r * 0.29, center.y - r * 0.25);
-        let sr = (r * 0.20).max(2.8);
-        let si = sr * 0.24;
-        let tips = [
-            pos2(star_c.x, star_c.y - sr),
-            pos2(star_c.x + sr, star_c.y),
-            pos2(star_c.x, star_c.y + sr),
-            pos2(star_c.x - sr, star_c.y),
-        ];
-        let mut ring = Vec::with_capacity(32);
-        for seg in 0..4usize {
-            let p0 = tips[seg];
-            let p3 = tips[(seg + 1) % 4];
-            let ctrl = pos2(
-                star_c.x + (if seg == 0 || seg == 1 { si } else { -si }),
-                star_c.y + (if seg == 1 || seg == 2 { si } else { -si }),
-            );
-            let cb = CubicBezier {
-                p0: [p0.x, p0.y],
-                p1: [p0.x + (ctrl.x - p0.x) * 0.72, p0.y + (ctrl.y - p0.y) * 0.72],
-                p2: [p3.x + (ctrl.x - p3.x) * 0.72, p3.y + (ctrl.y - p3.y) * 0.72],
-                p3: [p3.x, p3.y],
-            };
-            for s in 0..8usize {
-                let pt = cb.eval(s as f32 / 8.0);
-                ring.push(pos2(pt[0], pt[1]));
-            }
+        TimeOfDay::Evening => {
+            painter.circle_filled(center - vec2(r * 0.06, r * 0.13), r * 0.35, icon_color);
+            let cloud = mix_rgb(badge_fill, icon_color, 0.58);
+            let pill =
+                Rect::from_center_size(center + vec2(0.0, r * 0.24), vec2(r * 1.09, r * 0.28));
+            painter.rect_filled(pill, pill.height() * 0.5, cloud);
+            painter.circle_filled(center + vec2(r * 0.17, r * 0.15), r * 0.21, cloud);
         }
-        let rn = ring.len();
-        let mut star_mesh = Mesh::default();
-        star_mesh.vertices.reserve(2 * rn + 1);
-        for &pt in &ring {
-            star_mesh.vertices.push(Vertex { pos: pt, uv: WHITE_UV, color: icon_color });
-        }
-        for &pt in &ring {
-            let out_dir = (pt - star_c).normalized();
-            star_mesh.vertices.push(Vertex {
-                pos: pt + out_dir * 0.9,
-                uv: WHITE_UV,
-                color: Color32::TRANSPARENT,
-            });
-        }
-        let c_idx = (2 * rn) as u32;
-        star_mesh.vertices.push(Vertex { pos: star_c, uv: WHITE_UV, color: icon_color });
-        let rn_u = rn as u32;
-        for i in 0..rn_u {
-            let next = (i + 1) % rn_u;
-            let oc = rn_u + i;
-            let on = rn_u + next;
-            star_mesh.indices.extend_from_slice(&[c_idx, i, next]);
-            star_mesh.indices.extend_from_slice(&[i, oc, on, i, on, next]);
-        }
-        painter.add(Shape::mesh(star_mesh));
-        painter.circle_filled(
-            pos2(center.x + r * 0.42, center.y - r * 0.05),
-            (r * 0.055).max(1.0),
-            icon_color,
-        );
+        TimeOfDay::Night => paint_night_emblem(painter, center, r, badge_fill, icon_color),
     }
+}
+
+fn paint_night_emblem(
+    painter: &Painter,
+    center: Pos2,
+    r: f32,
+    badge_fill: Color32,
+    icon_color: Color32,
+) {
+    let moon_c = pos2(center.x - r * 0.07, center.y + r * 0.04);
+    painter.circle_filled(moon_c, r * 0.36, icon_color);
+    painter.circle_filled(
+        pos2(moon_c.x + r * 0.17, moon_c.y - r * 0.13),
+        r * 0.29,
+        badge_fill,
+    );
+    // Smooth cubic-Bézier 4-point star sparkle with AA feather ring.
+    let star_c = pos2(center.x + r * 0.29, center.y - r * 0.25);
+    let sr = (r * 0.20).max(2.8);
+    let si = sr * 0.24;
+    let tips = [
+        pos2(star_c.x, star_c.y - sr),
+        pos2(star_c.x + sr, star_c.y),
+        pos2(star_c.x, star_c.y + sr),
+        pos2(star_c.x - sr, star_c.y),
+    ];
+    let mut ring = Vec::with_capacity(32);
+    for seg in 0..4usize {
+        let p0 = tips[seg];
+        let p3 = tips[(seg + 1) % 4];
+        let ctrl = pos2(
+            star_c.x + (if seg == 0 || seg == 1 { si } else { -si }),
+            star_c.y + (if seg == 1 || seg == 2 { si } else { -si }),
+        );
+        let cb = CubicBezier {
+            p0: [p0.x, p0.y],
+            p1: [p0.x + (ctrl.x - p0.x) * 0.72, p0.y + (ctrl.y - p0.y) * 0.72],
+            p2: [p3.x + (ctrl.x - p3.x) * 0.72, p3.y + (ctrl.y - p3.y) * 0.72],
+            p3: [p3.x, p3.y],
+        };
+        for s in 0..8usize {
+            let pt = cb.eval(s as f32 / 8.0);
+            ring.push(pos2(pt[0], pt[1]));
+        }
+    }
+    let rn = ring.len();
+    let mut star_mesh = Mesh::default();
+    star_mesh.vertices.reserve(2 * rn + 1);
+    for &pt in &ring {
+        star_mesh.vertices.push(Vertex {
+            pos: pt,
+            uv: WHITE_UV,
+            color: icon_color,
+        });
+    }
+    for &pt in &ring {
+        let out_dir = (pt - star_c).normalized();
+        star_mesh.vertices.push(Vertex {
+            pos: pt + out_dir * 0.9,
+            uv: WHITE_UV,
+            color: Color32::TRANSPARENT,
+        });
+    }
+    let c_idx = (2 * rn) as u32;
+    star_mesh.vertices.push(Vertex {
+        pos: star_c,
+        uv: WHITE_UV,
+        color: icon_color,
+    });
+    let rn_u = rn as u32;
+    for i in 0..rn_u {
+        let next = (i + 1) % rn_u;
+        let oc = rn_u + i;
+        let on = rn_u + next;
+        star_mesh.indices.extend_from_slice(&[c_idx, i, next]);
+        star_mesh
+            .indices
+            .extend_from_slice(&[i, oc, on, i, on, next]);
+    }
+    painter.add(Shape::mesh(star_mesh));
 }
 
 fn cached_polygons() -> &'static [ShapePolygon; SHAPE_COUNT] {
@@ -4396,6 +4571,34 @@ mod tests {
     }
 
     #[test]
+    fn time_of_day_emblems_cover_all_hours_and_use_filled_shapes() {
+        let periods = [
+            (5..=10, TimeOfDay::Morning),
+            (11..=16, TimeOfDay::Midday),
+            (17..=20, TimeOfDay::Evening),
+        ];
+        for hour in 0..24 {
+            let expected = periods.iter().find(|(hours, _)| hours.contains(&hour))
+                .map_or(TimeOfDay::Night, |(_, period)| *period);
+            assert_eq!(TimeOfDay::from_hour(hour), expected);
+        }
+        let ctx = egui::Context::default();
+        let mut emblems = Vec::new();
+        for hour in [5, 11, 17, 21] {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paint_time_of_day_emblem(ui.painter(), pos2(50.0, 50.0), 17.0, hour, Color32::BLUE, Color32::WHITE);
+                });
+            });
+            let emblem: Vec<_> = output.shapes.into_iter().skip(1).map(|s| s.shape).collect();
+            assert!(emblem.len() >= 3);
+            assert!(emblem.iter().all(|shape| !matches!(shape, Shape::LineSegment { .. })));
+            assert!(!emblems.contains(&emblem));
+            emblems.push(emblem);
+        }
+    }
+
+    #[test]
     fn night_emblem_uses_triangulated_star_mesh_without_concave_convex_polygon() {
         let ctx = egui::Context::default();
         let palette = generate_palette(
@@ -4551,17 +4754,18 @@ mod tests {
         assert!(shuf_top <= 4.0 && shuf_bot >= h - 4.0, "Shuffle/Repeat must fit inside central swell: top={shuf_top}, bot={shuf_bot}");
         assert!(8.0 - shuf_top >= 4.0 && shuf_bot - (h - 8.0) >= 4.0, "expected >= 4px margin around transport controls");
 
-        // Verify submerged card wave stays strictly bounded and valid even on short rounded tiles.
+        // Verify both solid and feather vertices stay clipped on short rounded tiles.
         for (tw, th, r) in [(84.0_f32, 30.0_f32, 18_u8), (180.0, 96.0, 22), (260.0, 180.0, 32)] {
             let cr = CornerRadius::same(r);
-            for variant in 0..5u8 {
+            let size = vec2(tw, th);
+            let rect = Rect::from_min_size(Pos2::ZERO, size);
+            for shape in [SubmergedShape::Today, SubmergedShape::Week, SubmergedShape::Streak, SubmergedShape::Tracks, SubmergedShape::Heatmap, SubmergedShape::Clock, SubmergedShape::Note] {
                 for layer in 0..2u8 {
-                    let (rel_pts, _feather, _center, tris) =
-                        build_submerged_wave_mesh(tw, th, cr, variant, layer);
+                    let (rel_pts, feather, center, tris) = build_submerged_mesh(size, cr, shape, layer);
                     assert!(!tris.is_empty());
-                    for &[px, py] in &rel_pts {
-                        assert!(px.is_finite() && py.is_finite());
-                        assert!((0.0..=tw).contains(&px) && (0.0..=th).contains(&py));
+                    for &[x, y] in rel_pts.iter().chain(&feather).chain(&center) {
+                        let sdf = rounded_rect_sdf_per_corner(rect, cr, pos2(x + 0.5, y + 0.5));
+                        assert!(sdf <= 0.01, "{shape:?} layer={layer} escaped clip by {sdf}");
                     }
                 }
             }

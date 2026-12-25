@@ -27,6 +27,7 @@ use egui::{
 use crate::ui::artwork::{ArtworkCache, oklch_to_color, rgb_to_oklch};
 use crate::ui::classic::vector::{IconKey, paint_icon};
 use crate::ui::color::{mix_rgb, unorm_tint};
+use crate::ui::fonts::{font_display_slant, font_display_tall};
 use crate::ui::i18n::{M3eTextKey, m3e_text};
 use crate::ui::m3e::color::{M3ePalette, contrast_ratio};
 use crate::ui::m3e::controls::{
@@ -38,9 +39,9 @@ use crate::ui::m3e::controls::{
 };
 use crate::ui::m3e::motion::{FAST_EFFECTS, FAST_SPATIAL, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes::{
-    ExpressiveDiscMotion, HoverMorphTileState, M3eShapeKind, ShapePolygon,
+    ExpressiveDiscMotion, HoverMorphTileState, M3eShapeKind, ShapePolygon, SubmergedShape, TimeOfDay,
     paint_hover_morph_tile, paint_morphed_artwork, paint_rounded_clipped_shape_rotated,
-    paint_shape_shadow, paint_submerged_card_wave, paint_time_of_day_emblem,
+    paint_shape_shadow, paint_submerged_shape, paint_time_of_day_emblem,
 };
 use super::shell::{
     font_body as font_regular, font_display, font_display_round, font_medium, font_semibold,
@@ -121,6 +122,17 @@ pub enum BentoSurfaceRole {
 }
 
 impl BentoSurfaceRole {
+    fn tonal_level(self) -> u8 {
+        match self {
+            Self::SurfaceContainerLowest => 0,
+            Self::SurfaceContainerLow => 1,
+            Self::SurfaceContainer => 2,
+            Self::SurfaceContainerHigh => 3,
+            Self::SurfaceContainerHighest => 4,
+            Self::PrimaryContainer | Self::SecondaryContainer | Self::TertiaryContainer => 5,
+        }
+    }
+
     #[inline]
     pub const fn is_accent_container(self) -> bool {
         matches!(
@@ -328,7 +340,7 @@ fn candidate_roles_for_widget(
 /// Solves deterministic M3E 60-30-10 surface roles over visible Bento cards so:
 /// 1. Media-heavy cards (`Recent & Recommended`, `Up Next / Liked`) never use `primary_container`.
 /// 2. `Player Card` prioritizes elevated `surface_container_high`, and `Clock` carries the accent anchor.
-/// 3. No two edge-adjacent visible cards share the same surface role.
+/// 3. Edge-adjacent cards use distinct roles, with at least two tonal steps preferred.
 pub fn solve_bento_surface_roles(
     widgets: &[M3eWidgetPlacement],
     strategy: M3eBentoColorStrategy,
@@ -349,11 +361,9 @@ pub fn solve_bento_surface_roles(
     }
 
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| {
-        adj[b]
-            .len()
-            .cmp(&adj[a].len())
-            .then_with(|| cards[a].id.cmp(&cards[b].id))
+    order.sort_by_key(|&i| {
+        let anchor = !matches!(cards[i].id.as_str(), WIDGET_CLOCK | WIDGET_PLAYER_CONTROLS);
+        (anchor, std::cmp::Reverse(adj[i].len()), cards[i].id.as_str())
     });
 
     let mut assigned: Vec<Option<BentoSurfaceRole>> = vec![None; n];
@@ -369,7 +379,20 @@ pub fn solve_bento_surface_roles(
             return true;
         }
         let u = order[depth];
-        for &role in candidate_roles_for_widget(&cards[u].id, strategy) {
+        let mut candidates = candidate_roles_for_widget(&cards[u].id, strategy).to_vec();
+        if !matches!(cards[u].id.as_str(), WIDGET_CLOCK | WIDGET_PLAYER_CONTROLS) {
+            candidates.sort_by_key(|role| {
+                adj[u]
+                    .iter()
+                    .filter_map(|&v| assigned[v])
+                    .map(|neighbor| {
+                        let gap = role.tonal_level().abs_diff(neighbor.tonal_level());
+                        2_u8.saturating_sub(gap)
+                    })
+                    .sum::<u8>()
+            });
+        }
+        for role in candidates {
             let clash = adj[u]
                 .iter()
                 .any(|&v| assigned[v].is_some_and(|r| r == role));
@@ -1836,17 +1859,17 @@ pub fn render_bento_canvas(
                                     card_r,
                                     role,
                                 ),
-                                WIDGET_CLOCK => render_clock_widget(
-                                    ui,
-                                    cell_rect,
-                                    &placement,
-                                    config,
-                                    bento.edit_mode,
-                                    &input,
-                                    card_r,
-                                    role,
-                                    &mut out,
-                                ),
+                                WIDGET_CLOCK => {
+                                    out.coarse_repaint_after = render_clock_widget(
+                                        ui,
+                                        cell_rect,
+                                        config,
+                                        bento.edit_mode,
+                                        &input,
+                                        card_r,
+                                        role,
+                                    );
+                                }
                                 WIDGET_NOTE => render_note_widget(
                                     ui,
                                     cell_rect,
@@ -4179,7 +4202,7 @@ fn format_stat_duration_parts(secs: u64, lang: AppLanguage) -> Vec<(String, &'st
 fn render_heatmap_widget(
     ui: &mut Ui,
     card_rect: Rect,
-    _config: &M3eConfig,
+    config: &M3eConfig,
     edit_mode: bool,
     input: &BentoRenderInput<'_>,
     card_r: CornerRadius,
@@ -4188,6 +4211,17 @@ fn render_heatmap_widget(
     let palette = input.palette;
     let (card_fill, card_fg, _) = role.resolve(palette);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
+    if config.block_decor_level != M3eBlockDecorLevel::Off {
+        let alpha = block_decor_alpha(config.block_decor_level, 0.08);
+        paint_submerged_shape(
+            ui.painter(),
+            card_rect,
+            card_r,
+            SubmergedShape::Heatmap,
+            unorm_tint(card_fg, alpha * 0.55),
+            unorm_tint(card_fg, alpha * 0.80),
+        );
+    }
     let safe_pad_x = super::controls::optical_safe_pad_x(f32::from(card_r.nw));
     let inner = card_rect.shrink2(vec2(safe_pad_x, 12.0));
     let edit_inset = if edit_mode { 26.0 } else { 0.0 };
@@ -4213,7 +4247,7 @@ fn render_heatmap_widget(
                     ui.label(
                         RichText::new(badge)
                             .font(font_mono_bold(ui.ctx(), 11.0))
-                            .color(palette.primary),
+                            .color(card_fg),
                     );
                 });
             });
@@ -4221,27 +4255,19 @@ fn render_heatmap_widget(
             ui.add_space(6.0);
 
             let avail_rect = ui.available_rect_before_wrap();
-            let avail_w = avail_rect.width().max(64.0);
-            let avail_h = avail_rect.height().max(48.0);
-            let cell_gap = 3.0_f32;
-            let max_cell_h = ((avail_h - cell_gap * 6.0) / 7.0).clamp(4.5, 22.0);
-            let weeks = (((avail_w + cell_gap) / (max_cell_h + cell_gap)).floor() as usize)
-                .clamp(8, 26);
-            let cell_sz = ((avail_w - cell_gap * (weeks as f32 - 1.0)) / weeks as f32)
-                .min(max_cell_h)
-                .max(4.5);
-            let grid_w = weeks as f32 * cell_sz + (weeks as f32 - 1.0) * cell_gap;
-            let grid_h = 7.0 * cell_sz + 6.0 * cell_gap;
-            let x_off = ((avail_w - grid_w) * 0.5).max(0.0);
-            let y_off = ((avail_h - grid_h) * 0.5).max(0.0);
-            let grid_rect = Rect::from_min_size(
-                pos2(avail_rect.left() + x_off, avail_rect.top() + y_off),
-                vec2(grid_w, grid_h),
-            );
-            let _ = ui.allocate_rect(avail_rect, Sense::hover());
-            if !ui.is_rect_visible(avail_rect) {
+            if avail_rect.width() < 32.0 || avail_rect.height() < 21.0 || !ui.is_rect_visible(avail_rect) {
                 return;
             }
+            let cell_gap = (avail_rect.height() * 0.025).clamp(2.0, 4.0);
+            let cell_h = (avail_rect.height() - cell_gap * 6.0) / 7.0;
+            let stride = cell_h.clamp(8.0, 26.0) + cell_gap;
+            let weeks = (((avail_rect.width() + cell_gap) / stride).round() as usize).clamp(8, 52);
+            let cell_w = (avail_rect.width() - cell_gap * (weeks - 1) as f32) / weeks as f32;
+            let cell_size = vec2(cell_w, cell_h);
+            let cell_r = CornerRadius::same((cell_size.min_elem() * 0.25).round().min(5.0) as u8);
+            let empty = mix_rgb(card_fill, card_fg, 0.14);
+            let unavailable = unorm_tint(card_fg, 0.06);
+            let _ = ui.allocate_rect(avail_rect, Sense::hover());
 
             let stats_by_date: HashMap<&str, &DailyListeningStat> = input
                 .listening_stats
@@ -4266,7 +4292,8 @@ fn render_heatmap_widget(
             };
             let today_row = usize::from(now.weekday.min(6));
             let today_idx = (weeks - 1) * 7 + today_row;
-            let cell_r = CornerRadius::same((cell_sz * 0.25).round().clamp(2.0, 5.0) as u8);
+            // The application refreshes this snapshot with a 112-day lookback.
+            let first_known_date = offset_ymd(&today_str, -112).unwrap_or_else(|| today_str.clone());
 
             for w in 0..weeks {
                 for d in 0..7_usize {
@@ -4276,10 +4303,10 @@ fn render_heatmap_widget(
                     }
                     let cell_rect = Rect::from_min_size(
                         pos2(
-                            grid_rect.left() + w as f32 * (cell_sz + cell_gap),
-                            grid_rect.top() + d as f32 * (cell_sz + cell_gap),
+                            avail_rect.left() + w as f32 * (cell_w + cell_gap),
+                            avail_rect.top() + d as f32 * (cell_h + cell_gap),
                         ),
-                        Vec2::splat(cell_sz),
+                        cell_size,
                     );
                     if !ui.is_rect_visible(cell_rect) {
                         continue;
@@ -4304,10 +4331,13 @@ fn render_heatmap_widget(
                             1.0
                         }
                     };
-                    let fill = if level <= 0.0 {
-                        palette.surface_container_high
+                    let known = stat.is_some() || ymd >= first_known_date;
+                    let fill = if !known {
+                        unavailable
+                    } else if level <= 0.0 {
+                        empty
                     } else {
-                        mix_rgb(palette.surface_container_high, palette.primary, level)
+                        mix_rgb(empty, palette.primary, level)
                     };
 
                     let resp = ui.interact(
@@ -4325,9 +4355,11 @@ fn render_heatmap_widget(
                         );
                     }
                     let mins = secs / 60;
-                    let tip = match input.lang {
-                        AppLanguage::Vi => format!("{ymd} · {mins} phút · {tracks} bài"),
-                        AppLanguage::En => format!("{ymd} · {mins} min · {tracks} tracks"),
+                    let tip = match (input.lang, known) {
+                        (AppLanguage::Vi, true) => format!("{ymd} · {mins} phút · {tracks} bài"),
+                        (AppLanguage::En, true) => format!("{ymd} · {mins} min · {tracks} tracks"),
+                        (AppLanguage::Vi, false) => format!("{ymd} · Không có dữ liệu"),
+                        (AppLanguage::En, false) => format!("{ymd} · History unavailable"),
                     };
                     resp.on_hover_text(tip);
                 }
@@ -4336,7 +4368,7 @@ fn render_heatmap_widget(
     );
 }
 
-/// Computes 4 harmonious stepped tonal fills `(tile_bg, tile_fg, wave_back, wave_front)`
+/// Computes 4 harmonious stepped tonal fills `(tile_bg, tile_fg, watermark_back, watermark_front)`
 /// within the active primary hue family, differentiating adjacent tiles via clear
 /// Lightness + Chroma steps rather than opposing hues.
 pub(crate) fn stats_tile_tones(
@@ -4373,23 +4405,6 @@ pub(crate) fn stats_tile_tones(
         ]
     };
 
-    let pick_fg = |bg: Color32| {
-        let preferred = if is_dark {
-            palette.on_primary_container
-        } else {
-            palette.on_surface
-        };
-        if contrast_ratio(preferred, bg) >= 4.5 {
-            preferred
-        } else if contrast_ratio(palette.on_surface, bg) >= 4.5 {
-            palette.on_surface
-        } else if contrast_ratio(Color32::WHITE, bg) >= contrast_ratio(Color32::BLACK, bg) {
-            Color32::WHITE
-        } else {
-            Color32::BLACK
-        }
-    };
-
     std::array::from_fn(|i| {
         let (l, c_mul, wave_dl) = steps[i];
         let c = if is_mono {
@@ -4398,14 +4413,41 @@ pub(crate) fn stats_tile_tones(
             (base_c * c_mul).clamp(0.014, if is_dark { 0.135 } else { 0.095 })
         };
         let bg = oklch_to_color(l, c, base_h);
-        let fg = pick_fg(bg);
         let wave_c = if is_mono { 0.0 } else { (c * 1.18).min(0.15) };
         let w_back_rgb = oklch_to_color((l + wave_dl * 0.72).clamp(0.14, 0.96), wave_c, base_h);
         let w_front_rgb = oklch_to_color((l + wave_dl * 1.25).clamp(0.10, 0.94), wave_c, base_h);
-        let wave_back = unorm_tint(w_back_rgb, if is_dark { 0.44 } else { 0.48 });
-        let wave_front = unorm_tint(w_front_rgb, if is_dark { 0.62 } else { 0.64 });
+        let wave_back = mix_rgb(bg, w_back_rgb, 0.46);
+        let wave_front = mix_rgb(wave_back, w_front_rgb, 0.62);
+        let preferred = if is_dark { palette.on_primary_container } else { palette.on_surface };
+        let fg = [preferred, palette.on_surface, Color32::WHITE, Color32::BLACK]
+            .into_iter()
+            .find(|&ink| [bg, wave_back, wave_front].into_iter().all(|tone| contrast_ratio(ink, tone) >= 4.5))
+            .unwrap_or(preferred);
         (bg, fg, wave_back, wave_front)
     })
+}
+
+fn single_line_job(text: &str, font: FontId, color: Color32, width: f32) -> LayoutJob {
+    let mut job = LayoutJob::simple(text.into(), font, color, width);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job
+}
+
+fn stats_tile_labels(lang: AppLanguage, inner_width: f32) -> [&'static str; 4] {
+    if inner_width < 112.0 {
+        return match lang {
+            AppLanguage::En => ["Today", "7d", "Streak", "Tracks"],
+            AppLanguage::Vi => ["Nay", "7 ngày", "Chuỗi", "Bài"],
+        };
+    }
+    [
+        M3eTextKey::StatToday,
+        M3eTextKey::StatLast7Days,
+        M3eTextKey::StatStreak,
+        M3eTextKey::StatTotalTracks,
+    ]
+    .map(|key| m3e_text(lang, key))
 }
 
 fn render_stats_widget(
@@ -4460,31 +4502,34 @@ fn render_stats_widget(
                 AppLanguage::En => "tracks",
             };
             let items = [
-                (m3e_text(input.lang, M3eTextKey::StatToday), today_parts),
-                (m3e_text(input.lang, M3eTextKey::StatLast7Days), last7_parts),
-                (m3e_text(input.lang, M3eTextKey::StatStreak), vec![(streak_num, streak_unit)]),
-                (
-                    m3e_text(input.lang, M3eTextKey::StatTotalTracks),
-                    vec![(stats.total_tracks.to_string(), total_unit)],
-                ),
+                (SubmergedShape::Today, today_parts),
+                (SubmergedShape::Week, last7_parts),
+                (SubmergedShape::Streak, vec![(streak_num, streak_unit)]),
+                (SubmergedShape::Tracks, vec![(stats.total_tracks.to_string(), total_unit)]),
             ];
 
-            let avail_w = ui.available_width().max(80.0);
-            let avail_h = ui.available_height().max(48.0);
+            let avail_w = ui.available_width();
+            let avail_h = ui.available_height();
+            if avail_w < 48.0 || avail_h < 30.0 {
+                return;
+            }
             let (cols, rows) = if (avail_w >= 420.0 && avail_h < 150.0)
                 || avail_w / avail_h.max(1.0) >= 2.8
             {
                 (4_usize, 1_usize)
-            } else if avail_h / avail_w.max(1.0) >= 1.5 || avail_w < 190.0 {
+            } else if avail_h / avail_w >= 1.5 || (avail_w < 126.0 && avail_h >= 136.0) {
                 (1_usize, 4_usize)
             } else {
                 (2_usize, 2_usize)
             };
             let gap = 8.0_f32;
-            let tile_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(40.0);
-            let tile_h = ((avail_h - gap * (rows as f32 - 1.0)) / rows as f32).max(28.0);
+            let tile_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
+            let tile_h = (avail_h - gap * (rows as f32 - 1.0)) / rows as f32;
+            let pad_x = (tile_w * 0.11).clamp(4.0, 12.0);
             let pad_y = (tile_h * 0.11).clamp(4.0, 10.0);
-            let text_budget_h = (tile_h - pad_y * 2.0).max(18.0);
+            let text_budget_h = tile_h - pad_y * 2.0;
+            let text_w = tile_w - pad_x * 2.0;
+            let labels = stats_tile_labels(input.lang, text_w);
             let label_size = (text_budget_h * 0.24).clamp(8.5, 12.5);
             let val_size = if tile_h >= 62.0 {
                 (text_budget_h * 0.56).clamp(26.0, 38.0)
@@ -4500,9 +4545,8 @@ fn render_stats_widget(
                     ui.spacing_mut().item_spacing.x = gap;
                     for c in 0..cols {
                         let idx = r * cols + c;
-                        let (label, parts) = &items[idx];
+                        let (shape, parts) = &items[idx];
                         let (tile_bg, tile_fg, wave_back, wave_front) = tones[idx];
-                        let tile_muted = unorm_tint(tile_fg, 0.76);
                         let (tile_rect, _) =
                             ui.allocate_exact_size(vec2(tile_w, tile_h), Sense::hover());
                         if !ui.is_rect_visible(tile_rect) {
@@ -4510,13 +4554,12 @@ fn render_stats_widget(
                         }
                         ui.painter().rect_filled(tile_rect, tile_r, tile_bg);
 
-                        // Single clean submerged two-tone organic wave filling 50–70% of tile background.
                         if config.block_decor_level != M3eBlockDecorLevel::Off {
-                            paint_submerged_card_wave(
+                            paint_submerged_shape(
                                 ui.painter(),
                                 tile_rect,
                                 tile_r,
-                                idx as u8,
+                                *shape,
                                 wave_back,
                                 wave_front,
                             );
@@ -4524,14 +4567,13 @@ fn render_stats_widget(
 
                         let clipped =
                             ui.painter().with_clip_rect(tile_rect.intersect(ui.clip_rect()));
-                        let text_rect = tile_rect.shrink2(vec2(12.0, pad_y));
-                        let text_w = text_rect.width().max(24.0);
-                        let lbl_g = ui.painter().layout(
-                            (*label).to_string(),
+                        let text_rect = tile_rect.shrink2(vec2(pad_x, pad_y));
+                        let lbl_g = clipped.layout_job(single_line_job(
+                            labels[idx],
                             font_medium(ui.ctx(), label_size),
-                            tile_muted,
+                            tile_fg,
                             text_w,
-                        );
+                        ));
                         let build_pair_galleys = |sz: f32| -> (Vec<(egui::Galley, egui::Galley)>, f32, f32) {
                             let unit_sz = (sz * 0.35).clamp(8.5, 13.5);
                             let mut total_w = 0.0_f32;
@@ -4546,7 +4588,7 @@ fn render_stats_widget(
                                 let ug = ui.painter().layout_no_wrap(
                                     (*unit).to_string(),
                                     font_medium(ui.ctx(), unit_sz),
-                                    tile_muted,
+                                    tile_fg,
                                 );
                                 if pi > 0 {
                                     total_w += 6.0;
@@ -4574,7 +4616,7 @@ fn render_stats_widget(
                         let content_center_y = content_top + text_budget_h * 0.5;
                         let start_y = (content_center_y - total_txt_h * 0.5).max(content_top);
                         let val_y = start_y + (total_txt_h - val_h);
-                        clipped.galley(pos2(text_rect.left(), start_y), lbl_g, tile_muted);
+                        clipped.galley(pos2(text_rect.left(), start_y), lbl_g, tile_fg);
                         let mut cur_x = text_rect.left();
                         for (pi, (ng, ug)) in pair_galleys.into_iter().enumerate() {
                             if pi > 0 {
@@ -4587,7 +4629,7 @@ fn render_stats_widget(
                             let unit_y = val_y + (nh - uh) * 0.84;
                             clipped.galley(pos2(cur_x, val_y), std::sync::Arc::new(ng), tile_fg);
                             cur_x += nw + 2.0;
-                            clipped.galley(pos2(cur_x, unit_y), std::sync::Arc::new(ug), tile_muted);
+                            clipped.galley(pos2(cur_x, unit_y), std::sync::Arc::new(ug), tile_fg);
                             cur_x += uw;
                         }
                     }
@@ -4597,76 +4639,56 @@ fn render_stats_widget(
     );
 }
 
-/// Computes unclipped `(center, radius)` for the Clock time-of-day emblem, keeping `1.54×`
-/// concentric echo rings strictly inside `card_rect` with safe corner clearance.
-pub(crate) fn compute_clock_emblem_geometry(
-    card_rect: Rect,
-    wide_horiz: bool,
-    edit_inset: f32,
-) -> (Pos2, f32) {
-    let inner = card_rect.shrink2(vec2(18.0, 14.0));
-    if wide_horiz {
-        let badge_r = (inner.height() * 0.22)
-            .clamp(12.0, 20.0)
-            .min((card_rect.height() * 0.46) / 1.65)
-            .max(8.0);
-        let inset = (badge_r * 1.65).max(20.0);
-        let cx = (card_rect.left() + inset.max(24.0)).min(card_rect.center().x);
-        let cy = card_rect
-            .center()
-            .y
-            .clamp(card_rect.top() + inset, (card_rect.bottom() - inset).max(card_rect.top() + inset));
-        (pos2(cx, cy), badge_r)
-    } else {
-        let badge_r = (inner.height() * 0.13)
-            .clamp(10.0, 17.0)
-            .min((card_rect.height() * 0.45) / 1.65)
-            .max(8.0);
-        let inset_x = (badge_r * 1.65).max(21.0 + badge_r * 0.35);
-        let inset_y = (badge_r * 1.65).max(18.0);
-        let cx = (card_rect.right() - edit_inset - inset_x).max(card_rect.left() + inset_x);
-        let cy = (card_rect.top() + inset_y).min((card_rect.bottom() - inset_y).max(card_rect.top() + inset_y));
-        (pos2(cx, cy), badge_r)
+fn fit_clock_text(
+    bounds: Vec2,
+    layout: impl Fn(f32) -> std::sync::Arc<egui::Galley>,
+) -> std::sync::Arc<egui::Galley> {
+    let mut size = 32.0;
+    let mut galley = layout(size);
+    // Fit visible digit bounds because display faces leave different amounts of leading.
+    for _ in 0..3 {
+        let ink = galley.mesh_bounds.size();
+        let scale = (bounds.x / ink.x.max(1.0)).min(bounds.y / ink.y.max(1.0));
+        if (scale - 1.0).abs() < 0.015 {
+            break;
+        }
+        size = (size * scale).max(1.0);
+        galley = layout(size);
     }
+    galley
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_clock_widget(
     ui: &mut Ui,
     card_rect: Rect,
-    placement: &M3eWidgetPlacement,
     config: &M3eConfig,
     edit_mode: bool,
     input: &BentoRenderInput<'_>,
     card_r: CornerRadius,
     role: BentoSurfaceRole,
-    out: &mut BentoRenderOutput,
-) {
+) -> Option<Duration> {
     let palette = input.palette;
-    let (card_fill, card_fg, card_muted) = role.resolve(palette);
-    let accent_second = if contrast_ratio(palette.primary, card_fill) >= 3.2 {
-        palette.primary
-    } else {
-        card_fg
-    };
+    let (card_fill, card_fg, _) = role.resolve(palette);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
-
     let now = local_now();
-    if input.window_visible_unminimized {
+    let repaint_after = input.window_visible_unminimized.then(|| {
         let secs_left = (60_u8.saturating_sub(now.second.min(59))).max(1);
-        out.coarse_repaint_after = Some(Duration::from_secs(u64::from(secs_left)));
-    }
+        Duration::from_secs(u64::from(secs_left))
+    });
 
     let safe_pad_x = super::controls::optical_safe_pad_x(f32::from(card_r.nw));
-    let inner = card_rect.shrink2(vec2(safe_pad_x, 14.0));
+    let inner = card_rect.shrink2(vec2(safe_pad_x, 12.0));
+    if inner.width() < 20.0 || inner.height() < 24.0 {
+        return repaint_after;
+    }
     let edit_inset = if edit_mode { 26.0 } else { 0.0 };
     let hh_str = format!("{:02}", now.hour);
     let mm_str = format!("{:02}", now.minute);
-    let greeting_key = match now.hour {
-        0..=4 | 22..=23 => M3eTextKey::GoodNight,
-        5..=11 => M3eTextKey::GoodMorning,
-        12..=17 => M3eTextKey::GoodAfternoon,
-        _ => M3eTextKey::GoodEvening,
+    let greeting_key = match TimeOfDay::from_hour(now.hour) {
+        TimeOfDay::Morning => M3eTextKey::GoodMorning,
+        TimeOfDay::Midday => M3eTextKey::GoodAfternoon,
+        TimeOfDay::Evening => M3eTextKey::GoodEvening,
+        TimeOfDay::Night => M3eTextKey::GoodNight,
     };
     let greeting_str = m3e_text(input.lang, greeting_key);
     let date_str = match input.lang {
@@ -4694,289 +4716,151 @@ fn render_clock_widget(
         }
     };
 
-    // Single soft submerged two-tone lower wave matching the active harmonious palette.
-    if config.block_decor_level != M3eBlockDecorLevel::Off {
-        let wave_a = block_decor_alpha(config.block_decor_level, 0.18);
-        paint_submerged_card_wave(
+    let wave_a = block_decor_alpha(config.block_decor_level, 0.10);
+    let direction = if input.is_dark {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
+    let wave_fill = mix_rgb(card_fill, direction, wave_a);
+    let accent = [
+        palette.primary,
+        palette.on_primary_container,
+        palette.on_surface,
+        card_fg,
+    ]
+    .into_iter()
+    .find(|&ink| contrast_ratio(ink, card_fill).min(contrast_ratio(ink, wave_fill)) >= 4.5)
+    .unwrap_or(card_fg);
+    if wave_a > 0.0 {
+        paint_submerged_shape(
             ui.painter(),
             card_rect,
             card_r,
-            4,
-            unorm_tint(palette.primary, wave_a * 0.72),
-            unorm_tint(palette.primary, wave_a * 1.12),
+            SubmergedShape::Clock,
+            mix_rgb(card_fill, direction, wave_a * 0.65),
+            wave_fill,
         );
     }
 
-    let wide_horiz = (placement.w >= 4 && placement.h == 2)
-        || (inner.width() / inner.height().max(1.0) >= 2.1 && inner.width() >= 250.0);
-
-    let (badge_fill, badge_icon) = if contrast_ratio(palette.primary, card_fill) >= 1.6 {
-        (palette.primary, palette.on_primary)
+    let painter = ui.painter().with_clip_rect(inner.intersect(ui.clip_rect()));
+    let compact = inner.height() < 62.0;
+    let header_height = if compact { 18.0 } else { 24.0 };
+    let show_emblem = !compact && inner.width() - edit_inset >= 94.0;
+    let header_right = inner.right() - edit_inset;
+    let header_width = header_right - inner.left();
+    let date_width = if compact {
+        header_width * 0.54
     } else {
-        (palette.primary_container, palette.on_primary_container)
+        header_width - if show_emblem { 32.0 } else { 0.0 }
     };
-    let card_painter = ui.painter().clone();
-    let paint_solid_emblem = |painter: &egui::Painter, center: Pos2, radius: f32| {
-        let card_clipped = painter.with_clip_rect(card_rect.intersect(painter.clip_rect()));
-        paint_time_of_day_emblem(
-            &card_clipped,
-            center,
-            radius,
-            now.hour,
-            badge_fill,
-            badge_icon,
-        );
-    };
-
-    let clock_ctx = ui.ctx().clone();
-    let layout_poster_time = |painter: &egui::Painter, sz: f32| {
-        let num_font = font_display_round(&clock_ctx, sz);
-        let mut job = LayoutJob::default();
-        job.append(
-            &hh_str,
-            0.0,
-            TextFormat {
-                font_id: num_font.clone(),
-                color: card_fg,
-                ..Default::default()
-            },
-        );
-        job.append(
-            ":",
-            0.0,
-            TextFormat {
-                font_id: font_display_round(&clock_ctx, sz * 0.84),
-                color: unorm_tint(card_fg, 0.50),
-                ..Default::default()
-            },
-        );
-        job.append(
-            &mm_str,
-            0.0,
-            TextFormat {
-                font_id: num_font,
-                color: accent_second,
-                ..Default::default()
-            },
-        );
-        painter.layout_job(job)
-    };
-
-    let paint_date_pill = |painter: &egui::Painter,
-                           origin: Pos2,
-                           max_w: f32,
-                           text: &str|
-     -> f32 {
-        let pill_fg = card_fg;
-        let mut job = LayoutJob::simple(
-            text.to_string(),
-            font_medium(&clock_ctx, 11.0),
-            pill_fg,
-            (max_w - 18.0).max(36.0),
-        );
-        job.wrap = egui::text::TextWrapping {
-            max_width: (max_w - 18.0).max(36.0),
-            max_rows: 1,
-            break_anywhere: false,
-            overflow_character: Some('…'),
+    if date_width >= 28.0 {
+        let date = painter.layout_job(single_line_job(
+            &date_str,
+            font_medium(ui.ctx(), 11.0),
+            card_fg,
+            date_width - 16.0,
+        ));
+        let rect = Rect::from_min_size(inner.min, vec2(date.size().x + 16.0, header_height));
+        let fill = mix_rgb(card_fill, card_fg, 0.08);
+        let fill = if contrast_ratio(fill, card_fg) >= 4.5 {
+            fill
+        } else {
+            wave_fill
         };
-        let g = painter.layout_job(job);
-        let pill_h = (g.size().y + 8.0).clamp(20.0, 24.0);
-        let pill_w = (g.size().x + 18.0).min(max_w.max(44.0));
-        let pill_rect = Rect::from_min_size(origin, vec2(pill_w, pill_h));
-        painter.rect_filled(
-            pill_rect,
-            CornerRadius::same((pill_h * 0.5).ceil() as u8),
-            unorm_tint(card_fg, 0.11),
-        );
+        painter.rect_filled(rect, header_height * 0.5, fill);
         painter.galley(
-            pos2(
-                pill_rect.left() + 9.0,
-                pill_rect.center().y - g.size().y * 0.5,
-            ),
-            g,
-            pill_fg,
+            pos2(rect.left() + 8.0, rect.center().y - date.size().y * 0.5),
+            date,
+            card_fg,
         );
-        pill_h
+    }
+    if show_emblem {
+        paint_time_of_day_emblem(
+            &painter,
+            pos2(header_right - 12.0, inner.top() + 12.0),
+            11.0,
+            now.hour,
+            palette.primary,
+            palette.on_primary,
+        );
+    }
+
+    let greeting_width = if compact { header_width - date_width - 4.0 } else { inner.width() };
+    let greeting = painter.layout_job(single_line_job(
+        greeting_str,
+        font_semibold(ui.ctx(), if compact { 10.0 } else { 12.5 }),
+        card_fg,
+        greeting_width.max(0.0),
+    ));
+    let greeting_pos = if compact {
+        pos2(inner.left() + date_width + 4.0, inner.top() + (header_height - greeting.size().y) * 0.5)
+    } else {
+        pos2(inner.left(), inner.bottom() - greeting.size().y)
     };
+    painter.galley(greeting_pos, greeting, card_fg);
 
-    ui.scope_builder(
-        UiBuilder::new().id_salt("m3e_v8_clock_inner").max_rect(inner),
-        |ui| {
-            ui.set_clip_rect(inner.intersect(ui.clip_rect()));
-
-            if wide_horiz {
-                let (badge_center, badge_r) =
-                    compute_clock_emblem_geometry(card_rect, true, edit_inset);
-                paint_solid_emblem(&card_painter, badge_center, badge_r);
-                let time_left = (badge_center.x + badge_r * 1.35 + 12.0).max(inner.left());
-                let right_min_w = (inner.width() * 0.28).clamp(92.0, 168.0);
-                let left_w = (inner.width() - (time_left - inner.left()) - right_min_w - 12.0)
-                    .clamp(88.0, inner.width() * 0.78);
-                let left_rect = Rect::from_min_size(
-                    pos2(time_left, inner.top()),
-                    vec2(left_w, inner.height()),
-                );
-                let right_rect = Rect::from_min_max(
-                    pos2(left_rect.right() + 12.0, inner.top()),
-                    pos2((inner.right() - edit_inset).max(left_rect.right() + 24.0), inner.bottom()),
-                );
-                let mut time_size = (inner.height() * 0.80).clamp(28.0, 86.0);
-                let mut g = layout_poster_time(ui.painter(), time_size);
-                for _ in 0..8 {
-                    if g.size().x <= left_w * 0.94 && g.size().y <= inner.height() * 0.94 {
-                        break;
-                    }
-                    if time_size <= 22.0 {
-                        break;
-                    }
-                    time_size = (time_size * 0.88).max(20.0);
-                    g = layout_poster_time(ui.painter(), time_size);
-                }
-                let clipped_left =
-                    ui.painter().with_clip_rect(left_rect.intersect(ui.clip_rect()));
-                clipped_left.galley(
-                    pos2(left_rect.left(), left_rect.center().y - g.size().y * 0.5),
-                    g,
-                    card_fg,
-                );
-
-                let greet_col = unorm_tint(card_fg, 0.92);
-                let mut greet_job = LayoutJob::simple(
-                    greeting_str.to_string(),
-                    font_semibold(ui.ctx(), 14.5),
-                    greet_col,
-                    right_rect.width().max(40.0),
-                );
-                greet_job.wrap = egui::text::TextWrapping {
-                    max_width: right_rect.width().max(40.0),
-                    max_rows: 1,
-                    break_anywhere: false,
-                    overflow_character: Some('…'),
-                };
-                let greet_g = ui.painter().layout_job(greet_job);
-                let pill_h = 22.0_f32;
-                let stack_h = pill_h + 6.0 + greet_g.size().y;
-                let stack_y = (right_rect.center().y - stack_h * 0.5).max(right_rect.top());
-                let clipped = ui.painter().with_clip_rect(right_rect.intersect(ui.clip_rect()));
-                let actual_pill_h =
-                    paint_date_pill(&clipped, pos2(right_rect.left(), stack_y), right_rect.width(), &date_str);
-                clipped.galley(
-                    pos2(right_rect.left(), stack_y + actual_pill_h + 6.0),
-                    greet_g,
-                    greet_col,
-                );
-            } else {
-                let (badge_center, badge_r) =
-                    compute_clock_emblem_geometry(card_rect, false, edit_inset);
-                let show_emblem = inner.width() >= 120.0 && inner.height() >= 84.0;
-                if show_emblem {
-                    paint_solid_emblem(&card_painter, badge_center, badge_r);
-                }
-                let clipped = ui.painter().with_clip_rect(inner.intersect(ui.clip_rect()));
-
-                // Top-left: Full-rounded date pill.
-                let pill_max_w = if show_emblem {
-                    (badge_center.x - badge_r * 1.15 - 8.0 - inner.left()).max(54.0)
-                } else {
-                    (inner.width() - edit_inset).max(54.0)
-                };
-                let pill_h = paint_date_pill(&clipped, inner.min, pill_max_w, &date_str);
-
-                // Bottom-left: single-line greeting.
-                let greet_col = card_muted;
-                let mut greet_job = LayoutJob::simple(
-                    greeting_str.to_string(),
-                    font_semibold(ui.ctx(), 12.5),
-                    greet_col,
-                    inner.width().max(54.0),
-                );
-                greet_job.wrap = egui::text::TextWrapping {
-                    max_width: inner.width().max(54.0),
-                    max_rows: 1,
-                    break_anywhere: false,
-                    overflow_character: Some('…'),
-                };
-                let greet_g = clipped.layout_job(greet_job);
-                let greet_h = greet_g.size().y;
-
-                let mid_top = inner.top() + pill_h + 6.0;
-                let mid_bot = (inner.bottom() - greet_h - 4.0).max(mid_top + 28.0);
-                let mid_h = (mid_bot - mid_top).max(28.0);
-                let stacked = inner.height() >= 118.0;
-
-                if stacked {
-                    // Cute Bubble-Stack: HH upper-left (+ soft `:`), MM playfully staggered lower-right.
-                    let mut ts = if config.expressive_decor_type {
-                        (mid_h * 0.64).clamp(36.0, 92.0)
-                    } else {
-                        (mid_h * 0.52).clamp(24.0, 64.0)
-                    };
-                    let layout_bubble = |sz: f32| {
-                        let f = font_display_round(ui.ctx(), sz);
-                        let hg = clipped.layout_no_wrap(hh_str.clone(), f.clone(), card_fg);
-                        let cg = clipped.layout_no_wrap(
-                            ":".to_string(),
-                            font_display_round(ui.ctx(), sz * 0.78),
-                            unorm_tint(card_fg, 0.48),
-                        );
-                        let mg = clipped.layout_no_wrap(mm_str.clone(), f, accent_second);
-                        (hg, cg, mg)
-                    };
-                    let (mut hg, mut cg, mut mg) = layout_bubble(ts);
-                    for _ in 0..8 {
-                        let line_step = hg.size().y * 0.76;
-                        let top_w = hg.size().x + cg.size().x + 4.0;
-                        if top_w <= inner.width() * 0.86
-                            && mg.size().x <= inner.width() * 0.84
-                            && line_step + mg.size().y <= mid_h
-                        {
-                            break;
-                        }
-                        if ts <= 20.0 {
-                            break;
-                        }
-                        ts = (ts * 0.88).max(18.0);
-                        (hg, cg, mg) = layout_bubble(ts);
-                    }
-                    let line_step = (hg.size().y * 0.76).max(20.0);
-                    let total_h = line_step + mg.size().y;
-                    let start_y = mid_top + ((mid_h - total_h) * 0.46).max(0.0);
-                    let hh_x = inner.left() + (inner.width() * 0.03).min(6.0);
-                    let colon_x = hh_x + hg.size().x + 2.0;
-                    let colon_y = start_y + (hg.size().y - cg.size().y) * 0.44;
-                    // Stagger MM playfully to the right so the card feels balanced and full.
-                    let mm_x = (inner.right() - mg.size().x - (inner.width() * 0.03).min(6.0))
-                        .max(inner.left() + (inner.width() - mg.size().x) * 0.55);
-
-                    clipped.galley(pos2(hh_x, start_y), hg, card_fg);
-                    clipped.galley(pos2(colon_x, colon_y), cg, unorm_tint(card_fg, 0.48));
-                    clipped.galley(pos2(mm_x, start_y + line_step), mg, accent_second);
-                } else {
-                    let mut time_size = (mid_h * 0.88).clamp(22.0, 78.0);
-                    let mut time_g = layout_poster_time(&clipped, time_size);
-                    for _ in 0..8 {
-                        if time_g.size().x <= inner.width() * 0.92 && time_g.size().y <= mid_h {
-                            break;
-                        }
-                        if time_size <= 18.0 {
-                            break;
-                        }
-                        time_size = (time_size * 0.88).max(18.0);
-                        time_g = layout_poster_time(&clipped, time_size);
-                    }
-                    let ty = mid_top + ((mid_h - time_g.size().y) * 0.5).max(0.0);
-                    clipped.galley(pos2(inner.left(), ty), time_g, card_fg);
-                }
-
-                clipped.galley(
-                    pos2(inner.left(), (inner.bottom() - greet_h).max(inner.top())),
-                    greet_g,
-                    greet_col,
-                );
-            }
-        },
+    let digits = Rect::from_min_max(
+        pos2(inner.left(), inner.top() + header_height + 2.0),
+        pos2(inner.right(), if compact { inner.bottom() } else { greeting_pos.y - 4.0 }),
     );
+    if digits.height() <= 2.0 {
+        return repaint_after;
+    }
+    if card_rect.width() / card_rect.height() >= 1.25 {
+        let fit = fit_clock_text(vec2(digits.width() * 0.98, digits.height()), |size| {
+            let mut job = LayoutJob::default();
+            job.append(
+                &hh_str,
+                0.0,
+                TextFormat::simple(font_display_tall(ui.ctx(), size), card_fg),
+            );
+            job.append(
+                ":",
+                size * 0.025,
+                TextFormat::simple(font_display_round(ui.ctx(), size * 0.83), card_fg),
+            );
+            job.append(
+                &mm_str,
+                size * 0.025,
+                TextFormat::simple(font_display_round(ui.ctx(), size), accent),
+            );
+            painter.layout_job(job)
+        });
+        painter.galley(
+            digits.center() - fit.mesh_bounds.center().to_vec2(),
+            fit,
+            card_fg,
+        );
+    } else {
+        let gap = (digits.height() * 0.035).clamp(2.0, 8.0);
+        let width = (card_rect.width() * 0.84).min(digits.width());
+        let bounds = vec2(width, ((digits.height() - gap) * 0.5).max(1.0));
+        let hours = fit_clock_text(bounds, |size| {
+            painter.layout_no_wrap(hh_str.clone(), font_display_round(ui.ctx(), size), card_fg)
+        });
+        let minutes = fit_clock_text(bounds, |size| {
+            let font = if config.expressive_decor_type {
+                font_display_slant(ui.ctx(), size)
+            } else {
+                font_display_tall(ui.ctx(), size)
+            };
+            painter.layout_no_wrap(mm_str.clone(), font, accent)
+        });
+        let stack_h = hours.mesh_bounds.height() + gap + minutes.mesh_bounds.height();
+        let top = digits.center().y - stack_h * 0.5;
+        let hours_pos = pos2(
+            digits.center().x - hours.mesh_bounds.center().x,
+            top - hours.mesh_bounds.top(),
+        );
+        let minutes_pos = pos2(
+            digits.center().x - minutes.mesh_bounds.center().x,
+            top + hours.mesh_bounds.height() + gap - minutes.mesh_bounds.top(),
+        );
+        painter.galley(hours_pos, hours, card_fg);
+        painter.galley(minutes_pos, minutes, accent);
+    }
+    repaint_after
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4991,77 +4875,125 @@ fn render_note_widget(
     out: &mut BentoRenderOutput,
 ) {
     let palette = input.palette;
-    let (card_fill, card_fg, card_muted) = role.resolve(palette);
+    let (card_fill, card_fg, _) = role.resolve(palette);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
     let safe_pad_x = super::controls::optical_safe_pad_x(f32::from(card_r.nw));
-    let inner = card_rect.shrink2(vec2(safe_pad_x, 12.0));
-    let note_bg_r = super::controls::concentric_tile_corner_radius(f32::from(card_r.nw), safe_pad_x);
+    let inner = card_rect.shrink2(vec2(safe_pad_x + 4.0, 14.0));
     let edit_inset = if bento.edit_mode { 26.0 } else { 0.0 };
+    let hint = m3e_text(input.lang, M3eTextKey::CustomNotePlaceholder);
+    let chars = config.custom_note_text.chars().count();
+    let counter = match input.lang {
+        AppLanguage::Vi => format!("{chars} ký tự"),
+        AppLanguage::En => format!("{chars} chars"),
+    };
+    let wash = block_decor_alpha(config.block_decor_level, 0.11);
+    if wash > 0.0 {
+        let tone = if input.is_dark {
+            Color32::BLACK
+        } else {
+            Color32::WHITE
+        };
+        paint_submerged_shape(
+            ui.painter(),
+            card_rect,
+            card_r,
+            SubmergedShape::Note,
+            unorm_tint(tone, wash * 0.65),
+            unorm_tint(tone, wash),
+        );
+    }
 
     ui.scope_builder(
-        UiBuilder::new().id_salt("m3e_v8_note_inner").max_rect(inner),
+        UiBuilder::new()
+            .id_salt("m3e_v8_note_inner")
+            .max_rect(inner),
         |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
-            ui.allocate_ui_with_layout(
-                vec2((inner.width() - edit_inset).max(60.0), 20.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(m3e_text(input.lang, M3eTextKey::CustomNote))
-                                .font(font_semibold(ui.ctx(), 14.5))
-                                .color(card_fg),
-                        )
-                        .truncate()
-                        .selectable(false),
-                    );
-                },
+            let counter =
+                ui.painter()
+                    .layout_no_wrap(counter, font_mono_bold(ui.ctx(), 10.0), card_fg);
+            let header_width = (inner.width() - edit_inset).max(0.0);
+            let show_counter = header_width >= counter.size().x + 80.0;
+            let title_width = header_width
+                - if show_counter {
+                    counter.size().x + 8.0
+                } else {
+                    0.0
+                };
+            let title = ui.painter().layout_job(single_line_job(
+                m3e_text(input.lang, M3eTextKey::CustomNote),
+                font_semibold(ui.ctx(), 14.5),
+                card_fg,
+                title_width,
+            ));
+            let header = Rect::from_min_size(inner.min, vec2(header_width, 24.0));
+            ui.painter().galley(
+                pos2(header.left(), header.center().y - title.size().y * 0.5),
+                title,
+                card_fg,
             );
-            ui.add_space(6.0);
-
-            let body_rect = ui.available_rect_before_wrap();
-            if ui.is_rect_visible(body_rect) {
-                ui.painter().rect_filled(
-                    body_rect,
-                    note_bg_r,
-                    unorm_tint(palette.surface_container_low, 0.78),
+            if show_counter {
+                ui.painter().galley(
+                    pos2(
+                        header.right() - counter.size().x,
+                        header.center().y - counter.size().y * 0.5,
+                    ),
+                    counter,
+                    card_fg,
                 );
             }
-            let text_inner = body_rect.shrink2(vec2(10.0, 8.0));
+            let text_inner =
+                Rect::from_min_max(pos2(inner.left(), header.bottom() + 8.0), inner.max);
+            if text_inner.width() < 24.0 || text_inner.height() < 16.0 {
+                return;
+            }
+            let line_height = 24.0;
+            let rule = Stroke::new(1.0_f32, unorm_tint(card_fg, 0.06));
+            let mut y = text_inner.top() + line_height;
+            while y < text_inner.bottom() {
+                ui.painter().hline(text_inner.x_range(), y, rule);
+                y += line_height;
+            }
+
             ui.scope_builder(
-                UiBuilder::new().id_salt("m3e_v8_note_body").max_rect(text_inner),
+                UiBuilder::new()
+                    .id_salt("m3e_v8_note_body")
+                    .max_rect(text_inner)
+                    .layout(Layout::top_down(Align::Min)),
                 |ui| {
                     ui.set_clip_rect(text_inner.intersect(ui.clip_rect()));
+                    let note_font = font_regular(ui.ctx(), 13.0);
+                    let make_job = |text: &str, width| {
+                        let mut job =
+                            LayoutJob::simple(text.into(), note_font.clone(), card_fg, width);
+                        job.sections[0].format.line_height = Some(line_height);
+                        job
+                    };
                     if bento.edit_mode {
                         let preview_txt = if config.custom_note_text.trim().is_empty() {
-                            m3e_text(input.lang, M3eTextKey::CustomNotePlaceholder)
+                            hint
                         } else {
                             config.custom_note_text.as_str()
                         };
-                        let col = if config.custom_note_text.trim().is_empty() {
-                            card_muted
-                        } else {
-                            card_fg
-                        };
-                        ui.set_max_width(460.0_f32.min(ui.available_width()));
                         ui.add(
-                            egui::Label::new(
-                                RichText::new(preview_txt)
-                                    .font(font_regular(ui.ctx(), 13.0))
-                                    .color(col),
-                            )
-                            .wrap()
-                            .selectable(false),
+                            egui::Label::new(make_job(preview_txt, text_inner.width()))
+                                .selectable(false),
                         );
                     } else {
+                        let mut layouter = |ui: &Ui, text: &str, width| {
+                            ui.fonts(|fonts| fonts.layout_job(make_job(text, width)))
+                        };
                         let resp = ui.add_sized(
-                            vec2(text_inner.width().max(24.0), text_inner.height().max(24.0)),
+                            text_inner.size(),
                             egui::TextEdit::multiline(&mut config.custom_note_text)
                                 .id_salt("bento_custom_note_edit")
                                 .frame(false)
-                                .font(font_regular(ui.ctx(), 13.0))
-                                .text_color(palette.on_surface)
-                                .hint_text(m3e_text(input.lang, M3eTextKey::CustomNotePlaceholder)),
+                                .margin(Margin::ZERO)
+                                .desired_rows(1)
+                                .layouter(&mut layouter)
+                                .font(note_font.clone())
+                                .text_color(card_fg)
+                                .hint_text(RichText::new(hint).color(card_fg)),
                         );
                         if resp.changed() {
                             out.config_changed = true;
@@ -7069,21 +7001,10 @@ mod tests {
     }
 
     #[test]
-    fn clock_emblem_unclipped_inside_card_rect_with_safe_pad() {
-        for (rect, wide) in [
-            (Rect::from_min_size(pos2(20.0, 20.0), vec2(260.0, 180.0)), false),
-            (Rect::from_min_size(pos2(20.0, 20.0), vec2(420.0, 130.0)), true),
-        ] {
-            let (c, r) = compute_clock_emblem_geometry(rect, wide, 0.0);
-            let outer_echo_r = r * 1.54;
-            assert!(c.x - outer_echo_r >= rect.left(), "left echo clipped");
-            assert!(c.x + outer_echo_r <= rect.right(), "right echo clipped");
-            assert!(c.y - outer_echo_r >= rect.top(), "top echo clipped");
-            assert!(c.y + outer_echo_r <= rect.bottom(), "bottom echo clipped");
-        }
-
+    fn clock_fits_mixed_display_faces_in_both_orientations() {
         let ctx = egui::Context::default();
         crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        crate::ui::fonts::install_m3e_fonts(&ctx, false, bong::config::M3eFontPairing::default());
         let palette = generate_palette(
             DEFAULT_M3E_SEED,
             M3eColorScheme::Expressive,
@@ -7101,13 +7022,17 @@ mod tests {
         let dsp = AudioDspConfig::default();
         let downloads = DownloadsUiState::default();
 
-        for radius in [20.0_f32, 28.0, 32.0] {
+        for (size, wide, radius) in [
+            (vec2(430.0, 188.0), true, 20.0),
+            (vec2(188.0, 270.0), false, 28.0),
+            (vec2(175.0, 140.0), true, 32.0),
+            (vec2(240.0, 76.0), true, 28.0),
+        ] {
             let cfg = M3eConfig {
                 card_radius_px: radius,
                 ..M3eConfig::default()
             };
-            let card_rect = Rect::from_min_size(pos2(24.0, 24.0), vec2(240.0, 170.0));
-            let placement = placement(WIDGET_CLOCK, 4, 2, 3, 2);
+            let card_rect = Rect::from_min_size(pos2(24.0, 24.0), size);
             let out = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let input = BentoRenderInput {
@@ -7130,31 +7055,32 @@ mod tests {
                         is_dark: true,
                         arrive_active: false,
                     };
-                    let mut bento_out = BentoRenderOutput::default();
-                    render_clock_widget(
+                    let repaint_after = render_clock_widget(
                         ui,
                         card_rect,
-                        &placement,
                         &cfg,
                         false,
                         &input,
                         CornerRadius::same(radius as u8),
                         BentoSurfaceRole::TertiaryContainer,
-                        &mut bento_out,
                     );
+                    assert!(repaint_after.is_some());
                 });
             });
-            // Greeting stays strictly on 1 single line, zero wireframe echo circles around badge,
-            // and Cute Bubble-Stack staggers HH upper-left and MM lower-right.
-            let mut two_digit_pos: Vec<Pos2> = Vec::new();
+            let mut digits = Vec::new();
+            let mut greeting_seen = false;
             for cs in &out.shapes {
                 if let egui::Shape::Text(ts) = &cs.shape {
                     let txt = ts.galley.text();
                     if txt.starts_with("Good ") {
                         assert_eq!(ts.galley.rows.len(), 1, "greeting wrapped: {txt:?}");
+                        greeting_seen = true;
                     }
-                    if txt.len() == 2 && txt.chars().all(|c| c.is_ascii_digit()) {
-                        two_digit_pos.push(ts.pos);
+                    if txt.len() == 5 && txt.as_bytes()[2] == b':' ||
+                        txt.len() == 2 && txt.chars().all(|c| c.is_ascii_digit()) {
+                        let ink = ts.galley.mesh_bounds.translate(ts.pos.to_vec2());
+                        assert!(cs.clip_rect.expand(1.0).contains_rect(ink));
+                        digits.push(ink);
                     }
                 }
                 if let egui::Shape::Circle(c) = &cs.shape {
@@ -7167,13 +7093,33 @@ mod tests {
                     }
                 }
             }
-            if two_digit_pos.len() == 2 {
-                assert!(
-                    two_digit_pos[1].x > two_digit_pos[0].x + 12.0
-                        && two_digit_pos[1].y > two_digit_pos[0].y + 12.0,
-                    "Bubble-Stack MM must stagger lower-right of HH: {two_digit_pos:?}"
-                );
+            assert!(greeting_seen);
+            if wide {
+                assert_eq!(digits.len(), 1);
+            } else {
+                assert_eq!(digits.len(), 2);
+                assert!(digits[1].top() > digits[0].bottom());
+                assert!((digits[1].center().x - digits[0].center().x).abs() < 1.0);
             }
+        }
+    }
+
+    #[test]
+    fn stats_use_compact_localized_labels_and_truncate_to_one_line() {
+        for (lang, expected, full_last_week) in [
+            (AppLanguage::En, ["Today", "7d", "Streak", "Tracks"], "Last 7 days"),
+            (AppLanguage::Vi, ["Nay", "7 ngày", "Chuỗi", "Bài"], "7 ngày qua"),
+        ] {
+            assert_eq!(stats_tile_labels(lang, 111.9), expected);
+            assert_eq!(stats_tile_labels(lang, 112.0)[1], full_last_week);
+            let ctx = egui::Context::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                for label in expected {
+                    let job = single_line_job(label, FontId::proportional(12.0), Color32::WHITE, 18.0);
+                    let galley = ctx.fonts(|fonts| fonts.layout_job(job));
+                    assert_eq!(galley.rows.len(), 1);
+                }
+            });
         }
     }
 
