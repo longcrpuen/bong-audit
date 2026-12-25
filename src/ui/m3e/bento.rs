@@ -92,15 +92,17 @@ const OPTIONAL_WIDGET_IDS: [&str; 6] = [
 
 const QUICK_PICKS_LIMIT: usize = 20;
 const RECENT_HOVER_SHAPES: [M3eShapeKind; 8] = [
-    M3eShapeKind::Cookie9,
     M3eShapeKind::Flower,
-    M3eShapeKind::SoftBurst,
+    M3eShapeKind::Clover4,
     M3eShapeKind::Clover8,
-    M3eShapeKind::Sunny,
-    M3eShapeKind::Puffy,
-    M3eShapeKind::Ghostish,
+    M3eShapeKind::ClamShell,
     M3eShapeKind::Arch,
+    M3eShapeKind::Gem,
+    M3eShapeKind::Puffy,
+    M3eShapeKind::Heart,
 ];
+const RECENT_MORPH_PAD: f32 = 10.0;
+const RECENT_ROW_GAP: f32 = 10.0;
 
 #[inline]
 fn seeded_recent_hover_shape(index: usize, seed: u64) -> M3eShapeKind {
@@ -3592,6 +3594,14 @@ pub fn compute_recent_carousel_layout(
     (tile_dim, gap)
 }
 
+fn recent_row_height(tile_dim: f32, caption_h: f32) -> f32 {
+    tile_dim + caption_h + RECENT_MORPH_PAD
+}
+
+fn recent_tile_top(carousel_rect: Rect, row_idx: usize, row_h: f32) -> f32 {
+    carousel_rect.top() + RECENT_MORPH_PAD + row_idx as f32 * (row_h + RECENT_ROW_GAP)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_recent_recommended_card(
     ui: &mut Ui,
@@ -3707,19 +3717,23 @@ fn render_recent_recommended_card(
             let avail_rect = ui.available_rect_before_wrap();
             let avail_w = avail_rect.width().max(64.0);
             let caption_h = 40.0;
-            let avail_h = avail_rect.height().max(48.0 + caption_h);
+            let avail_h = avail_rect.height();
             let shown_count = picks.len().min(QUICK_PICKS_LIMIT);
             let two_rows = (inner.height() >= 285.0 || placement_h >= 4)
                 && avail_h >= 200.0
                 && shown_count >= 2;
-            let row_gap = 10.0_f32;
             let per_row_avail_h = if two_rows {
-                ((avail_h - row_gap) * 0.5).max(48.0 + caption_h)
+                (avail_h - RECENT_ROW_GAP) * 0.5
             } else {
                 avail_h
             };
+            let tile_budget_h = per_row_avail_h - RECENT_MORPH_PAD;
             let (tile_dim, tile_gap) =
-                compute_recent_carousel_layout(avail_w, per_row_avail_h, base_gap, caption_h);
+                compute_recent_carousel_layout(avail_w, tile_budget_h, base_gap, caption_h);
+            let tile_dim = tile_dim.min(tile_budget_h - caption_h);
+            if tile_dim <= 1.0 {
+                return;
+            }
             let stride = tile_dim + tile_gap;
             let num_cols = if two_rows {
                 shown_count.div_ceil(2)
@@ -3732,9 +3746,9 @@ fn render_recent_recommended_card(
                 num_cols as f32 * tile_dim + num_cols.saturating_sub(1) as f32 * tile_gap
             };
             let max_scroll = (content_w - avail_w).max(0.0);
-            let single_row_h = (tile_dim + caption_h).min(per_row_avail_h);
+            let single_row_h = recent_row_height(tile_dim, caption_h);
             let total_rows_h = if two_rows {
-                (single_row_h * 2.0 + row_gap).min(avail_h)
+                single_row_h * 2.0 + RECENT_ROW_GAP
             } else {
                 single_row_h
             };
@@ -3821,7 +3835,7 @@ fn render_recent_recommended_card(
                     for (i, track) in picks.iter().take(shown_count).enumerate() {
                         let (col_idx, row_idx) = if two_rows { (i / 2, i % 2) } else { (i, 0) };
                         let tile_x = carousel_rect.left() - offset_x + (col_idx as f32) * stride;
-                        let tile_y = carousel_rect.top() + (row_idx as f32) * (single_row_h + row_gap);
+                        let tile_y = recent_tile_top(carousel_rect, row_idx, single_row_h);
                         let col_rect = Rect::from_min_size(
                             pos2(tile_x, tile_y),
                             vec2(tile_dim, tile_dim + caption_h),
@@ -4437,7 +4451,7 @@ const HEATMAP_MIN_WEEKS: usize = 16;
 /// so narrow tiles scroll horizontally instead of crushing cells unreadable.
 fn heatmap_grid_metrics(avail_w: f32, avail_h: f32) -> (Vec2, f32, usize) {
     let cell_gap = (avail_h * 0.025).clamp(2.0, 4.0);
-    let cell_h = ((avail_h - cell_gap * 6.0) / 7.0).clamp(HEATMAP_MIN_CELL_PX, 24.0);
+    let cell_h = ((avail_h - cell_gap * 6.0) / 7.0).clamp(HEATMAP_MIN_CELL_PX, 56.0);
     let min_cell_w = cell_h.max(HEATMAP_MIN_CELL_PX);
     let fit_weeks = (((avail_w + cell_gap) / (min_cell_w + cell_gap)).floor() as usize).max(1);
     let weeks = fit_weeks.clamp(HEATMAP_MIN_WEEKS, 52);
@@ -4447,6 +4461,73 @@ fn heatmap_grid_metrics(avail_w: f32, avail_h: f32) -> (Vec2, f32, usize) {
         min_cell_w
     };
     (vec2(cell_w, cell_h), cell_gap, weeks)
+}
+
+fn paint_heatmap_header(
+    ui: &mut Ui,
+    width: f32,
+    edit_inset: f32,
+    lang: AppLanguage,
+    streak_days: u32,
+    card_fg: Color32,
+    palette: &M3ePalette,
+) {
+    let badge = match lang {
+        AppLanguage::Vi => format!("{streak_days} ngày liên tiếp"),
+        AppLanguage::En => format!("{streak_days}d streak"),
+    };
+    let badge_g = ui.painter().layout_no_wrap(
+        badge,
+        font_mono_bold(ui.ctx(), 10.5),
+        palette.on_tertiary_container,
+    );
+    let pill_h = badge_g.size().y + 4.0;
+    let pill_w = (badge_g.size().x + 12.0).min((width - edit_inset - 32.0).max(0.0));
+    let avail_title_w = (width - pill_w - edit_inset - 8.0).max(24.0);
+    let (header, _) = ui.allocate_exact_size(vec2(width, pill_h.max(20.0)), Sense::hover());
+    let title_rect =
+        Rect::from_min_size(header.min, vec2(avail_title_w.min(width), header.height()));
+    let title = if avail_title_w < 120.0 {
+        match lang {
+            AppLanguage::Vi => "Hoạt động",
+            AppLanguage::En => "Activity",
+        }
+    } else {
+        m3e_text(lang, M3eTextKey::WidgetHeatmap)
+    };
+    let mut title_ui = ui.new_child(
+        UiBuilder::new()
+            .id_salt("heatmap_title")
+            .max_rect(title_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    title_ui.set_clip_rect(title_rect.intersect(ui.clip_rect()));
+    title_ui.add(
+        egui::Label::new(
+            RichText::new(title)
+                .font(font_semibold(ui.ctx(), 14.0))
+                .color(card_fg),
+        )
+        .truncate()
+        .selectable(false),
+    );
+
+    if pill_w > 0.0 {
+        let pill_rect = Rect::from_center_size(
+            pos2(
+                header.right() - edit_inset - pill_w * 0.5,
+                header.center().y,
+            ),
+            vec2(pill_w, pill_h),
+        );
+        let painter = ui.painter().with_clip_rect(pill_rect);
+        painter.rect_filled(pill_rect, pill_h * 0.5, palette.tertiary_container);
+        painter.galley(
+            pill_rect.center() - badge_g.size() * 0.5,
+            badge_g,
+            palette.on_tertiary_container,
+        );
+    }
 }
 
 fn render_heatmap_widget(
@@ -4482,43 +4563,15 @@ fn render_heatmap_widget(
         UiBuilder::new().id_salt("m3e_v8_heatmap_inner").max_rect(inner),
         |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(m3e_text(input.lang, M3eTextKey::WidgetHeatmap))
-                            .font(font_semibold(ui.ctx(), 14.0))
-                            .color(card_fg),
-                    )
-                    .truncate()
-                    .selectable(false),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if edit_inset > 0.0 {
-                        ui.add_space(edit_inset);
-                    }
-                    let badge = match input.lang {
-                        AppLanguage::Vi => format!("{} ngày liên tiếp", input.listening_stats.active_streak_days),
-                        AppLanguage::En => format!("{}d streak", input.listening_stats.active_streak_days),
-                    };
-                    let badge_g = ui.painter().layout_no_wrap(
-                        badge,
-                        font_mono_bold(ui.ctx(), 10.5),
-                        palette.on_tertiary_container,
-                    );
-                    let pill_sz = badge_g.size() + vec2(12.0, 4.0);
-                    let (pill_rect, _) = ui.allocate_exact_size(pill_sz, Sense::hover());
-                    ui.painter().rect_filled(
-                        pill_rect,
-                        CornerRadius::same((pill_sz.y * 0.5).round() as u8),
-                        palette.tertiary_container,
-                    );
-                    ui.painter().galley(
-                        pill_rect.center() - badge_g.size() * 0.5,
-                        badge_g,
-                        palette.on_tertiary_container,
-                    );
-                });
-            });
+            paint_heatmap_header(
+                ui,
+                inner.width(),
+                edit_inset,
+                input.lang,
+                input.listening_stats.active_streak_days,
+                card_fg,
+                palette,
+            );
 
             ui.add_space(if card_rect.height() < 110.0 { 3.0 } else { 6.0 });
 
@@ -4778,8 +4831,14 @@ fn stats_tile_decor_fill(tile_bg: Color32, tile_fg: Color32, is_dark: bool) -> C
     }
 }
 
-/// Paints a large-scale M3E organic tonal decorative backdrop covering ~50–70% of a Listening
-/// Stats card, clipped to `tile_r` with 1px `add_aa_fringe` feathering and zero text collision.
+const STATS_DECOR_SHAPES: [M3eShapeKind; 4] = [
+    M3eShapeKind::Flower,
+    M3eShapeKind::ClamShell,
+    M3eShapeKind::Arch,
+    M3eShapeKind::Heart,
+];
+
+/// Paints the expressive backdrop through the tile's rounded clip with a 1px AA fringe.
 fn paint_stats_tile_organic_decor(
     painter: &egui::Painter,
     tile_rect: Rect,
@@ -4789,70 +4848,39 @@ fn paint_stats_tile_organic_decor(
     tile_fg: Color32,
     is_dark: bool,
 ) {
-    use super::art_geometry::{radial_wave, rounded_rect, sample_path, PathSegment::Cubic, Polygon};
+    use super::art_geometry::{Polygon, rounded_rect};
+
     if tile_rect.width() < 28.0 || tile_rect.height() < 24.0 {
         return;
     }
-    let w = tile_rect.width();
-    let h = tile_rect.height();
-    let span = w.max(h);
-    let radii = [
-        f32::from(tile_r.nw),
-        f32::from(tile_r.ne),
-        f32::from(tile_r.se),
-        f32::from(tile_r.sw),
-    ];
-    let clip = rounded_rect(tile_rect, radii);
-    let fill = stats_tile_decor_fill(tile_bg, tile_fg, is_dark);
-
-    let shape = match idx % 4 {
-        0 => {
-            // Today: large 8-lobe Cookie anchored bottom-right (~60% backdrop coverage)
-            let c = pos2(tile_rect.right() - w * 0.24, tile_rect.bottom() - h * 0.24);
-            radial_wave(c, span * 0.56, span * 0.055, 8, 18.0)
-        }
-        1 => {
-            // Last 7 days: sweeping smooth cubic organic wave-blob covering ~62% of card
-            let x0 = tile_rect.left();
-            let y0 = tile_rect.top();
-            Polygon::new(sample_path(
-                [x0 + w * 0.22, y0 + h * 1.05],
-                &[
-                    Cubic(
-                        [x0 + w * 0.18, y0 + h * 0.52],
-                        [x0 + w * 0.42, y0 + h * 0.24],
-                        [x0 + w * 0.68, y0 + h * 0.14],
-                    ),
-                    Cubic(
-                        [x0 + w * 0.88, y0 + h * 0.06],
-                        [x0 + w * 1.06, y0 + h * 0.18],
-                        [x0 + w * 1.06, y0 + h * 0.48],
-                    ),
-                    Cubic(
-                        [x0 + w * 1.06, y0 + h * 0.82],
-                        [x0 + w * 0.96, y0 + h * 1.06],
-                        [x0 + w * 0.66, y0 + h * 1.06],
-                    ),
-                    Cubic(
-                        [x0 + w * 0.46, y0 + h * 1.06],
-                        [x0 + w * 0.28, y0 + h * 1.06],
-                        [x0 + w * 0.22, y0 + h * 1.05],
-                    ),
-                ],
-            ))
-        }
-        2 => {
-            // Streak: large 12-lobe SoftBurst anchored right-bottom (~64% backdrop coverage)
-            let c = pos2(tile_rect.right() - w * 0.22, tile_rect.bottom() - h * 0.22);
-            radial_wave(c, span * 0.58, span * 0.065, 12, 0.0)
-        }
-        _ => {
-            // Tracks: large rotated 4-lobe Clover anchored right-bottom (~60% backdrop coverage)
-            let c = pos2(tile_rect.right() - w * 0.26, tile_rect.bottom() - h * 0.26);
-            radial_wave(c, span * 0.54, span * 0.095, 4, 34.0)
-        }
+    static POLYGONS: std::sync::OnceLock<[Polygon; 4]> = std::sync::OnceLock::new();
+    let polygons = POLYGONS.get_or_init(|| {
+        STATS_DECOR_SHAPES.map(|kind| {
+            Polygon::new(
+                kind.polygon()
+                    .points
+                    .iter()
+                    .map(|&[x, y]| pos2(x, y))
+                    .collect(),
+            )
+        })
+    });
+    let clip = rounded_rect(
+        tile_rect,
+        [tile_r.nw, tile_r.ne, tile_r.se, tile_r.sw].map(f32::from),
+    );
+    let size = tile_rect.size();
+    let center = tile_rect.min + vec2(size.x * 0.66, size.y * 0.64);
+    let scale = match STATS_DECOR_SHAPES[idx] {
+        M3eShapeKind::Arch => vec2(0.53, 0.69),
+        _ => vec2(0.57, 0.74),
     };
-    painter.add(Shape::mesh(shape.mesh(|p| p, &clip, fill)));
+    let fill = stats_tile_decor_fill(tile_bg, tile_fg, is_dark);
+    painter.add(Shape::mesh(polygons[idx].mesh(
+        |p| center + p.to_vec2() * size * scale,
+        &clip,
+        fill,
+    )));
 }
 
 fn render_stats_widget(
@@ -4982,15 +5010,6 @@ fn render_stats_widget(
                                 input.is_dark,
                             );
                         }
-                        if idx == 3 {
-                            ui.painter().rect_stroke(
-                                tile_rect,
-                                tile_r,
-                                Stroke::new(1.0_f32, palette.outline_variant),
-                                StrokeKind::Inside,
-                            );
-                        }
-
                         let clipped =
                             ui.painter().with_clip_rect(tile_rect.intersect(ui.clip_rect()));
                         let tile_muted = unorm_tint(tile_fg, 0.78);
@@ -6152,7 +6171,7 @@ fn render_dot_grid_edit_overlays(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bong::config::{DEFAULT_M3E_SEED, M3eColorScheme, M3eContrast};
+    use bong::config::{DEFAULT_M3E_SEED, M3eColorScheme, M3eContrast, M3eMotionPreset};
     use bong::models::{RepeatMode, Track};
     use crate::ui::fonts::configure_vietnamese_fonts;
     use crate::ui::m3e::color::generate_palette;
@@ -7736,6 +7755,9 @@ mod tests {
         ) {
             match shape {
                 egui::Shape::Rect(rs) if stats_rect.contains(rs.rect.center()) => {
+                    if rs.rect.width() > 30.0 && rs.rect.height() > 15.0 {
+                        assert!(rs.stroke.is_empty(), "Listening Stats tile has an outline");
+                    }
                     if fills.contains(&rs.fill) && rs.rect.width() > 30.0 {
                         out.push(rs.rect);
                     } else if (rs.rect.height() - 3.0).abs() < 0.5 && rs.rect.width() > 16.0 {
@@ -7913,6 +7935,188 @@ mod tests {
         let narrow_3 = 3.0 * narrow_dim + 2.0 * narrow_gap;
         let narrow_4 = 4.0 * narrow_dim + 3.0 * narrow_gap;
         assert!(narrow_3 + narrow_gap < 480.0 && narrow_4 > 480.0);
+    }
+
+    #[test]
+    fn recent_morph_meshes_have_vertical_clearance_in_both_carousel_layouts() {
+        let ctx = egui::Context::default();
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        for seed in [0, 1, 42] {
+            let shapes: HashSet<_> = (0..8).map(|i| seeded_recent_hover_shape(i, seed)).collect();
+            assert_eq!(shapes.len(), 8);
+        }
+        let render_art = |art, clip, target, spring| {
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx
+                    .layer_painter(egui::LayerId::background())
+                    .with_clip_rect(clip);
+                paint_hover_morph_tile(
+                    &painter,
+                    art,
+                    M3eShapeKind::Squircle,
+                    target,
+                    spring,
+                    None,
+                    palette.secondary_container,
+                    &palette,
+                );
+            });
+            out.shapes
+                .into_iter()
+                .find_map(|cs| match cs.shape {
+                    Shape::Mesh(mesh) => Some(mesh),
+                    _ => None,
+                })
+                .expect("hovered artwork mesh")
+        };
+        let target_shapes = RECENT_HOVER_SHAPES
+            .into_iter()
+            .chain([M3eShapeKind::Diamond, M3eShapeKind::SoftBurst]);
+        for target in target_shapes {
+            for rows in [1, 2] {
+                let dim = 156.0;
+                let row_h = recent_row_height(dim, 40.0);
+                let height = rows as f32 * row_h + (rows - 1) as f32 * RECENT_ROW_GAP;
+                let clip = Rect::from_min_size(pos2(10.0, 10.0), vec2(600.0, height));
+                for row in 0..rows {
+                    let top = recent_tile_top(clip, row, row_h);
+                    let art = Rect::from_min_size(pos2(30.0, top), Vec2::splat(dim));
+                    for spring in [0.4, 1.0, 1.15] {
+                        let bounds = render_art(art, clip, target, spring).calc_bounds();
+                        assert!(
+                            bounds.top() > top - RECENT_MORPH_PAD,
+                            "{target:?}: {bounds:?}"
+                        );
+                        assert!(
+                            bounds.bottom() < art.bottom() + 8.0,
+                            "{target:?}: {bounds:?}"
+                        );
+                        assert!(
+                            clip.contains_rect(bounds),
+                            "{target:?} clipped in row {row}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // The sibling home shelves use the same morph painter with 5px of top padding.
+        let clip = Rect::from_min_size(
+            pos2(10.0, 10.0),
+            vec2(
+                super::super::shell::SHELF_CARD_W,
+                super::super::shell::SHELF_CARD_H,
+            ),
+        );
+        let art = Rect::from_min_size(clip.min + vec2(5.0, 5.0), Vec2::splat(clip.width() - 10.0));
+        let mut hover = HoverMorphTileState::default();
+        for motion in [
+            M3eMotionPreset::Standard,
+            M3eMotionPreset::Expressive,
+            M3eMotionPreset::Fluid,
+        ] {
+            hover.hover_spring.snap(0.0);
+            let peak = (0..85)
+                .map(|_| {
+                    hover.step(true, motion, 1.0 / 85.0);
+                    hover.hover_spring.value
+                })
+                .fold(0.0_f32, f32::max);
+            for target in [
+                M3eShapeKind::Cookie9,
+                M3eShapeKind::Flower,
+                M3eShapeKind::SoftBurst,
+                M3eShapeKind::Clover8,
+                M3eShapeKind::Sunny,
+                M3eShapeKind::Puffy,
+                M3eShapeKind::Ghostish,
+                M3eShapeKind::Arch,
+            ] {
+                let mesh = render_art(art, clip, target, peak);
+                for point in mesh
+                    .vertices
+                    .iter()
+                    .filter(|v| v.color.a() == 255)
+                    .map(|v| v.pos)
+                {
+                    assert!(
+                        point.y > clip.top() && point.y < clip.bottom(),
+                        "{target:?}: {point:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn listening_stats_decor_has_four_distinct_feathered_shapes() {
+        let ctx = egui::Context::default();
+        let tile = Rect::from_min_size(pos2(8.0, 8.0), vec2(112.0, 64.0));
+        let tile_r = CornerRadius::same(16);
+        assert_eq!(
+            STATS_DECOR_SHAPES.into_iter().collect::<HashSet<_>>().len(),
+            4
+        );
+
+        let mut outlines = Vec::new();
+        for idx in 0..STATS_DECOR_SHAPES.len() {
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                paint_stats_tile_organic_decor(
+                    &painter,
+                    tile,
+                    tile_r,
+                    idx,
+                    Color32::from_gray(32),
+                    Color32::WHITE,
+                    true,
+                );
+            });
+            let mesh = out
+                .shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    Shape::Mesh(mesh) => Some(mesh),
+                    _ => None,
+                })
+                .expect("stats decor mesh");
+            assert!(mesh.is_valid());
+            let mut outline = Vec::new();
+            for vertex in &mesh.vertices {
+                if vertex.color == Color32::TRANSPARENT {
+                    outline.push(vertex.pos);
+                } else {
+                    let sdf =
+                        super::super::shapes::rounded_rect_sdf_per_corner(tile, tile_r, vertex.pos);
+                    assert!(sdf <= 0.1, "solid decor vertex outside rounded tile: {sdf}");
+                }
+            }
+            assert!(!outline.is_empty());
+            assert!(!outlines.contains(&outline));
+            outlines.push(outline);
+            let solid_area: f32 = mesh
+                .triangles()
+                .map(|indices| {
+                    let [a, b, c] = indices.map(|i| mesh.vertices[i as usize]);
+                    if [a, b, c].iter().any(|v| v.color == Color32::TRANSPARENT) {
+                        return 0.0;
+                    }
+                    let ab = b.pos - a.pos;
+                    let ac = c.pos - a.pos;
+                    (ab.x * ac.y - ab.y * ac.x).abs() * 0.5
+                })
+                .sum();
+            let coverage = solid_area / tile.area();
+            assert!(
+                (0.48..=0.72).contains(&coverage),
+                "stats shape {idx} covers {coverage:.3}"
+            );
+        }
     }
 
     #[test]
@@ -9036,6 +9240,62 @@ mod tests {
     }
 
     #[test]
+    fn narrow_heatmap_header_separates_title_and_streak_in_both_languages() {
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        for (lang, title) in [
+            (AppLanguage::En, "Activity"),
+            (AppLanguage::Vi, "Hoạt động"),
+        ] {
+            for edit_inset in [0.0, 26.0] {
+                let out = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        paint_heatmap_header(
+                            ui,
+                            164.0,
+                            edit_inset,
+                            lang,
+                            5,
+                            palette.on_surface,
+                            &palette,
+                        );
+                    });
+                });
+                let title_rect = out
+                    .shapes
+                    .iter()
+                    .find_map(|cs| match &cs.shape {
+                        Shape::Text(text) if text.galley.job.text == title => Some(
+                            text.galley
+                                .mesh_bounds
+                                .translate(text.pos.to_vec2())
+                                .intersect(cs.clip_rect),
+                        ),
+                        _ => None,
+                    })
+                    .expect("compact heatmap title");
+                let pill = out
+                    .shapes
+                    .iter()
+                    .find_map(|cs| match &cs.shape {
+                        Shape::Rect(rect) if rect.fill == palette.tertiary_container => {
+                            Some(rect.rect)
+                        }
+                        _ => None,
+                    })
+                    .expect("streak pill");
+                assert!(title_rect.is_positive() && pill.left() - title_rect.right() >= 8.0);
+            }
+        }
+    }
+
+    #[test]
     fn heatmap_has_lower_min_span_and_enforces_ten_px_cell_floor() {
         let bounds = widget_bounds(WIDGET_HEATMAP);
         assert!(bounds.min_w <= 2, "heatmap min_w should allow small resizing, got {}", bounds.min_w);
@@ -9049,5 +9309,12 @@ mod tests {
             );
             assert!(weeks >= HEATMAP_MIN_WEEKS);
         }
+
+        for height in [220.0, 320.0, 410.0] {
+            let (cell, gap, _) = heatmap_grid_metrics(420.0, height);
+            assert!((7.0 * cell.y + 6.0 * gap - height).abs() < 0.01);
+        }
+        let (cell, gap, weeks) = heatmap_grid_metrics(90.0, 60.0);
+        assert!(weeks as f32 * (cell.x + gap) - gap > 90.0);
     }
 }

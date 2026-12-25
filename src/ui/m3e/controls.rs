@@ -524,6 +524,31 @@ pub fn format_seekbar_time(progress: f32, duration_secs: f32) -> String {
     format_duration_ms(ms)
 }
 
+fn seekbar_bubble_rect(
+    screen: Rect,
+    handle: Rect,
+    size: Vec2,
+    above_boundary: Option<f32>,
+    below: bool,
+    lift: f32,
+) -> Option<Rect> {
+    if screen.width() < size.x || screen.height() < size.y {
+        return None;
+    }
+    let x = (handle.center().x - size.x * 0.5).clamp(screen.left(), screen.right() - size.x);
+    let above = handle.top().min(above_boundary.unwrap_or(handle.top())) - size.y - 6.0 + lift;
+    let below_y = handle.bottom() + 4.0 - lift;
+    let candidates = if below {
+        [below_y, above]
+    } else {
+        [above, below_y]
+    };
+    candidates.into_iter().find_map(|y| {
+        let rect = Rect::from_min_size(pos2(x, y), size);
+        screen.contains_rect(rect).then_some(rect)
+    })
+}
+
 /// Thick Material 3 Expressive seekbar:
 /// - `7.0` px active/inactive tracks (animated sine wave while playing) with `6.0` px gaps flanking the handle
 /// - `26.0` px vertical pill handle (`4.0` px resting -> `2.5` px dragging)
@@ -545,6 +570,7 @@ pub fn m3e_expressive_seekbar(
         palette,
         motion,
         SEEKBAR_HIT_HEIGHT,
+        None,
         state,
     )
 }
@@ -558,6 +584,7 @@ fn m3e_expressive_seekbar_with_height(
     palette: &M3ePalette,
     motion: M3eMotionPreset,
     hit_height: f32,
+    above_boundary: Option<f32>,
     state: &mut SeekbarSpringState,
 ) -> SeekbarOutput {
     let hit_h = hit_height.clamp(18.0, 40.0);
@@ -698,21 +725,19 @@ fn m3e_expressive_seekbar_with_height(
             };
             let galley = tip_painter.layout_no_wrap(label, font_mono_bold(ui.ctx(), 12.0), fg);
             let pill_size = vec2((galley.size().x + 18.0).max(48.0), 44.0);
-            let half_pw = pill_size.x * 0.5;
-            let clamped_cx = bubble_x.clamp(
-                (rect.left() + half_pw).min(rect.center().x),
-                (rect.right() - half_pw).max(rect.center().x),
-            );
+            let bubble_handle = Rect::from_center_size(pos2(bubble_x, center_y), vec2(0.0, handle_h));
             let lift = 2.0 * (1.0 - bubble_alpha);
-            let pill_y = if state.bubble_below {
-                center_y + handle_h * 0.5 + pill_size.y * 0.5 + 4.0 - lift
-            } else {
-                center_y - handle_h * 0.5 - pill_size.y * 0.5 - 6.0 + lift
-            };
-            let pill_center = pos2(clamped_cx, pill_y);
-            let pill_rect = Rect::from_center_size(pill_center, pill_size);
-            tip_painter.rect_filled(pill_rect, corner_u8(pill_size.y * 0.5), bg);
-            tip_painter.galley(pill_rect.center() - galley.size() * 0.5, galley, fg);
+            if let Some(pill_rect) = seekbar_bubble_rect(
+                ui.ctx().screen_rect(),
+                bubble_handle,
+                pill_size,
+                above_boundary,
+                state.bubble_below,
+                lift,
+            ) {
+                tip_painter.rect_filled(pill_rect, corner_u8(pill_size.y * 0.5), bg);
+                tip_painter.galley(pill_rect.center() - galley.size() * 0.5, galley, fg);
+            }
         }
     }
 
@@ -2001,6 +2026,9 @@ pub fn m3e_seekbar_with_timestamps(
     );
     let time_w = shown_g.size().x.max(dur_g.size().x).ceil().max(42.0) + 4.0;
     const ROW_H: f32 = 22.0;
+    // The shared playbar places a 44px transport row up to 6px above this row.
+    const TRANSPORT_CLEARANCE: f32 = 44.0 + 6.0;
+    let above_boundary = ui.cursor().top() - TRANSPORT_CLEARANCE;
 
     let mut needs_repaint = false;
     ui.horizontal(|ui| {
@@ -2029,6 +2057,7 @@ pub fn m3e_seekbar_with_timestamps(
                     palette,
                     motion,
                     ROW_H,
+                    Some(above_boundary),
                     seekbar,
                 );
                 needs_repaint |= s_out.needs_repaint;
@@ -2803,6 +2832,40 @@ mod tests {
         assert!((concentric_radius(22.0, 10.0) - 12.0).abs() < f32::EPSILON);
         assert!((concentric_radius(8.0, 14.0) - 0.0).abs() < f32::EPSILON);
         assert_eq!(concentric_corner_radius(24.0, 8.0), CornerRadius::same(16));
+    }
+
+    #[test]
+    fn seekbar_bubble_clears_transport_and_screen_edges() {
+        let screen = Rect::from_min_size(pos2(4.0, 3.0), vec2(400.0, 160.0));
+        let size = vec2(48.0, 44.0);
+        for (row_top, expect_above) in [(78.0, true), (12.0, false)] {
+            let transport = Rect::from_min_size(pos2(54.0, row_top), vec2(244.0, 44.0));
+            let handle_y = transport.bottom() + 16.0;
+            for x in [screen.left(), transport.center().x, screen.right()] {
+                let handle = Rect::from_center_size(pos2(x, handle_y), vec2(0.0, 20.0));
+                for prefer_below in [false, true] {
+                    let bubble = seekbar_bubble_rect(
+                        screen,
+                        handle,
+                        size,
+                        Some(transport.top()),
+                        prefer_below,
+                        0.0,
+                    )
+                    .expect("one side of the seekbar has room for a preview");
+                    assert_eq!(bubble.size(), size);
+                    assert!(screen.contains_rect(bubble));
+                    assert!(!bubble.intersects(transport));
+                    if expect_above {
+                        assert!(bubble.bottom() < transport.top());
+                    } else if x == transport.center().x {
+                        assert!(bubble.top() > handle.bottom());
+                    }
+                }
+            }
+        }
+        let tiny = Rect::from_min_size(Pos2::ZERO, vec2(47.0, 43.0));
+        assert!(seekbar_bubble_rect(tiny, tiny, size, None, false, 0.0).is_none());
     }
 
     #[test]

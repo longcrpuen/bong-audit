@@ -192,22 +192,11 @@ impl<'a> Face<'a> {
         paint_fitted_text(self.painter, rect, text, ink, face);
     }
 
-    /// Paints a smooth cubic Bézier vector digit inside the target box `[center, size]`.
-    fn vector_digit(&self, center: Pos2, size: Vec2, value: u8, fill: Color32, hole_bg: Color32) {
-        let rect = self.box_at(center, size);
-        let digit = &vector_digits()[usize::from(value.min(9))];
-        let map = |p: Pos2| {
-            pos2(
-                rect.left() + p.x * (rect.width() / 100.0),
-                rect.top() + p.y * (rect.height() / 100.0),
-            )
-        };
-        self.painter
-            .add(Shape::mesh(digit.outline.mesh(map, &[], fill)));
-        for hole in &digit.holes {
-            self.painter
-                .add(Shape::mesh(hole.mesh(map, &[], hole_bg)));
-        }
+    fn colon_dots(&self, center: Pos2, height: f32, tones: [Color32; 2]) {
+        let radius = (height * 0.078).max(2.0);
+        let offset = vec2(0.0, height * 0.18);
+        self.disk(center - offset, radius, tones[0]);
+        self.disk(center + offset, radius, tones[1]);
     }
 
     /// Paints an M3E stylized `:` separator: top 4-point star (`SoftBurst`) + bottom soft dot.
@@ -417,252 +406,6 @@ pub(super) fn paint_card_surface(
     }
 }
 
-struct VectorDigit {
-    outline: Polygon,
-    holes: Vec<Polygon>,
-}
-
-fn cubic_superellipse(cx: f32, cy: f32, rx: f32, ry: f32, k: f32) -> Polygon {
-    Polygon::new(sample_path(
-        [cx, cy - ry],
-        &[
-            Cubic([cx + rx * k, cy - ry], [cx + rx, cy - ry * k], [cx + rx, cy]),
-            Cubic([cx + rx, cy + ry * k], [cx + rx * k, cy + ry], [cx, cy + ry]),
-            Cubic([cx - rx * k, cy + ry], [cx - rx, cy + ry * k], [cx - rx, cy]),
-            Cubic([cx - rx, cy - ry * k], [cx - rx * k, cy - ry], [cx, cy - ry]),
-        ],
-    ))
-}
-
-fn digit_six_points() -> Vec<Pos2> {
-    sample_path(
-        [64., 2.],
-        &[
-            Cubic([80., 2.], [88., 7.], [88., 15.]),
-            Cubic([88., 22.], [82., 26.], [73., 26.]),
-            Cubic([64., 26.], [58., 22.], [52., 22.]),
-            Cubic([39., 22.], [32., 30.], [30., 42.]),
-            Cubic([38., 36.], [47., 34.], [56., 34.]),
-            Cubic([83., 34.], [98., 48.], [98., 67.]),
-            Cubic([98., 86.], [80., 98.], [50., 98.]),
-            Cubic([20., 98.], [2., 85.], [2., 62.]),
-            Line([2., 48.]),
-            Cubic([2., 18.], [24., 2.], [64., 2.]),
-        ],
-    )
-}
-
-/// Smooth cubic Bézier expressive vector digits (`0..=9`) with zero sharp polygonal kinks.
-/// Every polygon automatically emits a 1px AA feather skirt via `art_geometry::add_aa_fringe`.
-fn vector_digits() -> &'static [VectorDigit; 10] {
-    static DIGITS: OnceLock<[VectorDigit; 10]> = OnceLock::new();
-    DIGITS.get_or_init(|| {
-        let six_pts = digit_six_points();
-        let nine_pts: Vec<Pos2> = six_pts
-            .iter()
-            .map(|p| pos2(100.0 - p.x, 100.0 - p.y))
-            .collect();
-        [
-            // 0: plush rounded pill/clover with clean hollow oval counter
-            VectorDigit {
-                outline: cubic_superellipse(50., 50., 46., 49., 0.68),
-                holes: vec![cubic_superellipse(50., 50., 18., 24., 0.62)],
-            },
-            // 1: plush rounded stem, curved beak, and soft pill foot
-            VectorDigit {
-                outline: Polygon::new(sample_path(
-                    [44., 2.],
-                    &[
-                        Line([58., 2.]),
-                        Cubic([65., 2.], [67., 6.], [67., 14.]),
-                        Line([67., 75.]),
-                        Line([80., 75.]),
-                        Cubic([89., 75.], [92., 80.], [92., 86.5]),
-                        Cubic([92., 93.], [89., 98.], [80., 98.]),
-                        Line([20., 98.]),
-                        Cubic([11., 98.], [8., 93.], [8., 86.5]),
-                        Cubic([8., 80.], [11., 75.], [20., 75.]),
-                        Line([37., 75.]),
-                        Line([37., 32.]),
-                        Cubic([30., 38.], [24., 42.], [18., 42.]),
-                        Cubic([10., 42.], [7., 37.], [7., 31.]),
-                        Cubic([7., 24.], [12., 20.], [21., 14.]),
-                        Cubic([31., 8.], [38., 2.], [44., 2.]),
-                    ],
-                )),
-                holes: vec![],
-            },
-            // 2: plush circular top arch sweeping into a fluid cubic diagonal + rounded base
-            VectorDigit {
-                outline: Polygon::new(sample_path(
-                    [50., 2.],
-                    &[
-                        Cubic([80., 2.], [96., 16.], [96., 34.]),
-                        Cubic([96., 52.], [76., 60.], [52., 72.]),
-                        Line([86., 72.]),
-                        Cubic([95., 72.], [98., 78.], [98., 85.]),
-                        Cubic([98., 92.], [94., 98.], [86., 98.]),
-                        Line([14., 98.]),
-                        Cubic([5., 98.], [2., 92.], [2., 83.]),
-                        Cubic([2., 66.], [22., 56.], [48., 46.]),
-                        Cubic([63., 40.], [67., 36.], [67., 31.]),
-                        Cubic([67., 24.], [60., 21.], [49., 21.]),
-                        Cubic([37., 21.], [31., 26.], [31., 34.]),
-                        Cubic([31., 41.], [24., 44.], [15., 44.]),
-                        Cubic([6., 44.], [2., 39.], [2., 32.]),
-                        Cubic([2., 14.], [20., 2.], [50., 2.]),
-                    ],
-                )),
-                holes: vec![],
-            },
-            // 3: optically balanced plush upper and lower cubic bowls
-            VectorDigit {
-                outline: Polygon::new(sample_path(
-                    [48., 2.],
-                    &[
-                        Cubic([79., 2.], [95., 14.], [95., 29.]),
-                        Cubic([95., 40.], [87., 46.], [78., 49.]),
-                        Cubic([89., 52.], [98., 60.], [98., 72.]),
-                        Cubic([98., 88.], [80., 98.], [48., 98.]),
-                        Cubic([20., 98.], [2., 88.], [2., 72.]),
-                        Cubic([2., 63.], [8., 59.], [16., 59.]),
-                        Cubic([25., 59.], [31., 63.], [31., 70.]),
-                        Cubic([31., 76.], [39., 79.], [49., 79.]),
-                        Cubic([61., 79.], [68., 75.], [68., 68.]),
-                        Cubic([68., 61.], [61., 57.], [47., 57.]),
-                        Cubic([39., 57.], [35., 54.], [35., 49.]),
-                        Cubic([35., 44.], [39., 41.], [47., 41.]),
-                        Cubic([60., 41.], [66., 37.], [66., 31.]),
-                        Cubic([66., 24.], [59., 21.], [48., 21.]),
-                        Cubic([38., 21.], [31., 24.], [31., 30.]),
-                        Cubic([31., 37.], [25., 40.], [17., 40.]),
-                        Cubic([9., 40.], [4., 36.], [4., 28.]),
-                        Cubic([4., 13.], [20., 2.], [48., 2.]),
-                    ],
-                )),
-                holes: vec![],
-            },
-            // 4: soft rounded stem + diagonal with clean rounded triangular counter
-            VectorDigit {
-                outline: Polygon::new(sample_path(
-                    [55., 2.],
-                    &[
-                        Line([74., 2.]),
-                        Cubic([83., 2.], [86., 7.], [86., 15.]),
-                        Line([86., 57.]),
-                        Line([90., 57.]),
-                        Cubic([96., 57.], [98., 62.], [98., 68.]),
-                        Cubic([98., 75.], [96., 79.], [90., 79.]),
-                        Line([86., 79.]),
-                        Line([86., 87.]),
-                        Cubic([86., 95.], [82., 98.], [72., 98.]),
-                        Line([66., 98.]),
-                        Cubic([58., 98.], [55., 95.], [55., 87.]),
-                        Line([55., 79.]),
-                        Line([14., 79.]),
-                        Cubic([5., 79.], [2., 74.], [2., 66.]),
-                        Cubic([2., 59.], [5., 53.], [11., 45.]),
-                        Line([44., 8.]),
-                        Cubic([48., 3.], [52., 2.], [55., 2.]),
-                    ],
-                )),
-                holes: vec![Polygon::new(sample_path(
-                    [51., 30.],
-                    &[
-                        Cubic([54., 30.], [55., 32.], [55., 36.]),
-                        Line([55., 52.]),
-                        Cubic([55., 56.], [53., 57.], [49., 57.]),
-                        Line([36., 57.]),
-                        Cubic([32., 57.], [31., 55.], [34., 51.]),
-                        Line([47., 33.]),
-                        Cubic([49., 30.], [50., 30.], [51., 30.]),
-                    ],
-                ))],
-            },
-            // 5: plush rounded top cap + generous circular lower bowl
-            VectorDigit {
-                outline: Polygon::new(sample_path(
-                    [18., 2.],
-                    &[
-                        Line([84., 2.]),
-                        Cubic([92., 2.], [95., 6.], [95., 13.]),
-                        Cubic([95., 20.], [92., 24.], [84., 24.]),
-                        Line([36., 24.]),
-                        Line([34., 37.]),
-                        Cubic([42., 34.], [50., 33.], [58., 33.]),
-                        Cubic([83., 33.], [98., 46.], [98., 66.]),
-                        Cubic([98., 86.], [81., 98.], [51., 98.]),
-                        Cubic([22., 98.], [2., 88.], [2., 72.]),
-                        Cubic([2., 63.], [8., 59.], [17., 59.]),
-                        Cubic([26., 59.], [31., 63.], [32., 70.]),
-                        Cubic([34., 76.], [41., 79.], [50., 79.]),
-                        Cubic([62., 79.], [68., 74.], [68., 65.]),
-                        Cubic([68., 56.], [61., 51.], [48., 51.]),
-                        Cubic([38., 51.], [31., 54.], [23., 56.]),
-                        Cubic([12., 58.], [6., 54.], [7., 44.]),
-                        Line([10., 13.]),
-                        Cubic([11., 5.], [14., 2.], [18., 2.]),
-                    ],
-                )),
-                holes: vec![],
-            },
-            // 6: sweeping top hook + plush circular lower bowl with oval counter
-            VectorDigit {
-                outline: Polygon::new(six_pts),
-                holes: vec![cubic_superellipse(51., 67., 18., 13., 0.56)],
-            },
-            // 7: soft top slab + fluid cubic S-curve diagonal leg
-            VectorDigit {
-                outline: Polygon::new(sample_path(
-                    [12., 2.],
-                    &[
-                        Line([88., 2.]),
-                        Cubic([96., 2.], [98., 7.], [98., 15.]),
-                        Cubic([98., 23.], [94., 30.], [87., 39.]),
-                        Cubic([74., 55.], [66., 72.], [63., 88.]),
-                        Cubic([62., 95.], [57., 98.], [48., 98.]),
-                        Line([42., 98.]),
-                        Cubic([33., 98.], [30., 94.], [31., 86.]),
-                        Cubic([35., 66.], [45., 46.], [62., 25.]),
-                        Line([26., 25.]),
-                        Line([26., 32.]),
-                        Cubic([26., 39.], [21., 42.], [14., 42.]),
-                        Cubic([6., 42.], [2., 38.], [2., 30.]),
-                        Line([2., 13.]),
-                        Cubic([2., 5.], [6., 2.], [12., 2.]),
-                    ],
-                )),
-                holes: vec![],
-            },
-            // 8: plush double-stacked circular bowls with smooth pinched waist & dual oval counters
-            VectorDigit {
-                outline: Polygon::new(sample_path(
-                    [50., 2.],
-                    &[
-                        Cubic([78., 2.], [94., 13.], [94., 27.]),
-                        Cubic([94., 37.], [87., 44.], [78., 48.]),
-                        Cubic([90., 52.], [98., 60.], [98., 72.]),
-                        Cubic([98., 88.], [80., 98.], [50., 98.]),
-                        Cubic([20., 98.], [2., 88.], [2., 72.]),
-                        Cubic([2., 60.], [10., 52.], [22., 48.]),
-                        Cubic([13., 44.], [6., 37.], [6., 27.]),
-                        Cubic([6., 13.], [22., 2.], [50., 2.]),
-                    ],
-                )),
-                holes: vec![
-                    cubic_superellipse(50., 29., 17., 10.5, 0.56),
-                    cubic_superellipse(50., 70., 19., 12., 0.56),
-                ],
-            },
-            // 9: symmetric 180° optical twin of 6
-            VectorDigit {
-                outline: Polygon::new(nine_pts),
-                holes: vec![cubic_superellipse(49., 33., 18., 13., 0.56)],
-            },
-        ]
-    })
-}
-
 fn pixel(
     painter: &Painter,
     bounds: Rect,
@@ -670,44 +413,35 @@ fn pixel(
     palette: &M3ePalette,
     role: BentoSurfaceRole,
 ) {
-    let (bg, fg, accent) = clock_role_colors(palette, role, false);
-    let h0 = time.hour / 10;
-    let h1 = time.hour % 10;
-    let m0 = time.minute / 10;
-    let m1 = time.minute % 10;
+    let (_, ink, accent) = clock_role_colors(palette, role, false);
+    let hours = format!("{:02}", time.hour);
+    let minutes = format!("{:02}", time.minute);
 
     if is_landscape_layout(bounds) {
-        // Wide horizontal row: real `DisplayWide` hours + stylized `:` particles + smooth vector minutes.
         let face = Face::new(painter, bounds, vec2(328., 116.));
-        face.display_text(
-            pos2(74., 58.),
-            vec2(132., 96.),
-            format!("{:02}", time.hour),
-            fg,
-            font_display_wide,
-        );
-        face.colon_particles(pos2(164., 58.), 80., accent, unorm_tint(fg, 0.72));
-        face.vector_digit(pos2(222., 58.), vec2(62., 92.), m0, accent, bg);
-        face.vector_digit(pos2(290., 58.), vec2(62., 92.), m1, accent, bg);
+        for (x, value, color) in [(76., hours, ink), (252., minutes, accent)] {
+            face.display_text(
+                pos2(x, 58.),
+                vec2(136., 94.),
+                value,
+                color,
+                font_display_wide,
+            );
+        }
+        face.colon_dots(pos2(164., 58.), 80., [accent; 2]);
     } else {
-        // Portrait / square 2×2 hybrid grid: real `DisplayBlackRound` hours + smooth cubic vector minutes.
         let face = Face::new(painter, bounds, vec2(176., 212.));
-        face.display_text(
-            pos2(46., 54.),
-            vec2(76., 94.),
-            h0.to_string(),
-            fg,
-            font_display_black_round,
-        );
-        face.display_text(
-            pos2(130., 54.),
-            vec2(76., 94.),
-            h1.to_string(),
-            fg,
-            font_display_black_round,
-        );
-        face.vector_digit(pos2(46., 158.), vec2(74., 92.), m0, accent, bg);
-        face.vector_digit(pos2(130., 158.), vec2(74., 92.), m1, accent, bg);
+        for (y, value, color) in [(54., hours, ink), (158., minutes, accent)] {
+            for (x, digit) in [46., 130.].into_iter().zip(value.chars()) {
+                face.display_text(
+                    pos2(x, y),
+                    vec2(76., 94.),
+                    digit.to_string(),
+                    color,
+                    font_display_black_round,
+                );
+            }
+        }
     }
 }
 
@@ -770,29 +504,26 @@ fn condensed_split(
     palette: &M3ePalette,
     role: BentoSurfaceRole,
 ) {
-    let (fill, ink, accent) = clock_role_colors(palette, role, true);
+    let (_, ink, accent) = clock_role_colors(palette, role, true);
     let hour = (time.hour + 11) % 12 + 1;
+    let hours = format!("{hour:02}");
+    let minutes = format!("{:02}", time.minute);
     let am_pm = if time.hour < 12 { "AM" } else { "PM" };
-    let m0 = time.minute / 10;
-    let m1 = time.minute % 10;
 
     if is_landscape_layout(bounds) {
         let face = Face::new(painter, bounds, vec2(336., 116.));
+        for (x, value, color) in [(72., hours, ink), (227., minutes, accent)] {
+            face.display_text(
+                pos2(x, 58.),
+                vec2(126., 94.),
+                value,
+                color,
+                font_display_ultra_tall,
+            );
+        }
+        face.colon_dots(pos2(150., 58.), 76., [accent; 2]);
         face.display_text(
-            pos2(72., 58.),
-            vec2(126., 94.),
-            format!("{hour:02}"),
-            ink,
-            font_display_wide,
-        );
-        face.colon_particles(pos2(150., 58.), 76., accent, unorm_tint(ink, 0.72));
-        face.vector_digit(pos2(198., 58.), vec2(52., 84.), m0, accent, fill);
-        face.vector_digit(pos2(256., 58.), vec2(52., 84.), m1, accent, fill);
-        let pill_bg = mix_rgb(fill, ink, 0.16);
-        face.capsule(pos2(304., 42.), pos2(320., 42.), 18., pill_bg);
-        face.disk(pos2(320., 42.), 6.2, accent);
-        face.display_text(
-            pos2(312., 76.),
+            pos2(312., 58.),
             vec2(38., 26.),
             am_pm.into(),
             ink,
@@ -800,27 +531,22 @@ fn condensed_split(
         );
     } else {
         let face = Face::new(painter, bounds, vec2(204., 176.));
-        // Left: ultra-tall static axis hours; Right: smooth cubic vector minutes + AM/PM pill.
+        for (x, value, color) in [(53., hours, ink), (151., minutes, accent)] {
+            face.display_text(
+                pos2(x, 67.),
+                vec2(88., 112.),
+                value,
+                color,
+                font_display_ultra_tall,
+            );
+        }
         face.display_text(
-            pos2(54., 68.),
-            vec2(88., 116.),
-            format!("{hour:02}"),
-            ink,
-            font_display_ultra_tall,
-        );
-        face.vector_digit(pos2(128., 56.), vec2(44., 74.), m0, accent, fill);
-        face.vector_digit(pos2(176., 56.), vec2(44., 74.), m1, accent, fill);
-        face.display_text(
-            pos2(152., 128.),
-            vec2(64., 28.),
+            pos2(151., 141.),
+            vec2(64., 27.),
             am_pm.into(),
             ink,
             font_display_light,
         );
-        let pill_bg = mix_rgb(fill, ink, 0.18);
-        let dot_col = strong_tone(pill_bg, accent, ink);
-        face.capsule(pos2(34., 142.), pos2(58., 142.), 22., pill_bg);
-        face.disk(pos2(58., 142.), 7.4, dot_col);
     }
 }
 
@@ -864,11 +590,6 @@ fn analog(
         }
     } else {
         face.disk(center, 96., dial_bg);
-        face.painter.circle_stroke(
-            face.point(center),
-            96. * face.scale,
-            Stroke::new((1.2 * face.scale).max(0.75), unorm_tint(palette.outline_variant, 0.45)),
-        );
         let sweep = 75.0_f32.to_radians();
         let wedge = arc(center, 92., hour_angle - sweep * 0.5, sweep, 36).collect();
         face.polygon(&Polygon::sector(wedge, center), unorm_tint(second_dot, 0.30));
@@ -954,8 +675,31 @@ fn orbital(
     face.display_text(bead, vec2(34., 22.), mm, bead_ink, font_display_round);
 }
 
-/// Full-bleed proportional `ChronoEq` scaling directly to `bounds` width & height
-/// so equalizer bars and readouts fill tall, square, and wide tiles without dead space.
+fn chrono_ink(background: Color32, preferred: Color32) -> Color32 {
+    if contrast_ratio(background, preferred) >= 4.5 {
+        preferred
+    } else if contrast_ratio(background, Color32::WHITE) >= 4.5 {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    }
+}
+
+fn chrono_fill(fill: Color32, track: Color32, card: Color32) -> Color32 {
+    let separation = |tone| contrast_ratio(tone, track).min(contrast_ratio(tone, card));
+    let pole = if separation(Color32::WHITE) >= separation(Color32::BLACK) {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    };
+    [0.0, 0.15, 0.30, 0.45, 0.60, 0.75, 0.90]
+        .into_iter()
+        .map(|step| mix_rgb(fill, pole, step))
+        .find(|&tone| separation(tone) >= 3.0)
+        .unwrap_or(pole)
+}
+
+/// Fills the clock bounds with three proportionally sized equalizer rows.
 fn chrono_eq(
     painter: &Painter,
     bounds: Rect,
@@ -980,7 +724,13 @@ fn chrono_eq(
             pos2(inner.left() + inner.width() * 0.58, inner.top()),
             vec2(inner.width() * 0.42, header_h),
         );
-        paint_fitted_text(painter, left_rect, "CHRONO EQ".into(), card_fg, font_display_round);
+        paint_fitted_text(
+            painter,
+            left_rect,
+            "CHRONO EQ".into(),
+            card_fg,
+            font_display_round,
+        );
         paint_fitted_text(
             painter,
             right_rect,
@@ -1022,47 +772,57 @@ fn chrono_eq(
     ];
 
     let row_gap = (bars_rect.height() * 0.065).clamp(3.0, 12.0);
-    let bar_h = ((bars_rect.height() - row_gap * 2.0) / 3.0).max(6.0);
-    let radius = bar_h * 0.5;
+    let bar_h = (bars_rect.height() - row_gap * 2.0) / 3.0;
+    let radius = bar_h.min(bars_rect.width()) * 0.5;
     let track_bg = mix_rgb(card_bg, palette.surface_container_lowest, 0.45);
-    let unit_col_w = (bars_rect.width() * 0.18).clamp(22.0, 48.0);
-    let meter_max_w = (bars_rect.width() - unit_col_w - 4.0).max(bar_h);
+    let right_inset = (radius * 0.45).clamp(8.0, 14.0);
+    let labeled_w = bars_rect.width() - right_inset - 4.0;
+    let unit_col_w = (bars_rect.width() * 0.18)
+        .clamp(22.0, 48.0)
+        .min(labeled_w * 0.5);
+    let meter_max_w = labeled_w - unit_col_w;
     let min_fill_w = (meter_max_w * 0.28).max(bar_h * 1.05).min(meter_max_w);
-    let wide = is_landscape_layout(bars_rect);
-    let value_face = if wide {
-        font_display_wide
-    } else {
-        font_display_black_round
-    };
+    let unit_ink = chrono_ink(track_bg, card_fg);
 
     for (i, (value, fraction, unit, fill, ink)) in rows.into_iter().enumerate() {
         let y = bars_rect.top() + i as f32 * (bar_h + row_gap);
-        let track_rect = Rect::from_min_size(pos2(bars_rect.left(), y), vec2(bars_rect.width(), bar_h));
+        let track_rect =
+            Rect::from_min_size(pos2(bars_rect.left(), y), vec2(bars_rect.width(), bar_h));
         let fill_w = (meter_max_w * fraction.clamp(0.0, 1.0)).max(min_fill_w);
         let fill_rect = Rect::from_min_size(track_rect.min, vec2(fill_w, bar_h));
 
+        let fill = chrono_fill(fill, track_bg, card_bg);
+        let ink = chrono_ink(fill, ink);
         painter.rect_filled(track_rect, radius, track_bg);
         painter.rect_filled(fill_rect, radius, fill);
 
-        let val_pad_x = (bar_h * 0.24).clamp(4.0, 14.0);
-        let val_box_w = (fill_w - val_pad_x * 1.6).max(12.0).min(bar_h * 1.9);
-        let val_rect = Rect::from_min_size(
-            pos2(fill_rect.left() + val_pad_x, fill_rect.top() + bar_h * 0.14),
+        let val_pad_x = (bar_h * 0.24).clamp(4.0, 14.0).min(fill_w * 0.2);
+        let val_box_w = (fill_w - val_pad_x * 2.0).min(bar_h * 1.9);
+        let val_x = if fill_w <= min_fill_w + 4.0 {
+            fill_rect.center().x
+        } else {
+            fill_rect.left() + val_pad_x + val_box_w * 0.5
+        };
+        let val_rect = Rect::from_center_size(
+            pos2(val_x, fill_rect.center().y),
             vec2(val_box_w, bar_h * 0.72),
-        );
-        paint_fitted_text(painter, val_rect, format!("{value:02}"), ink, value_face);
-
-        let unit_rect = Rect::from_min_size(
-            pos2(track_rect.right() - unit_col_w - 2.0, track_rect.top() + bar_h * 0.24),
-            vec2(unit_col_w, bar_h * 0.52),
         );
         paint_fitted_text(
             painter,
-            unit_rect,
-            unit.into(),
-            strong_tone(track_bg, card_fg, palette.on_surface),
-            font_semibold,
+            val_rect,
+            format!("{value:02}"),
+            ink,
+            font_display_wide,
         );
+
+        let unit_rect = Rect::from_center_size(
+            pos2(
+                track_rect.right() - right_inset - unit_col_w * 0.5,
+                track_rect.center().y,
+            ),
+            vec2(unit_col_w, bar_h * 0.52),
+        );
+        paint_fitted_text(painter, unit_rect, unit.into(), unit_ink, font_semibold);
     }
 }
 
@@ -1076,21 +836,19 @@ fn dual_chamber(
     role: BentoSurfaceRole,
 ) {
     let (light, dark) = dual_chamber_tones(palette, role);
-    let m0 = time.minute / 10;
-    let m1 = time.minute % 10;
+    let minutes = format!("{:02}", time.minute);
     if is_landscape_layout(bounds) {
         let face = Face::new(painter, bounds, vec2(328., 116.));
-        // Left light chamber: bold `DisplayWide` hours; Right dark chamber: smooth curved vector minutes.
+        // Align both groups across the light and dark chambers.
+        face.display_text(pos2(76., 54.), vec2(126., 84.), hh, dark, font_display_wide);
+        face.colon_dots(pos2(160., 54.), 72., [dark, light]);
         face.display_text(
-            pos2(76., 54.),
-            vec2(126., 84.),
-            hh,
-            dark,
+            pos2(245., 54.),
+            vec2(124., 84.),
+            minutes,
+            light,
             font_display_wide,
         );
-        face.colon_particles(pos2(160., 56.), 72., light, unorm_tint(dark, 0.85));
-        face.vector_digit(pos2(214., 58.), vec2(54., 84.), m0, light, dark);
-        face.vector_digit(pos2(276., 58.), vec2(54., 84.), m1, light, dark);
         face.display_text(
             pos2(36., 98.),
             vec2(48., 20.),
@@ -1103,7 +861,7 @@ fn dual_chamber(
         }
     } else {
         let face = Face::new(painter, bounds, vec2(200., 188.));
-        // Upper-left light chamber: `DisplayBlackRound` hours; Lower-right dark chamber: smooth curved vector minutes.
+        // The stacked groups follow the diagonal between the two chambers.
         face.display_text(
             pos2(58., 54.),
             vec2(88., 68.),
@@ -1111,8 +869,13 @@ fn dual_chamber(
             dark,
             font_display_black_round,
         );
-        face.vector_digit(pos2(124., 126.), vec2(44., 66.), m0, light, dark);
-        face.vector_digit(pos2(170., 126.), vec2(44., 66.), m1, light, dark);
+        face.display_text(
+            pos2(147., 126.),
+            vec2(96., 68.),
+            minutes,
+            light,
+            font_display_black_round,
+        );
         if let Some(date) = date {
             face.text(pos2(161., 26.), vec2(65., 19.), date, light, false);
         }
@@ -1251,35 +1014,6 @@ mod tests {
     }
 
     #[test]
-    fn all_ten_smooth_cubic_vector_digits_triangulate_cleanly_with_aa_skirts() {
-        for (d, digit) in vector_digits().iter().enumerate() {
-            let outline_mesh = digit.outline.mesh(|p| p, &[], Color32::WHITE);
-            assert!(
-                outline_mesh.is_valid() && !outline_mesh.indices.is_empty(),
-                "digit {d} outline must triangulate"
-            );
-            assert!(
-                outline_mesh.vertices.iter().all(|v| v.pos.is_finite()),
-                "digit {d} outline has non-finite vertex"
-            );
-            assert!(
-                outline_mesh
-                    .vertices
-                    .iter()
-                    .any(|v| v.color == Color32::TRANSPARENT),
-                "digit {d} outline must emit AA feather skirt"
-            );
-            for (h_idx, hole) in digit.holes.iter().enumerate() {
-                let hole_mesh = hole.mesh(|p| p, &[], Color32::BLACK);
-                assert!(
-                    hole_mesh.is_valid() && !hole_mesh.indices.is_empty(),
-                    "digit {d} hole {h_idx} must triangulate"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn clock_aspect_ratio_switches_landscape_vs_portrait_and_chrono_eq_fills_bounds() {
         let landscape = Rect::from_min_size(pos2(20.0, 20.0), vec2(420.0, 180.0));
         let portrait = Rect::from_min_size(pos2(20.0, 20.0), vec2(180.0, 260.0));
@@ -1317,45 +1051,23 @@ mod tests {
         };
 
         let px_land = run_face(landscape, ClockStyle::Pixel2x2);
-        let land_text_x: Vec<f32> = px_land
-            .shapes
-            .iter()
-            .filter_map(|cs| match &cs.shape {
-                Shape::Text(t) => Some(t.pos.x),
-                _ => None,
-            })
-            .collect();
-        let land_mesh_x: Vec<f32> = px_land
-            .shapes
-            .iter()
-            .filter_map(|cs| match &cs.shape {
-                Shape::Mesh(m) if !m.vertices.is_empty() => Some(m.calc_bounds().center().x),
-                _ => None,
-            })
-            .collect();
-        assert!(!land_text_x.is_empty() && !land_mesh_x.is_empty());
-        assert!(
-            land_mesh_x.iter().any(|&mx| mx > landscape.center().x),
-            "landscape Pixel2x2 must place stylized vector minutes to the right of center"
-        );
-        assert!(
-            land_text_x.iter().all(|&tx| tx < landscape.center().x),
-            "landscape Pixel2x2 must place real DisplayWide hours to the left of center"
-        );
-
-        let px_port = run_face(portrait, ClockStyle::Pixel2x2);
-        let port_mesh_y: Vec<f32> = px_port
-            .shapes
-            .iter()
-            .filter_map(|cs| match &cs.shape {
-                Shape::Mesh(m) if !m.vertices.is_empty() => Some(m.calc_bounds().center().y),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            port_mesh_y.iter().all(|&my| my > portrait.center().y),
-            "portrait Pixel2x2 must place stylized vector minutes in the lower row"
-        );
+        let text_bounds = |out: &egui::FullOutput| {
+            out.shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    Shape::Text(t) => Some(t.galley.mesh_bounds.translate(t.pos.to_vec2())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let land_text = text_bounds(&px_land);
+        assert_eq!(land_text.len(), 2);
+        assert!(land_text[0].right() < landscape.center().x);
+        assert!(land_text[1].left() > landscape.center().x);
+        let port_text = text_bounds(&run_face(portrait, ClockStyle::Pixel2x2));
+        assert_eq!(port_text.len(), 4);
+        assert!(port_text[..2].iter().all(|rect| rect.bottom() < portrait.center().y));
+        assert!(port_text[2..].iter().all(|rect| rect.top() > portrait.center().y));
 
         // Verify ChronoEq fills >= 82% of width AND >= 80% of height in both tall & wide tiles.
         for rect in [portrait, landscape] {
@@ -1380,6 +1092,160 @@ mod tests {
                 union.height(),
                 rect.height()
             );
+        }
+    }
+
+    #[test]
+    fn hybrid_clocks_use_matching_digit_faces_and_condensed_has_no_toggle() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        crate::ui::fonts::install_m3e_fonts(&ctx, false, bong::config::M3eFontPairing::default());
+        let palette = super::super::color::generate_palette(
+            [70, 130, 220],
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let mut now = test_time().date_time;
+        now.hour = 12;
+        now.minute = 48;
+
+        for size in [vec2(328., 130.), vec2(178., 178.), vec2(150., 234.)] {
+            let bounds = Rect::from_min_size(pos2(10., 10.), size);
+            for style in [ClockStyle::CondensedSplit, ClockStyle::DualChamber] {
+                let out = ctx.run(egui::RawInput::default(), |ctx| {
+                    let painter = ctx.layer_painter(egui::LayerId::background());
+                    match style {
+                        ClockStyle::CondensedSplit => condensed_split(
+                            &painter,
+                            bounds,
+                            now,
+                            &palette,
+                            BentoSurfaceRole::SecondaryContainer,
+                        ),
+                        _ => dual_chamber(
+                            &painter,
+                            bounds,
+                            now,
+                            "12".into(),
+                            None,
+                            &palette,
+                            BentoSurfaceRole::SecondaryContainer,
+                        ),
+                    }
+                });
+                let family = |digits: &str| {
+                    out.shapes
+                        .iter()
+                        .find_map(|cs| match &cs.shape {
+                            Shape::Text(t) if t.galley.job.text == digits => {
+                                Some(t.galley.job.sections[0].format.font_id.family.clone())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("{style:?} missed {digits}"))
+                };
+                assert_eq!(family("12"), family("48"));
+                if style == ClockStyle::CondensedSplit {
+                    assert!(
+                        !out.shapes
+                            .iter()
+                            .any(|cs| matches!(&cs.shape, Shape::Rect(_)))
+                    );
+                    let dots = out
+                        .shapes
+                        .iter()
+                        .filter(|cs| matches!(&cs.shape, Shape::Circle(_)))
+                        .count();
+                    assert_eq!(dots, if is_landscape_layout(bounds) { 2 } else { 0 });
+                    let _ = family("PM");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chrono_eq_values_are_centered_contrasting_and_clear_of_the_cap() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        crate::ui::fonts::install_m3e_fonts(&ctx, false, bong::config::M3eFontPairing::default());
+        let mut now = test_time().date_time;
+        now.hour = 0;
+        now.minute = 48;
+        now.second = 0;
+        let role = BentoSurfaceRole::SecondaryContainer;
+
+        for scheme in M3eColorScheme::ALL {
+            for dark in [false, true] {
+                for contrast in M3eContrast::ALL {
+                    let palette = super::super::color::generate_palette(
+                        [110, 92, 224],
+                        scheme,
+                        contrast,
+                        dark,
+                    );
+                    for size in [vec2(64., 210.), vec2(150., 150.), vec2(370., 112.)] {
+                        let bounds = Rect::from_min_size(pos2(10., 10.), size);
+                        let out = ctx.run(egui::RawInput::default(), |ctx| {
+                            let painter = ctx.layer_painter(egui::LayerId::background());
+                            chrono_eq(&painter, bounds, now, None, &palette, role);
+                        });
+                        let rects: Vec<_> = out
+                            .shapes
+                            .iter()
+                            .filter_map(|cs| match &cs.shape {
+                                Shape::Rect(rect) => Some(rect),
+                                _ => None,
+                            })
+                            .collect();
+                        let texts: Vec<_> = out
+                            .shapes
+                            .iter()
+                            .filter_map(|cs| match &cs.shape {
+                                Shape::Text(text) => Some(text),
+                                _ => None,
+                            })
+                            .collect();
+                        assert_eq!(rects.len(), 6);
+                        assert_eq!(texts.len(), 6);
+                        for (idx, unit) in ["HR", "MIN", "SEC"].into_iter().enumerate() {
+                            let track = rects[idx * 2];
+                            let fill = rects[idx * 2 + 1];
+                            let value = texts[idx * 2];
+                            let unit_text = texts[idx * 2 + 1];
+                            let glyph_bounds = |text: &egui::epaint::TextShape| {
+                                text.galley.mesh_bounds.translate(text.pos.to_vec2())
+                            };
+                            let value_bounds = glyph_bounds(value);
+                            let unit_bounds = glyph_bounds(unit_text);
+                            assert_eq!(unit_text.galley.job.text, unit);
+                            assert_eq!(value.galley.job.text, if idx == 1 { "48" } else { "00" });
+                            assert!((value_bounds.center().y - fill.rect.center().y).abs() < 0.5);
+                            if idx != 1 {
+                                assert!(
+                                    (value_bounds.center().x - fill.rect.center().x).abs() < 0.5
+                                );
+                            }
+                            assert!(
+                                contrast_ratio(fill.fill, track.fill) >= 3.0,
+                                "{scheme:?} {unit} track"
+                            );
+                            assert!(
+                                contrast_ratio(fill.fill, role.resolve(&palette).0) >= 3.0,
+                                "{scheme:?} {unit} card"
+                            );
+                            assert!(
+                                contrast_ratio(value.fallback_color, fill.fill) >= 4.5,
+                                "{scheme:?} {unit} ink"
+                            );
+                            let inset = (track.rect.height().min(track.rect.width()) * 0.225)
+                                .clamp(8.0, 14.0);
+                            assert!(unit_bounds.right() <= track.rect.right() - inset + 0.5);
+                            assert!(unit_bounds.left() > fill.rect.right());
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1440,7 +1306,7 @@ mod tests {
     }
 
     #[test]
-    fn kinetic_wedge_dial_differs_from_surface_and_pixel_digits_have_aa_skirts() {
+    fn kinetic_wedge_dial_differs_from_surface_and_has_no_outer_stroke() {
         let ctx = egui::Context::default();
         crate::ui::fonts::configure_vietnamese_fonts(&ctx);
         crate::ui::fonts::install_m3e_fonts(&ctx, false, bong::config::M3eFontPairing::default());
@@ -1463,15 +1329,9 @@ mod tests {
         });
         assert!(has_distinct_dial, "KineticWedge dial backdrop must be visibly distinct from surface");
 
-        let pixel_out = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                paint(ui.painter(), rect, ClockStyle::Pixel2x2, test_time(), &palette, AppLanguage::En);
-            });
-        });
-        let has_aa_mesh = pixel_out.shapes.iter().any(|item| match &item.shape {
-            Shape::Mesh(m) => m.vertices.iter().any(|v| v.color == Color32::TRANSPARENT),
-            _ => false,
-        });
-        assert!(has_aa_mesh, "Pixel2x2 vector digits must emit AA feather skirts");
+        assert!(!wedge_out.shapes.iter().any(|item| matches!(
+            &item.shape,
+            Shape::Circle(dial) if dial.radius >= 40.0 && !dial.stroke.is_empty()
+        )));
     }
 }

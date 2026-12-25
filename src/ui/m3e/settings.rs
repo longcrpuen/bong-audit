@@ -1088,9 +1088,9 @@ fn render_group_expressive_palette(
     inspector_group(ui, p, |ui| {
         group_title(ui, p, m3e_text(lang, M3eTextKey::ExpressivePalette));
 
-        let cols = 3usize;
         let gap = 8.0;
         let avail = ui.available_width();
+        let cols = if avail < 360.0 { 2usize } else { 3usize };
         let tile_w = ((avail - gap * (cols - 1) as f32) / cols as f32)
             .floor()
             .max(64.0);
@@ -4210,6 +4210,81 @@ mod tests {
         assert!(rendered.contains("Sculpted Wave"));
         assert!(rendered.contains("Block Decor Shapes"));
         assert!(rendered.contains("Sample wallpaper error"));
+    }
+
+    #[test]
+    fn expressive_palette_labels_fit_two_drawer_columns_and_three_full_settings_columns() {
+        let ctx = egui::Context::default();
+        fonts::configure_vietnamese_fonts(&ctx);
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let input = M3eSettingsInput {
+            palette: &palette,
+            seed: DEFAULT_M3E_SEED,
+            lang: AppLanguage::En,
+            is_dark: true,
+            edit_mode: false,
+            wallpaper_loading: false,
+            wallpaper_error: None,
+            top_inset: 0.0,
+            bottom_inset: 0.0,
+            crossfade_ms: 2500,
+            crossfade_style: CrossfadeStyle::Smooth,
+            instant_pause: false,
+        };
+        let mut appearance = AppearanceConfig::default();
+        let mut state = M3eSettingsDrawerState::default();
+
+        for (width, cols) in [(340.0, 2), (560.0, 3)] {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 800.0));
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_group_expressive_palette(
+                            ui,
+                            &mut appearance,
+                            &mut state,
+                            &input,
+                            &mut M3eSettingsOutput::default(),
+                        );
+                    });
+                },
+            );
+            let rects: Vec<_> = PALETTE_PRESETS
+                .iter()
+                .map(|&preset| {
+                    let label = m3e_color_preset_label(AppLanguage::En, preset);
+                    out.shapes
+                        .iter()
+                        .find_map(|cs| match &cs.shape {
+                            Shape::Text(text) if text.galley.job.text == label => {
+                                assert_eq!(text.galley.rows.len(), 1, "{label}");
+                                assert!(!text.galley.elided, "{label}");
+                                Some(Rect::from_min_size(text.pos, text.galley.size()))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("missing preset label {label}"))
+                })
+                .collect();
+            for (i, rect) in rects.iter().enumerate() {
+                assert!(screen.contains_rect(*rect));
+                assert!((rect.top() - rects[i / cols * cols].top()).abs() < 0.5);
+                assert!(rects[..i].iter().all(|prior| !rect.intersects(*prior)));
+                if i >= cols {
+                    assert!(rect.top() > rects[i - cols].bottom());
+                    assert!((rect.left() - rects[i - cols].left()).abs() < 0.5);
+                }
+            }
+        }
     }
 
     #[test]
