@@ -3406,16 +3406,16 @@ fn build_shape_polygon(kind: M3eShapeKind) -> ShapePolygon {
             0.905 + 0.085 * (9.0 * phi).cos() + 0.010 * (18.0 * phi).cos()
         })),
         M3eShapeKind::Cookie12 => resample_uniform(&sample_polar(|phi| {
-            0.922 + 0.070 * (12.0 * phi).cos() + 0.008 * (24.0 * phi).cos()
+            0.928 + 0.066 * (12.0 * phi).cos() + 0.006 * (24.0 * phi).cos()
         })),
         M3eShapeKind::Clover4 => resample_uniform(&sample_polar(|phi| {
             0.76 + 0.20 * (4.0 * phi).cos() + 0.04 * (8.0 * phi).cos()
         })),
         M3eShapeKind::Clover8 => resample_uniform(&sample_polar(|phi| {
-            0.835 + 0.14 * (8.0 * phi).cos() + 0.025 * (16.0 * phi).cos()
+            0.852 + 0.13 * (8.0 * phi).cos() + 0.018 * (16.0 * phi).cos()
         })),
         M3eShapeKind::SoftBurst => {
-            resample_uniform(&sample_polar(|phi| 0.87 + 0.13 * (10.0 * phi).cos()))
+            resample_uniform(&sample_polar(|phi| 0.90 + 0.10 * (10.0 * phi).cos()))
         }
         M3eShapeKind::Sunny => resample_uniform(
             &RoundedPolygon::star(
@@ -3639,36 +3639,48 @@ fn build_shape_polygon(kind: M3eShapeKind) -> ShapePolygon {
             )
             .sample_dense(18),
         ),
-        M3eShapeKind::Heart => resample_uniform(
-            &RoundedPolygon::from_vertices(
-                &[
-                    [0.0, -0.46],
-                    [0.36, -0.86],
-                    [0.82, -0.82],
-                    [0.98, -0.34],
-                    [0.76, 0.24],
-                    [0.0, 0.94],
-                    [-0.76, 0.24],
-                    [-0.98, -0.34],
-                    [-0.82, -0.82],
-                    [-0.36, -0.86],
-                ],
-                &[
-                    CornerRounding::new(0.18, 0.50),
-                    CornerRounding::new(0.36, 0.60),
-                    CornerRounding::new(0.36, 0.60),
-                    CornerRounding::new(0.36, 0.60),
-                    CornerRounding::new(0.28, 0.55),
-                    CornerRounding::new(0.18, 0.45),
-                    CornerRounding::new(0.28, 0.55),
-                    CornerRounding::new(0.36, 0.60),
-                    CornerRounding::new(0.36, 0.60),
-                    CornerRounding::new(0.36, 0.60),
-                ],
-            )
-            .sample_dense(18),
-        ),
+        M3eShapeKind::Heart => resample_uniform(&build_heart()),
     }
+}
+
+fn build_heart() -> Vec<[f32; 2]> {
+    // The cleft and tip have horizontal tangents where the mirrored halves meet.
+    // Collinear handles at the lobe and cheek joins keep the silhouette continuous.
+    let right = [
+        CubicBezier {
+            p0: [0.0, -0.46],
+            p1: [0.19, -0.46],
+            p2: [0.19, -0.90],
+            p3: [0.50, -0.90],
+        },
+        CubicBezier {
+            p0: [0.50, -0.90],
+            p1: [0.81, -0.90],
+            p2: [1.02, -0.68],
+            p3: [1.0, -0.36],
+        },
+        CubicBezier {
+            p0: [1.0, -0.36],
+            p1: [0.98, -0.04],
+            p2: [0.78, 0.25],
+            p3: [0.51, 0.51],
+        },
+        CubicBezier {
+            p0: [0.51, 0.51],
+            p1: [0.24, 0.77],
+            p2: [0.12, 0.89],
+            p3: [0.0, 0.89],
+        },
+    ];
+    let half: Vec<_> = right
+        .iter()
+        .flat_map(|segment| (0..64).map(|i| segment.eval(i as f32 / 64.0)))
+        .collect();
+    half.iter()
+        .copied()
+        .chain([right[3].p3])
+        .chain(half[1..].iter().rev().map(|&[x, y]| [-x, y]))
+        .collect()
 }
 
 fn build_irregular_boom(soft: bool) -> Vec<[f32; 2]> {
@@ -3773,7 +3785,7 @@ fn build_pixel_circle() -> Vec<[f32; 2]> {
         [-0.75, -0.75],
         [-0.35, -0.75],
     ];
-    RoundedPolygon::from_vertices(&pts, &[CornerRounding::new(0.06, 0.25); 20]).sample_dense(14)
+    RoundedPolygon::from_vertices(&pts, &[CornerRounding::new(0.10, 0.35); 20]).sample_dense(20)
 }
 
 fn build_pixel_triangle() -> Vec<[f32; 2]> {
@@ -3795,7 +3807,7 @@ fn build_pixel_triangle() -> Vec<[f32; 2]> {
         [-0.52, -0.46],
         [-0.22, -0.46],
     ];
-    RoundedPolygon::from_vertices(&pts, &[CornerRounding::new(0.05, 0.25); 16]).sample_dense(14)
+    RoundedPolygon::from_vertices(&pts, &[CornerRounding::new(0.11, 0.35); 16]).sample_dense(20)
 }
 
 fn scale_xy(pts: &[[f32; 2]], sx: f32, sy: f32) -> Vec<[f32; 2]> {
@@ -3904,6 +3916,32 @@ fn resample_uniform(raw: &[[f32; 2]]) -> ShapePolygon {
 mod tests {
     use super::*;
     use crate::ui::m3e::color::{DEFAULT_M3E_SEED, M3eColorScheme, M3eContrast, generate_palette};
+
+    #[test]
+    fn all_shape_contours_bound_the_turn_per_resampled_vertex() {
+        let mut tight_turns = Vec::new();
+        for &kind in M3eShapeKind::ALL {
+            let contour = &kind.polygon().points;
+            let mut max_turn = 0.0_f32;
+            for i in 0..SHAPE_POINTS {
+                let [ax, ay] = contour[(i + SHAPE_POINTS - 1) % SHAPE_POINTS];
+                let [bx, by] = contour[i];
+                let [cx, cy] = contour[(i + 1) % SHAPE_POINTS];
+                let incoming = vec2(bx - ax, by - ay);
+                let outgoing = vec2(cx - bx, cy - by);
+                let cross = incoming.x * outgoing.y - incoming.y * outgoing.x;
+                let turn = cross.abs().atan2(incoming.dot(outgoing)).to_degrees();
+                max_turn = max_turn.max(turn);
+            }
+            if max_turn > 28.0 {
+                tight_turns.push((kind, max_turn));
+            }
+        }
+        assert!(
+            tight_turns.is_empty(),
+            "tight contour turns: {tight_turns:?}"
+        );
+    }
 
     #[test]
     fn all_37_shapes_have_192_finite_points_unit_radius_cw_winding_and_top_phase() {

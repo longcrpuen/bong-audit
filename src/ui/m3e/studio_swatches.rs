@@ -63,175 +63,168 @@ fn wave(tone: usize, start: [f32; 2], segments: &[PathSegment]) -> PaletteWave {
 fn palette_waves() -> &'static [Vec<PaletteWave>; 11] {
     static WAVES: OnceLock<[Vec<PaletteWave>; 11]> = OnceLock::new();
     WAVES.get_or_init(|| {
-        let accent = |shape| PaletteWave {
+        let layer = |tone, shape| PaletteWave {
             shape,
-            tone: 3,
+            tone,
             opacity: 1.0,
         };
-        // The dark field carries the label. Each opaque band either clears the edges
-        // completely or extends past them, and the accents sit inside a single field.
+        let disk = |x, y, r| radial_wave(pos2(x, y), r, 0., 1, 0.);
+        // Keep each inset comfortably inside its parent. Nested boundaries can overlap
+        // without crossing, and oversize pieces can bleed through the card clip.
         [
-            // Indigo: low vault and inset lozenge.
+            // Indigo: low vault with a wrapped beam and a circular pin.
             vec![
                 wave(
                     1,
-                    [-8., 46.],
+                    [-8., 35.],
                     &[
-                        C([37., 44.], [51., 13.], [91., 13.]),
-                        C([120., 13.], [137., 33.], [168., 26.]),
-                        L([168., -12.]),
+                        C([41., 33.], [57., 51.], [96., 51.]),
+                        C([128., 51.], [150., 37.], [172., 39.]),
+                        L([172., -12.]),
                         L([-8., -12.]),
                     ],
                 ),
-                accent(pill(pos2(114., 48.), vec2(52., 23.), 11.5, -14.)),
+                layer(2, pill(pos2(99., 22.), vec2(96., 23.), 11.5, 6.)),
+                layer(3, disk(128., 25., 7.)),
             ],
-            // Emerald: upright scalloped pier.
+            // Emerald: an upright scalloped pier with a tall arcade and a low window.
             vec![
                 wave(
                     2,
-                    [94., -8.],
+                    [96., -9.],
                     &[
-                        C([94., 15.], [78., 21.], [80., 33.]),
-                        C([82., 46.], [107., 47.], [106., 62.]),
-                        C([106., 71.], [102., 78.], [98., 84.]),
-                        L([168., 84.]),
-                        L([168., -8.]),
+                        C([101., 13.], [82., 21.], [87., 38.]),
+                        C([90., 52.], [101., 63.], [97., 85.]),
+                        L([177., 85.]),
+                        L([177., -9.]),
                     ],
                 ),
-                accent(arch(pos2(129., 35.), vec2(24., 42.), 0.)),
+                layer(1, arch(pos2(131., 34.), vec2(47., 58.), 0.)),
+                layer(3, pill(pos2(131., 48.), vec2(32., 16.), 8., 0.)),
             ],
-            // Coral: diagonal sweep across the upper edge.
+            // Coral: a freestanding ascending ribbon with separate end inlays.
             vec![
-                wave(
-                    1,
-                    [-8., 40.],
-                    &[
-                        C([32., 41.], [60., 34.], [89., 20.]),
-                        C([116., 6.], [140., 2.], [168., 3.]),
-                        L([168., -8.]),
-                        L([-8., -8.]),
-                    ],
-                ),
-                accent(pill(pos2(118., 44.), vec2(49., 22.), 11., -28.)),
+                layer(1, pill(pos2(95., 15.), vec2(154., 39.), 19.5, -13.)),
+                layer(2, pill(pos2(116., 10.), vec2(65., 23.), 11.5, -13.)),
+                layer(3, disk(56., 24., 12.)),
             ],
-            // Ocean Blue: rising wave with a rounded inlet.
+            // Ocean Blue: an S-shaped shoreline and its crescent inlet.
             vec![
                 wave(
                     2,
-                    [126., -8.],
+                    [112., -10.],
                     &[
-                        C([141., 16.], [92., 21.], [86., 38.]),
-                        C([80., 54.], [95., 65.], [82., 84.]),
-                        L([168., 84.]),
-                        L([168., -8.]),
+                        C([141., 13.], [76., 24.], [83., 46.]),
+                        C([87., 60.], [117., 64.], [108., 85.]),
+                        L([174., 85.]),
+                        L([174., -10.]),
                     ],
                 ),
-                accent(radial_wave(pos2(126., 50.), 18., 2., 5, 12.)),
+                wave(
+                    1,
+                    [147., 10.],
+                    &[
+                        C([111., 15.], [96., 31.], [103., 45.]),
+                        C([110., 57.], [131., 59.], [146., 54.]),
+                        C([119., 51.], [115., 38.], [122., 27.]),
+                        C([128., 18.], [139., 14.], [147., 10.]),
+                    ],
+                ),
+                layer(3, disk(143., 35., 10.)),
             ],
-            // Honey: repeated arches with a descending cap.
+            // Honey: a scalloped canopy with a suspended flower and its center.
             vec![
                 wave(
                     1,
-                    [-8., 22.],
+                    [-10., 29.],
                     &[
-                        C([13., 21.], [22., 7.], [40., 11.]),
-                        C([63., 16.], [61., 34.], [84., 34.]),
-                        C([110., 34.], [108., 14.], [132., 19.]),
-                        C([144., 21.], [154., 29.], [168., 30.]),
-                        L([168., -8.]),
-                        L([-8., -8.]),
+                        C([10., 29.], [13., 18.], [32., 18.]),
+                        C([53., 18.], [52., 37.], [72., 37.]),
+                        C([96., 37.], [96., 56.], [121., 56.]),
+                        C([145., 56.], [154., 38.], [172., 38.]),
+                        L([172., -10.]),
+                        L([-10., -10.]),
                     ],
                 ),
-                accent(arch(pos2(123., 52.), vec2(31., 39.), 90.)),
+                layer(3, radial_wave(pos2(120., 22.), 19., 3.5, 5, 12.)),
+                layer(2, disk(120., 22., 8.)),
             ],
-            // Monochrome: stepped cornice with rounded transitions.
-            vec![
-                wave(
-                    1,
-                    [-8., 16.],
-                    &[
-                        L([55., 16.]),
-                        C([69., 16.], [67., 27.], [82., 27.]),
-                        L([101., 27.]),
-                        C([119., 27.], [114., 47.], [133., 47.]),
-                        L([168., 47.]),
-                        L([168., -8.]),
-                        L([-8., -8.]),
-                    ],
-                ),
-                accent(pill(pos2(128., 15.), vec2(48., 20.), 10., 0.)),
-            ],
-            // Sage: a planted dome rising from the lower-right edge.
-            vec![
-                wave(
-                    1,
-                    [67., 84.],
-                    &[
-                        C([74., 70.], [80., 68.], [84., 46.]),
-                        C([88., 18.], [103., 7.], [125., 7.]),
-                        C([149., 7.], [161., 23.], [168., 37.]),
-                        L([168., 84.]),
-                    ],
-                ),
-                accent(pill(pos2(124., 39.), vec2(26., 41.), 13., -24.)),
-            ],
-            // Teal: concave vault opening to the right.
+            // Monochrome: a stepped cornice and two offset horizontal ledges.
             vec![
                 wave(
                     2,
-                    [63., -8.],
+                    [-10., 17.],
                     &[
-                        C([76., 11.], [113., 7.], [113., 29.]),
-                        C([113., 50.], [83., 55.], [97., 84.]),
-                        L([168., 84.]),
-                        L([168., -8.]),
+                        L([56., 17.]),
+                        C([71., 17.], [66., 30.], [82., 30.]),
+                        L([105., 30.]),
+                        C([122., 30.], [118., 55.], [135., 55.]),
+                        L([174., 55.]),
+                        L([174., -14.]),
+                        L([-10., -14.]),
                     ],
                 ),
-                accent(pill(pos2(136., 41.), vec2(25., 37.), 12.5, 28.)),
+                layer(1, pill(pos2(128., 12.), vec2(46., 13.), 6.5, 0.)),
+                layer(3, pill(pos2(143., 35.), vec2(22., 14.), 7., 0.)),
             ],
-            // Rose: folded canopy and a circular inlay.
+            // Sage: a planted dome rising from the floor with a leaf and seed.
             vec![
                 wave(
                     1,
-                    [-8., 16.],
+                    [74., 86.],
                     &[
-                        C([24., 14.], [51., 13.], [68., 28.]),
-                        C([90., 49.], [108., 52.], [128., 43.]),
-                        C([146., 36.], [154., 19.], [168., 19.]),
-                        L([168., -8.]),
-                        L([-8., -8.]),
+                        C([87., 74.], [85., 53.], [93., 36.]),
+                        C([103., 15.], [125., 9.], [143., 15.]),
+                        C([160., 20.], [167., 42.], [172., 48.]),
+                        L([172., 86.]),
                     ],
                 ),
-                accent(radial_wave(pos2(112., 23.), 18., 0., 1, 0.)),
+                layer(2, pill(pos2(130., 52.), vec2(28., 53.), 14., 32.)),
+                layer(3, disk(132., 48., 8.)),
             ],
-            // Terracotta: sloping buttress with a broad rounded turn.
+            // Teal: a corner portal opening onto the label field.
             vec![
                 wave(
                     2,
-                    [73., -8.],
+                    [75., -12.],
                     &[
-                        L([73., 18.]),
-                        C([73., 31.], [80., 38.], [94., 45.]),
-                        L([119., 57.]),
-                        C([134., 64.], [144., 73.], [143., 84.]),
-                        L([168., 84.]),
-                        L([168., -8.]),
+                        C([74., 22.], [83., 43.], [106., 52.]),
+                        C([129., 61.], [128., 75.], [123., 87.]),
+                        L([174., 87.]),
+                        L([174., -12.]),
                     ],
                 ),
-                accent(pill(pos2(124., 24.), vec2(44., 22.), 11., 26.)),
+                layer(1, arch(pos2(129., 23.), vec2(48., 35.), 90.)),
+                layer(3, disk(144., 56., 10.)),
             ],
-            // Lavender: an eccentric upper-right arch.
+            // Rose: an orbital disc with an off-center ring and satellite.
+            vec![
+                layer(1, disk(123., 10., 59.)),
+                layer(3, disk(131., 27., 27.)),
+                layer(2, disk(126., 23., 13.)),
+            ],
+            // Terracotta: a diagonal buttress with a recessed pointed arch.
             vec![
                 wave(
-                    1,
-                    [48., -8.],
+                    2,
+                    [49., -10.],
                     &[
-                        C([63., 0.], [63., 25.], [84., 39.]),
-                        C([105., 55.], [140., 58.], [168., 53.]),
-                        L([168., -8.]),
+                        L([58., 13.]),
+                        C([63., 25.], [79., 30.], [93., 38.]),
+                        L([135., 66.]),
+                        C([145., 73.], [151., 79.], [153., 85.]),
+                        L([174., 85.]),
+                        L([174., -10.]),
                     ],
                 ),
-                accent(rounded_poly(pos2(125., 24.), 21., 6, 17.)),
+                layer(1, arch(pos2(132., 21.), vec2(45., 58.), -33.)),
+                layer(3, rounded_poly(pos2(132., 20.), 10., 4, 0.)),
+            ],
+            // Lavender: a broad cloud with a floating hexagon and lozenge.
+            vec![
+                layer(2, radial_wave(pos2(126., 25.), 47., 7., 4, 32.)),
+                layer(1, rounded_poly(pos2(114., 22.), 20., 6, 17.)),
+                layer(3, pill(pos2(148., 38.), vec2(20., 13.), 6.5, -24.)),
             ],
         ]
     })
@@ -338,7 +331,7 @@ fn collages() -> &'static [Vec<(Polygon, usize)>; 9] {
             ],
             // 2: Tonal Spot
             vec![
-                (half(229., -28., 63., 180.), 3),
+                (half(230., -10., 63., 180.), 3),
                 (circle(244., 44., 62.), 2),
                 (circle(196., 26., 42.), 1),
                 (circle(142., 16., 30.), 3),
@@ -453,10 +446,14 @@ pub(super) fn scheme_mesh(size: Vec2, index: usize, tones: [Color32; 6]) -> Mesh
     let rect = Rect::from_min_size(Pos2::ZERO, size);
     let clip = rounded_rect(rect, [22.0; 4]);
     let scale = scheme_swatch_scale(size);
-    let offset = vec2(size.x - 260.0 * scale, (size.y - 88.0 * scale) * 0.5);
+    let left = size.x - 260.0 * scale;
     let mut mesh = Mesh::default();
     for (shape, tone) in &collages()[index % M3eColorScheme::ALL.len()] {
-        mesh.append(shape.mesh(|p| p * scale + offset, &clip, tones[*tone]));
+        mesh.append(shape.mesh(
+            |p| pos2(left + p.x * scale, p.y * size.y / 88.0),
+            &clip,
+            tones[*tone],
+        ));
     }
     mesh
 }
@@ -519,40 +516,93 @@ mod tests {
                 if a.color != b.color || b.color != c.color || a.color == Color32::TRANSPARENT {
                     return None;
                 }
-                let side = |start: Pos2, end: Pos2| {
+                let side = |start: Pos2, end: Pos2, point: Pos2| {
                     let edge = end - start;
                     let offset = point - start;
                     edge.x * offset.y - edge.y * offset.x
                 };
-                [side(a.pos, b.pos), side(b.pos, c.pos), side(c.pos, a.pos)]
+                (side(a.pos, b.pos, c.pos) > 1e-4
+                    && [
+                        side(a.pos, b.pos, point),
+                        side(b.pos, c.pos, point),
+                        side(c.pos, a.pos, point),
+                    ]
                     .into_iter()
-                    .all(|cross| cross >= 0.0)
-                    .then_some(a.color)
+                    .all(|cross| cross >= -1e-4))
+                .then_some(a.color)
             })
             .last()
     }
 
+    fn outline_edges(mesh: &Mesh) -> Vec<[Pos2; 2]> {
+        // The mixed AA triangles expose exactly one solid edge per outline segment.
+        mesh.triangles()
+            .filter_map(|indices| {
+                let vertices = indices.map(|i| mesh.vertices[i as usize]);
+                let solid = vertices.map(|v| v.color != Color32::TRANSPARENT);
+                match solid {
+                    [true, true, false] => Some([vertices[0].pos, vertices[1].pos]),
+                    [true, false, true] => Some([vertices[0].pos, vertices[2].pos]),
+                    [false, true, true] => Some([vertices[1].pos, vertices[2].pos]),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    fn edge_distance([a, b]: [Pos2; 2], [c, d]: [Pos2; 2]) -> f32 {
+        let cross = |u: Vec2, v: Vec2| u.x * v.y - u.y * v.x;
+        let ab = b - a;
+        let cd = d - c;
+        let determinant = cross(ab, cd);
+        if determinant.abs() > 1e-6 {
+            let t = cross(c - a, cd) / determinant;
+            let u = cross(c - a, ab) / determinant;
+            if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+                return 0.0;
+            }
+        }
+        let distance = |p: Pos2, start: Pos2, edge: Vec2| {
+            let t = ((p - start).dot(edge) / edge.length_sq()).clamp(0.0, 1.0);
+            p.distance(start + t * edge)
+        };
+        [
+            distance(a, c, cd),
+            distance(b, c, cd),
+            distance(c, a, ab),
+            distance(d, a, ab),
+        ]
+        .into_iter()
+        .fold(f32::INFINITY, f32::min)
+    }
+
     #[test]
     fn palette_layouts_are_opaque_distinct_and_keep_the_label_field_clear() {
-        assert_eq!(palette_waves().len(), 11);
         let size = vec2(160., 76.);
         let tones = [32, 96, 160, 224].map(Color32::from_gray);
-        let mut signatures = std::collections::HashSet::new();
+        let mut signatures: Vec<Vec<usize>> = Vec::new();
+        let mut defects = Vec::new();
+        let card = Rect::from_min_size(Pos2::ZERO, size);
         for (i, waves) in palette_waves().iter().enumerate() {
+            assert!(waves.len() >= 3);
             assert!(waves.iter().all(|wave| wave.opacity == 1.0));
+            let layers: Vec<_> = waves
+                .iter()
+                .map(|wave| wave.shape.mesh(|p| p, &[], tones[wave.tone]))
+                .collect();
+            let edges: Vec<_> = layers.iter().map(outline_edges).collect();
             let mesh = palette_mesh(size, i, tones);
             let mut signature = Vec::new();
-            let mut areas = [0usize; 4];
-            let card = Rect::from_min_size(Pos2::ZERO, size);
+            let mut areas = [0; 4];
             for y in 0..19 {
                 for x in 0..40 {
                     let p = pos2(2. + x as f32 * 4., 2. + y as f32 * 4.);
-                    let sdf = super::super::shapes::rounded_rect_sdf_per_corner(
+                    if super::super::shapes::rounded_rect_sdf_per_corner(
                         card,
                         egui::CornerRadius::same(20),
                         p,
-                    );
-                    if sdf <= 0.0 {
+                    ) <= 0.0
+                    {
                         let tone = solid_tone_at(&mesh, p).unwrap_or(tones[0]);
                         let slot = tones.iter().position(|&color| color == tone).unwrap();
                         areas[slot] += 1;
@@ -560,33 +610,48 @@ mod tests {
                     }
                 }
             }
-            let total = signature.len() as f32;
-            let coverage =
-                [areas[0], areas[1] + areas[2], areas[3]].map(|area| area as f32 / total);
-            for (ratio, range) in coverage
-                .into_iter()
-                .zip([0.53..=0.68, 0.23..=0.36, 0.055..=0.13])
-            {
-                assert!(
-                    range.contains(&ratio),
-                    "palette {i} field/band/accent: {coverage:?}"
-                );
+            if areas[0] < 180 || areas[1..].iter().any(|&area| area < 6) {
+                defects.push(format!("palette {i} coverage: {areas:?}"));
             }
-            assert!(
-                signatures.insert(signature),
-                "duplicate palette pattern {i}"
-            );
+            for (j, other) in signatures.iter().enumerate() {
+                let different = other.iter().zip(&signature).filter(|(a, b)| a != b).count();
+                if different * 12 < signature.len() {
+                    defects.push(format!(
+                        "palette {i} repeats palette {j} ({different} samples differ)"
+                    ));
+                }
+            }
+            signatures.push(signature);
 
-            for y in [56., 62., 68.] {
+            for (a, outline) in edges.iter().enumerate() {
+                assert!(!outline.is_empty());
+                for (b, other) in edges.iter().enumerate().skip(a + 1) {
+                    let gap = outline
+                        .iter()
+                        .flat_map(|&e| other.iter().map(move |&f| edge_distance(e, f)))
+                        .fold(f32::INFINITY, f32::min);
+                    if gap < 2.25 {
+                        defects.push(format!("palette {i} layer {a}/{b} boundary gap {gap:.2}"));
+                    }
+                }
+            }
+            for (j, edge) in edges.iter().enumerate().skip(1) {
+                if edge
+                    .iter()
+                    .any(|[p, _]| solid_tone_at(&layers[0], *p).is_none())
+                {
+                    defects.push(format!("palette {i} layer {j} extends outside its host"));
+                }
+            }
+            for y in [48., 56., 62., 68.] {
                 for x in [18., 34., 50., 66.] {
-                    assert_eq!(
-                        solid_tone_at(&mesh, pos2(x, y)),
-                        None,
-                        "palette {i} covers label"
-                    );
+                    if solid_tone_at(&mesh, pos2(x, y)).is_some() {
+                        defects.push(format!("palette {i} covers label at ({x}, {y})"));
+                    }
                 }
             }
         }
+        assert!(defects.is_empty(), "{}", defects.join("\n"));
     }
 
     #[test]
@@ -621,6 +686,23 @@ mod tests {
                 );
                 let mesh = scheme_mesh(size, i, tones);
                 assert_triangulated(&mesh);
+                let ceiling = (60..94).any(|x| {
+                    solid_tone_at(&mesh, pos2(x as f32 * size.x / 100.0, 0.05))
+                        .is_some_and(|tone| tone != tones[0])
+                });
+                assert!(
+                    ceiling,
+                    "{scheme:?} misses the upper-right ceiling at {size:?}"
+                );
+                for y in [0.70, 0.82, 0.89] {
+                    for x in [0.14, 0.25, 0.36] {
+                        assert_eq!(
+                            solid_tone_at(&mesh, pos2(x * size.x, y * size.y)),
+                            None,
+                            "{scheme:?} covers the bottom-left label at {size:?}",
+                        );
+                    }
+                }
                 let mut covered = 0;
                 for y in [0.11, 0.18, 0.25] {
                     for x in [0.78, 0.83, 0.88, 0.93] {

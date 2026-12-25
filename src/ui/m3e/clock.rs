@@ -4,12 +4,12 @@ use std::time::{Duration, SystemTime};
 
 use bong::config::{AppLanguage, ClockStyle};
 use bong::db::{local_now, LocalDateTime};
-use egui::{pos2, vec2, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, Vec2};
+use egui::{pos2, vec2, Align2, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 
 use crate::ui::color::{mix_rgb, unorm_tint};
 use crate::ui::fonts::{
     font_display_black_round, font_display_light, font_display_round, font_display_slant_bold,
-    font_display_ultra_tall, font_display_wide,
+    font_display_tall_thin, font_display_ultra_tall, font_display_wide,
 };
 
 use super::art_geometry::{
@@ -58,9 +58,15 @@ pub(super) const fn is_frameless(style: ClockStyle) -> bool {
 }
 
 #[inline]
-pub(super) fn is_landscape_layout(bounds: Rect) -> bool {
-    bounds.width() / bounds.height().max(1.0) >= LANDSCAPE_ASPECT_THRESHOLD
+pub(super) fn layout_aspect(bounds: Rect) -> f32 {
+    bounds.width() / bounds.height().max(1.0)
 }
+
+pub(super) fn is_landscape_layout(aspect: f32) -> bool {
+    aspect >= LANDSCAPE_ASPECT_THRESHOLD
+}
+
+const DUAL_CHAMBER_BANNER_ASPECT: f32 = 2.2;
 
 #[derive(Clone, Copy)]
 pub(super) struct CardChromeInks {
@@ -217,6 +223,17 @@ fn paint_fitted_text(
     ink: Color32,
     face: fn(&egui::Context, f32) -> egui::FontId,
 ) {
+    paint_aligned_text(painter, rect, text, ink, face, Align2::CENTER_CENTER);
+}
+
+fn paint_aligned_text(
+    painter: &Painter,
+    rect: Rect,
+    text: String,
+    ink: Color32,
+    face: fn(&egui::Context, f32) -> egui::FontId,
+    align: Align2,
+) {
     if !rect.is_positive() {
         return;
     }
@@ -240,7 +257,7 @@ fn paint_fitted_text(
     } else {
         Rect::from_min_size(Pos2::ZERO, galley.size())
     };
-    let pos = rect.center() - gb.center().to_vec2();
+    let pos = align.align_size_within_rect(gb.size(), rect).min - gb.min.to_vec2();
     painter
         .with_clip_rect(rect.expand(0.5).intersect(painter.clip_rect()))
         .galley(pos, galley, ink);
@@ -409,6 +426,7 @@ pub(super) fn paint_card_surface(
 fn pixel(
     painter: &Painter,
     bounds: Rect,
+    aspect: f32,
     time: LocalDateTime,
     palette: &M3ePalette,
     role: BentoSurfaceRole,
@@ -417,7 +435,7 @@ fn pixel(
     let hours = format!("{:02}", time.hour);
     let minutes = format!("{:02}", time.minute);
 
-    if is_landscape_layout(bounds) {
+    if is_landscape_layout(aspect) {
         let face = Face::new(painter, bounds, vec2(328., 116.));
         for (x, value, color) in [(76., hours, ink), (252., minutes, accent)] {
             face.display_text(
@@ -448,13 +466,14 @@ fn pixel(
 fn tilted_pill(
     painter: &Painter,
     bounds: Rect,
+    aspect: f32,
     hh: String,
     mm: String,
     palette: &M3ePalette,
     role: BentoSurfaceRole,
 ) {
     let (fill, ink, accent) = clock_role_colors(palette, role, true);
-    if is_landscape_layout(bounds) {
+    if is_landscape_layout(aspect) {
         let face = Face::new(painter, bounds, vec2(308., 130.));
         let center = pos2(154., 65.);
         let pill = vec2(284., 106.);
@@ -510,44 +529,35 @@ fn condensed_split(
     let minutes = format!("{:02}", time.minute);
     let am_pm = if time.hour < 12 { "AM" } else { "PM" };
 
-    if is_landscape_layout(bounds) {
-        let face = Face::new(painter, bounds, vec2(336., 116.));
-        for (x, value, color) in [(72., hours, ink), (227., minutes, accent)] {
-            face.display_text(
-                pos2(x, 58.),
-                vec2(126., 94.),
-                value,
-                color,
-                font_display_ultra_tall,
-            );
-        }
-        face.colon_dots(pos2(150., 58.), 76., [accent; 2]);
-        face.display_text(
-            pos2(312., 58.),
-            vec2(38., 26.),
-            am_pm.into(),
-            ink,
-            font_display_light,
-        );
-    } else {
-        let face = Face::new(painter, bounds, vec2(204., 176.));
-        for (x, value, color) in [(53., hours, ink), (151., minutes, accent)] {
-            face.display_text(
-                pos2(x, 67.),
-                vec2(88., 112.),
-                value,
-                color,
-                font_display_ultra_tall,
-            );
-        }
-        face.display_text(
-            pos2(151., 141.),
-            vec2(64., 27.),
-            am_pm.into(),
-            ink,
-            font_display_light,
-        );
-    }
+    let height = bounds.height();
+    let width = bounds.width().min(height * 1.36);
+    let left = bounds.center().x - width * 0.5;
+    let top = bounds.top() + height * 0.15;
+    let hours_rect = Rect::from_min_size(pos2(left, top), vec2(width * 0.64, height * 0.80));
+    let right = left + width * 0.66;
+    let minutes_rect = Rect::from_min_size(pos2(right, top), vec2(width * 0.34, height * 0.48));
+    let period_rect = Rect::from_min_size(
+        pos2(right, top + height * 0.53),
+        vec2(width * 0.34, height * 0.15),
+    );
+
+    paint_aligned_text(
+        painter,
+        hours_rect,
+        hours,
+        ink,
+        font_display_ultra_tall,
+        Align2::CENTER_TOP,
+    );
+    paint_aligned_text(
+        painter,
+        minutes_rect,
+        minutes,
+        accent,
+        font_display_tall_thin,
+        Align2::CENTER_TOP,
+    );
+    paint_fitted_text(painter, period_rect, am_pm.into(), ink, font_display_light);
 }
 
 fn angle(fraction: f32) -> f32 {
@@ -567,7 +577,7 @@ fn analog(
     leaf: bool,
 ) {
     let (role_bg, role_fg, accent_dot) = clock_role_colors(palette, role, true);
-    let dial_bg = mix_rgb(palette.surface_container_lowest, role_bg, 0.28);
+    let dial_bg = mix_rgb(palette.surface_container_highest, role_bg, 0.34);
     let tick_ink = strong_tone(dial_bg, role_fg, Color32::WHITE);
     let hour_tone = strong_tone(dial_bg, palette.primary, Color32::WHITE);
     let minute_tone = strong_tone(dial_bg, role_fg, Color32::WHITE);
@@ -829,15 +839,16 @@ fn chrono_eq(
 fn dual_chamber(
     painter: &Painter,
     bounds: Rect,
+    aspect: f32,
     time: LocalDateTime,
-    hh: String,
     date: Option<String>,
     palette: &M3ePalette,
     role: BentoSurfaceRole,
 ) {
     let (light, dark) = dual_chamber_tones(palette, role);
     let minutes = format!("{:02}", time.minute);
-    if is_landscape_layout(bounds) {
+    let hh = format!("{:02}", time.hour);
+    if aspect >= DUAL_CHAMBER_BANNER_ASPECT {
         let face = Face::new(painter, bounds, vec2(328., 116.));
         // Align both groups across the light and dark chambers.
         face.display_text(pos2(76., 54.), vec2(126., 84.), hh, dark, font_display_wide);
@@ -860,28 +871,35 @@ fn dual_chamber(
             face.text(pos2(276., 14.), vec2(84., 18.), date, light, false);
         }
     } else {
-        let face = Face::new(painter, bounds, vec2(200., 188.));
+        let at = |x: f32, y: f32| bounds.min + bounds.size() * vec2(x / 200.0, y / 188.0);
+        let box_at = |x, y, w, h| Rect::from_center_size(at(x, y), at(w, h) - bounds.min);
         // The stacked groups follow the diagonal between the two chambers.
-        face.display_text(
-            pos2(58., 54.),
-            vec2(88., 68.),
+        paint_fitted_text(
+            painter,
+            box_at(58., 54., 88., 68.),
             hh,
             dark,
             font_display_black_round,
         );
-        face.display_text(
-            pos2(147., 126.),
-            vec2(96., 68.),
+        paint_fitted_text(
+            painter,
+            box_at(147., 126., 96., 68.),
             minutes,
             light,
             font_display_black_round,
         );
         if let Some(date) = date {
-            face.text(pos2(161., 26.), vec2(65., 19.), date, light, false);
+            paint_fitted_text(
+                painter,
+                box_at(161., 26., 65., 19.),
+                date,
+                light,
+                font_semibold,
+            );
         }
-        face.display_text(
-            pos2(30., 146.),
-            vec2(47., 22.),
+        paint_fitted_text(
+            painter,
+            box_at(30., 146., 47., 22.),
             format!(":{:02}", time.second),
             dark,
             font_display_light,
@@ -895,6 +913,7 @@ fn dual_chamber(
 pub(super) fn paint_face(
     painter: &Painter,
     bounds: Rect,
+    aspect: f32,
     style: ClockStyle,
     time: ClockTime,
     palette: &M3ePalette,
@@ -912,14 +931,16 @@ pub(super) fn paint_face(
     let date = || show_embedded_date.then(|| time.date(lang));
     let face = |w, h| Face::new(&clipped, bounds, vec2(w, h));
     match style {
-        ClockStyle::Pixel2x2 => pixel(&clipped, bounds, now, palette, role),
-        ClockStyle::TiltedPill => tilted_pill(&clipped, bounds, hh(), mm(), palette, role),
+        ClockStyle::Pixel2x2 => pixel(&clipped, bounds, aspect, now, palette, role),
+        ClockStyle::TiltedPill => tilted_pill(&clipped, bounds, aspect, hh(), mm(), palette, role),
         ClockStyle::CondensedSplit => condensed_split(&clipped, bounds, now, palette, role),
         ClockStyle::LeafCookie12 => analog(face(200., 200.), time, date(), palette, role, true),
         ClockStyle::KineticWedge => analog(face(200., 200.), time, None, palette, role, false),
         ClockStyle::OrbitalBead => orbital(face(224., 224.), now, hh(), mm(), date(), palette),
         ClockStyle::ChronoEq => chrono_eq(&clipped, bounds, now, date(), palette, role),
-        ClockStyle::DualChamber => dual_chamber(&clipped, bounds, now, hh(), date(), palette, role),
+        ClockStyle::DualChamber => {
+            dual_chamber(&clipped, bounds, aspect, now, date(), palette, role)
+        }
     }
 }
 
@@ -949,7 +970,17 @@ pub(super) fn paint_preview(
             (bounds.height() * 0.04).min(6.0),
         ))
     };
-    paint_face(painter, inner, style, time, palette, lang, true, preview_role);
+    paint_face(
+        painter,
+        inner,
+        layout_aspect(bounds),
+        style,
+        time,
+        palette,
+        lang,
+        true,
+        preview_role,
+    );
 }
 
 #[cfg(test)]
@@ -1018,9 +1049,9 @@ mod tests {
         let landscape = Rect::from_min_size(pos2(20.0, 20.0), vec2(420.0, 180.0));
         let portrait = Rect::from_min_size(pos2(20.0, 20.0), vec2(180.0, 260.0));
         let square = Rect::from_min_size(pos2(20.0, 20.0), vec2(200.0, 200.0));
-        assert!(is_landscape_layout(landscape));
-        assert!(!is_landscape_layout(portrait));
-        assert!(!is_landscape_layout(square));
+        assert!(is_landscape_layout(layout_aspect(landscape)));
+        assert!(!is_landscape_layout(layout_aspect(portrait)));
+        assert!(!is_landscape_layout(layout_aspect(square)));
 
         let ctx = egui::Context::default();
         crate::ui::fonts::configure_vietnamese_fonts(&ctx);
@@ -1039,6 +1070,7 @@ mod tests {
                     paint_face(
                         ui.painter(),
                         rect,
+                        layout_aspect(rect),
                         style,
                         test_time(),
                         &palette,
@@ -1096,9 +1128,8 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_clocks_use_matching_digit_faces_and_condensed_has_no_toggle() {
+    fn condensed_split_and_dual_chamber_keep_their_typographic_hierarchy() {
         let ctx = egui::Context::default();
-        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
         crate::ui::fonts::install_m3e_fonts(&ctx, false, bong::config::M3eFontPairing::default());
         let palette = super::super::color::generate_palette(
             [70, 130, 220],
@@ -1106,59 +1137,71 @@ mod tests {
             M3eContrast::Standard,
             true,
         );
-        let mut now = test_time().date_time;
-        now.hour = 12;
-        now.minute = 48;
+        let mut now = test_time();
+        now.date_time.hour = 12;
+        now.date_time.minute = 48;
 
-        for size in [vec2(328., 130.), vec2(178., 178.), vec2(150., 234.)] {
-            let bounds = Rect::from_min_size(pos2(10., 10.), size);
+        for aspect in [0.85, 1.0, 1.65, 2.19, 2.2, 2.55] {
+            let bounds = Rect::from_min_size(pos2(10., 10.), vec2(160. * aspect, 160.));
             for style in [ClockStyle::CondensedSplit, ClockStyle::DualChamber] {
                 let out = ctx.run(egui::RawInput::default(), |ctx| {
                     let painter = ctx.layer_painter(egui::LayerId::background());
-                    match style {
-                        ClockStyle::CondensedSplit => condensed_split(
-                            &painter,
-                            bounds,
-                            now,
-                            &palette,
-                            BentoSurfaceRole::SecondaryContainer,
-                        ),
-                        _ => dual_chamber(
-                            &painter,
-                            bounds,
-                            now,
-                            "12".into(),
-                            None,
-                            &palette,
-                            BentoSurfaceRole::SecondaryContainer,
-                        ),
-                    }
+                    paint_face(
+                        &painter,
+                        bounds,
+                        aspect,
+                        style,
+                        now,
+                        &palette,
+                        AppLanguage::En,
+                        false,
+                        BentoSurfaceRole::SecondaryContainer,
+                    );
                 });
-                let family = |digits: &str| {
+                let glyphs = |digits: &str| {
                     out.shapes
                         .iter()
                         .find_map(|cs| match &cs.shape {
-                            Shape::Text(t) if t.galley.job.text == digits => {
-                                Some(t.galley.job.sections[0].format.font_id.family.clone())
-                            }
+                            Shape::Text(t) if t.galley.job.text == digits => Some((
+                                t.galley.job.sections[0].format.font_id.family.clone(),
+                                t.galley.mesh_bounds.translate(t.pos.to_vec2()),
+                            )),
                             _ => None,
                         })
                         .unwrap_or_else(|| panic!("{style:?} missed {digits}"))
                 };
-                assert_eq!(family("12"), family("48"));
+                let (hour_face, hour) = glyphs("12");
+                let (minute_face, minute) = glyphs("48");
+                let family = |name: &'static str| egui::FontFamily::Name(name.into());
                 if style == ClockStyle::CondensedSplit {
-                    assert!(
-                        !out.shapes
-                            .iter()
-                            .any(|cs| matches!(&cs.shape, Shape::Rect(_)))
-                    );
-                    let dots = out
+                    let (period_face, period) = glyphs("PM");
+                    assert_eq!(hour_face, family("m3e_display_ultra_tall"));
+                    assert_eq!(minute_face, family("m3e_display_tall_thin"));
+                    assert_eq!(period_face, family("m3e_display_light"));
+                    assert!(hour.right() < minute.left());
+                    assert!(hour.height() > minute.height() * 1.2);
+                    if aspect >= 1.65 {
+                        assert!((0.78..=0.86).contains(&(hour.height() / bounds.height())));
+                    }
+                    assert!((hour.top() - minute.top()).abs() < bounds.height() * 0.06);
+                    assert!(minute.bottom() < period.top());
+                    assert!((minute.center().x - period.center().x).abs() < 1.0);
+                    assert!(out
                         .shapes
                         .iter()
-                        .filter(|cs| matches!(&cs.shape, Shape::Circle(_)))
-                        .count();
-                    assert_eq!(dots, if is_landscape_layout(bounds) { 2 } else { 0 });
-                    let _ = family("PM");
+                        .all(|cs| matches!(cs.shape, Shape::Text(_))));
+                } else {
+                    let (_, seconds) = glyphs(&format!(":{:02}", now.date_time.second));
+                    assert_eq!(hour_face, minute_face);
+                    if aspect < 2.2 {
+                        assert_eq!(hour_face, family("m3e_display_black_round"));
+                        assert!(hour.center().y < bounds.center().y);
+                        assert!(minute.center().y > bounds.center().y);
+                        assert!(seconds.center().x < hour.center().x);
+                    } else {
+                        assert_eq!(hour_face, family("m3e_display_wide"));
+                        assert!((hour.center().y - minute.center().y).abs() < 1.0);
+                    }
                 }
             }
         }
@@ -1220,6 +1263,10 @@ mod tests {
                             let unit_bounds = glyph_bounds(unit_text);
                             assert_eq!(unit_text.galley.job.text, unit);
                             assert_eq!(value.galley.job.text, if idx == 1 { "48" } else { "00" });
+                            assert_eq!(
+                                value.galley.job.sections[0].format.font_id.family,
+                                egui::FontFamily::Name("m3e_display_wide".into()),
+                            );
                             assert!((value_bounds.center().y - fill.rect.center().y).abs() < 0.5);
                             if idx != 1 {
                                 assert!(
@@ -1323,11 +1370,24 @@ mod tests {
                 paint(ui.painter(), rect, ClockStyle::KineticWedge, test_time(), &palette, AppLanguage::En);
             });
         });
-        let has_distinct_dial = wedge_out.shapes.iter().any(|item| match &item.shape {
-            Shape::Circle(c) => c.radius >= 40.0 && c.fill != palette.surface && c.fill != Color32::TRANSPARENT,
-            _ => false,
-        });
-        assert!(has_distinct_dial, "KineticWedge dial backdrop must be visibly distinct from surface");
+        let dial = wedge_out
+            .shapes
+            .iter()
+            .find_map(|item| match &item.shape {
+                Shape::Circle(c) if c.radius >= 40.0 => Some(c.fill),
+                _ => None,
+            })
+            .expect("KineticWedge dial");
+        for backdrop in [
+            palette.surface,
+            palette.surface_container_lowest,
+            palette.bg_base,
+        ] {
+            assert!(
+                contrast_ratio(dial, backdrop) >= 1.40,
+                "dial {dial:?} vs {backdrop:?}"
+            );
+        }
 
         assert!(!wedge_out.shapes.iter().any(|item| matches!(
             &item.shape,
