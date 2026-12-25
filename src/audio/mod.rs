@@ -2235,25 +2235,15 @@ impl AudioEngine {
             maybe_log_voice2_ram_checkpoint("foreground", new_gen, mem_before);
         }
 
-        let trim_post_silence_ms = if seek_ms == 0 && !is_rapid_skip {
+        let trim_post_silence_ms = if seek_ms == 0 && kind == TransitionKind::AutoAdvance {
             self.inner.state.lock().ok().and_then(|st| {
                 if st.snapshot.crossfade_ms == 0 || st.active_load.is_none() {
                     return None;
                 }
-                match kind {
-                    TransitionKind::AutoAdvance => {
-                        if st.snapshot.crossfade_style == CrossfadeStyle::AutoDj {
-                            Some(180u32)
-                        } else {
-                            Some(40u32)
-                        }
-                    }
-                    TransitionKind::ManualSwitch
-                        if st.snapshot.crossfade_style == CrossfadeStyle::AutoDj =>
-                    {
-                        Some(180u32)
-                    }
-                    _ => None,
+                if st.snapshot.crossfade_style == CrossfadeStyle::AutoDj {
+                    Some(180u32)
+                } else {
+                    Some(40u32)
                 }
             })
         } else {
@@ -3330,9 +3320,7 @@ fn try_trigger_prefetched_transition(
         } else {
             inner.current_sample_rate()
         };
-        let should_trim_silence = params.crossfade_ms > MICRO_RAMP_MS
-            && (is_auto_advance || (!is_rapid_skip && params.style == CrossfadeStyle::AutoDj));
-        if should_trim_silence {
+        if is_auto_advance && params.crossfade_ms > MICRO_RAMP_MS {
             voice.skip_leading_silence(voice_rate, MAX_LEADING_SILENCE_TRIM_MS);
         }
         let start_pos_ms = (voice.start_offset_frames * 1000) / u64::from(voice_rate.max(1));
@@ -7010,28 +6998,29 @@ mod tests {
 
             // AutoAdvance into Track 2 with crossfade active MUST trim the 450ms leading silence.
             engine.set_queue_and_play(vec![t1, t2], 0);
-            let mut auto_advanced_trimmed = false;
+            let track_one_generation = engine.snapshot().generation_id;
+            let mut auto_offset = None;
             for _ in 0..120 {
                 let snap = engine.snapshot();
-                if snap.active_track.as_ref().map(|t| t.id) == Some(2)
+                if snap.generation_id > track_one_generation
+                    && snap.active_track.as_ref().map(|t| t.id) == Some(2)
                     && !snap.is_buffering
-                    && snap.position_ms >= 350
                 {
-                    auto_advanced_trimmed = true;
+                    auto_offset = Some(snap.position_ms);
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             srv_cancel.cancel();
             assert!(
-                auto_advanced_trimmed,
-                "AutoAdvance crossfade should trim < -60 dBFS leading silence"
+                auto_offset.is_some_and(|ms| ms >= 350),
+                "AutoAdvance crossfade should start after the leading silence, got {auto_offset:?}"
             );
         });
     }
 
     #[test]
-    fn manual_auto_dj_switch_trims_leading_silence_extends_weave_and_rapid_cuts_mid_weave() {
+    fn manual_auto_dj_switch_preserves_intro_extends_weave_and_rapid_cuts_mid_weave() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -7150,9 +7139,27 @@ mod tests {
 
             // Wait past RAPID_SKIP_WINDOW (800 ms) so manual Next triggers full Auto DJ weave.
             tokio::time::sleep(Duration::from_millis(850)).await;
+            for _ in 0..80 {
+                if engine.snapshot().next_ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(
+                engine.snapshot().next_ready,
+                "Track 2 must be prefetched before Next"
+            );
             engine.next();
+            let manual_start = engine.snapshot();
+            assert_eq!(manual_start.active_track.as_ref().map(|t| t.id), Some(2));
+            assert!(!manual_start.is_buffering);
+            assert!(
+                manual_start.position_ms < 100,
+                "Prefetched manual AutoDJ switch must preserve the intro, got {} ms",
+                manual_start.position_ms
+            );
 
-            let mut entered_t2 = None;
+            let mut entered_t2 = false;
             for _ in 0..100 {
                 let s = engine.snapshot();
                 if !s.is_buffering
@@ -7160,15 +7167,14 @@ mod tests {
                     && s.is_crossfading
                     && s.active_voices >= 2
                 {
-                    entered_t2 = Some(s.position_ms);
+                    entered_t2 = true;
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            let pos_t2 = entered_t2.expect("Manual Auto DJ Next must enter simultaneous weave");
             assert!(
-                pos_t2 >= 350,
-                "Manual Auto DJ switch must trim leading silence (expected >= 350ms, got {pos_t2}ms)"
+                entered_t2,
+                "Manual Auto DJ Next must enter simultaneous weave"
             );
 
             // Sleep 1,700 ms (> 800 ms rapid-skip window & > old 1,500 ms manual cap) -> must STILL be weaving!

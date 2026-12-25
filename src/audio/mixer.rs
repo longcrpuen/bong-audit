@@ -260,12 +260,15 @@ pub struct AutoDjAdaptiveState {
 }
 
 impl AutoDjAdaptiveState {
+    // Assume a bass clash until both decks have supplied enough energy samples.
+    const INITIAL_CLASH: f32 = 1.0;
+
     pub fn new(sample_rate: u32) -> Self {
         let rate = f64::from(sample_rate.max(1));
         let alpha = (1.0 - (-1.0 / (0.080 * rate)).exp()) as f32;
         Self {
             alpha,
-            clash_smooth: 0.0,
+            clash_smooth: Self::INITIAL_CLASH,
             center_smooth: 0.5,
             beat_swap_center: None,
         }
@@ -273,7 +276,7 @@ impl AutoDjAdaptiveState {
 
     #[inline]
     pub fn reset(&mut self) {
-        self.clash_smooth = 0.0;
+        self.clash_smooth = Self::INITIAL_CLASH;
         self.center_smooth = 0.5;
         self.beat_swap_center = None;
     }
@@ -360,16 +363,13 @@ impl AutoDjAdaptiveState {
         Self::low_band_window(self.clash_smooth, self.center_smooth)
     }
 
-    /// Complementary incoming `(full, bass)` gains for normalized progress `x` and `lo_window`.
+    /// Perceptual incoming `(full, bass)` gains for normalized progress `x` and `lo_window`.
     #[inline]
     pub fn adaptive_gains(x: f32, lo_window: (f32, f32)) -> FadeGains {
-        let x = x.clamp(0.0, 1.0);
-        let full = smoothstep(x);
         let span = (lo_window.1 - lo_window.0).max(1e-4);
-        let u = ((x - lo_window.0) / span).clamp(0.0, 1.0);
         FadeGains {
-            full,
-            bass: smoothstep(u),
+            full: perceptual_fade_in(x),
+            bass: perceptual_fade_in((x - lo_window.0) / span),
         }
     }
 }
@@ -1009,21 +1009,28 @@ pub fn perceptual_fade_in(t: f32) -> f32 {
 }
 
 impl CrossfadeStyle {
-    /// Computes complementary `(full, bass)` gains for normalized progress `x in [0.0, 1.0]`.
-    /// `Smooth` uses a unity-sum smoothstep S-curve (`smoothstep(x)` / `1.0 - smoothstep(x)`)
-    /// so `g_out + g_in == 1.0` across `[0.0, 1.0]` with zero `+3 dB` midpoint spike.
-    /// `AutoDj` blends highs/mids with `smoothstep(x)` and swaps bass around `[0.38..0.62]`
-    /// by default (dynamically widened/shifted in real time by [`AutoDjAdaptiveState`]).
+    /// Computes incoming `(full, bass)` gains at normalized progress `x in [0.0, 1.0]`.
+    /// `AutoDj` applies the perceptual curve within a default `[0.38..0.62]` bass swap window.
     #[inline]
     pub fn gains(self, x: f32) -> FadeGains {
-        let x = x.clamp(0.0, 1.0);
         match self {
-            Self::Linear => FadeGains { full: x, bass: x },
+            Self::Linear => {
+                let g = x.clamp(0.0, 1.0);
+                FadeGains { full: g, bass: g }
+            }
             Self::Smooth => {
-                let g = smoothstep(x);
+                let g = perceptual_fade_in(x);
                 FadeGains { full: g, bass: g }
             }
             Self::AutoDj => AutoDjAdaptiveState::adaptive_gains(x, (0.38, 0.62)),
+        }
+    }
+
+    #[inline]
+    fn gains_with_window(self, x: f32, auto_dj_window: Option<(f32, f32)>) -> FadeGains {
+        match (self, auto_dj_window) {
+            (Self::AutoDj, Some(window)) => AutoDjAdaptiveState::adaptive_gains(x, window),
+            _ => self.gains(x),
         }
     }
 }
@@ -1045,7 +1052,7 @@ pub enum VoiceFadeState {
         started: bool,
     },
     /// Compensated equal-power fade-in for stacked/rapid mid-fade switches (`A -> B -> C`),
-    /// holding combined uncorrelated RMS flat (~0 dB) with a short ~10 ms entry de-click ramp.
+    /// with a short ~10 ms entry de-click and gradual makeup for low outgoing RMS.
     EqualPowerFadeIn {
         elapsed_frames: u64,
         total_frames: u64,
@@ -1250,12 +1257,7 @@ impl Voice {
                     }
                 } else {
                     let x = elapsed_frames as f32 / total_frames as f32;
-                    if style == CrossfadeStyle::AutoDj {
-                        if let Some(win) = auto_dj_window {
-                            return AutoDjAdaptiveState::adaptive_gains(x, win);
-                        }
-                    }
-                    style.gains(x)
+                    style.gains_with_window(x, auto_dj_window)
                 }
             }
             VoiceFadeState::ColdStartFadeIn {
@@ -1292,8 +1294,11 @@ impl Voice {
                     }
                 } else {
                     let t = (elapsed_frames as f32 / total_frames as f32).clamp(0.0, 1.0);
-                    let out_term = out_rms.clamp(0.0, 1.0) * (FRAC_PI_2 * t).cos().max(0.0);
-                    let mut g = (1.0 - out_term * out_term).max(0.0).sqrt();
+                    let (sin, cos) = (FRAC_PI_2 * t).sin_cos();
+                    // Ease in the extra gain needed to replace missing outgoing power
+                    // over the first quarter of the overlap.
+                    let makeup = perceptual_fade_in(t * 4.0) * cos;
+                    let mut g = (sin * sin + (1.0 - out_rms * out_rms) * makeup * makeup).sqrt();
                     if declick_frames > 0 && elapsed_frames < declick_frames {
                         g *= cosine_micro_ramp(elapsed_frames as f32 / declick_frames as f32);
                     }
@@ -1323,19 +1328,10 @@ impl Voice {
                     }
                 } else {
                     let x = elapsed_frames as f32 / total_frames as f32;
-                    if style == CrossfadeStyle::AutoDj {
-                        if let Some(win) = auto_dj_window {
-                            let g_in = AutoDjAdaptiveState::adaptive_gains(x, win);
-                            return FadeGains {
-                                full: start_full_gain * (1.0 - g_in.full),
-                                bass: start_bass_gain * (1.0 - g_in.bass),
-                            };
-                        }
-                    }
-                    let m = style.gains(1.0 - x);
+                    let g_in = style.gains_with_window(x, auto_dj_window);
                     FadeGains {
-                        full: start_full_gain * m.full,
-                        bass: start_bass_gain * m.bass,
+                        full: start_full_gain * (1.0 - g_in.full),
+                        bass: start_bass_gain * (1.0 - g_in.bass),
                     }
                 }
             }
@@ -2959,49 +2955,68 @@ mod tests {
     }
 
     #[test]
-    fn crossfade_styles_complementary_and_unity_safe() {
-        for style in [
-            CrossfadeStyle::Linear,
-            CrossfadeStyle::Smooth,
-            CrossfadeStyle::AutoDj,
+    fn voice_crossfades_use_complementary_perceptual_gains() {
+        let mut incoming = make_dc_voice(2, 1, 0.6);
+        let mut outgoing = make_dc_voice(1, 1, 0.6);
+        let expected_perceptual_gain = perceptual_fade_in(0.2);
+        for (style, window, expected) in [
+            (
+                CrossfadeStyle::Linear,
+                None,
+                FadeGains { full: 0.2, bass: 0.2 },
+            ),
+            (
+                CrossfadeStyle::Smooth,
+                None,
+                FadeGains { full: expected_perceptual_gain, bass: expected_perceptual_gain },
+            ),
+            (
+                CrossfadeStyle::AutoDj,
+                None,
+                FadeGains { full: expected_perceptual_gain, bass: 0.0 },
+            ),
+            (
+                CrossfadeStyle::AutoDj,
+                Some((0.0, 1.0)),
+                FadeGains { full: expected_perceptual_gain, bass: expected_perceptual_gain },
+            ),
         ] {
-            for i in 0..=100 {
-                let x = (i as f32) / 100.0;
-                let g_in = style.gains(x);
-                let g_out = style.gains(1.0 - x);
+            for elapsed_frames in 0..=100 {
+                incoming.fade = VoiceFadeState::FadeIn {
+                    elapsed_frames,
+                    total_frames: 100,
+                    style,
+                };
+                outgoing.fade = VoiceFadeState::FadeOut {
+                    start_full_gain: 1.0,
+                    start_bass_gain: 1.0,
+                    elapsed_frames,
+                    total_frames: 100,
+                    style,
+                    equal_power: false,
+                    lr4_warm: false,
+                };
+                let g_in = incoming.current_fade_gains_with_window(window);
+                let g_out = outgoing.current_fade_gains_with_window(window);
+                if elapsed_frames == 20 {
+                    assert_eq!(g_in, expected, "{style:?} at 20% with window {window:?}");
+                }
                 assert!(
                     ((g_in.full + g_out.full) - 1.0).abs() < 1e-5,
-                    "{style:?} full complementary mismatch at x={x}: in={} out={}",
+                    "{style:?} full complementary mismatch at {elapsed_frames}%: in={} out={}",
                     g_in.full,
                     g_out.full
                 );
                 assert!(
                     ((g_in.bass + g_out.bass) - 1.0).abs() < 1e-5,
-                    "{style:?} bass complementary mismatch at x={x}: in={} out={}",
+                    "{style:?} bass complementary mismatch at {elapsed_frames}%: in={} out={}",
                     g_in.bass,
                     g_out.bass
                 );
             }
         }
-        // Unity-sum smoothstep S-curve for CrossfadeStyle::Smooth: exact midpoint 0.5 each, no +3 dB overshoot.
-        let s0 = CrossfadeStyle::Smooth.gains(0.0);
-        let s25 = CrossfadeStyle::Smooth.gains(0.25);
-        let s50 = CrossfadeStyle::Smooth.gains(0.5);
-        let s75 = CrossfadeStyle::Smooth.gains(0.75);
-        let s100 = CrossfadeStyle::Smooth.gains(1.0);
-        assert!(s0.full.abs() < 1e-6 && s0.bass.abs() < 1e-6);
-        assert!((s25.full - smoothstep(0.25)).abs() < 1e-6);
-        assert!((s50.full - 0.5).abs() < 1e-6 && (s50.bass - 0.5).abs() < 1e-6);
-        assert!((s75.full - smoothstep(0.75)).abs() < 1e-6);
-        assert!((s100.full - 1.0).abs() < 1e-6 && (s100.bass - 1.0).abs() < 1e-6);
-
-        // Static AutoDj default breakpoints: bass stays muted below 0.38, swaps cleanly at 0.5, full by 0.62.
-        let b20 = CrossfadeStyle::AutoDj.gains(0.2);
-        assert!((b20.full - smoothstep(0.2)).abs() < 1e-6 && b20.bass.abs() < 1e-6);
-        let b50 = CrossfadeStyle::AutoDj.gains(0.5);
-        assert!((b50.full - 0.5).abs() < 1e-6 && (b50.bass - 0.5).abs() < 1e-6);
-        let b80 = CrossfadeStyle::AutoDj.gains(0.8);
-        assert!((b80.full - smoothstep(0.8)).abs() < 1e-6 && (b80.bass - 1.0).abs() < 1e-6);
+        assert_eq!(CrossfadeStyle::AutoDj.gains(0.38).bass, 0.0);
+        assert_eq!(CrossfadeStyle::AutoDj.gains(0.62).bass, 1.0);
     }
 
     #[test]
@@ -3068,6 +3083,29 @@ mod tests {
     }
 
     #[test]
+    fn auto_dj_guards_incoming_bass_on_construction_and_transition_start() {
+        let rate = 48_000;
+        let guarded_window = AutoDjAdaptiveState::low_band_window(1.0, 0.5);
+        assert_eq!(AutoDjAdaptiveState::new(rate).current_window(), guarded_window);
+
+        let (_, rx) = HeapRb::<MixerCmd>::new(4).split();
+        let mut mixer = MultiVoiceMixer::new(rate, rx, Arc::new(MixerTelemetry::new()), 1.0);
+        for _ in 0..rate / 2 {
+            mixer.auto_dj.step(0.0, 0.35, 0.30, 0.35);
+        }
+        assert!(mixer.auto_dj.current_window().0 < 0.01);
+        mixer.commit_auto_mix(
+            *make_dc_voice(2, 1, 0.6),
+            u64::from(rate),
+            CrossfadeStyle::AutoDj,
+            None,
+        );
+        assert_eq!(mixer.auto_dj.current_window(), guarded_window);
+        let first_window = mixer.auto_dj.step(0.0, 0.0, 0.0, 0.0);
+        assert_eq!(AutoDjAdaptiveState::adaptive_gains(0.2, first_window).bass, 0.0);
+    }
+
+    #[test]
     fn auto_dj_adapts_bass_swap_on_clash_and_wide_blend_on_low_bass() {
         let rate = 48_000u32;
 
@@ -3083,7 +3121,7 @@ mod tests {
         );
         let g_clash_early = AutoDjAdaptiveState::adaptive_gains(0.20, clash_win);
         assert!(
-            g_clash_early.bass < 0.01 && g_clash_early.full > 0.09,
+            g_clash_early.bass < 0.01 && g_clash_early.full == perceptual_fade_in(0.20),
             "during bass clash at x=0.20, incoming bass should stay muted while highs enter: {g_clash_early:?}"
         );
 
@@ -3149,9 +3187,9 @@ mod tests {
 
         // Low-bass breakdown (silent outgoing) -> incoming 80 Hz enters smoothly right away.
         let (quiet_in_80_rms, _) = run_mix_early_rms(0.0, 80.0);
-        // Expected RMS at x~0.26 with smoothstep(0.26) ~= 0.17 => 0.17 * 0.6 / sqrt(2) ~= 0.072.
+        // Expected RMS at x~0.26 is about 0.009 with the perceptual envelope.
         assert!(
-            quiet_in_80_rms > 0.055,
+            quiet_in_80_rms > 0.007,
             "low-bass Auto DJ must blend incoming 80 Hz seamlessly without dip (got rms={quiet_in_80_rms})"
         );
 
@@ -3258,7 +3296,7 @@ mod tests {
         let tel = Arc::new(MixerTelemetry::new());
         let mut mixer = MultiVoiceMixer::new(rate, cmd_rx, Arc::clone(&tel), 1.0);
 
-        // Outgoing track has exactly 1 s of audio left; incoming enters with a 1 s smoothstep fade.
+        // The two voices should overlap across the 1 s perceptual fade.
         let out = make_dc_voice(1, rate as usize * 3, 0.5);
         assert!(cmd_tx.try_push(MixerCmd::AddVoice { voice: out, fade_in_ms: 0 }).is_ok());
         let mut warm = vec![0.0_f32; 480 * 2];
@@ -3329,10 +3367,10 @@ mod tests {
             out[latency * 2]
         );
         let mid_idx = (latency + fade_frames as usize / 2) * 2;
-        let expected_mid = 0.8 * 0.5;
+        let expected_mid = 0.8 * (1.0 - perceptual_fade_in(0.5));
         assert!(
             (out[mid_idx] - expected_mid).abs() < 0.01,
-            "smoothstep midpoint gain mismatch: got {}, expected {expected_mid}",
+            "fade-out midpoint gain mismatch: got {}, expected {expected_mid}",
             out[mid_idx]
         );
         let tail_idx = (latency + fade_frames as usize + 10) * 2;
@@ -3680,7 +3718,7 @@ mod tests {
         let expected_mid = 0.6;
         assert!(
             (mid_sample - expected_mid).abs() < 0.01,
-            "unity-sum smoothstep overlap midpoint mismatch: got {mid_sample}, expected {expected_mid}"
+            "unity-sum perceptual overlap midpoint mismatch: got {mid_sample}, expected {expected_mid}"
         );
         let peak_sample = xfade_buf
             .iter()
@@ -4507,6 +4545,32 @@ mod tests {
     }
 
     #[test]
+    fn stacked_fade_with_low_outgoing_rms_ramps_past_the_declick() {
+        let mut voice = make_dc_voice(1, 1, 0.6);
+        let total_frames = u64::from(RAPID_SKIP_CROSSFADE_MS) * 48;
+        let declick_frames = u64::from(STACKED_DECLICK_MS) * 48;
+        let mut gain = |elapsed_frames, out_rms| {
+            voice.fade = VoiceFadeState::EqualPowerFadeIn {
+                elapsed_frames,
+                total_frames,
+                out_rms,
+                declick_frames,
+            };
+            voice.current_gain()
+        };
+        for out_rms in [0.0, 0.2] {
+            assert_eq!(gain(0, out_rms), 0.0);
+            let at_declick = gain(declick_frames, out_rms);
+            assert!(at_declick < 0.05, "gain at 10 ms jumped to {at_declick}");
+            assert!((at_declick - gain(declick_frames - 1, out_rms)).abs() < 0.001);
+            let later = gain(declick_frames * 5, out_rms);
+            assert!(later > at_declick && later < 0.3);
+            assert!(gain(total_frames / 4, out_rms) > 0.95);
+            assert!((gain(total_frames, out_rms) - 1.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn stacked_mid_fade_switch_a_to_b_to_c_keeps_smooth_crossfade_without_hard_cut() {
         let rate = 48_000u32;
         let (mut cmd_tx, cmd_rx) = HeapRb::<MixerCmd>::new(16).split();
@@ -4706,8 +4770,8 @@ mod tests {
         let mut warm = vec![0.0_f32; (rate as usize * 50 / 1000) * 2];
         mixer.process(&mut warm);
 
-        // Start 2500 ms A -> B crossfade and advance to midpoint (1250 ms) where g_A = g_B = 0.5
-        // and outgoing uncorrelated energy is already ~0.707 (-3 dB).
+        // Start a 2500 ms A -> B crossfade and advance to its midpoint (1250 ms),
+        // where the perceptual blend has gains of 0.9 for A and 0.1 for B.
         let voice_b = make_sine_voice(2, rate, rate as usize * 5, 337.0, amp);
         assert!(
             cmd_tx
