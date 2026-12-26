@@ -4247,24 +4247,86 @@ fn render_liked_list(
     });
 }
 
+fn paint_scroll_edge_band(
+    painter: &egui::Painter,
+    clip_rect: Rect,
+    card_bg: Color32,
+    fade_height: f32,
+    is_top: bool,
+) {
+    let h = fade_height.min(clip_rect.height() * 0.5);
+    if !clip_rect.is_positive() || h <= 0.0 {
+        return;
+    }
+    let solid = Color32::from_rgb(card_bg.r(), card_bg.g(), card_bg.b());
+    let mid = unorm_tint(solid, 0.42);
+    let cap = 2.0_f32.min(h);
+    let grad = (h - cap).max(0.0);
+    let stops = if is_top {
+        [
+            (clip_rect.top(), solid),
+            (clip_rect.top() + cap, solid),
+            (clip_rect.top() + cap + grad * 0.45, mid),
+            (clip_rect.top() + h, Color32::TRANSPARENT),
+        ]
+    } else {
+        [
+            (clip_rect.bottom() - h, Color32::TRANSPARENT),
+            (clip_rect.bottom() - cap - grad * 0.45, mid),
+            (clip_rect.bottom() - cap, solid),
+            (clip_rect.bottom(), solid),
+        ]
+    };
+    let mut mesh = egui::Mesh::default();
+    for (y, col) in stops {
+        mesh.colored_vertex(pos2(clip_rect.left(), y), col);
+        mesh.colored_vertex(pos2(clip_rect.right(), y), col);
+    }
+    for strip in 0..3_u32 {
+        let i = strip * 2;
+        mesh.add_triangle(i, i + 1, i + 3);
+        mesh.add_triangle(i, i + 3, i + 2);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Paints bulletproof top and bottom vertical scroll-edge fades inside `clip_rect`
+/// using clipped `egui::Mesh` strips with a solid `2px` 100%-opaque `card_bg` cap
+/// flush at `clip_rect.top()` and `clip_rect.bottom()`, fading smoothly to `alpha = 0`
+/// over `fade_height`. Call AFTER `ScrollArea::show` closes.
+pub fn paint_scroll_edge_fades(
+    painter: &egui::Painter,
+    clip_rect: Rect,
+    card_bg: Color32,
+    fade_height: f32,
+) {
+    if !clip_rect.is_positive() || fade_height <= 0.0 {
+        return;
+    }
+    let clipped = painter.with_clip_rect(clip_rect.intersect(painter.clip_rect()));
+    paint_scroll_edge_band(&clipped, clip_rect, card_bg, fade_height, true);
+    paint_scroll_edge_band(&clipped, clip_rect, card_bg, fade_height, false);
+}
+
 fn queue_scroll_with_edge_fades(
     ui: &mut Ui,
     id: &str,
     card_fill: Color32,
     render_rows: impl FnOnce(&mut Ui),
 ) {
-    const INNER_PAD: f32 = 8.0;
-    const FADE_HEIGHT: f32 = 18.0;
+    const TOP_PAD: f32 = 8.0;
+    const BOTTOM_PAD: f32 = 14.0;
+    const FADE_HEIGHT: f32 = 24.0;
 
-    // Use the viewport itself as the row clip so the gradient covers the entire cut.
+    // Use the viewport itself as the row clip so the fade caps cover the entire cut.
     let clip_margin = ui.visuals().clip_rect_margin;
     ui.visuals_mut().clip_rect_margin = 0.0;
     let mut viewport_clip = Rect::NOTHING;
     let scroll = m3e_vertical_scroll(ui, id, false, |ui| {
         viewport_clip = ui.clip_rect();
-        ui.add_space(INNER_PAD);
+        ui.add_space(TOP_PAD);
         render_rows(ui);
-        ui.add_space(INNER_PAD);
+        ui.add_space(BOTTOM_PAD);
     });
     ui.visuals_mut().clip_rect_margin = clip_margin;
 
@@ -4275,19 +4337,16 @@ fn queue_scroll_with_edge_fades(
         return;
     }
 
-    let height = FADE_HEIGHT.min(bounds.height() * 0.5);
     let painter = ui.painter().with_clip_rect(bounds);
     let offset = scroll.state.offset.y;
-    if offset > 1.0 {
-        let top = Rect::from_min_size(bounds.left_top(), vec2(bounds.width(), height));
-        super::focus::paint_vertical_edge_fade(&painter, top, card_fill, true);
-    }
-    if scroll.content_size.y > offset + scroll.inner_rect.height() + 1.0 {
-        let bottom = Rect::from_min_size(
-            pos2(bounds.left(), bounds.bottom() - height),
-            vec2(bounds.width(), height),
-        );
-        super::focus::paint_vertical_edge_fade(&painter, bottom, card_fill, false);
+    let show_top = offset > 1.0;
+    let show_bottom = scroll.content_size.y > offset + bounds.height() + 1.0;
+    if show_top && show_bottom {
+        paint_scroll_edge_fades(&painter, bounds, card_fill, FADE_HEIGHT);
+    } else if show_top {
+        paint_scroll_edge_band(&painter, bounds, card_fill, FADE_HEIGHT, true);
+    } else if show_bottom {
+        paint_scroll_edge_band(&painter, bounds, card_fill, FADE_HEIGHT, false);
     }
 }
 
@@ -5308,6 +5367,13 @@ fn render_clock_widget(
         );
         if frameless {
             center_area.shrink2(vec2(center_area.width() * 0.03, center_area.height() * 0.03))
+        } else if condensed && card_rect.width() >= 140.0 {
+            let safe_left = card_rect.left() + 16.0;
+            let safe_right = card_rect.right() - 16.0;
+            Rect::from_min_max(
+                pos2(center_area.left().max(safe_left), center_area.top()),
+                pos2(center_area.right().min(safe_right), center_area.bottom()),
+            )
         } else {
             center_area
         }
@@ -8440,7 +8506,6 @@ mod tests {
                 .collect();
             for family in [
                 egui::FontFamily::Name("m3e_display_ultra_tall".into()),
-                egui::FontFamily::Name("m3e_display_tall".into()),
                 font_medium(&ctx, 16.0).family,
             ] {
                 assert!(families.contains(&family), "missing {family:?} at {size:?}");
@@ -9009,9 +9074,9 @@ mod tests {
         );
         let has_edge_fade_mesh = out.shapes.iter().any(|cs| match &cs.shape {
             egui::Shape::Mesh(m) => {
-                m.vertices.len() == 4
+                m.vertices.len() >= 4
                     && m.vertices.iter().any(|v| v.color == Color32::TRANSPARENT)
-                    && m.vertices.iter().any(|v| v.color != Color32::TRANSPARENT)
+                    && m.vertices.iter().any(|v| v.color.a() == 255)
             }
             _ => false,
         });
@@ -9040,15 +9105,21 @@ mod tests {
             let mut edges = [false; 2];
             for item in frame.shapes {
                 if let Shape::Mesh(mesh) = item.shape {
-                    if let [tl, tr, br, bl] = mesh.vertices.as_slice() {
-                        if tl.color == fill && tr.color == fill && br.color == Color32::TRANSPARENT {
-                            assert_eq!(tl.pos.y, clip.top());
-                            assert_eq!(br.pos.y - tl.pos.y, 18.0);
+                    if mesh.vertices.len() == 8 {
+                        let first = mesh.vertices[0];
+                        let cap_top = mesh.vertices[2];
+                        let cap_bot = mesh.vertices[4];
+                        let last = mesh.vertices[6];
+                        if first.color == fill && cap_top.color == fill && last.color == Color32::TRANSPARENT {
+                            assert_eq!(first.pos.y, clip.top());
+                            assert_eq!(cap_top.pos.y - first.pos.y, 2.0);
+                            assert_eq!(last.pos.y - first.pos.y, 24.0);
                             edges[0] = true;
                         }
-                        if br.color == fill && bl.color == fill && tl.color == Color32::TRANSPARENT {
-                            assert_eq!(br.pos.y, clip.bottom());
-                            assert_eq!(br.pos.y - tl.pos.y, 18.0);
+                        if first.color == Color32::TRANSPARENT && cap_bot.color == fill && last.color == fill {
+                            assert_eq!(last.pos.y, clip.bottom());
+                            assert_eq!(last.pos.y - cap_bot.pos.y, 2.0);
+                            assert_eq!(last.pos.y - first.pos.y, 24.0);
                             edges[1] = true;
                         }
                     }
@@ -9465,19 +9536,65 @@ mod tests {
         let mut saw_bottom_fade = false;
         for item in frame.shapes {
             if let Shape::Mesh(mesh) = item.shape {
-                if let [tl, tr, br, bl] = mesh.vertices.as_slice() {
-                    if tl.color == fill && tr.color == fill && br.color == Color32::TRANSPARENT {
+                if mesh.vertices.len() == 8 {
+                    let first = mesh.vertices[0];
+                    let cap_top = mesh.vertices[2];
+                    let cap_bot = mesh.vertices[4];
+                    let last = mesh.vertices[6];
+                    if first.color == fill && cap_top.color == fill && last.color == Color32::TRANSPARENT {
                         saw_top_fade = true;
                     }
-                    if br.color == fill && bl.color == fill && tl.color == Color32::TRANSPARENT {
-                        assert!((br.pos.y - tr.pos.y - 18.0).abs() < 0.5);
+                    if first.color == Color32::TRANSPARENT && cap_bot.color == fill && last.color == fill {
+                        assert!((last.pos.y - first.pos.y - 24.0).abs() < 0.5);
+                        assert!((last.pos.y - cap_bot.pos.y - 2.0).abs() < 0.01);
                         saw_bottom_fade = true;
                     }
                 }
             }
         }
         assert!(!saw_top_fade, "must skip top fade when scroll_offset.y == 0.0");
-        assert!(saw_bottom_fade, "must paint 18px bottom fade when content overflows below viewport");
+        assert!(saw_bottom_fade, "must paint 24px bottom fade when content overflows below viewport");
+    }
+
+    #[test]
+    fn paint_scroll_edge_fades_reaches_full_opacity_at_top_and_bottom_clip_edges() {
+        let ctx = egui::Context::default();
+        let clip_rect = Rect::from_min_max(pos2(24.0, 40.0), pos2(320.0, 260.0));
+        let card_bg = Color32::from_rgb(44, 34, 48);
+        let fade_h = 24.0;
+        let frame = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            paint_scroll_edge_fades(&painter, clip_rect, card_bg, fade_h);
+        });
+        let meshes: Vec<_> = frame
+            .shapes
+            .into_iter()
+            .filter_map(|item| match item.shape {
+                Shape::Mesh(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(meshes.len(), 2, "must emit top and bottom fade meshes");
+
+        let top = &meshes[0];
+        assert_eq!(top.vertices[0].pos.y, clip_rect.top());
+        assert_eq!(top.vertices[1].pos.y, clip_rect.top());
+        assert_eq!(top.vertices[0].color.a(), 255);
+        assert_eq!(top.vertices[0].color, card_bg);
+        assert_eq!(top.vertices[2].pos.y, clip_rect.top() + 2.0);
+        assert_eq!(top.vertices[2].color.a(), 255);
+        assert_eq!(top.vertices[6].pos.y, clip_rect.top() + fade_h);
+        assert_eq!(top.vertices[6].color.a(), 0);
+
+        let bottom = &meshes[1];
+        assert_eq!(bottom.vertices[0].pos.y, clip_rect.bottom() - fade_h);
+        assert_eq!(bottom.vertices[0].color.a(), 0);
+        assert_eq!(bottom.vertices[4].pos.y, clip_rect.bottom() - 2.0);
+        assert_eq!(bottom.vertices[4].color.a(), 255);
+        assert_eq!(bottom.vertices[6].pos.y, clip_rect.bottom());
+        assert_eq!(bottom.vertices[7].pos.y, clip_rect.bottom());
+        assert_eq!(bottom.vertices[6].color.a(), 255);
+        assert_eq!(bottom.vertices[6].color, card_bg);
     }
 
     #[test]

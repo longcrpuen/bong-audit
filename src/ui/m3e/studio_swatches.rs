@@ -9,7 +9,7 @@ use crate::ui::color::{mix_rgb, unorm_tint};
 
 use super::art_geometry::{
     PathSegment::{Cubic as C, Line as L},
-    Polygon, arc, radial_wave, rotate, rounded_rect, rounded_vertices, sample_path,
+    Polygon, arc, rotate, rounded_rect, rounded_vertices, sample_path,
 };
 use super::color::{M3ePalette, contrast_ratio};
 
@@ -524,7 +524,7 @@ fn palette_waves() -> &'static [Vec<PaletteWave>; 11] {
 }
 
 const PALETTE_SIZE: Vec2 = vec2(160., 76.);
-const SCHEME_SIZE: Vec2 = vec2(390., 176.);
+const SCHEME_SIZE: Vec2 = vec2(160., 80.);
 const PALETTE_RADIUS: f32 = 20.;
 const SCHEME_RADIUS: f32 = 22.;
 pub(super) const SCHEME_LABEL_FRACTION: f32 = 0.60;
@@ -545,23 +545,6 @@ pub(super) fn palette_mesh(size: Vec2, index: usize, tones: [Color32; 5]) -> Mes
         }
     }
     mesh
-}
-
-fn soft_burst(center: Pos2, outer: f32, inner: f32, tips: usize, deg: f32) -> Polygon {
-    let vertices: Vec<_> = (0..2 * tips)
-        .map(|i| {
-            let angle = deg.to_radians() + PI * i as f32 / tips as f32;
-            center + Vec2::angled(angle) * if i % 2 == 0 { outer } else { inner }
-        })
-        .collect();
-    Polygon::fan(rounded_vertices(&vertices, 0.06), center)
-}
-
-fn rounded_poly(center: Pos2, radius: f32, sides: usize, deg: f32) -> Polygon {
-    let vertices: Vec<_> = (0..sides)
-        .map(|i| center + Vec2::angled(deg.to_radians() + TAU * i as f32 / sides as f32) * radius)
-        .collect();
-    Polygon::fan(rounded_vertices(&vertices, 0.18), center)
 }
 
 fn pill(center: Pos2, size: Vec2, radius: f32, deg: f32) -> Polygon {
@@ -587,85 +570,183 @@ fn arch(center: Pos2, size: Vec2, deg: f32) -> Polygon {
     )
 }
 
-fn lens(x: f32, y: f32, size: f32, mirrored: bool) -> Polygon {
-    let mut points: Vec<_> = arc(pos2(x, y), size, 0., FRAC_PI_2, 30).collect();
-    points.extend(arc(pos2(x + size, y + size), size, PI, FRAC_PI_2, 30).skip(1));
-    points.pop();
-    if mirrored {
-        for point in &mut points {
-            point.x = 2.0 * x + size - point.x;
-        }
-    }
-    Polygon::fan(points, pos2(x + size * 0.5, y + size * 0.5))
+fn circle(center: Pos2, radius: f32) -> Polygon {
+    Polygon::fan(arc(center, radius, 0., TAU, 48).collect(), center)
 }
 
-fn disc(x: f32, y: f32, radius: f32) -> Polygon {
-    radial_wave(pos2(x, y), radius, 0., 1, 0.)
+fn rounded_panel(x: f32, y: f32, right: f32, bottom: f32, fraction: f32) -> Polygon {
+    let vertices = [
+        pos2(x, y),
+        pos2(right, y),
+        pos2(right, bottom),
+        pos2(x, bottom),
+    ];
+    Polygon::fan(
+        rounded_vertices(&vertices, fraction),
+        pos2((x + right) * 0.5, (y + bottom) * 0.5),
+    )
 }
 
-fn expressive_collage() -> Vec<(Polygon, usize)> {
+// Bauhaus × M3E modular scheme compositions on the 160×80 grid.
+// Every shape clears the bottom-left label safe zone (x < 115, y > 47) while
+// filling the right ~58% with 5 live tonal steps bleeding cleanly to the card edge.
+
+fn expressive_scheme() -> Vec<(Polygon, usize)> {
     vec![
-        (pill(pos2(376., 140.), vec2(214., 106.), 53., -28.), 1),
-        (radial_wave(pos2(300., 40.), 77., 19., 4, -18.), 5),
+        (panel(64., -4., 116., 18.), 1),
+        (panel(118., 46., 166., 84.), 1),
+        (panel(74., 18., 118., 31.), 2),
+        (panel(118., -4., 130., 46.), 2),
+        (arch_band(144., 26., 46., 22., 12.), 3),
+        (panel(130., 46., 166., 62.), 3),
+        (pill(pos2(95., 39.), vec2(44., 11.), 5.5, 0.), 4),
+        (arch(pos2(144., 36.), vec2(22., 22.), 0.), 4),
+        (panel(130., -4., 166., 8.), 5),
+        (quarter(164., 82., 26., PI), 5),
     ]
 }
 
-fn vibrant_collage() -> Vec<(Polygon, usize)> {
+fn vibrant_scheme() -> Vec<(Polygon, usize)> {
     vec![
-        (soft_burst(pos2(371., 110.), 108., 74., 8, -90.), 4),
-        (rounded_poly(pos2(256., 21.), 70., 5, -90.), 3),
+        (rounded_panel(64., -4., 116., 18., 0.14), 1),
+        (panel(118., 48., 166., 84.), 1),
+        (quarter_band(162., 0., 46., 34., FRAC_PI_2), 2),
+        (panel(118., 48., 166., 60.), 2),
+        (quarter_band(162., 0., 34., 22., FRAC_PI_2), 3),
+        (pill(pos2(74., 26.), vec2(12., 34.), 6., 0.), 3),
+        (pill(pos2(90., 22.), vec2(12., 42.), 6., 0.), 3),
+        (quarter(162., 0., 22., FRAC_PI_2), 4),
+        (panel(118., 60., 166., 70.), 4),
+        (pill(pos2(106., 24.), vec2(12., 38.), 6., 0.), 5),
+        (pill(pos2(144., 74.), vec2(42., 12.), 6., 0.), 5),
     ]
 }
 
-fn tonal_spot_collage() -> Vec<(Polygon, usize)> {
+fn tonal_spot_scheme() -> Vec<(Polygon, usize)> {
     vec![
-        (disc(350., 56., 112.), 3),
-        (disc(350., 56., 80.), 4),
-        (disc(350., 56., 45.), 2),
+        (panel(64., -4., 114., 14.), 1),
+        (panel(118., 48., 166., 84.), 1),
+        (panel(72., 14., 114., 28.), 2),
+        (circle(pos2(139., 23.), 22.), 2),
+        (panel(118., 52., 166., 66.), 3),
+        (circle(pos2(139., 23.), 15.5), 3),
+        (panel(84., 28., 114., 42.), 4),
+        (panel(132., 66., 166., 84.), 4),
+        (circle(pos2(139., 23.), 9.), 5),
+        (panel(118., 66., 132., 84.), 5),
     ]
 }
 
-fn fidelity_collage() -> Vec<(Polygon, usize)> {
+fn fidelity_scheme() -> Vec<(Polygon, usize)> {
     vec![
-        (pill(pos2(371., 125.), vec2(212., 88.), 44., -31.), 3),
-        (pill(pos2(281., 30.), vec2(136., 136.), 23., 45.), 4),
+        (
+            outline(&[
+                [64., -4.],
+                [76., -4.],
+                [76., 24.],
+                [114., 24.],
+                [114., 36.],
+                [64., 36.],
+            ]),
+            1,
+        ),
+        (panel(118., 54., 166., 84.), 1),
+        (
+            outline(&[
+                [76., -4.],
+                [88., -4.],
+                [88., 12.],
+                [114., 12.],
+                [114., 24.],
+                [76., 24.],
+            ]),
+            2,
+        ),
+        (panel(118., -4., 132., 54.), 2),
+        (panel(88., -4., 118., 12.), 3),
+        (panel(132., 22., 166., 36.), 3),
+        (panel(132., 66., 166., 84.), 3),
+        (panel(132., -4., 166., 22.), 4),
+        (panel(80., 36., 118., 45.), 4),
+        (panel(132., 36., 150., 54.), 5),
+        (panel(150., 54., 166., 66.), 5),
     ]
 }
 
-fn content_collage() -> Vec<(Polygon, usize)> {
+fn content_scheme() -> Vec<(Polygon, usize)> {
     vec![
-        (lens(203., -66., 164., true), 5),
-        (lens(273., 28., 163., false), 1),
+        (pill(pos2(90., 7.), vec2(52., 13.), 6.5, 0.), 1),
+        (panel(118., 46., 166., 84.), 1),
+        (pill(pos2(94., 23.), vec2(44., 13.), 6.5, 0.), 2),
+        (arch_band(142., 26., 66., 22., 14.), 2),
+        (pill(pos2(98., 39.), vec2(36., 12.), 6., 0.), 3),
+        (arch_band(142., 28., 66., 14., 7.), 3),
+        (arch(pos2(142., 48.), vec2(14., 36.), 0.), 4),
+        (panel(120., -4., 166., 7.), 5),
+        (rounded_panel(120., 68., 166., 84., 0.14), 5),
     ]
 }
 
-fn rainbow_collage() -> Vec<(Polygon, usize)> {
+fn rainbow_scheme() -> Vec<(Polygon, usize)> {
     vec![
-        (arch(pos2(340., 98.), vec2(199., 212.), 0.), 4),
-        (arch(pos2(340., 115.), vec2(137., 180.), 0.), 3),
-        (arch(pos2(340., 132.), vec2(76., 146.), 0.), 5),
+        (panel(64., -4., 112., 10.), 1),
+        (panel(118., 48., 166., 84.), 1),
+        (panel(68., 10., 112., 20.), 2),
+        (arch_band(142., 24., 48., 23., 16.), 2),
+        (panel(118., 50., 166., 62.), 3),
+        (arch_band(142., 24., 48., 16., 9.5), 3),
+        (panel(76., 20., 112., 32.), 4),
+        (arch(pos2(142., 36.), vec2(19., 24.), 0.), 4),
+        (panel(86., 32., 112., 43.), 5),
+        (panel(118., 64., 166., 76.), 5),
     ]
 }
 
-fn fruit_salad_collage() -> Vec<(Polygon, usize)> {
+fn fruit_salad_scheme() -> Vec<(Polygon, usize)> {
     vec![
-        (pill(pos2(373., 148.), vec2(208., 110.), 55., 21.), 3),
-        (radial_wave(pos2(300., 23.), 85., 9., 7, -90.), 4),
+        (quarter(68., 0., 28., 0.), 1),
+        (panel(118., 48., 166., 84.), 1),
+        (quarter_band(68., 0., 40., 28., 0.), 2),
+        (quarter(164., 48., 28., PI), 2),
+        (pill(pos2(116., 18.), vec2(12., 42.), 6., 0.), 3),
+        (pill(pos2(130., 16.), vec2(12., 36.), 6., 0.), 3),
+        (panel(136., -4., 166., 18.), 4),
+        (quarter(164., 82., 28., PI), 4),
+        (pill(pos2(125., 66.), vec2(12., 28.), 6., 0.), 5),
+        (pill(pos2(150., 16.), vec2(26., 11.), 5.5, 0.), 5),
     ]
 }
 
-fn neutral_collage() -> Vec<(Polygon, usize)> {
+fn neutral_scheme() -> Vec<(Polygon, usize)> {
     vec![
-        (disc(255., 14., 68.), 3),
-        (arch(pos2(363., 104.), vec2(158., 210.), 18.), 4),
+        (panel(64., -4., 136., 11.), 1),
+        (panel(118., 48., 166., 84.), 1),
+        (panel(72., 11., 136., 23.), 2),
+        (panel(136., 11., 150., 48.), 2),
+        (panel(82., 23., 136., 35.), 3),
+        (panel(150., 11., 166., 48.), 3),
+        (panel(94., 35., 136., 45.), 4),
+        (panel(130., 58., 166., 84.), 4),
+        (panel(136., -4., 166., 11.), 5),
+        (quarter(164., 82., 20., PI), 5),
     ]
 }
 
-fn monochrome_collage() -> Vec<(Polygon, usize)> {
+fn monochrome_scheme() -> Vec<(Polygon, usize)> {
     vec![
-        (pill(pos2(269., 18.), vec2(158., 76.), 38., -24.), 3),
-        (pill(pos2(369., 106.), vec2(147., 147.), 23., 45.), 4),
-        (pill(pos2(369., 106.), vec2(82., 82.), 14., 45.), 2),
+        (panel(66., -4., 78., 38.), 1),
+        (panel(78., -4., 90., 28.), 1),
+        (panel(118., 48., 166., 84.), 1),
+        (panel(90., -4., 102., 42.), 2),
+        (panel(102., -4., 114., 32.), 2),
+        (panel(120., 6., 166., 46.), 2),
+        (rounded_panel(128., 13., 160., 39., 0.14), 3),
+        (panel(118., 52., 166., 64.), 3),
+        (rounded_panel(136., 20., 152., 32., 0.16), 4),
+        (panel(118., 64., 138., 84.), 4),
+        (panel(78., 28., 90., 42.), 5),
+        (panel(102., 32., 114., 44.), 5),
+        (panel(144., 66., 166., 84.), 5),
     ]
 }
 
@@ -673,15 +754,15 @@ fn collages() -> &'static [Vec<(Polygon, usize)>; 9] {
     static COLLAGES: OnceLock<[Vec<(Polygon, usize)>; 9]> = OnceLock::new();
     COLLAGES.get_or_init(|| {
         [
-            expressive_collage(),
-            vibrant_collage(),
-            tonal_spot_collage(),
-            fidelity_collage(),
-            content_collage(),
-            rainbow_collage(),
-            fruit_salad_collage(),
-            neutral_collage(),
-            monochrome_collage(),
+            expressive_scheme(),
+            vibrant_scheme(),
+            tonal_spot_scheme(),
+            fidelity_scheme(),
+            content_scheme(),
+            rainbow_scheme(),
+            fruit_salad_scheme(),
+            neutral_scheme(),
+            monochrome_scheme(),
         ]
     })
 }
@@ -729,30 +810,79 @@ pub(super) fn palette_swatch_tones(preset: M3eColorPreset, pal: &M3ePalette) -> 
     })
 }
 
+/// Anchors a scheme card's tinted base surface from its live container/surface tokens,
+/// darkening only as needed for >= 7.0:1 white label legibility (never pitch-black).
+fn tinted_scheme_base(source: Color32, monochrome: bool) -> Color32 {
+    let (l, c, h) = rgb_to_oklch(source.r(), source.g(), source.b());
+    let chroma = if monochrome { 0.0 } else { c };
+    let mut lightness = l.clamp(0.30, 0.42);
+    for _ in 0..16 {
+        let candidate = oklch_to_color(lightness, chroma, h);
+        if contrast_ratio(Color32::WHITE, candidate) >= 7.0 {
+            return candidate;
+        }
+        lightness = (lightness - 0.015).max(0.22);
+    }
+    oklch_to_color(0.24, chroma, h)
+}
+
 fn scheme_tonal_roles(scheme: M3eColorScheme, pal: &M3ePalette) -> [Color32; 6] {
-    let surface = pal.surface_container_lowest;
-    let base = if contrast_ratio(Color32::WHITE, surface) >= 4.5 {
-        surface
-    } else {
-        pal.on_surface
-    };
+    let is_dark = contrast_ratio(Color32::WHITE, pal.surface) >= 4.5;
     match scheme {
-        M3eColorScheme::Monochrome => [
-            base,
-            pal.surface_container_high,
-            pal.surface_container_highest,
-            pal.outline,
-            pal.primary,
-            pal.on_surface,
-        ],
-        _ => [
-            base,
-            pal.primary_container,
-            pal.secondary_container,
-            pal.tertiary_container,
-            pal.primary,
-            pal.tertiary,
-        ],
+        M3eColorScheme::Monochrome => {
+            let base = tinted_scheme_base(pal.surface_container_high, true);
+            if is_dark {
+                [
+                    base,
+                    mix_rgb(base, pal.outline, 0.34),
+                    mix_rgb(base, pal.outline, 0.68),
+                    pal.outline,
+                    pal.primary,
+                    pal.on_surface,
+                ]
+            } else {
+                [
+                    base,
+                    pal.outline,
+                    mix_rgb(pal.outline, pal.surface_container_highest, 0.45),
+                    pal.surface_container_highest,
+                    pal.surface_container,
+                    pal.surface_container_lowest,
+                ]
+            }
+        }
+        M3eColorScheme::Neutral => {
+            let raw = if is_dark {
+                mix_rgb(pal.surface_container_high, pal.primary_container, 0.45)
+            } else {
+                mix_rgb(pal.on_surface_variant, pal.primary_container, 0.28)
+            };
+            let base = tinted_scheme_base(raw, false);
+            [
+                base,
+                mix_rgb(pal.primary_container, pal.primary, 0.28),
+                mix_rgb(pal.secondary_container, pal.secondary, 0.42),
+                pal.secondary,
+                pal.primary,
+                pal.tertiary,
+            ]
+        }
+        _ => {
+            let raw = if contrast_ratio(Color32::WHITE, pal.primary_container) >= 3.0 {
+                mix_rgb(pal.primary_container, pal.surface_container_high, 0.20)
+            } else {
+                mix_rgb(pal.primary, pal.primary_container, 0.30)
+            };
+            let base = tinted_scheme_base(raw, false);
+            [
+                base,
+                mix_rgb(pal.primary_container, pal.primary, 0.28),
+                mix_rgb(pal.secondary_container, pal.secondary, 0.42),
+                pal.secondary,
+                pal.primary,
+                pal.tertiary,
+            ]
+        }
     }
 }
 
@@ -772,11 +902,13 @@ pub(super) fn scheme_mesh(size: Vec2, index: usize, tones: [Color32; 6]) -> Mesh
     if size.x <= 0.0 || size.y <= 0.0 {
         return Mesh::default();
     }
-    // Build at double scale to halve the shared mesh feather on compact schemes.
+    // Build at double scale with uniform square units anchored to the right edge so circles
+    // and arches stay distortion-free while bleeding flush into the rounded card corners.
     let rect = Rect::from_min_size(Pos2::ZERO, size * 2.0);
     let clip = rounded_rect(rect, [SCHEME_RADIUS * 2.0; 4]);
-    let scale = size / SCHEME_SIZE * 2.0;
-    let map = |p: Pos2| (p.to_vec2() * scale).to_pos2();
+    let scale = size.y / SCHEME_SIZE.y * 2.0;
+    let origin = pos2(size.x * 2.0 - SCHEME_SIZE.x * scale, 0.0);
+    let map = |p: Pos2| origin + p.to_vec2() * scale;
     let mut mesh = Mesh::default();
     for (shape, tone) in &collages()[index % M3eColorScheme::ALL.len()] {
         mesh.append(shape.mesh(map, &clip, tones[*tone]));
@@ -936,7 +1068,20 @@ mod tests {
                         let tones = scheme_swatch_tones(scheme, &pal);
                         assert_eq!(tones, scheme_tonal_roles(scheme, &pal));
                         assert!(tones.into_iter().all(|tone| tone.a() == 255));
-                        assert!(contrast_ratio(Color32::WHITE, tones[0]) >= 4.5);
+                        assert!(
+                            contrast_ratio(Color32::WHITE, tones[0]) >= 7.0,
+                            "{scheme:?} base {:?} contrast below 7:1",
+                            tones[0]
+                        );
+                        // Real tinted scheme surface — never pitch black (#0a0f18 -> sum 49).
+                        let rgb_sum = u16::from(tones[0].r())
+                            + u16::from(tones[0].g())
+                            + u16::from(tones[0].b());
+                        assert!(
+                            rgb_sum >= 90,
+                            "{scheme:?} base {:?} is too dark / pitch black",
+                            tones[0]
+                        );
                         tones
                     })
                 };
@@ -957,7 +1102,15 @@ mod tests {
     fn scheme_collages_bleed_to_the_card_edge_and_leave_room_for_the_label() {
         for size in [vec2(112., 76.), vec2(140., 80.), vec2(156., 80.), SCHEME_SIZE] {
             for (i, &scheme) in M3eColorScheme::ALL.iter().enumerate() {
-                assert!((2..=3).contains(&collages()[i].len()));
+                let shapes = &collages()[i];
+                assert!(shapes.len() >= 9, "{scheme:?} should have modular Bauhaus composition");
+                let used_tones: std::collections::HashSet<usize> =
+                    shapes.iter().map(|(_, tone)| *tone).collect();
+                assert_eq!(
+                    used_tones.len(),
+                    5,
+                    "{scheme:?} must use all 5 live tonal steps"
+                );
                 let pal = generate_palette(DEFAULT_M3E_SEED, scheme, M3eContrast::Standard, true);
                 let tones = scheme_swatch_tones(scheme, &pal);
                 let mesh = scheme_mesh(size, i, tones);

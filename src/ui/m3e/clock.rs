@@ -9,7 +9,7 @@ use egui::{pos2, vec2, Align2, Color32, CornerRadius, Painter, Pos2, Rect, Shape
 use crate::ui::color::{mix_rgb, unorm_tint};
 use crate::ui::fonts::{
     font_display_black_round, font_display_light, font_display_round, font_display_slant_bold,
-    font_display_tall, font_display_tall_thin, font_display_ultra_tall, font_display_wide,
+    font_display_tall_thin, font_display_ultra_tall, font_display_wide,
 };
 
 use super::art_geometry::{
@@ -553,14 +553,28 @@ fn condensed_split(
     let minutes = format!("{:02}", time.minute);
     let am_pm = if time.hour < 12 { "AM" } else { "PM" };
 
-    let height = bounds.height();
-    let width = (bounds.width() * 0.84).min(height * 1.32);
+    // Keep safe >= 12px top/bottom margins inside bounds and >= 16px left/right margins
+    // from the rounded card while scaling the cluster to fill 64–70% of interior height.
+    let pad_x = if bounds.width() >= 220.0 {
+        16.0_f32.max(bounds.width() * 0.06)
+    } else {
+        bounds.width() * 0.055
+    };
+    let pad_y = if bounds.height() >= 76.0 {
+        12.0_f32.max(bounds.height() * 0.16)
+    } else {
+        bounds.height() * 0.16
+    };
+    let usable_w = (bounds.width() - pad_x * 2.0).max(8.0);
+    let target_h = (bounds.height() - pad_y * 2.0).max(8.0);
+    // Reserve small horizontal headroom so leading-1 optical shift stays within safe margins.
+    let cluster_budget_w = (usable_w - 4.0).max(usable_w * 0.92);
     let hours = fit_clock_galley(
         painter,
         hours,
         ink,
         font_display_ultra_tall,
-        vec2(width * 0.58, height * 0.84),
+        vec2(cluster_budget_w * 0.59, target_h),
     );
     let hour_bounds = optical_bounds(&hours);
     let span = hour_bounds.height();
@@ -568,24 +582,24 @@ fn condensed_split(
         painter,
         minutes,
         accent,
-        font_display_tall,
-        vec2(width * 0.35, span * 0.65),
+        font_display_ultra_tall,
+        vec2(cluster_budget_w * 0.36, span * 0.66),
     );
     let period = fit_clock_galley(
         painter,
         am_pm.into(),
         ink,
         font_medium,
-        vec2(width * 0.35, span * 0.24),
+        vec2(cluster_budget_w * 0.36, span * 0.24),
     );
     let minute_bounds = optical_bounds(&minutes);
     let period_bounds = optical_bounds(&period);
     let right_w = minute_bounds.width().max(period_bounds.width());
-    let gap = width * 0.07;
+    let gap = (span * 0.075).clamp(4.0, (cluster_budget_w * 0.065).max(4.0));
     let group_w = hour_bounds.width() + gap + right_w;
     // The leading 1 reaches left with its flag while most of its ink sits by the stem.
     let optical_shift = if hour >= 10 {
-        let available = ((bounds.width() * 0.90 - group_w) * 0.5).max(0.0);
+        let available = ((usable_w - group_w) * 0.5).max(0.0);
         (span * 0.06).clamp(4.0, 8.0).min(available)
     } else {
         0.0
@@ -813,42 +827,52 @@ fn chrono_eq(
         return;
     }
 
-    let minute = f32::from(time.minute) + f32::from(time.second) / 60.0;
+    // Cohesive M3E 60-30-10 tonal ladder: primary hero, harmonized secondary, soft tertiary container.
+    let min_tone = mix_rgb(palette.secondary, palette.primary_container, 0.20);
+    let sec_tone = mix_rgb(palette.tertiary_container, palette.secondary_container, 0.25);
     let rows = [
         (
             time.hour,
-            (f32::from(time.hour) + minute / 60.0) / 24.0,
+            f32::from(time.hour % 24) / 24.0,
             "HR",
             palette.primary,
             palette.on_primary,
         ),
         (
             time.minute,
-            minute / 60.0,
+            f32::from(time.minute) / 60.0,
             "MIN",
-            palette.tertiary,
-            palette.on_tertiary,
+            min_tone,
+            palette.on_secondary,
         ),
         (
             time.second,
             f32::from(time.second) / 60.0,
             "SEC",
-            palette.secondary,
-            palette.on_secondary,
+            sec_tone,
+            palette.on_tertiary_container,
         ),
     ];
 
     let row_gap = (bars_rect.height() * 0.065).clamp(3.0, 12.0);
     let bar_h = (bars_rect.height() - row_gap * 2.0) / 3.0;
     let radius = bar_h.min(bars_rect.width()) * 0.5;
-    let (_, track_bg) = light_and_dark(palette.surface_container_lowest, palette.surface_dim);
+    // Stepped tonal recessed track lifted toward card_bg so dark themes never render pitch-black.
+    let lifted_lowest = mix_rgb(palette.surface_container_lowest, card_bg, 0.38);
+    let track_bg = if contrast_ratio(lifted_lowest, card_bg) >= 1.15 {
+        lifted_lowest
+    } else if contrast_ratio(palette.surface_container_lowest, card_bg) >= 1.15 {
+        mix_rgb(palette.surface_container_lowest, card_bg, 0.15)
+    } else {
+        mix_rgb(palette.surface_dim, card_bg, 0.25)
+    };
     let right_inset = (radius * 0.45).clamp(8.0, 14.0);
     let labeled_w = bars_rect.width() - right_inset - 4.0;
     let unit_col_w = (bars_rect.width() * 0.18)
         .clamp(22.0, 48.0)
         .min(labeled_w * 0.5);
     let meter_max_w = labeled_w - unit_col_w;
-    let min_fill_w = (meter_max_w * 0.28).max(bar_h * 1.05).min(meter_max_w);
+    let min_fill_w = (bar_h * 1.15).min(meter_max_w);
     let unit_ink = chrono_ink(track_bg, card_fg);
     let val_pad_x = (bar_h * 0.24).clamp(4.0, 14.0).min(min_fill_w * 0.2);
     let calibration = fit_clock_galley(
@@ -856,7 +880,7 @@ fn chrono_eq(
         "88".into(),
         card_fg,
         font_display_round,
-        vec2(min_fill_w - val_pad_x * 2.0, bar_h * 0.64),
+        vec2((min_fill_w - val_pad_x * 2.0).max(8.0), bar_h * 0.64),
     );
     let value_font = &calibration.job.sections[0].format.font_id;
 
@@ -864,7 +888,7 @@ fn chrono_eq(
         let y = bars_rect.top() + i as f32 * (bar_h + row_gap);
         let track_rect =
             Rect::from_min_size(pos2(bars_rect.left(), y), vec2(bars_rect.width(), bar_h));
-        let fill_w = (meter_max_w * fraction.clamp(0.0, 1.0)).max(min_fill_w);
+        let fill_w = min_fill_w + (meter_max_w - min_fill_w) * fraction.clamp(0.0, 1.0);
         let fill_rect = Rect::from_min_size(track_rect.min, vec2(fill_w, bar_h));
 
         let fill = chrono_fill(fill, track_bg, card_bg);
@@ -874,7 +898,7 @@ fn chrono_eq(
 
         let value_galley = painter.layout_no_wrap(format!("{value:02}"), value_font.clone(), ink);
         let value_bounds = optical_bounds(&value_galley);
-        let x = if fill_w <= min_fill_w {
+        let x = if fill_w <= min_fill_w + 1.5 {
             fill_rect.center().x - value_bounds.center().x
         } else {
             fill_rect.left() + val_pad_x - value_bounds.left()
@@ -1236,10 +1260,21 @@ mod tests {
                 if style == ClockStyle::CondensedSplit {
                     let (period_face, period) = glyphs("PM");
                     assert_eq!(hour_face, family("m3e_display_ultra_tall"));
-                    assert_eq!(minute_face, family("m3e_display_tall"));
+                    assert_eq!(minute_face, family("m3e_display_ultra_tall"));
                     assert_eq!(period_face, font_medium(&ctx, 16.0).family);
                     assert!(hour.right() < minute.left());
                     assert!(hour.height() > minute.height() * 1.2);
+                    if aspect >= 1.6 {
+                        let fill_ratio = hour.height() / bounds.height();
+                        assert!(
+                            (0.64..=0.70).contains(&fill_ratio),
+                            "CondensedSplit fill_ratio {fill_ratio:.3} must sit in 0.64..=0.70 at aspect {aspect}"
+                        );
+                        assert!(hour.top() - bounds.top() >= 12.0);
+                        assert!(bounds.bottom() - period.bottom() >= 12.0);
+                        assert!(hour.left() - bounds.left() >= 16.0);
+                        assert!(bounds.right() - minute.right().max(period.right()) >= 16.0);
+                    }
                     let safe_bounds =
                         bounds.shrink2(bounds.size() * vec2(0.05, 0.07));
                     assert!([hour, minute, period]
@@ -1437,6 +1472,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn chrono_eq_bars_stretch_proportionally_and_avoid_pitch_black_tracks() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        crate::ui::fonts::install_m3e_fonts(&ctx, false, bong::config::M3eFontPairing::default());
+        let mut now = test_time().date_time;
+        now.hour = 1;
+        now.minute = 20;
+        now.second = 18;
+        let palette = super::super::color::generate_palette(
+            bong::config::M3eColorPreset::Rose.seed_rgb(),
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let bounds = Rect::from_min_size(pos2(10.0, 10.0), vec2(220.0, 150.0));
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            chrono_eq(&painter, bounds, now, None, &palette);
+        });
+        let rects: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                Shape::Rect(rect) => Some(rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rects.len(), 6);
+        let hr_w = rects[1].rect.width();
+        let min_w = rects[3].rect.width();
+        let sec_w = rects[5].rect.width();
+        assert!(
+            min_w > sec_w && sec_w > hr_w + 6.0,
+            "expected MIN ({min_w:.1}) > SEC ({sec_w:.1}) > HR ({hr_w:.1})"
+        );
+        // Track surface must be lifted from raw surface_container_lowest (never pitch-black).
+        let track_fill = rects[0].fill;
+        assert_ne!(track_fill, palette.surface_container_lowest);
+        assert!(
+            u16::from(track_fill.r()) + u16::from(track_fill.g()) + u16::from(track_fill.b()) > 55,
+            "track_fill {track_fill:?} is too dark / pitch-black"
+        );
     }
 
     #[test]
