@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use bong::audio::AudioState;
 use bong::config::{
-    AppLanguage, AudioDspConfig, DEFAULT_M3E_BENTO_PRESET, M3E_CARD_RADIUS_MAX,
+    AppLanguage, AudioDspConfig, BlockDecorMode, DEFAULT_M3E_BENTO_PRESET, M3E_CARD_RADIUS_MAX,
     M3E_CARD_RADIUS_MIN, M3E_GRID_ROWS, M3eBentoColorStrategy, M3eBlockDecorLevel, M3eConfig,
     M3eWidgetPlacement,
 };
@@ -42,8 +42,12 @@ use crate::ui::m3e::controls::{
 use crate::ui::m3e::motion::{FAST_EFFECTS, FAST_SPATIAL, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes::{
     ExpressiveDiscMotion, HoverMorphTileState, M3eShapeKind, ShapePolygon, SubmergedShape,
-    TimeOfDay, paint_hover_morph_tile, paint_morphed_artwork,
-    paint_rounded_clipped_shape_rotated, paint_shape_shadow, paint_submerged_shape,
+    TimeOfDay, paint_hover_morph_tile, paint_morphed_artwork, paint_shape_shadow,
+    paint_submerged_shape,
+};
+use super::decor_system::{
+    BlockDecorAnchor, StatsDecorKind, paint_resolved_block_decor, paint_stats_tile_decor,
+    resolve_block_decor,
 };
 use super::shell::{
     font_body as font_regular, font_display, font_display_round, font_medium, font_semibold,
@@ -1737,6 +1741,7 @@ fn block_decor_alpha(level: M3eBlockDecorLevel, base: f32) -> f32 {
     }
 }
 
+#[cfg(test)]
 const BLOCK_DECOR_SHAPES: [M3eShapeKind; 16] = [
     M3eShapeKind::Circle,
     M3eShapeKind::Cookie4,
@@ -1756,6 +1761,7 @@ const BLOCK_DECOR_SHAPES: [M3eShapeKind; 16] = [
     M3eShapeKind::PuffyDiamond,
 ];
 
+#[cfg(test)]
 #[inline]
 fn fnv1a_widget_seed(widget_id: &str, seed: u64) -> u64 {
     let mut h = 0xCBF2_9CE4_8422_2325_u64 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -1766,6 +1772,7 @@ fn fnv1a_widget_seed(widget_id: &str, seed: u64) -> u64 {
     h
 }
 
+#[cfg(test)]
 #[inline]
 fn next_decor_u64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1775,6 +1782,7 @@ fn next_decor_u64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+#[cfg(test)]
 #[inline]
 fn next_decor_f32(state: &mut u64) -> f32 {
     ((next_decor_u64(state) >> 40) as f32) / ((1u32 << 24) as f32)
@@ -1783,6 +1791,7 @@ fn next_decor_f32(state: &mut u64) -> f32 {
 /// Deterministically selects at most 1 oversized smooth edge-bleeding `MaterialShape`
 /// for large Bento cards (`Hero`, `Recent & Recommended`, `Up Next`, `Player Controls`),
 /// eliminating all small polka-dot / dalmatian watermarks on sub-tiles.
+#[cfg(test)]
 pub(crate) fn select_seeded_block_decor_slots(
     card_rect: Rect,
     widget_id: &str,
@@ -1833,28 +1842,34 @@ fn paint_seeded_block_decor(
     card_r: CornerRadius,
     level: M3eBlockDecorLevel,
     widget_id: &str,
+    mode: BlockDecorMode,
     seed: u64,
     inks: [Color32; 3],
     base_alpha: f32,
 ) {
+    let min_dim = card_rect.width().min(card_rect.height());
     let base = base_alpha.clamp(0.06, 0.11);
     let alpha = block_decor_alpha(level, base);
-    if alpha <= 0.005 {
+    if alpha <= 0.005 || min_dim < 120.0 {
         return;
     }
-    let slots = select_seeded_block_decor_slots(card_rect, widget_id, seed, level);
-    for (kind, shape_rect, rot, slot_idx) in slots {
-        let primary_a = alpha.clamp(0.03, 0.11);
-        paint_rounded_clipped_shape_rotated(
-            painter,
-            shape_rect,
-            kind,
-            rot,
-            card_rect,
-            card_r,
-            unorm_tint(inks[slot_idx % inks.len()], primary_a),
-        );
-    }
+    let (default_shape, default_anchor, default_rot) = match widget_id {
+        WIDGET_PLAYER_CONTROLS => (M3eShapeKind::Cookie9, BlockDecorAnchor::BottomRight, 0.18),
+        WIDGET_QUICK_PICKS => (M3eShapeKind::Clover4, BlockDecorAnchor::TopRight, -0.22),
+        WIDGET_HERO_ART => (M3eShapeKind::SoftBurst, BlockDecorAnchor::BottomRight, 0.14),
+        WIDGET_UP_NEXT => (M3eShapeKind::Flower, BlockDecorAnchor::BottomRight, -0.16),
+        _ => return,
+    };
+    let resolved = resolve_block_decor(
+        card_rect,
+        widget_id,
+        mode,
+        seed,
+        default_shape,
+        default_anchor,
+        default_rot,
+    );
+    paint_resolved_block_decor(painter, card_rect, card_r, resolved, inks[0], alpha);
 }
 
 #[inline]
@@ -2666,7 +2681,8 @@ fn render_player_card(
         card_r,
         config.block_decor_level,
         WIDGET_PLAYER_CONTROLS,
-        config.backdrop_seed,
+        config.block_decor_mode,
+        config.block_decor_seed,
         [palette.primary, palette.tertiary, palette.secondary],
         0.075,
     );
@@ -3689,7 +3705,8 @@ fn render_recent_recommended_card(
         card_r,
         config.block_decor_level,
         WIDGET_QUICK_PICKS,
-        config.backdrop_seed,
+        config.block_decor_mode,
+        config.block_decor_seed,
         [palette.secondary, palette.primary, palette.tertiary],
         0.065,
     );
@@ -4588,14 +4605,30 @@ fn render_heatmap_widget(
     ui.painter().rect_filled(card_rect, card_r, card_fill);
     if config.block_decor_level != M3eBlockDecorLevel::Off {
         let alpha = block_decor_alpha(config.block_decor_level, 0.08);
-        paint_submerged_shape(
-            ui.painter(),
-            card_rect,
-            card_r,
-            SubmergedShape::Heatmap,
-            unorm_tint(card_fg, alpha * 0.55),
-            unorm_tint(card_fg, alpha * 0.80),
-        );
+        match config.block_decor_mode {
+            BlockDecorMode::Default => {
+                paint_submerged_shape(
+                    ui.painter(),
+                    card_rect,
+                    card_r,
+                    SubmergedShape::Heatmap,
+                    unorm_tint(card_fg, alpha * 0.55),
+                    unorm_tint(card_fg, alpha * 0.80),
+                );
+            }
+            BlockDecorMode::Random => {
+                let resolved = resolve_block_decor(
+                    card_rect,
+                    WIDGET_HEATMAP,
+                    BlockDecorMode::Random,
+                    config.block_decor_seed,
+                    M3eShapeKind::ClamShell,
+                    BlockDecorAnchor::BottomRight,
+                    0.0,
+                );
+                paint_resolved_block_decor(ui.painter(), card_rect, card_r, resolved, card_fg, alpha);
+            }
+        }
     }
     let radius = f32::from(card_r.nw);
     let inner = card_rect.shrink2(vec2(optical_safe_pad_x(radius), optical_safe_pad_y(radius)));
@@ -4809,22 +4842,12 @@ fn stats_tile_labels(lang: AppLanguage, inner_width: f32) -> [&'static str; 4] {
 
 /// Picks a subtle tonal backdrop decor fill that stays visually crisp while strictly
 /// preserving `>= 4.5:1` contrast under `tile_fg`.
+#[cfg(test)]
 fn stats_tile_decor_fill(tile_bg: Color32, tile_fg: Color32, is_dark: bool) -> Color32 {
-    let target_pole = if is_dark { Color32::WHITE } else { Color32::BLACK };
-    for factor in [0.15_f32, 0.11, 0.08, 0.05] {
-        let candidate = mix_rgb(tile_bg, tile_fg, factor);
-        if contrast_ratio(tile_fg, candidate) >= 4.5 {
-            return candidate;
-        }
-    }
-    let alt = mix_rgb(tile_bg, target_pole, 0.08);
-    if contrast_ratio(tile_fg, alt) >= 4.5 {
-        alt
-    } else {
-        mix_rgb(tile_bg, if is_dark { Color32::BLACK } else { Color32::WHITE }, 0.10)
-    }
+    super::decor_system::stats_tile_decor_fill(tile_bg, tile_fg, is_dark)
 }
 
+#[cfg(test)]
 const STATS_DECOR_SHAPES: [(SubmergedShape, M3eShapeKind); 4] = [
     (SubmergedShape::Today, M3eShapeKind::Flower),
     (SubmergedShape::Week, M3eShapeKind::ClamShell),
@@ -4832,52 +4855,38 @@ const STATS_DECOR_SHAPES: [(SubmergedShape, M3eShapeKind); 4] = [
     (SubmergedShape::Tracks, M3eShapeKind::Heart),
 ];
 
+fn stats_decor_kind_for(stat: SubmergedShape) -> Option<StatsDecorKind> {
+    match stat {
+        SubmergedShape::Today => Some(StatsDecorKind::Today),
+        SubmergedShape::Week => Some(StatsDecorKind::Week),
+        SubmergedShape::Streak => Some(StatsDecorKind::Streak),
+        SubmergedShape::Tracks => Some(StatsDecorKind::Tracks),
+        SubmergedShape::Heatmap | SubmergedShape::Note => None,
+    }
+}
+
 /// Paints the expressive backdrop through the tile's rounded clip with a 1px AA fringe.
+#[cfg(test)]
 fn paint_stats_tile_organic_decor(
     painter: &egui::Painter,
     tile_rect: Rect,
     tile_r: CornerRadius,
     stat: SubmergedShape,
-    [tile_bg, tile_fg]: [Color32; 2],
+    tile_colors: [Color32; 2],
     is_dark: bool,
 ) {
-    use super::art_geometry::{AA_FEATHER_PX, Polygon, rounded_rect};
-
-    let available = tile_rect.width() * 0.48;
-    if available < 8.0 || tile_rect.height() < 24.0 {
-        return;
+    if let Some(kind) = stats_decor_kind_for(stat) {
+        paint_stats_tile_decor(
+            painter,
+            tile_rect,
+            tile_r,
+            kind,
+            tile_colors,
+            is_dark,
+            BlockDecorMode::Default,
+            0,
+        );
     }
-    let Some(idx) = STATS_DECOR_SHAPES.iter().position(|&(key, _)| key == stat) else {
-        return;
-    };
-    static POLYGONS: std::sync::OnceLock<[(Polygon, Rect); 4]> = std::sync::OnceLock::new();
-    let polygons = POLYGONS.get_or_init(|| {
-        STATS_DECOR_SHAPES.map(|(_, kind)| {
-            let points: Vec<_> = kind
-                .polygon()
-                .points
-                .iter()
-                .map(|&[x, y]| pos2(x, y))
-                .collect();
-            let bounds = Rect::from_points(&points);
-            (Polygon::new(points), bounds)
-        })
-    });
-    let clip = rounded_rect(
-        tile_rect,
-        [tile_r.nw, tile_r.ne, tile_r.se, tile_r.sw].map(f32::from),
-    );
-    let h = tile_rect.height();
-    let (polygon, bounds) = &polygons[idx];
-    let left = tile_rect.right() - available;
-    let right = tile_rect.right() + available * 0.27;
-    let bottom = tile_rect.bottom() + (available * 0.23).min(h * 0.11);
-    let ceiling = tile_rect.top() + h * 0.16 + 2.0 * AA_FEATHER_PX;
-    let scale = ((right - left) / bounds.width()).min((bottom - ceiling) / bounds.height());
-    let origin = pos2(right, bottom) - bounds.max.to_vec2() * scale;
-    let fill = stats_tile_decor_fill(tile_bg, tile_fg, is_dark);
-    let mesh = polygon.mesh(|p| origin + p.to_vec2() * scale, &clip, fill);
-    painter.add(Shape::mesh(mesh));
 }
 
 fn render_stats_widget(
@@ -5042,14 +5051,18 @@ fn render_stats_widget(
                             (pair_galleys, pair_w, val_h) = build_pair_galleys(fit_size);
                         }
                         if config.block_decor_level != M3eBlockDecorLevel::Off {
-                            paint_stats_tile_organic_decor(
-                                ui.painter(),
-                                tile_rect,
-                                tile_r,
-                                *shape,
-                                [tile_bg, tile_fg],
-                                input.is_dark,
-                            );
+                            if let Some(kind) = stats_decor_kind_for(*shape) {
+                                paint_stats_tile_decor(
+                                    ui.painter(),
+                                    tile_rect,
+                                    tile_r,
+                                    kind,
+                                    [tile_bg, tile_fg],
+                                    input.is_dark,
+                                    config.block_decor_mode,
+                                    config.block_decor_seed,
+                                );
+                            }
                         }
                         let total_txt_h = (lbl_g.size().y + 1.0 + val_h).min(text_budget_h);
                         let content_top = text_rect.top();
@@ -5518,14 +5531,30 @@ fn render_note_widget(
         } else {
             Color32::WHITE
         };
-        paint_submerged_shape(
-            ui.painter(),
-            card_rect,
-            card_r,
-            SubmergedShape::Note,
-            unorm_tint(tone, wash * 0.65),
-            unorm_tint(tone, wash),
-        );
+        match config.block_decor_mode {
+            BlockDecorMode::Default => {
+                paint_submerged_shape(
+                    ui.painter(),
+                    card_rect,
+                    card_r,
+                    SubmergedShape::Note,
+                    unorm_tint(tone, wash * 0.65),
+                    unorm_tint(tone, wash),
+                );
+            }
+            BlockDecorMode::Random => {
+                let resolved = resolve_block_decor(
+                    card_rect,
+                    WIDGET_NOTE,
+                    BlockDecorMode::Random,
+                    config.block_decor_seed,
+                    M3eShapeKind::Pill,
+                    BlockDecorAnchor::BottomRight,
+                    0.0,
+                );
+                paint_resolved_block_decor(ui.painter(), card_rect, card_r, resolved, tone, wash);
+            }
+        }
     }
     let accent = [
         palette.tertiary,

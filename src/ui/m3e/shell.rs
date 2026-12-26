@@ -37,7 +37,7 @@ use crate::ui::fonts::{
 use crate::ui::i18n::{self, M3eTextKey};
 use crate::ui::m3e::bento::{BentoRenderInput, BentoState, WIDGET_UP_NEXT, render_bento_canvas};
 use crate::ui::m3e::color::{
-    self, DEFAULT_M3E_SEED, M3eColorScheme, M3eContrast, M3ePalette, M3eSeedSource,
+    DEFAULT_M3E_SEED, M3eColorScheme, M3eContrast, M3ePalette, M3eSeedSource,
     generate_palette, palette_for_preset, parse_hex_rgb,
 };
 use crate::ui::m3e::controls::{
@@ -316,6 +316,7 @@ pub struct M3eShellState {
     settings_open: bool,
     settings_drawer_state: M3eSettingsDrawerState,
     palette_cache: PaletteMemoCache,
+    focus_album_palette_cache: PaletteMemoCache,
     last_applied_key: Option<PaletteCacheKey>,
     last_applied_zoom: f32,
     album_seed_cache: Option<(u64, String, [u8; 3])>,
@@ -376,6 +377,7 @@ impl Default for M3eShellState {
             settings_open: false,
             settings_drawer_state: M3eSettingsDrawerState::default(),
             palette_cache: PaletteMemoCache::new(),
+            focus_album_palette_cache: PaletteMemoCache::new(),
             last_applied_key: None,
             last_applied_zoom: 1.0,
             album_seed_cache: None,
@@ -1100,9 +1102,27 @@ impl M3eShellState {
         };
         if focus_visible {
             let prev_focus_up_next = self.focus_state.up_next_open;
+            let focus_album_palette = if classic.appearance.m3e.focus_bg_mode
+                == bong::config::PlayerSurfaceBgMode::AlbumArtTonal
+            {
+                self.resolve_track_album_seed(display_track, cover_url, input.artwork)
+                    .map(|art_seed| {
+                        let art_key = PaletteCacheKey {
+                            seed: art_seed,
+                            preset: None,
+                            scheme: M3eColorScheme::Expressive,
+                            contrast: classic.appearance.m3e.contrast,
+                            is_dark,
+                        };
+                        *self.focus_album_palette_cache.get_or_update(art_key)
+                    })
+            } else {
+                None
+            };
             let focus_out = render_focus_sheet_overlay(
                 ctx,
                 &palette,
+                focus_album_palette.as_ref(),
                 lang,
                 is_dark,
                 classic,
@@ -1115,6 +1135,10 @@ impl M3eShellState {
                 &mut out,
             );
             focus_sheet_repaint = focus_out.needs_repaint;
+            if let Some(updated_cfg) = focus_out.updated_m3e_config {
+                classic.appearance.m3e = updated_cfg;
+                config_changed = true;
+            }
             if in_focus && self.focus_state.up_next_open != prev_focus_up_next {
                 self.queue_drawer_open = self.focus_state.up_next_open;
                 if self.queue_drawer_open {
@@ -1382,6 +1406,24 @@ impl M3eShellState {
         out
     }
 
+    fn resolve_track_album_seed(
+        &mut self,
+        display_track: Option<&Track>,
+        cover_url: Option<&str>,
+        artwork: &ArtworkCache,
+    ) -> Option<[u8; 3]> {
+        let track = display_track?;
+        let url = cover_url?;
+        if let Some((cached_id, ref cached_url, cached_seed)) = self.album_seed_cache {
+            if cached_id == track.id && cached_url == url {
+                return Some(cached_seed);
+            }
+        }
+        let seed = super::decor_system::extract_cover_seed_from_artwork(artwork, url)?;
+        self.album_seed_cache = Some((track.id, url.to_string(), seed));
+        Some(seed)
+    }
+
     fn resolve_seed_and_preset(
         &mut self,
         classic: &ClassicShell,
@@ -1391,34 +1433,9 @@ impl M3eShellState {
     ) -> ([u8; 3], Option<M3eColorPreset>) {
         match classic.appearance.m3e.seed_source {
             M3eSeedSource::AlbumArt => {
-                let Some(track) = display_track else {
-                    let p = classic.appearance.m3e.color_preset;
-                    return (p.seed_rgb(), Some(p));
-                };
-                let Some(url) = cover_url else {
-                    let p = classic.appearance.m3e.color_preset;
-                    return (p.seed_rgb(), Some(p));
-                };
-                if let Some((cached_id, ref cached_url, cached_seed)) = self.album_seed_cache {
-                    if cached_id == track.id && cached_url == url {
-                        return (cached_seed, None);
-                    }
-                }
-                if let Some(small) = artwork.small_image(url) {
-                    let w = small.size[0] as u32;
-                    let h = small.size[1] as u32;
-                    if w > 0 && h > 0 && !small.pixels.is_empty() {
-                        let mut rgba = Vec::with_capacity(small.pixels.len() * 4);
-                        for px in &small.pixels {
-                            rgba.extend_from_slice(&[px.r(), px.g(), px.b(), px.a()]);
-                        }
-                        let seed = color::extract_dominant_seed(&rgba, w, h);
-                        self.album_seed_cache = Some((track.id, url.to_string(), seed));
-                        return (seed, None);
-                    }
-                }
-                if let Some(col) = artwork.accent_color(url) {
-                    return ([col.r(), col.g(), col.b()], None);
+                if let Some(seed) = self.resolve_track_album_seed(display_track, cover_url, artwork)
+                {
+                    return (seed, None);
                 }
                 let p = classic.appearance.m3e.color_preset;
                 (p.seed_rgb(), Some(p))
@@ -2631,56 +2648,15 @@ impl M3eShellState {
         if classic.appearance.m3e.playbar_decor_shapes
             && bar_style != M3ePlayerBarStyle::SculptedWave
         {
-            const PLAYBAR_DECOR_POOL: [M3eShapeKind; 10] = [
-                M3eShapeKind::SoftBurst,
-                M3eShapeKind::Cookie9,
-                M3eShapeKind::Clover4,
-                M3eShapeKind::Flower,
-                M3eShapeKind::Cookie12,
-                M3eShapeKind::PuffyDiamond,
-                M3eShapeKind::Cookie6Sided,
-                M3eShapeKind::Clover8,
-                M3eShapeKind::Sunny,
-                M3eShapeKind::Cookie7,
-            ];
-            let seed = classic.appearance.m3e.backdrop_seed;
-            let k0 = PLAYBAR_DECOR_POOL[(seed as usize) % PLAYBAR_DECOR_POOL.len()];
-            let k1 = PLAYBAR_DECOR_POOL[(seed.wrapping_add(3) as usize) % PLAYBAR_DECOR_POOL.len()];
-            let k2 = PLAYBAR_DECOR_POOL[(seed.wrapping_add(7) as usize) % PLAYBAR_DECOR_POOL.len()];
             let right_host = transport_island_opt.unwrap_or(bar_rect);
             let left_host = track_island_opt.unwrap_or(bar_rect);
-            let decor_specs = [
-                (
-                    k0,
-                    Rect::from_center_size(
-                        pos2(left_host.left() + 68.0, left_host.bottom() - 8.0),
-                        Vec2::splat(92.0),
-                    ),
-                    0.22_f32,
-                    unorm_tint(palette.primary, 0.065),
-                    left_host,
-                ),
-                (
-                    k1,
-                    Rect::from_center_size(
-                        pos2(right_host.right() - 62.0, right_host.top() + 10.0),
-                        Vec2::splat(88.0),
-                    ),
-                    -0.31_f32,
-                    unorm_tint(palette.tertiary, 0.055),
-                    right_host,
-                ),
-                (
-                    k2,
-                    Rect::from_center_size(
-                        pos2(right_host.left() + 92.0, right_host.bottom() - 6.0),
-                        Vec2::splat(70.0),
-                    ),
-                    0.44_f32,
-                    unorm_tint(palette.secondary, 0.05),
-                    right_host,
-                ),
-            ];
+            let decor_specs = super::decor_system::resolve_playbar_decor_specs(
+                left_host,
+                right_host,
+                classic.appearance.m3e.block_decor_mode,
+                classic.appearance.m3e.block_decor_seed,
+                palette,
+            );
             for (kind, s_rect, rot, col, host_rect) in decor_specs {
                 shapes::paint_rounded_clipped_shape_rotated(
                     ui.painter(),
@@ -2692,6 +2668,7 @@ impl M3eShellState {
                     col,
                 );
             }
+            let seed = classic.appearance.m3e.block_decor_seed;
             let wave_host = transport_island_opt.unwrap_or(bar_rect);
             let wave_x0 = wave_host.left() + 28.0;
             let wave_x1 = (wave_host.left() + 220.0).min(wave_host.right() - 28.0);

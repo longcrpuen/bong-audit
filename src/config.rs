@@ -422,6 +422,61 @@ impl M3ePlayerBarStyle {
     ];
 }
 
+/// 3-mode background rendering strategy for Focus View & Mini Player surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlayerSurfaceBgMode {
+    AppBackdrop,
+    AlbumArtTonal,
+    #[default]
+    Theme,
+}
+
+impl PlayerSurfaceBgMode {
+    pub const ALL: [Self; 3] = [Self::AppBackdrop, Self::AlbumArtTonal, Self::Theme];
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Theme => Self::AppBackdrop,
+            Self::AppBackdrop => Self::AlbumArtTonal,
+            Self::AlbumArtTonal => Self::Theme,
+        }
+    }
+}
+
+/// App-wide block decor selection mode (`Default` semantic/canonical vs `Random` seeded shape+anchor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlockDecorMode {
+    #[default]
+    Default,
+    Random,
+}
+
+impl BlockDecorMode {
+    pub const ALL: [Self; 2] = [Self::Default, Self::Random];
+}
+
+/// Persisted clock font preference ready for wiring into `clock.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClockFontPreference {
+    #[default]
+    Rounded,
+    Condensed,
+    Editorial,
+    Geometric,
+}
+
+impl ClockFontPreference {
+    pub const ALL: [Self; 4] = [
+        Self::Rounded,
+        Self::Condensed,
+        Self::Editorial,
+        Self::Geometric,
+    ];
+}
+
 /// Grid placement of a single widget in the 12x8 M3E Bento layout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -530,6 +585,16 @@ pub struct M3eConfig {
     pub expressive_decor_type: bool,
     #[serde(default = "default_true")]
     pub playbar_decor_shapes: bool,
+    #[serde(default)]
+    pub focus_bg_mode: PlayerSurfaceBgMode,
+    #[serde(default)]
+    pub mini_player_bg_mode: PlayerSurfaceBgMode,
+    #[serde(default)]
+    pub block_decor_mode: BlockDecorMode,
+    #[serde(default)]
+    pub block_decor_seed: u64,
+    #[serde(default)]
+    pub clock_font_preference: ClockFontPreference,
 }
 
 impl Default for M3eConfig {
@@ -569,6 +634,11 @@ impl Default for M3eConfig {
             player_bar_style: M3ePlayerBarStyle::ExpressiveDock,
             expressive_decor_type: true,
             playbar_decor_shapes: true,
+            focus_bg_mode: PlayerSurfaceBgMode::Theme,
+            mini_player_bg_mode: PlayerSurfaceBgMode::Theme,
+            block_decor_mode: BlockDecorMode::Default,
+            block_decor_seed: 0,
+            clock_font_preference: ClockFontPreference::Rounded,
         }
     }
 }
@@ -974,6 +1044,11 @@ mod tests {
             player_bar_style: M3ePlayerBarStyle::FloatingPill,
             expressive_decor_type: false,
             playbar_decor_shapes: false,
+            focus_bg_mode: PlayerSurfaceBgMode::AlbumArtTonal,
+            mini_player_bg_mode: PlayerSurfaceBgMode::AppBackdrop,
+            block_decor_mode: BlockDecorMode::Random,
+            block_decor_seed: 1337,
+            clock_font_preference: ClockFontPreference::Editorial,
         };
         let json = serde_json::to_string(&cfg).expect("serialize m3e");
         assert!(json.contains("\"fruit-salad\""));
@@ -1130,5 +1205,53 @@ mod tests {
         let v42_parsed: M3eConfig = serde_json::from_str(&v42_json).expect("deserialize v42");
         assert_eq!(v42_parsed.backdrop_preset, M3eBackdropPreset::Flow);
         assert_eq!(v42_parsed.player_bar_style, M3ePlayerBarStyle::SculptedWave);
+    }
+
+    #[test]
+    fn wave_ui2c3_config_enums_default_roundtrip_and_cycle() {
+        let legacy: M3eConfig = serde_json::from_str("{}").expect("empty json");
+        assert_eq!(legacy.focus_bg_mode, PlayerSurfaceBgMode::Theme);
+        assert_eq!(legacy.mini_player_bg_mode, PlayerSurfaceBgMode::Theme);
+        assert_eq!(legacy.block_decor_mode, BlockDecorMode::Default);
+        assert_eq!(legacy.block_decor_seed, 0);
+        assert_eq!(legacy.clock_font_preference, ClockFontPreference::Rounded);
+
+        let partial: M3eConfig = serde_json::from_str(
+            r#"{"color_scheme":"vibrant","backdrop_seed":7}"#,
+        )
+        .expect("partial wave ui-2 json");
+        assert_eq!(partial.focus_bg_mode, PlayerSurfaceBgMode::Theme);
+        assert_eq!(partial.mini_player_bg_mode, PlayerSurfaceBgMode::Theme);
+        assert_eq!(partial.block_decor_mode, BlockDecorMode::Default);
+        assert_eq!(partial.block_decor_seed, 0);
+        assert_eq!(partial.clock_font_preference, ClockFontPreference::Rounded);
+
+        assert_eq!(PlayerSurfaceBgMode::Theme.next(), PlayerSurfaceBgMode::AppBackdrop);
+        assert_eq!(PlayerSurfaceBgMode::AppBackdrop.next(), PlayerSurfaceBgMode::AlbumArtTonal);
+        assert_eq!(PlayerSurfaceBgMode::AlbumArtTonal.next(), PlayerSurfaceBgMode::Theme);
+
+        for mode in PlayerSurfaceBgMode::ALL {
+            let json = serde_json::to_string(&mode).expect("ser bg mode");
+            let back: PlayerSurfaceBgMode = serde_json::from_str(&json).expect("de bg mode");
+            assert_eq!(back, mode);
+        }
+        for mode in BlockDecorMode::ALL {
+            let json = serde_json::to_string(&mode).expect("ser decor mode");
+            let back: BlockDecorMode = serde_json::from_str(&json).expect("de decor mode");
+            assert_eq!(back, mode);
+        }
+        for pref in ClockFontPreference::ALL {
+            let json = serde_json::to_string(&pref).expect("ser clock font");
+            let back: ClockFontPreference = serde_json::from_str(&json).expect("de clock font");
+            assert_eq!(back, pref);
+        }
+        assert_eq!(
+            serde_json::to_string(&PlayerSurfaceBgMode::AlbumArtTonal).unwrap(),
+            "\"album-art-tonal\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PlayerSurfaceBgMode::AppBackdrop).unwrap(),
+            "\"app-backdrop\""
+        );
     }
 }
