@@ -44,7 +44,6 @@ use crate::ui::m3e::shapes::{
     ExpressiveDiscMotion, HoverMorphTileState, M3eShapeKind, ShapePolygon, SubmergedShape,
     TimeOfDay, paint_hover_morph_tile, paint_morphed_artwork,
     paint_rounded_clipped_shape_rotated, paint_shape_shadow, paint_submerged_shape,
-    paint_time_of_day_emblem,
 };
 use super::shell::{
     font_body as font_regular, font_display, font_display_round, font_medium, font_semibold,
@@ -102,7 +101,8 @@ const RECENT_HOVER_SHAPES: [M3eShapeKind; 8] = [
     M3eShapeKind::Heart,
 ];
 const RECENT_MORPH_PAD: f32 = 10.0;
-const RECENT_ROW_GAP: f32 = 10.0;
+const RECENT_ROW_GAP: f32 = 14.0;
+const RECENT_PAGE_DURATION: f32 = 0.28;
 
 #[inline]
 fn seeded_recent_hover_shape(index: usize, seed: u64) -> M3eShapeKind {
@@ -1600,6 +1600,9 @@ pub struct BentoState {
     recent_tiles: [HoverMorphTileState; QUICK_PICKS_LIMIT],
     recent_scroll_offset: f32,
     recent_scroll_vel: f32,
+    recent_scroll_target: Option<f32>,
+    recent_scroll_start: f32,
+    recent_scroll_elapsed: f32,
     queue_tab: QueueTab,
     pub queue_group: DynamicButtonGroupState,
     up_next_flash: Spring1D,
@@ -1632,6 +1635,9 @@ impl Default for BentoState {
             recent_tiles: [HoverMorphTileState::default(); QUICK_PICKS_LIMIT],
             recent_scroll_offset: 0.0,
             recent_scroll_vel: 0.0,
+            recent_scroll_target: None,
+            recent_scroll_start: 0.0,
+            recent_scroll_elapsed: 0.0,
             queue_tab: QueueTab::UpNext,
             queue_group: DynamicButtonGroupState::default(),
             up_next_flash: Spring1D::new(0.0, FAST_EFFECTS),
@@ -3595,7 +3601,7 @@ pub fn compute_recent_carousel_layout(
 ) -> (f32, f32) {
     let min_tile = 48.0_f32;
     let max_tile = 156.0_f32;
-    let gap = base_gap.clamp(14.0, 16.0);
+    let gap = base_gap.clamp(14.0, 18.0);
     // Size tiles proportionally to card height & width so 3 complete cards + a 4th peek fit cleanly.
     let w_cap = ((avail_w - gap * 2.0) / 3.35).clamp(min_tile, max_tile);
     let h_cap = (avail_h - caption_h).clamp(min_tile, max_tile);
@@ -3609,6 +3615,39 @@ fn recent_row_height(tile_dim: f32, caption_h: f32) -> f32 {
 
 fn recent_tile_top(carousel_rect: Rect, row_idx: usize, row_h: f32) -> f32 {
     carousel_rect.top() + RECENT_MORPH_PAD + row_idx as f32 * (row_h + RECENT_ROW_GAP)
+}
+
+impl BentoState {
+    fn page_recent_carousel(&mut self, delta: f32, max_scroll: f32) {
+        let base = self
+            .recent_scroll_target
+            .unwrap_or(self.recent_scroll_offset);
+        let target = (base + delta).clamp(0.0, max_scroll);
+        if (target - base).abs() > f32::EPSILON {
+            self.recent_scroll_start = self.recent_scroll_offset;
+            self.recent_scroll_elapsed = 0.0;
+            self.recent_scroll_target = Some(target);
+            self.recent_scroll_vel = 0.0;
+        }
+    }
+
+    fn step_recent_carousel_page(&mut self, dt: f32, max_scroll: f32) -> bool {
+        let Some(target) = self.recent_scroll_target else {
+            return false;
+        };
+        let target = target.min(max_scroll);
+        self.recent_scroll_elapsed += dt.clamp(0.0, 0.05);
+        let progress = (self.recent_scroll_elapsed / RECENT_PAGE_DURATION).min(1.0);
+        let remaining = (1.0 - progress).powi(3);
+        let start = self.recent_scroll_start.min(max_scroll);
+        self.recent_scroll_offset = target + (start - target) * remaining;
+        let moving = progress < 1.0 && (self.recent_scroll_offset - target).abs() > 0.02;
+        self.recent_scroll_target = moving.then_some(target);
+        if !moving {
+            self.recent_scroll_offset = target;
+        }
+        moving
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3644,7 +3683,7 @@ fn render_recent_recommended_card(
     );
 
     let safe_pad_x = super::controls::optical_safe_pad_x(f32::from(card_r.nw));
-    let inner = card_rect.shrink2(vec2(safe_pad_x, 14.0));
+    let inner = card_rect.shrink2(vec2(safe_pad_x + 2.0, 16.0));
     let picks = collect_recent_and_recommended(input.history, input.home_feed, input.liked_tracks);
     let dt = ui.input(|i| i.stable_dt);
     let edit_inset = if bento.edit_mode { 26.0 } else { 0.0 };
@@ -3709,9 +3748,12 @@ fn render_recent_recommended_card(
                 }
             }
 
-            ui.add_space(10.0);
+            ui.add_space(if inner.width() >= 520.0 { 15.0 } else { 12.0 });
 
             if picks.is_empty() {
+                bento.recent_scroll_target = None;
+                bento.recent_scroll_offset = 0.0;
+                bento.recent_scroll_vel = 0.0;
                 ui.centered_and_justified(|ui| {
                     ui.label(
                         RichText::new(m3e_text(input.lang, M3eTextKey::NoTracksYet))
@@ -3722,7 +3764,7 @@ fn render_recent_recommended_card(
                 return;
             }
 
-            let base_gap = if inner.width() >= 520.0 { 16.0 } else { 14.0 };
+            let base_gap = if inner.width() >= 520.0 { 18.0 } else { 15.0 };
             let avail_rect = ui.available_rect_before_wrap();
             let avail_w = avail_rect.width().max(64.0);
             let caption_h = 40.0;
@@ -3769,10 +3811,7 @@ fn render_recent_recommended_card(
             let _ = ui.allocate_rect(carousel_rect, Sense::hover());
 
             if header_page_delta.abs() > 0.5 && max_scroll > 1.0 {
-                bento.recent_scroll_offset =
-                    (bento.recent_scroll_offset + header_page_delta * stride).clamp(0.0, max_scroll);
-                bento.recent_scroll_vel = 0.0;
-                out.needs_repaint = true;
+                bento.page_recent_carousel(header_page_delta * stride, max_scroll);
             }
 
             if !bento.edit_mode && max_scroll > 1.0 {
@@ -3782,6 +3821,7 @@ fn render_recent_recommended_card(
                     Sense::drag(),
                 );
                 if drag_resp.dragged() {
+                    bento.recent_scroll_target = None;
                     let dx = drag_resp.drag_delta().x;
                     bento.recent_scroll_offset -= dx;
                     if dt > 1e-4 {
@@ -3798,6 +3838,9 @@ fn render_recent_recommended_card(
                             i.modifiers.shift,
                         )
                     });
+                    if wheel_x.abs() > 0.5 || wheel_y.abs() > 0.5 {
+                        bento.recent_scroll_target = None;
+                    }
                     let delta = if wheel_x.abs() > 0.5 {
                         -wheel_x
                     } else if shift && wheel_y.abs() > 0.5 {
@@ -3813,6 +3856,10 @@ fn render_recent_recommended_card(
                 }
             }
 
+            if bento.step_recent_carousel_page(dt, max_scroll) {
+                out.needs_repaint = true;
+                ui.ctx().request_repaint_after(Duration::from_secs_f64(1.0 / 85.0));
+            }
             if bento.recent_scroll_vel.abs() > 4.0 {
                 let c_dt = dt.clamp(0.0, 0.05);
                 bento.recent_scroll_offset += bento.recent_scroll_vel * c_dt;
@@ -4805,14 +4852,12 @@ fn paint_stats_tile_organic_decor(
     tile_rect: Rect,
     tile_r: CornerRadius,
     stat: SubmergedShape,
-    text_right: f32,
     [tile_bg, tile_fg]: [Color32; 2],
     is_dark: bool,
 ) {
     use super::art_geometry::{AA_FEATHER_PX, Polygon, rounded_rect};
 
-    let left = (text_right + 4.0).max(tile_rect.left() + tile_rect.width() * 0.60);
-    let available = tile_rect.right() - left;
+    let available = tile_rect.width() * 0.48;
     if available < 8.0 || tile_rect.height() < 24.0 {
         return;
     }
@@ -4838,6 +4883,7 @@ fn paint_stats_tile_organic_decor(
     );
     let h = tile_rect.height();
     let (polygon, bounds) = &polygons[idx];
+    let left = tile_rect.right() - available;
     let right = tile_rect.right() + available * 0.27;
     let bottom = tile_rect.bottom() + (available * 0.23).min(h * 0.11);
     let ceiling = tile_rect.top() + h * 0.16 + 2.0 * AA_FEATHER_PX;
@@ -5012,7 +5058,6 @@ fn render_stats_widget(
                                 tile_rect,
                                 tile_r,
                                 *shape,
-                                text_rect.left() + pair_w.max(lbl_g.size().x),
                                 [tile_bg, tile_fg],
                                 input.is_dark,
                             );
@@ -5126,46 +5171,30 @@ fn render_clock_widget(
 
     let show_chrome = card_rect.height() >= 132.0 && card_rect.width() >= 110.0;
     let face_rect = if show_chrome {
+        let concentric = f32::from(card_r.nw) * 0.62;
         let pad_x = if frameless {
             8.0
         } else {
-            let concentric = (f32::from(card_r.nw) * 0.65).max(18.0);
-            concentric.min((card_rect.width() * 0.14).max(10.0))
+            concentric.max(16.0).min(card_rect.width() * 0.16)
         };
-        let pad_y = if frameless || condensed {
-            4.0
-        } else if landscape {
+        let pad_y = if frameless {
             8.0
         } else {
-            10.0
+            concentric.max(14.0).min(card_rect.height() * 0.13)
         };
         let inner = card_rect.shrink2(vec2(pad_x, pad_y));
         let edit_inset = if edit_mode { 28.0 } else { 0.0 };
         let header_right = inner.right() - edit_inset;
         let header_width = (header_right - inner.left()).max(0.0);
-        let emblem_r = if condensed {
-            7.0
-        } else if landscape {
-            (inner.height() * 0.075).clamp(10.0, 13.5)
-        } else {
-            (inner.height().min(inner.width()) * 0.085).clamp(11.0, 15.0)
-        };
-        let show_emblem = header_width >= 88.0;
         let header_h = if condensed {
-            15.0_f32
+            17.0
         } else if landscape {
             18.0
         } else {
             20.0
         };
-        let top_row_h = if show_emblem {
-            header_h.max(emblem_r * 2.0)
-        } else {
-            header_h
-        };
-
         let date_str = format_clock_date(dt, input.lang);
-        let date_max_w = header_width - if show_emblem { emblem_r * 2.0 + 8.0 } else { 0.0 };
+        let date_max_w = header_width;
         if date_max_w >= 32.0 {
             let pill_pad = if inks.date_pill_bg.is_some() { 14.0 } else { 0.0 };
             let date_g = painter.layout_job(single_line_job(
@@ -5174,7 +5203,7 @@ fn render_clock_widget(
                 inks.date_fg,
                 (date_max_w - pill_pad).max(16.0),
             ));
-            let date_top = inner.top() + (top_row_h - header_h) * 0.5;
+            let date_top = inner.top();
             if let Some(pill_bg) = inks.date_pill_bg {
                 let pill_rect = Rect::from_min_size(
                     pos2(inner.left(), date_top),
@@ -5195,17 +5224,6 @@ fn render_clock_widget(
             }
         }
 
-        if show_emblem {
-            paint_time_of_day_emblem(
-                &painter,
-                pos2(header_right - emblem_r, inner.top() + top_row_h * 0.5),
-                emblem_r,
-                dt.hour,
-                inks.emblem_fg,
-                inks.emblem_fg,
-            );
-        }
-
         let greeting_key = match TimeOfDay::from_hour(dt.hour) {
             TimeOfDay::Morning => M3eTextKey::GoodMorning,
             TimeOfDay::Midday => M3eTextKey::GoodAfternoon,
@@ -5218,11 +5236,7 @@ fn render_clock_widget(
         } else {
             0.0
         };
-        let greeting_max_w = if condensed {
-            inner.width() * 0.34
-        } else {
-            inner.width()
-        };
+        let greeting_max_w = inner.width();
         let greeting_g = painter.layout_job(single_line_job(
             greeting_str,
             font_semibold(ui.ctx(), if landscape { 11.0 } else { 12.0 }),
@@ -5255,24 +5269,19 @@ fn render_clock_widget(
             painter.galley(pos2(gx, greeting_top), greeting_g, inks.greeting_fg);
         }
 
-        let gap_y = if landscape { 2.0 } else { 4.0 };
+        let gap_y = if landscape { 4.0 } else { 6.0 };
+        let face_top = inner.top() + header_h + gap_y;
         let center_area = Rect::from_min_max(
-            pos2(inner.left(), inner.top() + top_row_h + gap_y),
-            pos2(
-                inner.right(),
-                (greeting_top - gap_y).max(inner.top() + top_row_h + gap_y),
-            ),
+            pos2(inner.left(), face_top),
+            pos2(inner.right(), (greeting_top - gap_y).max(face_top)),
         );
-        if condensed {
-            // The date and greeting occupy opposite corners, leaving the hours full height.
-            card_rect.shrink2(vec2(5.0, 0.0))
-        } else if frameless {
+        if frameless {
             center_area.shrink2(vec2(center_area.width() * 0.03, center_area.height() * 0.03))
         } else {
             center_area
         }
     } else if condensed {
-        card_rect.shrink2(vec2(5.0, 0.0))
+        card_rect.shrink2(card_rect.size() * 0.08)
     } else if frameless {
         card_rect.shrink2(vec2(card_rect.width() * 0.05, card_rect.height() * 0.05))
     } else {
@@ -8056,7 +8065,6 @@ mod tests {
                     tile,
                     tile_r,
                     stat,
-                    tile.left() + tile.width() * 0.58,
                     [Color32::from_gray(32), Color32::WHITE],
                     true,
                 );
@@ -8073,7 +8081,7 @@ mod tests {
             let mut bottom_bleed = false;
             for vertex in &mesh.vertices {
                 assert!(vertex.pos.y >= tile.top() + tile.height() * 0.16);
-                assert!(vertex.pos.x > tile.left() + tile.width() * 0.58);
+                assert!(vertex.pos.x >= tile.left() + tile.width() * 0.50);
                 if vertex.color == Color32::TRANSPARENT {
                     outline.push(vertex.pos);
                 } else {
@@ -8122,43 +8130,46 @@ mod tests {
             M3eContrast::Standard,
             true,
         );
-        let config = M3eConfig {
-            block_decor_level: M3eBlockDecorLevel::Off,
-            ..Default::default()
-        };
         let card = Rect::from_min_size(pos2(8., 8.), vec2(356., 202.));
-        let out = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                render_stats_widget(
-                    ui,
-                    card,
-                    &config,
-                    false,
-                    &BentoRenderInput {
-                        audio: &sample_audio(false, false),
-                        dsp: &AudioDspConfig::default(),
-                        liked_ids: &HashSet::new(),
-                        liked_tracks: &[],
-                        history: &[],
-                        home_feed: &HomeFeedState::default(),
-                        downloads: &DownloadsUiState::default(),
-                        artwork: &mut artwork,
-                        seek_wheel: &mut SeekWheel::default(),
-                        volume_wheel: &mut VolumeWheel::default(),
-                        wheel_target_ms: None,
-                        queue_drawer_open: false,
-                        palette: &palette,
-                        lang: AppLanguage::En,
-                        is_dark: true,
-                        arrive_active: false,
-                        listening_stats: &ListeningStatsSnapshot::default(),
-                        window_visible_unminimized: true,
-                    },
-                    CornerRadius::same(24),
-                    BentoSurfaceRole::SurfaceContainerLow,
-                );
-            });
-        });
+        let mut render = |block_decor_level, stats: &ListeningStatsSnapshot| {
+            let config = M3eConfig {
+                block_decor_level,
+                ..Default::default()
+            };
+            ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_stats_widget(
+                        ui,
+                        card,
+                        &config,
+                        false,
+                        &BentoRenderInput {
+                            audio: &sample_audio(false, false),
+                            dsp: &AudioDspConfig::default(),
+                            liked_ids: &HashSet::new(),
+                            liked_tracks: &[],
+                            history: &[],
+                            home_feed: &HomeFeedState::default(),
+                            downloads: &DownloadsUiState::default(),
+                            artwork: &mut artwork,
+                            seek_wheel: &mut SeekWheel::default(),
+                            volume_wheel: &mut VolumeWheel::default(),
+                            wheel_target_ms: None,
+                            queue_drawer_open: false,
+                            palette: &palette,
+                            lang: AppLanguage::En,
+                            is_dark: true,
+                            arrive_active: false,
+                            listening_stats: stats,
+                            window_visible_unminimized: true,
+                        },
+                        CornerRadius::same(24),
+                        BentoSurfaceRole::SurfaceContainerLow,
+                    );
+                });
+            })
+        };
+        let out = render(M3eBlockDecorLevel::Off, &ListeningStatsSnapshot::default());
         for label in stats_tile_labels(AppLanguage::En, 112.) {
             assert!(
                 out.shapes.iter().any(|shape| {
@@ -8167,11 +8178,10 @@ mod tests {
                 "missing full label {label}"
             );
         }
-        assert!(
-            out.shapes.iter().all(|shape| {
-                matches!(shape.shape, Shape::Noop | Shape::Rect(_) | Shape::Text(_))
-            })
-        );
+        assert!(out
+            .shapes
+            .iter()
+            .all(|shape| { matches!(shape.shape, Shape::Noop | Shape::Rect(_) | Shape::Text(_)) }));
         assert_eq!(
             out.shapes
                 .iter()
@@ -8179,6 +8189,33 @@ mod tests {
                 .count(),
             6
         );
+        let short = ListeningStatsSnapshot {
+            today_seconds: 60,
+            last_7d_seconds: 60,
+            active_streak_days: 5,
+            total_tracks: 1,
+            ..Default::default()
+        };
+        let long = ListeningStatsSnapshot {
+            today_seconds: 7_680,
+            last_7d_seconds: 7_680,
+            active_streak_days: 120,
+            total_tracks: 62,
+            ..Default::default()
+        };
+        let meshes = |out: egui::FullOutput| {
+            out.shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    Shape::Mesh(mesh) => Some(mesh),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let short_meshes = meshes(render(M3eBlockDecorLevel::Expressive, &short));
+        let long_meshes = meshes(render(M3eBlockDecorLevel::Expressive, &long));
+        assert_eq!(short_meshes.len(), 4);
+        assert_eq!(short_meshes, long_meshes);
     }
 
     #[test]
@@ -8361,8 +8398,8 @@ mod tests {
                 })
                 .collect();
             for name in [
-                "m3e_display_ultra_tall",
-                "m3e_display_tall_thin",
+                "m3e_display_black_round",
+                "m3e_display_round",
                 "m3e_display_light",
             ] {
                 assert!(
@@ -8640,6 +8677,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn recent_carousel_next_page_eases_over_multiple_frames_and_rests() {
+        let mut bento = BentoState::default();
+        let interval = 1.0 / 85.0;
+        bento.page_recent_carousel(120.0, 200.0);
+        assert_eq!(bento.recent_scroll_offset, 0.0);
+        for _ in 0..5 {
+            let previous = bento.recent_scroll_offset;
+            assert!(bento.step_recent_carousel_page(interval, 200.0));
+            assert!(bento.recent_scroll_offset > previous && bento.recent_scroll_offset < 120.0);
+        }
+        // The next click pages from the destination even during the first transition.
+        bento.page_recent_carousel(120.0, 200.0);
+        assert_eq!(bento.recent_scroll_target, Some(200.0));
+        for _ in 0..24 {
+            let _ = bento.step_recent_carousel_page(interval, 200.0);
+        }
+        assert_eq!(bento.recent_scroll_target, None);
+        assert_eq!(bento.recent_scroll_offset, 200.0);
+        assert!(!bento.step_recent_carousel_page(interval, 200.0));
     }
 
     #[test]
@@ -9028,7 +9087,7 @@ mod tests {
     }
 
     #[test]
-    fn clock_widget_restores_date_greeting_emblem_and_distinguishes_frameless_vs_full_bleed() {
+    fn clock_widget_keeps_date_greeting_and_face_inside_safe_margins() {
         let palette = generate_palette(
             DEFAULT_M3E_SEED,
             M3eColorScheme::Expressive,
@@ -9045,7 +9104,6 @@ mod tests {
         let stats = ListeningStatsSnapshot::default();
         let mut seek_wheel = SeekWheel::default();
         let mut volume_wheel = VolumeWheel::default();
-        let card_rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(260.0, 190.0));
         let now = local_now();
         let expected_date = format_clock_date(now, AppLanguage::En);
         let expected_greeting = m3e_text(
@@ -9058,8 +9116,18 @@ mod tests {
             },
         );
 
-        for style in [ClockStyle::LeafCookie12, ClockStyle::CondensedSplit] {
-            let cfg = M3eConfig { clock_style: style, ..M3eConfig::default() };
+        for (style, size) in [
+            (ClockStyle::LeafCookie12, vec2(260.0, 190.0)),
+            (ClockStyle::CondensedSplit, vec2(320.0, 140.0)),
+            (ClockStyle::CondensedSplit, vec2(160.0, 248.0)),
+            (ClockStyle::DualChamber, vec2(320.0, 140.0)),
+            (ClockStyle::DualChamber, vec2(160.0, 248.0)),
+        ] {
+            let card_rect = Rect::from_min_size(pos2(20.0, 20.0), size);
+            let cfg = M3eConfig {
+                clock_style: style,
+                ..M3eConfig::default()
+            };
             let ctx = egui::Context::default();
             configure_vietnamese_fonts(&ctx);
             let out = ctx.run(
@@ -9120,6 +9188,37 @@ mod tests {
                 has_text(expected_greeting),
                 "{style:?} must display greeting '{expected_greeting}'"
             );
+            if !clock::is_frameless(style) {
+                let glyphs: Vec<_> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        Shape::Text(text) => Some((
+                            text.galley.job.text.as_str(),
+                            text.galley.mesh_bounds.translate(text.pos.to_vec2()),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                let date = glyphs
+                    .iter()
+                    .find(|(text, _)| *text == expected_date)
+                    .unwrap()
+                    .1;
+                let greeting = glyphs
+                    .iter()
+                    .find(|(text, _)| *text == expected_greeting)
+                    .unwrap()
+                    .1;
+                assert!(card_rect.shrink(10.0).contains_rect(date));
+                assert!(card_rect.shrink(10.0).contains_rect(greeting));
+                for &(text, bounds) in &glyphs {
+                    if text != expected_date && text != expected_greeting {
+                        assert!(bounds.top() > date.bottom() && bounds.bottom() < greeting.top(),
+                            "{style:?} at {size:?}: {text} at {bounds:?}, date {date:?}, greeting {greeting:?}");
+                    }
+                }
+            }
             let card_bg_rects: Vec<Rect> = out
                 .shapes
                 .iter()
@@ -9135,9 +9234,16 @@ mod tests {
                 })
                 .collect();
             if clock::is_frameless(style) {
-                assert!(card_bg_rects.is_empty(), "{style:?} must render frameless without outer card box");
+                assert!(
+                    card_bg_rects.is_empty(),
+                    "{style:?} must render frameless without outer card box"
+                );
             } else {
-                assert_eq!(card_bg_rects.len(), 1, "{style:?} must paint exactly one full-bleed card rect");
+                assert_eq!(
+                    card_bg_rects.len(),
+                    1,
+                    "{style:?} must paint exactly one full-bleed card rect"
+                );
             }
         }
     }

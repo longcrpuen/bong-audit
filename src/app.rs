@@ -5155,7 +5155,11 @@ impl BongApp {
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, state: &AudioState) {
-        if !ctx.wants_keyboard_input()
+        let m3e_active = self.is_m3e_active();
+        let search_owns_keyboard = self.shell.classic().search_bar.focus_requested
+            || (m3e_active && self.m3e_shell.search_pill_had_focus_last_frame());
+        if !search_owns_keyboard
+            && !ctx.wants_keyboard_input()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             if self.is_m3e_active() {
@@ -5186,9 +5190,12 @@ impl BongApp {
             }
         }
 
-        for (action, repeat) in consume_shortcut_actions_with_repeat(ctx) {
+        for (action, repeat) in consume_shortcut_actions_with_repeat(ctx, search_owns_keyboard) {
             match action {
                 ShortcutAction::FocusSearch => {
+                    if m3e_active {
+                        self.m3e_shell.close_focus();
+                    }
                     let classic = self.shell.classic_mut();
                     classic.now_playing_open = false;
                     classic.search_bar.focus_requested = true;
@@ -6321,13 +6328,16 @@ pub fn build_play_next_queue(
 /// Space/Arrow shortcuts suppressed whenever a `TextEdit` holds keyboard focus).
 #[cfg(test)]
 pub fn consume_shortcut_actions(ctx: &egui::Context) -> Vec<ShortcutAction> {
-    consume_shortcut_actions_with_repeat(ctx)
+    consume_shortcut_actions_with_repeat(ctx, false)
         .into_iter()
         .map(|(action, _)| action)
         .collect()
 }
 
-pub fn consume_shortcut_actions_with_repeat(ctx: &egui::Context) -> Vec<(ShortcutAction, bool)> {
+fn consume_shortcut_actions_with_repeat(
+    ctx: &egui::Context,
+    search_owns_keyboard: bool,
+) -> Vec<(ShortcutAction, bool)> {
     let mut actions = Vec::new();
     let wants_kb = ctx.wants_keyboard_input();
 
@@ -6358,7 +6368,8 @@ pub fn consume_shortcut_actions_with_repeat(ctx: &egui::Context) -> Vec<(Shortcu
         if i.consume_key(egui::Modifiers::NONE, egui::Key::F11) {
             actions.push((ShortcutAction::ToggleFullscreen, false));
         }
-        if i.consume_key(egui::Modifiers::CTRL, egui::Key::K) {
+        let focus_search = i.consume_key(egui::Modifiers::CTRL, egui::Key::K);
+        if focus_search {
             actions.push((ShortcutAction::FocusSearch, false));
         }
         if i.consume_key(egui::Modifiers::CTRL, egui::Key::Equals)
@@ -6372,7 +6383,7 @@ pub fn consume_shortcut_actions_with_repeat(ctx: &egui::Context) -> Vec<(Shortcu
         if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num0) {
             actions.push((ShortcutAction::ZoomReset, false));
         }
-        if wants_kb {
+        if wants_kb || search_owns_keyboard || focus_search {
             return;
         }
         if i.consume_key(egui::Modifiers::CTRL, egui::Key::M) {
@@ -6699,6 +6710,44 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_k_blocks_space_before_the_search_edit_takes_focus() {
+        let ctx = egui::Context::default();
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let mut focus_requested = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![
+                    key(egui::Key::K, egui::Modifiers::CTRL),
+                    key(egui::Key::Space, egui::Modifiers::NONE),
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let actions = consume_shortcut_actions_with_repeat(ctx, false);
+                assert_eq!(actions, [(ShortcutAction::FocusSearch, false)]);
+                focus_requested = true;
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![key(egui::Key::Space, egui::Modifiers::NONE)],
+                ..Default::default()
+            },
+            |ctx| {
+                assert!(!ctx.wants_keyboard_input());
+                assert!(consume_shortcut_actions_with_repeat(ctx, focus_requested).is_empty());
+                assert!(ctx.input(|i| i.key_pressed(egui::Key::Space)));
+            },
+        );
+    }
+
+    #[test]
     fn keyboard_shortcuts_fire_only_when_text_edit_unfocused() {
         let ctx = egui::Context::default();
 
@@ -6733,13 +6782,6 @@ mod tests {
                     modifiers: egui::Modifiers::NONE,
                 },
                 egui::Event::Key {
-                    key: egui::Key::K,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::CTRL,
-                },
-                egui::Event::Key {
                     key: egui::Key::M,
                     physical_key: None,
                     pressed: true,
@@ -6756,7 +6798,6 @@ mod tests {
         assert_eq!(
             captured,
             vec![
-                ShortcutAction::FocusSearch,
                 ShortcutAction::ToggleMiniPlayer,
                 ShortcutAction::PreviousTrack,
                 ShortcutAction::TogglePause,

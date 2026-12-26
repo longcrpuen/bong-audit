@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bong::config::{
     AppLanguage, M3E_CARD_RADIUS_MAX, M3E_CARD_RADIUS_MIN, M3eColorPreset,
@@ -65,8 +65,9 @@ use crate::ui::m3e::wallpaper::{
     self, DEFAULT_MAX_WALLPAPER_DIM, LoadedWallpaper, WallpaperError, WallpaperState,
 };
 use crate::ui::state::{
-    ArtistSubTab, LibrarySubTab, NavDestination, PlayerBarActions, SearchTab, TrackDownloadStatus,
-    ViewsActions, WindowActions, format_duration_ms,
+    ArtistSubTab, LibrarySubTab, NavDestination, PlayerBarActions, SEARCH_DEBOUNCE_MS,
+    SearchBarState, SearchTab, TrackDownloadStatus, ViewsActions, WindowActions, format_duration_ms,
+    looks_like_soundcloud_url,
 };
 use crate::ui::window_frame::{handle_drag_response, handle_edge_resize_hit_targets};
 
@@ -119,7 +120,7 @@ pub(super) fn compute_floating_playbar_rect(avail_rect: Rect, style: M3ePlayerBa
 pub const SHELF_CARD_W: f32 = 160.0;
 pub const SHELF_CARD_GAP: f32 = 16.0;
 pub const SHELF_CARD_H: f32 = 220.0;
-const GLOBAL_SEARCH_DEBOUNCE_SECS: f32 = 0.28;
+const SEARCH_PILL_MIN_WIDTH: f32 = 104.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum M3eSkeletonKind {
@@ -349,7 +350,7 @@ pub struct M3eShellState {
     #[cfg(test)]
     last_central_panel_rect: Option<Rect>,
     discarded_vibe_pass: Option<u64>,
-    global_search_debounce: Option<(Instant, String)>,
+    search_pill_had_focus_last_frame: bool,
     arrive_armed: bool,
     last_dest: M3eDestination,
     last_detail_open: (bool, bool),
@@ -409,7 +410,7 @@ impl Default for M3eShellState {
             #[cfg(test)]
             last_central_panel_rect: None,
             discarded_vibe_pass: None,
-            global_search_debounce: None,
+            search_pill_had_focus_last_frame: false,
             arrive_armed: false,
             last_dest: M3eDestination::Bento,
             last_detail_open: (false, false),
@@ -516,6 +517,10 @@ impl M3eShellState {
     #[cfg(test)]
     pub fn last_nav_pill_rect(&self) -> Rect {
         self.last_nav_pill_rect
+    }
+
+    pub fn search_pill_had_focus_last_frame(&self) -> bool {
+        self.search_pill_had_focus_last_frame
     }
 
     #[cfg(test)]
@@ -888,25 +893,10 @@ impl M3eShellState {
                 bg_loading,
                 &mut out,
             );
-        }
-
-        // Flush debounced global search query.
-        if let Some((armed_at, ref q)) = self.global_search_debounce {
-            let elapsed = now.saturating_duration_since(armed_at).as_secs_f32();
-            if elapsed >= GLOBAL_SEARCH_DEBOUNCE_SECS {
-                let query = q.clone();
-                self.global_search_debounce = None;
-                if out.submit_search_query.is_none() && !query.trim().is_empty() {
-                    out.submit_search_query = Some(query);
-                }
-            } else {
-                let wait = std::time::Duration::from_secs_f32(
-                    (GLOBAL_SEARCH_DEBOUNCE_SECS - elapsed).max(0.016),
-                );
-                out.debounce_repaint = Some(match out.debounce_repaint {
-                    Some(prev) => prev.min(wait),
-                    None => wait,
-                });
+        } else {
+            self.search_pill_had_focus_last_frame = false;
+            if classic.search_bar.suggestions_open || classic.search_bar.last_typed_at.is_some() {
+                dismiss_search_suggestions(&mut classic.search_bar);
             }
         }
 
@@ -1065,7 +1055,7 @@ impl M3eShellState {
                                 render_m3e_loading_skeleton(ui, skel_kind, &palette, card_r);
                             });
                     } else {
-                        let (page_actions, submit_q, hover_rep, tab_coarse) =
+                        let (page_actions, hover_rep, tab_coarse) =
                             self.render_native_tab_view(
                                 ui,
                                 &palette,
@@ -1084,9 +1074,6 @@ impl M3eShellState {
                             );
                         page_hover_repaint = hover_rep;
                         coarse_clock_repaint = tab_coarse;
-                        if submit_q.is_some() {
-                            out.submit_search_query = submit_q;
-                        }
                         let prev_views = std::mem::take(&mut out.view_actions);
                         out.view_actions = merge_views_actions(prev_views, page_actions);
                     }
@@ -1910,7 +1897,7 @@ impl M3eShellState {
                 - right_island_w
                 - gap * 3.0;
         }
-        let search_outer_w = if remaining >= 88.0 {
+        let search_outer_w = if remaining >= SEARCH_PILL_MIN_WIDTH {
             remaining.min(190.0)
         } else if remaining >= 42.0 {
             42.0
@@ -2066,177 +2053,129 @@ impl M3eShellState {
             },
         );
 
-        // 2b) Persistent Global Search Pill (`m3e_top_search_pill`).
-        if search_rect.is_positive() {
-            let search_bg = if self.destination == M3eDestination::Search {
-                palette.secondary_container
-            } else {
-                palette.surface_container_high
-            };
-            crate::ui::classic::queue::child_no_advance(
-                ui,
+        // 2b) Persistent Global Search Pill.
+        let search_bg = if self.destination == M3eDestination::Search {
+            palette.secondary_container
+        } else {
+            palette.surface_container_high
+        };
+        let edit_id = Id::new("m3e_global_search_pill");
+        let ctx = ui.ctx().clone();
+        let mut edit = None;
+        self.last_search_pill_rect = Rect::NOTHING;
+        if search_rect.width() >= SEARCH_PILL_MIN_WIDTH {
+            let mut search_ui = ui.new_child(
                 UiBuilder::new()
                     .id_salt("m3e_top_search_island")
                     .max_rect(search_rect)
                     .layout(Layout::top_down(Align::LEFT)),
-                |ui| {
-                    ui.set_clip_rect(search_rect.intersect(ui.clip_rect()));
-                    let search_island = Frame::new()
-                        .fill(island_fill)
-                        .corner_radius(pill_r)
-                        .inner_margin(Margin::same(5))
-                        .show(ui, |ui| {
-                            if search_rect.width() < 88.0 {
-                                let (btn_r, btn_resp) =
-                                    ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
-                                let btn_resp = btn_resp
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(i18n::m3e_text(
-                                        lang,
-                                        M3eTextKey::GlobalSearchHint,
-                                    ));
-                                ui.painter().circle_filled(
-                                    btn_r.center(),
-                                    16.0,
-                                    if btn_resp.hovered() {
-                                        palette.surface_container_highest
-                                    } else {
-                                        search_bg
-                                    },
-                                );
-                                vector::paint_icon(
-                                    ui.painter(),
-                                    IconKey::Search,
-                                    btn_r.center(),
-                                    14.0,
-                                    palette.on_surface_variant,
-                                );
-                                if btn_resp.clicked() {
-                                    self.navigate_to(M3eDestination::Search, classic, input, out);
-                                    ui.ctx().request_repaint();
-                                }
-                            } else {
-                                let inner_w = (search_rect.width() - 30.0).max(58.0);
-                                Frame::new()
-                                    .fill(search_bg)
-                                    .corner_radius(CornerRadius::same(16))
-                                    .inner_margin(Margin::symmetric(10, 0))
-                                    .show(ui, |ui| {
-                                        ui.allocate_ui_with_layout(
-                                            vec2(inner_w, 32.0),
-                                            Layout::left_to_right(Align::Center),
-                                            |ui| {
-                                                ui.spacing_mut().item_spacing.x = 6.0;
-                                                let (ic_r, _) = ui.allocate_exact_size(
-                                                    vec2(14.0, 22.0),
-                                                    Sense::hover(),
-                                                );
-                                                vector::paint_icon(
-                                                    ui.painter(),
-                                                    IconKey::Search,
-                                                    ic_r.center(),
-                                                    13.0,
-                                                    palette.on_surface_variant,
-                                                );
-                                                let clear_reserve =
-                                                    if classic.search_bar.query_input.is_empty() {
-                                                        0.0
-                                                    } else {
-                                                        20.0
-                                                    };
-                                                let edit_w =
-                                                    (inner_w - 22.0 - clear_reserve).max(32.0);
-                                                let resp = ui.add(
-                                                    TextEdit::singleline(
-                                                        &mut classic.search_bar.query_input,
-                                                    )
-                                                    .id(Id::new("m3e_global_search_pill"))
-                                                    .hint_text(i18n::m3e_text(
-                                                        lang,
-                                                        M3eTextKey::GlobalSearchHint,
-                                                    ))
-                                                    .font(font_body(ui.ctx(), 12.5))
-                                                    .frame(false)
-                                                    .desired_width(edit_w),
-                                                );
-                                                if classic.search_bar.focus_requested {
-                                                    resp.request_focus();
-                                                    classic.search_bar.focus_requested = false;
-                                                }
-                                                if resp.changed() {
-                                                    let trimmed = classic
-                                                        .search_bar
-                                                        .query_input
-                                                        .trim()
-                                                        .to_string();
-                                                    if !trimmed.is_empty() {
-                                                        if self.destination != M3eDestination::Search
-                                                            || input.playlist_page.is_some()
-                                                            || input.artist_page.is_some()
-                                                        {
-                                                            self.navigate_to(
-                                                                M3eDestination::Search,
-                                                                classic,
-                                                                input,
-                                                                out,
-                                                            );
-                                                        }
-                                                        self.global_search_debounce =
-                                                            Some((Instant::now(), trimmed));
-                                                    } else {
-                                                        self.global_search_debounce = None;
-                                                    }
-                                                }
-                                                let enter_pressed = (resp.lost_focus()
-                                                    || resp.has_focus())
-                                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                                if enter_pressed {
-                                                    let trimmed = classic
-                                                        .search_bar
-                                                        .query_input
-                                                        .trim()
-                                                        .to_string();
-                                                    if !trimmed.is_empty() {
-                                                        self.global_search_debounce = None;
-                                                        self.navigate_to(
-                                                            M3eDestination::Search,
-                                                            classic,
-                                                            input,
-                                                            out,
-                                                        );
-                                                        out.submit_search_query = Some(trimmed);
-                                                    }
-                                                }
-                                                if !classic.search_bar.query_input.is_empty() {
-                                                    let (clr_r, clr_resp) = ui.allocate_exact_size(
-                                                        vec2(16.0, 22.0),
-                                                        Sense::click(),
-                                                    );
-                                                    let clr_resp = clr_resp
-                                                        .on_hover_cursor(CursorIcon::PointingHand);
-                                                    vector::paint_icon(
-                                                        ui.painter(),
-                                                        IconKey::Close,
-                                                        clr_r.center(),
-                                                        10.0,
-                                                        palette.on_surface_variant,
-                                                    );
-                                                    if clr_resp.clicked() {
-                                                        classic.search_bar.query_input.clear();
-                                                        self.global_search_debounce = None;
-                                                    }
-                                                }
-                                            },
-                                        );
-                                    });
-                            }
-                        });
-                    self.last_search_pill_rect = search_island.response.rect;
-                },
             );
+            search_ui.set_clip_rect(ui.clip_rect().intersect(search_rect));
+            let (rect, output) = render_search_pill(
+                &mut search_ui,
+                search_rect.width(),
+                palette,
+                lang,
+                [island_fill, search_bg],
+                &mut classic.search_bar,
+                edit_id,
+            );
+            self.last_search_pill_rect = rect;
+            edit = Some(output);
         } else {
-            self.last_search_pill_rect = Rect::NOTHING;
+            if search_rect.is_positive() {
+                self.last_search_pill_rect = search_rect;
+                let button = ui
+                    .interact(search_rect, edit_id.with("compact"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(i18n::m3e_text(lang, M3eTextKey::GlobalSearchHint));
+                ui.painter().rect_filled(search_rect, pill_r, island_fill);
+                ui.painter().circle_filled(
+                    search_rect.center(),
+                    16.0,
+                    if button.hovered() {
+                        palette.surface_container_highest
+                    } else {
+                        search_bg
+                    },
+                );
+                vector::paint_icon(
+                    ui.painter(),
+                    IconKey::Search,
+                    search_rect.center(),
+                    14.0,
+                    palette.on_surface_variant,
+                );
+                if button.clicked() {
+                    classic.search_bar.focus_requested = true;
+                }
+            }
+            if classic.search_bar.focus_requested || ctx.memory(|m| m.has_focus(edit_id)) {
+                let width = 240.0_f32.min(bar_rect.width());
+                let anchor = if search_rect.is_positive() {
+                    search_rect.left()
+                } else {
+                    nav_rect.left()
+                };
+                let anchor = pos2(
+                    anchor.min(bar_rect.right() - width),
+                    bar_rect.bottom() + 4.0,
+                );
+                let bounds = Rect::from_min_size(anchor, vec2(width, 42.0));
+                let (rect, output) = M3eLayer::PopoverAndMenu
+                    .fixed_area(&ctx, bounds)
+                    .show(&ctx, |ui| {
+                        render_search_pill(
+                            ui,
+                            width,
+                            palette,
+                            lang,
+                            [island_fill, search_bg],
+                            &mut classic.search_bar,
+                            edit_id,
+                        )
+                    })
+                    .inner;
+                self.last_search_pill_rect = rect;
+                edit = Some(output);
+            }
         }
+
+        let search = &mut classic.search_bar;
+        let editor_visible = edit.is_some();
+        let mut submitted = edit.flatten();
+        if editor_visible {
+            if submitted.is_none() && search.suggestions_open && !search.suggestions.is_empty() {
+                submitted =
+                    render_search_suggestions(&ctx, palette, self.last_search_pill_rect, search);
+                if submitted.is_some() {
+                    ctx.memory_mut(|m| m.request_focus(edit_id));
+                }
+            } else if self.search_pill_had_focus_last_frame
+                && ctx.input(|i| {
+                    i.pointer.any_pressed()
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|p| !self.last_search_pill_rect.contains(p))
+                })
+            {
+                dismiss_search_suggestions(search);
+            }
+            if let Some(typed_at) = search.last_typed_at {
+                out.debounce_repaint = Some(
+                    Duration::from_millis(SEARCH_DEBOUNCE_MS).saturating_sub(typed_at.elapsed()),
+                );
+            }
+        } else if search.suggestions_open || search.last_typed_at.is_some() {
+            dismiss_search_suggestions(search);
+        }
+        if let Some(query) = submitted {
+            search.query_input.clone_from(&query);
+            dismiss_search_suggestions(search);
+            self.navigate_to(M3eDestination::Search, classic, input, out);
+            out.submit_search_query = Some(query);
+        }
+        self.search_pill_had_focus_last_frame = ctx.memory(|m| m.has_focus(edit_id));
 
         // 3) Right Action Island flush-right: `[Loader?] [Account] [Edit & Pin] [M3E Studio] | [Fullscreen] [Min] [Max] [Close]`.
         crate::ui::classic::queue::child_no_advance(
@@ -2516,9 +2455,6 @@ impl M3eShellState {
             classic.nav = nav;
             classic.pending_scroll_reset = true;
             classic.tab_changed_this_frame = true;
-            if dest == M3eDestination::Search {
-                classic.search_bar.focus_requested = true;
-            }
             out.nav_switched = Some(nav);
         } else {
             if input.playlist_page.is_some() {
@@ -3479,9 +3415,8 @@ impl M3eShellState {
         reset_scroll: bool,
         full_settings_out: &mut Option<M3eSettingsOutput>,
         open_external_url: &mut Option<String>,
-    ) -> (ViewsActions, Option<String>, bool, Option<std::time::Duration>) {
+    ) -> (ViewsActions, bool, Option<Duration>) {
         let mut actions = ViewsActions::default();
-        let mut submit_query = None;
         let mut hover_repaint = false;
         let mut coarse_repaint = None;
         let motion = classic.appearance.m3e.motion_preset;
@@ -3503,7 +3438,7 @@ impl M3eShellState {
                 &mut actions,
                 open_external_url,
             );
-            return (actions, submit_query, hover_repaint, coarse_repaint);
+            return (actions, hover_repaint, coarse_repaint);
         }
 
         if let Some(artist_page) = input.artist_page {
@@ -3522,7 +3457,7 @@ impl M3eShellState {
                 &mut actions,
                 open_external_url,
             );
-            return (actions, submit_query, hover_repaint, coarse_repaint);
+            return (actions, hover_repaint, coarse_repaint);
         }
 
         match self.destination {
@@ -3568,7 +3503,7 @@ impl M3eShellState {
                 );
             }
             M3eDestination::Search => {
-                submit_query = render_search_tab(
+                render_search_tab(
                     ui,
                     palette,
                     lang,
@@ -3641,7 +3576,7 @@ impl M3eShellState {
             }
         }
 
-        (actions, submit_query, hover_repaint, coarse_repaint)
+        (actions, hover_repaint, coarse_repaint)
     }
 
     fn render_m3e_account_popover(
@@ -5923,6 +5858,224 @@ fn render_explore_tab(
     needs_repaint
 }
 
+fn dismiss_search_suggestions(search: &mut SearchBarState) {
+    search.suggestions.clear();
+    search.suggestions_open = false;
+    search.suggestion_selected = None;
+    search.pending_suggest_query = None;
+    search.last_typed_at = None;
+    // Invalidate results already on their way back from the worker.
+    search.suggest_gen = search.suggest_gen.wrapping_add(1);
+}
+
+fn render_search_pill(
+    ui: &mut egui::Ui,
+    width: f32,
+    palette: &M3ePalette,
+    lang: AppLanguage,
+    [island_fill, search_bg]: [Color32; 2],
+    search: &mut SearchBarState,
+    edit_id: Id,
+) -> (Rect, Option<String>) {
+    const OUTER_MARGIN: i8 = 5;
+    const INNER_MARGIN: i8 = 10;
+    const EDIT_MARGIN: i8 = 2;
+    const ICON_WIDTH: f32 = 14.0;
+    const CLEAR_WIDTH: f32 = 16.0;
+    const GAP: f32 = 6.0;
+
+    let ctx = ui.ctx().clone();
+    let ime_event = ctx.input(|i| {
+        i.events
+            .iter()
+            .any(|event| matches!(event, egui::Event::Ime(_)))
+    });
+    let key = |key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+    if std::mem::take(&mut search.focus_requested) {
+        ctx.memory_mut(|m| m.request_focus(edit_id));
+    }
+    if ctx.memory(|m| m.has_focus(edit_id)) && !ime_event {
+        if key(egui::Key::Escape) {
+            dismiss_search_suggestions(search);
+            ctx.memory_mut(|m| m.surrender_focus(edit_id));
+        } else if search.suggestions_open && !search.suggestions.is_empty() {
+            let len = search.suggestions.len();
+            if key(egui::Key::ArrowDown) {
+                search.suggestion_selected =
+                    Some(search.suggestion_selected.map_or(0, |i| (i + 1) % len));
+            } else if key(egui::Key::ArrowUp) {
+                search.suggestion_selected = Some(
+                    search
+                        .suggestion_selected
+                        .map_or(len - 1, |i| (i + len - 1) % len),
+                );
+            }
+        }
+    }
+    let enter = !ime_event && ctx.memory(|m| m.has_focus(edit_id)) && key(egui::Key::Enter);
+
+    // Leave clearance for rounding at the cap and reserve the clear slot even on the first keystroke.
+    let inner_w = width.floor() - 1.0 - 2.0 * f32::from(OUTER_MARGIN + INNER_MARGIN);
+    let edit_w = inner_w - ICON_WIDTH - CLEAR_WIDTH - 2.0 * GAP - 2.0 * f32::from(EDIT_MARGIN);
+    let island = Frame::new()
+        .fill(island_fill)
+        .corner_radius(CornerRadius::same(21))
+        .inner_margin(Margin::same(OUTER_MARGIN))
+        .show(ui, |ui| {
+            Frame::new()
+                .fill(search_bg)
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::symmetric(INNER_MARGIN, 0))
+                .show(ui, |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(inner_w, 32.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = GAP;
+                            let (icon, _) =
+                                ui.allocate_exact_size(vec2(ICON_WIDTH, 22.0), Sense::hover());
+                            vector::paint_icon(
+                                ui.painter(),
+                                IconKey::Search,
+                                icon.center(),
+                                13.0,
+                                palette.on_surface_variant,
+                            );
+                            let response = ui.add(
+                                TextEdit::singleline(&mut search.query_input)
+                                    .id(edit_id)
+                                    .hint_text(i18n::m3e_text(lang, M3eTextKey::GlobalSearchHint))
+                                    .font(font_body(&ctx, 12.5))
+                                    .frame(false)
+                                    .margin(Margin::symmetric(EDIT_MARGIN, 0))
+                                    .desired_width(edit_w)
+                                    .return_key(None),
+                            );
+                            if response.has_focus() {
+                                ctx.memory_mut(|m| {
+                                    m.set_focus_lock_filter(
+                                        edit_id,
+                                        egui::EventFilter {
+                                            horizontal_arrows: true,
+                                            vertical_arrows: true,
+                                            escape: true,
+                                            ..Default::default()
+                                        },
+                                    )
+                                });
+                            }
+                            if response.changed() {
+                                dismiss_search_suggestions(search);
+                                let query = search.query_input.trim();
+                                if query.len() >= 2 && !looks_like_soundcloud_url(query) {
+                                    search.pending_suggest_query = Some(query.to_owned());
+                                    search.last_typed_at = Some(Instant::now());
+                                }
+                            }
+                            let enabled = !search.query_input.is_empty();
+                            let (clear, button) = ui.allocate_exact_size(
+                                vec2(CLEAR_WIDTH, 22.0),
+                                if enabled {
+                                    Sense::click()
+                                } else {
+                                    Sense::hover()
+                                },
+                            );
+                            if enabled {
+                                let button = button.on_hover_cursor(CursorIcon::PointingHand);
+                                vector::paint_icon(
+                                    ui.painter(),
+                                    IconKey::Close,
+                                    clear.center(),
+                                    10.0,
+                                    palette.on_surface_variant,
+                                );
+                                if button.clicked() {
+                                    search.query_input.clear();
+                                    dismiss_search_suggestions(search);
+                                    response.request_focus();
+                                }
+                            }
+                        },
+                    );
+                });
+        });
+    let query = search.query_input.trim();
+    let submitted = (enter && !query.is_empty()).then(|| {
+        search
+            .suggestion_selected
+            .filter(|_| search.suggestions_open)
+            .and_then(|i| search.suggestions.get(i).cloned())
+            .unwrap_or_else(|| query.to_owned())
+    });
+    (island.response.rect, submitted)
+}
+
+fn render_search_suggestions(
+    ctx: &egui::Context,
+    palette: &M3ePalette,
+    pill: Rect,
+    search: &mut SearchBarState,
+) -> Option<String> {
+    let width = pill.width();
+    let popup = M3eLayer::PopoverAndMenu
+        .area_with(Id::new("m3e_search_suggestions"))
+        .fixed_pos(pill.left_bottom() + vec2(0.0, 5.0))
+        .default_size(vec2(width, 0.0))
+        .movable(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(palette.surface_container_highest)
+                .corner_radius(CornerRadius::same(18))
+                .inner_margin(Margin::same(5))
+                .show(ui, |ui| {
+                    let mut chosen = None;
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (i, suggestion) in search.suggestions.iter().enumerate() {
+                        let (row, response) =
+                            ui.allocate_exact_size(vec2(width - 10.0, 32.0), Sense::click());
+                        let response = response.on_hover_cursor(CursorIcon::PointingHand);
+                        let selected = response.hovered() || search.suggestion_selected == Some(i);
+                        let mut job = egui::text::LayoutJob::simple_singleline(
+                            suggestion.clone(),
+                            font_body(ctx, 12.5),
+                            if selected {
+                                palette.on_secondary_container
+                            } else {
+                                palette.on_surface
+                            },
+                        );
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(row.width() - 20.0);
+                        let galley = ui.painter().layout_job(job);
+                        if selected {
+                            ui.painter()
+                                .rect_filled(row, 13.0, palette.secondary_container);
+                        }
+                        ui.painter().galley(
+                            pos2(row.left() + 10.0, row.center().y - galley.size().y * 0.5),
+                            galley,
+                            palette.on_surface,
+                        );
+                        if response.clicked() {
+                            chosen = Some(suggestion.clone());
+                        }
+                    }
+                    chosen
+                })
+                .inner
+        });
+    if ctx.input(|i| {
+        i.pointer.any_pressed()
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|p| !pill.contains(p) && !popup.response.rect.contains(p))
+    }) {
+        dismiss_search_suggestions(search);
+    }
+    popup.inner
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_search_tab(
     ui: &mut egui::Ui,
@@ -5937,72 +6090,13 @@ fn render_search_tab(
     input: &mut ClassicFrameInput<'_>,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
-) -> Option<String> {
-    let mut submit_query = None;
+) {
     let since = crate::ui::arrive::group(ui, "m3e_search_group");
 
     m3e_vertical_scroll(ui, "m3e_search_scroll", reset_scroll, |ui| {
         m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
-            // Stationary pill Search Bar + filter chips (never floated on sub-tab switches).
-            Frame::new()
-                .fill(palette.surface_container)
-                .corner_radius(CornerRadius::same(26))
-                .inner_margin(Margin::symmetric(18, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let (ic_r, _) =
-                            ui.allocate_exact_size(vec2(24.0, 26.0), Sense::hover());
-                        vector::paint_icon(
-                            ui.painter(),
-                            IconKey::Search,
-                            ic_r.center(),
-                            17.0,
-                            palette.on_surface_variant,
-                        );
-                        let hint = i18n::tr(
-                            lang,
-                            "Tìm bài hát, nghệ sĩ, playlist...",
-                            "Search tracks, artists, playlists...",
-                        );
-                        let resp = ui.add(
-                            TextEdit::singleline(&mut classic.search_bar.query_input)
-                                .hint_text(hint)
-                                .font(font_body(ui.ctx(), 15.0))
-                                .frame(false)
-                                .desired_width((ui.available_width() - 120.0).max(160.0)),
-                        );
-                        if classic.search_bar.focus_requested {
-                            resp.request_focus();
-                            classic.search_bar.focus_requested = false;
-                        }
-                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if m3e_pill_action_button(
-                                ui,
-                                i18n::nav_label(lang, NavDestination::Search),
-                                true,
-                                palette.primary,
-                                palette.on_primary,
-                                palette.primary,
-                                palette.on_primary,
-                                32.0,
-                            )
-                            .clicked()
-                                || ((resp.lost_focus() || resp.has_focus()) && enter)
-                            {
-                                let trimmed = classic.search_bar.query_input.trim().to_string();
-                                if !trimmed.is_empty() {
-                                    submit_query = Some(trimmed);
-                                }
-                            }
-                        });
-                    });
-                });
-
-            ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 for tab in SearchTab::ALL {
@@ -6231,8 +6325,6 @@ fn render_search_tab(
             });
         });
     });
-
-    submit_query
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9671,6 +9763,207 @@ mod tests {
             }
             assert!(found_vibe, "Vibe tab label must render inside Top Nav Pill for {lang:?}");
         }
+    }
+
+    #[test]
+    fn topbar_search_stays_on_the_current_page_until_enter_or_a_suggestion_click() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut h = TestShellHarness::new(M3eDestination::Explore);
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.classic.search_bar.focus_requested = true;
+        let _ = h.step(&ctx, screen, 0.016, Vec::new(), false);
+        let _ = h.step(
+            &ctx,
+            screen,
+            0.021,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Enabled),
+                egui::Event::Ime(egui::ImeEvent::Preedit("nhac".into())),
+            ],
+            false,
+        );
+        let (_, commit) = h.step(
+            &ctx,
+            screen,
+            0.027,
+            vec![
+                key(egui::Key::Enter),
+                egui::Event::Ime(egui::ImeEvent::Commit("nhạc".into())),
+            ],
+            false,
+        );
+        assert!(commit.submit_search_query.is_none());
+        let (_, out) = h.step(
+            &ctx,
+            screen,
+            0.032,
+            vec![
+                key(egui::Key::Space),
+                egui::Event::Text(" ".into()),
+                egui::Event::Text("đêm".into()),
+            ],
+            false,
+        );
+        assert_eq!(h.classic.search_bar.query_input, "nhạc đêm");
+        assert_eq!(
+            h.classic.search_bar.pending_suggest_query.as_deref(),
+            Some("nhạc đêm")
+        );
+        assert_eq!(h.shell.destination, M3eDestination::Explore);
+        assert!(out.nav_switched.is_none() && out.submit_search_query.is_none());
+        let (_, out) = h.step(&ctx, screen, 0.40, Vec::new(), false);
+        assert!(out.nav_switched.is_none() && out.submit_search_query.is_none());
+
+        h.classic.search_bar.suggestions = vec!["nhạc đêm jazz".into(), "nhạc đêm chill".into()];
+        h.classic.search_bar.suggestions_open = true;
+        let _ = h.step(&ctx, screen, 0.42, vec![key(egui::Key::ArrowUp)], false);
+        assert_eq!(h.classic.search_bar.suggestion_selected, Some(1));
+        let (_, out) = h.step(&ctx, screen, 0.44, vec![key(egui::Key::Enter)], false);
+        assert_eq!(out.submit_search_query.as_deref(), Some("nhạc đêm chill"));
+        assert_eq!(h.shell.destination, M3eDestination::Search);
+        assert!(h.shell.search_pill_had_focus_last_frame());
+        assert!(!h.classic.search_bar.focus_requested);
+
+        h.shell.destination = M3eDestination::Explore;
+        h.classic.search_bar.suggestions = vec!["night jazz".into()];
+        h.classic.search_bar.suggestions_open = true;
+        let _ = h.step(&ctx, screen, 0.46, Vec::new(), false);
+        let _ = h.step(&ctx, screen, 0.48, Vec::new(), false);
+        let pill = h.shell.last_search_pill_rect();
+        let suggestion = pos2(pill.center().x, pill.bottom() + 26.0);
+        for (index, pressed) in [true, false].into_iter().enumerate() {
+            let (_, out) = h.step(
+                &ctx,
+                screen,
+                0.50 + index as f64 * 0.02,
+                vec![
+                    egui::Event::PointerMoved(suggestion),
+                    egui::Event::PointerButton {
+                        pos: suggestion,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                false,
+            );
+            if !pressed {
+                assert_eq!(out.submit_search_query.as_deref(), Some("night jazz"));
+                assert_eq!(h.shell.destination, M3eDestination::Search);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_search_accepts_ctrl_k_focus_and_escape_dismisses_suggestions() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 650.0));
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        let _ = h.step(&ctx, screen, 0.016, Vec::new(), false);
+        h.classic.search_bar.focus_requested = true;
+        let _ = h.step(&ctx, screen, 0.032, Vec::new(), false);
+        let _ = h.step(
+            &ctx,
+            screen,
+            0.048,
+            vec![egui::Event::Text("lofi".into())],
+            false,
+        );
+        assert_eq!(h.classic.search_bar.query_input, "lofi");
+        assert!(h.shell.last_search_pill_rect().top() > TOP_BAR_H);
+        h.classic.search_bar.suggestions = vec!["lofi jazz".into()];
+        h.classic.search_bar.suggestions_open = true;
+        let _ = h.step(&ctx, screen, 0.064, Vec::new(), false);
+        let (_, out) = h.step(
+            &ctx,
+            screen,
+            0.080,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+        );
+        assert!(!h.classic.search_bar.suggestions_open);
+        assert!(!h.shell.search_pill_had_focus_last_frame());
+        assert_eq!(h.shell.destination, M3eDestination::Home);
+        assert!(out.submit_search_query.is_none());
+    }
+
+    #[test]
+    fn topbar_search_clear_button_fits_at_minimum_width() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let bounds = Rect::from_min_size(pos2(24.0, 16.0), vec2(SEARCH_PILL_MIN_WIDTH, 42.0));
+        let edit_id = Id::new("test_search_pill_bounds");
+        let mut search = SearchBarState {
+            query_input: "a long query to clear".into(),
+            ..Default::default()
+        };
+        let mut pill = Rect::NOTHING;
+        let mut step = |events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut ui = egui::Ui::new(
+                        ctx.clone(),
+                        Id::new("test_search_layout"),
+                        UiBuilder::new()
+                            .max_rect(bounds)
+                            .layout(Layout::top_down(Align::LEFT)),
+                    );
+                    ui.set_clip_rect(bounds);
+                    (pill, _) = render_search_pill(
+                        &mut ui,
+                        bounds.width(),
+                        &palette,
+                        AppLanguage::En,
+                        [palette.surface_container, palette.surface_container_high],
+                        &mut search,
+                        edit_id,
+                    );
+                    assert!(
+                        bounds.contains_rect(pill) && pill.right() < bounds.right(),
+                        "{pill:?}"
+                    );
+                },
+            );
+        };
+        step(Vec::new());
+        let clear = pos2(bounds.right() - 24.0, bounds.center().y);
+        for pressed in [true, false] {
+            step(vec![
+                egui::Event::PointerMoved(clear),
+                egui::Event::PointerButton {
+                    pos: clear,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        assert!(search.query_input.is_empty());
     }
 
     #[test]

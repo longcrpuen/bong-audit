@@ -9,7 +9,7 @@ use egui::{pos2, vec2, Align2, Color32, CornerRadius, Painter, Pos2, Rect, Shape
 use crate::ui::color::{mix_rgb, unorm_tint};
 use crate::ui::fonts::{
     font_display_black_round, font_display_light, font_display_round, font_display_slant_bold,
-    font_display_tall_thin, font_display_ultra_tall, font_display_wide,
+    font_display_tall_thin, font_display_wide,
 };
 
 use super::art_geometry::{
@@ -72,7 +72,6 @@ const DUAL_CHAMBER_BANNER_ASPECT: f32 = 2.2;
 pub(super) struct CardChromeInks {
     pub(super) date_fg: Color32,
     pub(super) date_pill_bg: Option<Color32>,
-    pub(super) emblem_fg: Color32,
     pub(super) greeting_fg: Color32,
     pub(super) greeting_pill_bg: Option<Color32>,
 }
@@ -391,30 +390,27 @@ pub(super) fn paint_card_surface(
         | ClockStyle::OrbitalBead => CardChromeInks {
             date_fg: palette.on_surface,
             date_pill_bg: None,
-            emblem_fg: strong_tone(palette.surface, palette.tertiary, palette.primary),
             greeting_fg: palette.on_surface,
             greeting_pill_bg: None,
         },
         ClockStyle::Pixel2x2 | ClockStyle::ChronoEq => {
-            let (fill, ink, accent) = clock_role_colors(palette, role, false);
+            let (fill, ink, _) = clock_role_colors(palette, role, false);
             painter.rect_filled(card_rect, card_r, fill);
             let pill = mix_rgb(fill, ink, 0.10);
             CardChromeInks {
                 date_fg: ink,
                 date_pill_bg: Some(pill),
-                emblem_fg: strong_tone(fill, accent, ink),
                 greeting_fg: ink,
                 greeting_pill_bg: None,
             }
         }
         ClockStyle::CondensedSplit => {
-            let (fill, ink, accent) = clock_role_colors(palette, role, true);
+            let (fill, ink, _) = clock_role_colors(palette, role, true);
             painter.rect_filled(card_rect, card_r, fill);
             let pill = mix_rgb(fill, ink, 0.10);
             CardChromeInks {
                 date_fg: ink,
                 date_pill_bg: Some(pill),
-                emblem_fg: strong_tone(fill, accent, ink),
                 greeting_fg: ink,
                 greeting_pill_bg: None,
             }
@@ -439,7 +435,6 @@ pub(super) fn paint_card_surface(
             CardChromeInks {
                 date_fg: dark,
                 date_pill_bg: Some(unorm_tint(light, 0.90)),
-                emblem_fg: light,
                 greeting_fg: light,
                 greeting_pill_bg: Some(unorm_tint(dark, 0.86)),
             }
@@ -554,13 +549,13 @@ fn condensed_split(
     let am_pm = if time.hour < 12 { "AM" } else { "PM" };
 
     let height = bounds.height();
-    let width = (bounds.width() * 0.92).min(height * 1.36);
+    let width = (bounds.width() * 0.88).min(height * 2.2);
     let hours = fit_clock_galley(
         painter,
         hours,
         ink,
-        font_display_ultra_tall,
-        vec2(width * 0.62, height * 0.81),
+        font_display_black_round,
+        vec2(width * 0.60, height * 0.84),
     );
     let hour_bounds = optical_bounds(&hours);
     let span = hour_bounds.height();
@@ -568,7 +563,7 @@ fn condensed_split(
         painter,
         minutes,
         accent,
-        font_display_tall_thin,
+        font_display_round,
         vec2(width * 0.34, span * 0.64),
     );
     let period = fit_clock_galley(
@@ -581,7 +576,7 @@ fn condensed_split(
     let minute_bounds = optical_bounds(&minutes);
     let period_bounds = optical_bounds(&period);
     let right_w = minute_bounds.width().max(period_bounds.width());
-    let gap = width * 0.04;
+    let gap = width * 0.06;
     let group_w = hour_bounds.width() + gap + right_w;
     let left = bounds.center().x - group_w * 0.5;
     let right_center = left + group_w - right_w * 0.5;
@@ -955,7 +950,7 @@ fn dual_chamber(
             box_at(30., 146., 47., 22.),
             format!(":{:02}", time.second),
             dark,
-            font_display_light,
+            font_display_tall_thin,
         );
     }
 }
@@ -1228,14 +1223,16 @@ mod tests {
                 let family = |name: &'static str| egui::FontFamily::Name(name.into());
                 if style == ClockStyle::CondensedSplit {
                     let (period_face, period) = glyphs("PM");
-                    assert_eq!(hour_face, family("m3e_display_ultra_tall"));
-                    assert_eq!(minute_face, family("m3e_display_tall_thin"));
+                    assert_eq!(hour_face, family("m3e_display_black_round"));
+                    assert_eq!(minute_face, family("m3e_display_round"));
                     assert_eq!(period_face, family("m3e_display_light"));
                     assert!(hour.right() < minute.left());
                     assert!(hour.height() > minute.height() * 1.2);
-                    if aspect >= 1.65 {
-                        assert!((0.78..=0.86).contains(&(hour.height() / bounds.height())));
-                    }
+                    let safe_bounds =
+                        bounds.shrink2(bounds.size() * vec2(0.05, 0.07));
+                    assert!([hour, minute, period]
+                        .into_iter()
+                        .all(|glyphs| safe_bounds.contains_rect(glyphs)));
                     assert!((hour.top() - minute.top()).abs() <= 1.5);
                     assert!((hour.bottom() - period.bottom()).abs() <= 1.5);
                     assert!(minute.bottom() < period.top());
