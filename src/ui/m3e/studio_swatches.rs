@@ -527,6 +527,7 @@ const PALETTE_SIZE: Vec2 = vec2(160., 76.);
 const SCHEME_SIZE: Vec2 = vec2(390., 176.);
 const PALETTE_RADIUS: f32 = 20.;
 const SCHEME_RADIUS: f32 = 22.;
+pub(super) const SCHEME_LABEL_FRACTION: f32 = 0.60;
 
 fn swatch_transform(size: Vec2, design: Vec2) -> impl Fn(Pos2) -> Pos2 {
     let scale = (size.x / design.x).min(size.y / design.y);
@@ -586,10 +587,6 @@ fn arch(center: Pos2, size: Vec2, deg: f32) -> Polygon {
     )
 }
 
-fn sector(center: Pos2, radius: f32, start: f32, sweep: f32) -> Polygon {
-    Polygon::sector(arc(center, radius, start, sweep, 48).collect(), center)
-}
-
 fn lens(x: f32, y: f32, size: f32, mirrored: bool) -> Polygon {
     let mut points: Vec<_> = arc(pos2(x, y), size, 0., FRAC_PI_2, 30).collect();
     points.extend(arc(pos2(x + size, y + size), size, PI, FRAC_PI_2, 30).skip(1));
@@ -607,110 +604,68 @@ fn disc(x: f32, y: f32, radius: f32) -> Polygon {
 }
 
 fn expressive_collage() -> Vec<(Polygon, usize)> {
-    let flower = Polygon::new(sample_path(
-        [151., 12.],
-        &[
-            C([151., -30.], [221., -30.], [221., 12.]),
-            C([263., 12.], [263., 79.], [221., 79.]),
-            C([221., 121.], [151., 121.], [151., 79.]),
-            C([109., 79.], [109., 12.], [151., 12.]),
-        ],
-    ));
     vec![
-        (panel(0., 0., 390., 176.), 1),
-        (pill(pos2(319., 125.), vec2(186., 109.), 45., -32.), 2),
-        (flower, 3),
-        (disc(186., 45., 19.), 0),
-        (pill(pos2(345., 27.), vec2(131., 64.), 32., 0.), 5),
-        (sector(pos2(293., 176.), 79., -FRAC_PI_2, FRAC_PI_2), 4),
+        (pill(pos2(376., 140.), vec2(214., 106.), 53., -28.), 1),
+        (radial_wave(pos2(300., 40.), 77., 19., 4, -18.), 5),
     ]
 }
 
 fn vibrant_collage() -> Vec<(Polygon, usize)> {
     vec![
-        (panel(0., 0., 390., 176.), 2),
-        (pill(pos2(331., 112.), vec2(242., 74.), 23., -42.), 3),
-        (soft_burst(pos2(169., 38.), 69., 30., 7, -90.), 5),
-        (rounded_poly(pos2(282., 53.), 62., 5, -90.), 4),
-        (pill(pos2(348., 138.), vec2(82., 82.), 14., 45.), 1),
-        (disc(355., 145., 19.), 0),
+        (soft_burst(pos2(371., 110.), 108., 74., 8, -90.), 4),
+        (rounded_poly(pos2(256., 21.), 70., 5, -90.), 3),
     ]
 }
 
 fn tonal_spot_collage() -> Vec<(Polygon, usize)> {
     vec![
-        (panel(0., 0., 390., 176.), 1),
-        (disc(176., 44., 63.), 3),
-        (sector(pos2(176., 44.), 63., -FRAC_PI_2, PI), 5),
-        (disc(176., 44., 25.), 0),
-        (sector(pos2(316., 44.), 83., 0., PI), 2),
-        (disc(352., 142., 63.), 4),
+        (disc(350., 56., 112.), 3),
+        (disc(350., 56., 80.), 4),
+        (disc(350., 56., 45.), 2),
     ]
 }
 
 fn fidelity_collage() -> Vec<(Polygon, usize)> {
     vec![
-        (panel(0., 0., 390., 176.), 2),
-        (pill(pos2(161., 38.), vec2(94., 94.), 14., 45.), 4),
-        (pill(pos2(161., 38.), vec2(39., 39.), 7., 45.), 0),
-        (pill(pos2(283., 63.), vec2(199., 57.), 28., -45.), 3),
-        (pill(pos2(310., 109.), vec2(88., 88.), 15., 45.), 1),
-        (pill(pos2(396., 134.), vec2(148., 55.), 15., -45.), 5),
+        (pill(pos2(371., 125.), vec2(212., 88.), 44., -31.), 3),
+        (pill(pos2(281., 30.), vec2(136., 136.), 23., 45.), 4),
     ]
 }
 
 fn content_collage() -> Vec<(Polygon, usize)> {
     vec![
-        (panel(0., 0., 390., 176.), 3),
-        (lens(112., -10., 112., true), 2),
-        (lens(220., -10., 112., false), 5),
-        (lens(225., 74., 112., true), 1),
-        (quarter(390., 78., 96., PI), 4),
-        (quarter(390., 78., 96., FRAC_PI_2), 0),
+        (lens(203., -66., 164., true), 5),
+        (lens(273., 28., 163., false), 1),
     ]
 }
 
 fn rainbow_collage() -> Vec<(Polygon, usize)> {
     vec![
-        (panel(0., 0., 390., 176.), 3),
-        (arch(pos2(205., 88.), vec2(168., 176.), 0.), 5),
-        (arch(pos2(205., 111.), vec2(110., 130.), 0.), 2),
-        (arch(pos2(205., 134.), vec2(56., 84.), 0.), 0),
-        (sector(pos2(390., 176.), 132., PI, FRAC_PI_2), 4),
-        (sector(pos2(390., 176.), 82., PI, FRAC_PI_2), 1),
+        (arch(pos2(340., 98.), vec2(199., 212.), 0.), 4),
+        (arch(pos2(340., 115.), vec2(137., 180.), 0.), 3),
+        (arch(pos2(340., 132.), vec2(76., 146.), 0.), 5),
     ]
 }
 
 fn fruit_salad_collage() -> Vec<(Polygon, usize)> {
     vec![
-        (panel(0., 0., 390., 176.), 2),
-        (sector(pos2(168., 40.), 71., -PI / 4., PI), 4),
-        (sector(pos2(168., 40.), 46., -PI / 4., PI), 1),
-        (radial_wave(pos2(318., 48.), 66., 7., 8, -90.), 5),
-        (disc(318., 48., 25.), 0),
-        (lens(253., 75., 113., true), 3),
+        (pill(pos2(373., 148.), vec2(208., 110.), 55., 21.), 3),
+        (radial_wave(pos2(300., 23.), 85., 9., 7, -90.), 4),
     ]
 }
 
 fn neutral_collage() -> Vec<(Polygon, usize)> {
     vec![
-        (panel(0., 0., 390., 176.), 2),
-        (disc(172., 35., 68.), 4),
-        (quarter(230., 69., 73., -FRAC_PI_2), 5),
-        (arch(pos2(348., 86.), vec2(136., 172.), 0.), 3),
-        (arch(pos2(348., 127.), vec2(70., 98.), 0.), 0),
-        (quarter(390., 176., 76., PI), 1),
+        (disc(255., 14., 68.), 3),
+        (arch(pos2(363., 104.), vec2(158., 210.), 18.), 4),
     ]
 }
 
 fn monochrome_collage() -> Vec<(Polygon, usize)> {
     vec![
-        (panel(0., 0., 390., 176.), 2),
-        (pill(pos2(165., 35.), vec2(102., 102.), 12., 45.), 5),
-        (pill(pos2(165., 35.), vec2(49., 49.), 6., 45.), 3),
-        (pill(pos2(305., 59.), vec2(181., 47.), 7., -45.), 4),
-        (pill(pos2(355., 134.), vec2(106., 106.), 9., 45.), 1),
-        (pill(pos2(355., 134.), vec2(53., 53.), 5., 45.), 0),
+        (pill(pos2(269., 18.), vec2(158., 76.), 38., -24.), 3),
+        (pill(pos2(369., 106.), vec2(147., 147.), 23., 45.), 4),
+        (pill(pos2(369., 106.), vec2(82., 82.), 14., 45.), 2),
     ]
 }
 
@@ -775,9 +730,15 @@ pub(super) fn palette_swatch_tones(preset: M3eColorPreset, pal: &M3ePalette) -> 
 }
 
 fn scheme_tonal_roles(scheme: M3eColorScheme, pal: &M3ePalette) -> [Color32; 6] {
+    let surface = pal.surface_container_lowest;
+    let base = if contrast_ratio(Color32::WHITE, surface) >= 4.5 {
+        surface
+    } else {
+        pal.on_surface
+    };
     match scheme {
         M3eColorScheme::Monochrome => [
-            pal.surface_container_lowest,
+            base,
             pal.surface_container_high,
             pal.surface_container_highest,
             pal.outline,
@@ -785,7 +746,7 @@ fn scheme_tonal_roles(scheme: M3eColorScheme, pal: &M3ePalette) -> [Color32; 6] 
             pal.on_surface,
         ],
         _ => [
-            pal.surface_container_lowest,
+            base,
             pal.primary_container,
             pal.secondary_container,
             pal.tertiary_container,
@@ -797,11 +758,6 @@ fn scheme_tonal_roles(scheme: M3eColorScheme, pal: &M3ePalette) -> [Color32; 6] 
 
 pub(super) fn scheme_swatch_tones(scheme: M3eColorScheme, pal: &M3ePalette) -> [Color32; 6] {
     scheme_tonal_roles(scheme, pal)
-}
-
-pub(super) fn scheme_diagonal_x(size: Vec2, y: f32) -> f32 {
-    // Use a 0.72 slope in a 3:2 design space to keep the endpoints fixed as cards resize.
-    size.x * (0.30 + (y / size.y) * 0.72 / 1.5)
 }
 
 pub(super) fn scheme_label_ink(base: Color32) -> Color32 {
@@ -816,26 +772,11 @@ pub(super) fn scheme_mesh(size: Vec2, index: usize, tones: [Color32; 6]) -> Mesh
     if size.x <= 0.0 || size.y <= 0.0 {
         return Mesh::default();
     }
-    let rect = Rect::from_min_size(Pos2::ZERO, size);
-    let corners = rounded_rect(rect, [SCHEME_RADIUS; 4]);
-    let side = |p: Pos2| p.x - scheme_diagonal_x(size, p.y);
-    let mut clip = Vec::with_capacity(corners.len() + 2);
-    for (&a, &b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
-        let (sa, sb) = (side(a), side(b));
-        if sa >= 0.0 {
-            clip.push(a);
-        }
-        if (sa < 0.0) != (sb < 0.0) {
-            clip.push(a.lerp(b, sa / (sa - sb)));
-        }
-    }
-
     // Build at double scale to halve the shared mesh feather on compact schemes.
+    let rect = Rect::from_min_size(Pos2::ZERO, size * 2.0);
+    let clip = rounded_rect(rect, [SCHEME_RADIUS * 2.0; 4]);
     let scale = size / SCHEME_SIZE * 2.0;
     let map = |p: Pos2| (p.to_vec2() * scale).to_pos2();
-    for p in &mut clip {
-        *p = (p.to_vec2() * 2.0).to_pos2();
-    }
     let mut mesh = Mesh::default();
     for (shape, tone) in &collages()[index % M3eColorScheme::ALL.len()] {
         mesh.append(shape.mesh(map, &clip, tones[*tone]));
@@ -995,7 +936,7 @@ mod tests {
                         let tones = scheme_swatch_tones(scheme, &pal);
                         assert_eq!(tones, scheme_tonal_roles(scheme, &pal));
                         assert!(tones.into_iter().all(|tone| tone.a() == 255));
-                        assert!(contrast_ratio(scheme_label_ink(tones[0]), tones[0]) >= 4.5);
+                        assert!(contrast_ratio(Color32::WHITE, tones[0]) >= 4.5);
                         tones
                     })
                 };
@@ -1013,23 +954,22 @@ mod tests {
     }
 
     #[test]
-    fn scheme_collages_keep_a_steep_diagonal_clear_of_the_label() {
+    fn scheme_collages_bleed_to_the_card_edge_and_leave_room_for_the_label() {
         for size in [vec2(112., 76.), vec2(140., 80.), vec2(156., 80.), SCHEME_SIZE] {
-            assert!((0.26..=0.34).contains(&(scheme_diagonal_x(size, 0.) / size.x)));
-            assert!((0.74..=0.82).contains(&(scheme_diagonal_x(size, size.y) / size.x)));
             for (i, &scheme) in M3eColorScheme::ALL.iter().enumerate() {
-                assert!((5..=7).contains(&collages()[i].len()));
+                assert!((2..=3).contains(&collages()[i].len()));
                 let pal = generate_palette(DEFAULT_M3E_SEED, scheme, M3eContrast::Standard, true);
                 let tones = scheme_swatch_tones(scheme, &pal);
                 let mesh = scheme_mesh(size, i, tones);
                 assert_clipped(&mesh, size, SCHEME_RADIUS);
-                assert!(mesh.vertices.iter().filter(|v| v.color.a() == 255).all(|v| {
-                    tones.contains(&v.color) && v.pos.x + 0.05 >= scheme_diagonal_x(size, v.pos.y)
-                }));
-                for y in [0.30, 0.55, 0.80].map(|fraction| size.y * fraction) {
-                    let edge = scheme_diagonal_x(size, y);
-                    assert_eq!(solid_tone_at(&mesh, pos2(edge - 2.0, y)), None, "{scheme:?}");
-                    assert!(solid_tone_at(&mesh, pos2(edge + 2.0, y)).is_some(), "{scheme:?}");
+                let opaque: Vec<_> = mesh.vertices.iter().filter(|v| v.color.a() == 255).collect();
+                assert!(opaque.iter().all(|v| tones[1..].contains(&v.color)));
+                assert!(opaque.iter().any(|v| v.pos.x >= size.x - 1.0), "{scheme:?}");
+                for y in [0.68, 0.78, 0.88].map(|fraction| size.y * fraction) {
+                    let right = (size.x * SCHEME_LABEL_FRACTION).floor() as i32;
+                    for x in 15..=right {
+                        assert_eq!(solid_tone_at(&mesh, pos2(x as f32, y)), None, "{scheme:?}");
+                    }
                 }
             }
         }
@@ -1044,16 +984,24 @@ mod tests {
             for lang in [AppLanguage::En, AppLanguage::Vi] {
                 for size in [vec2(112., 76.), vec2(148., 80.)] {
                     let rect = Rect::from_min_size(Pos2::ZERO, size);
-                    for scheme in M3eColorScheme::ALL {
+                    for (i, scheme) in M3eColorScheme::ALL.into_iter().enumerate() {
                         let name = m3e_scheme_label(lang, scheme);
                         let (pos, label) = swatch_label(&painter, rect, name, false);
                         let ink = label.mesh_bounds.translate(pos.to_vec2());
                         assert!(ink.left() >= 15. - 0.01, "{name}: {ink:?}");
                         assert!(ink.bottom() <= rect.bottom() - 12. + 0.01, "{name}: {ink:?}");
-                        assert!(
-                            ink.right() + 3. <= scheme_diagonal_x(size, ink.top()),
-                            "{name}: {ink:?}"
-                        );
+                        let tones = [24, 70, 110, 160, 200, 222].map(Color32::from_gray);
+                        let mesh = scheme_mesh(size, i, tones);
+                        let clearance = ink.expand2(vec2(3., 2.));
+                        for y in clearance.top().ceil() as i32..=clearance.bottom().floor() as i32 {
+                            for x in clearance.left().ceil() as i32..=clearance.right().floor() as i32 {
+                                assert_eq!(
+                                    solid_tone_at(&mesh, pos2(x as f32, y as f32)),
+                                    None,
+                                    "{name} covers its label at ({x}, {y})"
+                                );
+                            }
+                        }
                     }
                 }
                 for size in [vec2(112., 54.), PALETTE_SIZE] {

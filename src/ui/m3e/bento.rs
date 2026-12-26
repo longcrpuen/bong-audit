@@ -4003,16 +4003,10 @@ fn render_queue_card(
     } else {
         role
     };
-    let (card_fill, _, _) = safe_role.resolve(palette);
+    let (surface, _, _) = safe_role.resolve(palette);
+    let flash_alpha = (bento.up_next_flash.value * 0.20).clamp(0.0, 0.20);
+    let card_fill = mix_rgb(surface, palette.secondary, flash_alpha);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
-    let fade_fill = if bento.up_next_flash.value > 0.01 {
-        let flash_alpha = (bento.up_next_flash.value * 0.20).clamp(0.0, 0.20);
-        ui.painter()
-            .rect_filled(card_rect, card_r, unorm_tint(palette.secondary, flash_alpha));
-        mix_rgb(card_fill, palette.secondary, flash_alpha)
-    } else {
-        card_fill
-    };
 
     let radius = f32::from(card_r.nw);
     let pad_x = optical_safe_pad_x(radius);
@@ -4075,11 +4069,11 @@ fn render_queue_card(
                 bento.queue_tab = tab;
             }
 
-            ui.add_space(6.0);
+            ui.add_space(8.0);
 
             match bento.queue_tab {
-                QueueTab::UpNext => render_up_next_list(ui, input, card_r, fade_fill, out),
-                QueueTab::Liked => render_liked_list(ui, input, card_r, fade_fill, out),
+                QueueTab::UpNext => render_up_next_list(ui, input, card_r, card_fill, out),
+                QueueTab::Liked => render_liked_list(ui, input, card_r, card_fill, out),
             }
         },
     );
@@ -4180,9 +4174,9 @@ fn render_up_next_list(
                 ("bento_queue_txt", idx),
             );
         }
-        ui.add_space(12.0);
     });
 }
+
 fn render_liked_list(
     ui: &mut Ui,
     input: &mut BentoRenderInput<'_>,
@@ -4250,7 +4244,6 @@ fn render_liked_list(
                 ("bento_liked_txt", idx),
             );
         }
-        ui.add_space(12.0);
     });
 }
 
@@ -4260,37 +4253,44 @@ fn queue_scroll_with_edge_fades(
     card_fill: Color32,
     render_rows: impl FnOnce(&mut Ui),
 ) {
-    let mut clip_rect = Rect::NOTHING;
+    const INNER_PAD: f32 = 8.0;
+    const FADE_HEIGHT: f32 = 18.0;
+
+    // Use the viewport itself as the row clip so the gradient covers the entire cut.
+    let clip_margin = ui.visuals().clip_rect_margin;
+    ui.visuals_mut().clip_rect_margin = 0.0;
+    let mut viewport_clip = Rect::NOTHING;
     let scroll = m3e_vertical_scroll(ui, id, false, |ui| {
-        clip_rect = ui.clip_rect();
+        viewport_clip = ui.clip_rect();
+        ui.add_space(INNER_PAD);
         render_rows(ui);
+        ui.add_space(INNER_PAD);
     });
-    let inner = scroll.inner_rect;
-    let right = (inner.right() - BENTO_SCROLLBAR_GUTTER_PX).min(clip_rect.right());
-    let bounds = Rect::from_min_max(pos2(inner.left().max(clip_rect.left()), clip_rect.top()), pos2(right, clip_rect.bottom()));
+    ui.visuals_mut().clip_rect_margin = clip_margin;
+
+    let mut bounds = scroll.inner_rect;
+    bounds.max.x -= BENTO_SCROLLBAR_GUTTER_PX;
+    bounds = bounds.intersect(viewport_clip);
     if !bounds.is_positive() {
         return;
     }
+
+    let height = FADE_HEIGHT.min(bounds.height() * 0.5);
     let painter = ui.painter().with_clip_rect(bounds);
-    if scroll.state.offset.y > 1.0 {
-        let height = 18.0_f32.min(bounds.height());
-        super::focus::paint_vertical_edge_fade(
-            &painter,
-            Rect::from_min_size(bounds.left_top(), vec2(bounds.width(), height)),
-            card_fill,
-            true,
-        );
+    let offset = scroll.state.offset.y;
+    if offset > 1.0 {
+        let top = Rect::from_min_size(bounds.left_top(), vec2(bounds.width(), height));
+        super::focus::paint_vertical_edge_fade(&painter, top, card_fill, true);
     }
-    if scroll.content_size.y - (scroll.state.offset.y + clip_rect.height()) > 1.0 {
-        let height = 18.0_f32.min(bounds.height());
-        super::focus::paint_vertical_edge_fade(
-            &painter,
-            Rect::from_min_size(pos2(bounds.left(), clip_rect.bottom() - height), vec2(bounds.width(), height)),
-            card_fill,
-            false,
+    if scroll.content_size.y > offset + scroll.inner_rect.height() + 1.0 {
+        let bottom = Rect::from_min_size(
+            pos2(bounds.left(), bounds.bottom() - height),
+            vec2(bounds.width(), height),
         );
+        super::focus::paint_vertical_edge_fade(&painter, bottom, card_fill, false);
     }
 }
+
 #[allow(clippy::too_many_arguments)]
 fn paint_queue_track_row(
     ui: &mut Ui,
@@ -8438,15 +8438,12 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            for name in [
-                "m3e_display_ultra_tall",
-                "m3e_display_tall_thin",
-                "m3e_display_light",
+            for family in [
+                egui::FontFamily::Name("m3e_display_ultra_tall".into()),
+                egui::FontFamily::Name("m3e_display_tall".into()),
+                font_medium(&ctx, 16.0).family,
             ] {
-                assert!(
-                    families.contains(&egui::FontFamily::Name(name.into())),
-                    "missing {name} at {size:?}"
-                );
+                assert!(families.contains(&family), "missing {family:?} at {size:?}");
             }
             assert!(!out
                 .shapes
@@ -9035,7 +9032,8 @@ mod tests {
                     state.store(ctx, ui.make_persistent_id(egui::Id::new(id)));
                     queue_scroll_with_edge_fades(ui, id, fill, |content| {
                         clip = content.clip_rect();
-                        content.allocate_space(vec2(120.0, 500.0));
+                        let (_, rows) = content.allocate_space(vec2(120.0, 500.0));
+                        assert_eq!(rows.top() - clip.top() + 55.0, 8.0);
                     });
                 });
             });
@@ -9045,10 +9043,12 @@ mod tests {
                     if let [tl, tr, br, bl] = mesh.vertices.as_slice() {
                         if tl.color == fill && tr.color == fill && br.color == Color32::TRANSPARENT {
                             assert_eq!(tl.pos.y, clip.top());
+                            assert_eq!(br.pos.y - tl.pos.y, 18.0);
                             edges[0] = true;
                         }
                         if br.color == fill && bl.color == fill && tl.color == Color32::TRANSPARENT {
                             assert_eq!(br.pos.y, clip.bottom());
+                            assert_eq!(br.pos.y - tl.pos.y, 18.0);
                             edges[1] = true;
                         }
                     }

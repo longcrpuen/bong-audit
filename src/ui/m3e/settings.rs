@@ -1004,12 +1004,22 @@ fn inspector_group(ui: &mut Ui, palette: &M3ePalette, add_contents: impl FnOnce(
         });
 }
 
+const OPTION_LABEL_SIZE: f32 = 13.5;
+
 fn group_title(ui: &mut Ui, palette: &M3ePalette, text: &str) {
+    ui.add_space(5.0);
     ui.label(
         RichText::new(text)
-            .font(font_semibold(ui.ctx(), 13.0))
+            .font(font_semibold(ui.ctx(), 16.0))
             .color(palette.on_surface),
     );
+    ui.add_space(2.0);
+}
+
+fn option_row_label(ui: &Ui, palette: &M3ePalette, label: &str) -> RichText {
+    RichText::new(label)
+        .font(font_medium(ui.ctx(), OPTION_LABEL_SIZE))
+        .color(palette.on_surface_variant)
 }
 
 fn switch_row(
@@ -1027,14 +1037,7 @@ fn switch_row(
             vec2((ui.available_width() - 60.0).max(100.0), 32.0),
             Layout::left_to_right(Align::Center),
             |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(label)
-                            .font(font_medium(ui.ctx(), 12.5))
-                            .color(palette.on_surface),
-                    )
-                    .wrap(),
-                );
+                ui.add(egui::Label::new(option_row_label(ui, palette, label)).wrap());
             },
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1077,19 +1080,22 @@ pub(super) fn swatch_label(
             Color32::WHITE,
         )
     };
-    let label = layout(font.size);
+    let mut label = layout(font.size);
     let right = if palette_card {
         rect.width() * 0.5 - 6.0
     } else {
-        let ink_top = rect.height() - bottom - label.mesh_bounds.height();
-        studio_swatches::scheme_diagonal_x(rect.size(), ink_top) - 5.0
+        rect.width() * studio_swatches::SCHEME_LABEL_FRACTION - 3.0
     };
     let width = (right - left).max(1.0);
-    let label = if label.mesh_bounds.width() > width {
-        layout(font.size * width / label.mesh_bounds.width())
-    } else {
-        label
-    };
+    let mut size = font.size;
+    if label.mesh_bounds.width() > width {
+        size *= width / label.mesh_bounds.width();
+        label = layout(size);
+    }
+    while !palette_card && label.mesh_bounds.width() > width && size > 1.0 {
+        size = (size * (width / label.mesh_bounds.width()).min(0.95)).max(1.0);
+        label = layout(size);
+    }
     let ink = label.mesh_bounds;
     (
         pos2(rect.left() + left - ink.left(), rect.bottom() - bottom - ink.bottom()),
@@ -1233,11 +1239,7 @@ fn render_group_backdrop_composition(
             }
         }
 
-        ui.label(
-            RichText::new(m3e_text(lang, M3eTextKey::DashedStrokeMode))
-                .font(font_medium(ui.ctx(), 12.0))
-                .color(p.on_surface_variant),
-        );
+        ui.label(option_row_label(ui, p, m3e_text(lang, M3eTextKey::DashedStrokeMode)));
         let dash_opts = [
             (
                 M3eBackdropDashMode::OuterHalo,
@@ -1320,7 +1322,7 @@ fn render_group_font_pairing(
                         let (bg, fg) = if active {
                             (p.primary, p.on_primary)
                         } else {
-                            (p.surface_container_high, p.on_surface)
+                            (p.surface_container_high, p.on_surface_variant)
                         };
                         if tonal_pill_button(
                             ui,
@@ -1476,11 +1478,7 @@ fn render_group_personalization(
     inspector_group(ui, p, |ui| {
         group_title(ui, p, m3e_text(lang, M3eTextKey::Personalization));
 
-        ui.label(
-            RichText::new(m3e_text(lang, M3eTextKey::GuestDisplayName))
-                .font(font_medium(ui.ctx(), 12.0))
-                .color(p.on_surface_variant),
-        );
+        ui.label(option_row_label(ui, p, m3e_text(lang, M3eTextKey::GuestDisplayName)));
         Frame::new()
             .fill(p.surface_container_high)
             .corner_radius(group_inner_corner_radius())
@@ -1512,11 +1510,7 @@ fn render_group_personalization(
                 }
             });
 
-        ui.label(
-            RichText::new(m3e_text(lang, M3eTextKey::CustomNote))
-                .font(font_medium(ui.ctx(), 12.0))
-                .color(p.on_surface_variant),
-        );
+        ui.label(option_row_label(ui, p, m3e_text(lang, M3eTextKey::CustomNote)));
         Frame::new()
             .fill(p.surface_container_high)
             .corner_radius(group_inner_corner_radius())
@@ -1602,7 +1596,7 @@ fn render_group_seed_and_wallpaper(
                     let (bg, fg) = if active {
                         (p.primary, p.on_primary)
                     } else {
-                        (p.surface_container_high, p.on_surface)
+                        (p.surface_container_high, p.on_surface_variant)
                     };
                     if tonal_pill_button(
                         ui,
@@ -1858,11 +1852,7 @@ fn render_group_seed_and_wallpaper(
                 .wallpaper_scrim
                 .clamp(M3E_SCRIM_MIN, M3E_SCRIM_MAX);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(m3e_text(lang, M3eTextKey::BackgroundScrim))
-                        .font(font_medium(ui.ctx(), 12.0))
-                        .color(p.on_surface_variant),
-                );
+                ui.label(option_row_label(ui, p, m3e_text(lang, M3eTextKey::BackgroundScrim)));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("{:.0}%", scrim * 100.0))
@@ -1963,7 +1953,10 @@ fn render_group_clock_styles(
                     if ui.is_rect_visible(rect) {
                         let rounding = CornerRadius::same(20);
                         ui.painter().rect_filled(rect, rounding, palette.surface_container_low);
-                        let preview = Rect::from_min_max(rect.min + vec2(6.0, 6.0), rect.max - vec2(6.0, 22.0));
+                        let preview = Rect::from_min_max(
+                            rect.min + vec2(6.0, 6.0),
+                            rect.max - vec2(6.0, 25.0),
+                        );
                         clock::paint_preview(
                             ui.painter(),
                             preview,
@@ -1973,13 +1966,15 @@ fn render_group_clock_styles(
                             palette,
                             input.lang,
                         );
-                        ui.painter().text(
-                            pos2(rect.center().x, rect.bottom() - 6.0),
-                            egui::Align2::CENTER_BOTTOM,
-                            name,
-                            font_semibold(ui.ctx(), 10.5),
-                            palette.on_surface,
-                        );
+                        ui.painter()
+                            .with_clip_rect(rect.shrink2(vec2(3.0, 0.0)))
+                            .text(
+                                pos2(rect.center().x, rect.bottom() - 5.0),
+                                egui::Align2::CENTER_BOTTOM,
+                                name,
+                                font_medium(ui.ctx(), OPTION_LABEL_SIZE),
+                                palette.on_surface_variant,
+                            );
                         if selected {
                             ui.painter().rect_stroke(rect, rounding, Stroke::new(2.0_f32, palette.primary), StrokeKind::Inside);
                         }
@@ -2234,7 +2229,7 @@ fn render_group_player_and_typography(
                     let (bg, fg) = if active {
                         (p.primary, p.on_primary)
                     } else {
-                        (p.surface_container_high, p.on_surface)
+                        (p.surface_container_high, p.on_surface_variant)
                     };
                     if ui.is_rect_visible(rect) {
                         ui.painter().rect_filled(rect, pill_r, bg);
@@ -2245,7 +2240,7 @@ fn render_group_player_and_typography(
                         }
                         let mut job = egui::text::LayoutJob::simple(
                             m3e_player_bar_style_label(lang, style).to_string(),
-                            font_medium(ui.ctx(), 12.0),
+                            font_medium(ui.ctx(), OPTION_LABEL_SIZE),
                             fg,
                             (btn_w - 16.0).max(24.0),
                         );
@@ -2435,11 +2430,11 @@ fn render_audio_playback_group(
 
         let display_ms = input.crossfade_ms.min(MAX_CROSSFADE_MS);
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(tr(lang, "Thời lượng chuyển bài", "Crossfade Duration"))
-                    .font(font_medium(ui.ctx(), 12.5))
-                    .color(p.on_surface),
-            );
+            ui.label(option_row_label(
+                ui,
+                p,
+                tr(lang, "Thời lượng chuyển bài", "Crossfade Duration"),
+            ));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format_crossfade_ms(display_ms))
@@ -2464,11 +2459,7 @@ fn render_audio_playback_group(
 
         let vol_pct = (volume * 100.0).round().clamp(0.0, 100.0);
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(tr(lang, "Âm lượng tổng", "Master Volume"))
-                    .font(font_medium(ui.ctx(), 12.5))
-                    .color(p.on_surface),
-            );
+            ui.label(option_row_label(ui, p, tr(lang, "Âm lượng tổng", "Master Volume")));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("{vol_pct:.0}%"))
@@ -2517,11 +2508,11 @@ fn render_audio_playback_group(
             }
         }
 
-        ui.label(
-            RichText::new(tr(lang, "Bước âm lượng (cuộn chuột)", "Volume step (wheel)"))
-                .font(font_medium(ui.ctx(), 12.5))
-                .color(p.on_surface),
-        );
+        ui.label(option_row_label(
+            ui,
+            p,
+            tr(lang, "Bước âm lượng (cuộn chuột)", "Volume step (wheel)"),
+        ));
         let step_opts: Vec<(u32, String)> = volume_wheel::STEPS
             .iter()
             .map(|&s| (s, format!("{s}%")))
@@ -3027,11 +3018,7 @@ fn render_system_language_and_shell_group(
             }
         }
 
-        ui.label(
-            RichText::new(m3e_text(lang, M3eTextKey::UiFamily))
-                .font(font_medium(ui.ctx(), 12.5))
-                .color(p.on_surface),
-        );
+        ui.label(option_row_label(ui, p, m3e_text(lang, M3eTextKey::UiFamily)));
         let fam_opts = [
             (
                 UiFamily::Classic,
@@ -3291,11 +3278,11 @@ fn render_system_window_group(
             p,
             tr(lang, "Cửa sổ & Khay hệ thống", "Window & System Tray"),
         );
-        ui.label(
-            RichText::new(tr(lang, "Khi bấm nút đóng (×)", "When closing window (×)"))
-                .font(font_medium(ui.ctx(), 12.5))
-                .color(p.on_surface),
-        );
+        ui.label(option_row_label(
+            ui,
+            p,
+            tr(lang, "Khi bấm nút đóng (×)", "When closing window (×)"),
+        ));
         let opts: Vec<(CloseAction, &str)> = CloseAction::ALL
             .iter()
             .map(|&a| (a, close_action_label(lang, a)))
@@ -3602,7 +3589,7 @@ fn tonal_pill_button(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         label,
-        font_medium(ui.ctx(), 11.5),
+        font_medium(ui.ctx(), OPTION_LABEL_SIZE),
         text_col,
     );
     enabled && resp.clicked()
@@ -4126,7 +4113,7 @@ mod tests {
             ..Default::default()
         };
         let mut drawer_state = M3eSettingsDrawerState::default();
-        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 1400.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 1520.0));
         let mut last_shapes = Vec::new();
         for i in 0..10 {
             let frame = ctx.run(

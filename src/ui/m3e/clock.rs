@@ -9,7 +9,7 @@ use egui::{pos2, vec2, Align2, Color32, CornerRadius, Painter, Pos2, Rect, Shape
 use crate::ui::color::{mix_rgb, unorm_tint};
 use crate::ui::fonts::{
     font_display_black_round, font_display_light, font_display_round, font_display_slant_bold,
-    font_display_tall_thin, font_display_ultra_tall, font_display_wide,
+    font_display_tall, font_display_tall_thin, font_display_ultra_tall, font_display_wide,
 };
 
 use super::art_geometry::{
@@ -19,7 +19,7 @@ use super::art_geometry::{
 };
 use super::bento::BentoSurfaceRole;
 use super::color::{contrast_ratio, M3ePalette};
-use super::shell::font_semibold;
+use super::shell::{font_medium, font_semibold};
 
 pub(super) const LANDSCAPE_ASPECT_THRESHOLD: f32 = 1.35;
 
@@ -394,7 +394,12 @@ pub(super) fn paint_card_surface(
             greeting_pill_bg: None,
         },
         ClockStyle::Pixel2x2 | ClockStyle::ChronoEq => {
-            let (fill, ink, _) = clock_role_colors(palette, role, false);
+            let (fill, ink) = if style == ClockStyle::ChronoEq {
+                (palette.surface_container_high, palette.on_surface)
+            } else {
+                let (fill, ink, _) = clock_role_colors(palette, role, false);
+                (fill, ink)
+            };
             painter.rect_filled(card_rect, card_r, fill);
             let pill = mix_rgb(fill, ink, 0.10);
             CardChromeInks {
@@ -549,13 +554,13 @@ fn condensed_split(
     let am_pm = if time.hour < 12 { "AM" } else { "PM" };
 
     let height = bounds.height();
-    let width = (bounds.width() * 0.88).min(height * 1.32);
+    let width = (bounds.width() * 0.84).min(height * 1.32);
     let hours = fit_clock_galley(
         painter,
         hours,
         ink,
         font_display_ultra_tall,
-        vec2(width * 0.60, height * 0.84),
+        vec2(width * 0.58, height * 0.84),
     );
     let hour_bounds = optical_bounds(&hours);
     let span = hour_bounds.height();
@@ -563,22 +568,29 @@ fn condensed_split(
         painter,
         minutes,
         accent,
-        font_display_tall_thin,
-        vec2(width * 0.34, span * 0.64),
+        font_display_tall,
+        vec2(width * 0.35, span * 0.65),
     );
     let period = fit_clock_galley(
         painter,
         am_pm.into(),
         ink,
-        font_display_light,
-        vec2(width * 0.34, span * 0.23),
+        font_medium,
+        vec2(width * 0.35, span * 0.24),
     );
     let minute_bounds = optical_bounds(&minutes);
     let period_bounds = optical_bounds(&period);
     let right_w = minute_bounds.width().max(period_bounds.width());
-    let gap = width * 0.06;
+    let gap = width * 0.07;
     let group_w = hour_bounds.width() + gap + right_w;
-    let left = bounds.center().x - group_w * 0.5;
+    // The leading 1 reaches left with its flag while most of its ink sits by the stem.
+    let optical_shift = if hour >= 10 {
+        let available = ((bounds.width() * 0.90 - group_w) * 0.5).max(0.0);
+        (span * 0.06).clamp(4.0, 8.0).min(available)
+    } else {
+        0.0
+    };
+    let left = bounds.center().x - group_w * 0.5 + optical_shift;
     let right_center = left + group_w - right_w * 0.5;
     let top = bounds.center().y - span * 0.5;
 
@@ -761,9 +773,9 @@ fn chrono_eq(
     time: LocalDateTime,
     date: Option<String>,
     palette: &M3ePalette,
-    role: BentoSurfaceRole,
 ) {
-    let (card_bg, card_fg, _) = clock_role_colors(palette, role, false);
+    let card_bg = palette.surface_container_high;
+    let card_fg = palette.on_surface;
     let pad_x = (bounds.width() * 0.035).clamp(3.0, 10.0);
     let pad_y = (bounds.height() * 0.035).clamp(3.0, 10.0);
     let inner = bounds.shrink2(vec2(pad_x, pad_y));
@@ -814,22 +826,22 @@ fn chrono_eq(
             time.minute,
             minute / 60.0,
             "MIN",
-            palette.secondary_container,
-            palette.on_secondary_container,
+            palette.tertiary,
+            palette.on_tertiary,
         ),
         (
             time.second,
             f32::from(time.second) / 60.0,
             "SEC",
-            palette.tertiary_container,
-            palette.on_tertiary_container,
+            palette.secondary,
+            palette.on_secondary,
         ),
     ];
 
     let row_gap = (bars_rect.height() * 0.065).clamp(3.0, 12.0);
     let bar_h = (bars_rect.height() - row_gap * 2.0) / 3.0;
     let radius = bar_h.min(bars_rect.width()) * 0.5;
-    let track_bg = mix_rgb(card_bg, palette.surface_container_lowest, 0.45);
+    let (_, track_bg) = light_and_dark(palette.surface_container_lowest, palette.surface_dim);
     let right_inset = (radius * 0.45).clamp(8.0, 14.0);
     let labeled_w = bars_rect.width() - right_inset - 4.0;
     let unit_col_w = (bars_rect.width() * 0.18)
@@ -985,7 +997,7 @@ pub(super) fn paint_face(
         ClockStyle::LeafCookie12 => analog(face(200., 200.), time, date(), palette, role, true),
         ClockStyle::KineticWedge => analog(face(200., 200.), time, None, palette, role, false),
         ClockStyle::OrbitalBead => orbital(face(224., 224.), now, hh(), mm(), date(), palette),
-        ClockStyle::ChronoEq => chrono_eq(&clipped, bounds, now, date(), palette, role),
+        ClockStyle::ChronoEq => chrono_eq(&clipped, bounds, now, date(), palette),
         ClockStyle::DualChamber => {
             dual_chamber(&clipped, bounds, aspect, now, date(), palette, role)
         }
@@ -1224,8 +1236,8 @@ mod tests {
                 if style == ClockStyle::CondensedSplit {
                     let (period_face, period) = glyphs("PM");
                     assert_eq!(hour_face, family("m3e_display_ultra_tall"));
-                    assert_eq!(minute_face, family("m3e_display_tall_thin"));
-                    assert_eq!(period_face, family("m3e_display_light"));
+                    assert_eq!(minute_face, family("m3e_display_tall"));
+                    assert_eq!(period_face, font_medium(&ctx, 16.0).family);
                     assert!(hour.right() < minute.left());
                     assert!(hour.height() > minute.height() * 1.2);
                     let safe_bounds =
@@ -1308,6 +1320,13 @@ mod tests {
                 );
                 assert!(hour.right() < minute.left().min(period.left()));
                 assert!(minute.bottom() < period.top());
+                let center = hour.union(minute).union(period).center().x;
+                let shift = center - bounds.center().x;
+                if (h + 11) % 12 + 1 >= 10 {
+                    assert!((2.0..=8.01).contains(&shift), "{size:?} {h:02}:{m:02}: {shift}");
+                } else {
+                    assert!(shift.abs() < 0.01, "{size:?} {h:02}:{m:02}: {shift}");
+                }
                 assert!(
                     [hour, minute, period]
                         .into_iter()
@@ -1326,22 +1345,26 @@ mod tests {
         now.hour = 0;
         now.minute = 48;
         now.second = 0;
-        let role = BentoSurfaceRole::SecondaryContainer;
 
-        for scheme in M3eColorScheme::ALL {
+        let seeds = [
+            [110, 92, 224],
+            [128, 24, 60],
+            bong::config::M3eColorPreset::Rose.seed_rgb(),
+            bong::config::M3eColorPreset::OceanBlue.seed_rgb(),
+        ];
+        let schemes = M3eColorScheme::ALL
+            .into_iter()
+            .flat_map(|scheme| seeds.map(|seed| (scheme, seed)));
+        for (scheme, seed) in schemes {
             for dark in [false, true] {
                 for contrast in M3eContrast::ALL {
-                    let palette = super::super::color::generate_palette(
-                        [110, 92, 224],
-                        scheme,
-                        contrast,
-                        dark,
-                    );
+                    let palette =
+                        super::super::color::generate_palette(seed, scheme, contrast, dark);
                     for size in [vec2(64., 210.), vec2(150., 150.), vec2(370., 112.)] {
                         let bounds = Rect::from_min_size(pos2(10., 10.), size);
                         let out = ctx.run(egui::RawInput::default(), |ctx| {
                             let painter = ctx.layer_painter(egui::LayerId::background());
-                            chrono_eq(&painter, bounds, now, None, &palette, role);
+                            chrono_eq(&painter, bounds, now, None, &palette);
                         });
                         let rects: Vec<_> = out
                             .shapes
@@ -1374,6 +1397,10 @@ mod tests {
                             let glyph_bounds = |text: &egui::epaint::TextShape| {
                                 text.galley.mesh_bounds.translate(text.pos.to_vec2())
                             };
+                            assert!(
+                                contrast_ratio(track.fill, palette.surface_container_high) >= 1.10,
+                                "{scheme:?} {seed:?} {unit} track vs. card"
+                            );
                             let value_bounds = glyph_bounds(value);
                             let unit_bounds = glyph_bounds(unit_text);
                             assert_eq!(unit_text.galley.job.text, unit);
@@ -1394,7 +1421,7 @@ mod tests {
                                 "{scheme:?} {unit} track"
                             );
                             assert!(
-                                contrast_ratio(fill.fill, role.resolve(&palette).0) >= 3.0,
+                                contrast_ratio(fill.fill, palette.surface_container_high) >= 3.0,
                                 "{scheme:?} {unit} card"
                             );
                             assert!(
