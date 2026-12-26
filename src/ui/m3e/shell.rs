@@ -2627,6 +2627,7 @@ impl M3eShellState {
             }
         };
 
+        let pad_x = pad_x.max(controls::optical_safe_pad_x(f32::from(bar_corner_r.nw)));
         if classic.appearance.m3e.playbar_decor_shapes
             && bar_style != M3ePlayerBarStyle::SculptedWave
         {
@@ -2760,10 +2761,10 @@ impl M3eShellState {
                 {
                     let left_r = Rect::from_min_max(
                         pos2(ti.left() + pad_x, ti.top()),
-                        pos2((ti.right() - 14.0).max(ti.left() + 120.0), ti.bottom()),
+                        pos2((ti.right() - pad_x).max(ti.left() + 120.0), ti.bottom()),
                     );
                     let trans_inner = Rect::from_min_max(
-                        pos2(tr.left() + 18.0, tr.top()),
+                        pos2(tr.left() + pad_x, tr.top()),
                         pos2((tr.right() - pad_x).max(tr.left() + 200.0), tr.bottom()),
                     );
                     let rw = if show_vol {
@@ -5878,7 +5879,7 @@ fn render_search_pill(
     edit_id: Id,
 ) -> (Rect, Option<String>) {
     const OUTER_MARGIN: i8 = 5;
-    const INNER_MARGIN: i8 = 10;
+    const INNER_MARGIN: i8 = 14;
     const EDIT_MARGIN: i8 = 2;
     const ICON_WIDTH: f32 = 14.0;
     const CLEAR_WIDTH: f32 = 16.0;

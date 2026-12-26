@@ -9,7 +9,7 @@ use egui::{pos2, vec2, Align2, Color32, CornerRadius, Painter, Pos2, Rect, Shape
 use crate::ui::color::{mix_rgb, unorm_tint};
 use crate::ui::fonts::{
     font_display_black_round, font_display_light, font_display_round, font_display_slant_bold,
-    font_display_tall_thin, font_display_wide,
+    font_display_tall_thin, font_display_ultra_tall, font_display_wide,
 };
 
 use super::art_geometry::{
@@ -549,12 +549,12 @@ fn condensed_split(
     let am_pm = if time.hour < 12 { "AM" } else { "PM" };
 
     let height = bounds.height();
-    let width = (bounds.width() * 0.88).min(height * 2.2);
+    let width = (bounds.width() * 0.88).min(height * 1.32);
     let hours = fit_clock_galley(
         painter,
         hours,
         ink,
-        font_display_black_round,
+        font_display_ultra_tall,
         vec2(width * 0.60, height * 0.84),
     );
     let hour_bounds = optical_bounds(&hours);
@@ -563,7 +563,7 @@ fn condensed_split(
         painter,
         minutes,
         accent,
-        font_display_round,
+        font_display_tall_thin,
         vec2(width * 0.34, span * 0.64),
     );
     let period = fit_clock_galley(
@@ -1223,8 +1223,8 @@ mod tests {
                 let family = |name: &'static str| egui::FontFamily::Name(name.into());
                 if style == ClockStyle::CondensedSplit {
                     let (period_face, period) = glyphs("PM");
-                    assert_eq!(hour_face, family("m3e_display_black_round"));
-                    assert_eq!(minute_face, family("m3e_display_round"));
+                    assert_eq!(hour_face, family("m3e_display_ultra_tall"));
+                    assert_eq!(minute_face, family("m3e_display_tall_thin"));
                     assert_eq!(period_face, family("m3e_display_light"));
                     assert!(hour.right() < minute.left());
                     assert!(hour.height() > minute.height() * 1.2);
@@ -1233,8 +1233,8 @@ mod tests {
                     assert!([hour, minute, period]
                         .into_iter()
                         .all(|glyphs| safe_bounds.contains_rect(glyphs)));
-                    assert!((hour.top() - minute.top()).abs() <= 1.5);
-                    assert!((hour.bottom() - period.bottom()).abs() <= 1.5);
+                    assert!((hour.top() - minute.top()).abs() < 0.01);
+                    assert!((hour.bottom() - period.bottom()).abs() < 0.01);
                     assert!(minute.bottom() < period.top());
                     assert!((minute.center().x - period.center().x).abs() < 1.0);
                     assert!(out
@@ -1299,11 +1299,11 @@ mod tests {
                 };
                 let [hour, minute, period] = [0, 1, 2].map(glyph_bounds);
                 assert!(
-                    (hour.top() - minute.top()).abs() <= 1.5,
+                    (hour.top() - minute.top()).abs() < 0.01,
                     "{size:?} {h:02}:{m:02}"
                 );
                 assert!(
-                    (hour.bottom() - period.bottom()).abs() <= 1.5,
+                    (hour.bottom() - period.bottom()).abs() < 0.01,
                     "{size:?} {h:02}:{m:02}"
                 );
                 assert!(hour.right() < minute.left().min(period.left()));

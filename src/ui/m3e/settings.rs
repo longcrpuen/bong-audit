@@ -83,7 +83,7 @@ pub enum M3eSettingsTab {
 pub struct M3eSettingsDrawerState {
     pub active_tab: M3eSettingsTab,
     open_spring: Spring1D,
-    swatch_cache_key: Option<([u8; 3], M3eContrast)>,
+    swatch_cache_key: Option<([u8; 3], M3eContrast, bool)>,
     scheme_swatches: [[Color32; 6]; 9],
     preset_swatch_cache_key: Option<M3eContrast>,
     preset_swatches: [[Color32; 5]; 11],
@@ -183,11 +183,12 @@ impl M3eSettingsDrawerState {
         &mut self,
         seed: [u8; 3],
         contrast: M3eContrast,
+        is_dark: bool,
     ) -> &[[Color32; 6]; 9] {
-        let key = (seed, contrast);
+        let key = (seed, contrast, is_dark);
         if self.swatch_cache_key != Some(key) {
             for (idx, &scheme) in M3eColorScheme::ALL.iter().enumerate() {
-                let pal = generate_palette(seed, scheme, contrast, true);
+                let pal = generate_palette(seed, scheme, contrast, is_dark);
                 self.scheme_swatches[idx] = studio_swatches::scheme_swatch_tones(scheme, &pal);
             }
             self.swatch_cache_key = Some(key);
@@ -650,7 +651,8 @@ pub fn render_m3e_full_settings_view(
         .m3e
         .card_radius_px
         .clamp(M3E_CARD_RADIUS_MIN, M3E_CARD_RADIUS_MAX);
-    let safe_pad_x = controls::optical_safe_pad_x(card_r_px).round() as i8;
+    let safe_pad_x = controls::optical_safe_pad_x(card_r_px).ceil() as i8;
+    let safe_pad_y = controls::optical_safe_pad_y(card_r_px).ceil().max(16.0) as i8;
     let hdr_card_r = controls::corner_u8(card_r_px);
     m3e_vertical_scroll(ui, "bong_m3e_full_settings_scroll", false, |ui| {
         Frame::new()
@@ -669,7 +671,7 @@ pub fn render_m3e_full_settings_view(
                 Frame::new()
                     .fill(unorm_tint(p.surface_container_low, 0.90))
                     .corner_radius(hdr_card_r)
-                    .inner_margin(Margin::symmetric(safe_pad_x, 16))
+                    .inner_margin(Margin::symmetric(safe_pad_x, safe_pad_y))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
@@ -991,7 +993,10 @@ fn inspector_group(ui: &mut Ui, palette: &M3ePalette, add_contents: impl FnOnce(
             DRAWER_SCROLL_SIDE_PAD_PX,
         ))
         .stroke(Stroke::NONE)
-        .inner_margin(Margin::same(GROUP_PAD_PX.round() as i8))
+        .inner_margin(Margin::symmetric(
+            (group_outer_radius_px() * 0.68).ceil().max(14.0) as i8,
+            GROUP_PAD_PX as i8,
+        ))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 10.0;
@@ -1063,13 +1068,8 @@ pub(super) fn swatch_label(
     text: &str,
     palette_card: bool,
 ) -> (Pos2, std::sync::Arc<egui::Galley>) {
-    let (left, bottom, width) = if palette_card {
-        (11., 8., rect.width() * 0.5 - 17.)
-    } else {
-        (14., 12., rect.width() - 28.)
-    };
+    let (left, bottom) = if palette_card { (14., 10.) } else { (15., 12.) };
     let font = font_medium(painter.ctx(), 12.5);
-    let row_height = painter.ctx().fonts(|fonts| fonts.row_height(&font));
     let layout = |size| {
         painter.layout_no_wrap(
             text.to_owned(),
@@ -1078,14 +1078,25 @@ pub(super) fn swatch_label(
         )
     };
     let label = layout(font.size);
-    let width = width.max(1.0);
-    let label = if label.size().x > width {
-        layout(font.size * width / label.size().x)
+    let right = if palette_card {
+        rect.width() * 0.5 - 6.0
+    } else {
+        let ink_top = rect.height() - bottom - label.mesh_bounds.height();
+        studio_swatches::scheme_diagonal_x(rect.size(), ink_top) - 5.0
+    };
+    let width = (right - left).max(1.0);
+    let label = if label.mesh_bounds.width() > width {
+        layout(font.size * width / label.mesh_bounds.width())
     } else {
         label
     };
-    (pos2(rect.left() + left, rect.bottom() - bottom - row_height), label)
+    let ink = label.mesh_bounds;
+    (
+        pos2(rect.left() + left - ink.left(), rect.bottom() - bottom - ink.bottom()),
+        label,
+    )
 }
+
 fn render_group_expressive_palette(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
@@ -1877,7 +1888,7 @@ fn render_group_color_scheme(
     input: &M3eSettingsInput<'_>,
     out: &mut M3eSettingsOutput,
 ) {
-    let swatches = *drawer_state.swatches_for(input.seed, appearance.m3e.contrast);
+    let swatches = *drawer_state.swatches_for(input.seed, appearance.m3e.contrast, input.is_dark);
     inspector_group(ui, input.palette, |ui| {
         group_title(ui, input.palette, m3e_text(input.lang, M3eTextKey::ColorScheme));
         let gap = 6.0;
@@ -1911,14 +1922,10 @@ fn render_group_color_scheme(
                         if state_alpha > 0.0 {
                             ui.painter().rect_filled(rect, rounding, unorm_tint(Color32::WHITE, state_alpha));
                         }
-                        ui.painter().galley_with_override_text_color(
-                            label_pos + vec2(0.0, 1.0),
-                            galley.clone(),
-                            unorm_black(0.50),
-                        );
-                        ui.painter().galley(label_pos, galley, Color32::WHITE);
+                        let ink = studio_swatches::scheme_label_ink(tones[0]);
+                        ui.painter().galley_with_override_text_color(label_pos, galley, ink);
                         if active {
-                            ui.painter().rect_stroke(rect, rounding, Stroke::new(2.5_f32, Color32::WHITE), StrokeKind::Inside);
+                            ui.painter().rect_stroke(rect, rounding, Stroke::new(2.5_f32, ink), StrokeKind::Inside);
                         }
                     }
                     if response.clicked() && !active {
@@ -4279,7 +4286,7 @@ mod tests {
                             Shape::Text(text) if text.galley.job.text == label => {
                                 assert_eq!(text.galley.rows.len(), 1, "{label}");
                                 assert!(!text.galley.elided, "{label}");
-                                Some(Rect::from_min_size(text.pos, text.galley.size()))
+                                Some(text.galley.mesh_bounds.translate(text.pos.to_vec2()))
                             }
                             _ => None,
                         })
@@ -4288,7 +4295,7 @@ mod tests {
                 .collect();
             for (i, rect) in rects.iter().enumerate() {
                 assert!(screen.contains_rect(*rect));
-                assert!((rect.top() - rects[i / cols * cols].top()).abs() < 0.5);
+                assert!((rect.bottom() - rects[i / cols * cols].bottom()).abs() < 0.5);
                 assert!(rects[..i].iter().all(|prior| !rect.intersects(*prior)));
                 if i >= cols {
                     assert!(rect.top() > rects[i - cols].bottom());
@@ -4476,6 +4483,29 @@ mod tests {
         }
         assert!(hue_changed, "clicking Hue bar must emit config_changed == true");
         assert_ne!(appearance.m3e.custom_seed_hex, after_sv_hex);
+    }
+
+    #[test]
+    fn scheme_swatches_refresh_with_seed_contrast_and_appearance() {
+        let mut state = M3eSettingsDrawerState::default();
+        let ocean = M3eColorPreset::OceanBlue.seed_rgb();
+        let coral = M3eColorPreset::Coral.seed_rgb();
+        let mut previous = None;
+        for (seed, contrast, is_dark) in [
+            (ocean, M3eContrast::Standard, true),
+            (coral, M3eContrast::Standard, true),
+            (coral, M3eContrast::High, true),
+            (coral, M3eContrast::High, false),
+        ] {
+            let current = *state.swatches_for(seed, contrast, is_dark);
+            let expected = M3eColorScheme::ALL.map(|scheme| {
+                let pal = generate_palette(seed, scheme, contrast, is_dark);
+                studio_swatches::scheme_swatch_tones(scheme, &pal)
+            });
+            assert_eq!(current, expected);
+            assert_ne!(Some(current), previous);
+            previous = Some(current);
+        }
     }
 
     #[test]

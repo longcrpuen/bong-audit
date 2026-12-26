@@ -83,18 +83,21 @@ pub fn concentric_corner_radius(outer: f32, padding: f32) -> CornerRadius {
     corner_u8(concentric_radius(outer, padding))
 }
 
-/// Official M3E optical safe horizontal padding for rounded Bento/Settings cards (`20/28/32px` -> `18..20.8px`).
+/// Optical horizontal clearance for text inset from a rounded card edge.
 #[inline]
 pub fn optical_safe_pad_x(card_radius_px: f32) -> f32 {
-    let clamped = if card_radius_px.is_finite() {
-        card_radius_px.clamp(
-            bong::config::M3E_CARD_RADIUS_MIN,
-            bong::config::M3E_CARD_RADIUS_MAX,
-        )
+    let radius = if card_radius_px.is_finite() {
+        card_radius_px
     } else {
         bong::config::M3E_CARD_RADIUS_DEFAULT
     };
-    (clamped * 0.65).max(18.0)
+    (radius * 0.68).max(18.0)
+}
+
+/// Optical vertical clearance for text inset from a rounded card edge.
+#[inline]
+pub fn optical_safe_pad_y(card_radius_px: f32) -> f32 {
+    (card_radius_px * 0.45).max(10.0)
 }
 
 /// Concentric tile corner radius (`(outer_r - pad).max(8.0)`) for nested M3E sub-tiles.
@@ -3578,11 +3581,12 @@ mod tests {
     #[test]
     fn optical_safe_pad_x_and_corner_radius_tokens_match_m3e_spec() {
         assert!((optical_safe_pad_x(20.0) - 18.0).abs() < 0.01);
-        assert!((optical_safe_pad_x(28.0) - 18.2).abs() < 0.01);
-        assert!((optical_safe_pad_x(32.0) - 20.8).abs() < 0.01);
-        // Legacy 36.0 / 18.0 clamp cleanly to [20, 32].
-        assert!((optical_safe_pad_x(36.0) - 20.8).abs() < 0.01);
+        assert!((optical_safe_pad_x(28.0) - 19.04).abs() < 0.01);
+        assert!((optical_safe_pad_x(32.0) - 21.76).abs() < 0.01);
+        assert!((optical_safe_pad_x(36.0) - 24.48).abs() < 0.01);
         assert!((optical_safe_pad_x(18.0) - 18.0).abs() < 0.01);
+        assert_eq!(optical_safe_pad_y(20.0), 10.0);
+        assert!((optical_safe_pad_y(32.0) - 14.4).abs() < 0.01);
 
         assert_eq!(concentric_tile_corner_radius(28.0, 18.0), CornerRadius::same(10));
         assert_eq!(concentric_tile_corner_radius(20.0, 18.0), CornerRadius::same(8));

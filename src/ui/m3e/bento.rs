@@ -37,7 +37,7 @@ use crate::ui::m3e::controls::{
     concentric_corner_radius, concentric_radius, font_mono_bold, m3e_buffer_loader,
     m3e_codec_chip, m3e_connected_button_group, m3e_expressive_seekbar, m3e_pill_action_button,
     m3e_pill_volume_slider, m3e_squircle_icon_button, m3e_transport_button_group,
-    m3e_vertical_scroll,
+    m3e_vertical_scroll, optical_safe_pad_x, optical_safe_pad_y,
 };
 use crate::ui::m3e::motion::{FAST_EFFECTS, FAST_SPATIAL, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes::{
@@ -2017,7 +2017,6 @@ pub fn render_bento_canvas(
                                 WIDGET_QUICK_PICKS => render_recent_recommended_card(
                                     ui,
                                     cell_rect,
-                                    placement.h,
                                     config,
                                     bento,
                                     &mut input,
@@ -2706,13 +2705,15 @@ fn render_player_card(
     let compact = is_compact_player(row_span, card_rect.height());
     let narrow_pad = card_rect.width() < 360.0 || card_rect.height() < 175.0;
     let roomy = !compact && card_rect.width() >= 600.0 && card_rect.height() >= 270.0;
-    let safe_pad_x = super::controls::optical_safe_pad_x(f32::from(card_r.nw));
+    let radius = f32::from(card_r.nw);
+    let pad_x = optical_safe_pad_x(radius);
+    let pad_y = optical_safe_pad_y(radius);
     let inner = card_rect.shrink2(if narrow_pad {
-        vec2(safe_pad_x.min(18.0), 10.0)
+        vec2(pad_x, pad_y)
     } else if roomy {
-        vec2(safe_pad_x.max(22.0), 16.0)
+        vec2(pad_x.max(22.0), pad_y.max(16.0))
     } else {
-        vec2(safe_pad_x, 14.0)
+        vec2(pad_x, pad_y.max(14.0))
     });
     let mode = compute_player_card_mode(inner.width(), inner.height());
 
@@ -3593,20 +3594,32 @@ fn collect_recent_and_recommended(
     out
 }
 
-pub fn compute_recent_carousel_layout(
+fn compute_recent_carousel_layout(
     avail_w: f32,
     avail_h: f32,
-    base_gap: f32,
+    item_count: usize,
     caption_h: f32,
-) -> (f32, f32) {
-    let min_tile = 48.0_f32;
-    let max_tile = 156.0_f32;
-    let gap = base_gap.clamp(14.0, 18.0);
-    // Size tiles proportionally to card height & width so 3 complete cards + a 4th peek fit cleanly.
-    let w_cap = ((avail_w - gap * 2.0) / 3.35).clamp(min_tile, max_tile);
-    let h_cap = (avail_h - caption_h).clamp(min_tile, max_tile);
-    let tile_dim = h_cap.min(w_cap).clamp(min_tile, max_tile);
-    (tile_dim, gap)
+) -> (usize, f32, f32) {
+    let gap = if avail_w >= 520.0 { 18.0 } else { 15.0 };
+    let preferred_tile = ((avail_w - gap * 2.0) / 3.35).clamp(92.0, 186.0);
+    let max_tile = (preferred_tile * 1.45).min(224.0).min(avail_w);
+    let min_row_tile = (preferred_tile * 0.68).clamp(72.0, 104.0).min(avail_w);
+    let artwork_height = |rows: usize| {
+        (avail_h - (rows - 1) as f32 * RECENT_ROW_GAP) / rows as f32
+            - caption_h
+            - RECENT_MORPH_PAD
+    };
+
+    // Add rows until the artwork can fill the height. Keep a larger tile when
+    // splitting into another row would make the captions too narrow.
+    let mut rows = 1;
+    while rows < item_count.min(3)
+        && artwork_height(rows) > max_tile
+        && artwork_height(rows + 1) >= min_row_tile
+    {
+        rows += 1;
+    }
+    (rows, artwork_height(rows).min(max_tile), gap)
 }
 
 fn recent_row_height(tile_dim: f32, caption_h: f32) -> f32 {
@@ -3654,7 +3667,6 @@ impl BentoState {
 fn render_recent_recommended_card(
     ui: &mut Ui,
     card_rect: Rect,
-    placement_h: u8,
     config: &M3eConfig,
     bento: &mut BentoState,
     input: &mut BentoRenderInput<'_>,
@@ -3682,8 +3694,11 @@ fn render_recent_recommended_card(
         0.065,
     );
 
-    let safe_pad_x = super::controls::optical_safe_pad_x(f32::from(card_r.nw));
-    let inner = card_rect.shrink2(vec2(safe_pad_x + 2.0, 16.0));
+    let radius = f32::from(card_r.nw);
+    let inner = card_rect.shrink2(vec2(
+        optical_safe_pad_x(radius) + 2.0,
+        optical_safe_pad_y(radius).max(16.0),
+    ));
     let picks = collect_recent_and_recommended(input.history, input.home_feed, input.liked_tracks);
     let dt = ui.input(|i| i.stable_dt);
     let edit_inset = if bento.edit_mode { 26.0 } else { 0.0 };
@@ -3748,9 +3763,8 @@ fn render_recent_recommended_card(
                 }
             }
 
-            ui.add_space(if inner.width() >= 520.0 { 15.0 } else { 12.0 });
-
             if picks.is_empty() {
+                ui.add_space(12.0);
                 bento.recent_scroll_target = None;
                 bento.recent_scroll_offset = 0.0;
                 bento.recent_scroll_vel = 0.0;
@@ -3764,48 +3778,24 @@ fn render_recent_recommended_card(
                 return;
             }
 
-            let base_gap = if inner.width() >= 520.0 { 18.0 } else { 15.0 };
-            let avail_rect = ui.available_rect_before_wrap();
-            let avail_w = avail_rect.width().max(64.0);
+            let carousel_top = hdr_rect.bottom() + 12.0 - RECENT_MORPH_PAD;
+            let avail_w = inner.width();
+            let avail_h = inner.bottom() - carousel_top;
             let caption_h = 40.0;
-            let avail_h = avail_rect.height();
             let shown_count = picks.len().min(QUICK_PICKS_LIMIT);
-            let two_rows = (inner.height() >= 285.0 || placement_h >= 4)
-                && avail_h >= 200.0
-                && shown_count >= 2;
-            let per_row_avail_h = if two_rows {
-                (avail_h - RECENT_ROW_GAP) * 0.5
-            } else {
-                avail_h
-            };
-            let tile_budget_h = per_row_avail_h - RECENT_MORPH_PAD;
-            let (tile_dim, tile_gap) =
-                compute_recent_carousel_layout(avail_w, tile_budget_h, base_gap, caption_h);
-            let tile_dim = tile_dim.min(tile_budget_h - caption_h);
+            let (rows, tile_dim, tile_gap) =
+                compute_recent_carousel_layout(avail_w, avail_h, shown_count, caption_h);
             if tile_dim <= 1.0 {
                 return;
             }
             let stride = tile_dim + tile_gap;
-            let num_cols = if two_rows {
-                shown_count.div_ceil(2)
-            } else {
-                shown_count
-            };
-            let content_w = if num_cols == 0 {
-                0.0
-            } else {
-                num_cols as f32 * tile_dim + num_cols.saturating_sub(1) as f32 * tile_gap
-            };
+            let num_cols = shown_count.div_ceil(rows);
+            let content_w = num_cols as f32 * tile_dim + (num_cols - 1) as f32 * tile_gap;
             let max_scroll = (content_w - avail_w).max(0.0);
             let single_row_h = recent_row_height(tile_dim, caption_h);
-            let total_rows_h = if two_rows {
-                single_row_h * 2.0 + RECENT_ROW_GAP
-            } else {
-                single_row_h
-            };
-            let top_pad = ((avail_h - total_rows_h) * 0.5).max(0.0);
+            let total_rows_h = single_row_h * rows as f32 + (rows - 1) as f32 * RECENT_ROW_GAP;
             let carousel_rect = Rect::from_min_size(
-                pos2(avail_rect.left(), avail_rect.top() + top_pad),
+                pos2(inner.left(), carousel_top),
                 vec2(avail_w, total_rows_h),
             );
             let _ = ui.allocate_rect(carousel_rect, Sense::hover());
@@ -3889,7 +3879,7 @@ fn render_recent_recommended_card(
                 |ui| {
                     ui.set_clip_rect(row_clip);
                     for (i, track) in picks.iter().take(shown_count).enumerate() {
-                        let (col_idx, row_idx) = if two_rows { (i / 2, i % 2) } else { (i, 0) };
+                        let (col_idx, row_idx) = (i / rows, i % rows);
                         let tile_x = carousel_rect.left() - offset_x + (col_idx as f32) * stride;
                         let tile_y = recent_tile_top(carousel_rect, row_idx, single_row_h);
                         let col_rect = Rect::from_min_size(
@@ -4024,14 +4014,12 @@ fn render_queue_card(
         card_fill
     };
 
-    let safe_pad_x = super::controls::optical_safe_pad_x(f32::from(card_r.nw));
-    let bottom_pad = f32::from(card_r.sw).max(14.0);
+    let radius = f32::from(card_r.nw);
+    let pad_x = optical_safe_pad_x(radius);
+    let pad_y = optical_safe_pad_y(radius);
     let inner = Rect::from_min_max(
-        pos2(card_rect.left() + safe_pad_x, card_rect.top() + 14.0),
-        pos2(
-            (card_rect.right() - safe_pad_x).max(card_rect.left() + 60.0),
-            (card_rect.bottom() - bottom_pad).max(card_rect.top() + 80.0),
-        ),
+        pos2(card_rect.left() + pad_x, card_rect.top() + pad_y.max(14.0)),
+        pos2(card_rect.right() - pad_x, card_rect.bottom() - radius.max(14.0)),
     );
     ui.scope_builder(
         UiBuilder::new().id_salt("m3e_v8_queue_inner").max_rect(inner),
@@ -4609,10 +4597,8 @@ fn render_heatmap_widget(
             unorm_tint(card_fg, alpha * 0.80),
         );
     }
-    let safe_pad_x = super::controls::optical_safe_pad_x(f32::from(card_r.nw))
-        .min((card_rect.width() * 0.10).max(8.0));
-    let pad_y = if card_rect.height() < 110.0 { 6.0 } else { 12.0 };
-    let inner = card_rect.shrink2(vec2(safe_pad_x, pad_y));
+    let radius = f32::from(card_r.nw);
+    let inner = card_rect.shrink2(vec2(optical_safe_pad_x(radius), optical_safe_pad_y(radius)));
     let edit_inset = if edit_mode { 26.0 } else { 0.0 };
 
     ui.scope_builder(
@@ -4913,9 +4899,9 @@ fn render_stats_widget(
     };
     let (card_fill, card_fg, _) = safe_role.resolve(palette);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
-    let safe_pad_x = super::controls::optical_safe_pad_x(f32::from(card_r.nw));
-    let inner = card_rect.shrink2(vec2(safe_pad_x, 12.0));
-    let tile_r = super::controls::concentric_tile_corner_radius(f32::from(card_r.nw), 10.0);
+    let radius = f32::from(card_r.nw);
+    let inner = card_rect.shrink2(vec2(optical_safe_pad_x(radius), optical_safe_pad_y(radius)));
+    let tile_r = super::controls::concentric_tile_corner_radius(radius, optical_safe_pad_y(radius));
     let edit_inset = if edit_mode { 26.0 } else { 0.0 };
     let tones = stats_tile_tones(palette, input.is_dark);
 
@@ -4976,10 +4962,14 @@ fn render_stats_widget(
             let gap = 8.0_f32;
             let tile_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
             let tile_h = (avail_h - gap * (rows as f32 - 1.0)) / rows as f32;
-            let pad_x = (tile_w * 0.11).clamp(4.0, 12.0);
-            let pad_y = (tile_h * 0.11).clamp(4.0, 10.0);
+            let tile_radius = f32::from(tile_r.nw);
+            let pad_x = (tile_radius * 0.68).max(14.0);
+            let pad_y = optical_safe_pad_y(tile_radius);
             let text_budget_h = tile_h - pad_y * 2.0;
             let text_w = tile_w - pad_x * 2.0;
+            if text_w <= 0.0 || text_budget_h <= 0.0 {
+                return;
+            }
             let label_w = text_w;
             let labels = stats_tile_labels(input.lang, label_w);
             let label_size = (text_budget_h * 0.24).clamp(8.5, 12.5);
@@ -5005,10 +4995,9 @@ fn render_stats_widget(
                             continue;
                         }
                         ui.painter().rect_filled(tile_rect, tile_r, tile_bg);
-                        let clipped =
-                            ui.painter().with_clip_rect(tile_rect.intersect(ui.clip_rect()));
-                        let tile_muted = unorm_tint(tile_fg, 0.78);
                         let text_rect = tile_rect.shrink2(vec2(pad_x, pad_y));
+                        let clipped = ui.painter().with_clip_rect(text_rect.intersect(ui.clip_rect()));
+                        let tile_muted = unorm_tint(tile_fg, 0.78);
                         let lbl_g = clipped.layout_job(single_line_job(
                             labels[idx],
                             font_medium(ui.ctx(), label_size),
@@ -5054,7 +5043,7 @@ fn render_stats_widget(
                         }
                         if config.block_decor_level != M3eBlockDecorLevel::Off {
                             paint_stats_tile_organic_decor(
-                                &clipped,
+                                ui.painter(),
                                 tile_rect,
                                 tile_r,
                                 *shape,
@@ -5144,6 +5133,51 @@ fn paint_dashed_guide_rect(painter: &egui::Painter, rect: Rect, color: Color32) 
     }
 }
 
+fn paint_clock_emblem(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    time: TimeOfDay,
+    ink: Color32,
+) {
+    use super::art_geometry::{PathSegment::Cubic, Polygon, arc, radial_wave, sample_path};
+    use std::f32::consts::PI;
+    use std::sync::OnceLock;
+
+    static SUN: OnceLock<Polygon> = OnceLock::new();
+    static MOON: OnceLock<Polygon> = OnceLock::new();
+    let glyph = match time {
+        TimeOfDay::Morning | TimeOfDay::Midday => {
+            SUN.get_or_init(|| radial_wave(Pos2::ZERO, 0.90, 0.10, 9, -90.0))
+        }
+        TimeOfDay::Evening => {
+            let horizon = center + vec2(0.0, radius * 0.39);
+            let stroke = Stroke::new(1.5_f32, ink);
+            painter.add(Shape::line(
+                arc(horizon - vec2(0.0, 2.6), radius * 0.66, PI, PI, 24).collect(),
+                stroke,
+            ));
+            painter.line_segment(
+                [horizon - vec2(radius * 0.92, 0.0), horizon + vec2(radius * 0.92, 0.0)],
+                stroke,
+            );
+            return;
+        }
+        TimeOfDay::Night => MOON.get_or_init(|| {
+            Polygon::new(sample_path(
+                [0.88, 0.42],
+                &[
+                    Cubic([0.47, 1.18], [-0.75, 1.10], [-0.94, 0.35]),
+                    Cubic([-1.13, -0.37], [-0.68, -1.00], [0.04, -1.00]),
+                    Cubic([-0.42, -0.64], [-0.41, -0.08], [-0.08, 0.29]),
+                    Cubic([0.14, 0.55], [0.53, 0.63], [0.88, 0.42]),
+                ],
+            ))
+        }),
+    };
+    painter.add(Shape::mesh(glyph.mesh(|p| center + p.to_vec2() * radius, &[], ink)));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_clock_widget(
     ui: &mut Ui,
@@ -5171,30 +5205,27 @@ fn render_clock_widget(
 
     let show_chrome = card_rect.height() >= 132.0 && card_rect.width() >= 110.0;
     let face_rect = if show_chrome {
-        let concentric = f32::from(card_r.nw) * 0.62;
-        let pad_x = if frameless {
-            8.0
-        } else {
-            concentric.max(16.0).min(card_rect.width() * 0.16)
-        };
-        let pad_y = if frameless {
-            8.0
-        } else {
-            concentric.max(14.0).min(card_rect.height() * 0.13)
-        };
-        let inner = card_rect.shrink2(vec2(pad_x, pad_y));
+        let radius = f32::from(card_r.nw);
+        let inner = card_rect.shrink2(vec2(optical_safe_pad_x(radius), optical_safe_pad_y(radius)));
         let edit_inset = if edit_mode { 28.0 } else { 0.0 };
         let header_right = inner.right() - edit_inset;
-        let header_width = (header_right - inner.left()).max(0.0);
-        let header_h = if condensed {
-            17.0
-        } else if landscape {
-            18.0
+        let emblem_r = if landscape { 9.0 } else { 10.5 };
+        let header_h = emblem_r * 2.0;
+        let time_of_day = TimeOfDay::from_hour(dt.hour);
+        let emblem_ink = if style == bong::config::ClockStyle::DualChamber {
+            inks.greeting_fg
         } else {
-            20.0
+            inks.date_fg
         };
+        paint_clock_emblem(
+            &painter,
+            pos2(header_right - emblem_r, inner.top() + emblem_r),
+            emblem_r,
+            time_of_day,
+            emblem_ink,
+        );
         let date_str = format_clock_date(dt, input.lang);
-        let date_max_w = header_width;
+        let date_max_w = header_right - inner.left() - header_h - 6.0;
         if date_max_w >= 32.0 {
             let pill_pad = if inks.date_pill_bg.is_some() { 14.0 } else { 0.0 };
             let date_g = painter.layout_job(single_line_job(
@@ -5224,7 +5255,7 @@ fn render_clock_widget(
             }
         }
 
-        let greeting_key = match TimeOfDay::from_hour(dt.hour) {
+        let greeting_key = match time_of_day {
             TimeOfDay::Morning => M3eTextKey::GoodMorning,
             TimeOfDay::Midday => M3eTextKey::GoodAfternoon,
             TimeOfDay::Evening => M3eTextKey::GoodEvening,
@@ -5468,8 +5499,11 @@ fn render_note_widget(
     let palette = input.palette;
     let (card_fill, card_fg, _) = role.resolve(palette);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
-    let safe_pad_x = super::controls::optical_safe_pad_x(f32::from(card_r.nw));
-    let inner = card_rect.shrink2(vec2(safe_pad_x + 4.0, 14.0));
+    let radius = f32::from(card_r.nw);
+    let inner = card_rect.shrink2(vec2(
+        optical_safe_pad_x(radius) + 4.0,
+        optical_safe_pad_y(radius).max(14.0),
+    ));
     let edit_inset = if bento.edit_mode { 26.0 } else { 0.0 };
     let hint = m3e_text(input.lang, M3eTextKey::CustomNotePlaceholder);
     let chars = config.custom_note_text.chars().count();
@@ -7663,7 +7697,7 @@ mod tests {
         );
 
         let canvas = screen.shrink2(vec2(BENTO_OUTER_MARGIN_X + 8.0, BENTO_OUTER_MARGIN_Y + 8.0));
-        let _recent_rect = grid_cell_rect(canvas, &cfg.bento_widgets[2]);
+        let recent_rect = grid_cell_rect(canvas, &cfg.bento_widgets[2]);
         let up_next_rect = grid_cell_rect(canvas, &cfg.bento_widgets[3]);
         let stats_rect = grid_cell_rect(canvas, &cfg.bento_widgets[4]);
 
@@ -7689,6 +7723,14 @@ mod tests {
         }
 
         // 1) Recent & Recommended: no filler "Hover to Morph" pill badge.
+        let recent_headers = find_text_rects(
+            &out.shapes,
+            m3e_text(AppLanguage::En, M3eTextKey::RecentAndRecommended),
+        );
+        let [recent_header] = recent_headers.as_slice() else {
+            panic!("expected one recent carousel heading, got {recent_headers:?}");
+        };
+        assert!(recent_rect.shrink2(vec2(28.0 * 0.68, 28.0 * 0.45)).contains_rect(*recent_header));
         let rec_hints = find_text_rects(&out.shapes, "Hover to Morph");
         assert!(rec_hints.is_empty(), "Hover to Morph pill must be removed");
 
@@ -7905,25 +7947,24 @@ mod tests {
     }
 
     #[test]
-    fn recent_recommended_wide_1_row_card_scales_tiles_for_3_complete_and_4th_peek() {
-        let (tile_dim, gap) = compute_recent_carousel_layout(580.0, 170.0, 16.0, 40.0);
-        assert!(
-            (104.0..=156.0).contains(&tile_dim),
-            "expected tile_dim in 104..=156 px, got {tile_dim}"
-        );
-        assert!((14.0..=16.0).contains(&gap));
-        let three_full_w = 3.0 * tile_dim + 2.0 * gap;
-        assert!(three_full_w < 580.0, "3 complete tiles must fit inside 580px");
-        let four_full_w = 4.0 * tile_dim + 3.0 * gap;
-        assert!(
-            three_full_w + gap < 580.0 && 580.0 <= four_full_w + 48.0,
-            "4th tile should peek cleanly at standard carousel widths"
-        );
-        // Narrower card (~480px): strictly 3 complete tiles + 4th tile peek.
-        let (narrow_dim, narrow_gap) = compute_recent_carousel_layout(480.0, 170.0, 14.0, 40.0);
-        let narrow_3 = 3.0 * narrow_dim + 2.0 * narrow_gap;
-        let narrow_4 = 4.0 * narrow_dim + 3.0 * narrow_gap;
-        assert!(narrow_3 + narrow_gap < 480.0 && narrow_4 > 480.0);
+    fn recent_carousel_adapts_to_height_without_shrinking_readable_tiles() {
+        for (width, height, expected_rows) in [
+            (580.0, 170.0, 1),
+            (480.0, 170.0, 1),
+            (320.0, 290.0, 2),
+            (580.0, 340.0, 2),
+            (220.0, 460.0, 3),
+        ] {
+            let (rows, tile_dim, gap) = compute_recent_carousel_layout(width, height, 12, 40.0);
+            assert_eq!(rows, expected_rows, "{width}×{height}");
+            assert!(tile_dim >= 80.0, "{width}×{height}: {tile_dim}px tile");
+            assert!((15.0..=18.0).contains(&gap));
+            let grid_h = rows as f32 * recent_row_height(tile_dim, 40.0)
+                + (rows - 1) as f32 * RECENT_ROW_GAP;
+            assert!((height - grid_h).abs() < 0.01, "{width}×{height}: {grid_h}px grid");
+        }
+        assert_eq!(compute_recent_carousel_layout(220.0, 460.0, 1, 40.0).0, 1);
+        assert_eq!(compute_recent_carousel_layout(580.0, 260.0, 12, 40.0).0, 1);
     }
 
     #[test]
@@ -8398,8 +8439,8 @@ mod tests {
                 })
                 .collect();
             for name in [
-                "m3e_display_black_round",
-                "m3e_display_round",
+                "m3e_display_ultra_tall",
+                "m3e_display_tall_thin",
                 "m3e_display_light",
             ] {
                 assert!(
@@ -9210,8 +9251,9 @@ mod tests {
                     .find(|(text, _)| *text == expected_greeting)
                     .unwrap()
                     .1;
-                assert!(card_rect.shrink(10.0).contains_rect(date));
-                assert!(card_rect.shrink(10.0).contains_rect(greeting));
+                let safe = card_rect.shrink2(vec2(16.32, 10.8));
+                assert!(safe.contains_rect(date), "{style:?}: date {date:?} outside {safe:?}");
+                assert!(safe.contains_rect(greeting), "{style:?}: greeting {greeting:?} outside {safe:?}");
                 for &(text, bounds) in &glyphs {
                     if text != expected_date && text != expected_greeting {
                         assert!(bounds.top() > date.bottom() && bounds.bottom() < greeting.top(),
