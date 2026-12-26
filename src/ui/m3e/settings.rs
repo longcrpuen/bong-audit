@@ -47,7 +47,7 @@ use crate::ui::m3e::motion::{PANEL_SLIDE, Spring1D};
 use super::{clock, studio_swatches};
 use crate::ui::state::{AccountUiState, DownloadsUiState, ViewsActions};
 use crate::ui::volume_wheel;
-use super::shell::{font_body, font_display, font_medium, font_semibold};
+use super::shell::{font_body, font_medium, font_semibold};
 
 const CURATED_HEX_SWATCHES: [&str; 6] = [
     "#7B68EE", "#4A8CFF", "#26B88A", "#E85B83", "#DFA63B", "#B9D89C",
@@ -86,7 +86,7 @@ pub struct M3eSettingsDrawerState {
     swatch_cache_key: Option<([u8; 3], M3eContrast)>,
     scheme_swatches: [[Color32; 6]; 9],
     preset_swatch_cache_key: Option<M3eContrast>,
-    preset_swatches: [[Color32; 4]; 11],
+    preset_swatches: [[Color32; 5]; 11],
     hex_input: String,
     synced_hex: String,
     picker_h: f32,
@@ -124,7 +124,7 @@ pub struct M3eSettingsDrawerState {
     language_group: DynamicButtonGroupState,
     close_action_group: DynamicButtonGroupState,
     scheme_meshes: [studio_swatches::SwatchMesh<6>; 9],
-    palette_meshes: [studio_swatches::SwatchMesh<4>; PALETTE_PRESETS.len()],
+    palette_meshes: [studio_swatches::SwatchMesh<5>; PALETTE_PRESETS.len()],
 }
 
 impl Default for M3eSettingsDrawerState {
@@ -135,7 +135,7 @@ impl Default for M3eSettingsDrawerState {
             swatch_cache_key: None,
             scheme_swatches: [[Color32::TRANSPARENT; 6]; 9],
             preset_swatch_cache_key: None,
-            preset_swatches: [[Color32::TRANSPARENT; 4]; 11],
+            preset_swatches: [[Color32::TRANSPARENT; 5]; 11],
             hex_input: String::new(),
             synced_hex: String::new(),
             picker_h: 258.0,
@@ -198,17 +198,12 @@ impl M3eSettingsDrawerState {
     fn preset_swatches_for(
         &mut self,
         contrast: M3eContrast,
-    ) -> &[[Color32; 4]; 11] {
+    ) -> &[[Color32; 5]; 11] {
         if self.preset_swatch_cache_key != Some(contrast) {
             for (idx, &preset) in PALETTE_PRESETS.iter().enumerate() {
                 let pal =
                     palette_for_preset(preset, M3eColorScheme::Expressive, contrast, true);
-                self.preset_swatches[idx] = [
-                    pal.bg_base,
-                    pal.primary_container,
-                    pal.primary,
-                    if preset == M3eColorPreset::Monochrome { Color32::WHITE } else { pal.tertiary },
-                ];
+                self.preset_swatches[idx] = studio_swatches::palette_swatch_tones(preset, &pal);
             }
             self.preset_swatch_cache_key = Some(contrast);
         }
@@ -1048,7 +1043,7 @@ fn switch_row(
     toggled
 }
 
-const PALETTE_PRESETS: [M3eColorPreset; 11] = [
+pub(super) const PALETTE_PRESETS: [M3eColorPreset; 11] = [
     M3eColorPreset::Indigo,
     M3eColorPreset::Emerald,
     M3eColorPreset::Coral,
@@ -1062,16 +1057,34 @@ const PALETTE_PRESETS: [M3eColorPreset; 11] = [
     M3eColorPreset::Lavender,
 ];
 
-fn swatch_label(ui: &Ui, text: &str, width: f32) -> std::sync::Arc<egui::Galley> {
-    let layout = |size| {
-        ui.painter().layout_no_wrap(text.to_owned(), font_display(ui.ctx(), size), Color32::WHITE)
+pub(super) fn swatch_label(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    palette_card: bool,
+) -> (Pos2, std::sync::Arc<egui::Galley>) {
+    let (left, bottom, width) = if palette_card {
+        (11., 8., rect.width() * 0.5 - 17.)
+    } else {
+        (14., 12., rect.width() - 28.)
     };
-    let label = layout(13.5);
-    if label.size().x > width {
-        layout(13.5 * width / label.size().x)
+    let font = font_medium(painter.ctx(), 12.5);
+    let row_height = painter.ctx().fonts(|fonts| fonts.row_height(&font));
+    let layout = |size| {
+        painter.layout_no_wrap(
+            text.to_owned(),
+            egui::FontId::new(size, font.family.clone()),
+            Color32::WHITE,
+        )
+    };
+    let label = layout(font.size);
+    let width = width.max(1.0);
+    let label = if label.size().x > width {
+        layout(font.size * width / label.size().x)
     } else {
         label
-    }
+    };
+    (pos2(rect.left() + left, rect.bottom() - bottom - row_height), label)
 }
 fn render_group_expressive_palette(
     ui: &mut Ui,
@@ -1125,8 +1138,7 @@ fn render_group_expressive_palette(
                                 ui.painter().rect_filled(rect, rounding, unorm_tint(Color32::WHITE, state_alpha));
                             }
 
-                            let galley = swatch_label(ui, label, (rect.width() - 22.0).max(1.0));
-                            let label_pos = pos2(rect.left() + 11.0, rect.bottom() - 8.0 - galley.size().y);
+                            let (label_pos, galley) = swatch_label(ui.painter(), rect, label, true);
                             ui.painter().galley_with_override_text_color(
                                 label_pos + vec2(0.0, 1.0),
                                 galley.clone(),
@@ -1890,8 +1902,7 @@ fn render_group_color_scheme(
                     let response = response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(name);
                     if ui.is_rect_visible(rect) {
                         let tones = swatches[idx];
-                        let galley = swatch_label(ui, name, (rect.width() - 28.0).max(1.0));
-                        let label_pos = pos2(rect.left() + 14.0, rect.bottom() - 12.0 - galley.size().y);
+                        let (label_pos, galley) = swatch_label(ui.painter(), rect, name, false);
                         ui.painter().rect_filled(rect, rounding, tones[0]);
                         drawer_state.scheme_meshes[idx].paint(ui.painter(), rect, tones, |size| {
                             studio_swatches::scheme_mesh(size, idx, tones)

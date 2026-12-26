@@ -241,26 +241,50 @@ fn paint_aligned_text(
     let layout = |px: f32| painter.layout_no_wrap(text.clone(), face(ctx, px.max(6.0)), ink);
     let mut font_size = (rect.height() * 1.05).max(6.0);
     let mut galley = layout(font_size);
-    let bounds = if galley.mesh_bounds.is_positive() {
-        galley.mesh_bounds
-    } else {
-        Rect::from_min_size(Pos2::ZERO, galley.size())
-    };
+    let bounds = optical_bounds(&galley);
     let fit = (rect.width() / bounds.width().max(1.0))
         .min(rect.height() / bounds.height().max(1.0));
     if !(0.94..=1.06).contains(&fit) {
         font_size = (font_size * fit.clamp(0.25, 1.45)).max(6.0);
         galley = layout(font_size);
     }
-    let gb = if galley.mesh_bounds.is_positive() {
-        galley.mesh_bounds
-    } else {
-        Rect::from_min_size(Pos2::ZERO, galley.size())
-    };
+    let gb = optical_bounds(&galley);
     let pos = align.align_size_within_rect(gb.size(), rect).min - gb.min.to_vec2();
     painter
         .with_clip_rect(rect.expand(0.5).intersect(painter.clip_rect()))
         .galley(pos, galley, ink);
+}
+
+fn optical_bounds(galley: &egui::Galley) -> Rect {
+    if galley.mesh_bounds.is_positive() {
+        galley.mesh_bounds
+    } else {
+        Rect::from_min_size(Pos2::ZERO, galley.size())
+    }
+}
+
+fn fit_clock_galley(
+    painter: &Painter,
+    text: String,
+    ink: Color32,
+    face: fn(&egui::Context, f32) -> egui::FontId,
+    limit: Vec2,
+) -> std::sync::Arc<egui::Galley> {
+    let layout = |size| painter.layout_no_wrap(text.clone(), face(painter.ctx(), size), ink);
+    let mut size = (limit.y * 1.35).max(1.0);
+    let mut galley = layout(size);
+    let fit = |galley: &egui::Galley| {
+        let bounds = optical_bounds(galley);
+        (limit.x / bounds.width().max(1.0)).min(limit.y / bounds.height().max(1.0))
+    };
+    // Measure again after resizing because the rasterized bounds snap to the pixel grid.
+    size = (size * fit(&galley)).max(1.0);
+    galley = layout(size);
+    while fit(&galley) < 1.0 && size > 1.0 {
+        size = (size * fit(&galley).min(0.98)).max(1.0);
+        galley = layout(size);
+    }
+    galley
 }
 
 fn strong_tone(background: Color32, tone: Color32, alternate: Color32) -> Color32 {
@@ -530,34 +554,60 @@ fn condensed_split(
     let am_pm = if time.hour < 12 { "AM" } else { "PM" };
 
     let height = bounds.height();
-    let width = bounds.width().min(height * 1.36);
-    let left = bounds.center().x - width * 0.5;
-    let top = bounds.top() + height * 0.15;
-    let hours_rect = Rect::from_min_size(pos2(left, top), vec2(width * 0.64, height * 0.80));
-    let right = left + width * 0.66;
-    let minutes_rect = Rect::from_min_size(pos2(right, top), vec2(width * 0.34, height * 0.48));
-    let period_rect = Rect::from_min_size(
-        pos2(right, top + height * 0.53),
-        vec2(width * 0.34, height * 0.15),
-    );
-
-    paint_aligned_text(
+    let width = (bounds.width() * 0.92).min(height * 1.36);
+    let hours = fit_clock_galley(
         painter,
-        hours_rect,
         hours,
         ink,
         font_display_ultra_tall,
-        Align2::CENTER_TOP,
+        vec2(width * 0.62, height * 0.81),
     );
-    paint_aligned_text(
+    let hour_bounds = optical_bounds(&hours);
+    let span = hour_bounds.height();
+    let minutes = fit_clock_galley(
         painter,
-        minutes_rect,
         minutes,
         accent,
         font_display_tall_thin,
-        Align2::CENTER_TOP,
+        vec2(width * 0.34, span * 0.64),
     );
-    paint_fitted_text(painter, period_rect, am_pm.into(), ink, font_display_light);
+    let period = fit_clock_galley(
+        painter,
+        am_pm.into(),
+        ink,
+        font_display_light,
+        vec2(width * 0.34, span * 0.23),
+    );
+    let minute_bounds = optical_bounds(&minutes);
+    let period_bounds = optical_bounds(&period);
+    let right_w = minute_bounds.width().max(period_bounds.width());
+    let gap = width * 0.04;
+    let group_w = hour_bounds.width() + gap + right_w;
+    let left = bounds.center().x - group_w * 0.5;
+    let right_center = left + group_w - right_w * 0.5;
+    let top = bounds.center().y - span * 0.5;
+
+    painter.galley(
+        pos2(left - hour_bounds.left(), top - hour_bounds.top()),
+        hours,
+        ink,
+    );
+    painter.galley(
+        pos2(
+            right_center - minute_bounds.center().x,
+            top - minute_bounds.top(),
+        ),
+        minutes,
+        accent,
+    );
+    painter.galley(
+        pos2(
+            right_center - period_bounds.center().x,
+            top + span - period_bounds.bottom(),
+        ),
+        period,
+        ink,
+    );
 }
 
 fn angle(fraction: f32) -> f32 {
@@ -793,6 +843,15 @@ fn chrono_eq(
     let meter_max_w = labeled_w - unit_col_w;
     let min_fill_w = (meter_max_w * 0.28).max(bar_h * 1.05).min(meter_max_w);
     let unit_ink = chrono_ink(track_bg, card_fg);
+    let val_pad_x = (bar_h * 0.24).clamp(4.0, 14.0).min(min_fill_w * 0.2);
+    let calibration = fit_clock_galley(
+        painter,
+        "88".into(),
+        card_fg,
+        font_display_round,
+        vec2(min_fill_w - val_pad_x * 2.0, bar_h * 0.64),
+    );
+    let value_font = &calibration.job.sections[0].format.font_id;
 
     for (i, (value, fraction, unit, fill, ink)) in rows.into_iter().enumerate() {
         let y = bars_rect.top() + i as f32 * (bar_h + row_gap);
@@ -806,23 +865,17 @@ fn chrono_eq(
         painter.rect_filled(track_rect, radius, track_bg);
         painter.rect_filled(fill_rect, radius, fill);
 
-        let val_pad_x = (bar_h * 0.24).clamp(4.0, 14.0).min(fill_w * 0.2);
-        let val_box_w = (fill_w - val_pad_x * 2.0).min(bar_h * 1.9);
-        let val_x = if fill_w <= min_fill_w + 4.0 {
-            fill_rect.center().x
+        let value_galley = painter.layout_no_wrap(format!("{value:02}"), value_font.clone(), ink);
+        let value_bounds = optical_bounds(&value_galley);
+        let x = if fill_w <= min_fill_w {
+            fill_rect.center().x - value_bounds.center().x
         } else {
-            fill_rect.left() + val_pad_x + val_box_w * 0.5
+            fill_rect.left() + val_pad_x - value_bounds.left()
         };
-        let val_rect = Rect::from_center_size(
-            pos2(val_x, fill_rect.center().y),
-            vec2(val_box_w, bar_h * 0.72),
-        );
-        paint_fitted_text(
-            painter,
-            val_rect,
-            format!("{value:02}"),
+        painter.galley(
+            pos2(x, fill_rect.center().y - value_bounds.center().y),
+            value_galley,
             ink,
-            font_display_wide,
         );
 
         let unit_rect = Rect::from_center_size(
@@ -1183,7 +1236,8 @@ mod tests {
                     if aspect >= 1.65 {
                         assert!((0.78..=0.86).contains(&(hour.height() / bounds.height())));
                     }
-                    assert!((hour.top() - minute.top()).abs() < bounds.height() * 0.06);
+                    assert!((hour.top() - minute.top()).abs() <= 1.5);
+                    assert!((hour.bottom() - period.bottom()).abs() <= 1.5);
                     assert!(minute.bottom() < period.top());
                     assert!((minute.center().x - period.center().x).abs() < 1.0);
                     assert!(out
@@ -1203,6 +1257,65 @@ mod tests {
                         assert!((hour.center().y - minute.center().y).abs() < 1.0);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn condensed_split_aligns_rendered_edges_for_every_time_in_tall_and_wide_tiles() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::install_m3e_fonts(&ctx, false, bong::config::M3eFontPairing::default());
+        let palette = super::super::color::generate_palette(
+            [70, 130, 220],
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        for size in [vec2(90., 230.), vec2(300., 110.)] {
+            let bounds = Rect::from_min_size(pos2(10., 10.), size);
+            let times: Vec<_> = (0..24).flat_map(|h| (0..60).map(move |m| (h, m))).collect();
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx
+                    .layer_painter(egui::LayerId::background())
+                    .with_clip_rect(bounds);
+                for &(hour, minute) in &times {
+                    let now = LocalDateTime {
+                        hour,
+                        minute,
+                        ..test_time().date_time
+                    };
+                    condensed_split(
+                        &painter,
+                        bounds,
+                        now,
+                        &palette,
+                        BentoSurfaceRole::SecondaryContainer,
+                    );
+                }
+            });
+            assert_eq!(out.shapes.len(), times.len() * 3);
+            let (groups, _) = out.shapes.as_chunks::<3>();
+            for (group, &(h, m)) in groups.iter().zip(&times) {
+                let glyph_bounds = |i: usize| match &group[i].shape {
+                    Shape::Text(text) => text.galley.mesh_bounds.translate(text.pos.to_vec2()),
+                    _ => panic!("expected clock text"),
+                };
+                let [hour, minute, period] = [0, 1, 2].map(glyph_bounds);
+                assert!(
+                    (hour.top() - minute.top()).abs() <= 1.5,
+                    "{size:?} {h:02}:{m:02}"
+                );
+                assert!(
+                    (hour.bottom() - period.bottom()).abs() <= 1.5,
+                    "{size:?} {h:02}:{m:02}"
+                );
+                assert!(hour.right() < minute.left().min(period.left()));
+                assert!(minute.bottom() < period.top());
+                assert!(
+                    [hour, minute, period]
+                        .into_iter()
+                        .all(|rect| bounds.contains_rect(rect))
+                );
             }
         }
     }
@@ -1251,6 +1364,11 @@ mod tests {
                             .collect();
                         assert_eq!(rects.len(), 6);
                         assert_eq!(texts.len(), 6);
+                        let value_font = &texts[0].galley.job.sections[0].format.font_id;
+                        assert_eq!(
+                            value_font.family,
+                            egui::FontFamily::Name("m3e_display_round".into()),
+                        );
                         for (idx, unit) in ["HR", "MIN", "SEC"].into_iter().enumerate() {
                             let track = rects[idx * 2];
                             let fill = rects[idx * 2 + 1];
@@ -1264,9 +1382,10 @@ mod tests {
                             assert_eq!(unit_text.galley.job.text, unit);
                             assert_eq!(value.galley.job.text, if idx == 1 { "48" } else { "00" });
                             assert_eq!(
-                                value.galley.job.sections[0].format.font_id.family,
-                                egui::FontFamily::Name("m3e_display_wide".into()),
+                                &value.galley.job.sections[0].format.font_id,
+                                value_font,
                             );
+                            assert!(fill.rect.contains_rect(value_bounds));
                             assert!((value_bounds.center().y - fill.rect.center().y).abs() < 0.5);
                             if idx != 1 {
                                 assert!(

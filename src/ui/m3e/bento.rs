@@ -4751,54 +4751,6 @@ pub(crate) fn stats_tile_tones(
     ]
 }
 
-fn paint_stats_corner_glyph(
-    painter: &egui::Painter,
-    center: Pos2,
-    kind: SubmergedShape,
-    color: Color32,
-) {
-    let ink = unorm_tint(color, 0.65);
-    match kind {
-        SubmergedShape::Today => {
-            painter.circle_stroke(center, 5.5, Stroke::new(1.3_f32, ink));
-            painter.line_segment(
-                [center, center + vec2(0.0, -3.2)],
-                Stroke::new(1.3_f32, ink),
-            );
-            painter.line_segment(
-                [center, center + vec2(2.6, 1.0)],
-                Stroke::new(1.3_f32, ink),
-            );
-        }
-        SubmergedShape::Week => {
-            for (dx, h) in [(-4.0_f32, 4.5_f32), (0.0, 7.5), (4.0, 10.5)] {
-                let bar = Rect::from_min_max(
-                    pos2(center.x + dx - 1.3, center.y + 5.2 - h),
-                    pos2(center.x + dx + 1.3, center.y + 5.2),
-                );
-                painter.rect_filled(bar, 1.2, ink);
-            }
-        }
-        SubmergedShape::Streak => {
-            let pts = vec![
-                center + vec2(0.0, -6.0),
-                center + vec2(2.2, -1.8),
-                center + vec2(6.0, 0.0),
-                center + vec2(2.2, 1.8),
-                center + vec2(0.0, 6.0),
-                center + vec2(-2.2, 1.8),
-                center + vec2(-6.0, 0.0),
-                center + vec2(-2.2, -1.8),
-            ];
-            painter.add(Shape::closed_line(pts, Stroke::new(1.3_f32, ink)));
-            painter.circle_filled(center, 1.5, ink);
-        }
-        SubmergedShape::Tracks | SubmergedShape::Heatmap | SubmergedShape::Note => {
-            paint_icon(painter, IconKey::MusicNote, center, 13.0, ink);
-        }
-    }
-}
-
 fn single_line_job(text: &str, font: FontId, color: Color32, width: f32) -> LayoutJob {
     let mut job = LayoutJob::simple(text.into(), font, color, width);
     job.wrap.max_rows = 1;
@@ -4840,11 +4792,11 @@ fn stats_tile_decor_fill(tile_bg: Color32, tile_fg: Color32, is_dark: bool) -> C
     }
 }
 
-const STATS_DECOR_SHAPES: [M3eShapeKind; 4] = [
-    M3eShapeKind::Flower,
-    M3eShapeKind::ClamShell,
-    M3eShapeKind::Arch,
-    M3eShapeKind::Heart,
+const STATS_DECOR_SHAPES: [(SubmergedShape, M3eShapeKind); 4] = [
+    (SubmergedShape::Today, M3eShapeKind::Flower),
+    (SubmergedShape::Week, M3eShapeKind::ClamShell),
+    (SubmergedShape::Streak, M3eShapeKind::Arch),
+    (SubmergedShape::Tracks, M3eShapeKind::Heart),
 ];
 
 /// Paints the expressive backdrop through the tile's rounded clip with a 1px AA fringe.
@@ -4852,28 +4804,32 @@ fn paint_stats_tile_organic_decor(
     painter: &egui::Painter,
     tile_rect: Rect,
     tile_r: CornerRadius,
-    idx: usize,
+    stat: SubmergedShape,
     text_right: f32,
     [tile_bg, tile_fg]: [Color32; 2],
     is_dark: bool,
 ) {
-    use super::art_geometry::{Polygon, rounded_rect};
+    use super::art_geometry::{AA_FEATHER_PX, Polygon, rounded_rect};
 
     let left = (text_right + 4.0).max(tile_rect.left() + tile_rect.width() * 0.60);
-    let available = tile_rect.right() - left - 4.0;
+    let available = tile_rect.right() - left;
     if available < 8.0 || tile_rect.height() < 24.0 {
         return;
     }
-    static POLYGONS: std::sync::OnceLock<[Polygon; 4]> = std::sync::OnceLock::new();
+    let Some(idx) = STATS_DECOR_SHAPES.iter().position(|&(key, _)| key == stat) else {
+        return;
+    };
+    static POLYGONS: std::sync::OnceLock<[(Polygon, Rect); 4]> = std::sync::OnceLock::new();
     let polygons = POLYGONS.get_or_init(|| {
-        STATS_DECOR_SHAPES.map(|kind| {
-            Polygon::new(
-                kind.polygon()
-                    .points
-                    .iter()
-                    .map(|&[x, y]| pos2(x, y))
-                    .collect(),
-            )
+        STATS_DECOR_SHAPES.map(|(_, kind)| {
+            let points: Vec<_> = kind
+                .polygon()
+                .points
+                .iter()
+                .map(|&[x, y]| pos2(x, y))
+                .collect();
+            let bounds = Rect::from_points(&points);
+            (Polygon::new(points), bounds)
         })
     });
     let clip = rounded_rect(
@@ -4881,18 +4837,15 @@ fn paint_stats_tile_organic_decor(
         [tile_r.nw, tile_r.ne, tile_r.se, tile_r.sw].map(f32::from),
     );
     let h = tile_rect.height();
-    let scale = [0.30, 0.27, 0.32, 0.28][idx];
-    let radius = (h * scale).min(available * 0.5);
-    let center = pos2(
-        tile_rect.right() - radius - [5.0, 4.0, 6.0, 4.0][idx],
-        tile_rect.bottom() - radius - h * [0.07, 0.10, 0.05, 0.08][idx],
-    );
+    let (polygon, bounds) = &polygons[idx];
+    let right = tile_rect.right() + available * 0.27;
+    let bottom = tile_rect.bottom() + (available * 0.23).min(h * 0.11);
+    let ceiling = tile_rect.top() + h * 0.16 + 2.0 * AA_FEATHER_PX;
+    let scale = ((right - left) / bounds.width()).min((bottom - ceiling) / bounds.height());
+    let origin = pos2(right, bottom) - bounds.max.to_vec2() * scale;
     let fill = stats_tile_decor_fill(tile_bg, tile_fg, is_dark);
-    painter.add(Shape::mesh(polygons[idx].mesh(
-        |p| center + p.to_vec2() * radius,
-        &clip,
-        fill,
-    )));
+    let mesh = polygon.mesh(|p| origin + p.to_vec2() * scale, &clip, fill);
+    painter.add(Shape::mesh(mesh));
 }
 
 fn render_stats_widget(
@@ -4981,12 +4934,7 @@ fn render_stats_widget(
             let pad_y = (tile_h * 0.11).clamp(4.0, 10.0);
             let text_budget_h = tile_h - pad_y * 2.0;
             let text_w = tile_w - pad_x * 2.0;
-            let show_glyph = tile_w >= 88.0 && tile_h >= 54.0;
-            let label_w = if show_glyph {
-                (text_w - 18.0).max(24.0)
-            } else {
-                text_w
-            };
+            let label_w = text_w;
             let labels = stats_tile_labels(input.lang, label_w);
             let label_size = (text_budget_h * 0.24).clamp(8.5, 12.5);
             let val_size = if tile_h >= 62.0 {
@@ -5063,8 +5011,8 @@ fn render_stats_widget(
                                 &clipped,
                                 tile_rect,
                                 tile_r,
-                                idx,
-                                text_rect.left() + pair_w,
+                                *shape,
+                                text_rect.left() + pair_w.max(lbl_g.size().x),
                                 [tile_bg, tile_fg],
                                 input.is_dark,
                             );
@@ -5074,14 +5022,6 @@ fn render_stats_widget(
                         let content_center_y = content_top + text_budget_h * 0.5;
                         let start_y = (content_center_y - total_txt_h * 0.5).max(content_top);
                         let val_y = start_y + (total_txt_h - val_h);
-                        if show_glyph {
-                            paint_stats_corner_glyph(
-                                &clipped,
-                                pos2(text_rect.right() - 6.5, start_y + lbl_g.size().y * 0.5),
-                                *shape,
-                                tile_fg,
-                            );
-                        }
                         clipped.galley(pos2(text_rect.left(), start_y), lbl_g, tile_muted);
                         let mut cur_x = text_rect.left();
                         for (pi, (ng, ug)) in pair_galleys.into_iter().enumerate() {
@@ -8094,41 +8034,45 @@ mod tests {
     }
 
     #[test]
-    fn listening_stats_decor_has_four_distinct_feathered_shapes() {
+    fn listening_stats_decor_bleeds_in_the_rounded_corner_below_the_ceiling() {
         let ctx = egui::Context::default();
         let tile = Rect::from_min_size(pos2(8.0, 8.0), vec2(112.0, 64.0));
         let tile_r = CornerRadius::same(16);
         assert_eq!(
-            STATS_DECOR_SHAPES.into_iter().collect::<HashSet<_>>().len(),
+            STATS_DECOR_SHAPES
+                .map(|(_, shape)| shape)
+                .into_iter()
+                .collect::<HashSet<_>>()
+                .len(),
             4
         );
 
         let mut outlines = Vec::new();
-        for idx in 0..STATS_DECOR_SHAPES.len() {
+        for (stat, kind) in STATS_DECOR_SHAPES {
             let out = ctx.run(egui::RawInput::default(), |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::background());
                 paint_stats_tile_organic_decor(
                     &painter,
                     tile,
                     tile_r,
-                    idx,
+                    stat,
                     tile.left() + tile.width() * 0.58,
                     [Color32::from_gray(32), Color32::WHITE],
                     true,
                 );
             });
-            let mesh = out
-                .shapes
-                .iter()
-                .find_map(|cs| match &cs.shape {
-                    Shape::Mesh(mesh) => Some(mesh),
-                    _ => None,
-                })
-                .expect("stats decor mesh");
+            let [shape] = out.shapes.as_slice() else {
+                panic!("expected one backdrop shape")
+            };
+            let Shape::Mesh(mesh) = &shape.shape else {
+                panic!("expected stats decor mesh")
+            };
             assert!(mesh.is_valid());
             let mut outline = Vec::new();
+            let mut right_bleed = false;
+            let mut bottom_bleed = false;
             for vertex in &mesh.vertices {
-                assert!(vertex.pos.y >= tile.top() + tile.height() * 0.22);
+                assert!(vertex.pos.y >= tile.top() + tile.height() * 0.16);
                 assert!(vertex.pos.x > tile.left() + tile.width() * 0.58);
                 if vertex.color == Color32::TRANSPARENT {
                     outline.push(vertex.pos);
@@ -8136,8 +8080,14 @@ mod tests {
                     let sdf =
                         super::super::shapes::rounded_rect_sdf_per_corner(tile, tile_r, vertex.pos);
                     assert!(sdf <= 0.1, "solid decor vertex outside rounded tile: {sdf}");
+                    right_bleed |= (vertex.pos.x - tile.right()).abs() < 0.05;
+                    bottom_bleed |= (vertex.pos.y - tile.bottom()).abs() < 0.05;
                 }
             }
+            assert!(
+                right_bleed && bottom_bleed,
+                "{kind:?} should bleed on both edges"
+            );
             assert!(!outline.is_empty());
             assert!(!outlines.contains(&outline));
             outlines.push(outline);
@@ -8155,10 +8105,80 @@ mod tests {
                 .sum();
             let coverage = solid_area / tile.area();
             assert!(
-                (0.05..=0.18).contains(&coverage),
-                "stats shape {idx} covers {coverage:.3}"
+                (0.10..=0.33).contains(&coverage),
+                "stats shape {kind:?} covers {coverage:.3}"
             );
         }
+    }
+
+    #[test]
+    fn listening_stats_wide_tiles_paint_full_labels_without_corner_icons() {
+        let ctx = egui::Context::default();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let config = M3eConfig {
+            block_decor_level: M3eBlockDecorLevel::Off,
+            ..Default::default()
+        };
+        let card = Rect::from_min_size(pos2(8., 8.), vec2(356., 202.));
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_stats_widget(
+                    ui,
+                    card,
+                    &config,
+                    false,
+                    &BentoRenderInput {
+                        audio: &sample_audio(false, false),
+                        dsp: &AudioDspConfig::default(),
+                        liked_ids: &HashSet::new(),
+                        liked_tracks: &[],
+                        history: &[],
+                        home_feed: &HomeFeedState::default(),
+                        downloads: &DownloadsUiState::default(),
+                        artwork: &mut artwork,
+                        seek_wheel: &mut SeekWheel::default(),
+                        volume_wheel: &mut VolumeWheel::default(),
+                        wheel_target_ms: None,
+                        queue_drawer_open: false,
+                        palette: &palette,
+                        lang: AppLanguage::En,
+                        is_dark: true,
+                        arrive_active: false,
+                        listening_stats: &ListeningStatsSnapshot::default(),
+                        window_visible_unminimized: true,
+                    },
+                    CornerRadius::same(24),
+                    BentoSurfaceRole::SurfaceContainerLow,
+                );
+            });
+        });
+        for label in stats_tile_labels(AppLanguage::En, 112.) {
+            assert!(
+                out.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, Shape::Text(text) if text.galley.job.text == label)
+                }),
+                "missing full label {label}"
+            );
+        }
+        assert!(
+            out.shapes.iter().all(|shape| {
+                matches!(shape.shape, Shape::Noop | Shape::Rect(_) | Shape::Text(_))
+            })
+        );
+        assert_eq!(
+            out.shapes
+                .iter()
+                .filter(|shape| matches!(shape.shape, Shape::Rect(_)))
+                .count(),
+            6
+        );
     }
 
     #[test]
