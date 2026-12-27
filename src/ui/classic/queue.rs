@@ -30,56 +30,6 @@ const QUEUE_DRAWER_DOCK_MIN_W: f32 = 1000.0;
 pub(crate) const QUEUE_DRAWER_ANIM_SECS: f32 = 0.30;
 pub(crate) const QUEUE_DISSOLVE_H: f32 = 40.0;
 
-pub(crate) const M3E_SEGMENTED_ROW_GAP: f32 = 2.0;
-
-pub(crate) fn m3e_segmented_row_rounding(
-    index: usize,
-    count: usize,
-    row_height: f32,
-    active: bool,
-) -> CornerRadius {
-    if active {
-        return CornerRadius::same((row_height * 0.5).round() as u8);
-    }
-    let top = if index == 0 { 16 } else { 4 };
-    let bottom = if index + 1 == count { 16 } else { 4 };
-    CornerRadius {
-        nw: top,
-        ne: top,
-        sw: bottom,
-        se: bottom,
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn m3e_segmented_rows_use_grouped_corners_and_round_active_rows_to_a_pill() {
-    let radii = |index, count, active| m3e_segmented_row_rounding(index, count, 53.0, active);
-    assert_eq!(radii(0, 1, false), CornerRadius::same(16));
-    assert_eq!(
-        radii(0, 3, false),
-        CornerRadius {
-            nw: 16,
-            ne: 16,
-            sw: 4,
-            se: 4
-        }
-    );
-    assert_eq!(radii(1, 3, false), CornerRadius::same(4));
-    assert_eq!(
-        radii(2, 3, false),
-        CornerRadius {
-            nw: 4,
-            ne: 4,
-            sw: 16,
-            se: 16
-        }
-    );
-    for index in 0..3 {
-        assert_eq!(radii(index, 3, true), CornerRadius::same(27));
-    }
-}
-
 pub(crate) fn queue_uses_bottom_fade(theme: &BongTheme) -> bool {
     // A fully transparent docked bar (Fluent) paints nothing, so there is no slab to dissolve into.
     theme.classic.player_bar_floating
@@ -147,11 +97,10 @@ pub(crate) fn paint_scroll_edge_fades(
 ) {
     const CAP: f32 = 2.0;
     const OUTWARD_SEAL: f32 = 1.5;
-    if clip_rect.height() < 2.0 * CAP || !clip_rect.is_positive() {
+    if clip_rect.height() < 2.0 * CAP || !clip_rect.is_positive() || card_bg.a() == 0 {
         return;
     }
     let fade_h = fade_h.min(clip_rect.height() * 0.5);
-    let card_bg = Color32::from_rgb(card_bg.r(), card_bg.g(), card_bg.b());
     for (active, edge, direction) in [
         (can_scroll_up, clip_rect.top(), 1.0),
         (can_scroll_down, clip_rect.bottom(), -1.0),

@@ -70,7 +70,7 @@ fn group_inner_corner_radius() -> CornerRadius {
 }
 
 /// Active tab inside the 4-tab M3E Full Settings view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum M3eSettingsTab {
     #[default]
     Studio,
@@ -651,7 +651,11 @@ pub fn render_m3e_full_settings_view(
     let lang = input.lang;
     let motion = appearance.m3e.motion_preset;
 
-    let floating_clearance = 0.0;
+    let floating_clearance = if super::shell::is_floating_player_bar(appearance.m3e.player_bar_style) {
+        super::shell::playbar_reserved_bottom_height(appearance.m3e.player_bar_style) + 12.0
+    } else {
+        0.0
+    };
     let card_r_px = appearance
         .m3e
         .card_radius_px
@@ -672,7 +676,10 @@ pub fn render_m3e_full_settings_view(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 14.0;
+                let arrive_since =
+                    crate::ui::arrive::group(ui, ("m3e_full_settings", drawer_state.active_tab));
 
+                crate::ui::arrive::item(ui, arrive_since, 0, crate::ui::arrive::RISE, |ui| {
                 Frame::new()
                     .fill(unorm_tint(p.surface_container_low, 0.90))
                     .corner_radius(hdr_card_r)
@@ -722,9 +729,13 @@ pub fn render_m3e_full_settings_view(
                         );
                         out.needs_repaint |= tab_rep;
                         if let Some(next_tab) = picked_tab {
-                            drawer_state.active_tab = next_tab;
+                            if next_tab != drawer_state.active_tab {
+                                drawer_state.active_tab = next_tab;
+                                crate::ui::arrive::page(ui.ctx(), ui.input(|i| i.time));
+                            }
                         }
                     });
+                });
 
                 let avail_w = ui.available_width().max(260.0);
                 let col_gap = 16.0;
@@ -740,55 +751,33 @@ pub fn render_m3e_full_settings_view(
                                     |ui| {
                                         ui.set_width(col_w);
                                         ui.spacing_mut().item_spacing.y = 12.0;
-                                        render_group_expressive_palette(
-                                            ui,
-                                            appearance,
-                                            drawer_state,
-                                            &input,
-                                            &mut out,
-                                        );
-                                        render_group_color_scheme(
-                                            ui,
-                                            appearance,
-                                            drawer_state,
-                                            &input,
-                                            &mut out,
-                                        );
-                                        render_group_seed_and_wallpaper(
-                                            ui,
-                                            appearance,
-                                            drawer_state,
-                                            &input,
-                                            &mut out,
-                                        );
-                                        render_group_backdrop_composition(
-                                            ui,
-                                            appearance,
-                                            &input,
-                                            &mut out,
-                                        );
-                                        render_group_block_decor(
-                                            ui,
-                                            appearance,
-                                            drawer_state,
-                                            &input,
-                                            &mut out,
-                                        );
-                                        let decor_out =
-                                            super::studio_decor_controls::render_wave_ui2c3_controls(
-                                                ui,
-                                                &mut appearance.m3e,
-                                                input.palette,
-                                                input.lang,
-                                            );
-                                        out.config_changed |= decor_out.config_changed;
-                                        out.needs_repaint |= decor_out.needs_repaint;
-                                        render_group_corner_radius(
-                                            ui,
-                                            appearance,
-                                            &input,
-                                            &mut out,
-                                        );
+                                        crate::ui::arrive::item(ui, arrive_since, 1, crate::ui::arrive::RISE, |ui| {
+                                            render_group_expressive_palette(ui, appearance, drawer_state, &input, &mut out);
+                                        });
+                                        crate::ui::arrive::item(ui, arrive_since, 2, crate::ui::arrive::RISE, |ui| {
+                                            render_group_color_scheme(ui, appearance, drawer_state, &input, &mut out);
+                                        });
+                                        crate::ui::arrive::item(ui, arrive_since, 3, crate::ui::arrive::RISE, |ui| {
+                                            render_group_seed_and_wallpaper(ui, appearance, drawer_state, &input, &mut out);
+                                        });
+                                        crate::ui::arrive::item(ui, arrive_since, 4, crate::ui::arrive::RISE, |ui| {
+                                            render_group_backdrop_composition(ui, appearance, &input, &mut out);
+                                        });
+                                        crate::ui::arrive::item(ui, arrive_since, 5, crate::ui::arrive::RISE, |ui| {
+                                            render_group_block_decor(ui, appearance, drawer_state, &input, &mut out);
+                                            let decor_out =
+                                                super::studio_decor_controls::render_wave_ui2c3_controls(
+                                                    ui,
+                                                    &mut appearance.m3e,
+                                                    input.palette,
+                                                    input.lang,
+                                                );
+                                            out.config_changed |= decor_out.config_changed;
+                                            out.needs_repaint |= decor_out.needs_repaint;
+                                        });
+                                        crate::ui::arrive::item(ui, arrive_since, 6, crate::ui::arrive::RISE, |ui| {
+                                            render_group_corner_radius(ui, appearance, &input, &mut out);
+                                        });
                                     },
                                 );
                                 ui.allocate_ui_with_layout(
@@ -797,155 +786,115 @@ pub fn render_m3e_full_settings_view(
                                     |ui| {
                                         ui.set_width(col_w);
                                         ui.spacing_mut().item_spacing.y = 12.0;
-                                        render_group_player_and_typography(
-                                            ui,
-                                            appearance,
-                                            drawer_state,
-                                            &input,
-                                            &mut out,
-                                        );
-                                        render_group_bento_color_strategy(
-                                            ui,
-                                            appearance,
-                                            drawer_state,
-                                            &input,
-                                            &mut out,
-                                        );
-                                        render_group_contrast_and_motion(
-                                            ui,
-                                            appearance,
-                                            drawer_state,
-                                            &input,
-                                            &mut out,
-                                        );
-                                        render_group_canvas_widgets(
-                                            ui,
-                                            appearance,
-                                            drawer_state,
-                                            &input,
-                                            &mut out,
-                                        );
-                                        render_group_clock_styles(ui, appearance, &input, &mut out);
-                                        render_group_personalization(
-                                            ui,
-                                            appearance,
-                                            &input,
-                                            &mut out,
-                                        );
+                                        crate::ui::arrive::item(ui, arrive_since, 1, crate::ui::arrive::RISE, |ui| {
+                                            render_group_player_and_typography(ui, appearance, drawer_state, &input, &mut out);
+                                        });
+                                        crate::ui::arrive::item(ui, arrive_since, 2, crate::ui::arrive::RISE, |ui| {
+                                            render_group_bento_color_strategy(ui, appearance, drawer_state, &input, &mut out);
+                                        });
+                                        crate::ui::arrive::item(ui, arrive_since, 3, crate::ui::arrive::RISE, |ui| {
+                                            render_group_contrast_and_motion(ui, appearance, drawer_state, &input, &mut out);
+                                        });
+                                        crate::ui::arrive::item(ui, arrive_since, 4, crate::ui::arrive::RISE, |ui| {
+                                            render_group_canvas_widgets(ui, appearance, drawer_state, &input, &mut out);
+                                        });
+                                        crate::ui::arrive::item(ui, arrive_since, 5, crate::ui::arrive::RISE, |ui| {
+                                            render_group_clock_styles(ui, appearance, &input, &mut out);
+                                        });
+                                        crate::ui::arrive::item(ui, arrive_since, 6, crate::ui::arrive::RISE, |ui| {
+                                            render_group_personalization(ui, appearance, &input, &mut out);
+                                        });
                                     },
                                 );
                             });
                         } else {
                             ui.spacing_mut().item_spacing.y = 12.0;
-                            render_group_expressive_palette(
-                                ui,
-                                appearance,
-                                drawer_state,
-                                &input,
-                                &mut out,
-                            );
-                            render_group_color_scheme(
-                                ui,
-                                appearance,
-                                drawer_state,
-                                &input,
-                                &mut out,
-                            );
-                            render_group_player_and_typography(
-                                ui,
-                                appearance,
-                                drawer_state,
-                                &input,
-                                &mut out,
-                            );
-                            render_group_bento_color_strategy(
-                                ui,
-                                appearance,
-                                drawer_state,
-                                &input,
-                                &mut out,
-                            );
-                            render_group_backdrop_composition(
-                                ui,
-                                appearance,
-                                &input,
-                                &mut out,
-                            );
-                            render_group_block_decor(
-                                ui,
-                                appearance,
-                                drawer_state,
-                                &input,
-                                &mut out,
-                            );
-                            let decor_out =
-                                super::studio_decor_controls::render_wave_ui2c3_controls(
-                                    ui,
-                                    &mut appearance.m3e,
-                                    input.palette,
-                                    input.lang,
-                                );
-                            out.config_changed |= decor_out.config_changed;
-                            out.needs_repaint |= decor_out.needs_repaint;
-                            render_group_corner_radius(ui, appearance, &input, &mut out);
-                            render_group_clock_styles(ui, appearance, &input, &mut out);
-                            render_group_seed_and_wallpaper(
-                                ui,
-                                appearance,
-                                drawer_state,
-                                &input,
-                                &mut out,
-                            );
-                            render_group_contrast_and_motion(
-                                ui,
-                                appearance,
-                                drawer_state,
-                                &input,
-                                &mut out,
-                            );
-                            render_group_canvas_widgets(
-                                ui,
-                                appearance,
-                                drawer_state,
-                                &input,
-                                &mut out,
-                            );
-                            render_group_personalization(ui, appearance, &input, &mut out);
+                            crate::ui::arrive::item(ui, arrive_since, 1, crate::ui::arrive::RISE, |ui| {
+                                render_group_expressive_palette(ui, appearance, drawer_state, &input, &mut out);
+                            });
+                            crate::ui::arrive::item(ui, arrive_since, 2, crate::ui::arrive::RISE, |ui| {
+                                render_group_color_scheme(ui, appearance, drawer_state, &input, &mut out);
+                            });
+                            crate::ui::arrive::item(ui, arrive_since, 3, crate::ui::arrive::RISE, |ui| {
+                                render_group_player_and_typography(ui, appearance, drawer_state, &input, &mut out);
+                            });
+                            crate::ui::arrive::item(ui, arrive_since, 4, crate::ui::arrive::RISE, |ui| {
+                                render_group_bento_color_strategy(ui, appearance, drawer_state, &input, &mut out);
+                            });
+                            crate::ui::arrive::item(ui, arrive_since, 5, crate::ui::arrive::RISE, |ui| {
+                                render_group_backdrop_composition(ui, appearance, &input, &mut out);
+                            });
+                            crate::ui::arrive::item(ui, arrive_since, 6, crate::ui::arrive::RISE, |ui| {
+                                render_group_block_decor(ui, appearance, drawer_state, &input, &mut out);
+                                let decor_out =
+                                    super::studio_decor_controls::render_wave_ui2c3_controls(
+                                        ui,
+                                        &mut appearance.m3e,
+                                        input.palette,
+                                        input.lang,
+                                    );
+                                out.config_changed |= decor_out.config_changed;
+                                out.needs_repaint |= decor_out.needs_repaint;
+                            });
+                            crate::ui::arrive::item(ui, arrive_since, 7, crate::ui::arrive::RISE, |ui| {
+                                render_group_corner_radius(ui, appearance, &input, &mut out);
+                            });
+                            crate::ui::arrive::item(ui, arrive_since, 8, crate::ui::arrive::RISE, |ui| {
+                                render_group_clock_styles(ui, appearance, &input, &mut out);
+                            });
+                            crate::ui::arrive::item(ui, arrive_since, 9, crate::ui::arrive::RISE, |ui| {
+                                render_group_seed_and_wallpaper(ui, appearance, drawer_state, &input, &mut out);
+                            });
+                            crate::ui::arrive::item(ui, arrive_since, 10, crate::ui::arrive::RISE, |ui| {
+                                render_group_contrast_and_motion(ui, appearance, drawer_state, &input, &mut out);
+                            });
+                            crate::ui::arrive::item(ui, arrive_since, 11, crate::ui::arrive::RISE, |ui| {
+                                render_group_canvas_widgets(ui, appearance, drawer_state, &input, &mut out);
+                            });
+                            crate::ui::arrive::item(ui, arrive_since, 12, crate::ui::arrive::RISE, |ui| {
+                                render_group_personalization(ui, appearance, &input, &mut out);
+                            });
                         }
                     }
                     M3eSettingsTab::Audio => {
-                        render_settings_audio_tab(
-                            ui,
-                            avail_w,
-                            col_gap,
-                            appearance,
-                            drawer_state,
-                            &input,
-                            extras.as_mut(),
-                            &mut out,
-                        );
+                        crate::ui::arrive::item(ui, arrive_since, 1, crate::ui::arrive::RISE, |ui| {
+                            render_settings_audio_tab(
+                                ui,
+                                avail_w,
+                                col_gap,
+                                appearance,
+                                drawer_state,
+                                &input,
+                                extras.as_mut(),
+                                &mut out,
+                            );
+                        });
                     }
                     M3eSettingsTab::Equalizer => {
-                        render_settings_equalizer_tab(
-                            ui,
-                            appearance,
-                            drawer_state,
-                            &input,
-                            extras.as_mut(),
-                            &mut out,
-                        );
+                        crate::ui::arrive::item(ui, arrive_since, 1, crate::ui::arrive::RISE, |ui| {
+                            render_settings_equalizer_tab(
+                                ui,
+                                appearance,
+                                drawer_state,
+                                &input,
+                                extras.as_mut(),
+                                &mut out,
+                            );
+                        });
                     }
                     M3eSettingsTab::System => {
-                        render_settings_system_tab(
-                            ui,
-                            avail_w,
-                            col_gap,
-                            appearance,
-                            drawer_state,
-                            &input,
-                            extras.as_mut(),
-                            &mut out,
-                        );
+                        crate::ui::arrive::item(ui, arrive_since, 1, crate::ui::arrive::RISE, |ui| {
+                            render_settings_system_tab(
+                                ui,
+                                avail_w,
+                                col_gap,
+                                appearance,
+                                drawer_state,
+                                &input,
+                                extras.as_mut(),
+                                &mut out,
+                            );
+                        });
                     }
                 }
                 if floating_clearance > 0.0 {
@@ -4154,11 +4103,11 @@ mod tests {
         let mut drawer_state = M3eSettingsDrawerState::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 1520.0));
         let mut last_shapes = Vec::new();
-        for i in 0..10 {
+        for i in 0..25 {
             let frame = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
-                    time: Some(i as f64 * 0.016),
+                    time: Some(i as f64 * 0.05),
                     ..Default::default()
                 },
                 |ctx| {

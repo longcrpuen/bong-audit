@@ -1860,24 +1860,43 @@ impl NavPillTabState {
     }
 }
 
-/// Pill-shaped navigation tab label that relies on a shared `NavIndicatorSpring`
-/// background pill while rendering UNORM-safe hover/press state layers.
+/// Computes the interpolated width for an active-expanded Top Bar navigation tab pill.
+///
+/// Collapsed tabs sit at `38 px` (icon-only); the active tab smoothly expands to `[icon + label]`.
+pub fn m3e_nav_pill_tab_width(ctx: &egui::Context, label: &str, t_active: f32) -> f32 {
+    let t = t_active.clamp(0.0, 1.0);
+    const COLLAPSED_W: f32 = 38.0;
+    let font = font_medium(ctx, 13.0);
+    let label_w = ctx.fonts(|f| {
+        f.layout_no_wrap(label.to_string(), font, Color32::WHITE)
+            .size()
+            .x
+    });
+    let expanded_w = (12.0 + 15.0 + 6.0 + label_w + 14.0).ceil().max(72.0);
+    egui::lerp(COLLAPSED_W..=expanded_w, t)
+}
+
+/// Active-expanded pill navigation tab: icon-only when collapsed, `[icon + label]` when active.
 pub fn m3e_nav_pill_tab_label(
     ui: &mut Ui,
+    icon: IconKey,
     label: &str,
     active: bool,
     t_active: f32,
     palette: &M3ePalette,
 ) -> Response {
-    let _ = active;
     let t_col = t_active.clamp(0.0, 1.0);
     let fg = mix_rgb(palette.on_surface_variant, palette.on_primary, t_col);
 
     let font = font_medium(ui.ctx(), 13.0);
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
-    let size = vec2((galley.size().x + 28.0).max(64.0), 34.0);
+    let width = m3e_nav_pill_tab_width(ui.ctx(), label, t_col);
+    let size = vec2(width, 34.0);
     let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
     resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if !active || t_col < 0.5 {
+        resp = resp.on_hover_text(label);
+    }
 
     if ui.is_rect_visible(rect) {
         let rounding = CornerRadius::same(17);
@@ -1886,7 +1905,22 @@ pub fn m3e_nav_pill_tab_label(
         if state_alpha > 0.0 {
             painter.rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
         }
-        painter.galley(rect.center() - galley.size() * 0.5, galley, fg);
+        let icon_x = egui::lerp(rect.center().x..=(rect.left() + 19.5), t_col);
+        paint_icon(painter, icon, pos2(icon_x, rect.center().y), 15.0, fg);
+        if t_col > 0.15 {
+            let label_alpha = ((t_col - 0.15) / 0.85).clamp(0.0, 1.0);
+            let text_left = rect.left() + 33.0;
+            let text_clip = Rect::from_min_max(
+                pos2(text_left, rect.top()),
+                pos2((rect.right() - 8.0).max(text_left), rect.bottom()),
+            )
+            .intersect(painter.clip_rect());
+            painter.with_clip_rect(text_clip).galley(
+                pos2(text_left, rect.center().y - galley.size().y * 0.5),
+                galley,
+                unorm_tint(fg, label_alpha),
+            );
+        }
     }
 
     resp
@@ -2156,6 +2190,53 @@ pub fn m3e_seekbar_with_timestamps(
     needs_repaint
 }
 
+/// Computed responsive layout for the Playbar volume control.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VolumeSliderLayout {
+    pub total_w: f32,
+    pub bar_w: f32,
+    pub show_pct: bool,
+}
+
+/// Fits `[speaker | bar | %]` strictly inside `avail_w`, hiding `%` first before shrinking the
+/// slider bar so both rounded caps never clip on narrow viewports or while Queue Drawer is open.
+pub fn compute_volume_slider_layout(avail_w: f32, max_pct_w: f32) -> Option<VolumeSliderLayout> {
+    const SPEAKER_W: f32 = 36.0;
+    const GAP: f32 = 6.0;
+    const MIN_BAR_WITH_PCT: f32 = 52.0;
+    const MIN_BAR_NO_PCT: f32 = 36.0;
+    const MAX_BAR: f32 = 126.0;
+
+    let avail = avail_w.max(0.0);
+    let pct_w = max_pct_w.max(0.0);
+    let overhead_pct = SPEAKER_W + GAP + GAP + pct_w;
+    if avail >= overhead_pct + MIN_BAR_WITH_PCT {
+        let bar_w = (avail - overhead_pct).clamp(MIN_BAR_WITH_PCT, MAX_BAR);
+        return Some(VolumeSliderLayout {
+            total_w: overhead_pct + bar_w,
+            bar_w,
+            show_pct: true,
+        });
+    }
+    let overhead_no_pct = SPEAKER_W + GAP;
+    if avail >= overhead_no_pct + MIN_BAR_NO_PCT {
+        let bar_w = (avail - overhead_no_pct).clamp(MIN_BAR_NO_PCT, MAX_BAR);
+        return Some(VolumeSliderLayout {
+            total_w: overhead_no_pct + bar_w,
+            bar_w,
+            show_pct: false,
+        });
+    }
+    if avail >= SPEAKER_W {
+        return Some(VolumeSliderLayout {
+            total_w: SPEAKER_W,
+            bar_w: 0.0,
+            show_pct: false,
+        });
+    }
+    None
+}
+
 /// Compact M3E pill volume slider with speaker toggle and monospace `%` readout.
 pub fn m3e_pill_volume_slider(
     ui: &mut Ui,
@@ -2164,31 +2245,70 @@ pub fn m3e_pill_volume_slider(
     bar_w: f32,
     volume_wheel: Option<&mut crate::ui::volume_wheel::VolumeWheel>,
 ) -> Option<f32> {
+    let pct_font = font_mono_bold(ui.ctx(), 11.0);
+    let bar_w = bar_w.max(40.0);
+    let max_pct_w = ui
+        .painter()
+        .layout_no_wrap("100%".to_string(), pct_font, palette.on_surface_variant)
+        .size()
+        .x
+        .ceil();
+    let layout = VolumeSliderLayout {
+        total_w: 36.0 + 6.0 + bar_w + 6.0 + max_pct_w,
+        bar_w,
+        show_pct: true,
+    };
+    let (next_vol, _) = render_volume_slider_inner(ui, volume, palette, layout, max_pct_w, volume_wheel);
+    next_vol
+}
+
+/// Budget-aware M3E pill volume slider guaranteed to stay strictly inside `avail_w`.
+///
+/// Returns `(next_volume, allocated_rect)`.
+pub fn m3e_pill_volume_slider_fit(
+    ui: &mut Ui,
+    volume: f32,
+    palette: &M3ePalette,
+    avail_w: f32,
+    volume_wheel: Option<&mut crate::ui::volume_wheel::VolumeWheel>,
+) -> (Option<f32>, Rect) {
+    let pct_font = font_mono_bold(ui.ctx(), 11.0);
+    let max_pct_w = ui
+        .painter()
+        .layout_no_wrap("100%".to_string(), pct_font, palette.on_surface_variant)
+        .size()
+        .x
+        .ceil();
+    let Some(layout) = compute_volume_slider_layout(avail_w, max_pct_w) else {
+        return (None, Rect::NOTHING);
+    };
+    render_volume_slider_inner(ui, volume, palette, layout, max_pct_w, volume_wheel)
+}
+
+fn render_volume_slider_inner(
+    ui: &mut Ui,
+    volume: f32,
+    palette: &M3ePalette,
+    layout: VolumeSliderLayout,
+    max_pct_w: f32,
+    volume_wheel: Option<&mut crate::ui::volume_wheel::VolumeWheel>,
+) -> (Option<f32>, Rect) {
     let mut next_volume = None;
     let vol = if volume.is_finite() {
         volume.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let bar_w = bar_w.max(40.0);
     let pct_font = font_mono_bold(ui.ctx(), 11.0);
     let pct_text = format!("{:.0}%", vol * 100.0);
-    let pct_galley =
-        ui.painter()
-            .layout_no_wrap(pct_text, pct_font.clone(), palette.on_surface_variant);
-    let max_pct_w = ui
+    let pct_galley = ui
         .painter()
-        .layout_no_wrap("100%".to_string(), pct_font, palette.on_surface_variant)
-        .size()
-        .x
-        .max(pct_galley.size().x)
-        .ceil();
+        .layout_no_wrap(pct_text, pct_font, palette.on_surface_variant);
     let gap = 6.0;
-    let total_w = 36.0 + gap + bar_w + gap + max_pct_w;
     let mut full_rect = Rect::NOTHING;
 
     let inner = ui.allocate_ui_with_layout(
-        vec2(total_w, 36.0),
+        vec2(layout.total_w, 36.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -2222,60 +2342,67 @@ pub fn m3e_pill_volume_slider(
             if sp_resp.clicked() {
                 next_volume = Some(if vol <= 0.01 { 0.8 } else { 0.0 });
             }
+            full_rect = sp_rect;
 
-            let (track_hit, mut track_resp) =
-                ui.allocate_exact_size(vec2(bar_w, 22.0), Sense::click_and_drag());
-            track_resp = track_resp.on_hover_cursor(CursorIcon::PointingHand);
-            if (track_resp.dragged() || track_resp.clicked()) && track_hit.width() > 1.0 {
-                if let Some(pos) = track_resp.interact_pointer_pos() {
-                    next_volume =
-                        Some(((pos.x - track_hit.left()) / track_hit.width()).clamp(0.0, 1.0));
+            if layout.bar_w > 0.0 {
+                let (track_hit, mut track_resp) =
+                    ui.allocate_exact_size(vec2(layout.bar_w, 22.0), Sense::click_and_drag());
+                track_resp = track_resp.on_hover_cursor(CursorIcon::PointingHand);
+                if (track_resp.dragged() || track_resp.clicked()) && track_hit.width() > 1.0 {
+                    if let Some(pos) = track_resp.interact_pointer_pos() {
+                        next_volume =
+                            Some(((pos.x - track_hit.left()) / track_hit.width()).clamp(0.0, 1.0));
+                    }
                 }
-            }
-            if ui.is_rect_visible(track_hit) {
-                let bar_rect =
-                    Rect::from_center_size(track_hit.center(), vec2(track_hit.width(), 7.0));
-                ui.painter().rect_filled(
-                    bar_rect,
-                    CornerRadius::same(4),
-                    palette.surface_container_highest,
-                );
-                let fill_w = (bar_rect.width() * vol).max(0.0);
-                if fill_w > 0.5 {
+                if ui.is_rect_visible(track_hit) {
+                    let bar_rect =
+                        Rect::from_center_size(track_hit.center(), vec2(track_hit.width(), 7.0));
                     ui.painter().rect_filled(
-                        Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_rect.height())),
+                        bar_rect,
                         CornerRadius::same(4),
-                        palette.primary,
+                        palette.surface_container_highest,
                     );
+                    let fill_w = (bar_rect.width() * vol).max(0.0);
+                    if fill_w > 0.5 {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_rect.height())),
+                            CornerRadius::same(4),
+                            palette.primary,
+                        );
+                    }
+                    // M3E 4px stop indicator dot at trailing end of inactive track.
+                    if vol < 0.98 && (bar_rect.width() - fill_w) >= 8.0 {
+                        ui.painter().circle_filled(
+                            pos2(bar_rect.right() - 4.0, bar_rect.center().y),
+                            2.0,
+                            palette.primary,
+                        );
+                    }
                 }
-                // M3E 4px stop indicator dot at trailing end of inactive track.
-                if vol < 0.98 && (bar_rect.width() - fill_w) >= 8.0 {
-                    ui.painter().circle_filled(
-                        pos2(bar_rect.right() - 4.0, bar_rect.center().y),
-                        2.0,
-                        palette.primary,
-                    );
-                }
+                full_rect = full_rect.union(track_hit);
             }
 
-            let (lbl_rect, _) = ui.allocate_exact_size(vec2(max_pct_w, 20.0), Sense::hover());
-            if ui.is_rect_visible(lbl_rect) {
-                ui.painter().galley(
-                    pos2(
-                        lbl_rect.left(),
-                        lbl_rect.center().y - pct_galley.size().y * 0.5,
-                    ),
-                    pct_galley,
-                    palette.on_surface_variant,
-                );
+            if layout.show_pct {
+                let (lbl_rect, _) = ui.allocate_exact_size(vec2(max_pct_w, 20.0), Sense::hover());
+                if ui.is_rect_visible(lbl_rect) {
+                    ui.painter().galley(
+                        pos2(
+                            lbl_rect.left(),
+                            lbl_rect.center().y - pct_galley.size().y * 0.5,
+                        ),
+                        pct_galley,
+                        palette.on_surface_variant,
+                    );
+                }
+                full_rect = full_rect.union(lbl_rect);
             }
-            full_rect = sp_rect.union(track_hit).union(lbl_rect);
         },
     );
+    let allocated = full_rect.union(inner.response.rect);
     if let Some(vw) = volume_wheel {
-        vw.rect_target(ui, full_rect.union(inner.response.rect));
+        vw.rect_target(ui, allocated);
     }
-    next_volume
+    (next_volume, allocated)
 }
 
 #[cfg(test)]
@@ -2780,6 +2907,7 @@ mod tests {
                 let rep = tab.step(true, M3eMotionPreset::Expressive, 1.0 / 60.0);
                 let _r = m3e_nav_pill_tab_label(
                     ui,
+                    IconKey::Home,
                     "Đang phát",
                     true,
                     tab.active_spring.value,
@@ -2791,6 +2919,32 @@ mod tests {
         });
         assert!(picked_radius.is_none());
         assert!((tab.active_spring.value - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn volume_slider_layout_never_overflows_and_hides_pct_first() {
+        let max_pct_w = 36.0;
+        for avail in 0..=400 {
+            let avail_w = avail as f32;
+            if let Some(layout) = compute_volume_slider_layout(avail_w, max_pct_w) {
+                assert!(
+                    layout.total_w <= avail_w + 0.01,
+                    "layout {layout:?} overflowed avail_w={avail_w}"
+                );
+            }
+        }
+        // Tight width hides `%` readout while keeping slider bar unclipped.
+        let tight = compute_volume_slider_layout(100.0, max_pct_w).unwrap();
+        assert!(!tight.show_pct);
+        assert!(tight.bar_w >= 36.0);
+        // Ultra-tight width collapses to speaker mute toggle only.
+        let tiny = compute_volume_slider_layout(40.0, max_pct_w).unwrap();
+        assert!(!tiny.show_pct);
+        assert_eq!(tiny.bar_w, 0.0);
+        // Wide width shows `%` readout and full bar.
+        let wide = compute_volume_slider_layout(220.0, max_pct_w).unwrap();
+        assert!(wide.show_pct);
+        assert!(wide.bar_w >= 120.0);
     }
 
     #[test]

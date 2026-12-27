@@ -1325,7 +1325,7 @@ thread_local! {
 }
 
 #[inline]
-fn hash_backdrop_palette(palette: &M3ePalette) -> (bool, u64) {
+pub(super) fn hash_backdrop_palette(palette: &M3ePalette) -> (bool, u64) {
     let is_dark =
         (u16::from(palette.surface.r()) + u16::from(palette.surface.g()) + u16::from(palette.surface.b()))
             < 384;
@@ -1390,6 +1390,16 @@ enum BackdropHeroShape {
     Sunny,
 }
 
+fn radial_wave_points(center: Pos2, base: f32, amp: f32, lobes: usize, deg: f32) -> Vec<Pos2> {
+    let steps = (lobes * 16).max(96);
+    (0..steps)
+        .map(|i| {
+            let t = TAU * i as f32 / steps as f32;
+            center + Vec2::angled(t + deg.to_radians()) * (base + amp * (lobes as f32 * t).cos())
+        })
+        .collect()
+}
+
 impl BackdropHeroShape {
     const ALL: [Self; 5] = [
         Self::Cookie12,
@@ -1399,24 +1409,23 @@ impl BackdropHeroShape {
         Self::Sunny,
     ];
 
-    fn build(self, center: Pos2, r_out: f32, r_in: f32, rot_deg: f32) -> super::art_geometry::Polygon {
-        use super::art_geometry::{Polygon, radial_wave};
+    fn build(self, center: Pos2, r_out: f32, r_in: f32, rot_deg: f32) -> Vec<Pos2> {
         let base = (r_out + r_in) * 0.5;
         let amp = (r_out - r_in) * 0.5;
         match self {
-            Self::Cookie12 => radial_wave(center, base, amp, 12, rot_deg),
-            Self::Cookie9 => radial_wave(center, base, amp, 9, rot_deg),
+            Self::Cookie12 => radial_wave_points(center, base, amp, 12, rot_deg),
+            Self::Cookie9 => radial_wave_points(center, base, amp, 9, rot_deg),
             Self::SoftBurst => {
                 let poly = rotate_polygon(M3eShapeKind::SoftBurst.polygon(), rot_deg.to_radians());
-                Polygon::new(poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect())
+                poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect()
             }
             Self::Flower => {
                 let poly = rotate_polygon(M3eShapeKind::Flower.polygon(), rot_deg.to_radians());
-                Polygon::new(poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect())
+                poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect()
             }
             Self::Sunny => {
                 let poly = rotate_polygon(M3eShapeKind::VerySunny.polygon(), rot_deg.to_radians());
-                Polygon::new(poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect())
+                poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect()
             }
         }
     }
@@ -1441,28 +1450,27 @@ impl BackdropSecondaryShape {
         Self::Arch,
     ];
 
-    fn build(self, center: Pos2, r_out: f32, rot_deg: f32) -> super::art_geometry::Polygon {
-        use super::art_geometry::{Polygon, radial_wave};
+    fn build(self, center: Pos2, r_out: f32, rot_deg: f32) -> Vec<Pos2> {
         match self {
             Self::Clover4 => {
                 let r_in = r_out * 0.68;
-                radial_wave(center, (r_out + r_in) * 0.5, (r_out - r_in) * 0.5, 4, rot_deg)
+                radial_wave_points(center, (r_out + r_in) * 0.5, (r_out - r_in) * 0.5, 4, rot_deg)
             }
             Self::Clover8 => {
                 let r_in = r_out * 0.78;
-                radial_wave(center, (r_out + r_in) * 0.5, (r_out - r_in) * 0.5, 8, rot_deg)
+                radial_wave_points(center, (r_out + r_in) * 0.5, (r_out - r_in) * 0.5, 8, rot_deg)
             }
             Self::PuffyDiamond => {
                 let poly = rotate_polygon(M3eShapeKind::PuffyDiamond.polygon(), rot_deg.to_radians());
-                Polygon::new(poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect())
+                poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect()
             }
             Self::Cookie6Sided => {
                 let poly = rotate_polygon(M3eShapeKind::Cookie6Sided.polygon(), rot_deg.to_radians());
-                Polygon::new(poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect())
+                poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect()
             }
             Self::Arch => {
                 let poly = rotate_polygon(M3eShapeKind::Arch.polygon(), rot_deg.to_radians());
-                Polygon::new(poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect())
+                poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect()
             }
         }
     }
@@ -1535,6 +1543,161 @@ fn resolve_opaque_backdrop_params(seed: u64) -> OpaqueBackdropParams {
     }
 }
 
+/// Single polygon layer emitted by the opaque HCT backdrop builder.
+pub(super) struct OpaqueBackdropLayer {
+    pub points: Vec<Pos2>,
+    pub color: Color32,
+}
+
+/// Builds the opaque base color and ordered `xMidYMid slice` polygon layers for `rect`.
+pub(super) fn build_opaque_backdrop_layers(
+    rect: Rect,
+    palette: &M3ePalette,
+    seed: u64,
+) -> (Color32, Vec<OpaqueBackdropLayer>) {
+    use super::art_geometry::{
+        PathSegment::{Cubic, Line},
+        sample_path,
+    };
+
+    let (is_dark, _) = hash_backdrop_palette(palette);
+    let base_col = opaque_backdrop_base(palette, is_dark);
+    let p = resolve_opaque_backdrop_params(seed);
+    let roles = [
+        palette.primary_container,
+        palette.secondary_container,
+        palette.tertiary_container,
+    ];
+    let perms: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [1, 0, 2],
+        [0, 2, 1],
+        [2, 0, 1],
+        [1, 2, 0],
+        [2, 1, 0],
+    ];
+    let [rp, rs, rt] = perms[p.role_perm];
+    let role_a = roles[rp];
+    let role_b = roles[rs];
+    let role_c = roles[rt];
+
+    // Every single color is 100% opaque (alpha = 255) HCT tonal step.
+    let c_top_wave = opaque_hct_step(role_b, 11.0, 91.0, 0.048, is_dark);
+    let c_wave1 = opaque_hct_step(role_a, 10.0, 92.0, 0.052, is_dark);
+    let c_wave2 = opaque_hct_step(role_a, 14.0, 88.0, 0.062, is_dark);
+    let c_wave3 = opaque_hct_step(role_b, 18.0, 84.0, 0.068, is_dark);
+    let c_wave4 = opaque_hct_step(role_c, 21.0, 81.0, 0.072, is_dark);
+    let c_hero_out = opaque_hct_step(role_a, 16.0, 86.0, 0.066, is_dark);
+    let c_hero_in = opaque_hct_step(role_c, 23.0, 79.0, 0.078, is_dark);
+    let c_secondary = opaque_hct_step(role_b, 15.0, 87.0, 0.058, is_dark);
+
+    // `xMidYMid slice` cover mapping from 1600×900 viewBox into `rect`.
+    let scale = (rect.width() / 1600.0).max(rect.height() / 900.0);
+    let ox = rect.left() + (rect.width() - 1600.0 * scale) * 0.5;
+    let oy = rect.top() + (rect.height() - 900.0 * scale) * 0.5;
+    let map = |pt: Pos2| -> Pos2 {
+        let vx = if p.flip_x { 1600.0 - pt.x } else { pt.x };
+        pos2(ox + vx * scale, oy + pt.y * scale)
+    };
+
+    let mut layers = Vec::with_capacity(8);
+    let mut push = |raw_pts: Vec<Pos2>, color: Color32| {
+        let pts = raw_pts.into_iter().map(map).collect();
+        layers.push(OpaqueBackdropLayer {
+            points: pts,
+            color: Color32::from_rgb(color.r(), color.g(), color.b()),
+        });
+    };
+
+    // 1) topWave (upper-left counter-wave)
+    push(
+        sample_path(
+            [-80.0, -40.0],
+            &[
+                Line([860.0, -40.0]),
+                Cubic([700.0, 205.0], [390.0, 115.0], [160.0, 310.0]),
+                Cubic([30.0, 420.0], [-30.0, 455.0], [-80.0, 480.0]),
+            ],
+        ),
+        c_top_wave,
+    );
+
+    // 2) wave1 (bottom S-curve outer)
+    let d1 = p.dy1;
+    push(
+        sample_path(
+            [-80.0, 650.0 + d1],
+            &[
+                Cubic([290.0, 270.0 + d1], [640.0, 800.0 + d1], [1100.0, 330.0 + d1]),
+                Cubic([1310.0, 115.0 + d1], [1480.0, 175.0 + d1], [1680.0, 85.0 + d1]),
+                Line([1680.0, 940.0]),
+                Line([-80.0, 940.0]),
+            ],
+        ),
+        c_wave1,
+    );
+
+    // 3) wave2 (bottom S-curve mid)
+    let d2 = p.dy2;
+    push(
+        sample_path(
+            [-80.0, 770.0 + d2],
+            &[
+                Cubic([340.0, 410.0 + d2], [690.0, 860.0 + d2], [1150.0, 435.0 + d2]),
+                Cubic([1365.0, 235.0 + d2], [1525.0, 305.0 + d2], [1680.0, 225.0 + d2]),
+                Line([1680.0, 940.0]),
+                Line([-80.0, 940.0]),
+            ],
+        ),
+        c_wave2,
+    );
+
+    // 4) wave3 (bottom S-curve lower-right crest)
+    let d3 = p.dy3;
+    push(
+        sample_path(
+            [560.0, 940.0],
+            &[
+                Cubic([860.0, 680.0 + d3], [1160.0, 615.0 + d3], [1680.0, 420.0 + d3]),
+                Line([1680.0, 940.0]),
+            ],
+        ),
+        c_wave3,
+    );
+
+    // 5) optional wave4 (strictly below wave3 when parametric tier_count == 4)
+    if p.tier_count == 4 {
+        let d4 = p.dy4;
+        push(
+            sample_path(
+                [860.0, 940.0],
+                &[
+                    Cubic([1100.0, 770.0 + d4], [1340.0, 720.0 + d4], [1680.0, 575.0 + d4]),
+                    Line([1680.0, 940.0]),
+                ],
+            ),
+            c_wave4,
+        );
+    }
+
+    // 6) Hero Shape (top-right, 2 concentric opaque tiers at (1425, 150))
+    let hero_center = pos2(1425.0, 150.0);
+    push(
+        p.hero_shape.build(hero_center, 330.0, 288.0, p.hero_rot_deg),
+        c_hero_out,
+    );
+    push(
+        p.hero_shape.build(hero_center, 178.0, 152.0, p.hero_rot_deg + 15.0),
+        c_hero_in,
+    );
+
+    // 7) Secondary Shape (bottom-left anchor at (165, 780))
+    let sec_center = pos2(165.0, 780.0);
+    push(p.sec_shape.build(sec_center, 285.0, p.sec_rot_deg), c_secondary);
+
+    (base_col, layers)
+}
+
 /// Paints the locked Bản 1 (`100% Opaque HCT`) backdrop normalized to `viewBox 0 0 1600 900`
 /// with `xMidYMid slice` aspect-preserving cover mapping and zero semi-transparent fills,
 /// zero dashed contours, and zero blur/gradient.
@@ -1567,45 +1730,9 @@ pub fn paint_opaque_hct_backdrop(
 
     let shapes = BACKDROP_GEOMETRY_CACHE.with(|cell| {
         cell.borrow_mut().get_or_build(key, || {
-            use super::art_geometry::{PathSegment::{Cubic, Line}, Polygon, sample_path, rounded_rect};
+            use super::art_geometry::{Polygon, rounded_rect};
 
-            let p = resolve_opaque_backdrop_params(seed);
-            let roles = [
-                palette.primary_container,
-                palette.secondary_container,
-                palette.tertiary_container,
-            ];
-            let perms: [[usize; 3]; 6] = [
-                [0, 1, 2],
-                [1, 0, 2],
-                [0, 2, 1],
-                [2, 0, 1],
-                [1, 2, 0],
-                [2, 1, 0],
-            ];
-            let [rp, rs, rt] = perms[p.role_perm];
-            let role_a = roles[rp];
-            let role_b = roles[rs];
-            let role_c = roles[rt];
-
-            // Every single color is 100% opaque (alpha = 255) HCT tonal step.
-            let c_top_wave = opaque_hct_step(role_b, 11.0, 91.0, 0.048, is_dark);
-            let c_wave1 = opaque_hct_step(role_a, 10.0, 92.0, 0.052, is_dark);
-            let c_wave2 = opaque_hct_step(role_a, 14.0, 88.0, 0.062, is_dark);
-            let c_wave3 = opaque_hct_step(role_b, 18.0, 84.0, 0.068, is_dark);
-            let c_wave4 = opaque_hct_step(role_c, 21.0, 81.0, 0.072, is_dark);
-            let c_hero_out = opaque_hct_step(role_a, 16.0, 86.0, 0.066, is_dark);
-            let c_hero_in = opaque_hct_step(role_c, 23.0, 79.0, 0.078, is_dark);
-            let c_secondary = opaque_hct_step(role_b, 15.0, 87.0, 0.058, is_dark);
-
-            // `xMidYMid slice` cover mapping from 1600×900 viewBox into `rect`.
-            let scale = (rect.width() / 1600.0).max(rect.height() / 900.0);
-            let ox = rect.left() + (rect.width() - 1600.0 * scale) * 0.5;
-            let oy = rect.top() + (rect.height() - 900.0 * scale) * 0.5;
-            let map = |pt: Pos2| -> Pos2 {
-                let vx = if p.flip_x { 1600.0 - pt.x } else { pt.x };
-                pos2(ox + vx * scale, oy + pt.y * scale)
-            };
+            let (_, layers) = build_opaque_backdrop_layers(rect, palette, seed);
             let clip = rounded_rect(
                 rect,
                 [
@@ -1616,100 +1743,13 @@ pub fn paint_opaque_hct_backdrop(
                 ],
             );
 
-            let mut out = Vec::with_capacity(8);
-            let mut emit = |poly: Polygon, color: Color32| {
-                let mesh = poly.mesh(map, &clip, Color32::from_rgb(color.r(), color.g(), color.b()));
+            let mut out = Vec::with_capacity(layers.len());
+            for layer in layers {
+                let mesh = Polygon::new(layer.points).mesh(|pt| pt, &clip, layer.color);
                 if !mesh.indices.is_empty() {
                     out.push(Shape::mesh(mesh));
                 }
-            };
-
-            // 1) topWave (upper-left counter-wave)
-            emit(
-                Polygon::new(sample_path(
-                    [-80.0, -40.0],
-                    &[
-                        Line([860.0, -40.0]),
-                        Cubic([700.0, 205.0], [390.0, 115.0], [160.0, 310.0]),
-                        Cubic([30.0, 420.0], [-30.0, 455.0], [-80.0, 480.0]),
-                    ],
-                )),
-                c_top_wave,
-            );
-
-            // 2) wave1 (bottom S-curve outer)
-            let d1 = p.dy1;
-            emit(
-                Polygon::new(sample_path(
-                    [-80.0, 650.0 + d1],
-                    &[
-                        Cubic([290.0, 270.0 + d1], [640.0, 800.0 + d1], [1100.0, 330.0 + d1]),
-                        Cubic([1310.0, 115.0 + d1], [1480.0, 175.0 + d1], [1680.0, 85.0 + d1]),
-                        Line([1680.0, 940.0]),
-                        Line([-80.0, 940.0]),
-                    ],
-                )),
-                c_wave1,
-            );
-
-            // 3) wave2 (bottom S-curve mid)
-            let d2 = p.dy2;
-            emit(
-                Polygon::new(sample_path(
-                    [-80.0, 770.0 + d2],
-                    &[
-                        Cubic([340.0, 410.0 + d2], [690.0, 860.0 + d2], [1150.0, 435.0 + d2]),
-                        Cubic([1365.0, 235.0 + d2], [1525.0, 305.0 + d2], [1680.0, 225.0 + d2]),
-                        Line([1680.0, 940.0]),
-                        Line([-80.0, 940.0]),
-                    ],
-                )),
-                c_wave2,
-            );
-
-            // 4) wave3 (bottom S-curve lower-right crest)
-            let d3 = p.dy3;
-            emit(
-                Polygon::new(sample_path(
-                    [560.0, 940.0],
-                    &[
-                        Cubic([860.0, 680.0 + d3], [1160.0, 615.0 + d3], [1680.0, 420.0 + d3]),
-                        Line([1680.0, 940.0]),
-                    ],
-                )),
-                c_wave3,
-            );
-
-            // 5) optional wave4 (strictly below wave3 when parametric tier_count == 4)
-            if p.tier_count == 4 {
-                let d4 = p.dy4;
-                emit(
-                    Polygon::new(sample_path(
-                        [860.0, 940.0],
-                        &[
-                            Cubic([1100.0, 770.0 + d4], [1340.0, 720.0 + d4], [1680.0, 575.0 + d4]),
-                            Line([1680.0, 940.0]),
-                        ],
-                    )),
-                    c_wave4,
-                );
             }
-
-            // 6) Hero Shape (top-right, 2 concentric opaque tiers at (1425, 150))
-            let hero_center = pos2(1425.0, 150.0);
-            emit(
-                p.hero_shape.build(hero_center, 330.0, 288.0, p.hero_rot_deg),
-                c_hero_out,
-            );
-            emit(
-                p.hero_shape.build(hero_center, 178.0, 152.0, p.hero_rot_deg + 15.0),
-                c_hero_in,
-            );
-
-            // 7) Secondary Shape (bottom-left anchor at (165, 780))
-            let sec_center = pos2(165.0, 780.0);
-            emit(p.sec_shape.build(sec_center, 285.0, p.sec_rot_deg), c_secondary);
-
             out
         })
     });

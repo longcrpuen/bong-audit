@@ -1,6 +1,7 @@
 //! Material 3 Expressive (M3E) shell foundation & runtime (Waves UI-1a..UI-1e).
 
 mod art_geometry;
+pub mod backdrop_cache;
 pub mod bento;
 mod clock;
 pub mod color;
@@ -9,6 +10,7 @@ pub mod decor_system;
 pub mod focus;
 pub mod layers;
 pub mod motion;
+pub mod queue_list;
 pub mod settings;
 pub mod shapes;
 pub mod shell;
